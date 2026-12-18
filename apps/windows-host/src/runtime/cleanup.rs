@@ -11,6 +11,7 @@ pub(super) struct CleanupRecovery {
     observed: u64,
     broker_notice: u64,
     text_complete: bool,
+    parked_complete: bool,
     result: CleanupResult,
 }
 
@@ -29,6 +30,7 @@ impl CleanupRecovery {
             observed,
             broker_notice,
             text_complete,
+            parked_complete: true,
             result: CleanupResult::Pending {
                 error: Runtime::failure(ErrorCode::CleanupPending, "native input cleanup pending"),
             },
@@ -37,6 +39,12 @@ impl CleanupRecovery {
 
     pub(super) fn next(&self) -> Option<Instant> {
         self.next
+    }
+
+    fn observe_parked(&mut self, parked_complete: bool) -> bool {
+        let changed = self.parked_complete != parked_complete;
+        self.parked_complete = parked_complete;
+        changed
     }
 
     fn due(
@@ -83,28 +91,27 @@ impl Runtime {
         let observed = self.tracker.revision();
         let text = self.text.cleanup(attachment);
         let text_complete = matches!(text, CleanupResult::Complete);
+        let parked_complete = !self.viewport.parked_cleanup_pending();
         let broker_notice = self.broker_notice();
         if self
             .cleanup_recovery
             .as_ref()
             .is_none_or(|recovery| recovery.attachment != attachment)
         {
-            self.cleanup_recovery = Some(CleanupRecovery::new(
-                attachment,
-                now,
-                observed,
-                text_complete,
-                broker_notice,
-            ));
+            let mut rec =
+                CleanupRecovery::new(attachment, now, observed, text_complete, broker_notice);
+            rec.parked_complete = parked_complete;
+            self.cleanup_recovery = Some(rec);
         }
         let resize_completed = self.viewport.restoring() && self.viewport.resize_completed();
         let recovery = self.cleanup_recovery.as_mut().expect("cleanup scheduled");
+        let parked_changed = recovery.observe_parked(parked_complete);
         if !recovery.due(
             now,
             observed,
             text_complete,
             broker_notice,
-            requested || resize_completed,
+            requested || resize_completed || parked_changed,
         ) {
             return recovery.result.clone();
         }
@@ -147,11 +154,17 @@ impl Runtime {
                     );
                     Ok(())
                 })();
-                let cleanup = if native.is_ok() && text_complete && retiring_viewport {
+                let mut cleanup = if native.is_ok() && text_complete && retiring_viewport {
                     self.restore_viewport()
                 } else {
                     text
                 };
+                if native.is_ok()
+                    && self.parallel.parked.is_empty()
+                    && matches!(cleanup, CleanupResult::Complete)
+                {
+                    cleanup = self.advance_parked_placements(true);
+                }
                 recover_lease(&mut self.state, attachment, cleanup, || native)
             }
         };

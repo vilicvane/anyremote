@@ -69,6 +69,8 @@ pub(super) fn source() -> EmbeddedDirectory {
         exchange_attachment: None,
         microphone_attachment: None,
         microphone_enabled: false,
+        tray_icons_supported: false,
+        tray_icons: None,
         mapped_window: Some(u64::MAX),
     }
 }
@@ -101,6 +103,70 @@ pub(crate) fn snapshot(config: &RemoteConfig, attempt: Attempt) -> Directory {
     source.exchange_attachment = Some(7);
     source.microphone_attachment = Some(7);
     config.project(attempt, &source)
+}
+
+#[test]
+fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
+    let config = RemoteConfig::profile(
+        "windows".into(),
+        "First".into(),
+        "127.0.0.1:47990".parse().unwrap(),
+        PathBuf::new(),
+    );
+    let attempt = Attempt(3);
+    let mut src = source();
+
+    // 1. Unsupported by default
+    let unsupported = config.project(attempt, &src);
+    assert_eq!(
+        unsupported.backends[0].tray_state,
+        crate::model::TrayCatalogState::Unsupported
+    );
+    assert!(unsupported.tray_icons.is_empty());
+
+    // 2. Supported, observation not yet completed -> Loading (Record 98 / 98.md:25)
+    src.tray_icons_supported = true;
+    src.tray_icons = None;
+    let loading = config.project(attempt, &src);
+    assert_eq!(
+        loading.backends[0].tray_state,
+        crate::model::TrayCatalogState::Loading
+    );
+    assert!(loading.tray_icons.is_empty());
+
+    // 3. Supported, verified 0 icons -> Ready with empty list
+    src.tray_icons = Some(Vec::new());
+    let empty_ready = config.project(attempt, &src);
+    assert_eq!(
+        empty_ready.backends[0].tray_state,
+        crate::model::TrayCatalogState::Ready
+    );
+    assert!(empty_ready.tray_icons.is_empty());
+
+    // 4. Supported with 2 icons, default unmapped, only explicit opt-in marks mapped=true
+    src.tray_icons = Some(vec![
+        anyremote_session::TrayIconInfo {
+            icon_id: "1001".into(),
+            title: "OneDrive".into(),
+            app_name: Some("Microsoft OneDrive".into()),
+            icon_png: None,
+        },
+        anyremote_session::TrayIconInfo {
+            icon_id: "1002".into(),
+            title: "7-Zip Agent".into(),
+            app_name: None,
+            icon_png: None,
+        },
+    ]);
+    let default_off = config.project(attempt, &src);
+    assert_eq!(default_off.tray_icons.len(), 2);
+    assert!(default_off.tray_icons.iter().all(|i| !i.mapped));
+
+    let opted_in = std::collections::BTreeSet::from(["1002".to_owned()]);
+    let selective = config.project_with_tray(attempt, &src, &opted_in);
+    assert!(!selective.tray_icons[0].mapped);
+    assert!(selective.tray_icons[1].mapped);
+    assert_eq!(selective.tray_icons[1].id, "r3-tray-11-21-1002");
 }
 
 #[test]

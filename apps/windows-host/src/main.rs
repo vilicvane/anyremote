@@ -84,6 +84,8 @@ mod text;
 #[cfg(windows)]
 mod text_fixture;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod uac_bridge;
 #[cfg(windows)]
 mod window_frame;

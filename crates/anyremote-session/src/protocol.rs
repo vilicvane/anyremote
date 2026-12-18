@@ -261,6 +261,26 @@ pub struct LauncherInfo {
     pub label: String,
 }
 
+/// One live notification-area tray icon observed on the authorized ordinary desktop.
+/// Identifiers are host-scoped strings and never expose native HWNDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayIconInfo {
+    pub icon_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    /// Optional PNG artwork snapshot (at most 64 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// Explicit user activation forwarded from an opted-in local tray mirror.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrayIconAction {
+    PrimaryClick,
+    ContextClick,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppState {
     Starting,
@@ -453,6 +473,18 @@ pub enum Command {
     },
     RequestKeyframe {
         attachment: u64,
+    },
+    /// Enumerate live notification-area tray icons. Requires Welcome.tray_icons.
+    ListTrayIcons,
+    /// Declare which remote tray icons this connection has explicitly opted in
+    /// to mirroring. Empty clears all watched icons for this connection.
+    SetTrayIconWatch {
+        icon_ids: Vec<String>,
+    },
+    /// Deliver a primary or context activation to a live remote tray icon.
+    ActivateTrayIcon {
+        icon_id: String,
+        action: TrayIconAction,
     },
     Status,
 }
@@ -989,6 +1021,20 @@ pub enum ServerEvent {
         /// Launch requests can wait for the negotiated displays before process creation.
         #[serde(default, skip_serializing_if = "is_false")]
         workspace_launch: bool,
+        /// Supports ListTrayIcons, SetTrayIconWatch, ActivateTrayIcon and TrayIconsChanged.
+        #[serde(default, skip_serializing_if = "is_false")]
+        tray_icons: bool,
+    },
+    TrayIcons {
+        request_id: RequestId,
+        icons: Vec<TrayIconInfo>,
+    },
+    TrayIconsChanged {
+        icons: Vec<TrayIconInfo>,
+    },
+    TrayIconActivated {
+        request_id: RequestId,
+        icon_id: String,
     },
     Windows {
         request_id: RequestId,
@@ -1245,6 +1291,8 @@ impl ServerEvent {
             | Self::MappedWindowLayout { request_id, .. }
             | Self::WindowHitTest { request_id, .. }
             | Self::KeyframeRequested { request_id, .. }
+            | Self::TrayIcons { request_id, .. }
+            | Self::TrayIconActivated { request_id, .. }
             | Self::Status { request_id, .. }
             | Self::InputResult { request_id, .. }
             | Self::TextResult { request_id, .. }
@@ -1258,6 +1306,7 @@ impl ServerEvent {
             | Self::InputDesktopChanged { .. }
             | Self::InputDesktopReady { .. }
             | Self::DisplaysChanged { .. }
+            | Self::TrayIconsChanged { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }
@@ -1287,6 +1336,14 @@ impl ServerEvent {
             return serde_json::json!({"LauncherIcon":{
                 "request_id":request_id,"launcher_id":launcher_id,"available":image.is_some()
             }});
+        }
+        if let Self::TrayIcons { request_id, icons } = self {
+            return serde_json::json!({"TrayIcons":{
+                "request_id":request_id,"count":icons.len()
+            }});
+        }
+        if let Self::TrayIconsChanged { icons } = self {
+            return serde_json::json!({"TrayIconsChanged":{"count":icons.len()}});
         }
         if let Self::WindowAsset {
             request_id,

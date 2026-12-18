@@ -216,6 +216,11 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
         if let Some(host) = app.try_state::<crate::host::Host>() {
             host.retry_pending_reconnects(app);
         }
+        if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+            && let Ok(hwnd) = window.hwnd()
+        {
+            task_view.place_on_current_desktop(hwnd);
+        }
     }
     window
         .set_always_on_top(true)
@@ -259,6 +264,11 @@ pub fn show_or_report(app: &AppHandle) {
 pub fn show_server(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
     ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+        && let Ok(hwnd) = window.hwnd()
+    {
+        task_view.place_on_current_desktop(hwnd);
+    }
     window
         .set_always_on_top(false)
         .map_err(|error| error.to_string())?;

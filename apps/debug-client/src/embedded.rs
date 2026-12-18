@@ -21,7 +21,7 @@ use std::{
     thread,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EmbeddedDirectory {
     pub input_desktop: Option<(u64, anyremote_session::InputDesktopState)>,
     /// Host confirmation that the preceding desktop's native resources have retired.
@@ -49,6 +49,11 @@ pub struct EmbeddedDirectory {
     pub microphone_attachment: Option<u64>,
     /// Both the remote endpoint and the local communications microphone are ready.
     pub microphone_enabled: bool,
+    /// Host supports remote tray icon observation and opt-in activation.
+    pub tray_icons_supported: bool,
+    /// `None` while observation has not completed yet; `Some(vec![])` when
+    /// verified empty on the active remote desktop.
+    pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
 }
 
 /// Local presentation of an APP viewport or a remote monitor's current geometry.
@@ -240,14 +245,20 @@ pub struct DisplayFocus {
 pub type EnterDisplay = Box<dyn FnOnce(isize, &dyn Fn() -> bool) -> Result<bool, String> + Send>;
 
 pub(crate) enum FocusAction {
-    Window(Box<dyn FnOnce() -> bool + Send>),
+    Window(Box<dyn FnOnce(isize) -> bool + Send>),
     Display(DisplayFocus),
 }
 
 impl FocusAction {
     pub(crate) fn activate(self, ready: bool, hwnd: isize) -> Result<bool, String> {
         match self {
-            Self::Window(check) => focus_current(check(), ready),
+            Self::Window(check) => {
+                if !ready {
+                    focus_current(check(0), false)
+                } else {
+                    Ok(check(hwnd))
+                }
+            }
             Self::Display(display) => {
                 if focus_current((display.is_current)(), ready)? {
                     (display.enter)(hwnd, display.is_current.as_ref())
@@ -278,7 +289,7 @@ impl EmbeddedClient {
         window_id: u64,
         attachment: u64,
         generation: u64,
-        should_focus: impl FnOnce() -> bool + Send + 'static,
+        should_focus: impl FnOnce(isize) -> bool + Send + 'static,
     ) -> Result<()> {
         self.focus_target(
             id,

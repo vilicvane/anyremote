@@ -299,14 +299,30 @@ impl RemoteSession {
     ) -> Result<(), String> {
         let (session, target) = self.presented_target(presented).ok_or("画面已变化。")?;
         self.mapping_step(session, Some(presented.grant), |client, id| match target {
-            Target::Window(window) => client.focus_presented(
-                id,
-                session.1,
-                window,
-                presented.attachment,
-                presented.generation,
-                guard,
-            ),
+            Target::Window(window) => {
+                let remote = self.observer.config.backend_id.clone();
+                client.focus_presented(
+                    id,
+                    session.1,
+                    window,
+                    presented.attachment,
+                    presented.generation,
+                    move |hwnd| {
+                        if hwnd == 0 {
+                            return guard();
+                        }
+                        if !guard() {
+                            return false;
+                        }
+                        task_view.leave_for_window(
+                            &remote,
+                            windows::Win32::Foundation::HWND(hwnd as _),
+                            &guard,
+                        );
+                        guard()
+                    },
+                )
+            }
             Target::Display(display) => {
                 let remote = self.observer.config.backend_id.clone();
                 let name = self.observer.config.name.clone();

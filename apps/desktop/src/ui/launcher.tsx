@@ -1176,6 +1176,7 @@ export function Launcher({
             id={`${id}-remote-menu`}
             backend={menu.backend}
             displays={menu.displays}
+            trayIcons={snapshot.trayIcons}
             pending={pending}
             initialDisplayId={menuDisplayId}
             onInteract={() => {
@@ -1195,6 +1196,14 @@ export function Launcher({
               setMenuDisplayId(displayId);
               setTargetId(displayId);
             }}
+            onToggleTrayIcon={
+              gateway.setTrayIconMapped
+                ? (icon) =>
+                    run(icon.id, () =>
+                      gateway.setTrayIconMapped!(icon.id, !icon.mapped),
+                    )
+                : undefined
+            }
             onManage={profiles ? () => navigateRemotePage('manage') : undefined}
             onConnect={
               profiles

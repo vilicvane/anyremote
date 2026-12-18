@@ -85,6 +85,11 @@ export interface ClientGateway {
   readonly localServer?: LocalServerGateway;
   readonly clipboard?: ClipboardExchange;
   setMicrophone?(token: string, enabled: boolean): Promise<void>;
+  setTrayIconMapped?(iconId: string, mapped: boolean): Promise<void>;
+  activateTrayIcon?(
+    iconId: string,
+    click: 'primary' | 'context',
+  ): Promise<void>;
   snapshot(): Promise<DirectorySnapshot>;
   subscribe(
     listener: (snapshot: DirectorySnapshot) => void,

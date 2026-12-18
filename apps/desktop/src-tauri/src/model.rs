@@ -11,8 +11,32 @@ pub struct Directory {
     pub windows: Vec<RemoteWindow>,
     #[serde(default)]
     pub displays: Vec<RemoteDisplay>,
+    #[serde(default)]
+    pub tray_icons: Vec<RemoteTrayIcon>,
     pub media_sessions: Vec<MediaSession>,
     pub mappings: Vec<Mapping>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrayCatalogState {
+    #[default]
+    Unsupported,
+    Loading,
+    Ready,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTrayIcon {
+    pub id: String,
+    pub backend_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    pub mapped: bool,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -89,6 +113,8 @@ pub struct Backend {
     pub latency_ms: Option<u32>,
     #[serde(default)]
     pub commands: RemoteCommands,
+    #[serde(default)]
+    pub tray_state: TrayCatalogState,
     pub exchange: Option<ExchangeTarget>,
     pub microphone: Option<MicrophoneTarget>,
 }
@@ -188,6 +214,7 @@ impl Directory {
             applications: Vec::new(),
             windows: Vec::new(),
             displays: Vec::new(),
+            tray_icons: Vec::new(),
             media_sessions: Vec::new(),
             mappings: Vec::new(),
         }

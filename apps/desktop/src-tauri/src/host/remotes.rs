@@ -388,6 +388,7 @@ impl Remotes {
             directory.applications.extend_from_slice(&item.applications);
             directory.windows.extend_from_slice(&item.windows);
             directory.displays.extend_from_slice(&item.displays);
+            directory.tray_icons.extend_from_slice(&item.tray_icons);
             directory.mappings.extend_from_slice(&item.mappings);
             directory
                 .media_sessions

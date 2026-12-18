@@ -238,6 +238,7 @@ struct Runtime {
     desktop_ready_revision: Option<u64>,
     last_ordinary_owner: Option<u64>,
     uac_target: tokio::sync::watch::Sender<Option<u64>>,
+    tray: crate::tray::TrayHost,
     displays: DisplayTracker,
     desktop_authorized: bool,
     workspace_drag: bool,
@@ -365,6 +366,7 @@ pub(crate) fn run(
             WAKE,
         )?));
         let (uac_tx, uac_rx) = tokio::sync::watch::channel(None);
+        let tray = crate::tray::TrayHost::new(settings.desktop && authority.allowed())?;
         let mut runtime = Runtime {
             tracker,
             catalog,
@@ -416,6 +418,7 @@ pub(crate) fn run(
             desktop_ready_revision: None,
             last_ordinary_owner: None,
             uac_target: uac_tx,
+            tray,
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
             workspace_drag: settings.workspace_drag && settings.desktop,
@@ -558,6 +561,7 @@ pub(crate) fn run(
             runtime.confirm_input_desktop();
             runtime.advance_elevating_launches();
             runtime.sync_uac_target();
+            runtime.advance_tray();
             runtime.announce_asset_changes();
             runtime.advance_window_mode();
             runtime.advance_viewport();
@@ -571,6 +575,7 @@ pub(crate) fn run(
             }
             let mut events = vec![runtime.tracker.change_event()];
             events.push(runtime.assets.event());
+            events.push(runtime.tray.event());
             events.extend(runtime.audio.wait_handles());
             events.extend(runtime.microphone.wait_handles());
             events.extend(runtime.text.event());
@@ -843,6 +848,7 @@ impl Runtime {
                             mapped_window_layout: self.authority.allowed(),
                             workspace_displays,
                             workspace_launch: workspace_displays,
+                            tray_icons: self.desktop_authorized,
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -861,6 +867,9 @@ impl Runtime {
                                 error: error.clone(),
                             },
                         );
+                    }
+                    if self.desktop_authorized {
+                        self.tray.connect(connection);
                     }
                     let _ = result.send(connection);
                     crate::diagnostic!(
@@ -1071,6 +1080,10 @@ impl Runtime {
             }
             Command::Detach { attachment } => {
                 let cleanup = self.retire(connection, attachment)?;
+                let pending_cleanup = !matches!(cleanup, CleanupResult::Complete);
+                if pending_cleanup {
+                    self.lease_changed();
+                }
                 self.control_event(
                     connection,
                     ServerEvent::Detached {
@@ -1079,7 +1092,9 @@ impl Runtime {
                         cleanup,
                     },
                 );
-                self.lease_changed();
+                if !pending_cleanup {
+                    self.lease_changed();
+                }
             }
             Command::Activate { attachment } => {
                 ensure!(
@@ -1231,8 +1246,82 @@ impl Runtime {
                     },
                 );
             }
+            Command::ListTrayIcons => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "tray observation is unavailable"
+                );
+                self.tray.list(connection, request.id);
+            }
+            Command::SetTrayIconWatch { icon_ids } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "tray observation is unavailable"
+                );
+                self.tray.set_watch(connection, request.id, icon_ids);
+            }
+            Command::ActivateTrayIcon { icon_id, action } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "tray interaction is unavailable"
+                );
+                self.tray.activate(connection, request.id, icon_id, action);
+            }
         }
         Ok(())
+    }
+
+    fn advance_tray(&mut self) {
+        let allowed =
+            self.desktop_authorized && self.authority.allowed() && self.ordinary_desktop_ready();
+        self.tray.sync_allowed(allowed);
+        for outcome in self.tray.drain() {
+            match outcome {
+                crate::tray::TrayOutcome::Listed {
+                    connection,
+                    request_id,
+                    icons,
+                } => {
+                    self.control_event(connection, ServerEvent::TrayIcons { request_id, icons });
+                }
+                crate::tray::TrayOutcome::Changed { icons } => {
+                    if allowed {
+                        self.broadcast(ServerEvent::TrayIconsChanged { icons });
+                    }
+                }
+                crate::tray::TrayOutcome::Activated {
+                    connection,
+                    request_id,
+                    result,
+                } => match result {
+                    Ok(icon_id) => {
+                        self.control_event(
+                            connection,
+                            ServerEvent::TrayIconActivated {
+                                request_id,
+                                icon_id,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.control_event(
+                            connection,
+                            ServerEvent::Error {
+                                request_id,
+                                attachment: None,
+                                error: Self::failure(ErrorCode::Unavailable, error),
+                            },
+                        );
+                    }
+                },
+            }
+        }
     }
 
     /// All non-retiring cleanup (focus loss, resize and explicit release) uses
@@ -1373,6 +1462,9 @@ impl Runtime {
         {
             text = viewport::pending_restore();
         }
+        if self.parallel.parked.is_empty() && matches!(text, CleanupResult::Complete) {
+            text = self.advance_parked_placements(true);
+        }
         let result = self
             .active
             .take()
@@ -1429,6 +1521,7 @@ impl Runtime {
             observer.disconnect(connection);
         }
         self.assets.cancel(Some(connection), None);
+        self.tray.disconnect(connection);
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);
         self.cancel_broker_bind(connection);
@@ -2018,6 +2111,9 @@ impl Runtime {
             }
             // A connection that joined before this desktop revision was
             // published received an empty list. Replay unchanged rows as well.
+            if !updates.is_empty() && self.desktop_authorized {
+                self.tray.notify_activity();
+            }
             for update in updates {
                 self.broadcast(update);
             }

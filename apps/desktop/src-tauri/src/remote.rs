@@ -129,6 +129,7 @@ impl RemoteConfig {
                 status: status.into(),
                 latency_ms: None,
                 commands: Default::default(),
+                tray_state: Default::default(),
                 exchange: None,
                 microphone: None,
             }],
@@ -140,7 +141,17 @@ impl RemoteConfig {
         self.directory("connecting", "正在连接 Windows Remote…")
     }
 
+    #[cfg(test)]
     fn project(&self, attempt: Attempt, source: &EmbeddedDirectory) -> Directory {
+        self.project_with_tray(attempt, source, &std::collections::BTreeSet::new())
+    }
+
+    fn project_with_tray(
+        &self,
+        attempt: Attempt,
+        source: &EmbeddedDirectory,
+        enabled_tray_icons: &std::collections::BTreeSet<String>,
+    ) -> Directory {
         let (Some(session), Some(connection)) = (source.session_id, source.connection_id) else {
             return self.initial_directory();
         };
@@ -257,6 +268,32 @@ impl RemoteConfig {
                 mapped: source.mapped_display == Some(display.display_id),
             })
             .collect();
+        if source.remote_allowed && source.tray_icons_supported {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+            match &source.tray_icons {
+                None => {
+                    directory.backends[0].tray_state = crate::model::TrayCatalogState::Loading;
+                }
+                Some(icons) => {
+                    directory.backends[0].tray_state = crate::model::TrayCatalogState::Ready;
+                    directory.tray_icons = icons
+                        .iter()
+                        .map(|icon| crate::model::RemoteTrayIcon {
+                            id: attempt
+                                .bind(format_args!("tray-{session}-{connection}-{}", icon.icon_id)),
+                            backend_id: self.backend_id.clone(),
+                            title: icon.title.clone(),
+                            app_name: icon.app_name.clone(),
+                            icon_url: icon
+                                .icon_png
+                                .as_ref()
+                                .map(|b| format!("data:image/png;base64,{}", BASE64.encode(b))),
+                            mapped: enabled_tray_icons.contains(&icon.icon_id),
+                        })
+                        .collect();
+                }
+            }
+        }
         directory
     }
 }
@@ -291,6 +328,8 @@ struct Observation {
     microphone: microphone::Observation,
     launch: launch::Observation,
     presentation: presentation::Observation,
+    enabled_tray_icons: std::collections::BTreeSet<String>,
+    last_source: Option<EmbeddedDirectory>,
 }
 
 struct Observer {
@@ -345,6 +384,8 @@ impl Observer {
             observed.transfer = None;
             observed.microphone.clear();
             observed.launch.clear();
+            observed.enabled_tray_icons.clear();
+            observed.last_source = None;
             observed.presentation.invalidate("远端连接已断开。");
             observed.reads.clear();
             if let Some(pending) = observed.pending.take() {
@@ -398,6 +439,12 @@ impl Observer {
                 }
                 if connection_changed {
                     observed.launch.clear();
+                    observed.enabled_tray_icons.clear();
+                }
+                if let Some(icons) = &source.tray_icons {
+                    observed
+                        .enabled_tray_icons
+                        .retain(|id| icons.iter().any(|i| &i.icon_id == id));
                 }
                 observed.connection = connection;
                 observed.allowed = source.remote_allowed;
@@ -432,11 +479,17 @@ impl Observer {
                             }
                         }
                 });
+                observed.last_source = Some((*source).clone());
+                let projected = self.config.project_with_tray(
+                    self.attempt,
+                    &source,
+                    &observed.enabled_tray_icons,
+                );
                 drop(observed);
                 if drop_changed {
                     file_drop::refresh(drop_key);
                 }
-                (self.publish)(self.config.project(self.attempt, &source));
+                (self.publish)(projected);
             }
             EmbeddedEvent::WindowPresentation {
                 session_id,
@@ -692,6 +745,179 @@ impl RemoteSession {
 
     pub(crate) fn attempt(&self) -> Attempt {
         self.observer.attempt
+    }
+
+    pub(crate) fn backend_id(&self) -> &str {
+        &self.observer.config.backend_id
+    }
+
+    pub(crate) async fn set_tray_icon_mapped(
+        &self,
+        local: &str,
+        mapped: bool,
+    ) -> Result<(), String> {
+        let (session, raw_icon_id, watch_list, projected) = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
+            if !observed.allowed {
+                return Err("远端当前不允许托盘操作。".into());
+            }
+            let raw_id = local
+                .strip_prefix(&format!("tray-{session}-{connection}-"))
+                .filter(|id| !id.is_empty())
+                .ok_or("远端托盘图标或会话已变化。")?
+                .to_owned();
+            let Observation {
+                last_source,
+                enabled_tray_icons,
+                ..
+            } = &mut *observed;
+            let Some(source) = last_source.as_ref() else {
+                return Err("远端托盘状态尚未就绪。".into());
+            };
+            if !source.tray_icons_supported {
+                return Err("该远端不支持托盘图标映射。".into());
+            }
+            if mapped
+                && !source
+                    .tray_icons
+                    .as_ref()
+                    .is_some_and(|icons| icons.iter().any(|i| i.icon_id == raw_id))
+            {
+                return Err("所选远端托盘图标已不存在。".into());
+            }
+            if mapped {
+                enabled_tray_icons.insert(raw_id.clone());
+            } else {
+                enabled_tray_icons.remove(&raw_id);
+            }
+            let watch_list: Vec<String> = enabled_tray_icons.iter().cloned().collect();
+            let projected =
+                self.observer
+                    .config
+                    .project_with_tray(self.attempt(), source, enabled_tray_icons);
+            ((session, connection), raw_id, watch_list, projected)
+        };
+
+        (self.observer.publish)(projected);
+        let result = self
+            .mapping_step(session, None, |client, id| {
+                client.desktop_action(
+                    id,
+                    session.1,
+                    anyremote_debug_client::DesktopAction::SetTrayIconWatch(watch_list),
+                )
+            })
+            .await;
+
+        if let Err(error) = result {
+            let rollback = {
+                let mut observed = self.observer.observed.lock().unwrap();
+                if mapped {
+                    observed.enabled_tray_icons.remove(&raw_icon_id);
+                } else {
+                    observed.enabled_tray_icons.insert(raw_icon_id);
+                }
+                observed.last_source.as_ref().map(|source| {
+                    self.observer.config.project_with_tray(
+                        self.attempt(),
+                        source,
+                        &observed.enabled_tray_icons,
+                    )
+                })
+            };
+            if let Some(dir) = rollback {
+                (self.observer.publish)(dir);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn activate_tray_icon(
+        &self,
+        local: &str,
+        action: anyremote_session::TrayIconAction,
+    ) -> Result<Option<String>, String> {
+        let (session, raw_icon_id, in_desktop, prior_visible) = {
+            let observed = self.observer.observed.lock().unwrap();
+            let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
+            if !observed.allowed {
+                return Err("远端当前不允许托盘操作。".into());
+            }
+            let raw_id = local
+                .strip_prefix(&format!("tray-{session}-{connection}-"))
+                .filter(|id| !id.is_empty())
+                .ok_or("远端托盘图标或会话已变化。")?
+                .to_owned();
+            if !observed.enabled_tray_icons.contains(&raw_id) {
+                return Err("该远端托盘图标尚未开启本机映射。".into());
+            }
+            let (in_desktop, prior_visible) = match &observed.last_source {
+                Some(src) => {
+                    let vis: std::collections::BTreeSet<u64> = src
+                        .windows
+                        .iter()
+                        .filter(|w| w.role == WindowRole::Independent && w.visible && !w.minimized)
+                        .map(|w| w.window_id)
+                        .collect();
+                    (src.mapped_display.is_some(), vis)
+                }
+                None => (false, Default::default()),
+            };
+            ((session, connection), raw_id, in_desktop, prior_visible)
+        };
+
+        self.mapping_step(session, None, |client, id| {
+            client.desktop_action(
+                id,
+                session.1,
+                anyremote_debug_client::DesktopAction::ActivateTrayIcon {
+                    icon_id: raw_icon_id,
+                    action,
+                },
+            )
+        })
+        .await?;
+
+        if in_desktop {
+            return Ok(None);
+        }
+
+        // In standalone APP mode, if activating the tray icon caused a previously
+        // hidden/minimized or newly created independent window to appear on the
+        // remote desktop, return its token so the client maps and focuses it.
+        for _ in 0..6 {
+            {
+                let observed = self.observer.observed.lock().unwrap();
+                if observed.connection == Some(session)
+                    && observed.allowed
+                    && let Some(src) = &observed.last_source
+                    && let Some(win) = src
+                        .windows
+                        .iter()
+                        .filter(|w| {
+                            w.role == WindowRole::Independent
+                                && w.visible
+                                && !w.minimized
+                                && !prior_visible.contains(&w.window_id)
+                                && !src.attachments.iter().any(|a| {
+                                    a.connection_id == session.1
+                                        && a.target.window_id() == Some(w.window_id)
+                                })
+                        })
+                        .max_by_key(|w| (w.foreground, w.window_id))
+                {
+                    return Ok(Some(self.attempt().window(
+                        session.0,
+                        session.1,
+                        win.window_id,
+                    )));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
+        Ok(None)
     }
 
     /// Called by the endpoint's lifecycle queue, off the UI and observer threads.

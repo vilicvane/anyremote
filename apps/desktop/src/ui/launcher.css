@@ -566,6 +566,26 @@
   border-top: 1px solid var(--launcher-line);
 }
 
+.remote-menu-note {
+  margin: 4px 8px 6px;
+  color: var(--launcher-muted);
+  font-size: 12px;
+}
+
+.remote-tray-icon {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+.remote-tray-status {
+  flex: 0 0 auto;
+  color: var(--launcher-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .launcher-action > svg {
   width: 16px;
   height: 16px;

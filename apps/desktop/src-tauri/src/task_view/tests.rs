@@ -116,6 +116,32 @@ fn same_profile_uses_the_persisted_guid_even_after_reorder_or_user_rename() {
 }
 
 #[test]
+fn leaving_remote_desktop_returns_to_origin_or_places_window_on_active_desktop() {
+    let dir = tempdir().unwrap();
+    let shell = Fake::new();
+    let app = TaskView::new(dir.path().to_owned());
+    assert_eq!(
+        app.enter_with("remote-1", "Studio", &|| true, &shell)
+            .unwrap(),
+        Enter::Switched
+    );
+    let dedicated = shell.here.get();
+    assert_ne!(dedicated, HOME);
+
+    // Case 1: user is still on `dedicated` and switches back to a standalone APP window.
+    app.leave_with("remote-1", true, &|| true, &shell).unwrap();
+    assert_eq!(shell.here.get(), HOME);
+    assert_eq!(shell.viewer.get(), HOME);
+
+    // Case 2: user manually switched to `OTHER`, while viewer was parked on `HOME`.
+    shell.here.set(OTHER);
+    shell.viewer.set(HOME);
+    app.leave_with("remote-1", true, &|| true, &shell).unwrap();
+    assert_eq!(shell.here.get(), OTHER);
+    assert_eq!(shell.viewer.get(), OTHER);
+}
+
+#[test]
 fn only_a_successful_inventory_replaces_a_deleted_desktop_after_shell_restart() {
     let dir = tempdir().unwrap();
     let app = TaskView::new(dir.path().to_owned());

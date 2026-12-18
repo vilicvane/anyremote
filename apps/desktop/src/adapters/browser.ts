@@ -101,6 +101,18 @@ export class BrowserGateway implements ClientGateway {
     });
   }
 
+  async setTrayIconMapped(iconId: string, mapped: boolean) {
+    const trays = this.state.trayIcons ?? [];
+    if (!trays.some((item) => item.id === iconId))
+      throw new Error('远端托盘图标已不可用。');
+    this.commit({
+      ...this.state,
+      trayIcons: trays.map((item) =>
+        item.id === iconId ? { ...item, mapped } : item,
+      ),
+    });
+  }
+
   async setProgress(windowId: string, progress: Progress) {
     const window = this.state.windows.find((item) => item.id === windowId);
     if (!window?.progress) throw new Error('这个窗口不支持进度状态。');

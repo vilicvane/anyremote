@@ -1,8 +1,23 @@
 import { z } from 'zod';
 
 const id = z.string().regex(/^[a-z0-9-]+$/);
-// Configured launcher IDs also allow uppercase letters, periods and underscores.
+// Configured launcher IDs and tray icon tokens also allow uppercase letters, periods and underscores.
 const launcherToken = z.string().regex(/^[A-Za-z0-9._-]+$/);
+export const trayCatalogStateSchema = z.enum([
+  'unsupported',
+  'loading',
+  'ready',
+]);
+export type TrayCatalogState = z.infer<typeof trayCatalogStateSchema>;
+export const remoteTrayIconSchema = z.object({
+  id: launcherToken,
+  backendId: id,
+  title: z.string(),
+  appName: z.string().nullable().optional(),
+  iconUrl: z.string().min(1).nullable().optional(),
+  mapped: z.boolean(),
+});
+export type RemoteTrayIcon = z.infer<typeof remoteTrayIconSchema>;
 const launchEntry = z.object({
   token: launcherToken,
   label: z.string(),
@@ -161,6 +176,7 @@ const backendSchema = z.object({
       returnControl: id.nullable(),
     })
     .default({ launchers: [], closeApps: {}, returnControl: null }),
+  trayState: trayCatalogStateSchema.optional(),
   exchange: z.object({ targetId: id, token: id }).nullable().default(null),
   microphone: z
     .object({ targetId: id, token: id, enabled: z.boolean() })
@@ -246,6 +262,7 @@ export const snapshotSchema = z.object({
       }),
     )
     .default([]),
+  trayIcons: z.array(remoteTrayIconSchema).optional(),
   mediaSessions: z.array(mediaSchema),
   mappings: z.array(z.object({ windowId: id })),
 });

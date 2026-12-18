@@ -26,6 +26,8 @@ mod remote;
 mod shell;
 #[cfg(windows)]
 mod task_view;
+#[cfg(windows)]
+mod tray_bridge;
 
 use tauri::Manager;
 
@@ -94,6 +96,10 @@ fn main() {
                 host::set_remote_microphone,
                 #[cfg(windows)]
                 host::cancel_exchange,
+                #[cfg(windows)]
+                tray_bridge::set_remote_tray_icon_mapped,
+                #[cfg(windows)]
+                tray_bridge::activate_remote_tray_icon,
                 host::close_mapped_window,
                 host::control_media,
                 host::set_window_progress,
@@ -142,6 +148,7 @@ fn main() {
                 if matches!(event, tauri::RunEvent::Exit) {
                     #[cfg(windows)]
                     {
+                        tray_bridge::remove_all(app);
                         app.state::<host::Host>().shutdown();
                         app.state::<local_server::LocalServer>().shutdown();
                     }

@@ -1,7 +1,8 @@
 use super::{
     ActivationOutcome, AppInfo, CleanupResult, Command, ControlRequest, DisplayInfo, InputCommand,
-    InputOutcome, InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo, ServerEvent, ViewInfo,
-    ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo, WindowsSessionState,
+    InputOutcome, InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo, ServerEvent,
+    TrayIconInfo, ViewInfo, ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo,
+    WindowsSessionState,
 };
 
 impl ViewTarget {
@@ -54,6 +55,41 @@ fn launcher_id(id: &str) -> anyhow::Result<()> {
         "invalid configured launcher identity"
     );
     Ok(())
+}
+
+fn tray_icon_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')),
+        "invalid tray icon identity"
+    );
+    Ok(())
+}
+
+impl TrayIconInfo {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        tray_icon_id(&self.icon_id)?;
+        anyhow::ensure!(
+            !self.title.is_empty() && self.title.len() <= 1024 && !self.title.contains('\0'),
+            "invalid tray icon title"
+        );
+        if let Some(app) = &self.app_name {
+            anyhow::ensure!(
+                !app.is_empty() && app.len() <= 1024 && !app.contains('\0'),
+                "invalid tray icon app name"
+            );
+        }
+        if let Some(png) = &self.icon_png {
+            anyhow::ensure!(
+                png.len() <= 65_536 && png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "invalid tray icon PNG payload"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl LauncherInfo {
@@ -224,6 +260,20 @@ impl ControlRequest {
                 );
                 validate_hit_test(attachment, mapping_id, window_id, point)?;
             }
+            Command::SetTrayIconWatch { ref icon_ids } => {
+                anyhow::ensure!(
+                    icon_ids.len() <= 64,
+                    "watched tray icon count exceeds limit"
+                );
+                for (index, id) in icon_ids.iter().enumerate() {
+                    tray_icon_id(id)?;
+                    anyhow::ensure!(
+                        !icon_ids[..index].iter().any(|prior| prior == id),
+                        "duplicate watched tray icon identity"
+                    );
+                }
+            }
+            Command::ActivateTrayIcon { ref icon_id, .. } => tray_icon_id(icon_id)?,
             _ => (),
         }
         Ok(())
@@ -937,6 +987,19 @@ impl ServerEvent {
                     "selected attachment must be nonzero"
                 );
             }
+            Self::TrayIcons { icons, .. } | Self::TrayIconsChanged { icons } => {
+                anyhow::ensure!(icons.len() <= 64, "tray icon count exceeds limit");
+                for (index, icon) in icons.iter().enumerate() {
+                    icon.validate()?;
+                    anyhow::ensure!(
+                        !icons[..index]
+                            .iter()
+                            .any(|other| other.icon_id == icon.icon_id),
+                        "duplicate tray icon identity"
+                    );
+                }
+            }
+            Self::TrayIconActivated { icon_id, .. } => tray_icon_id(icon_id)?,
             _ => (),
         }
         Ok(())

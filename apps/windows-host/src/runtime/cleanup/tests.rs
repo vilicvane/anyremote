@@ -378,6 +378,7 @@ fn broker_runtime_with_supervisor(
         desktop_ready_revision: Some(1),
         last_ordinary_owner: None,
         uac_target: tokio::sync::watch::channel(None).0,
+        tray: crate::tray::TrayHost::disabled().unwrap(),
         displays: DisplayTracker::new().unwrap(),
         desktop_authorized: live,
         workspace_drag: false,

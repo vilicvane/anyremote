@@ -151,6 +151,23 @@ impl SessionState {
         }
         Ok(())
     }
+    /// Quarantines an available or owned lease into `Releasing` when a retiring
+    /// attachment still has asynchronous viewport or native cleanup pending.
+    pub fn hold_pending_cleanup(&mut self, attachment: u64) -> Result<()> {
+        match self.lease {
+            LeaseState::Available => {
+                self.lease = LeaseState::Releasing { attachment };
+                Ok(())
+            }
+            LeaseState::Held {
+                attachment: current,
+            }
+            | LeaseState::Releasing {
+                attachment: current,
+            } if current == attachment => self.begin_release(attachment),
+            _ => bail!("another attachment owns the control lease"),
+        }
+    }
     /// Only the native host may call this after successful release_all / recovery.
     pub fn confirm_released(&mut self, attachment: u64) -> Result<()> {
         ensure!(

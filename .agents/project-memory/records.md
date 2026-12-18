@@ -408,3 +408,7 @@
 --- 609687e ---
 
 145. [agent] 支持远端 UAC 安全桌面（`WinSta0\Winlogon`）临时视图与提权应用跨 UIPI 启动映射：Host 主进程使用非提权 `TokenUIAccess = 1`（`S-1-16-12304`）并在启动用户应用与 `ShellExecuteExW("runas")` 时切换 `S-1-16-8192` 模拟令牌，独立捕获进程使用 `WindowTracker::track_read_only` 跨 UIPI 采集 `0x3000` 高完整性窗口，`AnyRemoteServer` 按严格 `consent.exe` 校验在 `WinSta0\Winlogon` 启动 DXGI／GDI `--uac-helper` 经 `ARUC` 流驱动客户端 `AnyRemote · 远端安全桌面 (UAC)`，取消后保留启动器查询与选中项并恢复原映射，已在双虚拟机完成 `MdSched.exe`、`regedit.exe`、`hdwwiz.exe` 取消／确认映射与跨 UIPI 关闭验收。[UAC 安全桌面与提权应用](./145.md)
+
+--- b6efb24 ---
+
+146. [agent] 完成同一远端会话及应用实例在独立 APP 与完整桌面模式间的无缝切换（含专属虚拟桌面往返、全屏桌面内唤起启动器不跳回原桌面、完整桌面下 UAC 恢复，以及无既有输入租约／后台窗口视口异步还原期间的 `LeaseState::Releasing` 隔离修复），并实现零注入、默认关闭的远端系统托盘按需映射（`NotifyIconSettings` + `Shell_NotifyIconGetRect` + `Shell_TrayWnd` UIA 发现既有与新增图标、加载态与空态区分、本机 Tauri `TrayIcon` 角标镜像、左右键转发与唤醒窗口自动映射、取消映射与 `NIM_DELETE` 自动清理及 `IsPromoted` 还原），双虚拟机端到端验收全部通过。[模式切换与托盘按需映射](./146.md)

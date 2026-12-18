@@ -7,6 +7,11 @@ pub enum DesktopAction {
     LaunchExecutable(String),
     CloseApp(u64),
     ReturnLocal(u64),
+    SetTrayIconWatch(Vec<String>),
+    ActivateTrayIcon {
+        icon_id: String,
+        action: anyremote_session::TrayIconAction,
+    },
 }
 
 impl DesktopAction {
@@ -42,6 +47,11 @@ impl DesktopAction {
             }
             (Self::CloseApp(id), ServerEvent::AppCloseRequested { app, .. }) => id == &app.app_id,
             (Self::ReturnLocal(_), ServerEvent::LocalReturnRequested { .. }) => true,
+            (Self::SetTrayIconWatch(_), ServerEvent::TrayIcons { .. }) => true,
+            (
+                Self::ActivateTrayIcon { icon_id, .. },
+                ServerEvent::TrayIconActivated { icon_id: ack, .. },
+            ) => icon_id == ack,
             (_, ServerEvent::Error { error, .. }) => return Err(error.message.clone()),
             _ => false,
         };
@@ -99,6 +109,24 @@ impl ClientCore {
                 self.control(id, Command::CloseApp { app_id: *app_id }, now)?
             }
             DesktopAction::ReturnLocal(revision) => self.return_local(id, *revision, now)?,
+            DesktopAction::SetTrayIconWatch(icon_ids) => self.control(
+                id,
+                Command::SetTrayIconWatch {
+                    icon_ids: icon_ids.clone(),
+                },
+                now,
+            )?,
+            DesktopAction::ActivateTrayIcon {
+                icon_id,
+                action: tray_action,
+            } => self.control(
+                id,
+                Command::ActivateTrayIcon {
+                    icon_id: icon_id.clone(),
+                    action: *tray_action,
+                },
+                now,
+            )?,
         };
         self.pending
             .get_mut(&wire)

@@ -151,6 +151,8 @@ pub(crate) struct ClientCore {
     pub mapped_window_layout: bool,
     pub workspace_displays: bool,
     pub workspace_launch: bool,
+    pub tray_icons_supported: bool,
+    pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -222,6 +224,8 @@ impl ClientCore {
             mapped_window_layout: false,
             workspace_displays: false,
             workspace_launch: false,
+            tray_icons_supported: false,
+            tray_icons: None,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -258,6 +262,16 @@ impl ClientCore {
                 state == anyremote_session::InputDesktopState::DefaultActive
                     && self.desktop_ready_revision == Some(revision)
             })
+    }
+    fn refresh_tray_icons(&mut self, now: Instant) -> Result<()> {
+        if self.tray_icons_supported
+            && self.remote_allowed()
+            && self.tray_icons.is_none()
+            && self.ensure_request_slot().is_ok()
+        {
+            self.control(0, Command::ListTrayIcons, now)?;
+        }
+        Ok(())
     }
     fn reopen_remembered(&mut self, now: Instant) -> Result<()> {
         if self.attachment.is_none()
@@ -298,6 +312,7 @@ impl ClientCore {
             self.error(id, "launch_unavailable", "remote launch authority changed");
         }
         self.retained.clear();
+        self.tray_icons = None;
         self.effects.push(Effect::WindowsChanged);
         self.retire_asset_reads(true);
         self.invalidate()?;
@@ -484,8 +499,22 @@ impl ClientCore {
                 | Command::SearchApplications { .. }
                 | Command::RequestWindowClose { .. }
                 | Command::CloseApp { .. }
+                | Command::ListTrayIcons
+                | Command::SetTrayIconWatch { .. }
+                | Command::ActivateTrayIcon { .. }
         ) {
             self.require_remote()?;
+        }
+        if matches!(
+            command,
+            Command::ListTrayIcons
+                | Command::SetTrayIconWatch { .. }
+                | Command::ActivateTrayIcon { .. }
+        ) {
+            ensure!(
+                self.tray_icons_supported,
+                "remote does not support tray icon observation"
+            );
         }
         if let Command::SetMappedWindowLayout {
             anchor, windows, ..
@@ -1309,6 +1338,7 @@ impl ClientCore {
         self.input_desktop = None;
         self.desktop_ready_revision = None;
         self.retained.clear();
+        self.tray_icons = None;
         self.effects.push(Effect::WindowsChanged);
         self.connection_id = None;
         self.launcher_icons = false;
@@ -1325,6 +1355,8 @@ impl ClientCore {
         self.mapped_window_layout = false;
         self.workspace_displays = false;
         self.workspace_launch = false;
+        self.tray_icons_supported = false;
+        self.tray_icons = None;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1640,6 +1672,7 @@ impl ClientCore {
 
                 workspace_displays,
                 workspace_launch,
+                tray_icons,
                 desktop_text,
                 microphone,
                 ..
@@ -1653,6 +1686,8 @@ impl ClientCore {
                 self.mapped_window_layout = *mapped_window_layout;
                 self.workspace_displays = *workspace_displays;
                 self.workspace_launch = *workspace_launch;
+                self.tray_icons_supported = *tray_icons;
+                self.tray_icons = None;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
@@ -1683,6 +1718,7 @@ impl ClientCore {
                 if self.authority.observe(status)? {
                     self.revoke_intent()?;
                 }
+                self.refresh_tray_icons(now)?;
                 self.reopen_remembered(now)?;
             }
             ServerEvent::InputDesktopChanged { revision, state } => {
@@ -1718,6 +1754,7 @@ impl ClientCore {
                 {
                     self.desktop_ready_revision = Some(*revision);
                     self.effects.push(Effect::WindowsChanged);
+                    self.refresh_tray_icons(now)?;
                     self.reopen_remembered(now)?;
                 }
             }
@@ -1793,6 +1830,10 @@ impl ClientCore {
                         self.effects.push(Effect::ClearVideo { queue: true });
                     }
                 }
+            }
+            ServerEvent::TrayIcons { icons, .. } | ServerEvent::TrayIconsChanged { icons } => {
+                self.tray_icons = Some(icons.clone());
+                self.effects.push(Effect::WindowsChanged);
             }
             ServerEvent::Windows { windows, .. } => {
                 self.windows.clone_from(windows);

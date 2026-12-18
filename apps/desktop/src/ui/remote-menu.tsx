@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import {
+  AppWindow,
   ArrowLeft,
   Ellipsis,
   Monitor,
@@ -7,16 +8,22 @@ import {
   Plug,
   Settings2,
 } from 'lucide-react';
-import type { Backend, DirectorySnapshot } from '../domain/model';
+import type {
+  Backend,
+  DirectorySnapshot,
+  RemoteTrayIcon,
+} from '../domain/model';
 
 interface RemoteMenuProps {
   id?: string;
   backend: Backend;
   displays: DirectorySnapshot['displays'];
+  trayIcons?: readonly RemoteTrayIcon[];
   pending: ReadonlySet<string>;
   initialDisplayId?: string;
   onDisplay: (id: string) => void;
   onDisplayActions: (id: string) => void;
+  onToggleTrayIcon?: (icon: RemoteTrayIcon) => void;
   onConnect?: (id: string) => void;
   onReturn?: (token: string) => void;
   onManage?: () => void;
@@ -78,10 +85,12 @@ export function RemoteMenu({
   id,
   backend,
   displays,
+  trayIcons = [],
   pending,
   initialDisplayId,
   onDisplay,
   onDisplayActions,
+  onToggleTrayIcon,
   onConnect,
   onReturn,
   onManage,
@@ -97,13 +106,20 @@ export function RemoteMenu({
     ? displays.filter((d) => d.backendId === backend.id)
     : [];
   const multiple = screens.length > 1;
+  const trayState = backend.trayState ?? 'unsupported';
+  const showTrays =
+    online && (trayState === 'loading' || trayState === 'ready');
+  const trays = showTrays
+    ? trayIcons.filter((item) => item.backendId === backend.id)
+    : [];
   const connect = backend.status === 'offline' && onConnect;
   // A restricted session can explicitly offer to give remote control back.
   const handoff =
     (online || backend.status === 'restricted') &&
     onReturn &&
     backend.commands.returnControl;
-  const statusOnly = !screens.length && !connect && !handoff && !onManage;
+  const statusOnly =
+    !screens.length && !showTrays && !connect && !handoff && !onManage;
 
   useLayoutEffect(() => {
     const root = panel.current;
@@ -254,6 +270,71 @@ export function RemoteMenu({
                 <Settings2 aria-hidden="true" />
                 <span className="launcher-title">管理远端</span>
               </button>
+            )}
+          </div>
+        )}
+        {showTrays && (
+          <div className="remote-menu-trays">
+            <div className="launcher-action-group">远端托盘图标</div>
+            {trayState === 'loading' ? (
+              <p role="status" className="remote-menu-note">
+                正在读取远端托盘图标…
+              </p>
+            ) : trays.length === 0 ? (
+              <p role="status" className="remote-menu-note">
+                当前远端没有活动的托盘图标
+              </p>
+            ) : (
+              trays.map((icon) => {
+                const busy = pending.has(icon.id) || !onToggleTrayIcon;
+                const subtitle = pending.has(icon.id)
+                  ? icon.mapped
+                    ? '正在取消映射…'
+                    : '正在映射到本机托盘…'
+                  : icon.appName && icon.appName !== icon.title
+                    ? icon.appName
+                    : undefined;
+                return (
+                  <button
+                    type="button"
+                    key={icon.id}
+                    className="launcher-row launcher-action remote-tray-row"
+                    data-remote-tray-id={icon.id}
+                    aria-pressed={icon.mapped}
+                    aria-disabled={busy}
+                    aria-busy={pending.has(icon.id)}
+                    onClick={() => {
+                      if (!busy) onToggleTrayIcon(icon);
+                    }}
+                  >
+                    {icon.iconUrl ? (
+                      <img
+                        className="remote-tray-icon"
+                        src={icon.iconUrl}
+                        alt=""
+                        width={18}
+                        height={18}
+                        draggable={false}
+                      />
+                    ) : (
+                      <AppWindow aria-hidden="true" />
+                    )}
+                    <span className="launcher-copy">
+                      <span className="launcher-title" title={icon.title}>
+                        {icon.title}
+                      </span>
+                      {subtitle && (
+                        <span className="launcher-meta">
+                          <span className="launcher-meta-text">{subtitle}</span>
+                        </span>
+                      )}
+                    </span>
+                    <span className="remote-tray-status">
+                      {icon.mapped && <span>已映射</span>}
+                    </span>
+                  </button>
+                );
+              })
             )}
           </div>
         )}

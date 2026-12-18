@@ -166,4 +166,87 @@ describe('remote group menu', () => {
     expect(screen.getByRole('status')).toHaveTextContent('连接已断开');
     expect(screen.getByRole('button', { name: '返回列表' })).toHaveFocus();
   });
+
+  it('distinguishes loading vs empty tray catalogs and toggles opt-in tray mapping', async () => {
+    const user = userEvent.setup();
+    const menu = props();
+    const toggleTray = vi.fn();
+
+    const view = render(
+      <RemoteMenu
+        {...menu}
+        backend={{ ...backend, trayState: 'loading' }}
+        onToggleTrayIcon={toggleTray}
+      />,
+    );
+    expect(screen.getByText('远端托盘图标')).toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '正在读取远端托盘图标…',
+    );
+
+    view.rerender(
+      <RemoteMenu
+        {...menu}
+        backend={{ ...backend, trayState: 'ready' }}
+        trayIcons={[]}
+        onToggleTrayIcon={toggleTray}
+      />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '当前远端没有活动的托盘图标',
+    );
+
+    const trayOne = {
+      id: 'studio-tray-1-1-101',
+      backendId: 'studio',
+      title: 'OneDrive - Personal',
+      appName: 'Microsoft OneDrive',
+      iconUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      mapped: false,
+    };
+    const trayOtherRemote = {
+      id: 'office-tray-1-1-202',
+      backendId: 'office',
+      title: 'Office Tray',
+      appName: 'Office',
+      iconUrl: null,
+      mapped: true,
+    };
+    view.rerender(
+      <RemoteMenu
+        {...menu}
+        backend={{ ...backend, trayState: 'ready' }}
+        trayIcons={[trayOne, trayOtherRemote]}
+        onToggleTrayIcon={toggleTray}
+      />,
+    );
+    expect(screen.queryByText('Office Tray')).not.toBeInTheDocument();
+
+    const trayButton = screen.getByRole('button', {
+      name: /OneDrive - Personal/,
+    });
+    expect(trayButton).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByText('已映射')).not.toBeInTheDocument();
+
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(trayButton).toHaveFocus();
+    expect(toggleTray).toHaveBeenCalledWith(trayOne);
+
+    view.rerender(
+      <RemoteMenu
+        {...menu}
+        backend={{ ...backend, trayState: 'ready' }}
+        trayIcons={[{ ...trayOne, mapped: true }]}
+        onToggleTrayIcon={toggleTray}
+      />,
+    );
+    const mappedButton = screen.getByRole('button', {
+      name: /OneDrive - Personal/,
+    });
+    expect(mappedButton).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('已映射')).toBeVisible();
+
+    await user.click(mappedButton);
+    expect(toggleTray).toHaveBeenLastCalledWith({ ...trayOne, mapped: true });
+  });
 });

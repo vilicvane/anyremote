@@ -295,6 +295,7 @@ impl Host {
                 {
                     diagnostic!("Cannot refresh launcher taskbar previews: {error}");
                 }
+                crate::tray_bridge::reconcile(&handle);
             }) {
                 self.preview_refresh_pending.store(false, Ordering::Release);
                 return Err(error.to_string());
@@ -366,6 +367,26 @@ impl Host {
             directory.validate_open(window_id)?;
         }
         remote.read_asset(local, kind).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn set_remote_tray_mapped(
+        &self,
+        token: &str,
+        mapped: bool,
+    ) -> Result<(), String> {
+        let (remote, local) = self.route(token)?;
+        remote.set_tray_icon_mapped(local, mapped).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn activate_remote_tray(
+        &self,
+        token: &str,
+        action: anyremote_session::TrayIconAction,
+    ) -> Result<Option<String>, String> {
+        let (remote, local) = self.route(token)?;
+        remote.activate_tray_icon(local, action).await
     }
 
     #[cfg(windows)]
@@ -551,11 +572,20 @@ pub async fn select_remote_display(
     if snapshot.mode == "remote" {
         let activation = crate::launcher::activation();
         let (remote, local) = host.route(&display_id)?;
-        return remote
+        let backend_id = remote.backend_id().to_owned();
+        let result = remote
             .select_display(local, open)
             .await?
             .map(|target| OpenReceipt { activation, target }.encode())
-            .transpose();
+            .transpose()?;
+        if !open
+            && let Some(task_view) = view
+                .app_handle()
+                .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+        {
+            task_view.leave_without_window(&backend_id);
+        }
+        return Ok(result);
     }
     let _ = open;
     Err("当前连接不提供桌面。".into())

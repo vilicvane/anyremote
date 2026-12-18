@@ -468,6 +468,8 @@ impl Client {
                 exchange_attachment: state.exchange_attachment,
                 microphone_attachment: state.microphone_attachment,
                 microphone_enabled: state.microphone_enabled,
+                tray_icons_supported: self.core.tray_icons_supported,
+                tray_icons: self.core.tray_icons.clone(),
             })));
             self.last_directory = Some(state);
             self.directory_dirty = false;
@@ -1728,6 +1730,8 @@ impl Client {
                         | AppCloseRequested { .. }
                         | AppChanged { .. }
                         | AppExited { .. }
+                        | TrayIcons { .. }
+                        | TrayIconsChanged { .. }
                 );
                 self.core.server(*event, Instant::now())?;
             }

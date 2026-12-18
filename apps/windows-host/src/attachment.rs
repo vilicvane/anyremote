@@ -413,13 +413,21 @@ fn release_lease(
     text: CleanupResult,
     release: impl FnOnce() -> Result<()>,
 ) -> CleanupResult {
-    let held = matches!(state.snapshot().lease,
+    let mut held = matches!(state.snapshot().lease,
         LeaseState::Held { attachment: id } | LeaseState::Releasing { attachment: id } if id == attachment);
     let result = (|| -> Result<()> {
         if held {
             state.begin_release(attachment)?;
         }
-        release()?;
+        let native_res = release();
+        if !held
+            && (native_res.is_err() || !matches!(text, CleanupResult::Complete))
+            && state.snapshot().lease == LeaseState::Available
+        {
+            state.hold_pending_cleanup(attachment)?;
+            held = true;
+        }
+        native_res?;
         if held && matches!(text, CleanupResult::Complete) {
             state.confirm_released(attachment)?;
         }
@@ -538,5 +546,43 @@ mod tests {
         ));
         state.select(connection, b.id).unwrap();
         state.claim_control(connection, b.id).unwrap();
+    }
+
+    #[test]
+    fn pending_viewport_cleanup_without_prior_input_lease_quarantines_until_confirmed() {
+        let mut state = SessionState::new(1).unwrap();
+        let connection = state.connect("fixture".into()).unwrap();
+        let a = state
+            .attach(
+                connection,
+                anyremote_session::ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 10,
+                },
+            )
+            .unwrap();
+        // Detach before any input claimed the lease, while viewport restore is still pending.
+        state.detach(connection, a.id).unwrap();
+        let cleanup = release_lease(
+            &mut state,
+            a.id,
+            CleanupResult::Pending {
+                error: Failure {
+                    code: ErrorCode::CleanupPending,
+                    message: "restoring the source viewport".into(),
+                },
+            },
+            || Ok(()),
+        );
+        assert!(matches!(cleanup, CleanupResult::Pending { .. }));
+        assert_eq!(
+            state.snapshot().lease,
+            LeaseState::Releasing { attachment: a.id }
+        );
+        assert!(matches!(
+            release_lease(&mut state, a.id, CleanupResult::Complete, || Ok(())),
+            CleanupResult::Complete
+        ));
+        assert_eq!(state.snapshot().lease, LeaseState::Available);
     }
 }

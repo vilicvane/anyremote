@@ -72,6 +72,7 @@ trait Desktops {
 #[derive(Default)]
 struct Bindings {
     ids: BTreeMap<String, Uuid>,
+    origins: BTreeMap<String, Uuid>,
     dirty: bool,
 }
 
@@ -259,7 +260,160 @@ impl TaskView {
         if current != target || window != target || (origin == target && !intent()) {
             return Ok(Enter::Cancelled);
         }
+        if origin != target {
+            bindings.origins.insert(remote_id.to_owned(), origin);
+        }
         Ok(Enter::Switched)
+    }
+
+    /// Move an owned top-level window (such as the resident launcher) onto the
+    /// active virtual desktop when the user invokes it from another Task View
+    /// desktop, avoiding an unwanted desktop jump on `SetForegroundWindow`.
+    pub(crate) fn place_on_current_desktop(&self, hwnd: HWND) {
+        // SAFETY: the caller runs on a COM-initialized GUI thread and owns `hwnd`.
+        let Ok(manager): Result<IVirtualDesktopManager, _> =
+            (unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) })
+        else {
+            return;
+        };
+        // SAFETY: read-only check for our own top-level HWND.
+        if unsafe { manager.IsWindowOnCurrentVirtualDesktop(hwnd) }.is_ok_and(|here| here.as_bool())
+        {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let Ok(current) = self.worker.call(deadline, |_| current_desktop()) else {
+            return;
+        };
+        // SAFETY: move only our own HWND to the currently active virtual desktop GUID.
+        let _ = unsafe { manager.MoveWindowToDesktop(hwnd, &GUID::from_u128(current.as_u128())) };
+    }
+
+    /// When switching from Full Desktop mode back to a standalone APP window,
+    /// return from the remote's dedicated virtual desktop to the user's prior
+    /// working desktop (if the user is still on the dedicated desktop) and place
+    /// the standalone APP window on that destination desktop.
+    pub(crate) fn leave_for_window(
+        &self,
+        remote_id: &str,
+        hwnd: HWND,
+        current_intent: &dyn Fn() -> bool,
+    ) {
+        if !current_intent() || !owned_viewer(hwnd) {
+            return;
+        }
+        let Ok((build, revision)) = windows_build() else {
+            return;
+        };
+        if !supported(build, revision) {
+            return;
+        }
+        // SAFETY: caller runs on the viewer's COM-initialized GUI thread.
+        let Ok(manager): Result<IVirtualDesktopManager, _> =
+            (unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) })
+        else {
+            return;
+        };
+        // SAFETY: capture current foreground window for switch safety guard.
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        let shell = Shell {
+            hwnd,
+            manager,
+            foreground,
+            activation: crate::launcher::activation(),
+            worker: &self.worker,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let _ = self.leave_with(remote_id, true, current_intent, &shell);
+    }
+
+    /// Return from the remote's dedicated virtual desktop when the user
+    /// explicitly closes Full Desktop mode while still viewing that desktop.
+    pub(crate) fn leave_without_window(&self, remote_id: &str) {
+        let Ok((build, revision)) = windows_build() else {
+            return;
+        };
+        if !supported(build, revision) {
+            return;
+        }
+        let Ok(mut state) = self.bindings.try_lock() else {
+            return;
+        };
+        let bindings = match &mut *state {
+            Some(loaded) => loaded,
+            slot @ None => match Bindings::load(&self.directory) {
+                Ok(loaded) => slot.insert(loaded),
+                Err(_) => return,
+            },
+        };
+        let Some(&target) = bindings.ids.get(remote_id) else {
+            return;
+        };
+        let saved_origin = bindings.origins.get(remote_id).copied();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = self.worker.call(deadline, move |permit| {
+            let current = current_desktop()?;
+            if current != target {
+                return Ok(());
+            }
+            let available: Vec<Uuid> = winvd::get_desktops()
+                .and_then(|ds| ds.into_iter().map(|d| desktop_id(Ok(d))).collect())
+                .map_err(|e| format!("{e:?}"))?;
+            let destination = saved_origin
+                .filter(|o| *o != target && available.contains(o))
+                .or_else(|| available.into_iter().find(|d| *d != target));
+            if let Some(dest) = destination {
+                permit.check()?;
+                let _ = winvd::switch_desktop(winvd_core::GUID::from_u128(dest.as_u128()));
+            }
+            Ok(())
+        });
+    }
+
+    fn leave_with(
+        &self,
+        remote_id: &str,
+        place_window: bool,
+        intent: &dyn Fn() -> bool,
+        shell: &impl Desktops,
+    ) -> Result<(), String> {
+        if !intent() {
+            return Ok(());
+        }
+        let mut state = self
+            .bindings
+            .try_lock()
+            .map_err(|_| "任务视图忙。".to_owned())?;
+        let bindings = match &mut *state {
+            Some(loaded) => loaded,
+            slot @ None => slot.insert(
+                Bindings::load(&self.directory).map_err(|e| format!("无法读取桌面绑定：{e}"))?,
+            ),
+        };
+        let current = shell.current()?;
+        let target = bindings.ids.get(remote_id).copied();
+        if Some(current) == target {
+            let available = shell.list()?;
+            let destination = bindings
+                .origins
+                .get(remote_id)
+                .copied()
+                .filter(|o| Some(*o) != target && available.contains(o))
+                .or_else(|| available.into_iter().find(|d| Some(*d) != target));
+            if let Some(dest) = destination {
+                if place_window && shell.window().ok() != Some(dest) {
+                    let _ = shell.place(dest);
+                }
+                if intent() {
+                    let _ = shell.switch(dest, current);
+                }
+                return Ok(());
+            }
+        }
+        if place_window && !shell.on_current() {
+            let _ = shell.place(current);
+        }
+        Ok(())
     }
 
     fn fallback(
@@ -304,6 +458,7 @@ impl Bindings {
         match File::open(dir.join("task-view-desktops.json")) {
             Ok(file) => Ok(Self {
                 ids: serde_json::from_reader(file)?,
+                origins: BTreeMap::new(),
                 dirty: false,
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),

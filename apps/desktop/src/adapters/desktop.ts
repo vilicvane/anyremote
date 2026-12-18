@@ -83,6 +83,15 @@ export class DesktopGateway implements ClientGateway {
   async setMicrophone(token: string, enabled: boolean): Promise<void> {
     await invoke('set_remote_microphone', { token, enabled });
   }
+  async setTrayIconMapped(iconId: string, mapped: boolean): Promise<void> {
+    await invoke('set_remote_tray_icon_mapped', { iconId, mapped });
+  }
+  async activateTrayIcon(
+    iconId: string,
+    click: 'primary' | 'context',
+  ): Promise<void> {
+    await invoke('activate_remote_tray_icon', { iconId, click });
+  }
   readonly clipboard: ClipboardExchange = {
     start: (token, operation, action) =>
       invoke('exchange_clipboard', { token, operation, action }),
