@@ -467,7 +467,7 @@ impl WindowTracker {
     /// observe higher-integrity windows across UIPI when a supervisor already
     /// owns the authoritative marked lease. Read-only leases retain the target
     /// process handle, thread ID, desktop containment, and `WinEvent` tracking,
-    /// and are rejected if passed to [`crate::WindowController`] or input capture.
+    /// and are rejected if passed to [`crate::InputController`] or input capture.
     pub fn track_read_only(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
         Self::track_shared_mode(&self.shared, hwnd, false)
     }

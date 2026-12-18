@@ -272,10 +272,17 @@ async fn client(
         use anyremote_session::exchange::{Status, Stream};
         loop {
             let mut stream = Stream::accept(&connection).await?;
-            let Ok(Ok(request)) =
-                tokio::time::timeout(Duration::from_secs(5), stream.request()).await
-            else {
-                continue;
+            let request = match tokio::time::timeout(Duration::from_secs(5), stream.request()).await
+            {
+                Ok(Ok(request)) => request,
+                Ok(Err(error)) => {
+                    crate::diagnostic!("clipboard exchange request failed: {error:#}");
+                    continue;
+                }
+                Err(_) => {
+                    crate::diagnostic!("clipboard exchange request timed out");
+                    continue;
+                }
             };
             let (reply, result) = oneshot::channel();
             bridge
@@ -344,7 +351,7 @@ async fn client(
                     crate::diagnostic!("direct file drop fallback to clipboard: {error:#}");
                 }
             };
-            let _ = anyremote_windows_exchange::server_with_drop(
+            if let Err(error) = anyremote_windows_exchange::server_with_drop(
                 stream,
                 request.direction,
                 permit.native,
@@ -352,7 +359,10 @@ async fn client(
                 verify,
                 on_files_published,
             )
-            .await;
+            .await
+            {
+                crate::diagnostic!("clipboard exchange failed: {error:#}");
+            }
             bridge
                 .send(Message::EndExchange {
                     connection: id,

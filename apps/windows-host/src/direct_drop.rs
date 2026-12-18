@@ -168,6 +168,7 @@ pub(crate) fn deliver_to_shell_window(
     screen_point: [i32; 2],
     paths: &[PathBuf],
 ) -> Result<bool> {
+    let _medium = crate::applications::MediumUserImpersonation::enter()?;
     let _ole = OleApartment::init()?;
     let Some((view, view_hwnd)) = find_active_shell_view(root_hwnd)? else {
         return Ok(false);

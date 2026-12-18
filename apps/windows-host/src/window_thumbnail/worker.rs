@@ -120,6 +120,9 @@ fn capture(request: &Request, cancellation: HANDLE) -> Result<Option<Thumbnail>>
     } else {
         anyremote_windows_graphics::DevicePolicy::Hardware
     })?;
+    if cancelled(cancellation) {
+        return Ok(None);
+    }
     let mut capture =
         Capture::start_with_device(device, Target::Window(target.hwnd()), options, move || {
             // SAFETY: the callback's Arc retains its event even during capture Drop.

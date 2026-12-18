@@ -10,6 +10,9 @@ use windows::Win32::{
 use crate::capture_child::{ChildOwner, start};
 
 pub(super) fn capture(request: Request, cancel: &Cancellation, deadline: Instant) -> Result<Reply> {
+    if cancel.cancelled() {
+        return Ok(Reply::Cancelled);
+    }
     let executable = std::env::current_exe().context("locate fixed thumbnail executable")?;
     // Unit-test binaries have a different entrypoint. Only the opt-in native
     // fixture can supply the explicitly built Host image; production never
@@ -113,9 +116,10 @@ fn wait(
     let mut received = false;
     loop {
         if cancel.cancelled() && cancelling.is_none() {
-            // Give the child's native message pump a brief opportunity to close
-            // capture cooperatively; never extend the original task deadline.
-            cancelling = Some((Instant::now() + Duration::from_millis(500)).min(deadline));
+            // Give the child process enough time to finish OS loader / D3D11 / WGC
+            // startup under multi-window CPU load and exit cooperatively; never
+            // extend the original task deadline.
+            cancelling = Some((Instant::now() + Duration::from_millis(2500)).min(deadline));
         }
         let limit = cancelling.unwrap_or(deadline);
         if exited && received {

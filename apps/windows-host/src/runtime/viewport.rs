@@ -288,6 +288,14 @@ impl Runtime {
         if !self.has_workspace_displays() {
             return false;
         }
+        if self
+            .viewport
+            .twins
+            .as_ref()
+            .is_some_and(|twins| !self.clients.contains_key(&twins.connection))
+        {
+            let _ = self.restore_workspace_displays();
+        }
         if self.viewport.twins.is_none() {
             self.viewport.twins =
                 crate::remote_display::TwinDisplays::open(&self.authority, connection).ok();

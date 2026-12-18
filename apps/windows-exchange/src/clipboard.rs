@@ -30,6 +30,11 @@ pub(crate) enum Received {
     Image(ClipboardImage),
     Files(Staged),
 }
+pub(crate) enum PublishPayload<'a> {
+    Text(&'a str),
+    Image(&'a ClipboardImage),
+    Files(&'a [PathBuf]),
+}
 
 fn png_format() -> Result<u32> {
     // SAFETY: static wide literal; Windows returns a session-stable clipboard atom.
@@ -58,12 +63,13 @@ impl Window {
                 None,
                 None,
                 None,
-            )?
+            )
+            .context("CreateWindowExW(HWND_MESSAGE)")?
         }))
     }
     fn open(&self) -> Result<Opened> {
         // SAFETY: the HWND and the opening thread outlive the clipboard guard.
-        unsafe { OpenClipboard(Some(self.0))? };
+        unsafe { OpenClipboard(Some(self.0)).context("OpenClipboard")? };
         Ok(Opened)
     }
 }
@@ -119,7 +125,11 @@ impl Drop for Allocation {
 unsafe fn read_clipboard_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>> {
     // SAFETY: caller holds the open clipboard guard for the current window station.
     unsafe {
-        let memory = HGLOBAL(GetClipboardData(format)?.0);
+        let memory = HGLOBAL(
+            GetClipboardData(format)
+                .context("cannot read clipboard format payload")?
+                .0,
+        );
         let bytes = GlobalSize(memory);
         ensure!(
             (1..=max_bytes).contains(&bytes),
@@ -138,9 +148,22 @@ pub(crate) fn read(scope: &Scope) -> Result<Content> {
     let _open = window.open()?;
     scope.check()?;
     // SAFETY: these clipboard handles belong to the currently opened station.
+    // Enumerate the open clipboard table directly rather than calling
+    // `IsClipboardFormatAvailable`, which can report false for custom formats
+    // such as `"PNG"` after the original clipboard owner HWND has exited.
     // DragQueryFile specifies its output capacity, and GlobalSize bounds buffers.
     unsafe {
-        if IsClipboardFormatAvailable(FILE_DROP).is_ok() {
+        let mut available = Vec::new();
+        let mut fmt = 0;
+        loop {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                break;
+            }
+            available.push(fmt);
+        }
+
+        if available.contains(&FILE_DROP) {
             let drop = HDROP(GetClipboardData(FILE_DROP)?.0);
             let count = DragQueryFileW(drop, u32::MAX, None) as usize;
             ensure!(
@@ -161,28 +184,38 @@ pub(crate) fn read(scope: &Scope) -> Result<Content> {
             return Ok(Content::Files(paths));
         }
 
-        if IsClipboardFormatAvailable(png).is_ok() {
+        let mut image_error = None;
+        if available.contains(&png) {
             let raw = read_clipboard_bytes(png, MAX_IMAGE_BYTES as usize)?;
-            if let Ok(image) = image_codec::decode_png(&raw) {
-                return Ok(Content::Image(image));
+            match image_codec::decode_png(&raw) {
+                Ok(image) => return Ok(Content::Image(image)),
+                Err(error) => image_error = Some(error),
             }
         }
 
         let max_dib = (MAX_IMAGE_PIXELS_RGBA as usize).saturating_add(4096);
         for dib_format in [DIBV5, DIB] {
-            if IsClipboardFormatAvailable(dib_format).is_ok() {
+            if available.contains(&dib_format) {
                 let raw = read_clipboard_bytes(dib_format, max_dib)?;
-                if let Ok(image) = image_codec::decode_dib(&raw) {
-                    return Ok(Content::Image(image));
+                match image_codec::decode_dib(&raw) {
+                    Ok(image) => return Ok(Content::Image(image)),
+                    Err(error) => {
+                        image_error.get_or_insert(error);
+                    }
                 }
             }
         }
 
-        let memory = HGLOBAL(
-            GetClipboardData(UNICODE_TEXT)
-                .context("clipboard contains no Unicode text, image, or files")?
-                .0,
-        );
+        let memory = match GetClipboardData(UNICODE_TEXT) {
+            Ok(handle) => HGLOBAL(handle.0),
+            Err(error) => {
+                if let Some(image_error) = image_error {
+                    return Err(image_error.context("cannot decode clipboard image"));
+                }
+                return Err(anyhow::Error::from(error)
+                    .context("clipboard contains no Unicode text, image, or files"));
+            }
+        };
         let bytes = GlobalSize(memory);
         ensure!(
             (2..=2 * (MAX_TEXT as usize + 1)).contains(&bytes),
@@ -206,8 +239,17 @@ pub(crate) fn read(scope: &Scope) -> Result<Content> {
 }
 
 pub(crate) fn publish(content: &Received, scope: &Scope) -> Result<()> {
-    let entries: Vec<(u32, Allocation)> = match content {
-        Received::Text(text) => {
+    let payload = match content {
+        Received::Text(text) => PublishPayload::Text(text),
+        Received::Image(image) => PublishPayload::Image(image),
+        Received::Files(batch) => PublishPayload::Files(&batch.paths),
+    };
+    publish_payload(payload, scope)
+}
+
+pub(crate) fn publish_payload(payload: PublishPayload<'_>, scope: &Scope) -> Result<()> {
+    let entries: Vec<(u32, Allocation)> = match payload {
+        PublishPayload::Text(text) => {
             ensure!(
                 text.len() as u64 <= MAX_TEXT && !text.contains('\0'),
                 "invalid clipboard text"
@@ -219,7 +261,7 @@ pub(crate) fn publish(content: &Received, scope: &Scope) -> Result<()> {
                 .collect::<Vec<_>>();
             vec![(UNICODE_TEXT, Allocation::from_bytes(&bytes)?)]
         }
-        Received::Image(image) => {
+        PublishPayload::Image(image) => {
             let png = png_format()?;
             let dibv5 = image_codec::encode_dibv5(image.width, image.height, &image.rgba)?;
             vec![
@@ -227,7 +269,7 @@ pub(crate) fn publish(content: &Received, scope: &Scope) -> Result<()> {
                 (DIBV5, Allocation::from_bytes(&dibv5)?),
             ]
         }
-        Received::Files(batch) => {
+        PublishPayload::Files(paths) => {
             let header = DROPFILES {
                 pFiles: size_of::<DROPFILES>() as u32,
                 fWide: true.into(),
@@ -238,7 +280,7 @@ pub(crate) fn publish(content: &Received, scope: &Scope) -> Result<()> {
             unsafe {
                 std::ptr::write_unaligned(bytes.as_mut_ptr().cast::<DROPFILES>(), header);
             }
-            for path in &batch.paths {
+            for path in paths {
                 bytes.extend(
                     wide_path(path)
                         .into_iter()

@@ -1548,6 +1548,9 @@ impl Runtime {
             }
         }
         self.state.disconnect(connection);
+        if let Err(error) = self.restore_workspace_displays() {
+            crate::diagnostic!("workspace display restore on disconnect: {error:#}");
+        }
         self.sync_uac_target();
         self.lease_changed();
         crate::diagnostic!(

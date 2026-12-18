@@ -112,16 +112,26 @@ impl Scope {
 pub struct Exchange {
     retained: Arc<Mutex<Option<tempfile::TempDir>>>,
     native: Arc<Semaphore>,
+    medium_worker_flag: Option<&'static str>,
 }
 impl Default for Exchange {
     fn default() -> Self {
         Self {
             retained: Arc::default(),
             native: Arc::new(Semaphore::new(1)),
+            medium_worker_flag: None,
         }
     }
 }
 impl Exchange {
+    pub fn with_medium_worker(flag: &'static str) -> Self {
+        let use_worker = crate::worker::current_process_has_ui_access();
+        Self {
+            retained: Arc::default(),
+            native: Arc::new(Semaphore::new(1)),
+            medium_worker_flag: use_worker.then_some(flag),
+        }
+    }
     async fn blocking<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> Result<T> + Send + 'static,
@@ -139,11 +149,13 @@ impl Exchange {
     }
     async fn source(&self, paths: Option<Vec<PathBuf>>, scope: &Scope) -> Result<Source> {
         let scope = scope.clone();
+        let worker_flag = self.medium_worker_flag;
         self.blocking(move || {
             scope.check()?;
-            let content = match paths {
-                Some(files) => Content::Files(files),
-                None => clipboard::read(&scope)?,
+            let content = match (paths, worker_flag) {
+                (Some(files), _) => Content::Files(files),
+                (None, Some(flag)) => crate::worker::read(flag, &scope)?,
+                (None, None) => clipboard::read(&scope)?,
             };
             let source = match content {
                 Content::Text(s) => Source::Text(s),
@@ -158,8 +170,12 @@ impl Exchange {
     async fn publish(&self, received: Received, scope: &Scope) -> Result<Option<Vec<PathBuf>>> {
         let scope = scope.clone();
         let retained = self.retained.clone();
+        let worker_flag = self.medium_worker_flag;
         self.blocking(move || {
-            clipboard::publish(&received, &scope)?;
+            match worker_flag {
+                Some(flag) => crate::worker::publish(flag, &received, &scope)?,
+                None => clipboard::publish(&received, &scope)?,
+            }
             let mut guard = retained
                 .lock()
                 .map_err(|_| anyhow::anyhow!("clipboard storage unavailable"))?;

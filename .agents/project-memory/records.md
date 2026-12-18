@@ -412,3 +412,7 @@
 --- b6efb24 ---
 
 146. [agent] 完成同一远端会话及应用实例在独立 APP 与完整桌面模式间的无缝切换（含专属虚拟桌面往返、全屏桌面内唤起启动器不跳回原桌面、完整桌面下 UAC 恢复，以及无既有输入租约／后台窗口视口异步还原期间的 `LeaseState::Releasing` 隔离修复），并实现零注入、默认关闭的远端系统托盘按需映射（`NotifyIconSettings` + `Shell_NotifyIconGetRect` + `Shell_TrayWnd` UIA 发现既有与新增图标、加载态与空态区分、本机 Tauri `TrayIcon` 角标镜像、左右键转发与唤醒窗口自动映射、取消映射与 `NIM_DELETE` 自动清理及 `IsPromoted` 还原），双虚拟机端到端验收全部通过。[模式切换与托盘按需映射](./146.md)
+
+--- b0b8001 ---
+
+147. [agent] 执行覆盖复杂应用并发启动、无损透明 PNG 剪贴板与资源管理器直投、WebAuthn Passkey 同意与跨通道取消、UAC 安全桌面提权与跨 UIPI 关窗、APP／完整桌面切换与按需托盘映射及服务重启自动重连的 6 阶段双机连续回归，修复高负载缩略图子进程超时误熔断、UIAccess（`0x3010`）宿主读取中完整性自定义剪贴板格式 `"PNG"` 受阻（引入同程序 `0x2000` `--clipboard-worker` 与 `EnumClipboardFormats`）及零活动窗口断连时 `TwinDisplays` 泄漏三处缺陷。[多应用全链路回归修复](./147.md)

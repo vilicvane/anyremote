@@ -21,7 +21,7 @@ impl Exchanges {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            native: Exchange::default(),
+            native: Exchange::with_medium_worker("--clipboard-worker"),
             active: None,
         }
     }

@@ -134,6 +134,13 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         );
         return window_thumbnail::worker_main();
     }
+    if std::env::args().nth(1).as_deref() == Some("--clipboard-worker") {
+        ensure!(
+            std::env::args().len() == 2,
+            "clipboard worker accepts no arguments"
+        );
+        return anyremote_windows_exchange::run_clipboard_worker();
+    }
     if std::env::args().nth(1).as_deref() == Some("--app-fixture") {
         ensure!(
             std::env::args().len() == 2,

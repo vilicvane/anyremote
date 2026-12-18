@@ -1204,12 +1204,12 @@ fn run_shell_elevate(
 /// token on the calling thread whenever the host itself runs with
 /// `TokenUIAccess = 1` (`S-1-16-12304`). This prevents `DcomLaunch` / `AppInfo`
 /// from propagating UIAccess to MSIX or `AppExecLink` user applications.
-struct MediumUserImpersonation {
+pub(crate) struct MediumUserImpersonation {
     active: bool,
 }
 
 impl MediumUserImpersonation {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         use std::mem::size_of;
         let mut proc_token = HANDLE::default();
         // SAFETY: open current process primary token for read + duplicate.
