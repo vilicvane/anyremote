@@ -38,6 +38,8 @@ pub(crate) struct NativeState {
     pub(super) left_press: Cell<Option<(u64, [i32; 2])>>,
     pub(super) frame_gesture: Cell<Option<FrameGesture>>,
     pub(super) popup: popup::State,
+    pub(super) iconic_thumbnail: Cell<bool>,
+    pub(super) thumbnail_clip: Cell<Option<[i32; 4]>>,
     pub ime: native_ime::SurfaceState,
 }
 

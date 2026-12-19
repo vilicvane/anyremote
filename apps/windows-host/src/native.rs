@@ -18,7 +18,8 @@ pub(crate) mod desktop_windows;
 mod placement;
 pub(crate) mod stage_shield;
 pub(crate) use placement::{
-    ResizeNotApplied, ResizePlan, WorkArea, apply_resize_plan, fit_outer_rect,
+    ResizeNotApplied, ResizePlan, WorkArea, apply_resize_plan, fit_for_invisible_frame,
+    fit_outer_rect,
 };
 pub(crate) use stage_shield::StageShield;
 

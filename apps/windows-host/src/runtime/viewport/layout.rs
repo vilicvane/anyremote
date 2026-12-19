@@ -25,10 +25,10 @@ pub(super) struct Receipt {
 }
 
 pub(super) struct PendingLayout {
-    connection: u64,
-    request: RequestId,
+    pub(super) connection: u64,
+    pub(super) request: RequestId,
     generation: u64,
-    anchor: u64,
+    pub(super) anchor: u64,
     entries: Vec<Entry>,
     workspace: Option<anyremote_session::ViewerWorkspace>,
     pub(super) deadline: Instant,

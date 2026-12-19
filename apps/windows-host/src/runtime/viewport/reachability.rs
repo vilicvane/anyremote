@@ -84,7 +84,7 @@ impl Runtime {
             id: None,
             attachment,
             size: plan.client,
-            initial_fixed: false,
+            initial_fixed: Some(false),
             dpi: None,
             observed_dpi: Some(dpi),
             deadline,

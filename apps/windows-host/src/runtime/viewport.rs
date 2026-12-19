@@ -17,6 +17,17 @@ mod test_observation;
 
 pub(super) const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Debug)]
+pub(in crate::runtime) struct ViewportBusy(pub(super) &'static str);
+
+impl std::fmt::Display for ViewportBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ViewportBusy {}
+
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Admission,
@@ -49,7 +60,7 @@ struct Request {
     attachment: u64,
     size: [u32; 2],
     /// A DPI transition may make the richer frame hint temporarily unknown.
-    initial_fixed: bool,
+    initial_fixed: Option<bool>,
     /// None is the existing Resize command, whose extent is in source pixels.
     dpi: Option<u32>,
     deadline: Instant,
@@ -110,7 +121,7 @@ impl Viewports {
             id: None,
             attachment,
             size: [640, 480],
-            initial_fixed: false,
+            initial_fixed: Some(false),
             dpi: None,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
@@ -240,21 +251,40 @@ impl Runtime {
         workspace: Option<anyremote_session::ViewerWorkspace>,
     ) -> Result<()> {
         self.require_selected(connection, attachment)?;
-        ensure!(
-            !self.viewport.busy(),
-            "another viewport operation is pending"
-        );
+        if self.viewport.busy() {
+            return Err(ViewportBusy("another viewport operation is pending").into());
+        }
+        if let Some(superseded) = self.viewport.pending_layout.take() {
+            self.control_event(
+                superseded.connection,
+                ServerEvent::Error {
+                    request_id: superseded.request,
+                    attachment: Some(superseded.anchor),
+                    error: Self::failure(ErrorCode::Busy, "superseded by window viewport"),
+                },
+            );
+        }
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
-        let snapshot = target.snapshot()?;
-        ensure!(
-            snapshot.visible && !snapshot.minimized,
-            "source window is not visible"
-        );
-        let initial_fixed = native::monitor_dpi(target)
-            .ok()
-            .and_then(|dpi| crate::window_frame::read(target, &snapshot, dpi))
-            .is_some_and(|frame| !frame.can_resize);
+        let initial_fixed = match target.snapshot() {
+            Ok(snapshot) => {
+                ensure!(
+                    snapshot.visible && !snapshot.minimized,
+                    "source window is not visible"
+                );
+                Some(
+                    native::monitor_dpi(target)
+                        .ok()
+                        .and_then(|dpi| crate::window_frame::read(target, &snapshot, dpi))
+                        .is_some_and(|frame| !frame.can_resize),
+                )
+            }
+            // A concurrent WinEvent can invalidate the snapshot between layout
+            // and viewport commands. Admit into Stage::Admission so bounded
+            // observation retry settles it without rejecting the resize.
+            Err(anyremote_windows_control::Error::StateChanged) => None,
+            Err(error) => return Err(error.into()),
+        };
         self.advance_input_scene("window viewport started");
         self.viewport.retry = None;
         self.viewport.requested_workspace = workspace;
@@ -432,16 +462,34 @@ impl Runtime {
                 // releasing input or changing either window's placement.
                 self.require_observed()?;
                 self.require_selected(request.connection, request.attachment)?;
+                let initial_fixed = if let Some(fixed) = request.initial_fixed {
+                    fixed
+                } else {
+                    let active = self.active.as_ref().context("attachment retired")?;
+                    let target = &active.view.window()?.target;
+                    let snapshot = target.snapshot()?;
+                    ensure!(
+                        snapshot.visible && !snapshot.minimized,
+                        "source window is not visible"
+                    );
+                    native::monitor_dpi(target)
+                        .ok()
+                        .and_then(|dpi| crate::window_frame::read(target, &snapshot, dpi))
+                        .is_some_and(|frame| !frame.can_resize)
+                };
                 ensure!(
                     self.authority.check_placement_cleanup()?,
                     "the original Windows placement grant is unavailable"
                 );
                 self.release_view();
-                self.viewport
+                let current = self
+                    .viewport
                     .request
                     .as_mut()
-                    .context("viewport retired during admission")?
-                    .stage = Stage::Cleanup;
+                    .context("viewport retired during admission")?;
+                current.initial_fixed = Some(initial_fixed);
+                current.stage = Stage::Cleanup;
+                let request = *current;
                 self.configure_viewport_display(request)
             }
             Stage::Cleanup => self.configure_viewport_display(request),
@@ -672,21 +720,22 @@ impl Runtime {
                 &snapshot,
                 crate::window_frame::read(&source.target, &snapshot, monitor_dpi),
                 size,
-                request.initial_fixed,
+                request.initial_fixed.unwrap_or(false),
             )
         {
             let plan = if let Some(monitor) = twin_monitor {
                 let [left, top, right, bottom] = monitor.work;
+                let work = anyremote_windows_control::Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
                 native::ResizePlan::fit_to(
                     &snapshot,
                     size,
                     area,
-                    anyremote_windows_control::Rect {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                    },
+                    native::fit_for_invisible_frame(&snapshot, work),
                 )?
             } else {
                 native::ResizePlan::new(&snapshot, size, area)?

@@ -5,8 +5,12 @@
 use anyhow::{Context, Result, ensure};
 use anyremote_windows_control::{DisplaySnapshot, Rect, TrackedWindow, WindowId, WindowSnapshot};
 use windows::Win32::{
-    Graphics::Gdi::{
-        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    Foundation::RECT,
+    Graphics::{
+        Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+        },
     },
     UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos},
 };
@@ -92,6 +96,67 @@ impl WorkArea {
             "monitor work area changed before placement"
         );
         Ok(())
+    }
+}
+
+/// Expand `fit` by a visible window's invisible DWM resize-border insets so
+/// snapped full-height/edge windows keep their visible frame and client area
+/// inside `fit` without clipping 6-8px of client extent.
+pub(crate) fn fit_for_invisible_frame(before: &WindowSnapshot, fit: Rect) -> Rect {
+    if !before.visible || before.minimized || before.maximized {
+        return fit;
+    }
+    let mut bounds = RECT::default();
+    // SAFETY: local output RECT; DWMWA_EXTENDED_FRAME_BOUNDS is a read-only
+    // query of the visible frame for this tracked HWND in physical pixels.
+    if unsafe {
+        DwmGetWindowAttribute(
+            before.hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut bounds).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_err()
+    {
+        return fit;
+    }
+    expand_fit_with_extended_frame(before.window, before.client, bounds.into(), fit)
+}
+
+fn expand_fit_with_extended_frame(window: Rect, client: Rect, extended: Rect, fit: Rect) -> Rect {
+    if extended.width() == 0
+        || extended.height() == 0
+        || extended.left < window.left
+        || extended.top < window.top
+        || extended.right > window.right
+        || extended.bottom > window.bottom
+        || client.left < window.left
+        || client.top < window.top
+        || client.right > window.right
+        || client.bottom > window.bottom
+    {
+        return fit;
+    }
+    // Bound each overhang by the corresponding non-client inset so the client
+    // rectangle is always guaranteed to remain inside `fit`.
+    let inv_left = (extended.left - window.left)
+        .min(client.left - window.left)
+        .max(0);
+    let inv_top = (extended.top - window.top)
+        .min(client.top - window.top)
+        .max(0);
+    let inv_right = (window.right - extended.right)
+        .min(window.right - client.right)
+        .max(0);
+    let inv_bottom = (window.bottom - extended.bottom)
+        .min(window.bottom - client.bottom)
+        .max(0);
+    Rect {
+        left: fit.left.saturating_sub(inv_left),
+        top: fit.top.saturating_sub(inv_top),
+        right: fit.right.saturating_add(inv_right),
+        bottom: fit.bottom.saturating_add(inv_bottom),
     }
 }
 

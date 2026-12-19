@@ -939,6 +939,11 @@ impl Client {
             self.viewport.queue(local);
             return Ok(());
         }
+        if id == 0 && (self.views.layout.pending() || self.view.modes.in_flight()) {
+            self.view.parked_presentation = self.viewport.defer(local);
+            self.refresh_mapping_title()?;
+            return Ok(());
+        }
         let now = Instant::now();
         if !self.viewport.blocked() {
             self.cancel_pointer_gesture();
@@ -1038,9 +1043,40 @@ impl Client {
             }
             self.emit(json!({"event":"viewport_applied","attachment":attachment,"size":size,"requested_size":request.viewport.size,"requested_dpi":request.viewport.dpi,"window_dpi":window_dpi,"monitor_dpi":monitor_dpi,"mode":mode,"min_mapping_id":min_mapping_id}))?;
         } else {
-            self.viewport.rejected();
-            self.view.parked_presentation = viewport_state::Presentation::Wait;
-            self.refresh_mapping_title()?;
+            if self.observer.is_some() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Mapped viewport {} rejected ({}x{} @ {} DPI): {event:?}",
+                    request.target.attachment,
+                    request.viewport.size[0],
+                    request.viewport.size[1],
+                    request.viewport.dpi,
+                );
+            }
+            let transient = matches!(
+                event,
+                ServerEvent::Error { error, .. }
+                    if matches!(
+                        error.code,
+                        anyremote_session::ErrorCode::Busy
+                            | anyremote_session::ErrorCode::StaleGeometry
+                            | anyremote_session::ErrorCode::CleanupPending
+                    )
+            );
+            if self.observer.is_some()
+                && follow.is_none()
+                && transient
+                && self
+                    .viewport
+                    .schedule_retry(request.viewport, Instant::now())
+            {
+                self.view.parked_presentation = viewport_state::Presentation::Wait;
+                self.refresh_mapping_title()?;
+            } else {
+                self.viewport.rejected();
+                self.view.parked_presentation = viewport_state::Presentation::Wait;
+                self.refresh_mapping_title()?;
+            }
         }
         if let Some(latest) = follow
             && !self.view.modes.blocks_input()
@@ -1049,6 +1085,31 @@ impl Client {
         }
         // A fresh picture can arrive on the media channel before the control ACK.
         self.resume_viewport()
+    }
+
+    fn flush_viewport(&mut self) -> Result<()> {
+        if self.observer.is_none()
+            || self.restoration.is_some()
+            || self.views.layout.pending()
+            || self.view.modes.in_flight()
+            || self.view.modes.blocks_input()
+            || self.viewport.pending.is_some()
+        {
+            return Ok(());
+        }
+        let Some(target) = self.viewport_target() else {
+            return Ok(());
+        };
+        let Some(queued) = self.viewport.take_ready(Instant::now()) else {
+            return Ok(());
+        };
+        let local = self
+            .view
+            .viewer
+            .local_viewport(target.attachment)
+            .unwrap_or(queued);
+        self.set_viewport(0, local)
+            .inspect_err(|error| self.view.picture.fail(&error.to_string()))
     }
 
     fn resume_viewport(&mut self) -> Result<()> {
@@ -1896,6 +1957,14 @@ impl Client {
                         && self.core.attachment.is_some()
                         && !self.core.switching.busy()
                     {
+                        if self.observer.is_some()
+                            && self.viewport.failed()
+                            && self.restoration.is_none()
+                            && !self.view.modes.blocks_input()
+                            && let Some(target) = self.viewport_target()
+                        {
+                            self.view.viewer.retry_viewport(target.attachment);
+                        }
                         self.activate(0)?;
                     }
                 } else {
@@ -2349,6 +2418,7 @@ impl ViewerPump {
         }
         client.flush_view_requests()?;
         client.sync_window_modes()?;
+        client.flush_viewport()?;
         client.apply_effects()?;
         let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
             .then_some(client.core.attachment.as_ref())
@@ -2395,7 +2465,7 @@ impl ViewerPump {
             // after this pump drained native input. The host cannot accept
             // another Attach while negotiating that viewport.
             let viewport_pending =
-                viewer::has_pending_events() || client.viewport.pending.is_some();
+                viewer::has_pending_events() || client.viewport.has_pending_work();
             client
                 .views
                 .resume
@@ -2418,6 +2488,7 @@ impl ViewerPump {
         client.apply_effects()?;
         let deadline = [
             client.core.deadline(),
+            client.viewport.deadline(),
             client.microphone.deadline(),
             client.view.video.deadline(),
             client.core.input.deadline(),

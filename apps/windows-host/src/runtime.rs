@@ -2585,7 +2585,8 @@ fn control_error_attachment(command: &Command) -> Option<u64> {
         Command::SelectView { attachment }
         | Command::WindowHitTest { attachment, .. }
         | Command::StartAppAudio { attachment, .. }
-        | Command::SetWindowMode { attachment, .. } => Some(*attachment),
+        | Command::SetWindowMode { attachment, .. }
+        | Command::SetWindowViewport { attachment, .. } => Some(*attachment),
         _ => None,
     }
 }
@@ -2593,6 +2594,9 @@ fn control_error_attachment(command: &Command) -> Option<u64> {
 fn control_error_code(error: &anyhow::Error) -> ErrorCode {
     if error.is::<parallel_views::CleanupPending>() {
         return ErrorCode::CleanupPending;
+    }
+    if error.is::<viewport::ViewportBusy>() {
+        return ErrorCode::Busy;
     }
     use anyremote_windows_control::Error;
     match error.downcast_ref::<Error>() {

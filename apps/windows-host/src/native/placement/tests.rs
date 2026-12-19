@@ -65,6 +65,29 @@ fn empty_work_areas_and_nonpositive_extents_are_rejected() {
 }
 
 #[test]
+fn invisible_dwm_resize_border_expands_fit_without_allowing_client_outside_work_area() {
+    let work = rect(0, 0, 3840, 1032);
+    // Win11 File Explorer with 7px invisible DWM resize borders on left/right/bottom.
+    let window = rect(1450, 196, 2389, 837);
+    let client = rect(1458, 196, 2381, 829);
+    let extended = rect(1457, 196, 2382, 830);
+    let expanded = expand_fit_with_extended_frame(window, client, extended, work);
+    assert_eq!(expanded, rect(-7, 0, 3847, 1039));
+    // Snapped 1918x1030 client (1934x1038 outer) fits with zero vertical clamping.
+    let fitted = fit_outer_rect([1450, 196], [1934, 1038], expanded).unwrap();
+    assert_eq!([fitted.width(), fitted.height()], [1934, 1038]);
+    // Visible extended frame and client both stay strictly inside rcWork.
+    assert!(fitted.top >= work.top && fitted.bottom - 7 <= work.bottom);
+    assert!(fitted.left + 8 >= work.left && fitted.right - 8 <= work.right);
+
+    // Invalid extended frame outside outer window falls back unchanged.
+    assert_eq!(
+        expand_fit_with_extended_frame(window, client, rect(1440, 196, 2389, 837), work),
+        work
+    );
+}
+
+#[test]
 fn plans_are_sendable_without_promoting_native_handles_to_authority() {
     fn send<T: Send>() {}
     send::<ResizePlan>();

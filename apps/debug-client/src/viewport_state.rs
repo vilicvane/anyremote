@@ -4,6 +4,9 @@
 use crate::viewport::LocalViewport;
 use anyremote_session::media::VideoHeader;
 use anyremote_session::{ServerEvent, WindowInfo};
+use std::time::{Duration, Instant};
+
+const RETRY_DELAYS_MS: [u64; 6] = [50, 100, 150, 200, 300, 500];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -164,6 +167,10 @@ pub(crate) struct ViewportState {
     /// while the previous image and local frame remain together.
     pub mode_change: Option<ModeViewport>,
     queued: Option<LocalViewport>,
+    deferred: Option<LocalViewport>,
+    retry: Option<(LocalViewport, Instant)>,
+    retry_target: Option<LocalViewport>,
+    retry_attempts: u8,
     floor: Option<FrameFloor>,
     waiting_frame: bool,
     failed: bool,
@@ -188,9 +195,69 @@ impl ViewportState {
     pub fn sent(&mut self, pending: Pending) -> Presentation {
         self.mode_change = None;
         self.pending = Some(pending);
+        self.deferred = None;
+        self.retry = None;
+        if self.retry_target != Some(pending.viewport) {
+            self.retry_target = None;
+            self.retry_attempts = 0;
+        }
         self.waiting_frame = false;
         self.failed = false;
         Presentation::Awaiting(pending)
+    }
+
+    /// Defer a native viewport change while another serialized host layout or
+    /// window-mode operation is in flight so the two never race on the wire.
+    pub fn defer(&mut self, latest: LocalViewport) -> Presentation {
+        self.deferred = Some(latest);
+        self.retry = None;
+        if self.retry_target != Some(latest) {
+            self.retry_target = None;
+            self.retry_attempts = 0;
+        }
+        self.failed = false;
+        Presentation::Wait
+    }
+
+    /// Bounded backoff retry for transient host rejections (such as Busy or
+    /// StaleGeometry when a layout write finishes concurrently with a snap).
+    pub fn schedule_retry(&mut self, local: LocalViewport, now: Instant) -> bool {
+        if self.retry_target != Some(local) {
+            self.retry_target = Some(local);
+            self.retry_attempts = 0;
+        }
+        let Some(&delay_ms) = RETRY_DELAYS_MS.get(self.retry_attempts as usize) else {
+            return false;
+        };
+        self.retry_attempts += 1;
+        self.retry = Some((local, now + Duration::from_millis(delay_ms)));
+        self.failed = false;
+        true
+    }
+
+    pub fn take_ready(&mut self, now: Instant) -> Option<LocalViewport> {
+        if self.pending.is_some() {
+            return None;
+        }
+        if let Some(local) = self.deferred.take() {
+            self.retry = None;
+            return Some(local);
+        }
+        if let Some((local, at)) = self.retry
+            && now >= at
+        {
+            self.retry = None;
+            return Some(local);
+        }
+        None
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.retry.map(|(_, at)| at)
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        self.pending.is_some() || self.deferred.is_some() || self.retry.is_some()
     }
 
     pub fn replied(&mut self, wire: u64) -> Option<(Pending, Option<LocalViewport>)> {
@@ -203,10 +270,15 @@ impl ViewportState {
     pub fn wait_for(&mut self, floor: FrameFloor) -> Presentation {
         self.floor = Some(floor);
         self.waiting_frame = true;
+        self.retry = None;
+        self.retry_target = None;
+        self.retry_attempts = 0;
         Presentation::From(floor)
     }
 
     pub fn rejected(&mut self) {
+        self.deferred = None;
+        self.retry = None;
         self.failed = true;
     }
     pub fn failed(&self) -> bool {
@@ -232,7 +304,11 @@ impl ViewportState {
     }
 
     pub fn blocked(&self) -> bool {
-        self.pending.is_some() || self.waiting_frame || self.failed
+        self.pending.is_some()
+            || self.waiting_frame
+            || self.failed
+            || self.deferred.is_some()
+            || self.retry.is_some()
     }
 
     pub fn presentation_for(
@@ -250,7 +326,7 @@ impl ViewportState {
     }
 
     fn mapped_presentation(&self, restoring: bool) -> Presentation {
-        if restoring || self.failed {
+        if restoring || self.failed || self.deferred.is_some() || self.retry.is_some() {
             Presentation::Wait
         } else if let Some(request) = self.pending {
             Presentation::Awaiting(request)
@@ -665,5 +741,55 @@ mod tests {
         assert!(s.presented(&good));
         assert!(!s.presented(&good));
         assert!(s.permits(Some(&good), true));
+    }
+
+    #[test]
+    fn deferred_and_transient_retries_are_bounded_and_coalesced() {
+        let target = Target {
+            attachment: 10,
+            root: 20,
+        };
+        let first = LocalViewport {
+            size: [1918, 1030],
+            dpi: 96,
+        };
+        let newer = LocalViewport {
+            size: [1920, 1030],
+            dpi: 96,
+        };
+        let mut s = ViewportState::default();
+        let start = Instant::now();
+        s.defer(first);
+        s.defer(newer);
+        assert!(s.blocked());
+        assert!(s.has_pending_work());
+        assert_eq!(s.take_ready(start), Some(newer));
+        assert!(s.take_ready(start).is_none());
+
+        let mut now = start;
+        for attempt in 0..RETRY_DELAYS_MS.len() {
+            assert!(
+                s.schedule_retry(first, now),
+                "attempt {attempt} should schedule"
+            );
+            let due = s.deadline().expect("retry deadline");
+            assert!(s.blocked());
+            assert!(s.take_ready(now).is_none());
+            assert_eq!(s.take_ready(due), Some(first));
+            now = due;
+        }
+        // Exhausting all transient retries returns false so caller marks failed.
+        assert!(!s.schedule_retry(first, now));
+        s.rejected();
+        assert!(s.failed());
+        // A confirmed viewport resets the retry budget for future changes.
+        s.sent(Pending {
+            wire: 7,
+            target,
+            viewport: first,
+        });
+        s.replied(7).unwrap();
+        s.wait_for(FrameFloor { target, mapping: 9 });
+        assert!(s.schedule_retry(first, now));
     }
 }

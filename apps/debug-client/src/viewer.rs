@@ -34,6 +34,8 @@ mod popup;
 #[path = "viewer_selection_press.rs"]
 mod selection_press;
 pub(crate) use selection_press::SelectionPress;
+#[path = "viewer_thumbnail.rs"]
+mod thumbnail;
 #[path = "viewer_ui.rs"]
 mod ui;
 pub use ui::Action;
@@ -185,19 +187,20 @@ fn layout_picture(hwnd: HWND) {
         if let Ok(surface) = GetWindow(hwnd, GW_CHILD)
             && let Ok(client) = client_extent(hwnd)
         {
+            if client.contains(&0) {
+                return;
+            }
             let size = current()
                 .presented
                 .borrow()
                 .as_ref()
                 .map_or(client, |picture| viewport::fit(picture.crop.size, client));
-            let _ = MoveWindow(
-                surface,
-                ((client[0] - size[0]) / 2) as i32,
-                ((client[1] - size[1]) / 2) as i32,
-                size[0] as i32,
-                size[1] as i32,
-                true,
-            );
+            let left = ((client[0] - size[0]) / 2) as i32;
+            let top = ((client[1] - size[1]) / 2) as i32;
+            let _ = MoveWindow(surface, left, top, size[0] as i32, size[1] as i32, true);
+            if current().mapped_only.get() {
+                thumbnail::sync(hwnd, client, size);
+            }
         }
     }
 }
@@ -485,6 +488,9 @@ unsafe extern "system" fn window_proc(
             crate::native_ime::reposition(surface);
         }
     }
+    if thumbnail::handle_message(hwnd, message, lparam) {
+        return LRESULT(0);
+    }
     match message {
         WM_NCCALCSIZE if frame::hidden_caption() => {
             // SAFETY: these are the original arguments supplied by User32.
@@ -617,10 +623,12 @@ unsafe extern "system" fn window_proc(
             }
             return LRESULT(0);
         }
-        WM_NCDESTROY if MODAL_WINDOW.get() == hwnd => {
-            // User32 can destroy a window inside SC_MOVE or SC_SIZE without
-            // first delivering the matching exit message.
-            MODAL_WINDOW.set(HWND::default());
+        WM_NCDESTROY => {
+            if MODAL_WINDOW.get() == hwnd {
+                // User32 can destroy a window inside SC_MOVE or SC_SIZE without
+                // first delivering the matching exit message.
+                MODAL_WINDOW.set(HWND::default());
+            }
         }
         WM_SETFOCUS if current().mapped_only.get() => {
             // SAFETY: the video child is the mapped window's sole content.
@@ -1002,8 +1010,12 @@ impl Viewer {
             }
             old_size
         };
-        if self.state.mapped_only.get() && old_size != Some(crop.size) {
-            layout_picture(self.hwnd);
+        if self.state.mapped_only.get() {
+            if old_size != Some(crop.size) {
+                layout_picture(self.hwnd);
+            } else if old_size.is_none() {
+                thumbnail::invalidate_if_iconic(self.hwnd);
+            }
         }
         popup::update(self.hwnd, self.surface, crop, popup)
     }
