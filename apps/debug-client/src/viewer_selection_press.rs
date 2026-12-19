@@ -151,13 +151,59 @@ impl SelectionPress {
     }
 
     pub fn matches(&self, frame: &VideoHeader, now: Instant) -> bool {
-        now < self.expires
-            && self.frame.attachment == frame.attachment
-            && self.frame.stream_id == frame.stream_id
-            && self.frame.generation == frame.generation
-            && self.frame.size == frame.size
-            && (same_mapping(&self.frame.mapping, &frame.mapping)
-                || (self.waiting_for_layout && translated_selection_scene(&self.frame, frame)))
+        if now >= self.expires
+            || self.frame.attachment != frame.attachment
+            || self.frame.stream_id != frame.stream_id
+            || self.frame.generation != frame.generation
+            || self.frame.size != frame.size
+        {
+            return false;
+        }
+        if same_mapping(&self.frame.mapping, &frame.mapping)
+            || (self.waiting_for_layout && translated_selection_scene(&self.frame, frame))
+        {
+            return true;
+        }
+        // Tolerate unrelated transient surfaces (such as File Explorer hover
+        // tooltips appearing or disappearing as an unfocused window activates)
+        // when the root and clicked target surface keep identical geometry.
+        let (Some((old_root, old_geom, old_surfaces)), Some((new_root, new_geom, new_surfaces))) =
+            (self.frame.mapping.window(), frame.mapping.window())
+        else {
+            return false;
+        };
+        if old_root != new_root
+            || old_geom.layout_revision != new_geom.layout_revision
+            || old_geom.window != new_geom.window
+            || old_geom.client != new_geom.client
+            || old_geom.capture_origin != new_geom.capture_origin
+        {
+            return false;
+        }
+        let Some(target_id) = self.target else {
+            return false;
+        };
+        let Some(old_target) = old_surfaces.iter().find(|s| s.window_id == target_id) else {
+            return false;
+        };
+        let Some(new_target) = new_surfaces.iter().find(|s| s.window_id == target_id) else {
+            return false;
+        };
+        if old_target.enabled != new_target.enabled
+            || old_target.geometry.layout_revision != new_target.geometry.layout_revision
+            || old_target.geometry.window != new_target.geometry.window
+            || old_target.geometry.client != new_target.geometry.client
+            || old_target.geometry.capture_origin != new_target.geometry.capture_origin
+        {
+            return false;
+        }
+        match self.events.first() {
+            Some(Event::Button(point, _, true)) => point
+                .in_frame(&self.frame)
+                .and_then(|pixel| hit_surface(pixel, frame.size, new_surfaces))
+                .is_some_and(|s| s.window_id == target_id),
+            _ => true,
+        }
     }
 
     pub fn observe(&mut self, event: &Event, frame: &VideoHeader, now: Instant) -> bool {
@@ -517,5 +563,38 @@ mod tests {
         changed = later.clone();
         changed.attachment += 1;
         assert!(start().events(&changed, now).is_none());
+    }
+
+    #[test]
+    fn selection_press_survives_transient_tooltip_surface_changes() {
+        let now = Instant::now();
+        let mut with_tooltip = header(7, 11);
+        let mut tooltip = surfaces(&mut with_tooltip)[0].clone();
+        tooltip.window_id = 999;
+        tooltip.geometry.window = [200, 10, 260, 30];
+        tooltip.geometry.client = [200, 10, 260, 30];
+        surfaces(&mut with_tooltip).push(tooltip);
+
+        let without_tooltip = header(9, 12);
+        let p = SurfacePoint {
+            screen: None,
+            route: Some((with_tooltip.attachment, 7)),
+            point: Some([20, 25]),
+            signed: Some([20, 25]),
+            press: 80,
+            contact: 80,
+            ..Default::default()
+        };
+        let mut press = SelectionPress::start(p, Button::Left, true, &with_tooltip, now).unwrap();
+        let up = SurfacePoint {
+            route: Some((without_tooltip.attachment, 9)),
+            ..p
+        };
+        assert!(press.observe(
+            &Event::Button(up, Button::Left, false),
+            &without_tooltip,
+            now
+        ));
+        assert!(press.events(&without_tooltip, now).is_some());
     }
 }

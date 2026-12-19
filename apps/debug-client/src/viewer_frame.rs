@@ -164,7 +164,7 @@ fn adjust_rect(
         AdjustWindowRectExForDpi(rect, style, false, ex, dpi)?;
     }
     if hidden {
-        rect.top = top - 1;
+        rect.top = top;
     }
     Ok(())
 }
@@ -187,7 +187,7 @@ pub(super) unsafe fn nonclient(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let top_inset = if IsZoomed(hwnd).as_bool() {
             (*rect).left - proposed.left
         } else {
-            1
+            0
         };
         (*rect).top = (proposed.top + top_inset).min((*rect).bottom);
     }
@@ -328,8 +328,7 @@ mod tests {
         let mut outer = RECT::default();
         // SAFETY: read the live test HWND into a stack-owned RECT.
         unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
-        assert_eq!(origin.y - outer.top, 1);
-        assert_eq!(hit(60, -1), HTTOP as isize);
+        assert_eq!(origin.y - outer.top, 0);
         assert_eq!(hit(60, 0), HTCLIENT as isize);
         assert_eq!(hit(-1, 60), HTLEFT as isize);
 
@@ -341,7 +340,7 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(client_screen(hwnd), baseline);
-        assert_eq!(hit(60, -1), HTBORDER as isize);
+        assert_eq!(hit(-1, 60), HTBORDER as isize);
         assert!(!viewer.handles_hit(WindowHit::Top));
         assert!(viewer.handles_hit(WindowHit::Caption));
         // SAFETY: inspect the current style of the same test HWND.
@@ -352,7 +351,7 @@ mod tests {
         );
         viewer.update_frame(None).unwrap();
         assert_eq!(client_screen(hwnd), baseline);
-        assert_eq!(hit(60, -1), HTBORDER as isize);
+        assert_eq!(hit(-1, 60), HTBORDER as isize);
         viewer.update_frame(Some(STANDARD)).unwrap();
         // SAFETY: the test still owns both hwnd and outer.
         unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();

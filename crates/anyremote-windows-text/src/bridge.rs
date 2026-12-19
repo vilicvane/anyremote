@@ -70,9 +70,19 @@ pub(crate) fn focused_dispatch_target(root: HWND, pid: u32) -> Option<(HWND, u32
 /// Resolves the UI thread and window inside `root` that actually hosts text
 /// focus (for example Windows 11 Notepad's `RichEditD2DPT` child running on a
 /// dedicated thread distinct from the top-level XAML frame thread).
+///
+/// Never returns an `InputHost.dll` input-site HWND (`InputSiteWindowClass` /
+/// `Windows.UI.Input.InputSite.WindowClass`), because `InputHost.dll` enforces
+/// WndProc integrity with `__fastfail` (`0xc0000409`) if subclassed. When the
+/// focused child shares `root_tid`, always returns `(root, root_tid)`.
 pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (HWND, u32) {
-    if let Some(focused) = focused_dispatch_target(root, pid) {
-        return focused;
+    if let Some((focus_hwnd, focus_tid)) = focused_dispatch_target(root, pid) {
+        if focus_tid == root_tid {
+            return (root, root_tid);
+        }
+        if !crate::uia::is_input_site_hwnd(focus_hwnd) {
+            return (focus_hwnd, focus_tid);
+        }
     }
     // SAFETY: Read-only Win32 child enumeration and thread focus queries.
     unsafe {
@@ -88,7 +98,7 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
             // SAFETY: lparam points to ChildSearch alive for the EnumChildWindows call.
             unsafe {
                 let state = &mut *(lparam.0 as *mut ChildSearch);
-                if !IsWindowVisible(hwnd).as_bool() {
+                if !IsWindowVisible(hwnd).as_bool() || crate::uia::is_input_site_hwnd(hwnd) {
                     return BOOL(1);
                 }
                 let mut child_pid = 0u32;
@@ -103,6 +113,7 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
                     };
                     if GetGUIThreadInfo(child_tid, &mut child_gui).is_ok()
                         && !child_gui.hwndFocus.0.is_null()
+                        && !crate::uia::is_input_site_hwnd(child_gui.hwndFocus)
                         && GetAncestor(child_gui.hwndFocus, GA_ROOT) == state.root
                     {
                         let mut fpid = 0u32;

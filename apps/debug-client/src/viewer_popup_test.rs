@@ -480,7 +480,7 @@ fn restored_window_placement() {
             GetWindowRect(restored.hwnd(), &mut rect).unwrap();
             assert_eq!([rect.left, rect.top, rect.right, rect.bottom], saved.bounds);
             ClientToScreen(restored.hwnd(), &mut origin).ok().unwrap();
-            assert_eq!(origin.y, rect.top + 1);
+            assert_eq!(origin.y, rect.top);
         }
     }
 }

@@ -2112,10 +2112,17 @@ fn attach(
                 }
             };
             event_transferred = true;
+            let subclass_target = if !crate::uia::is_input_site_hwnd(hwnd) {
+                hwnd
+            } else if GetWindowThreadProcessId(root, None) == GetCurrentThreadId() {
+                root
+            } else {
+                anyhow::bail!("refusing to subclass InputHost input-site window");
+            };
             let mut lease = Owner {
                 pid: owner,
                 root,
-                subclassed: hwnd,
+                subclassed: subclass_target,
                 lease: lease_id,
                 marker: wide(marker),
                 marker_value,
@@ -2134,7 +2141,7 @@ fn attach(
                 _count: Count::new(),
             };
             anyhow::ensure!(
-                SetWindowSubclass(hwnd, Some(owner_subclass), SUBCLASS, 0).as_bool(),
+                SetWindowSubclass(subclass_target, Some(owner_subclass), SUBCLASS, 0).as_bool(),
                 "attach IME owner cleanup"
             );
             let handles = [stop.0 as usize, process.0 as usize, gone.0 as usize];

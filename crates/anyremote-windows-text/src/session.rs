@@ -815,9 +815,8 @@ fn run(
             // moving between chrome and RichEditD2DPT shifts focus to another UI
             // thread inside the same top-level window. Cleanly rebind to it.
             if let Ok(snap) = target.snapshot()
-                && let Some((_, focused_tid)) =
-                    crate::bridge::focused_dispatch_target(target.hwnd(), snap.pid)
-                && focused_tid != bridge.dispatch_thread()
+                && crate::bridge::resolve_dispatch_target(target.hwnd(), snap.pid, snap.thread_id).1
+                    != bridge.dispatch_thread()
             {
                 let deadline = Instant::now() + options.deadline;
                 let detach = bridge.detach();
