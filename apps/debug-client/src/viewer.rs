@@ -33,6 +33,8 @@ mod fullscreen;
 mod mode;
 #[path = "viewer_popup.rs"]
 mod popup;
+#[path = "viewer_resize.rs"]
+mod resize;
 #[path = "viewer_selection_press.rs"]
 mod selection_press;
 pub(crate) use selection_press::SelectionPress;
@@ -372,6 +374,16 @@ unsafe extern "system" fn surface_proc(
     }
     match message {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            if current().remote_resize.get().is_some() {
+                if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                    && wparam.0 == usize::from(VK_ESCAPE.0)
+                    // SAFETY: surface is a live child of our owned root HWND.
+                    && let Ok(root) = unsafe { GetParent(hwnd) }
+                {
+                    resize::finish(root, true);
+                }
+                return LRESULT(0);
+            }
             if let Ok(raw) = RawKey::from_win32_message(message, wparam.0 as u16, lparam.0) {
                 enqueue(Event::Key(raw));
             }
@@ -531,6 +543,39 @@ unsafe extern "system" fn window_proc(
                 return hit;
             }
         }
+        WM_NCLBUTTONDOWN
+            if current().mapped_only.get()
+                && !current().desktop.get().is_fullscreen()
+                && resize::is_resize_hit(wparam.0 as u32)
+                && resize::start(hwnd, wparam.0 as u32, point(lparam)) =>
+        {
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE if current().remote_resize.get().is_some() => {
+            resize::on_move(hwnd, point(lparam));
+            return LRESULT(0);
+        }
+        WM_SETCURSOR if current().remote_resize.get().is_some() => {
+            if let Some(r) = current().remote_resize.get() {
+                resize::apply_resize_cursor(r.anchor.edge);
+            }
+            return LRESULT(1);
+        }
+        WM_LBUTTONUP if current().remote_resize.get().is_some() => {
+            resize::finish(hwnd, false);
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN
+            if current().remote_resize.get().is_some() && wparam.0 == usize::from(VK_ESCAPE.0) =>
+        {
+            resize::finish(hwnd, true);
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS
+            if !current().releasing_capture.get() && current().remote_resize.get().is_some() =>
+        {
+            resize::finish(hwnd, false);
+        }
         WM_SYSCOMMAND if wparam.0 & 0xfff0 == UNMAP_COMMAND => {
             enqueue(Event::Unmap);
             return LRESULT(0);
@@ -599,13 +644,19 @@ unsafe extern "system" fn window_proc(
                             current().releasing_capture.set(true);
                             let _ = ReleaseCapture();
                             current().releasing_capture.set(false);
-                            let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
-                            return DefWindowProcW(
-                                hwnd,
-                                WM_NCLBUTTONDOWN,
-                                WPARAM(ht as usize),
-                                LPARAM(packed as i32 as isize),
-                            );
+                            if resize::is_resize_hit(ht) {
+                                if resize::start(hwnd, ht, screen) {
+                                    return LRESULT(0);
+                                }
+                            } else {
+                                let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+                                return DefWindowProcW(
+                                    hwnd,
+                                    WM_NCLBUTTONDOWN,
+                                    WPARAM(ht as usize),
+                                    LPARAM(packed as i32 as isize),
+                                );
+                            }
                         }
                     }
                 }
@@ -668,6 +719,8 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            current().remote_resize.set(None);
+            current().resize_anchor.set(None);
             if MODAL_WINDOW.get() == hwnd {
                 // User32 can destroy a window inside SC_MOVE or SC_SIZE without
                 // first delivering the matching exit message.
@@ -684,6 +737,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_SIZE if current().mapped_only.get() => {
             mode::observe(hwnd);
+            if !current().exact_video_resize.get() && current().remote_resize.get().is_none() {
+                current().resize_anchor.set(None);
+            }
             if wparam.0 != SIZE_MINIMIZED as usize && current().desktop.get().is_fullscreen() {
                 let _ = fullscreen::refit(hwnd, false);
             }
@@ -998,6 +1054,39 @@ impl Viewer {
         self.state.modal_depth.get() != 0
     }
 
+    pub fn in_remote_resize(&self) -> bool {
+        self.state.remote_resize.get().is_some()
+    }
+
+    pub fn has_resize_anchor(&self) -> bool {
+        self.state.resize_anchor.get().is_some()
+    }
+
+    pub fn clear_resize_anchor(&self) {
+        if self.state.remote_resize.get().is_none() {
+            self.state.resize_anchor.set(None);
+        }
+    }
+
+    pub fn remote_resize_target(&self, attachment: u64) -> Option<LocalViewport> {
+        let _scope = self.state.enter();
+        resize::target_viewport(attachment)
+    }
+
+    pub fn in_live_resize(&self) -> bool {
+        self.in_modal_loop() || self.in_remote_resize()
+    }
+
+    pub fn sync_remote_driven_frame(&self, header: &VideoHeader, crop: Crop) {
+        let _scope = self.state.enter();
+        if self.state.mapped_only.get()
+            && !self.state.desktop.get().is_fullscreen()
+            && header.mapping.window().is_some()
+        {
+            resize::sync_container_to_frame(self.hwnd, self.surface, header.attachment, crop.size);
+        }
+    }
+
     pub fn set_remote_cursor(&self, shape: &anyremote_session::CursorShape) {
         let _scope = self.state.enter();
         let next = cursor::from_shape(shape);
@@ -1181,6 +1270,8 @@ impl Viewer {
             ]
         };
         self.state.mapped_view.set(mapping);
+        self.state.remote_resize.set(None);
+        self.state.resize_anchor.set(None);
         self.state.presented.take();
         self.state.exact_video_resize.set(true);
         let result = (|| -> Result<()> {
@@ -1225,9 +1316,18 @@ impl Viewer {
             .get()
             .filter(|v| v.attachment == attachment)
         {
-            view.last_viewport = None;
-            self.state.mapped_view.set(Some(view));
-            viewport_changed(self.hwnd);
+            if let Some(target) = resize::target_viewport(attachment) {
+                view.last_viewport = Some(target);
+                self.state.mapped_view.set(Some(view));
+                enqueue(Event::Viewport {
+                    attachment,
+                    current: target,
+                });
+            } else {
+                view.last_viewport = None;
+                self.state.mapped_view.set(Some(view));
+                viewport_changed(self.hwnd);
+            }
         }
     }
 
@@ -1258,7 +1358,11 @@ impl Viewer {
         actual: [u32; 2],
     ) -> Result<()> {
         let _scope = self.state.enter();
-        if actual == current || actual.contains(&0) || self.state.modal_depth.get() != 0 {
+        if actual == current
+            || actual.contains(&0)
+            || self.state.modal_depth.get() != 0
+            || self.state.remote_resize.get().is_some()
+        {
             return Ok(());
         }
         // SAFETY: the current monitor and native frame belong to our own HWND.
@@ -1418,6 +1522,8 @@ impl Viewer {
         self.state.left_press.set(None);
         self.state.contact.set(0);
         self.state.frame_gesture.set(None);
+        self.state.remote_resize.set(None);
+        self.state.resize_anchor.set(None);
         self.state.mapped_view.set(None);
         self.state.presented.take();
         // SAFETY: the viewer owns its top-level window on this GUI thread.
@@ -1425,7 +1531,8 @@ impl Viewer {
             if self.state.modal_depth.get() != 0 {
                 let _ = PostMessageW(Some(self.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
             }
-            if GetCapture() == self.surface {
+            let capture = GetCapture();
+            if capture == self.surface || capture == self.hwnd {
                 let _ = ReleaseCapture();
             }
             let _ = ShowWindow(self.hwnd, SW_HIDE);

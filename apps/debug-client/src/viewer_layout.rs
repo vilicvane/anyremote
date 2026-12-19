@@ -74,6 +74,7 @@ impl Viewer {
 
     pub(crate) fn layout_busy(&self, unsent_selection_press: bool) -> bool {
         self.state.modal_depth.get() != 0
+            || self.state.remote_resize.get().is_some()
             || (!unsent_selection_press && self.state.contact.get() != 0)
     }
 

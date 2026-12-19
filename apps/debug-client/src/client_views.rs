@@ -873,6 +873,11 @@ impl Client {
                     self.views.focus_request = Some(id);
                 }
             }
+            viewer::Event::Viewport { attachment, .. }
+                if id == attachment && view.viewer.in_remote_resize() && !selecting =>
+            {
+                self.views.focus_request = Some(id);
+            }
             viewer::Event::Focus(true) if view.viewer.has_input_focus() => {
                 self.views.focus_request = Some(id)
             }

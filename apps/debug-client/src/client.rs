@@ -367,7 +367,12 @@ impl Client {
                             if let Some(layout) = self.view.layout.filter(|layout| {
                                 layout.matches(
                                     target,
-                                    self.view.viewer.local_viewport(target.attachment),
+                                    self.view
+                                        .viewer
+                                        .remote_resize_target(target.attachment)
+                                        .or_else(|| {
+                                            self.view.viewer.local_viewport(target.attachment)
+                                        }),
                                     &window,
                                     self.view.video.header(),
                                 )
@@ -1013,7 +1018,10 @@ impl Client {
                 let size = crate::viewport::scale(*size, request.viewport.dpi, *monitor_dpi);
                 if let Some(change) = &mut self.viewport.mode_change {
                     change.native_size = Some(size);
-                } else if !self.view.modes.blocks_input() {
+                } else if !self.view.modes.blocks_input()
+                    && !self.view.viewer.in_remote_resize()
+                    && !self.view.viewer.has_resize_anchor()
+                {
                     self.view
                         .viewer
                         .accept_native_size(*attachment, request.viewport, size)?;
@@ -1107,11 +1115,18 @@ impl Client {
             return Ok(());
         };
         if let Some(queued) = self.viewport.take_ready(Instant::now()) {
-            let local = self
-                .view
-                .viewer
-                .local_viewport(target.attachment)
-                .unwrap_or(queued);
+            let local =
+                if self.view.viewer.in_remote_resize() || self.view.viewer.has_resize_anchor() {
+                    self.view
+                        .viewer
+                        .remote_resize_target(target.attachment)
+                        .unwrap_or(queued)
+                } else {
+                    self.view
+                        .viewer
+                        .local_viewport(target.attachment)
+                        .unwrap_or(queued)
+                };
             return self
                 .set_viewport(0, local)
                 .inspect_err(|error| self.view.picture.fail(&error.to_string()));
@@ -1122,6 +1137,8 @@ impl Client {
         if !self.viewport.has_pending_work()
             && !self.viewport.failed()
             && !self.view.viewer.fixed_source_size()
+            && !self.view.viewer.in_remote_resize()
+            && !self.view.viewer.has_resize_anchor()
             && let Some(live) = self.view.viewer.local_viewport(target.attachment)
             && self.view.layout.is_some_and(|confirmed| {
                 confirmed.floor.target == target && confirmed.local != live
@@ -1140,6 +1157,17 @@ impl Client {
         };
         if !self.viewport.presented(header) {
             return Ok(());
+        }
+        if !self.view.viewer.in_remote_resize() {
+            if self.view.viewer.has_resize_anchor() {
+                self.view.viewer.clear_resize_anchor();
+            }
+            if let Some(layout) = &mut self.view.layout
+                && layout.floor.target.attachment == header.attachment
+                && let Some(live) = self.view.viewer.local_viewport(header.attachment)
+            {
+                layout.local = live;
+            }
         }
         if self.view.picture.presented(header) && self.defer_window_focus {
             if crate::uac_view::take_recent_uac_foreground_handoff() {
@@ -2455,7 +2483,7 @@ impl ViewerPump {
         let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
             .then_some(client.core.attachment.as_ref())
             .flatten();
-        let live_modal_resize = client.view.viewer.in_modal_loop()
+        let live_modal_resize = client.view.viewer.in_live_resize()
             && client.restoration.is_none()
             && client.viewport.mode_change.is_none();
         let presentation = if client.observer.is_some() && !live_modal_resize {

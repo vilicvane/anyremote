@@ -23,6 +23,7 @@ pub(crate) struct Presenters {
 impl Presenters {
     pub fn present(&mut self, viewer: &Viewer, header: &VideoHeader, image: &Image) -> Result<()> {
         let root = viewer.source_crop(header);
+        viewer.sync_remote_driven_frame(header, root);
         let popup = viewer.popup_window(header, root)?;
         if let Some((hwnd, layout)) = &popup {
             Presenter::draw(&mut self.popup, *hwnd, image, layout.crop)?;

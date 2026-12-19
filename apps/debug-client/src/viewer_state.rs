@@ -34,6 +34,8 @@ pub(crate) struct NativeState {
     pub(super) exact_video_resize: Cell<bool>,
     pub(super) surface_empty: Cell<bool>,
     pub(super) modal_depth: Cell<u32>,
+    pub(super) remote_resize: Cell<Option<super::resize::RemoteResize>>,
+    pub(super) resize_anchor: Cell<Option<super::resize::ResizeAnchor>>,
     pub(super) chorded_press: Cell<bool>,
     pub(super) next_press: Cell<u64>,
     pub(super) contact: Cell<u64>,

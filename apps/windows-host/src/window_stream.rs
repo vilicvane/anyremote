@@ -12,6 +12,75 @@ use anyremote_session::{
 };
 use anyremote_windows_control::{ClientPoint, TrackedWindow, WindowSnapshot};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmGetWindowAttribute, DwmSetWindowAttribute,
+    },
+    UI::WindowsAndMessaging::IsWindow,
+};
+
+/// Temporarily disables Windows 11 rounded corners on a captured remote window
+/// so WGC fills all four corners with real pixels (eliminating black corner
+/// triangles when the local viewer is snapped/square via FancyZones and H.264
+/// 4:2:0 dark corner bleed when rounded by local DWM). Restores on Drop.
+struct CornerSquareGuard {
+    hwnd: HWND,
+    previous: DWM_WINDOW_CORNER_PREFERENCE,
+    applied: bool,
+}
+
+impl CornerSquareGuard {
+    fn acquire(hwnd: HWND) -> Self {
+        let mut previous = DWM_WINDOW_CORNER_PREFERENCE(0);
+        // SAFETY: read/write scalar DWM corner preference on a live HWND.
+        let applied = unsafe {
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&mut previous as *mut DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            if previous == DWMWCP_DONOTROUND {
+                false
+            } else {
+                let square = DWMWCP_DONOTROUND;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&square as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                    size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                )
+                .is_ok()
+            }
+        };
+        Self {
+            hwnd,
+            previous,
+            applied,
+        }
+    }
+}
+
+impl Drop for CornerSquareGuard {
+    fn drop(&mut self) {
+        if !self.applied {
+            return;
+        }
+        // SAFETY: restore original scalar corner preference if HWND is still live.
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&self.previous as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                    size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
+            }
+        }
+    }
+}
 
 const MAP_HISTORY: usize = 64;
 
@@ -79,6 +148,7 @@ pub(crate) struct WindowStream {
     mappings: VecDeque<Mapping>,
     media: Rc<RefCell<MediaProcess>>,
     diagnostics: bool,
+    _corner_guard: CornerSquareGuard,
 }
 
 impl Drop for WindowStream {
@@ -113,6 +183,7 @@ impl WindowStream {
                     .collect(),
             },
         };
+        let corner_guard = CornerSquareGuard::acquire(root.hwnd());
         media.borrow_mut().set_scene(Some(scene.clone()))?;
         Ok(Self {
             identity,
@@ -123,6 +194,7 @@ impl WindowStream {
             mappings: VecDeque::new(),
             media,
             diagnostics,
+            _corner_guard: corner_guard,
         })
     }
 
