@@ -9,7 +9,11 @@ use events::Events;
 pub(crate) use events::Wait;
 pub(crate) use media::nal_types;
 use media::{Runtime, bytes, input_sample, media_type, output_sample, set, stream_ids};
-use std::{rc::Rc, sync::Arc};
+use std::{
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex, Weak},
+};
 use windows::{
     Win32::{
         Graphics::Direct3D11::ID3D11Texture2D,
@@ -95,13 +99,74 @@ fn validate_limits(
     Ok(())
 }
 
+/// Shares a single `IMFDXGIDeviceManager` across all Media Foundation transforms
+/// bound to the same `ID3D11Device` so internal MFT worker threads serialize
+/// `ID3D11VideoContext` access via the same native `LockDevice` critical section.
+struct SharedDxgiManager {
+    device_key: usize,
+    manager: IMFDXGIDeviceManager,
+    _device: Arc<Device>,
+}
+
+// SAFETY: `IMFDXGIDeviceManager` is Media Foundation's thread-safe cross-apartment
+// D3D11 synchronization manager (`LockDevice` / `OpenDeviceHandle`).
+unsafe impl Send for SharedDxgiManager {}
+unsafe impl Sync for SharedDxgiManager {}
+
+static DXGI_MANAGERS: Mutex<Option<HashMap<usize, Weak<SharedDxgiManager>>>> = Mutex::new(None);
+
+impl SharedDxgiManager {
+    fn acquire(device: Arc<Device>) -> Result<Arc<Self>> {
+        let device_key = device.raw().as_raw() as usize;
+        let mut guard = DXGI_MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = guard.get_or_insert_with(HashMap::new);
+        if let Some(existing) = registry.get(&device_key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+
+        // SAFETY: `device.raw()` is a live D3D11 device retained in `_device`.
+        let manager = unsafe {
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)
+                .context("create codec DXGI manager")?;
+            let manager = manager.context("missing DXGI device manager")?;
+            manager
+                .ResetDevice(device.raw(), token)
+                .context("associate codec D3D11 device")?;
+            manager
+        };
+
+        let shared = Arc::new(Self {
+            device_key,
+            manager,
+            _device: device,
+        });
+        registry.insert(device_key, Arc::downgrade(&shared));
+        Ok(shared)
+    }
+}
+
+impl Drop for SharedDxgiManager {
+    fn drop(&mut self) {
+        let mut guard = DXGI_MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(registry) = guard.as_mut()
+            && registry
+                .get(&self.device_key)
+                .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            registry.remove(&self.device_key);
+        }
+    }
+}
+
 // COM fields precede Runtime. Drop closes callback access before shutdown; field
 // destruction then releases every transform/manager reference before MFShutdown.
 struct Core {
     transform: IMFTransform,
     activation: Option<IMFActivate>,
     events: Option<Events>,
-    manager: Option<IMFDXGIDeviceManager>,
+    manager: Option<Arc<SharedDxgiManager>>,
     device: Option<Arc<Device>>,
     input: u32,
     output: u32,
@@ -133,25 +198,24 @@ impl Core {
             }
         }
         if let Some(device) = device {
-            // SAFETY: The manager and its D3D device remain retained by this core.
+            // SAFETY: The shared manager and its D3D device remain retained by this core.
             unsafe {
                 ensure!(
                     attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
                     Failure::Protocol("codec does not support D3D11 surfaces")
                 );
-                let mut token = 0;
-                let mut manager = None;
-                MFCreateDXGIDeviceManager(&mut token, &mut manager)
-                    .context("create codec DXGI manager")?;
-                let manager = manager.context("missing DXGI device manager")?;
-                manager
-                    .ResetDevice(device.raw(), token)
-                    .context("associate codec D3D11 device")?;
-                self.transform
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-                    .context("set transform D3D manager")?;
-                self.manager = Some(manager);
             }
+            let shared = SharedDxgiManager::acquire(device.clone())?;
+            // SAFETY: `shared.manager` outlives this transform via `self.manager`.
+            unsafe {
+                self.transform
+                    .ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        shared.manager.as_raw() as usize,
+                    )
+                    .context("set transform D3D manager")?;
+            }
+            self.manager = Some(shared);
             self.device = Some(device);
         }
         (self.input, self.output) =
@@ -247,7 +311,7 @@ impl Encoder {
         if selection == Selection::Hardware {
             let mut failures = Vec::new();
             let mut last_error = None;
-            for activation in media::activations()? {
+            for activation in media::activations(device.as_ref())? {
                 // SAFETY: Activation occurs inside this owner's initialized MTA.
                 let transform = unsafe { activation.ActivateObject::<IMFTransform>() };
                 let result =
@@ -473,12 +537,33 @@ impl Encoder {
         self.core
             .input(&sample, wait)
             .context("H.264 encoder input/event")?;
-        let output = output_sample(
-            &self.core.transform,
-            self.core.output,
-            self.config.max_sample_bytes,
-        )?
-        .context(Failure::Protocol("encoder produced no frame for its input"))?;
+        let mut output = None;
+        for _ in 0..4 {
+            wait.check()?;
+            match output_sample(
+                &self.core.transform,
+                self.core.output,
+                self.config.max_sample_bytes,
+            ) {
+                Ok(sample) => {
+                    output = sample;
+                    break;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|e| e.code() == MF_E_TRANSFORM_STREAM_CHANGE) =>
+                {
+                    select_h264(&self.core.transform, self.core.output)?;
+                    if let Some(events) = &mut self.core.events {
+                        events.output(wait)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let output =
+            output.context(Failure::Protocol("encoder produced no frame for its input"))?;
         // SAFETY: Sample timestamp is a copied scalar; exact identity is required.
         let output_time = unsafe { output.GetSampleTime()? };
         ensure!(
@@ -890,6 +975,21 @@ fn select_nv12(transform: &IMFTransform, id: u32, size: [u32; 2]) -> Result<()> 
         }
     }
     bail!(Failure::Protocol("decoder offers no NV12 output"))
+}
+
+fn select_h264(transform: &IMFTransform, id: u32) -> Result<()> {
+    for index in 0..64 {
+        // SAFETY: Read-only enumeration of a live transform's available H.264 output type.
+        let media_type = unsafe { transform.GetOutputAvailableType(id, index)? };
+        // SAFETY: Scalar GUID query and synchronous output type selection.
+        unsafe {
+            if media_type.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264 {
+                transform.SetOutputType(id, &media_type, 0)?;
+                return Ok(());
+            }
+        }
+    }
+    bail!(Failure::Protocol("encoder offers no H.264 output"))
 }
 
 #[cfg(test)]

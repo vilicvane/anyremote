@@ -272,3 +272,61 @@ fn pending_input_release_preserves_cancellation_deadline_and_original_hresult() 
         drop(retained);
     }
 }
+
+#[test]
+fn d3d11_decoders_on_same_device_share_one_dxgi_manager_and_release_on_drop() {
+    use anyremote_windows_graphics::DevicePolicy;
+
+    let _runtime = Runtime::new().unwrap();
+    let dev1 = Device::new(DevicePolicy::Warp).unwrap();
+    let dev2 = Device::new(DevicePolicy::Warp).unwrap();
+
+    let m1a = SharedDxgiManager::acquire(dev1.clone()).unwrap();
+    let m1b = SharedDxgiManager::acquire(dev1.clone()).unwrap();
+    let m2 = SharedDxgiManager::acquire(dev2.clone()).unwrap();
+
+    assert!(Arc::ptr_eq(&m1a, &m1b));
+    assert_eq!(m1a.manager.as_raw(), m1b.manager.as_raw());
+    assert!(!Arc::ptr_eq(&m1a, &m2));
+    assert_ne!(m1a.manager.as_raw(), m2.manager.as_raw());
+
+    let key1 = dev1.raw().as_raw() as usize;
+    let key2 = dev2.raw().as_raw() as usize;
+    drop((m1a, m1b));
+    {
+        let guard = DXGI_MANAGERS.lock().unwrap();
+        let map = guard.as_ref().unwrap();
+        assert!(!map.contains_key(&key1));
+        assert!(map.contains_key(&key2));
+    }
+    drop(m2);
+    {
+        let guard = DXGI_MANAGERS.lock().unwrap();
+        let map = guard.as_ref().unwrap();
+        assert!(!map.contains_key(&key2));
+    }
+
+    if let Ok(hw) = Device::new(DevicePolicy::Hardware) {
+        let d1 = Decoder::new(
+            [64, 64],
+            [30, 1],
+            DecodeSelection::D3d11,
+            Some(hw.clone()),
+            1024 * 1024,
+            1024 * 1024,
+        );
+        let d2 = Decoder::new(
+            [128, 64],
+            [30, 1],
+            DecodeSelection::D3d11,
+            Some(hw.clone()),
+            1024 * 1024,
+            1024 * 1024,
+        );
+        if let (Ok(d1), Ok(d2)) = (d1, d2) {
+            let mgr1 = d1.core.manager.as_ref().unwrap();
+            let mgr2 = d2.core.manager.as_ref().unwrap();
+            assert!(Arc::ptr_eq(mgr1, mgr2));
+        }
+    }
+}

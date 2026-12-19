@@ -47,6 +47,7 @@ pub enum Incoming {
         id: u64,
         connection_id: u64,
         action: crate::core::ViewAction,
+        background_restore: bool,
     },
     Exchange {
         id: u64,

@@ -357,6 +357,7 @@ struct Observation {
     launch: launch::Observation,
     presentation: presentation::Observation,
     enabled_tray_icons: std::collections::BTreeSet<String>,
+    desktop_saved_windows: Vec<u64>,
     last_source: Option<EmbeddedDirectory>,
 }
 
@@ -442,6 +443,7 @@ impl Observer {
             observed.microphone.clear();
             observed.launch.clear();
             observed.enabled_tray_icons.clear();
+            observed.desktop_saved_windows.clear();
             observed.last_source = None;
             observed.presentation.invalidate("远端连接已断开。");
             observed.reads.clear();
@@ -488,6 +490,7 @@ impl Observer {
                     observed.reads.clear();
                     observed.launcher_icon_cache.clear();
                     observed.presented_attachments.clear();
+                    observed.desktop_saved_windows.clear();
                 }
                 if let Some(pending) = observed.pending.take_if(|p| {
                     connection_changed
@@ -499,6 +502,7 @@ impl Observer {
                 if connection_changed {
                     observed.launch.clear();
                     observed.enabled_tray_icons.clear();
+                    observed.desktop_saved_windows.clear();
                 }
                 if let Some(icons) = &source.tray_icons {
                     observed
@@ -1112,6 +1116,12 @@ impl RemoteSession {
             (desktop, existing)
         };
         if in_desktop {
+            self.observer
+                .observed
+                .lock()
+                .unwrap()
+                .desktop_saved_windows
+                .retain(|&w| w != window);
             return self
                 .mapping_step(session, Some(grant), |c, id| {
                     c.select(id, session.1, EmbeddedIntent::Open(window))
@@ -1194,6 +1204,111 @@ impl RemoteSession {
         Ok(None)
     }
 
+    pub(crate) async fn restore_after_desktop_close(&self) -> Result<Option<PresentedView>, String> {
+        let operation = self
+            .mapping_operation
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "正在处理另一个窗口操作。")?;
+        let next = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            let Some((session, connection)) = observed.connection.filter(|_| observed.allowed) else {
+                observed.desktop_saved_windows.clear();
+                return Ok(None);
+            };
+            let in_desktop = observed
+                .attachments
+                .iter()
+                .any(|a| a.connection_id == connection && a.target.window_id().is_none());
+            if in_desktop {
+                return Ok(None);
+            }
+            let live_windows: std::collections::BTreeSet<u64> = observed
+                .last_source
+                .as_ref()
+                .map(|src| {
+                    src.windows
+                        .iter()
+                        .filter(|w| {
+                            w.role == WindowRole::Independent && (w.visible || w.minimized)
+                        })
+                        .map(|w| w.window_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            observed
+                .desktop_saved_windows
+                .retain(|w| live_windows.contains(w));
+            if observed.desktop_saved_windows.is_empty() {
+                None
+            } else {
+                let primary = observed.desktop_saved_windows.remove(0);
+                Some(((session, connection), primary))
+            }
+        };
+        let Some((session, primary)) = next else {
+            return Ok(None);
+        };
+        self.open_target(operation, session, Target::Window(primary), None)
+            .await
+            .map(Some)
+    }
+
+    pub(crate) async fn restore_parked_after_desktop(&self) {
+        let Ok(_operation) = self.mapping_operation.try_lock() else {
+            return;
+        };
+        let plan = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            if observed.desktop_saved_windows.is_empty() {
+                return;
+            }
+            let Some((session, connection)) = observed.connection.filter(|_| observed.allowed) else {
+                observed.desktop_saved_windows.clear();
+                return;
+            };
+            let in_desktop = observed
+                .attachments
+                .iter()
+                .any(|a| a.connection_id == connection && a.target.window_id().is_none());
+            if in_desktop {
+                return;
+            }
+            let already_mapped: std::collections::BTreeSet<u64> = observed
+                .attachments
+                .iter()
+                .filter(|a| a.connection_id == connection)
+                .filter_map(|a| a.target.window_id())
+                .collect();
+            let live_windows: std::collections::BTreeSet<u64> = observed
+                .last_source
+                .as_ref()
+                .map(|src| {
+                    src.windows
+                        .iter()
+                        .filter(|w| {
+                            w.role == WindowRole::Independent && (w.visible || w.minimized)
+                        })
+                        .map(|w| w.window_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let remaining: Vec<u64> = std::mem::take(&mut observed.desktop_saved_windows)
+                .into_iter()
+                .filter(|w| live_windows.contains(w) && !already_mapped.contains(w))
+                .collect();
+            ((session, connection), observed.launch.grant, remaining)
+        };
+        let (session, grant, remaining) = plan;
+        for window in remaining {
+            let _ = self
+                .mapping_step(session, Some(grant), |c, id| {
+                    c.reopen_background_window_view(id, session.1, window)
+                })
+                .await;
+        }
+    }
+
     async fn select_display_target(
         &self,
         session: (u64, u64),
@@ -1201,7 +1316,34 @@ impl RemoteSession {
         grant: launch::Grant,
     ) -> Result<(), String> {
         let parked: Vec<_> = {
-            let observed = self.observer.observed.lock().unwrap();
+            let mut observed = self.observer.observed.lock().unwrap();
+            let mut selected_window = None;
+            let mut other_windows = Vec::new();
+            for a in observed
+                .attachments
+                .iter()
+                .filter(|a| a.connection_id == session.1)
+            {
+                if let Some(win_id) = a.target.window_id() {
+                    if Some(a.id) == observed.selected {
+                        selected_window = Some(win_id);
+                    } else {
+                        other_windows.push(win_id);
+                    }
+                }
+            }
+            let mut saved_windows = Vec::new();
+            if let Some(primary) = selected_window {
+                saved_windows.push(primary);
+            }
+            for win_id in other_windows {
+                if !saved_windows.contains(&win_id) {
+                    saved_windows.push(win_id);
+                }
+            }
+            if !saved_windows.is_empty() {
+                observed.desktop_saved_windows = saved_windows;
+            }
             observed
                 .attachments
                 .iter()

@@ -1573,10 +1573,19 @@ impl Client {
                 id,
                 connection_id,
                 action,
+                background_restore,
             } => {
                 if let crate::core::ViewAction::Close(attachment) = action
                     && self.core.connection_id == Some(connection_id)
                 {
+                    if let Some(wid) = self
+                        .core
+                        .retained
+                        .get(&attachment)
+                        .and_then(|a| a.target.window_id())
+                    {
+                        self.views.background_restores.remove(&wid);
+                    }
                     self.views.related.closing(&self.core, attachment);
                 }
                 if self.views.deferred_api_view.is_some() {
@@ -1596,16 +1605,29 @@ impl Client {
                         || self.core.view_transition()
                         || self.host_view_busy())
                 {
-                    self.defer_api_view(id, connection_id, action);
-                } else if let Err(error) =
-                    self.core
-                        .request_view(id, connection_id, action, Instant::now())
-                    && let Some(observer) = &self.observer
-                {
-                    observer(EmbeddedEvent::Reply {
-                        id,
-                        result: Err(error.to_string()),
-                    });
+                    self.defer_api_view(id, connection_id, action, background_restore);
+                } else {
+                    if background_restore
+                        && let crate::core::ViewAction::OpenWindow(window_id) = action
+                    {
+                        self.views.background_restores.insert(window_id);
+                    }
+                    if let Err(error) =
+                        self.core
+                            .request_view(id, connection_id, action, Instant::now())
+                    {
+                        if background_restore
+                            && let crate::core::ViewAction::OpenWindow(window_id) = action
+                        {
+                            self.views.background_restores.remove(&window_id);
+                        }
+                        if let Some(observer) = &self.observer {
+                            observer(EmbeddedEvent::Reply {
+                                id,
+                                result: Err(error.to_string()),
+                            });
+                        }
+                    }
                 }
             }
             Incoming::DesktopAction {
@@ -1654,6 +1676,9 @@ impl Client {
                 connection_id,
                 intent,
             } => {
+                if matches!(intent, EmbeddedIntent::OpenDisplay(_)) {
+                    self.views.background_restores.clear();
+                }
                 self.reject_deferred_api_view("a newer view selection replaced this request");
                 if let Err(error) = self.select_mapping(id, connection_id, intent)
                     && let Some(observer) = self.observer.clone()
@@ -1681,6 +1706,7 @@ impl Client {
                 self.views.layout = Default::default();
                 self.views.resume = Default::default();
                 self.views.related = Default::default();
+                self.views.background_restores.clear();
                 self.ime = crate::ime::Ime::default();
                 self.core.on_disconnected(&reason)?;
                 self.emit(json!({"event":"disconnected","id":id,"reason":reason}))?;

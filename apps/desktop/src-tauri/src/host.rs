@@ -49,7 +49,9 @@ impl OpenReceipt {
                         && current()
                 },
             )
-            .await
+            .await?;
+        remote.restore_parked_after_desktop().await;
+        Ok(())
     }
 }
 
@@ -578,12 +580,22 @@ pub async fn select_remote_display(
             .await?
             .map(|target| OpenReceipt { activation, target }.encode())
             .transpose()?;
-        if !open
-            && let Some(task_view) = view
+        if !open {
+            if let Some(task_view) = view
                 .app_handle()
                 .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-        {
-            task_view.leave_without_window(&backend_id);
+            {
+                task_view.leave_without_window(&backend_id);
+            }
+            if let Some(restored) = remote
+                .restore_after_desktop_close()
+                .await?
+                .map(|target| OpenReceipt { activation, target }.encode())
+                .transpose()?
+            {
+                remote.restore_parked_after_desktop().await;
+                return Ok(Some(restored));
+            }
         }
         return Ok(result);
     }

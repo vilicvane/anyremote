@@ -33,6 +33,7 @@ pub(super) struct DeferredViewRequest {
     pub id: u64,
     pub connection_id: u64,
     pub action: ViewAction,
+    pub background_restore: bool,
 }
 
 pub(super) struct Views {
@@ -42,6 +43,7 @@ pub(super) struct Views {
     // if the user closes the first mapped window during a native resize loop.
     idle: Option<ViewSlot>,
     pub(super) close_requests: std::collections::BTreeSet<u64>,
+    pub(super) background_restores: std::collections::BTreeSet<u64>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
     focus_request: Option<u64>,
     native_selection: Option<u64>,
@@ -66,6 +68,7 @@ impl Views {
             layout: Default::default(),
             idle: None,
             close_requests: Default::default(),
+            background_restores: Default::default(),
             deferred_api_view: None,
             focus_request: None,
             native_selection: None,
@@ -641,7 +644,11 @@ impl Client {
                 picture.display(display, None, false);
             }
             let mut view = self.views.create(attachment, picture)?;
-            let reopening = self.views.resume.is_reopening(attachment.target);
+            let reopening = self.views.resume.is_reopening(attachment.target)
+                || attachment
+                    .target
+                    .window_id()
+                    .is_some_and(|id| self.views.background_restores.remove(&id));
             let related_opening = self.views.related.is_opening(attachment.target.window_id());
             let related_born_fg = self
                 .views
@@ -950,11 +957,13 @@ impl Client {
         id: u64,
         connection_id: u64,
         action: ViewAction,
+        background_restore: bool,
     ) {
         self.views.deferred_api_view = Some(DeferredViewRequest {
             id,
             connection_id,
             action,
+            background_restore,
         });
     }
 
@@ -976,6 +985,7 @@ impl Client {
             self.forget_selection_presses();
             self.reject_deferred_api_view("remote control is not active");
             self.views.close_requests.clear();
+            self.views.background_restores.clear();
             self.views.focus_request = None;
             self.views.native_selection = None;
             return Ok(());
@@ -985,15 +995,26 @@ impl Client {
         }
         if let Some(req) = self.views.deferred_api_view.take() {
             self.views.resume.apply_view_action(req.action, &self.core);
+            if req.background_restore
+                && let ViewAction::OpenWindow(window_id) = req.action
+            {
+                self.views.background_restores.insert(window_id);
+            }
             if let Err(error) =
                 self.core
                     .request_view(req.id, req.connection_id, req.action, Instant::now())
-                && let Some(observer) = &self.observer
             {
-                observer(EmbeddedEvent::Reply {
-                    id: req.id,
-                    result: Err(error.to_string()),
-                });
+                if req.background_restore
+                    && let ViewAction::OpenWindow(window_id) = req.action
+                {
+                    self.views.background_restores.remove(&window_id);
+                }
+                if let Some(observer) = &self.observer {
+                    observer(EmbeddedEvent::Reply {
+                        id: req.id,
+                        result: Err(error.to_string()),
+                    });
+                }
             }
             return Ok(());
         }

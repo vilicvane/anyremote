@@ -415,14 +415,33 @@ impl EmbeddedClient {
             id,
             connection_id,
             crate::core::ViewAction::OpenWindow(window_id),
+            false,
         )
     }
+
+    /// Reopen a previously mapped APP window passively in the background below
+    /// the selected foreground view without changing input selection or focus.
+    pub fn reopen_background_window_view(
+        &self,
+        id: u64,
+        connection_id: u64,
+        window_id: u64,
+    ) -> Result<()> {
+        self.request_view(
+            id,
+            connection_id,
+            crate::core::ViewAction::OpenWindow(window_id),
+            true,
+        )
+    }
+
     /// Select a retained view once the Host has released the previous input owner.
     pub fn select_view(&self, id: u64, connection_id: u64, attachment: u64) -> Result<()> {
         self.request_view(
             id,
             connection_id,
             crate::core::ViewAction::Select(attachment),
+            false,
         )
     }
     /// Retire one mapping. Closing the selected mapping leaves selection vacant.
@@ -431,6 +450,7 @@ impl EmbeddedClient {
             id,
             connection_id,
             crate::core::ViewAction::Close(attachment),
+            false,
         )
     }
     fn request_view(
@@ -438,6 +458,7 @@ impl EmbeddedClient {
         id: u64,
         connection_id: u64,
         action: crate::core::ViewAction,
+        background_restore: bool,
     ) -> Result<()> {
         ensure!(
             id != 0 && connection_id != 0,
@@ -449,6 +470,7 @@ impl EmbeddedClient {
                 id,
                 connection_id,
                 action,
+                background_restore,
             })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();

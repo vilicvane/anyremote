@@ -238,7 +238,9 @@ impl Drop for BufferLock<'_> {
         }
     }
 }
-pub(super) fn activations() -> Result<Vec<IMFActivate>> {
+pub(super) fn activations(
+    device: Option<&std::sync::Arc<anyremote_windows_graphics::Device>>,
+) -> Result<Vec<IMFActivate>> {
     let (mut pointer, mut count) = (ptr::null_mut(), 0);
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -246,7 +248,7 @@ pub(super) fn activations() -> Result<Vec<IMFActivate>> {
     };
     // SAFETY: Valid query/output pointers. The task-allocated array is freed after
     // its owned activation references have been moved into the result vector.
-    unsafe {
+    let mut result = unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -266,8 +268,47 @@ pub(super) fn activations() -> Result<Vec<IMFActivate>> {
             }
         }
         CoTaskMemFree(Some(pointer.cast()));
-        Ok(result)
+        result
+    };
+
+    if let Some(vendor_token) = device.and_then(|d| adapter_vendor_token(d)) {
+        result.sort_by_key(|act| usize::from(!activation_matches_vendor(act, vendor_token)));
     }
+    Ok(result)
+}
+
+fn adapter_vendor_token(device: &anyremote_windows_graphics::Device) -> Option<&'static str> {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    let dxgi: IDXGIDevice = device.raw().cast().ok()?;
+    // SAFETY: Read-only adapter descriptor query on a live DXGI device.
+    let vendor_id = unsafe { dxgi.GetAdapter().ok()?.GetDesc().ok()?.VendorId };
+    match vendor_id {
+        0x10DE => Some("nvidia"),
+        0x8086 => Some("intel"),
+        0x1002 | 0x1022 => Some("amd"),
+        _ => None,
+    }
+}
+
+fn activation_matches_vendor(activation: &IMFActivate, vendor_token: &str) -> bool {
+    // SAFETY: Read-only friendly-name attribute query with bounded buffer size.
+    let name = unsafe {
+        let Ok(len) = activation.GetStringLength(&MFT_FRIENDLY_NAME_Attribute) else {
+            return false;
+        };
+        let Some(cap) = usize::try_from(len).ok().and_then(|n| n.checked_add(1)) else {
+            return false;
+        };
+        let mut buf = vec![0u16; cap];
+        if activation
+            .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None)
+            .is_err()
+        {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
+    };
+    name.contains(vendor_token) || (vendor_token == "amd" && name.contains("advanced micro"))
 }
 pub(crate) fn nal_types(bytes: &[u8]) -> Vec<u8> {
     bytes
