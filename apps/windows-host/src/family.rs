@@ -143,6 +143,7 @@ pub(crate) struct Member {
     pub snapshot: WindowSnapshot,
     pub app_id: u64,
     pub app_name: Option<String>,
+    pub app_group_id: Option<String>,
     pub parent: Option<u64>,
     pub role: WindowRole,
     pub no_activate: bool,
@@ -175,6 +176,7 @@ impl Member {
                 .flatten(),
             title,
             app_name: self.app_name.clone(),
+            app_group_id: self.app_group_id.clone(),
             process_id: self.snapshot.pid,
             process_start_time: self.target.process_start_time(),
             dpi: self.snapshot.dpi,
@@ -367,7 +369,10 @@ impl Catalog {
             .expect("authorized app")
             .seeds
             .insert(target.id().value());
-        let app_name = self.app_names.borrow_mut().resolve(&target, &snapshot);
+        let identity = self
+            .app_names
+            .borrow_mut()
+            .resolve_identity(&target, &snapshot);
         // SAFETY: read-only style query on a tracked handle whose identity is validated below.
         let no_activate = (unsafe { GetWindowLongPtrW(target.hwnd(), GWL_EXSTYLE) } as u32
             & WS_EX_NOACTIVATE.0)
@@ -379,7 +384,8 @@ impl Catalog {
                 target,
                 snapshot,
                 app_id,
-                app_name,
+                app_name: identity.app_name,
+                app_group_id: identity.app_group_id,
                 parent: None,
                 role: WindowRole::Independent,
                 no_activate,
@@ -562,16 +568,19 @@ impl Catalog {
         for window in desktop.windows {
             let id = window.target.id().value();
             if let Some(relation) = admitted.get(&id) {
-                let app_name = (relation.role == WindowRole::Independent)
-                    .then(|| app_names.resolve(&window.target, &window.snapshot))
-                    .flatten();
+                let identity = if relation.role == WindowRole::Independent {
+                    app_names.resolve_identity(&window.target, &window.snapshot)
+                } else {
+                    crate::app_identity::ResolvedIdentity::default()
+                };
                 members.insert(
                     id,
                     Member {
                         target: window.target,
                         snapshot: window.snapshot,
                         app_id: relation.app_id,
-                        app_name,
+                        app_name: identity.app_name,
+                        app_group_id: identity.app_group_id,
                         parent: relation.parent,
                         role: relation.role,
                         no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0,

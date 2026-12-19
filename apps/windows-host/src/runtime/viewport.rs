@@ -296,6 +296,27 @@ impl Runtime {
         {
             let _ = self.restore_workspace_displays();
         }
+        if self.viewport.twins.as_ref().is_some_and(|twins| {
+            twins.connection != connection
+                && self
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| a.identity.connection_id != twins.connection)
+                && self
+                    .parallel
+                    .parked
+                    .values()
+                    .all(|p| p.identity.connection_id != twins.connection)
+                && self.viewport.source.is_none()
+                && self.viewport.parked.sources.is_empty()
+        }) {
+            // Reclaim idle twin display ownership when the previous connection
+            // owns no active or parked views (for example, a client reconnecting
+            // after an abrupt termination before its old QUIC connection times out).
+            if let Some(twins) = &mut self.viewport.twins {
+                twins.connection = connection;
+            }
+        }
         if self.viewport.twins.is_none() {
             self.viewport.twins =
                 crate::remote_display::TwinDisplays::open(&self.authority, connection).ok();

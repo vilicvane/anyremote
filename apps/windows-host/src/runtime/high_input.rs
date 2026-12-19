@@ -498,7 +498,10 @@ impl Runtime {
                     delta: *delta,
                     horizontal: *horizontal,
                 },
-                InputCommand::Release | InputCommand::Text { .. } => {
+                InputCommand::Release
+                | InputCommand::Text { .. }
+                | InputCommand::Hover { .. }
+                | InputCommand::HoverWheel { .. } => {
                     unreachable!("separately dispatched")
                 }
             };

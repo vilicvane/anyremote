@@ -176,7 +176,8 @@ impl Ime {
             || context.clipped
             || g.position_revision != observed.position_revision
             || g.layout_revision != observed.layout_revision
-            || g.input_revision != observed.input_revision
+            || (editor.target.desktop_revision.is_some()
+                && g.input_revision != observed.input_revision)
             || g.window != observed.window
             || g.client != observed.client
             || caret[0] < g.client[0]

@@ -102,6 +102,12 @@ pub struct WindowInfo {
     /// source process or package metadata. Presentation-only; grants no authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    /// Optional taskbar/application grouping identity matching Windows' native
+    /// grouping key (explicit window AppUserModelID, packaged AUMID, or
+    /// canonical executable path, hashed on the host). Presentation-only;
+    /// grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_group_id: Option<String>,
     pub process_id: u32,
     /// Creation FILETIME of the verified source process. Together with the PID
     /// this identifies an instance within this session; it grants no authority.
@@ -641,6 +647,19 @@ pub enum InputCommand {
         mapping_id: u64,
         point: [i32; 2],
     },
+    /// Unfocused hover pointer movement over an active or parked attachment.
+    /// Carries no input epoch, never claims a lease, and never steals focus.
+    /// Requires `hover_pointer` in `Welcome`.
+    Hover { mapping_id: u64, point: [i32; 2] },
+    /// Unfocused mouse wheel scroll over an active or parked attachment.
+    /// Carries no input epoch, never claims a lease, and never steals focus.
+    /// Requires `hover_pointer` in `Welcome`.
+    HoverWheel {
+        mapping_id: u64,
+        point: [i32; 2],
+        delta: i16,
+        horizontal: bool,
+    },
     Button {
         epoch: u64,
         mapping_id: u64,
@@ -1024,6 +1043,10 @@ pub enum ServerEvent {
         /// Supports ListTrayIcons, SetTrayIconWatch, ActivateTrayIcon and TrayIconsChanged.
         #[serde(default, skip_serializing_if = "is_false")]
         tray_icons: bool,
+        /// Supports unfocused `InputCommand::Hover` pointer motion on active or
+        /// parked attachments without claiming a lease or stealing focus.
+        #[serde(default, skip_serializing_if = "is_false")]
+        hover_pointer: bool,
     },
     TrayIcons {
         request_id: RequestId,

@@ -9,6 +9,7 @@ pub(super) fn source() -> EmbeddedDirectory {
         parent_window_id: None,
         title: "Workspace".into(),
         app_name: None,
+        app_group_id: None,
         process_id: 42,
         process_start_time: None,
         dpi: 96,

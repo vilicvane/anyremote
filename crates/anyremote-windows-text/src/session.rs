@@ -169,6 +169,12 @@ impl Signal {
             let _ = SetEvent(self.0);
         }
     }
+    fn reset(&self) {
+        // SAFETY: this event is retained by self.
+        unsafe {
+            let _ = ResetEvent(self.0);
+        }
+    }
 }
 impl Drop for Signal {
     fn drop(&mut self) {
@@ -196,6 +202,7 @@ pub(crate) struct Shared {
     released: Signal,
     disposed: Signal,
     target_process: OwnedHandle,
+    target_thread: Mutex<Option<Arc<OwnedHandle>>>,
     revoked: AtomicBool,
     closed: AtomicBool,
 }
@@ -203,22 +210,50 @@ impl Shared {
     pub(crate) fn target_process(&self) -> HANDLE {
         HANDLE(self.target_process.as_raw_handle())
     }
+    pub(crate) fn set_target_thread(&self, thread: Option<OwnedHandle>) {
+        *self
+            .target_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = thread.map(Arc::new);
+    }
     pub(crate) fn revoke_event(&self) -> HANDLE {
         self.revoke.0
     }
     // Root destruction, revocation and timeouts cannot confirm profile restore.
-    // The target can confirm independently of its root HWND. Session Drop stops
-    // observation without turning abandonment into a successful release.
+    // The target can confirm independently of its root HWND. Because TSF state
+    // is strictly thread-local, exit of the hooked target UI thread also proves
+    // complete cleanup (for example multi-window single-process Win11 Notepad).
+    // Session Drop stops observation without turning abandonment into release.
     fn observe_release(&self, timeout: u32) -> bool {
-        // SAFETY: this worker retains all three handles throughout this wait.
+        let thread = self
+            .target_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        // SAFETY: this worker retains every waited handle throughout this wait.
         let observed = unsafe {
-            WaitForMultipleObjects(
-                &[self.disposed.0, self.released.0, self.target_process()],
-                false,
-                timeout,
-            )
+            if let Some(thread) = &thread {
+                WaitForMultipleObjects(
+                    &[
+                        self.disposed.0,
+                        self.released.0,
+                        self.target_process(),
+                        HANDLE(thread.as_raw_handle()),
+                    ],
+                    false,
+                    timeout,
+                )
+            } else {
+                WaitForMultipleObjects(
+                    &[self.disposed.0, self.released.0, self.target_process()],
+                    false,
+                    timeout,
+                )
+            }
         };
-        observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) || observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 2)
+        observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 1)
+            || observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 2)
+            || (thread.is_some() && observed == WAIT_EVENT(WAIT_OBJECT_0.0 + 3))
     }
     fn emit(&self, event: Event) {
         let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
@@ -342,6 +377,7 @@ impl Session {
             released: Signal::new(Some(&notice.replace(".notice", ".released")), true)?,
             disposed: Signal::new(None, true)?,
             target_process,
+            target_thread: Mutex::new(None),
             revoked: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
@@ -547,7 +583,7 @@ fn run(
         options.deadline,
         &dispatched,
     );
-    let (bridge, mut reply) = match attached {
+    let (mut bridge, mut reply) = match attached {
         Ok(value) => value,
         Err(error) => {
             let detail = format!("text attach: {error:#}");
@@ -600,6 +636,13 @@ fn run(
             context: reply.context,
             geometry: observed,
         });
+        // Immediately collect a full TSF snapshot after Ready so editors whose
+        // TIP profile was already active still publish can_insert/supported/caret.
+        shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .refresh = true;
     }
     loop {
         if shared.revoked.load(Ordering::Acquire) {
@@ -651,6 +694,82 @@ fn run(
             continue;
         }
         if refresh {
+            // In multi-threaded apps like Windows 11 Notepad, switching tabs or
+            // moving between chrome and RichEditD2DPT shifts focus to another UI
+            // thread inside the same top-level window. Cleanly rebind to it.
+            if let Ok(snap) = target.snapshot()
+                && let Some((_, focused_tid)) =
+                    crate::bridge::focused_dispatch_target(target.hwnd(), snap.pid)
+                && focused_tid != bridge.dispatch_thread()
+            {
+                let deadline = Instant::now() + options.deadline;
+                let detach = bridge.detach();
+                drop(bridge);
+                let wait = if detach.is_err() {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u32
+                } else {
+                    0
+                };
+                let released = detach
+                    .as_ref()
+                    .is_ok_and(|r| r.accepted && r.context.composition.is_none())
+                    || shared.observe_release(wait);
+                if !released {
+                    return cleanup_result(&shared, detach, false);
+                }
+                if shared.revoked.load(Ordering::Acquire) {
+                    return Cleanup::Complete;
+                }
+                shared.released.reset();
+                let switch_dispatched = AtomicBool::new(false);
+                match Bridge::attach(
+                    target.clone(),
+                    &options.tip_dll,
+                    lease,
+                    &notice,
+                    &shared,
+                    options.deadline,
+                    &switch_dispatched,
+                ) {
+                    Ok((next_bridge, next_reply)) if next_reply.accepted => {
+                        bridge = next_bridge;
+                    }
+                    Ok((next_bridge, next_reply)) => {
+                        bridge = next_bridge;
+                        let failure = next_reply.failure.unwrap_or_else(|| {
+                            Failure::new(FailureKind::Unavailable, "rebind attach rejected")
+                        });
+                        shared.emit(Event::Failed {
+                            detail: next_reply.detail,
+                            failure,
+                        });
+                        shared.revoke();
+                        break;
+                    }
+                    Err(error) => {
+                        let detail = format!("text rebind attach: {error:#}");
+                        let uncertain = switch_dispatched.load(Ordering::Acquire);
+                        shared.emit(Event::Failed {
+                            failure: Failure::new(
+                                if uncertain {
+                                    FailureKind::OutcomeUnknown
+                                } else {
+                                    FailureKind::Unavailable
+                                },
+                                detail.clone(),
+                            ),
+                            detail,
+                        });
+                        return if uncertain {
+                            Cleanup::Pending
+                        } else {
+                            Cleanup::Complete
+                        };
+                    }
+                }
+            }
             let before = target.snapshot().ok();
             match bridge.invoke(Operation::Snapshot) {
                 Ok(mut reply) => {
@@ -1055,6 +1174,7 @@ mod tests {
                 target_process: unsafe {
                     OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
                 },
+                target_thread: Mutex::new(None),
                 revoked: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             }),
@@ -1092,6 +1212,23 @@ mod tests {
             session.submit(18, Operation::Snapshot),
             Err(Error::Closed)
         ));
+    }
+
+    #[test]
+    fn target_thread_exit_confirms_release_while_process_stays_alive() {
+        let session = session();
+        // SAFETY: fresh non-signaled event standing in for a live target UI thread.
+        let thread_event = unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
+        };
+        let raw_thread = HANDLE(thread_event.as_raw_handle());
+        session.shared.set_target_thread(Some(thread_event));
+        assert!(!session.shared.observe_release(0));
+        // Signaling the hooked target thread (without exiting target_process)
+        // proves thread-local TSF ownership has ended cleanly.
+        // SAFETY: raw_thread is retained inside session.shared.target_thread.
+        unsafe { SetEvent(raw_thread).unwrap() };
+        assert!(session.shared.observe_release(0));
     }
     #[test]
     fn terminal_result_removes_older_coalesced_context() {

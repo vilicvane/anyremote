@@ -1650,3 +1650,96 @@ fn pending_cleanup_followed_by_complete_resumes_focused_viewer_input() {
         .count();
     assert_eq!(requests, 1);
 }
+
+#[test]
+fn unfocused_hover_sends_without_focus_and_absorbs_transient_rejections() {
+    let mut core = active();
+    let now = Instant::now();
+    // Without the host capability, unfocused hover is suppressed cleanly.
+    assert!(!core.hover_pointer);
+    assert!(core.send_hover(10, 1, [40, 20], now).unwrap().is_none());
+
+    // Advertise capability and ensure unfocused selected + parked attachments work.
+    core.hover_pointer = true;
+    core.retained.insert(
+        20,
+        Attachment {
+            id: 20,
+            connection_id: 2,
+            target: ViewTarget::Window {
+                app_id: 2,
+                window_id: 200,
+            },
+        },
+    );
+    core.take_effects();
+
+    let wire = core
+        .send_hover(20, 3, [55, 66], now)
+        .unwrap()
+        .expect("parked hover sent");
+    let effects = core.take_effects();
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Input(InputRequest {
+            id,
+            attachment: 20,
+            command: InputCommand::Hover {
+                mapping_id: 3,
+                point: [55, 66],
+            },
+            ..
+        }) if *id == wire
+    )));
+
+    // Transient rejection for unfocused hover never emits errors or mutates input state.
+    core.server(
+        ServerEvent::InputResult {
+            request_id: wire,
+            attachment: 20,
+            sequence: None,
+            outcome: InputOutcome::Rejected { error: error() },
+            state: None,
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.take_effects().is_empty());
+    assert!(!core.input.focused());
+
+    // Unfocused wheel also routes to parked attachments without stealing focus.
+    let wheel_wire = core
+        .send_hover_wheel(20, 3, [55, 66], -120, false, now)
+        .unwrap()
+        .expect("parked hover wheel sent");
+    let wheel_effects = core.take_effects();
+    assert!(wheel_effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Input(InputRequest {
+            id,
+            attachment: 20,
+            command: InputCommand::HoverWheel {
+                mapping_id: 3,
+                point: [55, 66],
+                delta: -120,
+                horizontal: false,
+            },
+            ..
+        }) if *id == wheel_wire
+    )));
+    core.server(
+        ServerEvent::InputResult {
+            request_id: wheel_wire,
+            attachment: 20,
+            sequence: None,
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot::default()),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.take_effects().is_empty());
+    assert!(!core.input.focused());
+}

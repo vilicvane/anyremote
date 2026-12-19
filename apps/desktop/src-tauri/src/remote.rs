@@ -738,6 +738,7 @@ impl Observer {
             }
             EmbeddedEvent::Presenting {
                 app_id: application,
+                app_group_id,
                 window_id,
                 hwnd,
             } => {
@@ -751,15 +752,19 @@ impl Observer {
                     }),
                     self,
                 );
-                if let Some((session, connection)) = connection
-                    && let Err(error) = crate::shell::identify_remote_viewer(
+                if let Some((session, connection)) = connection {
+                    let group_identity = app_group_id
+                        .as_deref()
+                        .map(|group| format!("group-{group}"))
+                        .unwrap_or_else(|| app_id(session, application));
+                    if let Err(error) = crate::shell::identify_remote_viewer(
                         hwnd,
                         &self.config.backend_id,
-                        &app_id(session, application),
+                        &group_identity,
                         Some(&self.attempt.window(session, connection, window_id)),
-                    )
-                {
-                    diagnostic!("Cannot group remote viewer: {error}");
+                    ) {
+                        diagnostic!("Cannot group remote viewer: {error}");
+                    }
                 }
             }
             EmbeddedEvent::PresentingDisplay { hwnd, .. } => {

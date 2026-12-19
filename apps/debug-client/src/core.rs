@@ -112,6 +112,7 @@ enum PendingInput {
     Release,
     Reset,
     Hover,
+    UnfocusedHover,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +155,7 @@ pub(crate) struct ClientCore {
     pub workspace_launch: bool,
     pub tray_icons_supported: bool,
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
+    pub hover_pointer: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -229,6 +231,7 @@ impl ClientCore {
             workspace_launch: false,
             tray_icons_supported: false,
             tray_icons: None,
+            hover_pointer: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -680,6 +683,82 @@ impl ClientCore {
         let request = self.submit_input(ids, planned.into_command(), binding, now)?;
         self.input.commit_pointer(pointer);
         Ok(request)
+    }
+
+    pub fn send_hover(
+        &mut self,
+        attachment: u64,
+        mapping_id: u64,
+        point: [i32; 2],
+        now: Instant,
+    ) -> Result<Option<RequestId>> {
+        if !self.hover_pointer
+            || !self.remote_allowed()
+            || self.input_view_changing()
+            || self.input.has_pressed_buttons()
+            || !self.retained.contains_key(&attachment)
+            || self.ensure_request_slot().is_err()
+        {
+            return Ok(None);
+        }
+        let wire = self.next_id(vec![0], None, now)?;
+        let pending = self
+            .pending
+            .get_mut(&wire.get())
+            .expect("request registered");
+        pending.input_kind = PendingInput::UnfocusedHover;
+        let command = InputCommand::Hover { mapping_id, point };
+        self.effects.push(Effect::Input(InputRequest {
+            id: wire,
+            attachment,
+            gesture: None,
+            observe_root_drag: None,
+            observe_root_resize: false,
+            command,
+        }));
+        Ok(Some(wire))
+    }
+
+    pub fn send_hover_wheel(
+        &mut self,
+        attachment: u64,
+        mapping_id: u64,
+        point: [i32; 2],
+        delta: i16,
+        horizontal: bool,
+        now: Instant,
+    ) -> Result<Option<RequestId>> {
+        if delta == 0
+            || !self.hover_pointer
+            || !self.remote_allowed()
+            || self.input_view_changing()
+            || self.input.has_pressed_buttons()
+            || !self.retained.contains_key(&attachment)
+            || self.ensure_request_slot().is_err()
+        {
+            return Ok(None);
+        }
+        let wire = self.next_id(vec![0], None, now)?;
+        let pending = self
+            .pending
+            .get_mut(&wire.get())
+            .expect("request registered");
+        pending.input_kind = PendingInput::UnfocusedHover;
+        let command = InputCommand::HoverWheel {
+            mapping_id,
+            point,
+            delta,
+            horizontal,
+        };
+        self.effects.push(Effect::Input(InputRequest {
+            id: wire,
+            attachment,
+            gesture: None,
+            observe_root_drag: None,
+            observe_root_resize: false,
+            command,
+        }));
+        Ok(Some(wire))
     }
 
     pub fn send_pointer(
@@ -1370,6 +1449,7 @@ impl ClientCore {
         self.workspace_launch = false;
         self.tray_icons_supported = false;
         self.tray_icons = None;
+        self.hover_pointer = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1663,6 +1743,13 @@ impl ClientCore {
                 kind: *kind,
             });
         }
+        if let Some(p) = &pending
+            && p.input_kind == PendingInput::UnfocusedHover
+        {
+            // Unfocused hover never claims a lease or mutates input state;
+            // transient occlusion/geometry rejections are silently ignored.
+            return Ok(());
+        }
         let current = |attachment| self.attachment.as_ref().is_some_and(|a| a.id == attachment);
         let relevant_input = match &event {
             ServerEvent::InputResult { attachment, .. }
@@ -1686,6 +1773,7 @@ impl ClientCore {
                 workspace_displays,
                 workspace_launch,
                 tray_icons,
+                hover_pointer,
                 desktop_text,
                 microphone,
                 ..
@@ -1701,6 +1789,7 @@ impl ClientCore {
                 self.workspace_launch = *workspace_launch;
                 self.tray_icons_supported = *tray_icons;
                 self.tray_icons = None;
+                self.hover_pointer = *hover_pointer;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

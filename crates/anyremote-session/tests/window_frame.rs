@@ -167,6 +167,22 @@ fn source_process_lifetime_is_optional_and_preserves_adjacent_filetimes() {
 }
 
 #[test]
+fn app_group_id_is_optional_and_ignored_by_frozen_v4_readers() {
+    let mut info = window();
+    assert_eq!(info.app_group_id, None);
+    info.app_group_id = Some("grp-0123456789abcdef0123456789abcdef".into());
+    info.validate().unwrap();
+    let wire = serde_json::to_vec(&info).unwrap();
+    assert_eq!(serde_json::from_slice::<WindowInfo>(&wire).unwrap(), info);
+    assert_eq!(
+        serde_json::from_slice::<v4::WindowInfo>(&wire).unwrap(),
+        legacy_window()
+    );
+    info.app_group_id = Some("invalid with spaces".into());
+    assert!(info.validate().is_err());
+}
+
+#[test]
 fn frozen_v4_reader_ignores_every_combination_of_new_frame_flags() {
     for bits in 0..16 {
         let mut current = window();

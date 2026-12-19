@@ -11,7 +11,7 @@ use std::{
     mem::ManuallyDrop,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     rc::{Rc, Weak},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
 use windows::{
@@ -44,7 +44,7 @@ impl Drop for Count {
 }
 thread_local! {static ACTIVE:RefCell<Option<Weak<State>>>=const{RefCell::new(None)};static OWNER:RefCell<Option<Owner>>=const{RefCell::new(None)};}
 thread_local! { static RETIRED: RefCell<Option<(u32,[u64;2])>> = const { RefCell::new(None) }; }
-thread_local! { static EPOCH: Cell<u64> = const { Cell::new(0) }; }
+static EPOCH: AtomicU64 = AtomicU64::new(0);
 thread_local! { static ATTACHING: Rc<Cell<bool>> = Rc::default(); }
 // A profile API can pump the apartment. Keep the transition owned independently
 // of OWNER so no RefCell borrow crosses COM, including COM Release.
@@ -66,20 +66,20 @@ impl Drop for Transition {
     }
 }
 fn next_epoch() -> u64 {
-    EPOCH.with(|epoch| {
-        let next = epoch
-            .get()
-            .checked_add(1)
-            .expect("TSF context epoch exhausted");
-        epoch.set(next);
-        next
-    })
+    // Process-wide monotonic epochs ensure rebinding across UI threads inside
+    // one multi-threaded APP (such as Win11 Notepad tabs or XAML chrome) never
+    // regresses the context epoch observed by the remote client.
+    let previous = EPOCH.fetch_add(1, Ordering::Relaxed);
+    previous
+        .checked_add(1)
+        .expect("TSF context epoch exhausted")
 }
 const SUBCLASS: usize = 0x4152494d;
 const CLEANUP_WAKE: u32 = WM_APP + 83;
 struct Owner {
     pid: u32,
     root: HWND,
+    subclassed: HWND,
     lease: [u64; 2],
     marker: Vec<u16>,
     marker_value: u64,
@@ -238,10 +238,16 @@ unsafe extern "system" fn owner_subclass(
     unsafe {
         if msg == WM_NCDESTROY {
             let _ = detach_owner(None);
+            drive_detach();
+        } else if msg == WM_KILLFOCUS {
+            // Wake the host text session immediately so cross-thread focus
+            // transfers inside the same top-level window (e.g., Notepad tabs
+            // or Find bar) rebind without waiting for a top-level WinEvent.
+            notify();
         } else if msg == owner_message() {
             let dead = OWNER.with(|o| {
                 o.borrow().as_ref().is_some_and(|o| {
-                    o.root == hwnd
+                    o.subclassed == hwnd
                         && (WaitForSingleObject(o.process, 0) == WAIT_OBJECT_0
                             || WaitForSingleObject(o.gone, 0) == WAIT_OBJECT_0)
                 })
@@ -259,7 +265,7 @@ impl Drop for Owner {
     fn drop(&mut self) {
         // SAFETY: The owner retains its subclass target and uniquely owns the stop event.
         unsafe {
-            let _ = RemoveWindowSubclass(self.root, Some(owner_subclass), SUBCLASS);
+            let _ = RemoveWindowSubclass(self.subclassed, Some(owner_subclass), SUBCLASS);
             let _ = SetEvent(self.stop);
         }
         if let Some(worker) = self.worker.take() {
@@ -1984,12 +1990,14 @@ fn attach(
                 ),
             "unexpected IME event namespace"
         );
+        let root = GetAncestor(hwnd, GA_ROOT);
         anyhow::ensure!(
             lease_id != [0, 0]
                 && marker.starts_with("AnyRemote.Text.Target.")
                 && marker.len() <= 128
                 && marker_value != 0
-                && GetPropW(hwnd, PCWSTR(wide(marker).as_ptr())).0 as u64 == marker_value,
+                && !root.0.is_null()
+                && GetPropW(root, PCWSTR(wide(marker).as_ptr())).0 as u64 == marker_value,
             "text target identity expired"
         );
         let event = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide(notice).as_ptr()))?;
@@ -2042,11 +2050,11 @@ fn attach(
                     return Err(e.into());
                 }
             };
-            let root = GetAncestor(hwnd, GA_ROOT);
             event_transferred = true;
             let mut lease = Owner {
                 pid: owner,
                 root,
+                subclassed: hwnd,
                 lease: lease_id,
                 marker: wide(marker),
                 marker_value,
@@ -2065,7 +2073,7 @@ fn attach(
                 _count: Count::new(),
             };
             anyhow::ensure!(
-                SetWindowSubclass(root, Some(owner_subclass), SUBCLASS, 0).as_bool(),
+                SetWindowSubclass(hwnd, Some(owner_subclass), SUBCLASS, 0).as_bool(),
                 "attach IME owner cleanup"
             );
             let handles = [stop.0 as usize, process.0 as usize, gone.0 as usize];

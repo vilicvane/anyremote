@@ -138,6 +138,7 @@ impl Configured {
                     snapshot,
                     app_id,
                     app_name: None,
+                    app_group_id: None,
                     parent: None,
                     role: WindowRole::Independent,
                     no_activate: false,

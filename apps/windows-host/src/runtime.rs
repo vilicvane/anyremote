@@ -849,6 +849,7 @@ impl Runtime {
                             workspace_displays,
                             workspace_launch: workspace_displays,
                             tray_icons: self.desktop_authorized,
+                            hover_pointer: self.authority.allowed(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1572,6 +1573,26 @@ impl Runtime {
             self.text_input(connection, request, *epoch, command);
             return true;
         }
+        if let InputCommand::Hover { mapping_id, point } = &request.command {
+            self.hover_input(connection, request, *mapping_id, *point, None);
+            return true;
+        }
+        if let InputCommand::HoverWheel {
+            mapping_id,
+            point,
+            delta,
+            horizontal,
+        } = &request.command
+        {
+            self.hover_input(
+                connection,
+                request,
+                *mapping_id,
+                *point,
+                Some((*delta, *horizontal)),
+            );
+            return true;
+        }
         if self.active.as_ref().is_some_and(|active| {
             active.identity.id == request.attachment
                 && active.identity.connection_id == connection
@@ -1834,7 +1855,12 @@ impl Runtime {
                     active.wheel(*epoch, *mapping_id, *point, *delta, *horizontal)?;
                     Ok(None)
                 }
-                InputCommand::Release | InputCommand::Text { .. } => unreachable!(),
+                InputCommand::Release
+                | InputCommand::Text { .. }
+                | InputCommand::Hover { .. }
+                | InputCommand::HoverWheel { .. } => {
+                    unreachable!()
+                }
             }
         })();
         if self.held_prewrite_pending(held.as_ref(), &result) {
@@ -1911,7 +1937,10 @@ impl Runtime {
             | InputCommand::PointerMove { .. }
             | InputCommand::Wheel { .. } => true,
             InputCommand::Button { .. } => button_changed,
-            InputCommand::Release | InputCommand::Text { .. } => false,
+            InputCommand::Release
+            | InputCommand::Text { .. }
+            | InputCommand::Hover { .. }
+            | InputCommand::HoverWheel { .. } => false,
         };
         let record_activity = result.is_ok() && user_activity;
         if result.is_err()
@@ -2013,6 +2042,157 @@ impl Runtime {
             self.observe();
         }
         true
+    }
+
+    fn hover_input(
+        &mut self,
+        connection: u64,
+        request: &InputRequest,
+        mapping_id: u64,
+        point: [i32; 2],
+        wheel: Option<(i16, bool)>,
+    ) {
+        let result = (|| -> Result<()> {
+            request.validate()?;
+            ensure!(!self.viewport.busy(), "window viewport is changing");
+            ensure!(
+                self.authority.allowed(),
+                "Windows session authority was revoked"
+            );
+            ensure!(
+                self.ordinary_desktop_ready(),
+                "input desktop is not ready for hover"
+            );
+            ensure!(self.broker_work.is_none(), "input broker is busy");
+            ensure!(
+                !matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }),
+                "input cleanup is pending"
+            );
+            ensure!(
+                !self.active.as_ref().is_some_and(|active| {
+                    anyremote_input::Button::ALL
+                        .into_iter()
+                        .any(|button| active.view.owns_button(button))
+                }),
+                "hover suppressed while a pointer button is held"
+            );
+            self.state.attachment(connection, request.attachment)?;
+            if let Some(active) = &self.active
+                && active.identity.id == request.attachment
+                && active.identity.connection_id == connection
+            {
+                match &active.view {
+                    ViewResources::Window(view) => {
+                        ensure!(
+                            view.stream.capture_ready(),
+                            "waiting for the resized window's first frame"
+                        );
+                        let (snapshot, client_point) = view.stream.pointer(mapping_id, point)?;
+                        let target = self
+                            .catalog
+                            .members
+                            .get(&snapshot.id.value())
+                            .map(|member| &member.target)
+                            .context("hover target is retired")?;
+                        if let Some((delta, horizontal)) = wheel {
+                            anyremote_windows_control::hover_wheel(
+                                target,
+                                &snapshot,
+                                client_point,
+                                delta,
+                                horizontal,
+                            )?;
+                        } else {
+                            anyremote_windows_control::hover_pointer(
+                                target,
+                                &snapshot,
+                                client_point,
+                            )?;
+                        }
+                    }
+                    ViewResources::Desktop(view) => {
+                        ensure!(
+                            matches!(view.input, crate::attachment::DesktopInputOwner::Local(_)),
+                            "broker-backed desktop hover is unsupported"
+                        );
+                        let (display_snap, screen) = view.stream.pointer(mapping_id, point)?;
+                        let screen_pt = anyremote_windows_control::ScreenPoint {
+                            x: screen[0],
+                            y: screen[1],
+                        };
+                        if let Some((delta, horizontal)) = wheel {
+                            anyremote_windows_control::hover_desktop_wheel(
+                                &view.target,
+                                &display_snap,
+                                screen_pt,
+                                delta,
+                                horizontal,
+                            )?;
+                        } else {
+                            anyremote_windows_control::hover_desktop_pointer(
+                                &view.target,
+                                &display_snap,
+                                screen_pt,
+                            )?;
+                        }
+                    }
+                }
+            } else if let Some(parked) = self
+                .parallel
+                .parked
+                .get(&request.attachment)
+                .filter(|view| view.identity.connection_id == connection)
+            {
+                ensure!(
+                    parked.stream.capture_ready(),
+                    "waiting for the parked window's first frame"
+                );
+                let (snapshot, client_point) = parked.stream.pointer(mapping_id, point)?;
+                let target = self
+                    .catalog
+                    .members
+                    .get(&snapshot.id.value())
+                    .map(|member| &member.target)
+                    .context("hover target is retired")?;
+                if let Some((delta, horizontal)) = wheel {
+                    anyremote_windows_control::hover_wheel(
+                        target,
+                        &snapshot,
+                        client_point,
+                        delta,
+                        horizontal,
+                    )?;
+                } else {
+                    anyremote_windows_control::hover_pointer(target, &snapshot, client_point)?;
+                }
+            } else {
+                anyhow::bail!("hover attachment is neither active nor parked");
+            }
+            Ok(())
+        })();
+        let (outcome, state) = match result {
+            Ok(()) => (
+                InputOutcome::Accepted,
+                Some(anyremote_session::InputSnapshot::default()),
+            ),
+            Err(error) => (
+                InputOutcome::Rejected {
+                    error: Self::failure(ErrorCode::InputRejected, error),
+                },
+                None,
+            ),
+        };
+        self.input_event(
+            connection,
+            ServerEvent::InputResult {
+                request_id: request.id,
+                attachment: request.attachment,
+                sequence: None,
+                outcome,
+                state,
+                cleanup: None,
+            },
+        );
     }
 
     fn observe(&mut self) {

@@ -187,6 +187,7 @@ fn window(foreground: bool) -> WindowInfo {
         parent_window_id: None,
         title: "source".into(),
         app_name: None,
+        app_group_id: None,
         process_id: 20,
         process_start_time: None,
         dpi: 144,
@@ -514,4 +515,75 @@ fn input_state_rejects_duplicate_ownership_and_invalid_synchronization() {
     state.buttons.clear();
     state.keyboard.synchronized = true;
     assert!(state.validate().is_err());
+}
+
+#[test]
+fn unfocused_hover_validates_mapping_and_point_and_requires_no_epoch() {
+    use anyremote_session::{InputCommand, InputRequest};
+    let valid = InputRequest {
+        id: RequestId::new(1).unwrap(),
+        attachment: 7,
+        gesture: None,
+        observe_root_drag: None,
+        observe_root_resize: false,
+        command: InputCommand::Hover {
+            mapping_id: 3,
+            point: [120, 45],
+        },
+    };
+    valid.validate().unwrap();
+    let encoded = serde_json::to_vec(&valid).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<InputRequest>(&encoded).unwrap(),
+        valid
+    );
+
+    let zero_mapping = InputRequest {
+        command: InputCommand::Hover {
+            mapping_id: 0,
+            point: [10, 10],
+        },
+        ..valid.clone()
+    };
+    assert!(zero_mapping.validate().is_err());
+
+    let negative_point = InputRequest {
+        command: InputCommand::Hover {
+            mapping_id: 3,
+            point: [-1, 10],
+        },
+        ..valid.clone()
+    };
+    assert!(negative_point.validate().is_err());
+
+    let wheel_valid = InputRequest {
+        command: InputCommand::HoverWheel {
+            mapping_id: 3,
+            point: [120, 45],
+            delta: -120,
+            horizontal: false,
+        },
+        ..valid.clone()
+    };
+    wheel_valid.validate().unwrap();
+    let wheel_zero_delta = InputRequest {
+        command: InputCommand::HoverWheel {
+            mapping_id: 3,
+            point: [120, 45],
+            delta: 0,
+            horizontal: false,
+        },
+        ..valid
+    };
+    assert!(wheel_zero_delta.validate().is_err());
+
+    let accepted = ServerEvent::InputResult {
+        request_id: RequestId::new(1).unwrap(),
+        attachment: 7,
+        sequence: None,
+        outcome: anyremote_session::InputOutcome::Accepted,
+        state: Some(anyremote_session::InputSnapshot::default()),
+        cleanup: None,
+    };
+    accepted.validate().unwrap();
 }

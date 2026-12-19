@@ -49,6 +49,7 @@ pub fn window(foreground: bool, revision: u64) -> WindowInfo {
         parent_window_id: None,
         title: "fixture".into(),
         app_name: None,
+        app_group_id: None,
         process_id: 1,
         process_start_time: None,
         dpi: 96,

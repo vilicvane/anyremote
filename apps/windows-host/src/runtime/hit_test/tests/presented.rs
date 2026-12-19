@@ -62,6 +62,7 @@ fn only_a_read_only_hit_on_the_same_changed_window_can_use_a_new_frame() {
             snapshot: snapshot(),
             app_id: 1,
             app_name: None,
+            app_group_id: None,
             parent: None,
             role: WindowRole::Independent,
             no_activate: false,

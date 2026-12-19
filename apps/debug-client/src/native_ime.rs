@@ -233,7 +233,7 @@ fn update_document(
     context: Option<&Context>,
     placement: Option<ImePlacement>,
 ) {
-    let (cancel_old, place, scopes) = write_local(|state| {
+    let (cancel_old, place, effective_placement, scopes) = write_local(|state| {
         let old = state.editor;
         let changed = old != editor;
         let cancel_old = changed && state.composing;
@@ -246,8 +246,15 @@ fn update_document(
             state.cursor = 0;
         }
         state.editor = editor;
-        let place = state.placement != placement || changed;
-        state.placement = placement;
+        // RichEdit and other TSF editors briefly report clipped/null caret rects
+        // while re-laying out an active preedit. Keep the last confirmed placement
+        // for the same live editor so the local candidate window does not jump.
+        let effective_placement = match (changed, state.composing, placement) {
+            (false, true, None) => state.placement,
+            _ => placement,
+        };
+        let place = state.placement != effective_placement || changed;
+        state.placement = effective_placement;
         let revision = context.map(|c| c.revision);
         let mut scope_update = None;
         if changed || state.context_revision != revision {
@@ -259,7 +266,7 @@ fn update_document(
                 scope_update = Some(scopes);
             }
         }
-        (cancel_old, place, scope_update)
+        (cancel_old, place, effective_placement, scope_update)
     });
     if cancel_old {
         // Hide the new editor from cancellation messages belonging to the old one.
@@ -268,7 +275,7 @@ fn update_document(
         write_local(|s| s.editor = editor);
     }
     if place {
-        set_position(hwnd, placement.map(|p| p.caret), 0xf);
+        set_position(hwnd, effective_placement.map(|p| p.caret), 0xf);
     }
     if let Some(scopes) = scopes {
         input_scopes::apply(hwnd, &scopes);

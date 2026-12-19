@@ -353,6 +353,16 @@ impl WindowInfo {
             "invalid source application name"
         );
         anyhow::ensure!(
+            self.app_group_id.as_ref().is_none_or(|group| {
+                !group.is_empty()
+                    && group.len() <= 128
+                    && group
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            }),
+            "invalid source application group identity"
+        );
+        anyhow::ensure!(
             self.process_start_time
                 .is_none_or(|time| time != 0 && self.process_id != 0),
             "invalid source process identity"
@@ -522,6 +532,20 @@ impl InputRequest {
                 *epoch != 0 && *mapping_id != 0,
                 "pointer epoch/mapping must be nonzero"
             ),
+            InputCommand::Hover { mapping_id, point } => {
+                anyhow::ensure!(*mapping_id != 0, "hover mapping must be nonzero");
+                validate_image_point(*point)?;
+            }
+            InputCommand::HoverWheel {
+                mapping_id,
+                point,
+                delta,
+                ..
+            } => {
+                anyhow::ensure!(*mapping_id != 0, "hover wheel mapping must be nonzero");
+                anyhow::ensure!(*delta != 0, "hover wheel delta must be nonzero");
+                validate_image_point(*point)?;
+            }
             InputCommand::Release => (),
         }
         Ok(())

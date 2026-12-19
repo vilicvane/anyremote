@@ -24,7 +24,7 @@ pub(crate) struct SurfacePoint {
     /// unrelated local window, another remote or a letterbox has no landing.
     pub landing: Option<MappedPointerPoint>,
     pub origin: Option<PressOrigin>,
-    pub(super) buttons: usize,
+    pub(crate) buttons: usize,
     pub modified: bool,
 }
 

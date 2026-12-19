@@ -215,12 +215,140 @@ impl Client {
         self.ordinary_pointer(event)
     }
 
+    pub(super) fn queue_unfocused_hover(
+        &mut self,
+        attachment: u64,
+        header: &VideoHeader,
+        sample: viewer::SurfacePoint,
+    ) -> Result<()> {
+        if !self.core.hover_pointer
+            || !self.core.remote_allowed()
+            || self.core.switching.busy()
+            || self.core.input.has_pressed_buttons()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+            || sample.buttons != 0
+            || sample.contact != 0
+            || header.attachment != attachment
+        {
+            return Ok(());
+        }
+        // In window mode, require a real unobstructed hit on this mapping's surface.
+        if matches!(
+            header.mapping,
+            anyremote_session::media::ViewMapping::Window { .. }
+        ) && !sample
+            .landing
+            .is_some_and(|landing| landing.attachment == attachment)
+        {
+            return Ok(());
+        }
+        let Some(point) = sample
+            .in_frame(header)
+            .filter(|p| in_view(*p, header.size, &header.mapping))
+        else {
+            return Ok(());
+        };
+        self.pending_hover = Some((attachment, header.mapping_id, point));
+        self.flush_hover()
+    }
+
+    pub(super) fn send_unfocused_wheel(
+        &mut self,
+        attachment: u64,
+        header: &VideoHeader,
+        sample: viewer::SurfacePoint,
+        delta: i16,
+        horizontal: bool,
+    ) -> Result<()> {
+        if delta == 0
+            || !self.core.hover_pointer
+            || !self.core.remote_allowed()
+            || self.core.switching.busy()
+            || self.core.input.has_pressed_buttons()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+            || sample.buttons != 0
+            || sample.contact != 0
+            || header.attachment != attachment
+        {
+            return Ok(());
+        }
+        if matches!(
+            header.mapping,
+            anyremote_session::media::ViewMapping::Window { .. }
+        ) && !sample
+            .landing
+            .is_some_and(|landing| landing.attachment == attachment)
+        {
+            return Ok(());
+        }
+        let Some(point) = sample
+            .in_frame(header)
+            .filter(|p| in_view(*p, header.size, &header.mapping))
+        else {
+            return Ok(());
+        };
+        let _ = self.core.send_hover_wheel(
+            attachment,
+            header.mapping_id,
+            point,
+            delta,
+            horizontal,
+            Instant::now(),
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn flush_hover(&mut self) -> Result<()> {
+        if self.hover_in_flight.is_some() {
+            if !self.core.remote_allowed()
+                || self.core.connection != crate::core::Connection::Connected
+            {
+                self.hover_in_flight = None;
+                self.pending_hover = None;
+            }
+            return Ok(());
+        }
+        let Some((attachment, mapping_id, point)) = self.pending_hover.take() else {
+            return Ok(());
+        };
+        if !self.core.hover_pointer
+            || !self.core.remote_allowed()
+            || self.core.switching.busy()
+            || self.core.input.has_pressed_buttons()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+        {
+            return Ok(());
+        }
+        if let Some(wire) = self
+            .core
+            .send_hover(attachment, mapping_id, point, Instant::now())?
+        {
+            self.hover_in_flight = Some(wire.get());
+        }
+        Ok(())
+    }
+
     fn ordinary_pointer(&mut self, event: viewer::Event) -> Result<()> {
         if !self.input_geometry_ready()
             || !self.core.remote_allowed()
             || !self.core.input.focused()
             || self.core.switching.busy()
         {
+            if let viewer::Event::Move(sample) = event
+                && let (Some(attachment), Some(header)) =
+                    (self.view.attachment, self.view.video.header().cloned())
+            {
+                return self.queue_unfocused_hover(attachment, &header, sample);
+            }
+            if let viewer::Event::Wheel(sample, delta, horizontal) = event
+                && let (Some(attachment), Some(header)) =
+                    (self.view.attachment, self.view.video.header().cloned())
+            {
+                return self.send_unfocused_wheel(attachment, &header, sample, delta, horizontal);
+            }
             if let viewer::Event::Button(_, button, false) = event
                 && self.core.input.owns_button(button)
             {

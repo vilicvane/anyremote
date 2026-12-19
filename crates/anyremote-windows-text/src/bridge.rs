@@ -5,6 +5,7 @@ use anyremote_text::{Operation, Reply};
 use anyremote_windows_control::TrackedWindow;
 use std::{
     mem::transmute,
+    os::windows::io::{FromRawHandle, OwnedHandle},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -16,7 +17,7 @@ use windows::{
         System::{Com::CoCreateGuid, LibraryLoader::*, Threading::*},
         UI::WindowsAndMessaging::*,
     },
-    core::{PCWSTR, s, w},
+    core::{BOOL, PCWSTR, s, w},
 };
 
 pub(crate) fn message() -> u32 {
@@ -31,6 +32,7 @@ pub(crate) fn unique() -> Result<[u64; 2]> {
 }
 pub(crate) struct Bridge {
     target: TrackedWindow,
+    dispatch_hwnd: HWND,
     pid: u32,
     tid: u32,
     hook: HHOOK,
@@ -41,7 +43,114 @@ pub(crate) struct Bridge {
     stop: HANDLE,
     timeout: Duration,
 }
+
+/// Returns the currently focused child/root HWND and UI thread inside `root`
+/// belonging to `pid`, if the foreground thread's focus currently lies within `root`.
+pub(crate) fn focused_dispatch_target(root: HWND, pid: u32) -> Option<(HWND, u32)> {
+    // SAFETY: Read-only Win32 focus/thread queries on live window handles.
+    unsafe {
+        let mut fg_gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut fg_gui).is_ok()
+            && !fg_gui.hwndFocus.0.is_null()
+            && GetAncestor(fg_gui.hwndFocus, GA_ROOT) == root
+        {
+            let mut focus_pid = 0u32;
+            let focus_tid = GetWindowThreadProcessId(fg_gui.hwndFocus, Some(&mut focus_pid));
+            if focus_tid != 0 && focus_pid == pid {
+                return Some((fg_gui.hwndFocus, focus_tid));
+            }
+        }
+        None
+    }
+}
+
+/// Resolves the UI thread and window inside `root` that actually hosts text
+/// focus (for example Windows 11 Notepad's `RichEditD2DPT` child running on a
+/// dedicated thread distinct from the top-level XAML frame thread).
+pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (HWND, u32) {
+    if let Some(focused) = focused_dispatch_target(root, pid) {
+        return focused;
+    }
+    // SAFETY: Read-only Win32 child enumeration and thread focus queries.
+    unsafe {
+        struct ChildSearch {
+            root: HWND,
+            pid: u32,
+            root_tid: u32,
+            focused_child: Option<(HWND, u32)>,
+            editor_child: Option<(HWND, u32)>,
+        }
+
+        unsafe extern "system" fn inspect_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: lparam points to ChildSearch alive for the EnumChildWindows call.
+            unsafe {
+                let state = &mut *(lparam.0 as *mut ChildSearch);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut child_pid = 0u32;
+                let child_tid = GetWindowThreadProcessId(hwnd, Some(&mut child_pid));
+                if child_pid != state.pid || child_tid == 0 || child_tid == state.root_tid {
+                    return BOOL(1);
+                }
+                if state.focused_child.is_none() {
+                    let mut child_gui = GUITHREADINFO {
+                        cbSize: size_of::<GUITHREADINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetGUIThreadInfo(child_tid, &mut child_gui).is_ok()
+                        && !child_gui.hwndFocus.0.is_null()
+                        && GetAncestor(child_gui.hwndFocus, GA_ROOT) == state.root
+                    {
+                        let mut fpid = 0u32;
+                        let ftid = GetWindowThreadProcessId(child_gui.hwndFocus, Some(&mut fpid));
+                        if fpid == state.pid && ftid == child_tid {
+                            state.focused_child = Some((child_gui.hwndFocus, child_tid));
+                            return BOOL(0);
+                        }
+                    }
+                }
+                if state.editor_child.is_none() {
+                    let mut class_buf = [0u16; 64];
+                    let len = GetClassNameW(hwnd, &mut class_buf);
+                    if len > 0 {
+                        let class = String::from_utf16_lossy(&class_buf[..len as usize])
+                            .to_ascii_lowercase();
+                        if class.starts_with("richedit") || class == "edit" {
+                            state.editor_child = Some((hwnd, child_tid));
+                        }
+                    }
+                }
+                BOOL(1)
+            }
+        }
+
+        let mut search = ChildSearch {
+            root,
+            pid,
+            root_tid,
+            focused_child: None,
+            editor_child: None,
+        };
+        let _ = EnumChildWindows(
+            Some(root),
+            Some(inspect_child),
+            LPARAM(&mut search as *mut ChildSearch as isize),
+        );
+        search
+            .focused_child
+            .or(search.editor_child)
+            .unwrap_or((root, root_tid))
+    }
+}
+
 impl Bridge {
+    pub(crate) fn dispatch_thread(&self) -> u32 {
+        self.tid
+    }
     pub(crate) fn attach(
         target: TrackedWindow,
         dll: &Path,
@@ -67,6 +176,11 @@ impl Bridge {
                 target_arch == caller_arch,
                 "text service requires matching target architecture"
             );
+            let (dispatch_hwnd, dispatch_tid) =
+                resolve_dispatch_target(target.hwnd(), snapshot.pid, snapshot.thread_id);
+            let target_thread = OpenThread(THREAD_SYNCHRONIZE, false, dispatch_tid)
+                .ok()
+                .map(|h| OwnedHandle::from_raw_handle(h.0));
             let module = LoadLibraryExW(
                 PCWSTR(wide(&dll.canonicalize()?.to_string_lossy()).as_ptr()),
                 None,
@@ -92,7 +206,7 @@ impl Bridge {
                         unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
                     >(entry)),
                     Some(HINSTANCE(module.0)),
-                    snapshot.thread_id,
+                    dispatch_tid,
                 )?)
             })();
             let hook = match hook {
@@ -107,8 +221,9 @@ impl Bridge {
             let marker_value = (lease[0] as usize).max(1) as u64;
             let this = Self {
                 target,
+                dispatch_hwnd,
                 pid: snapshot.pid,
-                tid: snapshot.thread_id,
+                tid: dispatch_tid,
                 hook,
                 module,
                 lease,
@@ -118,6 +233,7 @@ impl Bridge {
                 timeout,
             };
             this.target.validate()?;
+            shared.set_target_thread(target_thread);
             SetPropW(
                 this.target.hwnd(),
                 PCWSTR(this.marker.as_ptr()),
@@ -186,7 +302,7 @@ impl Bridge {
             }
             SetLastError(ERROR_SUCCESS);
             let dispatched = SendMessageTimeoutW(
-                self.target.hwnd(),
+                self.dispatch_hwnd,
                 message(),
                 WPARAM(std::process::id() as usize),
                 LPARAM(atom as isize),

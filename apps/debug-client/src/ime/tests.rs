@@ -287,6 +287,26 @@ fn only_matching_presentation_can_position_candidates() {
             document: [4, 10, 95, 97]
         })
     );
+    // Non-geometric WinEvents (such as Notepad updating its window title on
+    // the first composition character) advance input_revision before the next
+    // video frame arrives; Window-mode caret placement stays valid while
+    // position, layout, and bounds still match.
+    let mut title_only = g.clone();
+    title_only.input_revision += 3;
+    ime.server(&ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: title_only,
+        context: ctx.clone(),
+    });
+    assert_eq!(
+        ime.placement_in_image(&frame, &[]),
+        Some(ImePlacement {
+            caret: [12, 20, 12, 44],
+            document: [4, 10, 95, 97]
+        })
+    );
     ctx.clipped = true;
     ime.server(&observe(ctx.clone()));
     assert_eq!(ime.placement_in_image(&frame, &[]), None);

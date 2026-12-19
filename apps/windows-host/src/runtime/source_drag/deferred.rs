@@ -79,7 +79,9 @@ impl Scope {
                 matches!(e,
                 anyremote_session::KeyboardEvent::KeyEvent { epoch, .. } if *epoch == held)
             }),
-            InputCommand::BeginClick { .. } => false,
+            InputCommand::BeginClick { .. }
+            | InputCommand::Hover { .. }
+            | InputCommand::HoverWheel { .. } => false,
             InputCommand::Release => true,
         }
     }
@@ -382,6 +384,8 @@ fn command_kind(command: &InputCommand) -> &'static str {
             anyremote_session::TextCommand::Close { .. } => "text_close",
         },
         InputCommand::Wheel { .. } => "wheel",
+        InputCommand::Hover { .. } => "hover",
+        InputCommand::HoverWheel { .. } => "hover_wheel",
     }
 }
 

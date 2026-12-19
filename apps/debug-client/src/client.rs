@@ -146,6 +146,8 @@ struct Client {
     drag: crate::drag::Drag,
     recovering_picture: bool,
     ime_unavailable: bool,
+    pending_hover: Option<(u64, u64, [i32; 2])>,
+    hover_in_flight: Option<u64>,
 }
 
 #[path = "client_pointer.rs"]
@@ -217,8 +219,12 @@ impl Client {
                                         && w.visible
                                         && !w.minimized
                                         && w.role != anyremote_session::WindowRole::Menu
-                                        && w.geometry.input_revision
-                                            == surface.geometry.input_revision
+                                        && w.geometry.position_revision
+                                            == surface.geometry.position_revision
+                                        && w.geometry.layout_revision
+                                            == surface.geometry.layout_revision
+                                        && w.geometry.window == surface.geometry.window
+                                        && w.geometry.client == surface.geometry.client
                                 })
                         })?
                         .window_id,
@@ -403,6 +409,7 @@ impl Client {
                 if self.shown != current || refocus {
                     observer(EmbeddedEvent::Presenting {
                         app_id: window.app_id,
+                        app_group_id: window.app_group_id.clone(),
                         window_id: window.window_id,
                         hwnd: self.view.viewer.hwnd().0 as isize,
                     });
@@ -1740,6 +1747,11 @@ impl Client {
                 if embedded || self.viewport.pending.is_some() {
                     self.viewport_reply(&event)?;
                 }
+                if let ServerEvent::InputResult { request_id, .. } = &*event
+                    && self.hover_in_flight == Some(request_id.get())
+                {
+                    self.hover_in_flight = None;
+                }
                 if embedded {
                     self.restore_reply(&event);
                     self.window_mode_reply(&event)?;
@@ -2209,6 +2221,8 @@ fn run_viewer(
         drag: Default::default(),
         recovering_picture: false,
         ime_unavailable: false,
+        pending_hover: None,
+        hover_in_flight: None,
         directory_dirty: true,
         last_directory: None,
     };
@@ -2358,6 +2372,7 @@ impl ViewerPump {
         let parked_ready = client.tick_parked()?;
         client.flush_selection_press()?;
         client.flush_pointer()?;
+        client.flush_hover()?;
         // Poll may have armed keyboard input on a static frame. Deliver keys
         // waiting on that transition even when no more native events arrive.
         if client

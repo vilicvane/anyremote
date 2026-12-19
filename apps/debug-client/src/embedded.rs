@@ -140,6 +140,7 @@ pub enum EmbeddedEvent {
     /// Borrowed HWND, valid only during this callback, before showing its APP.
     Presenting {
         app_id: u64,
+        app_group_id: Option<String>,
         window_id: u64,
         hwnd: isize,
     },

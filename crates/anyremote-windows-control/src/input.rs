@@ -385,6 +385,153 @@ pub struct InputController {
     _thread: PhantomData<Rc<()>>,
 }
 
+fn ensure_no_physical_buttons_held() -> Result<(), Error> {
+    for button in Button::ALL {
+        // SAFETY: Fixed physical button VK query; refuses hover during any active click/drag.
+        if unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0 {
+            return Err(Error::ForeignInput(button.virtual_key()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hover_window(
+    target: &TrackedWindow,
+    geometry: &WindowSnapshot,
+    point: ClientPoint,
+) -> Result<POINT, Error> {
+    Desktop::current()?.ensure_active()?;
+    ensure_no_physical_buttons_held()?;
+    let current = target.snapshot()?;
+    if !current.visible || !current.enabled || current.minimized {
+        return Err(Error::StateChanged);
+    }
+    // Check geometric/layout identity without rejecting on non-geometric WinEvents
+    // such as window title or tooltip/state changes that advance input_revision.
+    if geometry.id != current.id
+        || geometry.position_revision != current.position_revision
+        || !geometry.layout_matches(&current)
+        || geometry.client != current.client
+    {
+        return Err(Error::StaleGeometry);
+    }
+    let screen = screen_point(&current, point)?;
+    if !current.client.contains(screen.x, screen.y) {
+        return Err(Error::OutsideTarget);
+    }
+    let _dpi = DpiScope::new()?;
+    // SAFETY: Read-only hit test of a physical screen coordinate; sends no messages.
+    let hit = unsafe { WindowFromPoint(screen) };
+    if !belongs(current.hwnd, hit) {
+        return Err(Error::OutsideTarget);
+    }
+    Ok(screen)
+}
+
+fn validate_hover_desktop(
+    display: &TrackedDisplay,
+    geometry: &crate::DisplaySnapshot,
+    point: ScreenPoint,
+) -> Result<POINT, Error> {
+    let desktop = Desktop::current()?;
+    desktop.ensure_active()?;
+    if display.desktop() != &desktop {
+        return Err(Error::WrongDesktop);
+    }
+    ensure_no_physical_buttons_held()?;
+    let current = display.snapshot()?;
+    if current.id != geometry.id
+        || current.revision != geometry.revision
+        || current.bounds != geometry.bounds
+    {
+        return Err(Error::StaleGeometry);
+    }
+    if !current.bounds.contains(point.x, point.y) {
+        return Err(Error::OutsideTarget);
+    }
+    Ok(POINT {
+        x: point.x,
+        y: point.y,
+    })
+}
+
+/// Moves the shared system pointer over an unfocused, unobstructed window target
+/// without claiming keyboard/button ownership or changing foreground focus.
+///
+/// Rejects if any physical mouse button is pressed, if the live window geometry
+/// no longer matches `geometry`, or if another window occludes the target pixel.
+pub fn hover_pointer(
+    target: &TrackedWindow,
+    geometry: &WindowSnapshot,
+    point: ClientPoint,
+) -> Result<(), Error> {
+    let screen = validate_hover_window(target, geometry, point)?;
+    inject_mouse(absolute_motion(screen)?)
+}
+
+/// Sends a mouse wheel scroll over an unfocused, unobstructed window target
+/// without claiming keyboard/button ownership or changing foreground focus.
+pub fn hover_wheel(
+    target: &TrackedWindow,
+    geometry: &WindowSnapshot,
+    point: ClientPoint,
+    delta: i16,
+    horizontal: bool,
+) -> Result<(), Error> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let screen = validate_hover_window(target, geometry, point)?;
+    let motion = absolute_motion(screen)?;
+    inject_mouse(MOUSEINPUT {
+        mouseData: i32::from(delta) as u32,
+        dwFlags: motion.dwFlags
+            | if horizontal {
+                MOUSEEVENTF_HWHEEL
+            } else {
+                MOUSEEVENTF_WHEEL
+            },
+        ..motion
+    })
+}
+
+/// Moves the shared system pointer over an authorized display without claiming
+/// keyboard/button ownership or changing foreground focus.
+pub fn hover_desktop_pointer(
+    display: &TrackedDisplay,
+    geometry: &crate::DisplaySnapshot,
+    point: ScreenPoint,
+) -> Result<(), Error> {
+    let screen = validate_hover_desktop(display, geometry, point)?;
+    inject_mouse(absolute_motion(screen)?)
+}
+
+/// Sends a mouse wheel scroll over an authorized display without claiming
+/// keyboard/button ownership or changing foreground focus.
+pub fn hover_desktop_wheel(
+    display: &TrackedDisplay,
+    geometry: &crate::DisplaySnapshot,
+    point: ScreenPoint,
+    delta: i16,
+    horizontal: bool,
+) -> Result<(), Error> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let screen = validate_hover_desktop(display, geometry, point)?;
+    let motion = absolute_motion(screen)?;
+    inject_mouse(MOUSEINPUT {
+        mouseData: i32::from(delta) as u32,
+        dwFlags: motion.dwFlags
+            | if horizontal {
+                MOUSEEVENTF_HWHEEL
+            } else {
+                MOUSEEVENTF_WHEEL
+            },
+        ..motion
+    })
+}
+
 impl InputController {
     /// Claims the current active desktop for this process's input controller.
     /// The tracked window need not be foreground until actual input is requested.

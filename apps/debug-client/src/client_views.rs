@@ -693,6 +693,7 @@ impl Client {
                 if let Some(observer) = &self.observer {
                     observer(EmbeddedEvent::Presenting {
                         app_id: window.app_id,
+                        app_group_id: window.app_group_id.clone(),
                         window_id: window.window_id,
                         hwnd: view.viewer.hwnd().0 as isize,
                     });
@@ -860,6 +861,16 @@ impl Client {
             viewer::Event::Unmap => {
                 self.views.close_requests.insert(id);
                 self.views.related.closing(&self.core, id);
+            }
+            viewer::Event::Move(sample) => {
+                if let Some(header) = view.video.header().cloned() {
+                    return self.queue_unfocused_hover(id, &header, sample);
+                }
+            }
+            viewer::Event::Wheel(sample, delta, horizontal) => {
+                if let Some(header) = view.video.header().cloned() {
+                    return self.send_unfocused_wheel(id, &header, sample, delta, horizontal);
+                }
             }
             _ => {}
         }

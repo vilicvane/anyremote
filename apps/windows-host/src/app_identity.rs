@@ -6,6 +6,7 @@
 
 use crate::native::ProcessLease;
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -16,6 +17,7 @@ use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, FILETIME, HANDLE, HWND},
         Storage::{
+            EnhancedStorage::PKEY_AppUserModel_ID,
             FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
             Packaging::Appx::GetApplicationUserModelId,
         },
@@ -25,8 +27,9 @@ use windows::{
         },
         UI::{
             Shell::{
-                FOLDERID_AppsFolder, IShellItem, KF_FLAG_DONT_VERIFY, SHCreateItemInKnownFolder,
-                SIGDN_NORMALDISPLAY,
+                FOLDERID_AppsFolder, IShellItem, KF_FLAG_DONT_VERIFY,
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY,
             },
             WindowsAndMessaging::{FindWindowExW, GetClassNameW, GetWindowThreadProcessId},
         },
@@ -334,23 +337,92 @@ pub(crate) fn sanitize_app_name(raw: &str) -> Option<String> {
     (!truncated.is_empty()).then(|| truncated.to_owned())
 }
 
+/// Reads an explicit per-window `PKEY_AppUserModel_ID` if the source window
+/// declared one (for example browser profiles, PWAs, or multi-identity apps).
+pub(crate) fn window_explicit_aumid(hwnd: HWND) -> Option<String> {
+    // SAFETY: read-only Shell property query for an existing top-level HWND.
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    // SAFETY: store is valid and PKEY_AppUserModel_ID is a static property key.
+    let value = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.ok()?;
+    if value.is_empty() {
+        return None;
+    }
+    let text = value.to_string();
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control))
+        .then(|| trimmed.to_owned())
+}
+
+/// Computes a compact, opaque taskbar grouping token matching Windows' native
+/// grouping priority: explicit window AUMID > packaged process AUMID > canonical
+/// executable path. Uses the same namespace for explicit window and process
+/// AUMIDs so windows with matching AppUserModelIDs always group together.
+pub(crate) fn taskbar_group_id(
+    window_aumid: Option<&str>,
+    process_aumid: Option<&str>,
+    image_path: Option<&Path>,
+) -> Option<String> {
+    let (kind, raw) = if let Some(aumid) = window_aumid.filter(|s| !s.trim().is_empty()) {
+        ("aumid", aumid.trim().to_lowercase())
+    } else if let Some(aumid) = process_aumid.filter(|s| !s.trim().is_empty()) {
+        ("aumid", aumid.trim().to_lowercase())
+    } else if let Some(path) = image_path
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let normalized = path
+            .trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(path.trim())
+            .to_lowercase();
+        ("exe", normalized)
+    } else {
+        return None;
+    };
+    let mut hash = Sha256::new();
+    hash.update(kind.as_bytes());
+    hash.update(b":");
+    hash.update(raw.as_bytes());
+    let digest = hash.finalize();
+    let mut hex = String::with_capacity(4 + 32);
+    hex.push_str("grp-");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+#[derive(Clone, Default)]
+struct CachedProcessIdentity {
+    app_name: Option<String>,
+    process_aumid: Option<String>,
+    image_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ResolvedIdentity {
+    pub app_name: Option<String>,
+    pub app_group_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct AppNameCache {
-    entries: HashMap<(u32, u64), Option<String>>,
+    entries: HashMap<(u32, u64), CachedProcessIdentity>,
 }
 
 impl AppNameCache {
-    pub(crate) fn resolve(
+    fn resolve_process(
         &mut self,
         target: &TrackedWindow,
         snapshot: &WindowSnapshot,
-    ) -> Option<String> {
+    ) -> Option<CachedProcessIdentity> {
         let effective_pid = hosted_uwp_pid(target.hwnd(), snapshot.pid);
         if effective_pid == snapshot.pid
             && let Some(start_time) = target.process_start_time()
             && let Some(cached) = self.entries.get(&(effective_pid, start_time))
         {
-            return cached.clone();
+            return Some(cached.clone());
         }
 
         let lease = ProcessLease::open(effective_pid).ok()?;
@@ -363,22 +435,46 @@ impl AppNameCache {
         };
 
         if let Some(cached) = self.entries.get(&(effective_pid, start_time)) {
-            return cached.clone();
+            return Some(cached.clone());
         }
 
-        let resolved = process_aumid(lease.handle())
-            .and_then(|aumid| apps_folder_display_name(&aumid))
-            .or_else(|| {
-                let image = process_image_path(lease.handle())?;
-                executable_friendly_name(&image)
-            });
+        let aumid = process_aumid(lease.handle());
+        let image_path = process_image_path(lease.handle());
+        let app_name = aumid
+            .as_deref()
+            .and_then(apps_folder_display_name)
+            .or_else(|| image_path.as_deref().and_then(executable_friendly_name));
+
+        let resolved = CachedProcessIdentity {
+            app_name,
+            process_aumid: aumid,
+            image_path,
+        };
 
         if self.entries.len() >= MAX_CACHE_ENTRIES {
             self.entries.clear();
         }
         self.entries
             .insert((effective_pid, start_time), resolved.clone());
-        resolved
+        Some(resolved)
+    }
+
+    pub(crate) fn resolve_identity(
+        &mut self,
+        target: &TrackedWindow,
+        snapshot: &WindowSnapshot,
+    ) -> ResolvedIdentity {
+        let window_aumid = window_explicit_aumid(target.hwnd());
+        let process = self.resolve_process(target, snapshot);
+        let app_group_id = taskbar_group_id(
+            window_aumid.as_deref(),
+            process.as_ref().and_then(|p| p.process_aumid.as_deref()),
+            process.as_ref().and_then(|p| p.image_path.as_deref()),
+        );
+        ResolvedIdentity {
+            app_name: process.and_then(|p| p.app_name),
+            app_group_id,
+        }
     }
 }
 
@@ -419,5 +515,45 @@ mod tests {
         assert!(clean.len() <= MAX_APP_NAME_BYTES);
         assert!(!clean.is_empty());
         assert_eq!(sanitize_app_name("  \0 \t "), None);
+    }
+
+    #[test]
+    fn taskbar_group_id_matches_windows_native_grouping_rules() {
+        let notepad_aumid = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+        let from_window = taskbar_group_id(Some(notepad_aumid), None, None).unwrap();
+        let from_process = taskbar_group_id(
+            None,
+            Some("microsoft.windowsnotepad_8wekyb3d8bbwe!app"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(from_window, from_process);
+        assert!(from_window.starts_with("grp-"));
+        assert_eq!(from_window.len(), 36);
+
+        let edge_p1 = taskbar_group_id(
+            Some("MSEdge.UserData.Profile1"),
+            None,
+            Some(Path::new(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            )),
+        )
+        .unwrap();
+        let edge_p2 = taskbar_group_id(
+            Some("MSEdge.UserData.Profile2"),
+            None,
+            Some(Path::new(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            )),
+        )
+        .unwrap();
+        assert_ne!(edge_p1, edge_p2);
+
+        let exe_a =
+            taskbar_group_id(None, None, Some(Path::new(r"C:\Windows\explorer.exe"))).unwrap();
+        let exe_b =
+            taskbar_group_id(None, None, Some(Path::new(r"\\?\c:\windows\Explorer.EXE"))).unwrap();
+        assert_eq!(exe_a, exe_b);
+        assert_eq!(taskbar_group_id(None, None, None), None);
     }
 }
