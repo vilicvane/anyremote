@@ -72,11 +72,12 @@ impl Anchor {
 
 #[derive(Default)]
 pub(super) struct RelatedWindows {
-    scope: Option<(u64, u64, u64)>,
+    scope: Option<(u64, u64)>,
     workspace_displays: bool,
     desktop_active: bool,
     desktop_grace_until: Option<Instant>,
     desktop_seen: BTreeSet<u64>,
+    foreground_born: BTreeSet<u64>,
     retried: BTreeSet<u64>,
     last_anchor: Option<Anchor>,
     watches: Vec<Watch>,
@@ -114,6 +115,10 @@ impl RelatedWindows {
         self.opening.is_some() && self.opening == id
     }
 
+    pub fn take_opening_foreground(&mut self, id: Option<u64>) -> bool {
+        id.is_some_and(|wid| self.is_opening(Some(wid)) && self.foreground_born.remove(&wid))
+    }
+
     pub fn expects(&self, id: u64) -> bool {
         self.opening == Some(id) || self.pending.contains(&id)
     }
@@ -122,11 +127,11 @@ impl RelatedWindows {
         let scope = core
             .connection_id
             .zip(core.windows_session())
-            .and_then(|(id, grant)| {
-                core.input_desktop
-                    .map(|(desktop, _)| (id, grant.generation, desktop))
+            .filter(|(_, grant)| {
+                grant.state == anyremote_session::WindowsSessionState::RemoteAllowed
+                    && !core.is_desktop()
             })
-            .filter(|_| core.remote_allowed() && !core.is_desktop() && !core.switching.busy());
+            .map(|(id, grant)| (id, grant.generation));
         if self.scope != scope {
             *self = Self {
                 scope,
@@ -136,13 +141,21 @@ impl RelatedWindows {
         } else {
             self.workspace_displays = core.workspace_displays;
         }
+        if !core.remote_allowed() || core.switching.busy() {
+            self.pending.clear();
+            self.foreground_born.clear();
+            self.retried.clear();
+            self.opening = None;
+            return false;
+        }
         scope.is_some()
     }
 
-    fn desktop_following(&self, core: &ClientCore, now: Instant) -> bool {
+    fn desktop_following(&self, core: &ClientCore, resume_pending: bool, now: Instant) -> bool {
         !core.displays.is_empty()
             && self.desktop_active
-            && (core.retained.keys().any(|&id| !core.closing_view(id))
+            && (resume_pending
+                || core.retained.keys().any(|&id| !core.closing_view(id))
                 || self.desktop_grace_until.is_some_and(|until| now < until))
     }
 
@@ -158,14 +171,20 @@ impl RelatedWindows {
     /// Called only after the Host has attached this root. Subsequent native
     /// retirements do not end the watch: the application can briefly own no
     /// mapped HWND while recreating one. A deliberate last close ends it.
+    #[cfg(test)]
     pub fn attached(&mut self, core: &ClientCore, w: &WindowInfo) {
+        self.attached_with_resume(core, w, false);
+    }
+
+    pub fn attached_with_resume(&mut self, core: &ClientCore, w: &WindowInfo, reopening: bool) {
         if !self.sync(core) || w.role != WindowRole::Independent {
             return;
         }
-        if core.retained.len() == 1 && !self.is_opening(Some(w.window_id)) {
+        if core.retained.len() == 1 && !reopening && !self.is_opening(Some(w.window_id)) {
             self.watches.clear();
             self.pending.clear();
             self.desktop_seen.clear();
+            self.foreground_born.clear();
             self.retried.clear();
             self.desktop_active = false;
             self.desktop_grace_until = None;
@@ -178,7 +197,13 @@ impl RelatedWindows {
             self.desktop_seen.insert(w.window_id);
             self.desktop_grace_until = None;
         }
-        if self.watches.iter().any(|watch| watch.instance.includes(w)) {
+        if let Some(watch) = self
+            .watches
+            .iter_mut()
+            .find(|watch| watch.instance.includes(w) || watch.seen.contains(&w.window_id))
+        {
+            watch.instance.app = w.app_id;
+            watch.seen.insert(w.window_id);
             return;
         }
         if self.watches.len() == MAX_WINDOW_VIEWS {
@@ -217,7 +242,7 @@ impl RelatedWindows {
         now: Instant,
     ) -> bool {
         if !self.sync(core)
-            || !self.desktop_following(core, now)
+            || !self.desktop_following(core, false, now)
             || window.role != WindowRole::Independent
             || !window.visible
             || window.minimized
@@ -229,6 +254,7 @@ impl RelatedWindows {
             return false;
         }
         self.desktop_seen.insert(window.window_id);
+        self.foreground_born.insert(window.window_id);
         self.enqueue(window.window_id);
         self.expects(window.window_id)
     }
@@ -246,22 +272,45 @@ impl RelatedWindows {
             matched |= self.desktop_seen.insert(w.window_id);
         }
         if matched && w.role == WindowRole::Independent {
+            if w.foreground {
+                self.foreground_born.insert(w.window_id);
+            }
             self.enqueue(w.window_id);
         }
     }
 
-    pub fn observe(&mut self, core: &ClientCore, event: &ServerEvent) {
-        self.observe_at(core, event, Instant::now());
+    pub fn on_desktop_ready(&mut self, core: &ClientCore, resume_pending: bool, now: Instant) {
+        if !self.sync(core) || (self.watches.is_empty() && !self.desktop_active) {
+            return;
+        }
+        if self.desktop_active && resume_pending {
+            self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
+        }
+        let desktop_following = self.desktop_following(core, resume_pending, now);
+        for w in &core.windows {
+            self.observe_root(w, desktop_following);
+        }
     }
 
-    pub fn observe_at(&mut self, core: &ClientCore, event: &ServerEvent, now: Instant) {
+    #[cfg(test)]
+    pub fn observe(&mut self, core: &ClientCore, event: &ServerEvent) {
+        self.observe_with_resume(core, event, false, Instant::now());
+    }
+
+    pub fn observe_with_resume(
+        &mut self,
+        core: &ClientCore,
+        event: &ServerEvent,
+        resume_pending: bool,
+        now: Instant,
+    ) {
         if !self.sync(core) || (self.watches.is_empty() && !self.desktop_active) {
             return;
         }
         if let ServerEvent::Displays { displays, .. } = event
             && !displays.is_empty()
             && !self.desktop_active
-            && core.retained.keys().any(|&id| !core.closing_view(id))
+            && (resume_pending || core.retained.keys().any(|&id| !core.closing_view(id)))
         {
             self.desktop_seen = core.windows.iter().map(|win| win.window_id).collect();
             self.desktop_active = true;
@@ -280,9 +329,14 @@ impl RelatedWindows {
         {
             self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
         }
-        let desktop_following = self.desktop_following(core, now);
+        let desktop_following = self.desktop_following(core, resume_pending, now);
         match event {
             ServerEvent::WindowOpened { window } => self.observe_root(window, desktop_following),
+            ServerEvent::WindowChanged { window, .. } => {
+                if window.foreground && self.expects(window.window_id) {
+                    self.foreground_born.insert(window.window_id);
+                }
+            }
             ServerEvent::Windows { windows, .. } => {
                 for w in windows {
                     self.observe_root(w, desktop_following);
@@ -290,6 +344,7 @@ impl RelatedWindows {
             }
             ServerEvent::WindowClosed { window_id } => {
                 self.pending.retain(|id| id != window_id);
+                self.foreground_born.remove(window_id);
                 self.retried.remove(window_id);
             }
             ServerEvent::Error { request_id, .. } => {
@@ -373,7 +428,7 @@ impl RelatedWindows {
         if core.retained.len() >= MAX_WINDOW_VIEWS {
             self.pending.clear();
         }
-        let desktop_following = self.desktop_following(core, now);
+        let desktop_following = self.desktop_following(core, false, now);
         let mut next = None;
         self.pending.retain(|&id| {
             let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {

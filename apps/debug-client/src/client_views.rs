@@ -22,6 +22,9 @@ pub(super) struct ViewSlot {
     pub selection_press: Option<viewer::SelectionPress>,
     pub configured: bool,
     pub background_once: bool,
+    pub reopening_background: bool,
+    pub related_foreground_once: bool,
+    pub related_born_foreground: bool,
     pub modes: window_mode::Modes,
 }
 
@@ -131,6 +134,9 @@ impl Views {
             selection_press: None,
             configured,
             background_once: false,
+            reopening_background: false,
+            related_foreground_once: false,
+            related_born_foreground: false,
             modes: Default::default(),
         })
     }
@@ -635,6 +641,12 @@ impl Client {
                 picture.display(display, None, false);
             }
             let mut view = self.views.create(attachment, picture)?;
+            let reopening = self.views.resume.is_reopening(attachment.target);
+            let related_opening = self.views.related.is_opening(attachment.target.window_id());
+            let related_born_fg = self
+                .views
+                .related
+                .take_opening_foreground(attachment.target.window_id());
             if let Some(window) = self
                 .core
                 .windows
@@ -648,10 +660,14 @@ impl Client {
                         .configure_mapping_at(attachment.id, window, Some(origin))?;
                     view.configured = true;
                 }
-                self.views.related.attached(&self.core, window);
+                self.views
+                    .related
+                    .attached_with_resume(&self.core, window, reopening);
             }
-            view.background_once = self.views.resume.is_reopening(attachment.target)
-                || self.views.related.is_opening(attachment.target.window_id());
+            view.background_once = reopening || related_opening;
+            view.reopening_background = reopening && Some(attachment.id) != next;
+            view.related_foreground_once = related_opening;
+            view.related_born_foreground = related_born_fg;
             if Some(attachment.id) != next
                 && let Some(window) = self
                     .core
@@ -968,7 +984,7 @@ impl Client {
             return Ok(());
         }
         if let Some(req) = self.views.deferred_api_view.take() {
-            self.views.resume = Default::default();
+            self.views.resume.apply_view_action(req.action, &self.core);
             if let Err(error) =
                 self.core
                     .request_view(req.id, req.connection_id, req.action, Instant::now())
@@ -1005,11 +1021,15 @@ impl Client {
         } else {
             return Ok(());
         };
-        self.views.resume = Default::default();
+        self.views.resume.apply_view_action(action, &self.core);
         self.core.request_native_view(action, Instant::now())
     }
 
     pub(super) fn tick_parked(&mut self) -> Result<bool> {
+        let local_viewer_foreground = self.view.viewer.is_foreground()
+            || self.views.parked.values().any(|v| v.viewer.is_foreground());
+        let selected_hwnd = self.view.viewer.hwnd();
+        let foreground_root = crate::window_catalog::foreground_root(&self.core.windows);
         let mut ready = false;
         for (id, view) in &mut self.views.parked {
             let Some(attachment) = self
@@ -1038,7 +1058,23 @@ impl Client {
                     std::mem::take(&mut view.background_once) && view.picture.unrestricted();
                 let requested = view.picture.presented(header);
                 if (recovered || requested) && self.defer_window_focus {
-                    view.viewer.show_background_if_hidden();
+                    let born_fg = std::mem::take(&mut view.related_born_foreground);
+                    let focus_related = std::mem::take(&mut view.related_foreground_once)
+                        && (born_fg
+                            || attachment
+                                .target
+                                .window_id()
+                                .is_some_and(|wid| foreground_root == Some(wid)))
+                        && (local_viewer_foreground
+                            || crate::uac_view::take_recent_uac_foreground_handoff());
+                    let below_selected = std::mem::take(&mut view.reopening_background);
+                    if focus_related {
+                        view.viewer.show_mapping();
+                    } else if below_selected {
+                        view.viewer.show_background_below_if_hidden(selected_hwnd);
+                    } else {
+                        view.viewer.show_background_if_hidden();
+                    }
                 }
             }
             if update.keyframe {

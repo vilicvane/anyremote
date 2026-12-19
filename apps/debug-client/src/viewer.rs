@@ -1282,6 +1282,31 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn show_background_below_if_hidden(&self, above: HWND) {
+        // SAFETY: the viewer owns this root HWND on the calling thread.
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                self.show_background();
+                if !above.0.is_null()
+                    && above != self.hwnd
+                    && IsWindow(Some(above)).as_bool()
+                    && IsWindowVisible(above).as_bool()
+                    && !IsIconic(self.hwnd).as_bool()
+                {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(above),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn show_mapping(&self) {
         // SAFETY: restore/show and request foreground for this process's own
         // window. Windows can decline foreground; clicking still grants focus.

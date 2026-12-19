@@ -59,18 +59,72 @@ fn anchored_client_point(
     })
 }
 
-fn native_loop(
-    target: &TrackedWindow,
-    snapshot: &WindowSnapshot,
-) -> std::result::Result<GUITHREADINFO, &'static str> {
+pub(super) fn gui_thread_info(thread: u32) -> windows::core::Result<GUITHREADINFO> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT},
+        System::Threading::{
+            OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, WaitForSingleObject,
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
     let mut gui = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: the retained target supplies the thread identity. Only the caller's
-    // initialized structure is written; no message enters the source process.
-    unsafe { GetGUIThreadInfo(snapshot.thread_id, &mut gui) }
-        .map_err(|_| "GUI thread unavailable")?;
+    // SAFETY: read-only thread queue inspection into caller-owned storage.
+    match unsafe { GetGUIThreadInfo(thread, &mut gui) } {
+        Ok(()) => Ok(gui),
+        Err(err)
+            if thread != 0
+                && err.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) =>
+        {
+            // SAFETY: check whether the console client thread is alive before consulting thread 0.
+            let Ok(handle) = (unsafe {
+                OpenThread(
+                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+                    false,
+                    thread,
+                )
+            }) else {
+                return Err(err);
+            };
+            let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+            let _ = unsafe { CloseHandle(handle) };
+            if !alive {
+                return Err(err);
+            }
+            let mut fg = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: query foreground queue (used by conhost.exe for ConsoleWindowClass).
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            if unsafe { GetGUIThreadInfo(0, &mut fg) }.is_ok()
+                && [
+                    fg.hwndActive,
+                    fg.hwndFocus,
+                    fg.hwndCapture,
+                    fg.hwndMoveSize,
+                    fg.hwndMenuOwner,
+                    fg_hwnd,
+                ]
+                .into_iter()
+                .any(|h| !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == thread)
+            {
+                Ok(fg)
+            } else {
+                Ok(gui)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn native_loop(
+    target: &TrackedWindow,
+    snapshot: &WindowSnapshot,
+) -> std::result::Result<GUITHREADINFO, &'static str> {
+    let gui = gui_thread_info(snapshot.thread_id).map_err(|_| "GUI thread unavailable")?;
     if !gui.flags.contains(GUI_INMOVESIZE) {
         return Err("no native move/size loop");
     }
@@ -113,12 +167,7 @@ fn check_point_on_root(
     let _dpi = native::PhysicalPixels::new()?;
     let hit = relation(window_at_pixel(hwnd, POINT { x, y }));
     let capture = |thread| -> Result<_> {
-        let mut gui = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: read only the capture on the target and foreground queues.
-        unsafe { GetGUIThreadInfo(thread, &mut gui) }?;
+        let gui = gui_thread_info(thread)?;
         Ok((
             relation(gui.hwndCapture),
             gui.flags.contains(GUI_INMOVESIZE) && gui.hwndMoveSize == hwnd,

@@ -23,8 +23,8 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo, GetPropW,
-            GetWindowThreadProcessId, IsWindow, RemovePropW, SetPropW,
+            GA_ROOT, GetAncestor, GetPropW, GetWindowThreadProcessId, IsWindow, RemovePropW,
+            SetPropW,
         },
     },
     core::PCWSTR,
@@ -195,17 +195,12 @@ impl Origin {
         if !self.alive()? {
             return Ok(None);
         }
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: The live retained thread identifies the output query. A
-        // shared input queue's capture is not yet authorized by this read.
-        let observed = unsafe { GetGUIThreadInfo(self.thread_id, &mut info) };
+        let observed = super::raw_gui_info(self.thread_id);
         if !self.alive()? {
             return Ok(None);
         }
-        observed.map_err(|error| Error::native("read retained thread capture", error))?;
+        let info =
+            observed.map_err(|error| Error::native("read retained thread capture", error))?;
         Ok((!info.hwndCapture.0.is_null()).then_some(info.hwndCapture))
     }
 

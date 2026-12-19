@@ -134,15 +134,25 @@ impl Runtime {
             return;
         }
         self.desktop_ready_revision = Some(current.revision);
+        if self.desktop_authorized {
+            // Readiness can change without any HWND event. Publish surviving
+            // and newly created roots before InputDesktopReady so client
+            // DesktopResume sees the post-interruption catalog immediately.
+            self.observe();
+            if !self.ordinary_desktop_ready()
+                || self.desktop_ready_revision != Some(current.revision)
+            {
+                return;
+            }
+            if self.observation_recovery.is_some() {
+                self.desktop_ready_revision = None;
+                return;
+            }
+        }
         self.refresh_attention();
         self.broadcast(ServerEvent::InputDesktopReady {
             revision: current.revision,
         });
-        if self.desktop_authorized {
-            // Readiness can change without any HWND event. Publish the newly
-            // authorized roots even if no client sends another request.
-            self.observe();
-        }
     }
 
     pub(super) fn desktop_blocks(&mut self, connection: u64, request: &ControlRequest) -> bool {

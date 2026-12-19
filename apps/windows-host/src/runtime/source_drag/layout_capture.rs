@@ -14,15 +14,11 @@ pub(super) struct LandingGrant {
 // This check affects scheduling. try_input revalidates actual capture for UP.
 fn source_owns_capture(source: &WindowSnapshot) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::IsChild;
-    let mut info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
+    let Ok(info) = gui_thread_info(source.thread_id) else {
+        return false;
     };
-    // SAFETY: read the source queue and compare window relationships.
-    unsafe {
-        GetGUIThreadInfo(source.thread_id, &mut info).is_ok()
-            && (info.hwndCapture == source.hwnd || IsChild(source.hwnd, info.hwndCapture).as_bool())
-    }
+    // SAFETY: compare capture HWND relationship against the source window.
+    unsafe { info.hwndCapture == source.hwnd || IsChild(source.hwnd, info.hwndCapture).as_bool() }
 }
 
 fn current_physical_cursor() -> Option<ScreenPoint> {

@@ -1052,7 +1052,11 @@ impl Client {
             return Ok(());
         }
         if self.view.picture.presented(header) && self.defer_window_focus {
-            self.view.viewer.show_background_if_hidden();
+            if crate::uac_view::take_recent_uac_foreground_handoff() {
+                self.view.viewer.show_mapping();
+            } else {
+                self.view.viewer.show_background_if_hidden();
+            }
         }
         self.emit(json!({"event":"viewport_presented","attachment":header.attachment,"mapping_id":header.mapping_id,"size":header.size}))?;
         self.refresh_mapping_title()?;
@@ -1455,12 +1459,23 @@ impl Client {
         }
     }
     fn incoming(&mut self, incoming: Incoming) -> Result<()> {
-        if matches!(
-            &incoming,
-            Incoming::View { .. } | Incoming::Select { .. } | Incoming::DesktopAction { .. }
-        ) {
-            self.views.resume = Default::default();
-            self.forget_selection_presses();
+        match &incoming {
+            Incoming::Select { .. }
+            | Incoming::DesktopAction {
+                action: crate::DesktopAction::ReturnLocal(_),
+                ..
+            } => {
+                self.views.resume = Default::default();
+                self.forget_selection_presses();
+            }
+            Incoming::View { action, .. } => {
+                self.views.resume.apply_view_action(*action, &self.core);
+                self.forget_selection_presses();
+            }
+            Incoming::DesktopAction { action, .. } if action.is_launch() => {
+                self.forget_selection_presses();
+            }
+            _ => {}
         }
         match incoming {
             Incoming::FocusPresented {
@@ -1681,8 +1696,14 @@ impl Client {
                     event.validate()?;
                 }
                 if embedded {
+                    let resume_pending = self.views.resume.has_pending();
                     self.remember_related_anchor(&event);
-                    self.views.related.observe(&self.core, &event);
+                    self.views.related.observe_with_resume(
+                        &self.core,
+                        &event,
+                        resume_pending,
+                        Instant::now(),
+                    );
                     self.observe_interruption(&event);
                     self.observe_foreground(&event);
                     self.observe_window_pictures(&event);
@@ -1733,7 +1754,15 @@ impl Client {
                         | TrayIcons { .. }
                         | TrayIconsChanged { .. }
                 );
+                let is_desktop_ready = matches!(&*event, InputDesktopReady { .. });
                 self.core.server(*event, Instant::now())?;
+                if embedded && is_desktop_ready {
+                    self.views.related.on_desktop_ready(
+                        &self.core,
+                        self.views.resume.has_pending(),
+                        Instant::now(),
+                    );
+                }
             }
             Incoming::DragFeedback(packet) => {
                 if let Err(error) = self.view.viewer.feedback(&packet) {
@@ -2126,6 +2155,9 @@ fn run_viewer(
             selection_press: None,
             configured: false,
             background_once: false,
+            reopening_background: false,
+            related_foreground_once: false,
+            related_born_foreground: false,
             modes: Default::default(),
         },
         views,
@@ -2328,6 +2360,7 @@ impl ViewerPump {
                 .resume
                 .advance(&mut client.core, viewport_pending)?;
             if !viewport_pending
+                && !client.views.resume.has_pending()
                 && client.views.close_requests.is_empty()
                 && client.views.deferred_api_view.is_none()
                 && matches!(client.pointer_route, PointerRoute::Direct)

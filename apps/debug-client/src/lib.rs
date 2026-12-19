@@ -61,7 +61,7 @@ pub use embedded::{
     WindowPresentation,
 };
 #[cfg(windows)]
-pub use uac_view::is_uac_viewer_window;
+pub use uac_view::{focus_live_uac_viewer_window, is_uac_viewer_window};
 #[cfg(windows)]
 pub use viewer::mapped_window_client_point;
 

@@ -209,6 +209,10 @@ pub fn is_uac_prompt_active() -> bool {
 }
 
 pub fn show(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    if anyremote_debug_client::focus_live_uac_viewer_window() {
+        return Ok(());
+    }
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
     #[cfg(windows)]
     {

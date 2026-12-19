@@ -2255,8 +2255,7 @@ impl NativeKeyboard {
     }
 
     fn check_foreign_modifiers(&self, thread: u32, owned: &[KeyIdentity]) -> Result<(), Error> {
-        // SAFETY: Read-only layout query for the validated target thread.
-        let layout = unsafe { GetKeyboardLayout(thread) };
+        let layout = thread_keyboard_layout(thread);
         let codes = owned
             .iter()
             .map(|&key| map_key(key, layout))
@@ -2305,8 +2304,7 @@ impl KeyboardBackend for NativeKeyboard {
     }
     fn key_code(&self, key: KeyIdentity) -> Result<u16, Error> {
         let target = self.destination()?;
-        // SAFETY: Read-only layout query for the validated target thread.
-        map_key(key, unsafe { GetKeyboardLayout(target.thread_id) })
+        map_key(key, thread_keyboard_layout(target.thread_id))
     }
     fn is_down(&self, key_code: u16) -> Result<bool, Error> {
         // SAFETY: Key code is validated by the receiver; no pointers are used.
@@ -2395,15 +2393,94 @@ fn submit_mouse(mouse: MOUSEINPUT, send: impl FnOnce(INPUT) -> u32) -> Result<()
         Err(Error::InputRejected)
     }
 }
-fn gui_info(thread: u32) -> Result<GUITHREADINFO, Error> {
+fn thread_keyboard_layout(thread: u32) -> HKL {
+    // SAFETY: Read-only layout query; falls back to the foreground queue layout (0)
+    // when a ConsoleWindowClass target reports a non-GUI console client thread.
+    let layout = unsafe { GetKeyboardLayout(thread) };
+    if layout.0.is_null() && thread != 0 {
+        unsafe { GetKeyboardLayout(0) }
+    } else {
+        layout
+    }
+}
+
+fn live_os_thread(thread: u32) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{
+            OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, WaitForSingleObject,
+        },
+    };
+    if thread == 0 {
+        return false;
+    }
+    // SAFETY: Query/wait-only thread handle closed immediately after 0ms state check.
+    let Ok(handle) = (unsafe {
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
+            false,
+            thread,
+        )
+    }) else {
+        return false;
+    };
+    let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+    let _ = unsafe { CloseHandle(handle) };
+    alive
+}
+
+fn foreground_gui_belongs_to_thread(fg: &GUITHREADINFO, thread: u32) -> bool {
+    // SAFETY: Read-only window thread queries on candidate handles.
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    [
+        fg.hwndActive,
+        fg.hwndFocus,
+        fg.hwndCapture,
+        fg.hwndMoveSize,
+        fg.hwndMenuOwner,
+        fg_hwnd,
+    ]
+    .into_iter()
+    .any(|h| !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == thread)
+}
+
+pub(crate) fn raw_gui_info(thread: u32) -> windows::core::Result<GUITHREADINFO> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: Correctly sized native output structure remains live for the call.
-    unsafe { GetGUIThreadInfo(thread, &mut info) }
-        .map_err(|e| Error::native("GetGUIThreadInfo", e))?;
-    Ok(info)
+    match unsafe { GetGUIThreadInfo(thread, &mut info) } {
+        Ok(()) => Ok(info),
+        Err(err)
+            if thread != 0
+                && err.code()
+                    == windows::core::HRESULT::from_win32(
+                        windows::Win32::Foundation::ERROR_INVALID_PARAMETER.0,
+                    )
+                && live_os_thread(thread) =>
+        {
+            let mut fg = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Thread 0 queries the active desktop's foreground GUI queue,
+            // which conhost.exe owns for ConsoleWindowClass windows whose reported
+            // GetWindowThreadProcessId names the non-GUI console client thread.
+            if unsafe { GetGUIThreadInfo(0, &mut fg) }.is_ok()
+                && foreground_gui_belongs_to_thread(&fg, thread)
+            {
+                Ok(fg)
+            } else {
+                Ok(info)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn gui_info(thread: u32) -> Result<GUITHREADINFO, Error> {
+    raw_gui_info(thread).map_err(|e| Error::native("GetGUIThreadInfo", e))
 }
 fn belongs(parent: HWND, window: HWND) -> bool {
     // SAFETY: Native identity query only; invalid handles simply fail the check.
@@ -2588,5 +2665,27 @@ mod tests {
         assert!(normalize(-1921, -1920, 3840).is_err());
         assert!(normalize(0, 0, 0).is_err());
         assert!(normalize(0, 0, 65537).is_err());
+    }
+
+    #[test]
+    fn non_gui_live_thread_falls_back_cleanly_while_exited_thread_fails() {
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: thread ID query on the current OS thread without calling any User32 GUI API.
+            let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            tid_tx.send(tid).unwrap();
+            let _ = stop_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        let info = raw_gui_info(tid).expect("live non-GUI thread (conhost model) must succeed");
+        assert!(info.hwndCapture.0.is_null());
+        assert!(!thread_keyboard_layout(tid).0.is_null());
+        stop_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            raw_gui_info(tid).is_err(),
+            "exited thread must still fail GetGUIThreadInfo"
+        );
     }
 }

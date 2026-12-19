@@ -474,3 +474,255 @@ fn unknown_session_cannot_launch_attach_or_send_input() {
     core.control(5, Command::WindowsSessionStatus, now).unwrap();
     assert_eq!(core.pending_count(), 2);
 }
+
+#[test]
+fn uac_winlogon_round_trip_restores_reindexed_windows_and_auto_maps_new_elevated_root() {
+    use crate::{
+        desktop_resume::{DesktopResume, WindowPosition},
+        related_windows::RelatedWindows,
+    };
+    use anyremote_session::{DisplayInfo, InputDesktopState, RetirementReason, ViewInfo};
+
+    let now = Instant::now();
+    let mut core = tests::active();
+    core.displays.push(DisplayInfo {
+        display_id: 1,
+        revision: 1,
+        name: "DISPLAY1".into(),
+        primary: true,
+        dpi: 96,
+        bounds: [0, 0, 1920, 1080],
+    });
+
+    // Window 20 (mapped parked, app_id 1), Window 72 (mapped selected, app_id 2),
+    // and Window 40 (pre-existing unmapped background window, app_id 3).
+    let mut win20 = core.windows[0].clone();
+    win20.window_id = 20;
+    win20.app_id = 1;
+    let mut win72 = win20.clone();
+    win72.window_id = 72;
+    win72.app_id = 2;
+    let mut win40 = win20.clone();
+    win40.window_id = 40;
+    win40.app_id = 3;
+    win40.foreground = false;
+    core.windows = vec![win20.clone(), win72.clone(), win40.clone()];
+
+    let att20 = Attachment {
+        id: 10,
+        connection_id: 1,
+        target: ViewTarget::Window {
+            app_id: 1,
+            window_id: 20,
+        },
+    };
+    let att72 = Attachment {
+        id: 11,
+        connection_id: 1,
+        target: ViewTarget::Window {
+            app_id: 2,
+            window_id: 72,
+        },
+    };
+    core.retained.insert(att20.id, att20.clone());
+    core.retained.insert(att72.id, att72.clone());
+    core.attachment = Some(att72.clone());
+
+    let mut resume = DesktopResume::default();
+    let mut related = RelatedWindows::default();
+    related.attached(&core, &win20);
+    related.attached(&core, &win72);
+
+    let deliver = |core: &mut ClientCore,
+                   resume: &mut DesktopResume,
+                   related: &mut RelatedWindows,
+                   event: ServerEvent| {
+        let is_ready = matches!(event, ServerEvent::InputDesktopReady { .. });
+        related.observe_with_resume(core, &event, resume.has_pending(), now);
+        resume.observe(core, &event, |id| {
+            Some(WindowPosition {
+                bounds: [id as i32 * 10, 20, 800, 600],
+                frame: None,
+                maximized: false,
+                minimized: false,
+            })
+        });
+        core.server(event, now).unwrap();
+        if is_ready {
+            related.on_desktop_ready(core, resume.has_pending(), now);
+        }
+    };
+
+    // Enter WinlogonDesktop (UAC): retire both attachments and close ordinary desktop catalog.
+    deliver(
+        &mut core,
+        &mut resume,
+        &mut related,
+        ServerEvent::InputDesktopChanged {
+            revision: 2,
+            state: InputDesktopState::WinlogonDesktop,
+        },
+    );
+    for id in [10, 11] {
+        deliver(
+            &mut core,
+            &mut resume,
+            &mut related,
+            ServerEvent::AttachmentRetired {
+                attachment: id,
+                reason: RetirementReason::Failure(Failure {
+                    code: ErrorCode::SessionUnavailable,
+                    message: "input desktop changed".into(),
+                }),
+                cleanup: CleanupResult::Complete,
+            },
+        );
+    }
+    for wid in [20, 72, 40] {
+        deliver(
+            &mut core,
+            &mut resume,
+            &mut related,
+            ServerEvent::WindowClosed { window_id: wid },
+        );
+    }
+    assert!(core.windows.is_empty());
+
+    // Return to DefaultActive: host publishes surviving roots with freshly minted app_ids
+    // plus newly elevated Administrator cmd (window_id 99) BEFORE InputDesktopReady.
+    deliver(
+        &mut core,
+        &mut resume,
+        &mut related,
+        ServerEvent::InputDesktopChanged {
+            revision: 3,
+            state: InputDesktopState::DefaultActive,
+        },
+    );
+    let mut reindexed20 = win20;
+    reindexed20.app_id = 101;
+    let mut reindexed72 = win72;
+    reindexed72.app_id = 102;
+    let mut reindexed40 = win40;
+    reindexed40.app_id = 103;
+    let mut elevated99 = reindexed72.clone();
+    elevated99.window_id = 99;
+    elevated99.app_id = 104;
+    elevated99.foreground = true;
+
+    for w in [
+        reindexed20.clone(),
+        reindexed72.clone(),
+        reindexed40,
+        elevated99.clone(),
+    ] {
+        deliver(
+            &mut core,
+            &mut resume,
+            &mut related,
+            ServerEvent::WindowOpened { window: w },
+        );
+    }
+    deliver(
+        &mut core,
+        &mut resume,
+        &mut related,
+        ServerEvent::InputDesktopReady { revision: 3 },
+    );
+    core.take_effects();
+
+    // Step 1: DesktopResume restores selected window 72 (despite app_id 2 -> 102) and keeps placement.
+    resume.advance(&mut core, false).unwrap();
+    let new_target72 = ViewTarget::Window {
+        app_id: 102,
+        window_id: 72,
+    };
+    assert!(resume.is_reopening(new_target72));
+    assert_eq!(resume.placement(new_target72).unwrap().bounds[0], 110);
+    let req72 = core.wire;
+    deliver(
+        &mut core,
+        &mut resume,
+        &mut related,
+        ServerEvent::Attached {
+            request_id: RequestId::new(req72).unwrap(),
+            attachment: Attachment {
+                id: 21,
+                connection_id: 1,
+                target: new_target72,
+            },
+            view: ViewInfo::Window(reindexed72.clone()),
+            selected: true,
+        },
+    );
+    related.attached_with_resume(&core, &reindexed72, resume.is_reopening(new_target72));
+    core.take_effects();
+
+    // Explicit focus/select on restored window 72 must not abort restoring parked window 20.
+    resume.apply_view_action(crate::core::ViewAction::Select(21), &core);
+    assert!(resume.has_pending());
+
+    // Step 2: DesktopResume restores parked window 20 (despite app_id 1 -> 101).
+    resume.advance(&mut core, false).unwrap();
+    let new_target20 = ViewTarget::Window {
+        app_id: 101,
+        window_id: 20,
+    };
+    assert!(resume.is_reopening(new_target20));
+    assert_eq!(resume.placement(new_target20).unwrap().bounds[0], 100);
+    let req20 = core.wire;
+    deliver(
+        &mut core,
+        &mut resume,
+        &mut related,
+        ServerEvent::Attached {
+            request_id: RequestId::new(req20).unwrap(),
+            attachment: Attachment {
+                id: 22,
+                connection_id: 1,
+                target: new_target20,
+            },
+            view: ViewInfo::Window(reindexed20.clone()),
+            selected: false,
+        },
+    );
+    related.attached_with_resume(&core, &reindexed20, resume.is_reopening(new_target20));
+    core.take_effects();
+
+    resume.advance(&mut core, false).unwrap();
+    assert!(!resume.has_pending());
+
+    // Step 3: RelatedWindows now auto-attaches ONLY newly elevated window 99 (leaving pre-existing 40 unmapped).
+    related.advance(&mut core, now).unwrap();
+    assert!(related.is_opening(Some(99)));
+    assert!(related.take_opening_foreground(Some(99)));
+    assert!(!related.take_opening_foreground(Some(99)));
+    assert!(core.take_effects().iter().any(
+        |e| matches!(e, Effect::Control(r) if r.command == Command::Attach { window_id: 99 })
+    ));
+    let req99 = core.wire;
+    deliver(
+        &mut core,
+        &mut resume,
+        &mut related,
+        ServerEvent::Attached {
+            request_id: RequestId::new(req99).unwrap(),
+            attachment: Attachment {
+                id: 23,
+                connection_id: 1,
+                target: ViewTarget::Window {
+                    app_id: 104,
+                    window_id: 99,
+                },
+            },
+            view: ViewInfo::Window(elevated99),
+            selected: false,
+        },
+    );
+    core.take_effects();
+    related.advance(&mut core, now).unwrap();
+    assert!(
+        !core.view_transition(),
+        "pre-existing unmapped window 40 stays unmapped"
+    );
+}

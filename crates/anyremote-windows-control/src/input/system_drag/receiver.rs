@@ -32,8 +32,7 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-            GetWindowThreadProcessId,
+            GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
         },
     },
     core::{PCWSTR, PWSTR},
@@ -243,14 +242,7 @@ fn window_identity(hwnd: HWND) -> Result<(u32, u32), Error> {
 }
 
 fn gui(tid: u32) -> Result<GUITHREADINFO, Error> {
-    let mut value = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: Valid sized output; zero requests the current foreground queue.
-    unsafe { GetGUIThreadInfo(tid, &mut value) }
-        .map_err(|e| Error::native("read system drag capture queue", e))?;
-    Ok(value)
+    crate::input::raw_gui_info(tid).map_err(|e| Error::native("read system drag capture queue", e))
 }
 
 fn queues(origin: &PointerOrigin, capture: HWND, allow_detached_broker: bool) -> Result<(), Error> {

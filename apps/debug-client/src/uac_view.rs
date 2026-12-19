@@ -76,6 +76,36 @@ pub fn is_uac_viewer_window(hwnd: isize) -> bool {
 }
 
 static REGISTER_CLASS: Once = Once::new();
+static LIVE_UAC_VIEWER_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+static LAST_FOREGROUND_UAC_CLOSE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Brings any live, visible remote UAC viewer window in this process to the foreground.
+pub fn focus_live_uac_viewer_window() -> bool {
+    let raw = LIVE_UAC_VIEWER_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if !is_uac_viewer_window(raw) {
+        return false;
+    }
+    let h = HWND(raw as *mut _);
+    // SAFETY: live in-process UAC viewer HWND verified above.
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let _ = ShowWindow(h, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(h);
+    }
+    true
+}
+
+pub(crate) fn take_recent_uac_foreground_handoff() -> bool {
+    let mut guard = LAST_FOREGROUND_UAC_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .take()
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ViewportFit {
@@ -243,80 +273,12 @@ struct WindowState {
     pixels: Vec<u8>,
     buttons_down: u8,
     shown: bool,
+    was_foreground_on_close: bool,
     prev_foreground: HWND,
     bg_brush: HBRUSH,
 }
 
 impl WindowState {
-    fn drain_frames(&mut self, hwnd: HWND) {
-        let frames: Vec<ServerFrame> = {
-            let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            q.drain(..).collect()
-        };
-        if frames.is_empty() {
-            return;
-        }
-        let mut resized = false;
-        for frame in frames {
-            let Ok(bgra) = frame.decompress_bgra() else {
-                continue;
-            };
-            let [_, _, mw, mh] = frame.monitor_bounds;
-            let total = (mw as usize) * (mh as usize) * 4;
-            if frame.keyframe
-                || self.monitor_bounds != frame.monitor_bounds
-                || self.pixels.len() != total
-            {
-                if self.monitor_bounds[2] != mw || self.monitor_bounds[3] != mh {
-                    resized = true;
-                }
-                self.monitor_bounds = frame.monitor_bounds;
-                self.pixels.resize(total, 0);
-            }
-            let [dx, dy, dw, dh] = frame.dirty_rect;
-            if dx == 0 && dy == 0 && dw == mw as u32 && dh == mh as u32 && bgra.len() == total {
-                self.pixels.copy_from_slice(&bgra);
-            } else {
-                let dst_stride = (mw as usize) * 4;
-                let src_stride = (dw as usize) * 4;
-                for row in 0..(dh as usize) {
-                    let src_off = row * src_stride;
-                    let dst_off = ((dy as usize) + row) * dst_stride + (dx as usize) * 4;
-                    if src_off + src_stride <= bgra.len()
-                        && dst_off + src_stride <= self.pixels.len()
-                    {
-                        self.pixels[dst_off..dst_off + src_stride]
-                            .copy_from_slice(&bgra[src_off..src_off + src_stride]);
-                    }
-                }
-            }
-        }
-
-        if (!self.shown || resized) && self.monitor_bounds[2] > 0 && self.monitor_bounds[3] > 0 {
-            position_uac_window(hwnd, self.monitor_bounds[2], self.monitor_bounds[3]);
-            if !self.shown {
-                self.shown = true;
-                // SAFETY: remember any in-process foreground window (e.g. Launcher) before foregrounding UAC.
-                unsafe {
-                    let prev = GetForegroundWindow();
-                    let mut pid = 0u32;
-                    if !prev.0.is_null() {
-                        GetWindowThreadProcessId(prev, Some(&mut pid));
-                    }
-                    if pid == GetCurrentProcessId() {
-                        self.prev_foreground = prev;
-                    }
-                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            }
-        }
-        // SAFETY: request immediate repaint of updated UAC surface.
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-    }
-
     fn client_fit(&self, hwnd: HWND) -> (RECT, ViewportFit) {
         let mut rc = RECT::default();
         // SAFETY: read client rectangle into stack storage.
@@ -332,6 +294,88 @@ impl WindowState {
         let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
         let (_, fit) = self.client_fit(hwnd);
         map_client_to_remote(cx, cy, fit, self.monitor_bounds)
+    }
+}
+
+fn drain_frames(state_cell: &RefCell<WindowState>, hwnd: HWND) {
+    let (bounds, should_position, first_show) = {
+        let mut st = state_cell.borrow_mut();
+        let frames: Vec<ServerFrame> = {
+            let mut q = st.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        if frames.is_empty() {
+            return;
+        }
+
+        let mut resized = false;
+        for frame in frames {
+            let Ok(bgra) = frame.decompress_bgra() else {
+                continue;
+            };
+            let [_, _, mw, mh] = frame.monitor_bounds;
+            let total = (mw as usize) * (mh as usize) * 4;
+            if frame.keyframe
+                || st.monitor_bounds != frame.monitor_bounds
+                || st.pixels.len() != total
+            {
+                if st.monitor_bounds[2] != mw || st.monitor_bounds[3] != mh {
+                    resized = true;
+                }
+                st.monitor_bounds = frame.monitor_bounds;
+                st.pixels.resize(total, 0);
+            }
+            let [dx, dy, dw, dh] = frame.dirty_rect;
+            if dx == 0 && dy == 0 && dw == mw as u32 && dh == mh as u32 && bgra.len() == total {
+                st.pixels.copy_from_slice(&bgra);
+            } else {
+                let dst_stride = (mw as usize) * 4;
+                let src_stride = (dw as usize) * 4;
+                for row in 0..(dh as usize) {
+                    let src_off = row * src_stride;
+                    let dst_off = ((dy as usize) + row) * dst_stride + (dx as usize) * 4;
+                    if src_off + src_stride <= bgra.len() && dst_off + src_stride <= st.pixels.len()
+                    {
+                        st.pixels[dst_off..dst_off + src_stride]
+                            .copy_from_slice(&bgra[src_off..src_off + src_stride]);
+                    }
+                }
+            }
+        }
+
+        let valid_size = st.monitor_bounds[2] > 0 && st.monitor_bounds[3] > 0;
+        let should_position = (!st.shown || resized) && valid_size;
+        let first_show = !st.shown && valid_size;
+        if first_show {
+            st.shown = true;
+        }
+        (st.monitor_bounds, should_position, first_show)
+    };
+
+    if should_position {
+        position_uac_window(hwnd, bounds[2], bounds[3]);
+        if first_show {
+            // SAFETY: remember any in-process foreground window (e.g. Launcher)
+            // before showing and foregrounding UAC without holding a RefCell borrow.
+            unsafe {
+                let prev = GetForegroundWindow();
+                let mut pid = 0u32;
+                if !prev.0.is_null() {
+                    GetWindowThreadProcessId(prev, Some(&mut pid));
+                }
+                if pid == GetCurrentProcessId() {
+                    state_cell.borrow_mut().prev_foreground = prev;
+                }
+                LIVE_UAC_VIEWER_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    // SAFETY: request immediate repaint of updated UAC surface.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -434,6 +478,7 @@ fn run_uac_window(
         pixels: Vec::new(),
         buttons_down: 0,
         shown: false,
+        was_foreground_on_close: false,
         prev_foreground: HWND::default(),
         bg_brush,
     }));
@@ -481,7 +526,7 @@ fn run_uac_window(
     // Drain the initial keyframe and show the window immediately.
     // SAFETY: state_ptr is valid until WM_DESTROY reclaims it.
     unsafe {
-        (*state_ptr).borrow_mut().drain_frames(hwnd);
+        drain_frames(&*state_ptr, hwnd);
     }
 
     let _ = hwnd_tx.send(hwnd.0 as isize);
@@ -511,18 +556,34 @@ unsafe extern "system" fn uac_wnd_proc(
     }
 
     if msg == WM_DESTROY {
+        let _ = LIVE_UAC_VIEWER_HWND.compare_exchange(
+            hwnd.0 as isize,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
         // SAFETY: detach and reclaim WindowState once during window destruction,
         // restoring focus to our still-visible in-process Launcher if it was foreground.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
-            let prev = boxed.borrow().prev_foreground;
+            let (prev, was_fg) = {
+                let st = boxed.borrow();
+                (
+                    st.prev_foreground,
+                    st.was_foreground_on_close || GetForegroundWindow() == hwnd,
+                )
+            };
             drop(boxed);
             if !prev.0.is_null()
                 && IsWindow(Some(prev)).as_bool()
                 && IsWindowVisible(prev).as_bool()
             {
                 let _ = SetForegroundWindow(prev);
+            } else if was_fg {
+                *LAST_FOREGROUND_UAC_CLOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
             }
             PostQuitMessage(0);
         }
@@ -532,12 +593,15 @@ unsafe extern "system" fn uac_wnd_proc(
     // SAFETY: ptr is valid and exclusively accessed on this single GUI thread.
     let state_cell = unsafe { &*ptr };
 
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_UAC_FRAME => {
-            state_cell.borrow_mut().drain_frames(hwnd);
+            drain_frames(state_cell, hwnd);
             LRESULT(0)
         }
         WM_UAC_CLOSE => {
+            // SAFETY: record foreground ownership before DestroyWindow clears it.
+            let is_fg = unsafe { GetForegroundWindow() == hwnd };
+            state_cell.borrow_mut().was_foreground_on_close |= is_fg;
             // SAFETY: destroy our UAC window when remote UAC stream closes.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -545,22 +609,26 @@ unsafe extern "system" fn uac_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            {
-                let st = state_cell.borrow();
-                let _ = st.events.try_send(ClientEvent::ReleaseAll);
-                let _ = st.events.try_send(ClientEvent::Key {
-                    virtual_key: 0x1B,
-                    scan_code: 0x01,
-                    extended: false,
-                    down: true,
-                });
-                let _ = st.events.try_send(ClientEvent::Key {
-                    virtual_key: 0x1B,
-                    scan_code: 0x01,
-                    extended: false,
-                    down: false,
-                });
-            }
+            // SAFETY: record foreground ownership before DestroyWindow clears it.
+            let is_fg = unsafe { GetForegroundWindow() == hwnd };
+            let events = {
+                let mut st = state_cell.borrow_mut();
+                st.was_foreground_on_close |= is_fg;
+                st.events.clone()
+            };
+            let _ = events.try_send(ClientEvent::ReleaseAll);
+            let _ = events.try_send(ClientEvent::Key {
+                virtual_key: 0x1B,
+                scan_code: 0x01,
+                extended: false,
+                down: true,
+            });
+            let _ = events.try_send(ClientEvent::Key {
+                virtual_key: 0x1B,
+                scan_code: 0x01,
+                extended: false,
+                down: false,
+            });
             // SAFETY: destroy window after sending Escape cancellation to remote UAC.
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -673,12 +741,18 @@ unsafe extern "system" fn uac_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let st = state_cell.borrow();
+            let (events, mapped) = {
+                let st = state_cell.borrow();
+                let mapped = if st.events.capacity() > 32 {
+                    st.map_lparam(hwnd, lparam)
+                } else {
+                    None
+                };
+                (st.events.clone(), mapped)
+            };
             // Reserve headroom for button/key/close events under heavy pointer motion.
-            if st.events.capacity() > 32
-                && let Some((x, y)) = st.map_lparam(hwnd, lparam)
-            {
-                let _ = st.events.try_send(ClientEvent::PointerMove { x, y });
+            if let Some((x, y)) = mapped {
+                let _ = events.try_send(ClientEvent::PointerMove { x, y });
             }
             LRESULT(0)
         }
@@ -702,29 +776,36 @@ unsafe extern "system" fn uac_wnd_proc(
                 }
                 _ => unreachable!(),
             };
-            let mut st = state_cell.borrow_mut();
-            let prev_mask = st.buttons_down;
-            if down {
-                st.buttons_down |= bit;
-                if prev_mask == 0 {
-                    // SAFETY: capture pointer during active button press.
-                    unsafe {
-                        let _ = SetCapture(hwnd);
-                    }
-                }
-            } else {
-                st.buttons_down &= !bit;
-                if prev_mask != 0 && st.buttons_down == 0 {
-                    // SAFETY: release local capture when last button releases.
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+            // Drop the RefCell borrow before SetCapture / ReleaseCapture because
+            // ReleaseCapture synchronously re-enters uac_wnd_proc(WM_CAPTURECHANGED).
+            let (events, capture_action, mapped) = {
+                let mut st = state_cell.borrow_mut();
+                let prev_mask = st.buttons_down;
+                let capture_action = if down {
+                    st.buttons_down |= bit;
+                    (prev_mask == 0).then_some(true)
+                } else {
+                    st.buttons_down &= !bit;
+                    (prev_mask != 0 && st.buttons_down == 0).then_some(false)
+                };
+                let mapped = st.map_lparam(hwnd, lparam);
+                (st.events.clone(), capture_action, mapped)
+            };
+
+            if capture_action == Some(true) {
+                // SAFETY: capture pointer during active button press.
+                unsafe {
+                    let _ = SetCapture(hwnd);
                 }
             }
-            if let Some((x, y)) = st.map_lparam(hwnd, lparam) {
-                let _ = st
-                    .events
-                    .try_send(ClientEvent::PointerButton { x, y, button, down });
+            if let Some((x, y)) = mapped {
+                let _ = events.try_send(ClientEvent::PointerButton { x, y, button, down });
+            }
+            if capture_action == Some(false) {
+                // SAFETY: release local capture after emitting the terminal button UP.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
             }
             LRESULT(0)
         }
@@ -736,12 +817,18 @@ unsafe extern "system" fn uac_wnd_proc(
             // SAFETY: wheel coordinates arrive in screen pixels; convert to client pixels.
             let _ =
                 unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool() };
-            let st = state_cell.borrow();
-            let (_, fit) = st.client_fit(hwnd);
-            if st.events.capacity() > 32
-                && let Some((x, y)) = map_client_to_remote(pt.x, pt.y, fit, st.monitor_bounds)
-            {
-                let _ = st.events.try_send(ClientEvent::PointerWheel {
+            let (events, mapped) = {
+                let st = state_cell.borrow();
+                let (_, fit) = st.client_fit(hwnd);
+                let mapped = if st.events.capacity() > 32 {
+                    map_client_to_remote(pt.x, pt.y, fit, st.monitor_bounds)
+                } else {
+                    None
+                };
+                (st.events.clone(), mapped)
+            };
+            if let Some((x, y)) = mapped {
+                let _ = events.try_send(ClientEvent::PointerWheel {
                     x,
                     y,
                     delta,
@@ -762,7 +849,8 @@ unsafe extern "system" fn uac_wnd_proc(
             if !matches!(vk, 0x5B | 0x5C) {
                 let scan_code = ((lparam.0 >> 16) & 0xFF) as u16;
                 let extended = (lparam.0 & (1 << 24)) != 0;
-                let _ = state_cell.borrow().events.try_send(ClientEvent::Key {
+                let events = state_cell.borrow().events.clone();
+                let _ = events.try_send(ClientEvent::Key {
                     virtual_key: vk,
                     scan_code,
                     extended,
@@ -775,16 +863,23 @@ unsafe extern "system" fn uac_wnd_proc(
             LRESULT(0)
         }
         WM_KILLFOCUS | WM_CAPTURECHANGED => {
-            let mut st = state_cell.borrow_mut();
-            st.buttons_down = 0;
-            let _ = st.events.try_send(ClientEvent::ReleaseAll);
+            let (events, had_buttons) = {
+                let mut st = state_cell.borrow_mut();
+                let had = st.buttons_down != 0;
+                st.buttons_down = 0;
+                (st.events.clone(), had)
+            };
+            if msg == WM_KILLFOCUS || had_buttons {
+                let _ = events.try_send(ClientEvent::ReleaseAll);
+            }
             LRESULT(0)
         }
         _ => {
             // SAFETY: default Win32 window message handling.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-    }
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 #[cfg(test)]
@@ -811,5 +906,100 @@ mod tests {
         // Center of letterboxed image -> center of remote monitor
         let (mx, my) = map_client_to_remote(960, 600, fit, [0, 0, 3840, 2160]).unwrap();
         assert!((mx - 1920).abs() <= 2 && (my - 1080).abs() <= 2);
+    }
+
+    #[test]
+    fn mouse_click_and_reentrant_capture_release_do_not_panic_or_emit_spurious_release_all() {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WS_EX_NOACTIVATE, WS_POPUP};
+
+        // SAFETY: register UAC window class on this test thread and create a hidden popup HWND.
+        let (hwnd, mut rx) = unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap();
+            REGISTER_CLASS.call_once(|| {
+                let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+                let wc = WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(uac_wnd_proc),
+                    hInstance: hinstance.into(),
+                    hCursor: cursor,
+                    lpszClassName: WINDOW_CLASS,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+            });
+
+            let (ev_tx, ev_rx) = mpsc::channel::<ClientEvent>(16);
+            let bg_brush = CreateSolidBrush(COLORREF(0x00161616));
+            let state = Box::new(RefCell::new(WindowState {
+                inbox: Arc::new(Mutex::new(VecDeque::new())),
+                events: ev_tx,
+                monitor_bounds: [0, 0, 1920, 1080],
+                pixels: Vec::new(),
+                buttons_down: 0,
+                shown: true,
+                was_foreground_on_close: false,
+                prev_foreground: HWND::default(),
+                bg_brush,
+            }));
+            let state_ptr = Box::into_raw(state);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                WINDOW_CLASS,
+                WINDOW_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                960,
+                540,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .unwrap();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            (hwnd, ev_rx)
+        };
+
+        let lparam = LPARAM(((270isize & 0xFFFF) << 16) | (480isize & 0xFFFF));
+        // SAFETY: synchronous Win32 message dispatch exercises SetCapture -> ReleaseCapture -> WM_CAPTURECHANGED.
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam));
+            let _ = SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lparam));
+        }
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientEvent::PointerButton {
+                button: Button::Left,
+                down: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientEvent::PointerButton {
+                button: Button::Left,
+                down: false,
+                ..
+            }
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // External capture loss while a button is held MUST still emit ReleaseAll.
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam));
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientEvent::PointerButton {
+                button: Button::Left,
+                down: true,
+                ..
+            }
+        ));
+        assert!(matches!(rx.try_recv().unwrap(), ClientEvent::ReleaseAll));
     }
 }

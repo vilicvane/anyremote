@@ -3,7 +3,7 @@ use crate::native;
 use anyhow::{Context, Result, ensure};
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{
-    Cancellation, EncodedFrame, Encoder, EncoderBackend, EncoderOptions, FrameTiming,
+    AlphaMode, Cancellation, EncodedFrame, Encoder, EncoderBackend, EncoderOptions, FrameTiming,
     StreamDescription, Wait,
 };
 use std::{
@@ -72,6 +72,7 @@ impl EncoderWorker {
                     },
                     frame_rate: [30, 1],
                     bitrate: 8_000_000,
+                    alpha: AlphaMode::Opaque,
                     ..Default::default()
                 };
                 process_jobs(

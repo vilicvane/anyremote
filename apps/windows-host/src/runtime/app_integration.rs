@@ -20,6 +20,7 @@ pub(super) struct LaunchHandoff {
     exited_at: Option<Instant>,
     exit_code: Option<u32>,
     deadline: Option<Instant>,
+    console_handoff_deadline: Option<Instant>,
 }
 
 pub(super) struct ElevatingLaunch {
@@ -453,6 +454,8 @@ impl Runtime {
         let app = match outcome {
             crate::applications::LaunchOutcome::Launched(app) => {
                 if let Some(target) = handoff_target {
+                    let console_handoff_deadline = is_console_handoff_target(&target)
+                        .then(|| Instant::now() + HANDOFF_WINDOW_DEADLINE);
                     self.launch_handoffs.insert(
                         id,
                         LaunchHandoff {
@@ -462,6 +465,7 @@ impl Runtime {
                             exited_at: None,
                             exit_code: None,
                             deadline: None,
+                            console_handoff_deadline,
                         },
                     );
                 }
@@ -580,6 +584,9 @@ impl Runtime {
                         Ok((app, has_process)) => {
                             if let Some(target) = finished.handoff_target {
                                 let now = Instant::now();
+                                let console_handoff_deadline = (has_process
+                                    && is_console_handoff_target(&target))
+                                .then_some(now + HANDOFF_WINDOW_DEADLINE);
                                 self.launch_handoffs.insert(
                                     app_id,
                                     LaunchHandoff {
@@ -590,6 +597,7 @@ impl Runtime {
                                         exit_code: (!has_process).then_some(0),
                                         deadline: (!has_process)
                                             .then_some(now + HANDOFF_WINDOW_DEADLINE),
+                                        console_handoff_deadline,
                                     },
                                 );
                             }
@@ -672,12 +680,14 @@ impl Runtime {
         self.launch_handoffs
             .values()
             .filter_map(|handoff| {
-                let deadline = handoff.deadline?;
-                let fallback = handoff
-                    .exited_at
-                    .map(|exited| exited + HANDOFF_EXISTING_FALLBACK)
-                    .filter(|&at| at > now && at < deadline);
-                Some(fallback.unwrap_or(deadline))
+                if let Some(deadline) = handoff.deadline {
+                    let fallback = handoff
+                        .exited_at
+                        .map(|exited| exited + HANDOFF_EXISTING_FALLBACK)
+                        .filter(|&at| at > now && at < deadline);
+                    return Some(fallback.unwrap_or(deadline));
+                }
+                handoff.console_handoff_deadline.filter(|&d| d > now)
             })
             .min()
     }
@@ -729,13 +739,47 @@ impl Runtime {
             }
         }
 
+        let active_console: Vec<u64> = self
+            .launch_handoffs
+            .iter()
+            .filter_map(|(&id, h)| {
+                (h.exited_at.is_none() && h.console_handoff_deadline.is_some()).then_some(id)
+            })
+            .collect();
+
+        let mut changed = false;
+        for app_id in active_console {
+            let expired = self
+                .launch_handoffs
+                .get(&app_id)
+                .and_then(|h| h.console_handoff_deadline)
+                .is_some_and(|deadline| now >= deadline);
+            if expired {
+                if let Some(h) = self.launch_handoffs.get_mut(&app_id) {
+                    h.console_handoff_deadline = None;
+                }
+                continue;
+            }
+            let target = self.launch_handoffs.get(&app_id).and_then(|handoff| {
+                self.find_default_terminal_window(app_id, &handoff.prior_windows)
+            });
+            if let Some(target) = target
+                && self.catalog.bind_handoff_seed(app_id, &target).is_ok()
+            {
+                self.applications.detach_handoff(app_id);
+                if let Some(done) = self.launch_handoffs.remove(&app_id) {
+                    self.handoff_adopted_apps.insert(app_id, done.info);
+                }
+                changed = true;
+            }
+        }
+
         let active_exited: Vec<u64> = self
             .launch_handoffs
             .iter()
             .filter_map(|(&id, h)| h.exited_at.is_some().then_some(id))
             .collect();
 
-        let mut changed = false;
         for app_id in active_exited {
             let Some(handoff) = self.launch_handoffs.get(&app_id) else {
                 continue;
@@ -822,6 +866,82 @@ impl Runtime {
 
         fresh_candidate.map(|(_, _, _, target)| target).or(fallback)
     }
+
+    fn find_default_terminal_window(
+        &self,
+        app_id: u64,
+        prior_windows: &HashSet<u64>,
+    ) -> Option<TrackedWindow> {
+        let mut fresh_candidate: Option<(bool, bool, u64, TrackedWindow)> = None;
+        for (&window_id, member) in &self.catalog.members {
+            if member.role != WindowRole::Independent
+                || !(member.snapshot.visible || member.snapshot.minimized)
+                || member.app_id == app_id
+                || prior_windows.contains(&window_id)
+                || !window_matches_default_terminal_host(member)
+            {
+                continue;
+            }
+            let rank = (
+                !member.snapshot.foreground,
+                member.snapshot.minimized,
+                window_id,
+            );
+            if fresh_candidate
+                .as_ref()
+                .is_none_or(|(fg, min, id, _)| rank < (*fg, *min, *id))
+            {
+                fresh_candidate = Some((rank.0, rank.1, rank.2, member.target.clone()));
+            }
+        }
+        fresh_candidate.map(|(_, _, _, target)| target)
+    }
+}
+
+fn is_console_handoff_target(target: &HandoffTarget) -> bool {
+    matches!(target, HandoffTarget::Executable(exe) if is_console_subsystem_executable(exe))
+}
+
+fn is_console_subsystem_executable(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let buf = &buf[..n];
+    if buf.len() < 0x40 || &buf[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([buf[0x3c], buf[0x3d], buf[0x3e], buf[0x3f]]) as usize;
+    let opt_off = match pe_off.checked_add(24) {
+        Some(off) if off + 70 <= buf.len() && &buf[pe_off..pe_off + 4] == b"PE\0\0" => off,
+        _ => return false,
+    };
+    let magic = u16::from_le_bytes([buf[opt_off], buf[opt_off + 1]]);
+    if magic != 0x10B && magic != 0x20B {
+        return false;
+    }
+    let subsystem = u16::from_le_bytes([buf[opt_off + 68], buf[opt_off + 69]]);
+    subsystem == 3 // IMAGE_SUBSYSTEM_WINDOWS_CUI
+}
+
+fn window_matches_default_terminal_host(member: &crate::family::Member) -> bool {
+    let effective_pid =
+        crate::app_identity::hosted_uwp_pid(member.target.hwnd(), member.snapshot.pid);
+    if process_matches_package_family(effective_pid, "Microsoft.WindowsTerminal_8wekyb3d8bbwe") {
+        return true;
+    }
+    let Ok(lease) = native::ProcessLease::open(effective_pid) else {
+        return false;
+    };
+    lease.alive()
+        && crate::app_identity::process_image_path(lease.handle())
+            .and_then(|p| p.file_name().map(|f| f.to_os_string()))
+            .and_then(|f| f.into_string().ok())
+            .is_some_and(|name| name.eq_ignore_ascii_case("WindowsTerminal.exe"))
 }
 
 fn allows_handoff_on_exit(target: &HandoffTarget, exit_code: Option<u32>) -> bool {
@@ -978,5 +1098,15 @@ mod tests {
             &HandoffTarget::PackageFamily("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into()),
             Some(1)
         ));
+    }
+
+    #[test]
+    fn pe_subsystem_detection_distinguishes_console_from_gui_executables() {
+        assert!(is_console_subsystem_executable(Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+        assert!(!is_console_subsystem_executable(Path::new(
+            r"C:\Windows\System32\regedit.exe"
+        )));
     }
 }

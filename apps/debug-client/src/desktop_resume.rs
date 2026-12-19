@@ -24,6 +24,16 @@ struct Saved {
     retired: bool,
 }
 
+fn same_resume_target(a: ViewTarget, b: ViewTarget) -> bool {
+    match (a, b) {
+        (ViewTarget::Window { window_id: a, .. }, ViewTarget::Window { window_id: b, .. }) => {
+            a == b
+        }
+        (ViewTarget::Desktop { display_id: a }, ViewTarget::Desktop { display_id: b }) => a == b,
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DesktopResume {
     session: Option<(u64, u64, String)>,
@@ -32,6 +42,38 @@ pub(crate) struct DesktopResume {
 }
 
 impl DesktopResume {
+    pub fn has_pending(&self) -> bool {
+        self.opening.is_some() || !self.saved.is_empty()
+    }
+
+    pub fn apply_view_action(&mut self, action: ViewAction, core: &ClientCore) {
+        match action {
+            ViewAction::OpenWindow(window_id) => {
+                self.saved.retain(|s| {
+                    !matches!(s.old.target, ViewTarget::Desktop { .. })
+                        && s.old.target.window_id() != Some(window_id)
+                });
+            }
+            ViewAction::Select(_) => {
+                self.saved
+                    .retain(|s| !matches!(s.old.target, ViewTarget::Desktop { .. }));
+            }
+            ViewAction::Close(attachment) => {
+                let window_id = core
+                    .retained
+                    .get(&attachment)
+                    .and_then(|a| a.target.window_id());
+                self.saved.retain(|s| {
+                    s.old.id != attachment
+                        && (window_id.is_none() || s.old.target.window_id() != window_id)
+                });
+            }
+        }
+        if self.saved.is_empty() && self.opening.is_none() {
+            *self = Self::default();
+        }
+    }
+
     pub fn observe(
         &mut self,
         core: &ClientCore,
@@ -69,7 +111,8 @@ impl DesktopResume {
                     self.saved.push_front(in_flight);
                 }
                 for a in core.retained.values() {
-                    self.saved.retain(|saved| saved.old.target != a.target);
+                    self.saved
+                        .retain(|saved| !same_resume_target(saved.old.target, a.target));
                     let saved = Saved {
                         old: a.clone(),
                         position: position(a.id),
@@ -107,14 +150,14 @@ impl DesktopResume {
     pub fn placement(&self, target: ViewTarget) -> Option<WindowPosition> {
         self.opening
             .as_ref()
-            .filter(|saved| saved.old.target == target)?
+            .filter(|saved| same_resume_target(saved.old.target, target))?
             .position
     }
 
     pub fn is_reopening(&self, target: ViewTarget) -> bool {
         self.opening
             .as_ref()
-            .is_some_and(|s| s.old.target == target)
+            .is_some_and(|s| same_resume_target(s.old.target, target))
     }
 
     /// Called after the GUI has reconciled the preceding reply. One request at
@@ -144,18 +187,23 @@ impl DesktopResume {
         self.opening = None;
         while let Some(saved) = self.saved.pop_front() {
             let target = saved.old.target;
-            if core.retained.values().any(|view| view.target == target) {
+            if core
+                .retained
+                .values()
+                .any(|view| same_resume_target(view.target, target))
+            {
                 continue;
             }
             let now = Instant::now();
             match target {
-                ViewTarget::Window { app_id, window_id }
-                    if core.windows.iter().any(|w| {
-                        w.app_id == app_id
-                            && w.window_id == window_id
-                            && w.role == anyremote_session::WindowRole::Independent
-                            && (w.visible || w.minimized)
-                    }) =>
+                ViewTarget::Window { window_id, .. }
+                    if !core.is_desktop()
+                        && core.retained.len() < crate::core::MAX_WINDOW_VIEWS
+                        && core.windows.iter().any(|w| {
+                            w.window_id == window_id
+                                && w.role == anyremote_session::WindowRole::Independent
+                                && (w.visible || w.minimized)
+                        }) =>
                 {
                     core.request_native_view(ViewAction::OpenWindow(window_id), now)?;
                 }

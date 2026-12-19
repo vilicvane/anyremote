@@ -808,12 +808,7 @@ impl TrackedWindow {
             return Ok(None);
         }
         self.0.validate_native(true)?;
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: Identity-validated original thread and correctly sized output.
-        unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
+        let info = crate::input::raw_gui_info(self.0.thread_id)
             .map_err(|e| Error::native("read scoped capture for cleanup", e))?;
         self.0.validate_native(true)?;
         Ok((!info.hwndCapture.0.is_null()).then_some(info.hwndCapture))
@@ -881,13 +876,7 @@ impl TrackedWindow {
             return Ok(());
         }
         self.0.validate_native(true)?;
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: The retained target identity determines this live UI thread;
-        // info is a writable, correctly sized native structure.
-        unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
+        let info = crate::input::raw_gui_info(self.0.thread_id)
             .map_err(|e| Error::native("read capture before cancellation", e))?;
         let capture = info.hwndCapture;
         if !capture.0.is_null() && !self.owns_thread_capture(capture)? {
@@ -928,8 +917,7 @@ impl TrackedWindow {
             }));
         }
         self.0.validate_native(true)?;
-        // SAFETY: Same live target thread and output structure as above.
-        unsafe { GetGUIThreadInfo(self.0.thread_id, &mut info) }
+        let info = crate::input::raw_gui_info(self.0.thread_id)
             .map_err(|e| Error::native("confirm native capture cancellation", e))?;
         if !info.hwndCapture.0.is_null() {
             return Err(Error::CleanupPending);
