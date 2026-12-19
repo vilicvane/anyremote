@@ -430,3 +430,8 @@
 
 151. [user] 反馈在映射的资源管理器中新建文本文件后打开无反应，要求严肃代入希望将 AnyRemote 作为实际远程应用方案的真实用户深度体验把玩并自主修复遇到的问题。
 152. [agent] 完成资源管理器全操作、多应用开发流、浏览器标签拆窗与多窗口重叠缩放跨屏、UAC 安全桌面与提权控制台、双向剪贴板／托盘镜像／独立 APP 与完整桌面双路径往返五组真实用户旅程深度实测，修复沉浸式高 Z-band 系统窗口（`OpenWith.exe`）发现置顶、跨应用唤起与单实例重激活自动映射及 `PendingCleanup` 输入恢复、浏览器拆窗同线程兄弟窗口移动交接、UAC 点击重入崩溃与退出后多窗口 Z 序恢复、`ConsoleWindowClass` 非 GUI 线程键鼠拖拽输入与 Windows 11 默认终端启动移交、`AlphaMode::Opaque` 消除终端字形白斑、多窗口并发 D3D11 解码共享 `IMFDXGIDeviceManager` 与硬件编码器流变更重协商，以及退出完整桌面后全部原独立映射窗口自动恢复。[深度把玩与全工作流缺陷清扫](./152.md)
+
+--- 28e3607 ---
+
+153. [user] 反馈多窗口远端应用在任务栏未合并为一组（应与本地原生应用分组规则一致）、输入法无效、窗口未获焦时鼠标移动未传递，并要求扩展试用路径继续发现并修复盲区问题。
+154. [agent] 协议在 `WindowInfo` 增加可选 `app_group_id`（按窗口显式 `PKEY_AppUserModel_ID` > 打包进程 AUMID > 规范化 EXE 路径生成），客户端按 `backend_id + app_group_id` 设置映射窗口 `PKEY_AppUserModel_ID`，使同名远端多窗合并且与本地原生应用隔离；文本链路支持 Win11 Notepad 等多线程应用聚焦子编辑器线程注入与动态重绑、进程级单调 `EPOCH`、`WM_KILLFOCUS` 唤醒、`WM_NCDESTROY` 同步清理与目标 UI 线程退出确认释放，并修复窗口模式因标题变更推进 `input_revision` 导致首字即中止组合串及候选框跳动；新增无租约、不抢焦点的 `InputCommand::Hover` 与 `HoverWheel`（含 `hover_pointer` 能力协商与活跃／后台停靠视图转发）实现未获焦悬停与滚轮滚动，并修复客户端异常断开快速重连时因旧连接未超时导致孪生屏拓扑占用失败，已在双虚拟机完成 Notepad 多窗多标签／查找栏、Edge、VS Code 与 Explorer 实测验收。
