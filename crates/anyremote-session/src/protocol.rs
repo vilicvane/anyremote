@@ -492,7 +492,49 @@ pub enum Command {
         icon_id: String,
         action: TrayIconAction,
     },
+    /// Opt in or out of unsolicited `ServerEvent::CursorChanged` updates.
+    /// Requires `Welcome.cursor_shape`.
+    SetCursorWatch {
+        enabled: bool,
+    },
     Status,
+}
+
+/// Standard Windows system cursor identifiers synced natively without bitmaps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum StandardCursor {
+    Arrow,
+    IBeam,
+    Wait,
+    Cross,
+    UpArrow,
+    SizeNwSe,
+    SizeNeSw,
+    SizeWe,
+    SizeNs,
+    SizeAll,
+    No,
+    Hand,
+    AppStarting,
+    Help,
+    Pin,
+    Person,
+}
+
+/// Remote mouse cursor appearance synced to the local viewer surface.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CursorShape {
+    Standard(StandardCursor),
+    Hidden,
+    Custom {
+        size: [u32; 2],
+        hotspot: [u32; 2],
+        masked: bool,
+        /// Top-down BGRA pixels (`width * height * 4` bytes) for color cursors, or empty for monochrome.
+        color: Vec<u8>,
+        /// Top-down 1-bpp AND (or AND+XOR for monochrome) mask plane bytes matching `drag_feedback::Cursor`.
+        mask: Vec<u8>,
+    },
 }
 
 impl Command {
@@ -1047,6 +1089,16 @@ pub enum ServerEvent {
         /// parked attachments without claiming a lease or stealing focus.
         #[serde(default, skip_serializing_if = "is_false")]
         hover_pointer: bool,
+        /// Supports `Command::SetCursorWatch` and `ServerEvent::CursorChanged`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        cursor_shape: bool,
+    },
+    /// Remote mouse cursor shape update. `request_id` is present in reply to
+    /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.
+    CursorChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<RequestId>,
+        shape: CursorShape,
     },
     TrayIcons {
         request_id: RequestId,
@@ -1321,7 +1373,8 @@ impl ServerEvent {
             | Self::TextResult { request_id, .. }
             | Self::Error { request_id, .. } => Some(*request_id),
             Self::AppAudioStopped { request_id, .. }
-            | Self::MicrophoneStopped { request_id, .. } => *request_id,
+            | Self::MicrophoneStopped { request_id, .. }
+            | Self::CursorChanged { request_id, .. } => *request_id,
             Self::Welcome { .. }
             | Self::AppChanged { .. }
             | Self::AppExited { .. }
@@ -1367,6 +1420,14 @@ impl ServerEvent {
         }
         if let Self::TrayIconsChanged { icons } = self {
             return serde_json::json!({"TrayIconsChanged":{"count":icons.len()}});
+        }
+        if let Self::CursorChanged { request_id, shape } = self {
+            let kind = match shape {
+                CursorShape::Standard(s) => format!("{s:?}"),
+                CursorShape::Hidden => "Hidden".into(),
+                CursorShape::Custom { size, .. } => format!("Custom({}x{})", size[0], size[1]),
+            };
+            return serde_json::json!({"CursorChanged":{"request_id":request_id,"kind":kind}});
         }
         if let Self::WindowAsset {
             request_id,

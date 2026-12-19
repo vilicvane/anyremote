@@ -55,6 +55,7 @@ pub(super) struct Views {
     device: Arc<Device>,
     decoder: DecoderOptions,
     wake: Arc<dyn Fn() + Send + Sync>,
+    remote_cursor: Option<anyremote_session::CursorShape>,
 }
 
 impl Views {
@@ -80,6 +81,7 @@ impl Views {
             device,
             decoder,
             wake,
+            remote_cursor: None,
         }
     }
 
@@ -110,11 +112,28 @@ impl Views {
         }
     }
 
+    pub fn set_remote_cursor(&mut self, shape: &anyremote_session::CursorShape) {
+        self.remote_cursor = Some(shape.clone());
+        for view in self.parked.values() {
+            view.viewer.set_remote_cursor(shape);
+        }
+    }
+
+    pub fn reset_remote_cursor(&mut self) {
+        self.remote_cursor = None;
+        for view in self.parked.values() {
+            view.viewer.reset_remote_cursor();
+        }
+    }
+
     fn create(&self, attachment: &Attachment, picture: presentation::Picture) -> Result<ViewSlot> {
         let (viewer, configured) = Viewer::for_mapping(
             self.resume.placement(attachment.target),
             attachment.target.window_id().map(|_| attachment.id),
         )?;
+        if let Some(shape) = &self.remote_cursor {
+            viewer.set_remote_cursor(shape);
+        }
         let frames = Arc::new(Mutex::new(FrameQueue::new()));
         let video = VideoView::new(
             self.device.clone(),

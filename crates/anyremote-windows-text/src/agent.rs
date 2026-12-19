@@ -17,6 +17,7 @@ use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
 use windows::{
     Win32::{
         Foundation::*,
+        Graphics::Gdi::ClientToScreen,
         System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{
             Input::KeyboardAndMouse::*,
@@ -842,9 +843,13 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
         c.transitory = status.dwStaticFlags & TF_SS_TRANSITORY != 0;
         let (range, style) = selection(ctx, cookie)?;
         let view = ctx.GetActiveView()?;
-        let hwnd = view.GetWnd()?;
-        c.hwnd = hwnd.0 as u64;
         let focus = GetFocus();
+        let hwnd = view
+            .GetWnd()
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .unwrap_or(focus);
+        c.hwnd = hwnd.0 as u64;
         let control = native_control(focus);
         c.sensitive = control.sensitive;
         c.read_only |= control.read_only;
@@ -900,9 +905,14 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
             if view
                 .GetTextExt(cookie, &caret, &mut rect, &mut clipped)
                 .is_ok()
+                && rect.bottom > rect.top
+                && (rect.left != 0 || rect.top != 0 || rect.right != 0 || rect.bottom != 0)
             {
                 c.caret = Some([rect.left, rect.top, rect.right, rect.bottom]);
                 c.clipped = clipped.as_bool();
+            } else {
+                c.caret = None;
+                c.clipped = true;
             }
         }
         let has_composition = state.composition.borrow().is_some();
@@ -1782,11 +1792,16 @@ fn blocked_context(state: &State, context: &ITfContext) -> WinResult<Option<Cont
                 "TSF input disabled or empty"
             }
             .into();
-            result.hwnd = context
-                .GetActiveView()
-                .and_then(|v| v.GetWnd())
-                .map(|h| h.0 as u64)
-                .unwrap_or(0);
+            let focus = GetFocus();
+            result.hwnd = if !focus.0.is_null() {
+                focus.0 as u64
+            } else {
+                context
+                    .GetActiveView()
+                    .and_then(|v| v.GetWnd())
+                    .map(|h| h.0 as u64)
+                    .unwrap_or(0)
+            };
             return Ok(Some(result));
         }
         Ok(None)
@@ -1807,6 +1822,10 @@ fn legacy_context(state: &State) -> Context {
         && !control.read_only
         && !control.sensitive
         && lease.is_some_and(|lease| owner_valid(lease, true));
+    if result.can_insert {
+        result.caret = legacy_caret_rect(focus);
+        result.clipped = result.caret.is_none();
+    }
     result.detail = if control.sensitive {
         "protected input"
     } else if control.read_only {
@@ -1873,10 +1892,15 @@ fn insert_unicode(
         return Err(domain(FailureKind::ReadOnly, "read-only input"));
     }
     if !context.can_insert {
-        return Err(domain(
-            FailureKind::Unavailable,
-            "Unicode insertion is unavailable",
-        ));
+        // SAFETY: querying current UI-thread focus class name to allow
+        // out-of-process UIA-verified WinUI 3 / CoreWindow input sites.
+        let focus = unsafe { GetFocus() };
+        if !crate::uia::is_input_site_hwnd(focus) {
+            return Err(domain(
+                FailureKind::Unavailable,
+                "Unicode insertion is unavailable",
+            ));
+        }
     }
     state
         .transaction
@@ -1945,6 +1969,43 @@ struct NativeControl {
     read_only: bool,
     sensitive: bool,
     legacy: bool,
+}
+fn legacy_caret_rect(focus: HWND) -> Option<[i32; 4]> {
+    if focus.0.is_null() {
+        return None;
+    }
+    // SAFETY: read-only caret/rect queries on the current UI thread's focused control.
+    unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(GetCurrentThreadId(), &mut info).is_ok()
+            && info.hwndCaret == focus
+            && info.rcCaret.bottom > info.rcCaret.top
+        {
+            let mut tl = POINT {
+                x: info.rcCaret.left,
+                y: info.rcCaret.top,
+            };
+            let mut br = POINT {
+                x: info.rcCaret.right.max(info.rcCaret.left + 1),
+                y: info.rcCaret.bottom,
+            };
+            if ClientToScreen(focus, &mut tl).as_bool() && ClientToScreen(focus, &mut br).as_bool()
+            {
+                return Some([tl.x, tl.y, br.x.max(tl.x + 1), br.y]);
+            }
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(focus, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return Some([rect.left, rect.top, rect.right, rect.bottom]);
+        }
+    }
+    None
 }
 // Win32 EDIT's IMM-to-TSF bridge does not expose the original selection text.
 // RichEdit exposes a complete store only when the application enables SES_USECTF.

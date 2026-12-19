@@ -1,7 +1,7 @@
 use super::{
-    ActivationOutcome, AppInfo, CleanupResult, Command, ControlRequest, DisplayInfo, InputCommand,
-    InputOutcome, InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo, ServerEvent,
-    TrayIconInfo, ViewInfo, ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo,
+    ActivationOutcome, AppInfo, CleanupResult, Command, ControlRequest, CursorShape, DisplayInfo,
+    InputCommand, InputOutcome, InputRequest, InputSnapshot, KeyboardEvent, LauncherInfo,
+    ServerEvent, TrayIconInfo, ViewInfo, ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo,
     WindowsSessionState,
 };
 
@@ -1024,10 +1024,45 @@ impl ServerEvent {
                 }
             }
             Self::TrayIconActivated { icon_id, .. } => tray_icon_id(icon_id)?,
+            Self::CursorChanged { shape, .. } => validate_cursor_shape(shape)?,
             _ => (),
         }
         Ok(())
     }
+}
+
+fn validate_cursor_shape(shape: &CursorShape) -> anyhow::Result<()> {
+    let CursorShape::Custom {
+        size: [w, h],
+        hotspot: [hx, hy],
+        masked,
+        color,
+        mask,
+    } = shape
+    else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        (1..=64).contains(w) && (1..=64).contains(h),
+        "custom cursor dimensions out of bounds"
+    );
+    anyhow::ensure!(*hx < *w && *hy < *h, "custom cursor hotspot out of bounds");
+    let pixels = (*w as usize) * (*h as usize);
+    let stride = (*w as usize).div_ceil(16) * 2;
+    let mask_plane = stride * (*h as usize);
+    if color.is_empty() {
+        anyhow::ensure!(
+            *masked && mask.len() == mask_plane * 2,
+            "invalid monochrome custom cursor planes"
+        );
+    } else {
+        let expected_mask = if *masked { mask_plane } else { 0 };
+        anyhow::ensure!(
+            color.len() == pixels * 4 && mask.len() == expected_mask,
+            "invalid color custom cursor planes"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

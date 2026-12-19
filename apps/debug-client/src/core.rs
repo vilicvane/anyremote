@@ -156,6 +156,8 @@ pub(crate) struct ClientCore {
     pub tray_icons_supported: bool,
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
     pub hover_pointer: bool,
+    pub cursor_shape: bool,
+    cursor_watching: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -232,6 +234,8 @@ impl ClientCore {
             tray_icons_supported: false,
             tray_icons: None,
             hover_pointer: false,
+            cursor_shape: false,
+            cursor_watching: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -277,6 +281,14 @@ impl ClientCore {
             && self.ensure_request_slot().is_ok()
         {
             self.control(0, Command::ListTrayIcons, now)?;
+        }
+        if self.cursor_shape
+            && self.remote_allowed()
+            && !self.cursor_watching
+            && self.ensure_request_slot().is_ok()
+        {
+            self.cursor_watching = true;
+            self.control(0, Command::SetCursorWatch { enabled: true }, now)?;
         }
         Ok(())
     }
@@ -514,6 +526,7 @@ impl ClientCore {
                 | Command::ListTrayIcons
                 | Command::SetTrayIconWatch { .. }
                 | Command::ActivateTrayIcon { .. }
+                | Command::SetCursorWatch { .. }
         ) {
             self.require_remote()?;
         }
@@ -522,6 +535,7 @@ impl ClientCore {
             Command::ListTrayIcons
                 | Command::SetTrayIconWatch { .. }
                 | Command::ActivateTrayIcon { .. }
+                | Command::SetCursorWatch { .. }
         ) {
             ensure!(
                 self.tray_icons_supported,
@@ -1450,6 +1464,8 @@ impl ClientCore {
         self.tray_icons_supported = false;
         self.tray_icons = None;
         self.hover_pointer = false;
+        self.cursor_shape = false;
+        self.cursor_watching = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1774,6 +1790,7 @@ impl ClientCore {
                 workspace_launch,
                 tray_icons,
                 hover_pointer,
+                cursor_shape,
                 desktop_text,
                 microphone,
                 ..
@@ -1790,6 +1807,7 @@ impl ClientCore {
                 self.tray_icons_supported = *tray_icons;
                 self.tray_icons = None;
                 self.hover_pointer = *hover_pointer;
+                self.cursor_shape = *cursor_shape;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

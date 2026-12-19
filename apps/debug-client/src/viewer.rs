@@ -21,6 +21,8 @@ use windows::{
     core::w,
 };
 
+#[path = "viewer_cursor.rs"]
+mod cursor;
 #[path = "viewer_drag_feedback.rs"]
 mod feedback;
 #[path = "viewer_frame.rs"]
@@ -318,13 +320,17 @@ unsafe extern "system" fn surface_proc(
         state.cancelled_feedback_contact.set(state.contact.get());
         state.feedback.borrow_mut().end();
     }
-    if message == WM_SETCURSOR
-        && current()
+    if message == WM_SETCURSOR {
+        if current()
             .feedback
             .try_borrow()
             .is_ok_and(|f| f.sync_cursor())
-    {
-        return LRESULT(1);
+        {
+            return LRESULT(1);
+        }
+        if cursor::handle_set_cursor(lparam) {
+            return LRESULT(1);
+        }
     }
     if let Some(result) = popup::message(hwnd, message, wparam, lparam) {
         return result;
@@ -940,6 +946,25 @@ impl Viewer {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn set_remote_cursor(&self, shape: &anyremote_session::CursorShape) {
+        let _scope = self.state.enter();
+        let next = cursor::from_shape(shape);
+        // Replace old cursor only after applying the new one if currently hovered
+        // so Windows never sees a destroyed HCURSOR.
+        let old = self.state.remote_cursor.replace(next);
+        cursor::apply_if_hovered(self.surface);
+        drop(old);
+    }
+
+    pub fn reset_remote_cursor(&self) {
+        let _scope = self.state.enter();
+        let old = self
+            .state
+            .remote_cursor
+            .replace(cursor::RemoteCursor::Default);
+        drop(old);
     }
 
     pub fn source_crop(&self, header: &VideoHeader) -> Crop {

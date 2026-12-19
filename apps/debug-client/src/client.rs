@@ -140,6 +140,7 @@ struct Client {
     pointer_route: PointerRoute,
     caption_snap: Option<pointer::CaptionSnap>,
     released_input: Option<crate::hit_test::ReleaseOrder>,
+    recent_client_hit: Option<crate::hit_test::RecentClientHit>,
     mapped_input: pointer::MappedInput,
     viewport: ViewportState,
     restoration: Option<viewport_state::Restoration>,
@@ -1022,9 +1023,14 @@ impl Client {
                 && follow.is_none()
                 && (self.viewport.mode_change.is_some() || !self.view.modes.blocks_input())
             {
+                let confirmed_local = self
+                    .view
+                    .viewer
+                    .local_viewport(*attachment)
+                    .unwrap_or(request.viewport);
                 self.view.layout = Some(viewport_state::ConfirmedLayout {
                     floor,
-                    local: request.viewport,
+                    local: confirmed_local,
                     source_size: *size,
                     window_dpi: *window_dpi,
                     monitor_dpi: *monitor_dpi,
@@ -1100,16 +1106,32 @@ impl Client {
         let Some(target) = self.viewport_target() else {
             return Ok(());
         };
-        let Some(queued) = self.viewport.take_ready(Instant::now()) else {
-            return Ok(());
-        };
-        let local = self
-            .view
-            .viewer
-            .local_viewport(target.attachment)
-            .unwrap_or(queued);
-        self.set_viewport(0, local)
-            .inspect_err(|error| self.view.picture.fail(&error.to_string()))
+        if let Some(queued) = self.viewport.take_ready(Instant::now()) {
+            let local = self
+                .view
+                .viewer
+                .local_viewport(target.attachment)
+                .unwrap_or(queued);
+            return self
+                .set_viewport(0, local)
+                .inspect_err(|error| self.view.picture.fail(&error.to_string()));
+        }
+        // Reconcile any external resize (for example PowerToys FancyZones
+        // auto-snapping a newly opened window) whose WM_SIZE arrived while
+        // mode handshake, view switching, or parking was in progress.
+        if !self.viewport.has_pending_work()
+            && !self.viewport.failed()
+            && !self.view.viewer.fixed_source_size()
+            && let Some(live) = self.view.viewer.local_viewport(target.attachment)
+            && self.view.layout.is_some_and(|confirmed| {
+                confirmed.floor.target == target && confirmed.local != live
+            })
+        {
+            return self
+                .set_viewport(0, live)
+                .inspect_err(|error| self.view.picture.fail(&error.to_string()));
+        }
+        Ok(())
     }
 
     fn resume_viewport(&mut self) -> Result<()> {
@@ -1770,6 +1792,8 @@ impl Client {
             }
             Incoming::Disconnected { id, reason } => {
                 self.view.viewer.end_feedback();
+                self.view.viewer.reset_remote_cursor();
+                self.views.reset_remote_cursor();
                 self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
                 self.views.resume = Default::default();
@@ -1807,6 +1831,10 @@ impl Client {
                 self.microphone.server(&event);
                 if embedded || self.viewport.pending.is_some() {
                     self.viewport_reply(&event)?;
+                }
+                if let ServerEvent::CursorChanged { shape, .. } = &*event {
+                    self.view.viewer.set_remote_cursor(shape);
+                    self.views.set_remote_cursor(shape);
                 }
                 if let ServerEvent::InputResult { request_id, .. } = &*event
                     && self.hover_in_flight == Some(request_id.get())
@@ -1999,13 +2027,16 @@ impl Client {
                 current,
             } => {
                 if self.restoration.is_none()
-                    && !self.view.modes.blocks_input()
                     && self
                         .viewport_target()
                         .is_some_and(|t| t.attachment == attachment)
                 {
-                    self.set_viewport(0, current)
-                        .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
+                    if self.view.modes.blocks_input() {
+                        self.view.parked_presentation = self.viewport.defer(current);
+                    } else {
+                        self.set_viewport(0, current)
+                            .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
+                    }
                 }
             }
             viewer::Event::Overflow => {
@@ -2283,6 +2314,7 @@ fn run_viewer(
         reported_attachment: None,
         pointer_route: PointerRoute::Direct,
         released_input: None,
+        recent_client_hit: None,
         caption_snap: None,
         mapped_input: Default::default(),
         viewport: ViewportState::default(),

@@ -239,6 +239,7 @@ struct Runtime {
     last_ordinary_owner: Option<u64>,
     uac_target: tokio::sync::watch::Sender<Option<u64>>,
     tray: crate::tray::TrayHost,
+    cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
     desktop_authorized: bool,
     workspace_drag: bool,
@@ -419,6 +420,7 @@ pub(crate) fn run(
             last_ordinary_owner: None,
             uac_target: uac_tx,
             tray,
+            cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
             workspace_drag: settings.workspace_drag && settings.desktop,
@@ -562,6 +564,7 @@ pub(crate) fn run(
             runtime.advance_elevating_launches();
             runtime.sync_uac_target();
             runtime.advance_tray();
+            runtime.advance_cursor();
             runtime.announce_asset_changes();
             runtime.advance_window_mode();
             runtime.advance_viewport();
@@ -850,6 +853,7 @@ impl Runtime {
                             workspace_launch: workspace_displays,
                             tray_icons: self.desktop_authorized,
                             hover_pointer: self.authority.allowed(),
+                            cursor_shape: self.authority.allowed(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1267,8 +1271,43 @@ impl Runtime {
                 );
                 self.tray.activate(connection, request.id, icon_id, action);
             }
+            Command::SetCursorWatch { enabled } => {
+                ensure!(
+                    self.authority.allowed(),
+                    "cursor observation is unavailable"
+                );
+                let shape = self.cursor.set_watch(connection, enabled).unwrap_or(
+                    anyremote_session::CursorShape::Standard(
+                        anyremote_session::StandardCursor::Arrow,
+                    ),
+                );
+                self.control_event(
+                    connection,
+                    ServerEvent::CursorChanged {
+                        request_id: Some(request.id),
+                        shape,
+                    },
+                );
+            }
         }
         Ok(())
+    }
+
+    fn advance_cursor(&mut self) {
+        if !self.authority.allowed() || !self.ordinary_desktop_ready() {
+            return;
+        }
+        if let Some((connections, shape)) = self.cursor.poll() {
+            for connection in connections {
+                self.control_event(
+                    connection,
+                    ServerEvent::CursorChanged {
+                        request_id: None,
+                        shape: shape.clone(),
+                    },
+                );
+            }
+        }
     }
 
     fn advance_tray(&mut self) {
@@ -1516,6 +1555,7 @@ impl Runtime {
         }
         self.assets.cancel(Some(connection), None);
         self.tray.disconnect(connection);
+        self.cursor.disconnect(connection);
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);
         self.cancel_broker_bind(connection);
@@ -1575,6 +1615,7 @@ impl Runtime {
         }
         if let InputCommand::Hover { mapping_id, point } = &request.command {
             self.hover_input(connection, request, *mapping_id, *point, None);
+            self.cursor.mark_dirty();
             return true;
         }
         if let InputCommand::HoverWheel {
@@ -1591,7 +1632,17 @@ impl Runtime {
                 *point,
                 Some((*delta, *horizontal)),
             );
+            self.cursor.mark_dirty();
             return true;
+        }
+        if matches!(
+            request.command,
+            InputCommand::PointerMove { .. }
+                | InputCommand::Button { .. }
+                | InputCommand::Wheel { .. }
+                | InputCommand::BeginClick { .. }
+        ) {
+            self.cursor.mark_dirty();
         }
         if self.active.as_ref().is_some_and(|active| {
             active.identity.id == request.attachment

@@ -2,10 +2,12 @@
 use crate::{
     bridge::{Bridge, unique},
     ipc::wide,
+    uia::{UiaClient, UiaFocus},
 };
 use anyremote_text::{Context, Failure, FailureKind, Operation, Reply};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
 use std::{
+    cell::Cell,
     collections::VecDeque,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
@@ -19,6 +21,10 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{StationsAndDesktops::*, Threading::*},
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            WindowsAndMessaging::*,
+        },
     },
     core::PCWSTR,
 };
@@ -565,6 +571,72 @@ fn geometry(
     }
     stable
 }
+thread_local! {
+    static FOCUS_EVENT_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe extern "system" fn focus_win_event(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    FOCUS_EVENT_PENDING.set(true);
+}
+
+struct FocusHook(HWINEVENTHOOK);
+
+impl FocusHook {
+    fn install(pid: u32) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        FOCUS_EVENT_PENDING.set(false);
+        // SAFETY: WINEVENT_OUTOFCONTEXT invokes focus_win_event on this worker
+        // thread while it pumps messages; Drop unhooks before thread exit.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                None,
+                Some(focus_win_event),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        (!hook.0.is_null()).then_some(Self(hook))
+    }
+}
+
+impl Drop for FocusHook {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: unhooks the handle created on this same worker thread.
+            unsafe {
+                let _ = UnhookWinEvent(self.0);
+            }
+        }
+    }
+}
+
+fn pump_focus_events() -> bool {
+    let mut message = MSG::default();
+    // SAFETY: drains bounded thread-local WinEvent callbacks on this worker thread.
+    unsafe {
+        for _ in 0..64 {
+            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            DispatchMessageW(&message);
+        }
+    }
+    FOCUS_EVENT_PENDING.replace(false)
+}
+
 fn run(
     shared: Arc<Shared>,
     target: TrackedWindow,
@@ -572,7 +644,10 @@ fn run(
     lease: [u64; 2],
     notice: String,
 ) -> Cleanup {
+    let uia = UiaClient::new();
     let before = target.snapshot().ok();
+    let target_pid = before.as_ref().map_or(0, |snap| snap.pid);
+    let _focus_hook = FocusHook::install(target_pid);
     let dispatched = AtomicBool::new(false);
     let attached = Bridge::attach(
         target.clone(),
@@ -631,6 +706,11 @@ fn run(
         return cleanup;
     }
     if !shared.revoked.load(Ordering::Acquire) {
+        if target_pid != 0 {
+            let focus_hwnd = crate::bridge::focused_dispatch_target(target.hwnd(), target_pid)
+                .map(|(hwnd, _)| hwnd);
+            uia.augment_context(target_pid, focus_hwnd, &mut reply.context);
+        }
         let observed = geometry(&target, before, &mut reply.context);
         shared.emit(Event::Ready {
             context: reply.context,
@@ -660,8 +740,45 @@ fn run(
         };
         if let Some((request, operation)) = command {
             let before = target.snapshot().ok();
+            let current_pid = before.as_ref().map_or(target_pid, |snap| snap.pid);
+            // Re-verify out-of-process UIA editability before inserting Unicode
+            // into a WinUI 3 / CoreWindow input site so password fields or
+            // non-editable controls never receive committed text.
+            if matches!(operation, Operation::Insert { .. })
+                && current_pid != 0
+                && let Some((focus_hwnd, _)) =
+                    crate::bridge::focused_dispatch_target(target.hwnd(), current_pid)
+                && let Some(probed) = uia.probe_focused(current_pid, focus_hwnd)
+                && !matches!(probed, UiaFocus::Editable { .. })
+            {
+                let (kind, msg) = match probed {
+                    UiaFocus::Sensitive => (FailureKind::Sensitive, "protected input"),
+                    UiaFocus::ReadOnly => (FailureKind::ReadOnly, "read-only control"),
+                    UiaFocus::NotEditable | UiaFocus::Editable { .. } => (
+                        FailureKind::StaleContext,
+                        "focused XAML element is not editable",
+                    ),
+                };
+                let mut ctx = Context::default();
+                ctx.hwnd = focus_hwnd.0 as u64;
+                ctx.sensitive = matches!(probed, UiaFocus::Sensitive);
+                ctx.read_only = matches!(probed, UiaFocus::ReadOnly);
+                ctx.detail = msg.into();
+                shared.emit(Event::Completed {
+                    request,
+                    reply: Reply::rejected(Failure::new(kind, msg), ctx),
+                    geometry: None,
+                });
+                continue;
+            }
             match bridge.invoke(operation) {
                 Ok(mut reply) => {
+                    if current_pid != 0 {
+                        let focus_hwnd =
+                            crate::bridge::focused_dispatch_target(target.hwnd(), current_pid)
+                                .map(|(hwnd, _)| hwnd);
+                        uia.augment_context(current_pid, focus_hwnd, &mut reply.context);
+                    }
                     let observed = geometry(&target, before, &mut reply.context);
                     let unknown = reply.failure.as_ref().is_some_and(|failure| {
                         matches!(
@@ -771,8 +888,15 @@ fn run(
                 }
             }
             let before = target.snapshot().ok();
+            let current_pid = before.as_ref().map_or(target_pid, |snap| snap.pid);
             match bridge.invoke(Operation::Snapshot) {
                 Ok(mut reply) => {
+                    if current_pid != 0 {
+                        let focus_hwnd =
+                            crate::bridge::focused_dispatch_target(target.hwnd(), current_pid)
+                                .map(|(hwnd, _)| hwnd);
+                        uia.augment_context(current_pid, focus_hwnd, &mut reply.context);
+                    }
                     let observed = geometry(&target, before, &mut reply.context);
                     if !emit_observation(&shared, reply, observed) {
                         break;
@@ -784,12 +908,21 @@ fn run(
                 }
             }
         }
+        if pump_focus_events() {
+            shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .refresh = true;
+            continue;
+        }
         // SAFETY: shared retains each event until the worker has stopped.
         let wait = unsafe {
-            WaitForMultipleObjects(
-                &[shared.revoke.0, shared.request.0, shared.notice.0],
-                false,
+            MsgWaitForMultipleObjectsEx(
+                Some(&[shared.revoke.0, shared.request.0, shared.notice.0]),
                 INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
             )
         };
         if wait == WAIT_OBJECT_0 {
@@ -801,6 +934,14 @@ fn run(
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .refresh = true;
+        } else if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 3) {
+            if pump_focus_events() {
+                shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .refresh = true;
+            }
         } else if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
             shared.revoke();
             break;

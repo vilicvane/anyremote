@@ -15,6 +15,8 @@ mod fault;
 mod ipc;
 #[cfg(windows)]
 mod session;
+#[cfg(windows)]
+mod uia;
 
 #[cfg(windows)]
 pub use session::{Cleanup, Error, Event, Options, Session};

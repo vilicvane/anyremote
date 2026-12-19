@@ -112,6 +112,55 @@ pub(crate) fn solo_left(flags: usize, system_modifier: bool) -> bool {
     flags & 0x7f == 1 && !system_modifier
 }
 
+/// Remembers the most recent confirmed `WindowHit::Client` so the second press
+/// of a rapid double-click (especially touchpad double-tap) can flow directly on
+/// the ordered input stream without a redundant `WindowHitTest` round-trip.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecentClientHit {
+    attachment: u64,
+    window: u64,
+    layout_revision: u64,
+    client: [i32; 4],
+    point: [i32; 2],
+    at: Instant,
+}
+
+impl RecentClientHit {
+    const WINDOW_MS: u64 = 550;
+    const SLOP_PX: i32 = 8;
+
+    pub fn from_hit(
+        frame: &VideoHeader,
+        window: u64,
+        point: [i32; 2],
+        now: Instant,
+    ) -> Option<Self> {
+        let (root, geometry, _) = frame.mapping.window()?;
+        (root == window).then_some(Self {
+            attachment: frame.attachment,
+            window,
+            layout_revision: geometry.layout_revision,
+            client: geometry.client,
+            point,
+            at: now,
+        })
+    }
+
+    pub fn matches(&self, frame: &VideoHeader, window: u64, point: [i32; 2], now: Instant) -> bool {
+        let Some((root, geometry, _)) = frame.mapping.window() else {
+            return false;
+        };
+        now.saturating_duration_since(self.at) <= Duration::from_millis(Self::WINDOW_MS)
+            && self.attachment == frame.attachment
+            && self.window == window
+            && root == window
+            && self.layout_revision == geometry.layout_revision
+            && self.client == geometry.client
+            && (point[0] - self.point[0]).abs() <= Self::SLOP_PX
+            && (point[1] - self.point[1]).abs() <= Self::SLOP_PX
+    }
+}
+
 pub(crate) struct HitTest {
     pub request: u64,
     pub window: u64,
@@ -414,12 +463,49 @@ impl HitTest {
     }
 
     pub fn current(&self, frame: &VideoHeader, now: Instant) -> bool {
-        now < self.deadline
-            && frame.attachment == self.frame.attachment
-            && frame.stream_id == self.frame.stream_id
-            && frame.generation == self.frame.generation
-            && frame.size == self.frame.size
-            && same_mapping(&self.frame.mapping, &frame.mapping)
+        if now >= self.deadline
+            || frame.attachment != self.frame.attachment
+            || frame.stream_id != self.frame.stream_id
+            || frame.generation != self.frame.generation
+            || frame.size != self.frame.size
+        {
+            return false;
+        }
+        if same_mapping(&self.frame.mapping, &frame.mapping) {
+            return true;
+        }
+        // A transient hover tooltip appearing or disappearing on another
+        // surface (e.g. File Explorer file tooltips) must not cancel an
+        // in-flight click as long as the root and hit surface at `self.point`
+        // still have identical geometry and ownership.
+        let (Some((old_root, old_geom, old_surfaces)), Some((new_root, new_geom, new_surfaces))) =
+            (self.frame.mapping.window(), frame.mapping.window())
+        else {
+            return false;
+        };
+        if old_root != new_root
+            || old_geom.layout_revision != new_geom.layout_revision
+            || old_geom.window != new_geom.window
+            || old_geom.client != new_geom.client
+            || old_geom.capture_origin != new_geom.capture_origin
+        {
+            return false;
+        }
+        let old_hit = crate::input_gate::hit_surface(self.point, self.frame.size, old_surfaces);
+        let new_hit = crate::input_gate::hit_surface(self.point, frame.size, new_surfaces);
+        match (old_hit, new_hit) {
+            (Some(a), Some(b)) => {
+                a.window_id == self.window
+                    && b.window_id == self.window
+                    && a.enabled == b.enabled
+                    && a.foreground == b.foreground
+                    && a.geometry.layout_revision == b.geometry.layout_revision
+                    && a.geometry.window == b.geometry.window
+                    && a.geometry.client == b.geometry.client
+                    && a.geometry.capture_origin == b.geometry.capture_origin
+            }
+            _ => false,
+        }
     }
 
     pub fn result(&self, event: &ServerEvent) -> Option<WindowHit> {
@@ -533,6 +619,17 @@ mod tests {
 
     fn query(now: Instant) -> HitTest {
         HitTest::new(5, 20, [20, 15], 41, &header(8, 1), now)
+    }
+
+    #[test]
+    fn recent_client_hit_allows_fast_double_click_within_slop_and_window() {
+        let now = Instant::now();
+        let frame = header(8, 1);
+        let hit = RecentClientHit::from_hit(&frame, 20, [100, 100], now).unwrap();
+        assert!(hit.matches(&frame, 20, [104, 97], now + Duration::from_millis(180)));
+        assert!(!hit.matches(&frame, 20, [120, 100], now + Duration::from_millis(180)));
+        assert!(!hit.matches(&frame, 20, [100, 100], now + Duration::from_millis(700)));
+        assert!(!hit.matches(&frame, 21, [100, 100], now + Duration::from_millis(100)));
     }
 
     #[test]

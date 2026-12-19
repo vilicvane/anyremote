@@ -675,6 +675,16 @@ impl Client {
                 .is_some_and(|s| s.window_id == root && s.enabled)
         {
             let now = Instant::now();
+            if self.core.input.synchronized()
+                && !self.core.input.arming()
+                && self.core.foreground()
+                && self
+                    .recent_client_hit
+                    .is_some_and(|hit| hit.matches(&header, root, point, now))
+            {
+                self.recent_client_hit = None;
+                return self.forward_pointer(&header, pointer);
+            }
             let request = self.query_hit(&header, root, point)?;
             let source = anyremote_session::RequestId::new(request).and_then(|hit| {
                 self.view
@@ -722,6 +732,7 @@ impl Client {
     pub(super) fn cancel_pointer_gesture(&mut self) {
         self.caption_snap = None;
         self.released_input = None;
+        self.recent_client_hit = None;
         self.mapped_input.clear();
         self.end_pointer_route();
         self.view.selection_press = None;
@@ -808,6 +819,16 @@ impl Client {
         };
         let active =
             self.core.input.synchronized() && !self.core.input.arming() && self.core.foreground();
+        if hit == anyremote_session::WindowHit::Client {
+            self.recent_client_hit = crate::hit_test::RecentClientHit::from_hit(
+                &header,
+                test.window,
+                test.point,
+                Instant::now(),
+            );
+        } else {
+            self.recent_client_hit = None;
+        }
         if let ServerEvent::WindowHitTest {
             supports_root_drag: true,
             supports_ordered_release,

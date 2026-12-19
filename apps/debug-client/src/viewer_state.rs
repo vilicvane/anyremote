@@ -1,6 +1,8 @@
 //! Each root, video child and owned popup share one GUI-thread context. Nested
 //! User32 callbacks can dispatch to a different mapping before returning.
-use super::{FrameGesture, MappedView, Picture, fullscreen::DesktopMode, popup};
+use super::{
+    FrameGesture, MappedView, Picture, cursor::RemoteCursor, fullscreen::DesktopMode, popup,
+};
 use crate::native_ime;
 use anyhow::{Result, ensure};
 use std::{
@@ -38,6 +40,7 @@ pub(crate) struct NativeState {
     pub(super) left_press: Cell<Option<(u64, [i32; 2])>>,
     pub(super) frame_gesture: Cell<Option<FrameGesture>>,
     pub(super) popup: popup::State,
+    pub(super) remote_cursor: RefCell<RemoteCursor>,
     pub(super) iconic_thumbnail: Cell<bool>,
     pub(super) thumbnail_clip: Cell<Option<[i32; 4]>>,
     pub ime: native_ime::SurfaceState,
