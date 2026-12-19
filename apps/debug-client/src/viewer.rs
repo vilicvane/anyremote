@@ -184,7 +184,7 @@ fn client_extent(hwnd: HWND) -> Result<[u32; 2]> {
 
 fn layout_picture(hwnd: HWND) {
     // SAFETY: mapped windows have one owned video child. During creation it
-    // may not exist yet. User32 clips the centered child to the parent client.
+    // may not exist yet. User32 clips the child to the parent client area.
     unsafe {
         if let Ok(surface) = GetWindow(hwnd, GW_CHILD)
             && let Ok(client) = client_extent(hwnd)
@@ -192,13 +192,32 @@ fn layout_picture(hwnd: HWND) {
             if client.contains(&0) {
                 return;
             }
-            let size = current()
-                .presented
-                .borrow()
-                .as_ref()
-                .map_or(client, |picture| viewport::fit(picture.crop.size, client));
-            let left = ((client[0] - size[0]) / 2) as i32;
-            let top = ((client[1] - size[1]) / 2) as i32;
+            let mapped_window = current().mapped_only.get()
+                && !current().desktop.get().is_fullscreen()
+                && current()
+                    .presented
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|picture| picture.scene.window().is_some());
+            let (left, top, size) = if mapped_window {
+                // Mapped application windows never stretch or scale video;
+                // keep strict 1:1 native remote pixels anchored at (0, 0).
+                let size = current()
+                    .presented
+                    .borrow()
+                    .as_ref()
+                    .map_or(client, |picture| picture.crop.size);
+                (0, 0, size)
+            } else {
+                let size = current()
+                    .presented
+                    .borrow()
+                    .as_ref()
+                    .map_or(client, |picture| viewport::fit(picture.crop.size, client));
+                let left = ((client[0] - size[0]) / 2) as i32;
+                let top = ((client[1] - size[1]) / 2) as i32;
+                (left, top, size)
+            };
             let _ = MoveWindow(surface, left, top, size[0] as i32, size[1] as i32, true);
             if current().mapped_only.get() {
                 thumbnail::sync(hwnd, client, size);
@@ -208,7 +227,7 @@ fn layout_picture(hwnd: HWND) {
 }
 
 fn viewport_changed(hwnd: HWND) {
-    if current().exact_video_resize.get() || current().modal_depth.get() != 0 {
+    if current().exact_video_resize.get() {
         return;
     }
     let Some(mut view) = current().mapped_view.get() else {
@@ -243,15 +262,20 @@ pub(crate) fn enqueue(event: Event) {
             ..
         } = &event
             && let Some((
-                last_owner,
+                _,
                 Event::Viewport {
-                    attachment: last,
-                    current: latest,
-                    ..
+                    current: latest, ..
                 },
-            )) = events.back_mut()
-            && *last_owner == owner
-            && last == attachment
+            )) = events.iter_mut().rev().find(|(existing_owner, existing)| {
+                *existing_owner == owner
+                    && matches!(
+                        existing,
+                        Event::Viewport {
+                            attachment: last,
+                            ..
+                        } if last == attachment
+                    )
+            })
         {
             *latest = *current;
             return;
@@ -616,6 +640,20 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             MODAL_WINDOW.set(HWND::default());
+            if let Ok(live) = client_extent(hwnd)
+                && current()
+                    .presented
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.scene.window().is_some() && p.crop.size != live)
+                && let Some(mut view) = current().mapped_view.get()
+            {
+                // Force one final reconciliation after exiting a resize drag if
+                // the remote window clamped to a minimum size or has not yet
+                // presented the final frame.
+                view.last_viewport = None;
+                current().mapped_view.set(Some(view));
+            }
             viewport_changed(hwnd);
             // SAFETY: release this window's private deadline timer. Resume
             // native input only if the video child still owns keyboard focus.
@@ -650,8 +688,16 @@ unsafe extern "system" fn window_proc(
                 let _ = fullscreen::refit(hwnd, false);
             }
             layout_picture(hwnd);
-            if wparam.0 != SIZE_MINIMIZED as usize && current().modal_depth.get() == 0 {
+            if wparam.0 != SIZE_MINIMIZED as usize {
                 viewport_changed(hwnd);
+                if current().modal_depth.get() != 0 {
+                    // Wake the active modal move/resize loop so the client can
+                    // stream the updated viewport to the remote host live.
+                    // SAFETY: posts our private wake message to this live HWND.
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WAKE, WPARAM(0), LPARAM(0));
+                    }
+                }
             }
         }
         WM_SIZE => ui::layout(hwnd),
@@ -946,6 +992,10 @@ impl Viewer {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn in_modal_loop(&self) -> bool {
+        self.state.modal_depth.get() != 0
     }
 
     pub fn set_remote_cursor(&self, shape: &anyremote_session::CursorShape) {
@@ -1758,23 +1808,26 @@ mod tests {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             )
             .unwrap();
-            assert!(!drain().iter().any(|e| matches!(e, Event::Viewport { .. })));
+            let expected_modal = client_extent(viewer.hwnd).unwrap();
+            let modal_sizes = drain()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::Viewport {
+                        attachment: 10,
+                        current: LocalViewport { size, .. },
+                        ..
+                    } => Some(size),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            // Live remote-driven resize coalesces intermediate sizes and emits
+            // the latest target viewport while still inside WM_ENTERSIZEMOVE.
+            assert_eq!(modal_sizes, [expected_modal]);
             SendMessageW(viewer.hwnd, WM_EXITSIZEMOVE, None, None);
         }
         assert_eq!(calls.get(), 2);
         let expected = client_extent(viewer.hwnd).unwrap();
-        let sizes = drain()
-            .into_iter()
-            .filter_map(|e| match e {
-                Event::Viewport {
-                    attachment: 10,
-                    current: LocalViewport { size, .. },
-                    ..
-                } => Some(size),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(sizes, [expected]);
+        assert!(!drain().iter().any(|e| matches!(e, Event::Viewport { .. })));
         let view = LocalViewport {
             size: expected,
             dpi: source.monitor_dpi,
@@ -1806,6 +1859,50 @@ mod tests {
         assert!(!drain().iter().any(|e| matches!(e, Event::Viewport { .. })));
         viewer.retry_viewport(10);
         assert!(drain().iter().any(|e|matches!(e,Event::Viewport{attachment:10,current} if current.dpi==dpi && current.size==[500,300])));
+        viewer.hide_mapping();
+    }
+
+    #[test]
+    fn mapped_window_never_scales_video_and_anchors_top_left() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let mut source = test_support::window(true, 1);
+        source.geometry.client = [10, 20, 510, 320];
+        // SAFETY: hidden test HWND owned by this thread.
+        source.monitor_dpi = unsafe { GetDpiForWindow(viewer.hwnd) };
+        viewer.configure_mapping(14, &source).unwrap();
+        let mut frame = test_support::header(14, 1);
+        frame.size = [500, 300];
+        let g = test_support::geometry(&mut frame);
+        g.window = [0, 0, 500, 300];
+        g.client = [0, 0, 500, 300];
+        g.capture_origin = [0, 0];
+        viewer
+            .set_picture(&frame, viewer.source_crop(&frame), None)
+            .unwrap();
+        // Resize parent larger AND smaller than the 500x300 remote frame:
+        // video surface must remain strictly 500x300 anchored at (0, 0).
+        for (w, h) in [(900, 600), (320, 200)] {
+            // SAFETY: hidden test HWND owned by this thread.
+            unsafe {
+                SetWindowPos(
+                    viewer.hwnd,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .unwrap();
+                let mut parent = POINT::default();
+                let mut child = POINT::default();
+                ClientToScreen(viewer.hwnd, &mut parent).ok().unwrap();
+                ClientToScreen(viewer.surface, &mut child).ok().unwrap();
+                assert_eq!([child.x - parent.x, child.y - parent.y], [0, 0]);
+                assert_eq!(client_extent(viewer.surface).unwrap(), [500, 300]);
+            }
+        }
         viewer.hide_mapping();
     }
 }

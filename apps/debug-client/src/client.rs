@@ -2455,7 +2455,10 @@ impl ViewerPump {
         let attachment = (client.core.remote_allowed() && !client.core.switching.busy())
             .then_some(client.core.attachment.as_ref())
             .flatten();
-        let presentation = if client.observer.is_some() {
+        let live_modal_resize = client.view.viewer.in_modal_loop()
+            && client.restoration.is_none()
+            && client.viewport.mode_change.is_none();
+        let presentation = if client.observer.is_some() && !live_modal_resize {
             client
                 .viewport
                 .presentation_for(attachment.map(|a| a.target), client.restoration.is_some())

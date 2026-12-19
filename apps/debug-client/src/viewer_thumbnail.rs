@@ -34,12 +34,18 @@ const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const MAX_CAPTURE_DIM: u32 = 8192;
 
 pub(super) fn clip_rect(client: [u32; 2], surface: [u32; 2]) -> Option<[i32; 4]> {
-    if client.contains(&0) || surface.contains(&0) || surface == client {
+    if client.contains(&0)
+        || surface.contains(&0)
+        || (surface[0] >= client[0] && surface[1] >= client[1])
+    {
         return None;
     }
-    let left = ((client[0].saturating_sub(surface[0])) / 2) as i32;
-    let top = ((client[1].saturating_sub(surface[1])) / 2) as i32;
-    Some([left, top, left + surface[0] as i32, top + surface[1] as i32])
+    Some([
+        0,
+        0,
+        surface[0].min(client[0]) as i32,
+        surface[1].min(client[1]) as i32,
+    ])
 }
 
 pub(super) fn fit_bounds(source: [u32; 2], bounds: [u32; 2]) -> Option<[u32; 2]> {
@@ -295,10 +301,12 @@ mod tests {
     fn clip_rect_crops_letterboxed_bars_and_clears_on_exact_fit() {
         assert_eq!(
             clip_rect([1918, 1030], [1501, 1030]),
-            Some([208, 0, 1709, 1030])
+            Some([0, 0, 1501, 1030])
         );
-        assert_eq!(clip_rect([958, 1030], [958, 657]), Some([0, 186, 958, 843]));
+        assert_eq!(clip_rect([958, 1030], [958, 657]), Some([0, 0, 958, 657]));
+        assert_eq!(clip_rect([900, 600], [1000, 500]), Some([0, 0, 900, 500]));
         assert_eq!(clip_rect([1918, 1030], [1918, 1030]), None);
+        assert_eq!(clip_rect([800, 600], [1000, 800]), None);
         assert_eq!(clip_rect([0, 0], [0, 0]), None);
     }
 
