@@ -178,11 +178,29 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(error.into());
+    let mut last_error = None;
+    for attempt in 0..16u32 {
+        match fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(5 | 32)) =>
+            {
+                last_error = Some(error);
+                if attempt < 15 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        10 + u64::from(attempt).min(4) * 5,
+                    ));
+                }
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                return Err(error.into());
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&temp);
+    Err(last_error.expect("retry loop records error").into())
 }
 
 struct LivePeer {

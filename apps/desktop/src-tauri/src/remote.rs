@@ -555,8 +555,9 @@ impl Observer {
                         && (source.launchers.iter().any(|l| l.id == *launcher)
                             || launch.accepts_launcher_icon_id(launcher))
                 });
-                presented_attachments
-                    .retain(|id| source.remote_allowed && source.attachments.iter().any(|a| a.id == *id));
+                presented_attachments.retain(|id| {
+                    source.remote_allowed && source.attachments.iter().any(|a| a.id == *id)
+                });
                 for a in &source.attachments {
                     if Some(a.connection_id) == source.connection_id
                         && let Some(window_id) = a.target.window_id()
@@ -762,18 +763,28 @@ impl Observer {
                         &self.config.backend_id,
                         &group_identity,
                         Some(&self.attempt.window(session, connection, window_id)),
+                        None,
                     ) {
                         diagnostic!("Cannot group remote viewer: {error}");
                     }
                 }
             }
-            EmbeddedEvent::PresentingDisplay { hwnd, .. } => {
+            EmbeddedEvent::PresentingDisplay { display_id, hwnd } => {
                 file_drop::bind(hwnd, None, self);
+                let display_key =
+                    self.observed
+                        .lock()
+                        .unwrap()
+                        .connection
+                        .map(|(session, connection)| {
+                            Target::Display(display_id).token(self.attempt, session, connection)
+                        });
                 if let Err(error) = crate::shell::identify_remote_viewer(
                     hwnd,
                     &self.config.backend_id,
                     "desktop",
                     None,
+                    display_key.as_deref(),
                 ) {
                     diagnostic!("Cannot group remote desktop: {error}");
                 }
@@ -1209,7 +1220,9 @@ impl RemoteSession {
         Ok(None)
     }
 
-    pub(crate) async fn restore_after_desktop_close(&self) -> Result<Option<PresentedView>, String> {
+    pub(crate) async fn restore_after_desktop_close(
+        &self,
+    ) -> Result<Option<PresentedView>, String> {
         let operation = self
             .mapping_operation
             .clone()
@@ -1217,7 +1230,8 @@ impl RemoteSession {
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let next = {
             let mut observed = self.observer.observed.lock().unwrap();
-            let Some((session, connection)) = observed.connection.filter(|_| observed.allowed) else {
+            let Some((session, connection)) = observed.connection.filter(|_| observed.allowed)
+            else {
                 observed.desktop_saved_windows.clear();
                 return Ok(None);
             };
@@ -1234,9 +1248,7 @@ impl RemoteSession {
                 .map(|src| {
                     src.windows
                         .iter()
-                        .filter(|w| {
-                            w.role == WindowRole::Independent && (w.visible || w.minimized)
-                        })
+                        .filter(|w| w.role == WindowRole::Independent && (w.visible || w.minimized))
                         .map(|w| w.window_id)
                         .collect()
                 })
@@ -1268,7 +1280,8 @@ impl RemoteSession {
             if observed.desktop_saved_windows.is_empty() {
                 return;
             }
-            let Some((session, connection)) = observed.connection.filter(|_| observed.allowed) else {
+            let Some((session, connection)) = observed.connection.filter(|_| observed.allowed)
+            else {
                 observed.desktop_saved_windows.clear();
                 return;
             };
@@ -1291,9 +1304,7 @@ impl RemoteSession {
                 .map(|src| {
                     src.windows
                         .iter()
-                        .filter(|w| {
-                            w.role == WindowRole::Independent && (w.visible || w.minimized)
-                        })
+                        .filter(|w| w.role == WindowRole::Independent && (w.visible || w.minimized))
                         .map(|w| w.window_id)
                         .collect()
                 })

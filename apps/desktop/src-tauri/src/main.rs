@@ -48,6 +48,11 @@ fn main() {
         let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
         builder
             .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                #[cfg(windows)]
+                if let Some(action) = shell::jumplist::parse_cli_action(&args) {
+                    host::unmap_from_shell(app, action);
+                    return;
+                }
                 if !args.iter().any(|arg| arg == BACKGROUND_ARG) {
                     launcher::show_or_report(app);
                 }
@@ -71,6 +76,11 @@ fn main() {
                     let profiles = profile_commands::Profiles::new(config_dir);
                     profiles.initialize(app.handle());
                     app.manage(profiles);
+                }
+                #[cfg(windows)]
+                if shell::jumplist::parse_cli_action(std::env::args().skip(1)).is_some() {
+                    app.handle().exit(0);
+                    return Ok(());
                 }
                 if !std::env::args_os().skip(1).any(|arg| arg == BACKGROUND_ARG) {
                     launcher::show(app.handle())?;
@@ -148,6 +158,7 @@ fn main() {
                 if matches!(event, tauri::RunEvent::Exit) {
                     #[cfg(windows)]
                     {
+                        shell::clear_jumplists();
                         tray_bridge::remove_all(app);
                         app.state::<host::Host>().shutdown();
                         app.state::<local_server::LocalServer>().shutdown();

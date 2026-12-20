@@ -36,13 +36,38 @@ pub fn identify_remote_viewer(
     backend_id: &str,
     application_id: &str,
     window_key: Option<&str>,
+    display_key: Option<&str>,
 ) -> Result<(), String> {
+    let hwnd_raw = hwnd;
     let hwnd = ::windows::Win32::Foundation::HWND(hwnd as _);
     crate::launcher::bind_mapped_shortcut(hwnd, application_id == "desktop");
     let identity = windows::application_id(backend_id, application_id);
     windows::install(hwnd, &identity, true)
         .map_err(|e| format!("无法设置远端窗口任务栏身份：{e}"))?;
+    if let Some(key) = window_key {
+        jumplist::register_mapped(
+            hwnd_raw,
+            identity.clone(),
+            jumplist::UnmapTarget::Window(key.to_owned()),
+        );
+    } else if let Some(key) = display_key {
+        jumplist::register_mapped(
+            hwnd_raw,
+            identity.clone(),
+            jumplist::UnmapTarget::Display(key.to_owned()),
+        );
+    }
     mapped_assets::bind(hwnd, window_key).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn sync_jumplists(directory: &Directory) {
+    jumplist::sync_directory(directory);
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_jumplists() {
+    jumplist::clear_all();
 }
 
 #[cfg(windows)]
@@ -124,6 +149,9 @@ pub async fn prepare(
     }
 }
 
+#[cfg(windows)]
+#[path = "shell_jumplist.rs"]
+pub(crate) mod jumplist;
 #[cfg(windows)]
 #[path = "shell_windows.rs"]
 mod windows;

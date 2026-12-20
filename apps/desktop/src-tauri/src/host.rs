@@ -297,6 +297,9 @@ impl Host {
                 {
                     diagnostic!("Cannot refresh launcher taskbar previews: {error}");
                 }
+                if let Ok(snapshot) = handle.state::<Host>().snapshot() {
+                    crate::shell::sync_jumplists(&snapshot);
+                }
                 crate::tray_bridge::reconcile(&handle);
             }) {
                 self.preview_refresh_pending.store(false, Ordering::Release);
@@ -517,8 +520,28 @@ pub async fn run_remote_command(
     }
     #[cfg(windows)]
     if snapshot.mode == "remote" {
+        let returning_backend = snapshot
+            .backends
+            .iter()
+            .find(|b| b.commands.return_control.as_ref() == Some(&token))
+            .map(|b| b.id.clone());
         let (remote, local) = host.route(&token)?;
-        return remote.run_command(local).await;
+        if let Some(backend_id) = returning_backend.as_deref() {
+            host.remotes.lock().unwrap().mark_local_return(backend_id);
+        }
+        let result = remote.run_command(local).await;
+        if result.is_err()
+            && let Some(backend_id) = returning_backend.as_deref()
+        {
+            let mut remotes = host.remotes.lock().unwrap();
+            if remotes
+                .entry(backend_id)
+                .is_ok_and(|entry| entry.connected_or_starting())
+            {
+                let _ = remotes.set_desired_online(backend_id, true);
+            }
+        }
+        return result;
     }
     Err("当前连接不提供此操作。".into())
 }
@@ -729,6 +752,50 @@ async fn open_window(
         let _ = window.destroy();
     }
     result.map(|()| None)
+}
+
+#[cfg(windows)]
+pub(crate) fn unmap_from_shell(app: &AppHandle, action: crate::shell::jumplist::ShellAction) {
+    use crate::shell::jumplist::{ShellAction, UnmapTarget};
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let targets = match action {
+            ShellAction::UnmapWindow(id) => vec![UnmapTarget::Window(id)],
+            ShellAction::UnmapDisplay(id) => vec![UnmapTarget::Display(id)],
+            ShellAction::UnmapGroup(aumid) => crate::shell::jumplist::group_targets(&aumid),
+        };
+        let host = handle.state::<Host>();
+        for target in targets {
+            match target {
+                UnmapTarget::Window(window_id) => {
+                    if let Ok((remote, local)) = host.route(&window_id) {
+                        let local = local.to_owned();
+                        if let Err(error) = remote.close(&local).await {
+                            diagnostic!("Cannot unmap window from taskbar menu: {error}");
+                        }
+                    }
+                }
+                UnmapTarget::Display(display_id) => {
+                    if let Ok((remote, local)) = host.route(&display_id) {
+                        let backend_id = remote.backend_id().to_owned();
+                        let local = local.to_owned();
+                        if let Err(error) = remote.select_display(&local, false).await {
+                            diagnostic!("Cannot unmap display from taskbar menu: {error}");
+                            continue;
+                        }
+                        if let Some(task_view) =
+                            handle.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+                        {
+                            task_view.leave_without_window(&backend_id);
+                        }
+                        if let Ok(Some(_)) = remote.restore_after_desktop_close().await {
+                            remote.restore_parked_after_desktop().await;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]

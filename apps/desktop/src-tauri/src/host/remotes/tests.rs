@@ -230,3 +230,71 @@ fn desired_online_schedules_bounded_backoff_and_halts_on_revocation_or_manual_di
     remotes.disconnect("first", false).unwrap();
     assert!(!remotes.should_reconnect("first", gen_before_disconnect));
 }
+
+#[test]
+fn returning_control_to_local_halts_auto_reconnect_and_allows_manual_reconnect_later() {
+    let mut remotes = Remotes::default();
+    let a = config("first", 4001);
+    let mut attempt = register(&mut remotes, &a);
+    remotes.set_desired_online("first", true).unwrap();
+    assert!(
+        remotes
+            .observe("first", attempt, snapshot(&a, attempt))
+            .changed
+    );
+
+    // Path 1: Explicit return_control command marks local return before disconnect arrives.
+    remotes.mark_local_return("first");
+    let offline = remotes.observe(
+        "first",
+        attempt,
+        a.directory("offline", "Windows Remote 连接已断开：connection lost"),
+    );
+    assert!(offline.changed);
+    assert!(offline.reconnect.is_none());
+    assert!(remotes.take_immediate_reconnects().is_empty());
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].description,
+        "已将会话控制权交还给远端电脑。"
+    );
+
+    // Path 2: Remote-side local takeover (restricted -> offline) also stops auto-reconnect.
+    remotes.set_desired_online("first", true).unwrap();
+    attempt = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt));
+        entry.directory = a.initial_directory();
+    }
+    assert!(
+        remotes
+            .observe("first", attempt, snapshot(&a, attempt))
+            .changed
+    );
+    let restricted = remotes.observe(
+        "first",
+        attempt,
+        a.directory("restricted", "远端电脑正在本地使用此会话。"),
+    );
+    assert!(restricted.changed);
+    assert!(restricted.reconnect.is_none());
+    let offline_after_takeover = remotes.observe(
+        "first",
+        attempt,
+        a.directory("offline", "Windows Remote 连接已断开：peer closed"),
+    );
+    assert!(offline_after_takeover.changed);
+    assert!(offline_after_takeover.reconnect.is_none());
+    assert!(remotes.take_immediate_reconnects().is_empty());
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].description,
+        "已将会话控制权交还给远端电脑。"
+    );
+
+    // Subsequent manual reconnect re-enables online intent cleanly.
+    remotes.set_desired_online("first", true).unwrap();
+    assert_eq!(
+        remotes.take_immediate_reconnects(),
+        vec!["first".to_owned()]
+    );
+}

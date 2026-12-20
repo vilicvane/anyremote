@@ -25,6 +25,7 @@ pub(super) struct Entry {
     pub directory: Directory,
     pub session: Option<RemoteSession>,
     pub desired_online: bool,
+    pub suppress_reconnect_on_offline: bool,
     pub reconnect_failures: u32,
     pub reconnect_generation: u64,
     pub reconnect_task: Option<tauri::async_runtime::JoinHandle<()>>,
@@ -47,6 +48,14 @@ fn permanent_disconnect_reason(description: &str) -> bool {
     description.contains("client authorization revoked")
         || description.contains("(code 3)")
         || description.contains("请检查客户端身份文件和图形设备后重试")
+}
+
+fn is_local_return_status(status: &str, description: &str) -> bool {
+    status == "restricted"
+        && matches!(
+            description,
+            "正在将控制权交还给远端电脑。" | "远端电脑正在本地使用此会话。"
+        )
 }
 
 #[derive(Default)]
@@ -182,6 +191,7 @@ impl Remotes {
             if !entry.config.same_endpoint(&config) {
                 entry.cancel_reconnect_timer();
                 entry.desired_online = false;
+                entry.suppress_reconnect_on_offline = false;
                 entry.reconnect_failures = 0;
                 let previous = entry.session.take();
                 let address = entry.config.address;
@@ -198,6 +208,7 @@ impl Remotes {
                 config,
                 session: None,
                 desired_online: false,
+                suppress_reconnect_on_offline: false,
                 reconnect_failures: 0,
                 reconnect_generation: 0,
                 reconnect_task: None,
@@ -210,11 +221,23 @@ impl Remotes {
         let entry = self.entry_mut(id)?;
         entry.desired_online = desired;
         if desired {
+            entry.suppress_reconnect_on_offline = false;
             entry.reconnect_failures = 0;
         } else {
             entry.cancel_reconnect_timer();
         }
         Ok(())
+    }
+
+    /// Marks that session control is being returned to the remote machine so
+    /// the impending session disconnect does not trigger background auto-reconnect.
+    pub fn mark_local_return(&mut self, id: &str) {
+        if let Ok(entry) = self.entry_mut(id) {
+            entry.desired_online = false;
+            entry.suppress_reconnect_on_offline = true;
+            entry.reconnect_failures = 0;
+            entry.cancel_reconnect_timer();
+        }
     }
 
     pub fn set_reconnect_task(
@@ -279,6 +302,7 @@ impl Remotes {
     pub fn disconnect(&mut self, id: &str, remove: bool) -> Result<(), String> {
         let entry = self.entry_mut(id)?;
         entry.desired_online = false;
+        entry.suppress_reconnect_on_offline = false;
         entry.reconnect_failures = 0;
         entry.cancel_reconnect_timer();
         entry.directory = entry.config.directory("offline", "已断开连接。");
@@ -352,7 +376,15 @@ impl Remotes {
         let status = directory.backends[0].status.clone();
         let description = directory.backends[0].description.clone();
         entry.directory = directory;
-        if status == "online" || status == "restricted" {
+        if status == "online" {
+            entry.reconnect_failures = 0;
+            entry.suppress_reconnect_on_offline = false;
+        } else if is_local_return_status(&status, &description) {
+            entry.reconnect_failures = 0;
+            entry.desired_online = false;
+            entry.suppress_reconnect_on_offline = true;
+            entry.cancel_reconnect_timer();
+        } else if status == "restricted" {
             entry.reconnect_failures = 0;
         }
         let mut reconnect = None;
@@ -361,7 +393,13 @@ impl Remotes {
             // with the same wire session/connection IDs may no longer regrant it.
             let address = entry.config.address;
             let previous = entry.session.take();
-            if permanent_disconnect_reason(&description) {
+            if entry.suppress_reconnect_on_offline {
+                entry.suppress_reconnect_on_offline = false;
+                entry.desired_online = false;
+                entry.reconnect_failures = 0;
+                entry.cancel_reconnect_timer();
+                entry.directory.backends[0].description = "已将会话控制权交还给远端电脑。".into();
+            } else if permanent_disconnect_reason(&description) {
                 entry.desired_online = false;
                 entry.reconnect_failures = 0;
                 entry.cancel_reconnect_timer();

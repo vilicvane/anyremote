@@ -27,7 +27,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, HANDLE, HLOCAL, LUID, LocalFree},
+        Foundation::{
+            CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, FILETIME, HANDLE, HLOCAL, LUID, LocalFree,
+            WAIT_TIMEOUT,
+        },
         Security::{
             AdjustTokenPrivileges, Authorization::*, DACL_SECURITY_INFORMATION,
             LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -42,8 +45,9 @@ use windows::{
             },
             Services::*,
             Threading::{
-                CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
-                WaitForMultipleObjects,
+                CreateEventW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
+                OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
             },
         },
     },
@@ -631,6 +635,17 @@ pub fn run_service_dispatcher(config_root: PathBuf) -> Result<()> {
     Ok(())
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: closes owned kernel process handle opened with OpenProcess.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 enum ActiveChild {
     Direct {
         process: Process,
@@ -642,6 +657,7 @@ enum ActiveChild {
         run_id: String,
         config_snapshot: ServerConfig,
         _run_watch: Option<DirectoryWatch>,
+        controller_handle: Option<OwnedHandle>,
     },
 }
 
@@ -792,6 +808,7 @@ fn stop_exclusive_run(
         return;
     };
     let mut provider_rec: Option<PathBuf> = None;
+    let mut run_dir: Option<PathBuf> = None;
     if control_record.is_file() {
         if let Ok(bytes) = fs::read(control_record)
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -800,32 +817,46 @@ fn stop_exclusive_run(
                 .get("provider_record")
                 .and_then(serde_json::Value::as_str)
                 .map(PathBuf::from);
+            run_dir = val
+                .get("run_directory")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from);
         }
         if invoke.is_file() {
-            let _ = Command::new(&pwsh)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(&invoke)
-                .args(["-Action", "Return", "-ControlRecord"])
-                .arg(control_record)
-                .output();
-            let _ = Command::new(&pwsh)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(&invoke)
-                .args(["-Action", "Stop", "-ControlRecord"])
-                .arg(control_record)
-                .output();
+            let journal_val = run_dir
+                .as_deref()
+                .and_then(|dir| fs::read(dir.join("journal.json")).ok())
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+            let phase = journal_val
+                .as_ref()
+                .and_then(|v| v.get("phase"))
+                .and_then(serde_json::Value::as_str);
+            let controller_alive = journal_val
+                .as_ref()
+                .map(journal_controller_alive)
+                .unwrap_or(true);
+            let needs_recover =
+                phase == Some("Pending") || (phase != Some("Complete") && !controller_alive);
+            let run_invoke = |action: &str| {
+                let _ = Command::new(&pwsh)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                    ])
+                    .arg(&invoke)
+                    .args(["-Action", action, "-ControlRecord"])
+                    .arg(control_record)
+                    .output();
+            };
+            if needs_recover {
+                run_invoke("Recover");
+            } else if phase != Some("Complete") {
+                run_invoke("Return");
+            }
+            run_invoke("Stop");
         }
     }
     retire_provider_registrations(&pwsh, scripts_dir, provider_rec.as_deref());
@@ -1088,9 +1119,75 @@ fn start_exclusive_run(
     Ok((control_record, run_dir, run_id))
 }
 
-fn exclusive_run_ended_or_taken_over(run_dir: &Path) -> Option<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum ExclusiveRunEnd {
+    Returned { takeover: bool },
+    Failed(String),
+}
+
+fn open_controller_handle(run_dir: &Path) -> Option<OwnedHandle> {
     let bytes = fs::read(run_dir.join("journal.json")).ok()?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let pid = val.get("controller_pid")?.as_u64()? as u32;
+    let created = val.get("controller_created_100ns")?.as_u64()?;
+    open_checked_process(pid, created)
+}
+
+fn open_checked_process(pid: u32, expected_created_100ns: u64) -> Option<OwnedHandle> {
+    if pid == 0 || expected_created_100ns == 0 {
+        return None;
+    }
+    // SAFETY: query/synchronize access only; identity verified via creation timestamp.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+        .ok()?
+    };
+    let owned = OwnedHandle(handle);
+    let (mut created, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: valid owned process handle and output FILETIME buffers.
+    let ok = unsafe {
+        GetProcessTimes(owned.0, &mut created, &mut exit, &mut kernel, &mut user).is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let actual = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (actual == expected_created_100ns).then_some(owned)
+}
+
+fn journal_controller_alive(val: &serde_json::Value) -> bool {
+    let Some(pid) = val
+        .get("controller_pid")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return true;
+    };
+    let Some(created) = val
+        .get("controller_created_100ns")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return true;
+    };
+    let Some(handle) = open_checked_process(pid as u32, created) else {
+        return false;
+    };
+    // SAFETY: nonblocking wait on owned process handle.
+    unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
+}
+
+fn classify_exclusive_journal(
+    val: &serde_json::Value,
+    controller_alive: bool,
+) -> Option<ExclusiveRunEnd> {
     let phase = val.get("phase").and_then(serde_json::Value::as_str)?;
     let takeover = val
         .get("local_takeover")
@@ -1100,14 +1197,35 @@ fn exclusive_run_ended_or_taken_over(run_dir: &Path) -> Option<bool> {
         .get("console_restored")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    if matches!(phase, "Complete" | "RestoringConsole" | "Returning")
-        || takeover
-        || console_restored
-    {
-        Some(takeover || console_restored)
-    } else {
-        None
+    let failure = val
+        .get("failure")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    if phase == "Complete" {
+        return Some(ExclusiveRunEnd::Returned {
+            takeover: takeover || console_restored,
+        });
     }
+    if phase == "Pending" || failure.is_some() {
+        let reason = failure
+            .map(|s| format!("虚拟屏独占会话异常中断：{s}"))
+            .unwrap_or_else(|| "虚拟屏独占会话未完成恢复".to_owned());
+        return Some(ExclusiveRunEnd::Failed(reason));
+    }
+    if !controller_alive {
+        return Some(ExclusiveRunEnd::Failed(
+            "虚拟屏独占会话协调进程已意外退出".to_owned(),
+        ));
+    }
+    None
+}
+
+fn inspect_exclusive_run_end(run_dir: &Path) -> Option<ExclusiveRunEnd> {
+    let bytes = fs::read(run_dir.join("journal.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let alive = journal_controller_alive(&val);
+    classify_exclusive_journal(&val, alive)
 }
 
 fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
@@ -1251,7 +1369,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         &control_record,
                         config.pwsh_path.as_deref(),
                     );
-                } else if let Some(was_takeover) = exclusive_run_ended_or_taken_over(run_dir) {
+                } else if let Some(end) = inspect_exclusive_run_end(run_dir) {
                     let ActiveChild::Exclusive { control_record, .. } = active.take().unwrap()
                     else {
                         unreachable!()
@@ -1262,10 +1380,20 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         &control_record,
                         config.pwsh_path.as_deref(),
                     );
-                    if was_takeover && !config.auto_rearm_exclusive {
-                        paused_takeover = true;
-                    } else {
-                        next_retry_after = Some(Instant::now() + Duration::from_secs(5));
+                    match end {
+                        ExclusiveRunEnd::Returned { takeover } => {
+                            last_error = None;
+                            if takeover && !config.auto_rearm_exclusive {
+                                paused_takeover = true;
+                            } else {
+                                next_retry_after = Some(Instant::now() + Duration::from_secs(5));
+                            }
+                        }
+                        ExclusiveRunEnd::Failed(reason) => {
+                            last_error = Some(reason);
+                            paused_takeover = false;
+                            next_retry_after = Some(Instant::now() + Duration::from_secs(10));
+                        }
                     }
                 }
             }
@@ -1352,12 +1480,14 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                                             }
                                         });
                                 }
+                                let controller_handle = open_controller_handle(&run_dir);
                                 active = Some(ActiveChild::Exclusive {
                                     control_record,
                                     run_dir,
                                     run_id,
                                     config_snapshot: config.clone(),
                                     _run_watch: run_watch,
+                                    controller_handle,
                                 });
                             }
                             Err(error) => {
@@ -1423,8 +1553,13 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         }
 
         let mut wait_handles = vec![stop_event, wake_event];
-        if let Some(ActiveChild::Direct { process, .. }) = &active {
-            wait_handles.push(process.handle());
+        match &active {
+            Some(ActiveChild::Direct { process, .. }) => wait_handles.push(process.handle()),
+            Some(ActiveChild::Exclusive {
+                controller_handle: Some(handle),
+                ..
+            }) => wait_handles.push(handle.0),
+            _ => {}
         }
         let timeout_ms = if let Some(at) = next_retry_after {
             at.saturating_duration_since(Instant::now())
@@ -1465,4 +1600,55 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
 
 pub fn default_service_root() -> PathBuf {
     PathBuf::from(DEFAULT_SERVICE_ROOT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_exclusive_journal_distinguishes_active_complete_pending_and_dead() {
+        let active = serde_json::json!({
+            "phase": "Active",
+            "local_takeover": false,
+            "console_restored": false,
+            "failure": null
+        });
+        assert_eq!(classify_exclusive_journal(&active, true), None);
+        assert!(matches!(
+            classify_exclusive_journal(&active, false),
+            Some(ExclusiveRunEnd::Failed(_))
+        ));
+
+        // Do not interrupt restore while coordinator is still actively restoring console.
+        let restoring = serde_json::json!({
+            "phase": "RestoringConsole",
+            "local_takeover": false,
+            "console_restored": false,
+            "failure": null
+        });
+        assert_eq!(classify_exclusive_journal(&restoring, true), None);
+
+        let complete = serde_json::json!({
+            "phase": "Complete",
+            "local_takeover": false,
+            "console_restored": true,
+            "failure": null
+        });
+        assert_eq!(
+            classify_exclusive_journal(&complete, true),
+            Some(ExclusiveRunEnd::Returned { takeover: true })
+        );
+
+        let pending_failure = serde_json::json!({
+            "phase": "Pending",
+            "local_takeover": false,
+            "console_restored": false,
+            "failure": "Access is denied. (0x80070005)"
+        });
+        assert!(matches!(
+            classify_exclusive_journal(&pending_failure, false),
+            Some(ExclusiveRunEnd::Failed(msg)) if msg.contains("0x80070005")
+        ));
+    }
 }

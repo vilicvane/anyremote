@@ -28,6 +28,9 @@
 | F14 | 拖边框时本地容器明显比内容跟手、且静止时窗口圆角处可见黑色背景三角 | 此前仅用原生 `SC_SIZE` 模态循环检验拖完结果，未在**拖动按住中途**抓帧比对容器与视频是否同步，也未在本地窗口被 PowerToys FancyZones 设为 `DWMWCP_DONOTROUND` 直角（而远端仍为圆角）的状态下放大检查四角 | 纯远端驱动同步更新（拖边框期间按住中途截图核验 `container == content` 零黑缝、左/上边框对侧锚定、低于最小宽度零越界零弹跳、`Esc` 中途取消回原尺寸、未聚焦停靠窗直接拖边框）、远端捕获期 `CornerSquareGuard`（`DWMWCP_DONOTROUND`）与本地直角/圆角 6× 放大核验及取消映射自动还原 |
 | F15 | 映射窗口菜单上没有“取消映射” | 此前仅在 `GetSystemMenu` 追加了 `UNMAP_COMMAND` 并测了任务栏预览右键菜单，未测试现代 Win11 自绘标题栏应用（Explorer / Notepad / Terminal / VS Code）的**标题栏右键**与 **`Alt+Space`**，导致两者直接透传到远端打开无“取消映射”的远端系统菜单 | 自绘标题栏空白处右键（Explorer `TITLE_BAR_SCAFFOLDING_WINDOW_CLASS`、Notepad、VS Code、Terminal）与 `Alt+Space` 统一弹出本地系统菜单（含“取消映射”），同时确保右键标签页/搜索框仍正常打开远端应用自身上下文菜单，并核验点击“取消映射”仅本地解除而不关闭远端应用 |
 | F16 | 未获取焦点时鼠标光标形状似乎未同步 | 此前仅用经典 Win32/Notepad 连续多步移动测过未聚焦悬停，未在 Electron / Chromium（VS Code）与 WinUI 3 上测**单次移入即停**时的光标收敛，且未发现 `hover_in_flight` 在 `ServerEvent::Error` 下可能死锁 | 在 Host 指针输入后增加有界两段收敛采样（`+16ms` / `+48ms` 后归零休眠）捕获异步 `SetCursor`，修复 `hover_in_flight` 错误清理与非前台窗口悬停回退，在 VS Code（编辑区 `IBeam` / 按钮 `Hand` / 标题栏 `Arrow`）聚焦与未聚焦单步移动下验证零滞后同步 |
+| F17 | 任务栏右键菜单尚不支持“取消映射” | 此前仅测了窗口标题栏与任务栏缩略图右键系统菜单（`GetSystemMenu`），未覆盖右键点击 Win11 任务栏应用图标弹出的 Jump List 菜单 | 为每个映射应用/桌面 AUMID 动态维护 `ICustomDestinationList` 用户任务（单窗显示“取消映射”，同组多窗显示“取消映射全部窗口”与逐窗条目），经单实例参数静默解除映射且不弹出启动器，并在最后窗口关闭与进程退出时调用 `DeleteList` 清理 |
+| F18 | 启动窗口会被 PowerToys FancyZones 自动对齐到区域左上角 | 此前仅用普通桌面窗口样式检查启动器视觉，未核查其 Win32 样式位（含 `WS_CAPTION` 与 `WS_EX_APPWINDOW`）是否会被 FancyZones 识别为标准应用窗并在激活时自动贴边，且未测试 `tao` 在 `show()` / `set_always_on_top()` 时是否会覆写样式 | 搜索面板模式采用 `WM_STYLECHANGING` 子类强制 `WS_POPUP | WS_EX_TOOLWINDOW`（移除 `WS_CAPTION` / `WS_EX_APPWINDOW`）并每次激活按当前指针所在显示器居中，原生排除 FancyZones 而不影响同进程映射窗口的贴边能力；切换到“管理远端 / 本机被控”设置页时恢复普通窗口样式 |
+| F19 | 点击“将会话管理权限还给远端”后客户端持续重连且连不上 | 此前仅用单元测试验证过 `ReturnLocal` 协议，未在双 VM 实机服务环境下端到端点击归还控制权并观察 `AnyRemoteServer` `DirectoryWatch` 与 `windows-session-host` 写 `journal.json` 并发竞态及客户端断连后重连状态机 | 端到端实测“归还控制权 → `windows-session-host` 完整恢复控制台（`journal.json` 无 `0x80070005` 共享冲突、`qwinsta` 回到 `console Active`）→ `AnyRemoteServer` 收敛到 `pausedLocalTakeover`（异常 `Pending`/协调进程退出自动 `Recover` 与恢复）→ 客户端停止自动重连并展示明确离线说明 → 远端重新待命后点击手动重连恢复正常” |
 
 ---
 
@@ -44,6 +47,12 @@
   - 右键 Notepad 标签页仍正常弹出远端应用标签菜单（`New tab / Close tab / Close other tabs`），不被标题栏探测误劫持；
   - `Alt+Space` 与任务栏缩略图预览右键均弹出带“取消映射”的本地系统菜单；
   - PowerToys FancyZones 快捷键+拖动标题栏贴边保持正常可用。
+- [x] **A7. 任务栏图标右键菜单（Jump List）“取消映射”**（2026-12-20 双 VM 截图与点击实测通过）：
+  - 单窗口映射应用（Notepad）右键任务栏图标展示“取消映射”，点击后本地映射窗关闭、远端进程存活、启动器不误弹；
+  - 同应用多窗口分组（Explorer ×2）右键任务栏图标展示“取消映射全部窗口”及各窗口独立“取消映射 · <标题>”条目，点击“取消映射全部窗口”后本组所有本机映射窗解除且远端保留。
+- [x] **A8. 启动器搜索面板排除 FancyZones 且不影响映射窗口**（2026-12-20 双 VM 样式探针与截图实测通过）：
+  - 搜索面板模式下 `GWL_STYLE=0x84000000`（`WS_POPUP`，无 `WS_CAPTION`/`WS_THICKFRAME`/`WS_MINIMIZEBOX`）、`GWL_EXSTYLE=0x00000098`（`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，无 `WS_EX_APPWINDOW`），保留 Win11 原生圆角阴影并按当前光标所在显示器工作区居中；
+  - 切换到“管理远端 / 本机被控”页面自动恢复 `WS_EX_APPWINDOW` 普通窗口（非置顶），切回搜索后重新恢复浮层面板样式。
 
 ### B. 文本输入与中文输入法（IME）全控件矩阵
 > 每项均须同时验证：**1) 中文拼音预编辑/上屏正确；2) 本地候选框紧贴输入光标或输入框正下方（不得退回屏幕右下角）；3) 切回非编辑区或退出组合后物理快捷键正常。**
@@ -87,3 +96,10 @@
 - [ ] **E5. 越界弹窗阴影透明通道（2026-12-19 探索性试用新发现）**：Explorer 右键菜单超出父窗口底边时，越界区域周围的 Win11 菜单阴影渲染为黑色矩形块（见 `df-01-context-menu.png` 观察记录），后续需排查 owned popup 捕获/合成的 alpha 通道与圆角阴影处理。
 - [x] **E6. 纯远端驱动同步 Resize 与禁止视频缩放**（2026-12-20 单元测试 + 双 VM 按住中途抓图实测通过）：映射应用窗口始终以 1:1 像素左上角 `(0, 0)` 对齐（绝不拉伸/居中闪黑边）；`viewer_resize.rs` 接管边框与角拖拉（含自绘标题栏顶边 `START_FRAME_GESTURE -> HTTOP`），指针拖动期间本地容器绝不提前抢跑，仅随每帧到达的 1:1 解码画面在 DXGI `Present` 前按对侧静止边锚定同步 `SetWindowPos`；实测覆盖右边界拖动按住中途截图（`cr == child == 1083x633` 零黑缝）、左边界拖宽（`rightDelta = 0`）、顶边自绘边框拖高（`bottomDelta = 0`）、低于 Explorer 最小宽度（按住与松手均稳停于 `503x633` 零越界零弹跳）、`Esc` 中途取消精准复原、未聚焦后台停靠窗直接拖边框自动激活并锚定缩放，以及新开 Notepad 瞬间 FancyZones 贴边收敛为 `944x1031` 1:1。
 - [x] **E7. 映射窗口四角无黑边（FancyZones 直角与原生圆角兼容）**（2026-12-20 双 VM 6× 放大截图实测通过）：`apps/windows-host/src/window_stream.rs` 新增 RAII `CornerSquareGuard`，捕获期间将远端顶层窗 `DWMWA_WINDOW_CORNER_PREFERENCE` 暂设为 `DWMWCP_DONOTROUND`（`1`）以让 WGC 填满四角真实像素，取消映射释放捕获时恢复原值（`0`）；在本地映射窗被模拟 PowerToys FancyZones 设为 `DWMWCP_DONOTROUND` 直角与默认 Win11 圆角两种状态下 6× 放大核验四角均零黑像素三角与色度渗黑。
+
+### F. 独占会话控制权归还与重连恢复
+- [x] **F1. 归还远端控制权（`ReturnLocal`）全链路与重新接入**（2026-12-20 双 VM 实测通过）：
+  - 触发“将会话管理权限还给远端”后，`windows-session-host` 原子更新 `journal.json` 耐受并发读锁重试（零 `0x80070005` 失败与 `.tmp` 残留），完整到达 `phase = Complete`、`console_restored = true`，远端物理控制台 `qwinsta` 恢复为 `console Active`；
+  - `AnyRemoteServer` 识别 `Complete`（及异常 `Pending` / 协调进程退出时的 `Recover` 恢复）并干净切换至 `pausedLocalTakeover`；
+  - 客户端立即清除 `desired_online` 并取消自动重连，持续 10 秒零重试、界面平静展示“已将会话控制权交还给远端电脑。”；
+  - 远端重新进入独占待命（`rearmExclusive`）期间客户端保持不自动抢占，用户点击“重新连接”后一次恢复 `online` 并正常列出远端窗口。

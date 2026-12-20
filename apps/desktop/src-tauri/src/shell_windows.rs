@@ -157,6 +157,7 @@ unsafe extern "system" fn window_proc(
     _data: usize,
 ) -> LRESULT {
     if message == WM_NCDESTROY {
+        super::jumplist::unregister_hwnd(hwnd.0 as isize);
         // Clear properties before destruction, including title-bar close, host
         // destroy and shutdown. Windows does not release these values itself.
         if let Err(error) = clear(hwnd) {

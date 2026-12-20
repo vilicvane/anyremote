@@ -271,15 +271,38 @@ pub fn journal(path: &Path, value: &crate::journal::Journal) -> Result<()> {
     new_file(&temporary, &bytes, PRIVATE)?;
     let from = wide(&temporary)?;
     let to = wide(path)?;
-    // SAFETY: Both paths are in this protected owned directory; replacement is atomic and flushed.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )?;
+    // On Windows NTFS, MoveFileExW(MOVEFILE_REPLACE_EXISTING) transiently returns
+    // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32) when a directory watcher
+    // (such as AnyRemoteServer) briefly holds a read handle to journal.json.
+    let mut last_error = None;
+    for attempt in 0..25u32 {
+        // SAFETY: Both paths are in this protected owned directory; replacement is atomic and flushed.
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.code() == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+                    || error.code()
+                        == windows::core::HRESULT::from_win32(ERROR_SHARING_VIOLATION.0) =>
+            {
+                last_error = Some(error);
+                if attempt < 24 {
+                    std::thread::sleep(Duration::from_millis(10 + u64::from(attempt).min(5) * 5));
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+        }
     }
-    Ok(())
+    let _ = std::fs::remove_file(&temporary);
+    Err(last_error.expect("retry loop records error").into())
 }
 pub fn uuid() -> Result<String> {
     // SAFETY: GUID generation takes no borrowed pointers and initializes its result.
