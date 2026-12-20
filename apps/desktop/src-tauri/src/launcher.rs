@@ -210,22 +210,17 @@ unsafe extern "system" fn palette_window_proc(
     use std::sync::atomic::Ordering;
     use windows::Win32::UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass},
-        WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCDESTROY, WM_STYLECHANGING,
-        },
+        WindowsAndMessaging::{GWL_EXSTYLE, STYLESTRUCT, WM_NCDESTROY, WM_STYLECHANGING},
     };
     if message == WM_STYLECHANGING && FLOATING_PALETTE.load(Ordering::Acquire) && lparam.0 != 0 {
-        // Intercept tao's WindowFlags::apply_diff SetWindowLongW calls before Windows commits
-        // them, so FancyZones never observes WS_CAPTION or WS_EX_APPWINDOW on the search palette.
+        // Intercept tao's WindowFlags::apply_diff SetWindowLongW(GWL_EXSTYLE) calls before Windows
+        // commits them so PowerToys FancyZones always sees WS_EX_TOOLWINDOW (never WS_EX_APPWINDOW),
+        // while keeping GWL_STYLE intact so tao's WM_NCCALCSIZE DWM shadow insets stay seamless.
         // SAFETY: lparam points to a valid STYLESTRUCT supplied by User32 for WM_STYLECHANGING.
         let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
         let which = wparam.0 as i32;
-        if which == GWL_STYLE.0 {
-            let (style, _) = palette_styles(styles.styleNew as isize, 0);
-            styles.styleNew = style as u32;
-        } else if which == GWL_EXSTYLE.0 {
-            let (_, ex) = palette_styles(0, styles.styleNew as isize);
-            styles.styleNew = ex as u32;
+        if which == GWL_EXSTYLE.0 {
+            styles.styleNew = palette_ex_style(styles.styleNew as isize) as u32;
         }
     } else if message == WM_NCDESTROY {
         // SAFETY: removes this live subclass before HWND destruction completes.
@@ -238,17 +233,9 @@ unsafe extern "system" fn palette_window_proc(
 }
 
 #[cfg(windows)]
-fn palette_styles(base_style: isize, base_ex: isize) -> (isize, isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
-    };
-    let strip_style =
-        (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_SYSMENU.0)
-            as isize;
-    let style = (base_style & !strip_style) | (WS_POPUP.0 as isize);
-    let ex_style = (base_ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize);
-    (style, ex_style)
+fn palette_ex_style(base_ex: isize) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
+    (base_ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize)
 }
 
 #[cfg(windows)]
@@ -270,15 +257,9 @@ fn compute_centered_origin(
 #[cfg(windows)]
 fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    use windows::Win32::{
-        Graphics::Dwm::DwmExtendFrameIntoClientArea,
-        UI::{
-            Controls::MARGINS,
-            WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-            },
-        },
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_TOPMOST,
     };
 
     FLOATING_PALETTE.store(floating_palette, Ordering::Release);
@@ -289,29 +270,20 @@ fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(
             let Ok(hwnd) = owned.hwnd() else {
                 return;
             };
-            // SAFETY: reads/updates window style flags on the owned launcher HWND on its UI thread.
-            let (base_style, base_ex) = *BASE_STYLES.get_or_init(|| unsafe {
-                (
-                    GetWindowLongPtrW(hwnd, GWL_STYLE),
-                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
-                )
-            });
-            let (target_style, target_ex) = if floating_palette {
-                palette_styles(base_style, base_ex)
+            // SAFETY: reads/updates GWL_EXSTYLE on the owned launcher HWND on its UI thread.
+            let (_, base_ex) =
+                *BASE_STYLES.get_or_init(|| unsafe { (0, GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) });
+            let target_ex = if floating_palette {
+                palette_ex_style(base_ex)
             } else {
-                (base_style, base_ex)
+                base_ex
             };
-            // SAFETY: updates style bits on live owned HWND while preserving runtime visibility/topmost flags.
+            // SAFETY: updates extended style bits while preserving runtime topmost state.
             unsafe {
-                use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOPMOST, WS_VISIBLE};
-                let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                 let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let target_style = (target_style & !(WS_VISIBLE.0 as isize))
-                    | (cur_style & (WS_VISIBLE.0 as isize));
                 let target_ex = (target_ex & !(WS_EX_TOPMOST.0 as isize))
                     | (cur_ex & (WS_EX_TOPMOST.0 as isize));
-                if cur_style != target_style || cur_ex != target_ex {
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, target_style);
+                if cur_ex != target_ex {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
                     let _ = SetWindowPos(
                         hwnd,
@@ -322,13 +294,6 @@ fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     );
-                    let margins = MARGINS {
-                        cxLeftWidth: 1,
-                        cxRightWidth: 1,
-                        cyTopHeight: 1,
-                        cyBottomHeight: 1,
-                    };
-                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
                 }
             }
             if let Err(error) = round_native_corners(&owned) {
@@ -534,26 +499,12 @@ pub fn shutdown(app: &AppHandle) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
 
     #[test]
-    fn palette_styles_exclude_fancyzones_standard_window_flags() {
-        let base_style = (WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0) as isize;
+    fn palette_ex_style_excludes_fancyzones_standard_window_flag() {
         let base_ex = WS_EX_APPWINDOW.0 as isize;
-        let (style, ex) = palette_styles(base_style, base_ex);
-        assert_ne!(style & (WS_POPUP.0 as isize), 0);
-        assert_eq!(
-            style
-                & ((WS_CAPTION.0
-                    | WS_THICKFRAME.0
-                    | WS_MINIMIZEBOX.0
-                    | WS_MAXIMIZEBOX.0
-                    | WS_SYSMENU.0) as isize),
-            0
-        );
+        let ex = palette_ex_style(base_ex);
         assert_ne!(ex & (WS_EX_TOOLWINDOW.0 as isize), 0);
         assert_eq!(ex & (WS_EX_APPWINDOW.0 as isize), 0);
     }

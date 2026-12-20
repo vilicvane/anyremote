@@ -53,21 +53,26 @@ fn next_local_tray_id() -> String {
 }
 
 fn format_tooltip(icon: &RemoteTrayIcon, remote_name: &str) -> String {
-    format!("{} · {}", icon.title, remote_name)
+    let title = icon.title.trim();
+    if title.is_empty() {
+        format!("远端托盘图标（{remote_name}）")
+    } else {
+        format!("{title}（远端 · {remote_name}）")
+    }
 }
 
-pub(crate) fn decode_png_to_badged_icon(data_url: Option<&str>) -> Image<'static> {
+/// Decodes the remote tray icon PNG without stamping a corner badge: notification
+/// area icons are small and apps often encode their own status badges in the
+/// bottom-right corner. Remote origin is shown in the hover tooltip instead.
+pub(crate) fn decode_png_to_tray_icon(data_url: Option<&str>) -> Image<'static> {
     if let Some(url) = data_url
         && let Some(b64) = url.strip_prefix("data:image/png;base64,")
         && let Ok(bytes) = BASE64.decode(b64)
         && let Some(decoded) = decode_png_rgba(&bytes)
     {
-        if let Some(badged) = crate::icons::mapped(&decoded) {
-            return badged;
-        }
         return decoded;
     }
-    crate::icons::mapped(&crate::icons::fallback()).unwrap_or_else(crate::icons::fallback)
+    crate::icons::fallback()
 }
 
 fn decode_png_rgba(png_bytes: &[u8]) -> Option<Image<'static>> {
@@ -193,7 +198,7 @@ fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
                     let _ = tray.set_tooltip(Some(&meta.tooltip));
                 }
                 if prev.desired.icon_url != meta.icon_url {
-                    let img = decode_png_to_badged_icon(meta.icon_url.as_deref());
+                    let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
                     let _ = tray.set_icon(Some(img));
                 }
                 prev.desired = meta;
@@ -209,7 +214,7 @@ fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
 
         let local_id = next_local_tray_id();
         let token = meta.token.clone();
-        let img = decode_png_to_badged_icon(meta.icon_url.as_deref());
+        let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
         let built = TrayIconBuilder::with_id(&local_id)
             .icon(img)
             .tooltip(&meta.tooltip)
@@ -332,7 +337,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_png_snapshot_and_applies_corner_badge() {
+    fn decodes_png_snapshot_without_corner_badge_and_formats_remote_tooltip() {
         let mut png_bytes = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut png_bytes, 32, 32);
@@ -343,9 +348,27 @@ mod tests {
             writer.write_image_data(&pixels).unwrap();
         }
         let url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-        let icon = decode_png_to_badged_icon(Some(&url));
+        let icon = decode_png_to_tray_icon(Some(&url));
         assert_eq!((icon.width(), icon.height()), (32, 32));
-        // Top-left pixel preserves original [20, 140, 240, 255]
+        // Both top-left and bottom-right corner pixels remain unmodified (no corner badge).
         assert_eq!(&icon.rgba()[0..4], &[20, 140, 240, 255]);
+        let last = icon.rgba().len() - 4;
+        assert_eq!(&icon.rgba()[last..], &[20, 140, 240, 255]);
+
+        let titled = RemoteTrayIcon {
+            id: "t1".into(),
+            backend_id: "b1".into(),
+            title: "WeChat".into(),
+            app_name: Some("WeChat".into()),
+            icon_url: None,
+            mapped: true,
+        };
+        assert_eq!(format_tooltip(&titled, "A9457"), "WeChat（远端 · A9457）");
+
+        let untitled = RemoteTrayIcon {
+            title: "   ".into(),
+            ..titled
+        };
+        assert_eq!(format_tooltip(&untitled, "A9457"), "远端托盘图标（A9457）");
     }
 }

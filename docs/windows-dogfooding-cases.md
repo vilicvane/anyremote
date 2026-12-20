@@ -29,7 +29,7 @@
 | F15 | 映射窗口菜单上没有“取消映射” | 此前仅在 `GetSystemMenu` 追加了 `UNMAP_COMMAND` 并测了任务栏预览右键菜单，未测试现代 Win11 自绘标题栏应用（Explorer / Notepad / Terminal / VS Code）的**标题栏右键**与 **`Alt+Space`**，导致两者直接透传到远端打开无“取消映射”的远端系统菜单 | 自绘标题栏空白处右键（Explorer `TITLE_BAR_SCAFFOLDING_WINDOW_CLASS`、Notepad、VS Code、Terminal）与 `Alt+Space` 统一弹出本地系统菜单（含“取消映射”），同时确保右键标签页/搜索框仍正常打开远端应用自身上下文菜单，并核验点击“取消映射”仅本地解除而不关闭远端应用 |
 | F16 | 未获取焦点时鼠标光标形状似乎未同步 | 此前仅用经典 Win32/Notepad 连续多步移动测过未聚焦悬停，未在 Electron / Chromium（VS Code）与 WinUI 3 上测**单次移入即停**时的光标收敛，且未发现 `hover_in_flight` 在 `ServerEvent::Error` 下可能死锁 | 在 Host 指针输入后增加有界两段收敛采样（`+16ms` / `+48ms` 后归零休眠）捕获异步 `SetCursor`，修复 `hover_in_flight` 错误清理与非前台窗口悬停回退，在 VS Code（编辑区 `IBeam` / 按钮 `Hand` / 标题栏 `Arrow`）聚焦与未聚焦单步移动下验证零滞后同步 |
 | F17 | 任务栏右键菜单尚不支持“取消映射” | 此前仅测了窗口标题栏与任务栏缩略图右键系统菜单（`GetSystemMenu`），未覆盖右键点击 Win11 任务栏应用图标弹出的 Jump List 菜单 | 为每个映射应用/桌面 AUMID 动态维护 `ICustomDestinationList` 用户任务（单窗显示“取消映射”，同组多窗显示“取消映射全部窗口”与逐窗条目），经单实例参数静默解除映射且不弹出启动器，并在最后窗口关闭与进程退出时调用 `DeleteList` 清理 |
-| F18 | 启动窗口会被 PowerToys FancyZones 自动对齐到区域左上角 | 此前仅用普通桌面窗口样式检查启动器视觉，未核查其 Win32 样式位（含 `WS_CAPTION` 与 `WS_EX_APPWINDOW`）是否会被 FancyZones 识别为标准应用窗并在激活时自动贴边，且未测试 `tao` 在 `show()` / `set_always_on_top()` 时是否会覆写样式 | 搜索面板模式采用 `WM_STYLECHANGING` 子类强制 `WS_POPUP | WS_EX_TOOLWINDOW`（移除 `WS_CAPTION` / `WS_EX_APPWINDOW`）并每次激活按当前指针所在显示器居中，原生排除 FancyZones 而不影响同进程映射窗口的贴边能力；切换到“管理远端 / 本机被控”设置页时恢复普通窗口样式 |
+| F18 | 启动窗口会被 PowerToys FancyZones 自动对齐到区域左上角（及后续深色模式白色边框回归） | 此前未核查启动器 `GWL_EXSTYLE` 导致 FancyZones 自动贴边；首版修复曾改写 `GWL_STYLE` 为 `WS_POPUP`，在浅色模式测试 VM 上因白底掩盖而漏掉了深色模式下 `tao` `WM_NCCALCSIZE` 8px 非客户区白边与标题文字残影 | 保持 `GWL_STYLE` 由 `tao` 完整管理（不破坏 DWM 透明阴影与 `WM_NCCALCSIZE` 边距），仅通过 `WM_STYLECHANGING` 子类将搜索面板 `GWL_EXSTYLE` 设为 `WS_EX_TOOLWINDOW`（移除 `WS_EX_APPWINDOW`）并在**深色与浅色双主题**截图核验四边无白边；设置页恢复普通 `WS_EX_APPWINDOW` 窗口 |
 | F19 | 点击“将会话管理权限还给远端”后客户端持续重连且连不上 | 此前仅用单元测试验证过 `ReturnLocal` 协议，未在双 VM 实机服务环境下端到端点击归还控制权并观察 `AnyRemoteServer` `DirectoryWatch` 与 `windows-session-host` 写 `journal.json` 并发竞态及客户端断连后重连状态机 | 端到端实测“归还控制权 → `windows-session-host` 完整恢复控制台（`journal.json` 无 `0x80070005` 共享冲突、`qwinsta` 回到 `console Active`）→ `AnyRemoteServer` 收敛到 `pausedLocalTakeover`（异常 `Pending`/协调进程退出自动 `Recover` 与恢复）→ 客户端停止自动重连并展示明确离线说明 → 远端重新待命后点击手动重连恢复正常” |
 
 ---
@@ -50,9 +50,10 @@
 - [x] **A7. 任务栏图标右键菜单（Jump List）“取消映射”**（2026-12-20 双 VM 截图与点击实测通过）：
   - 单窗口映射应用（Notepad）右键任务栏图标展示“取消映射”，点击后本地映射窗关闭、远端进程存活、启动器不误弹；
   - 同应用多窗口分组（Explorer ×2）右键任务栏图标展示“取消映射全部窗口”及各窗口独立“取消映射 · <标题>”条目，点击“取消映射全部窗口”后本组所有本机映射窗解除且远端保留。
-- [x] **A8. 启动器搜索面板排除 FancyZones 且不影响映射窗口**（2026-12-20 双 VM 样式探针与截图实测通过）：
-  - 搜索面板模式下 `GWL_STYLE=0x84000000`（`WS_POPUP`，无 `WS_CAPTION`/`WS_THICKFRAME`/`WS_MINIMIZEBOX`）、`GWL_EXSTYLE=0x00000098`（`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，无 `WS_EX_APPWINDOW`），保留 Win11 原生圆角阴影并按当前光标所在显示器工作区居中；
+- [x] **A8. 启动器搜索面板排除 FancyZones 且深/浅色模式边框无异常**（2026-12-20 双 VM 深色模式 1:1 裁切截图与样式探针实测通过）：
+  - 搜索面板模式下保留 `tao` 原生 `GWL_STYLE`（`0x04CA0000`），仅通过 `WM_STYLECHANGING` 将 `GWL_EXSTYLE` 设为 `0x00000198`（`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，无 `WS_EX_APPWINDOW`），在深色模式与浅色模式下均为干净 1px 圆角阴影边框（零白色外框与标题文字残影），且原生排除 FancyZones、按当前指针显示器居中；
   - 切换到“管理远端 / 本机被控”页面自动恢复 `WS_EX_APPWINDOW` 普通窗口（非置顶），切回搜索后重新恢复浮层面板样式。
+- [x] **A9. 远端系统托盘图标不叠右下角角标、悬浮标题标明远端来源**（2026-12-20 单元测试通过）：`tray_bridge.rs` 直接还原远端托盘图标原始 PNG（保留应用自身功能性状态角标），悬浮标题格式为 `<标题>（远端 · <远端名>）`（空标题回退 `远端托盘图标（<远端名>）`）。
 
 ### B. 文本输入与中文输入法（IME）全控件矩阵
 > 每项均须同时验证：**1) 中文拼音预编辑/上屏正确；2) 本地候选框紧贴输入光标或输入框正下方（不得退回屏幕右下角）；3) 切回非编辑区或退出组合后物理快捷键正常。**
