@@ -193,6 +193,7 @@ struct Press {
     original: WindowSnapshot,
     anchor: [i32; 2],
     follow_root: bool,
+    follow_maximized_caption: bool,
     observe_resize: bool,
     caption_origin: bool,
     motion: Motion,
@@ -312,6 +313,35 @@ impl Press {
         self.motion
             .observe(&self.original, current, self.observe_resize)
             .map(|motion| (motion, gui.hwndCapture))
+    }
+
+    /// True once a held drag on a maximized window transitions that same root
+    /// out of maximized state directly into its native `GUI_INMOVESIZE` move
+    /// loop, allowing the client to restore and hand off seamlessly in one step.
+    fn maximized_caption_handoff(&self, view: &WindowView, current: &WindowSnapshot) -> bool {
+        if !self.follow_maximized_caption || !self.original.maximized || current.maximized {
+            return false;
+        }
+        let keys = view.input.keyboard_state();
+        if !keys.synchronized
+            || keys.epoch != self.identity.epoch()
+            || !view.input.owns_button(anyremote_input::Button::Left)
+        {
+            return false;
+        }
+        if current.id != self.original.id
+            || current.hwnd != self.original.hwnd
+            || current.owner != self.original.owner
+            || !current.foreground
+            || !current.visible
+            || !current.enabled
+            || current.minimized
+            || current.client.width() == 0
+            || current.client.height() == 0
+        {
+            return false;
+        }
+        native_loop(&view.target, current).is_ok_and(|gui| gui.hwndCapture == current.hwnd)
     }
 }
 
@@ -596,19 +626,22 @@ impl Runtime {
         }
         let drag = &mut self.hit_tests.drag;
         let caption_drag = if let Some(press) = &drag.active {
-            let (motion, capture) = press.observed_native(view, &current)?;
-            if motion != Motion::Translating {
-                return None;
-            }
             // SAFETY: read the physical button only. No cleanup or button event
             // is sent if the observation is late or the desktop has changed.
-            press.caption_feedback(&current, capture)
-                && unsafe {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::{
-                        GetAsyncKeyState, VK_LBUTTON,
-                    };
-                    GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+            let lbutton_down = unsafe {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+                GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+            };
+            if let Some((motion, capture)) = press.observed_native(view, &current) {
+                if motion != Motion::Translating {
+                    return None;
                 }
+                press.caption_feedback(&current, capture) && lbutton_down
+            } else if press.maximized_caption_handoff(view, &current) && lbutton_down {
+                true
+            } else {
+                return None;
+            }
         } else {
             let (position, _) = drag.released_tags(
                 &current,
@@ -832,15 +865,19 @@ impl Runtime {
         // warm DOWN. Native move/size and capture are still checked on each
         // MOVE before following its window. Drag modifiers (Shift/Ctrl) held on
         // a confirmed child HTCAPTION still enter a native top-level move loop.
+        let drag_keys_only = self.active.as_ref().is_some_and(|a| {
+            let pressed = &a.view.keyboard_state().pressed;
+            pressed.is_empty()
+                || pressed
+                    .iter()
+                    .all(|key| anyremote_session::KeyIdentity::from(*key).is_drag_modifier())
+        });
         let follow_root = !original.maximized
             && self.active.as_ref().is_some_and(|a| {
                 let pressed = &a.view.keyboard_state().pressed;
-                pressed.is_empty()
-                    || (caption_child.is_some()
-                        && pressed.iter().all(|key| {
-                            anyremote_session::KeyIdentity::from(*key).is_drag_modifier()
-                        }))
+                pressed.is_empty() || (caption_child.is_some() && drag_keys_only)
             });
+        let follow_maximized_caption = original.maximized && drag_keys_only;
         if let Some(workspace) = &workspace
             && let Some(view) = self.active.as_mut().and_then(|a| a.view.window_mut().ok())
         {
@@ -859,6 +896,7 @@ impl Runtime {
             original,
             anchor,
             follow_root,
+            follow_maximized_caption,
             observe_resize: req.observe_root_resize,
             caption_origin: caption_child.is_some(),
             motion: Motion::Undecided,
@@ -996,6 +1034,13 @@ impl Runtime {
             .sibling_move_handoff(&current)
             .map_err(anyhow::Error::from)?
             .is_some();
+        if press.maximized_caption_handoff(view, &current) {
+            // The remote window just un-maximized directly into a native
+            // top-level move loop; keep this press active so the imminent
+            // WindowChanged notification delivers `caption_drag: true` for
+            // seamless local handoff.
+            return Ok(());
+        }
         ensure!(
             (current.foreground || sibling_handoff)
                 && current.visible

@@ -70,6 +70,7 @@ pub(crate) struct SourceDrag {
     position_revision: u64,
     translation: Option<Geometry>,
     system_move_size: bool,
+    was_maximized: bool,
     awaiting_foreground: bool,
     caption_offered: bool,
     // The input lease remains on the source until physical UP. Only the
@@ -320,6 +321,10 @@ impl SourceDrag {
         self.local_caption
     }
 
+    pub fn was_maximized(&self) -> bool {
+        self.was_maximized
+    }
+
     /// Returns true only for a live, press-bound caption placement offer.
     pub fn observe(&mut self, event: &ServerEvent) -> bool {
         if let ServerEvent::WindowChanged {
@@ -328,13 +333,25 @@ impl SourceDrag {
         } = event
         {
             let g = &window.geometry;
-            if Some(tag.press) == self.gesture.hit()
+            let same_window = Some(tag.press) == self.gesture.hit()
                 && tag.attachment == self.attachment
                 && window.window_id == self.window
                 && window.foreground
                 && window.enabled
                 && window.visible
-                && !window.minimized
+                && !window.minimized;
+            if same_window
+                && self.was_maximized
+                && window.mode == Some(anyremote_session::WindowMode::Normal)
+                && tag.caption_drag
+                && !self.local_caption
+                && self.release_deadline.is_none()
+            {
+                self.system_move_size = true;
+                self.caption_offered = true;
+                return true;
+            }
+            if same_window
                 && g.layout_revision == self.source.layout_revision
                 && size(g.window) == size(self.source.window)
                 && edges(g) == edges(&self.source)
@@ -633,11 +650,14 @@ impl Viewer {
     }
 
     /// Hands off a remote-confirmed top-level titlebar drag (`GUI_INMOVESIZE` on
-    /// the remote root) to Windows' native `WM_NCLBUTTONDOWN(HTCAPTION)` move
-    /// loop on the local viewer HWND, emitting `EVENT_SYSTEM_MOVESIZESTART` so
-    /// native OS snap layouts and window managers (e.g. Shift+Drag zone snappers)
-    /// work identically for custom-frame child-hosted apps and standard frames.
+    /// the remote root, including drag-to-restore from a maximized window) to
+    /// Windows' native `WM_NCLBUTTONDOWN(HTCAPTION)` move loop on the local
+    /// viewer HWND, emitting `EVENT_SYSTEM_MOVESIZESTART` so native OS snap
+    /// layouts and window managers work identically across all frame types.
     pub fn handoff_caption_move(&self, drag: &mut SourceDrag, header: &VideoHeader) -> bool {
+        if drag.was_maximized {
+            return self.handoff_maximized_caption_move(drag, header);
+        }
         if self.native_caption_press(drag.contact()) != NativePress::Held
             || header.attachment != drag.attachment
             || !root(&header.mapping, drag.window)
@@ -661,6 +681,79 @@ impl Viewer {
         // glued to the live pointer when native WM_NCLBUTTONDOWN takes over.
         if !self.place_caption(drag, [cursor.x, cursor.y]) {
             return false;
+        }
+        self.frame_gesture(
+            drag.contact(),
+            drag.attachment,
+            anyremote_session::WindowHit::Caption,
+            Instant::now() + Duration::from_millis(250),
+        )
+        .is_ok()
+    }
+
+    fn handoff_maximized_caption_move(&self, drag: &mut SourceDrag, header: &VideoHeader) -> bool {
+        if self.native_press_for(drag.contact(), true, true) != NativePress::Held
+            || header.attachment != drag.attachment
+            || !self
+                .state
+                .mapped_view
+                .get()
+                .is_some_and(|v| v.attachment == drag.attachment)
+            || !self.handles_hit(anyremote_session::WindowHit::Caption)
+        {
+            return false;
+        }
+        // SAFETY: queries and placement belong to this GUI thread's live HWND.
+        unsafe {
+            if !IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return false;
+            }
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_err() {
+                return false;
+            }
+            let Ok(work) = work_area(self.hwnd) else {
+                return false;
+            };
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(self.hwnd, &mut placement).is_err() {
+                return false;
+            }
+            let normal = placement.rcNormalPosition;
+            let restored_w = (normal.right - normal.left).max(160);
+            let restored_h = (normal.bottom - normal.top).max(120);
+            let origin = drag.gesture.origin().screen;
+            let max_w = (work.right - work.left).max(1);
+            let ratio = (f64::from(origin[0] - work.left) / f64::from(max_w)).clamp(0.0, 1.0);
+            let x = cursor.x - (f64::from(restored_w) * ratio).round() as i32;
+            let grab_y = (origin[1] - work.top).clamp(8, (restored_h / 4).max(32));
+            let y = cursor.y - grab_y;
+
+            let previous = self.state.exact_video_resize.replace(true);
+            self.show_without_mode_intent(SW_SHOWNORMAL);
+            let moved = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                restored_w,
+                restored_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            self.state.exact_video_resize.set(previous);
+            if moved.is_err() || IsZoomed(self.hwnd).as_bool() {
+                return false;
+            }
+            if let Some(mut view) = self.state.mapped_view.get() {
+                view.last_viewport = None;
+                self.state.mapped_view.set(Some(view));
+            }
+            if GetCapture() != self.surface {
+                SetCapture(self.surface);
+            }
         }
         self.frame_gesture(
             drag.contact(),
@@ -779,7 +872,12 @@ impl Viewer {
         }
     }
 
-    fn native_press_for(&self, press: u64, allow_drag_modifiers: bool) -> NativePress {
+    fn native_press_for(
+        &self,
+        press: u64,
+        allow_drag_modifiers: bool,
+        allow_maximized: bool,
+    ) -> NativePress {
         let state = &self.state;
         let chorded = if allow_drag_modifiers {
             state.non_drag_chord.get()
@@ -792,7 +890,7 @@ impl Viewer {
                 || chorded
                 || GetFocus() != self.surface
                 || GetForegroundWindow() != self.hwnd
-                || IsZoomed(self.hwnd).as_bool()
+                || (!allow_maximized && IsZoomed(self.hwnd).as_bool())
                 || IsIconic(self.hwnd).as_bool()
                 || state.modal_depth.get() != 0
             {
@@ -809,11 +907,11 @@ impl Viewer {
     }
 
     fn native_caption_press(&self, press: u64) -> NativePress {
-        self.native_press_for(press, true)
+        self.native_press_for(press, true, false)
     }
 
     fn native_press(&self, press: u64) -> NativePress {
-        self.native_press_for(press, false)
+        self.native_press_for(press, false, false)
     }
 
     pub fn observe_drag(
@@ -862,6 +960,8 @@ impl Viewer {
         {
             return None;
         }
+        // SAFETY: read-only maximized query on our GUI-thread HWND.
+        let was_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         Some(SourceDrag {
             gesture,
             attachment: header.attachment,
@@ -876,6 +976,7 @@ impl Viewer {
             position_revision: geometry.position_revision,
             translation: None,
             system_move_size: false,
+            was_maximized,
             awaiting_foreground: true,
             caption_offered: false,
             local_caption: false,
@@ -908,10 +1009,17 @@ impl Viewer {
         {
             return false;
         }
+        if drag.was_maximized {
+            // While maximized, never project source moves onto the zoomed HWND;
+            // keep observation alive only so a remote drag-to-restore can hand
+            // off cleanly to the local native caption move loop.
+            return drag.release_deadline.is_none()
+                && self.native_press_for(drag.contact(), true, true) == NativePress::Held;
+        }
         let newer = self.newer_surface_press(drag.contact());
         match (
             drag.release_deadline.is_some(),
-            self.native_press_for(drag.contact(), drag.preserves_drag_modifiers()),
+            self.native_press_for(drag.contact(), drag.preserves_drag_modifiers(), false),
         ) {
             (false, NativePress::Held) | (true, NativePress::Released) => (),
             // The physical button may already be up before WM_LBUTTONUP is dispatched,
@@ -1043,6 +1151,7 @@ impl SourceDrag {
             position_revision: 0,
             translation: None,
             system_move_size: false,
+            was_maximized: false,
             awaiting_foreground: false,
             caption_offered: false,
             local_caption: false,

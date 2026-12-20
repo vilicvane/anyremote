@@ -657,8 +657,13 @@ impl Client {
                 return;
             }
             if self.core.foreground() && drag.awaiting_caption_projection() {
+                let was_maximized = drag.was_maximized();
                 if self.view.viewer.handoff_caption_move(drag, header) {
                     self.end_pointer_route();
+                    if was_maximized {
+                        self.view.modes.accept_remote_normal();
+                        self.view.layout = None;
+                    }
                     let _ = self.core.release(Instant::now());
                     return;
                 }
@@ -1304,8 +1309,13 @@ impl Client {
             && !self.core.switching.busy()
             && let Some(header) = self.view.video.header()
         {
+            let was_maximized = projection.was_maximized();
             if self.view.viewer.handoff_caption_move(projection, header) {
                 self.end_pointer_route();
+                if was_maximized {
+                    self.view.modes.accept_remote_normal();
+                    self.view.layout = None;
+                }
                 self.core.release(Instant::now())?;
                 return Ok(());
             }

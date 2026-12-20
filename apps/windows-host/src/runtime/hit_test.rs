@@ -394,9 +394,12 @@ fn native_hit(work: &Work) -> Result<NativeHit> {
             thread != 0 && GetWindowThreadProcessId(actual, None) == thread
         };
         let actual_hit = native_hit_code(actual, packed, 20);
+        let child_is_caption = actual_hit == Some(HTCAPTION)
+            || (actual_hit == Some(HTTRANSPARENT as u32)
+                && native_hit_code(root, packed, 20) == Some(HTCAPTION));
         let caption_child = (observe
             && caption_receiver(root, screen, actual)
-            && actual_hit == Some(HTCAPTION)
+            && child_is_caption
             && caption_receiver(root, screen, actual))
         .then_some(actual.0 as usize);
         let caption_menu = caption_child.is_some()

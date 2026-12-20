@@ -570,6 +570,7 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
             anchor: [10, 20],
             observe_resize: false,
             follow_root: true,
+            follow_maximized_caption: false,
             caption_origin: false,
             motion: Motion::Undecided,
             delivery: DeliveryLedger::default(),

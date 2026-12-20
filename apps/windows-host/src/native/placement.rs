@@ -278,6 +278,7 @@ impl ResizePlan {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         before: &WindowSnapshot,
         requested: [u32; 2],

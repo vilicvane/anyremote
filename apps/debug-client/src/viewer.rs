@@ -740,6 +740,9 @@ unsafe extern "system" fn window_proc(
                 }
             }
             enqueue(Event::FrameGesture(press, outcome));
+            if !matches!(outcome, GestureOutcome::Started) {
+                viewport_changed(hwnd);
+            }
             return LRESULT(0);
         }
         WM_ENTERSIZEMOVE | WM_ENTERMENULOOP if current().mapped_only.get() => {
@@ -748,6 +751,9 @@ unsafe extern "system" fn window_proc(
             if depth == 0 {
                 MODAL_WINDOW.set(hwnd);
                 enqueue(Event::Focus(false));
+                if message == WM_ENTERSIZEMOVE {
+                    viewport_changed(hwnd);
+                }
                 service_modal(hwnd);
             }
             return LRESULT(0);
@@ -938,12 +944,33 @@ fn work_area(hwnd: HWND) -> Result<RECT> {
     Ok(monitor_info(hwnd)?.rcWork)
 }
 
-fn outer_for_client(hwnd: HWND, work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> {
+fn outer_for_client(
+    hwnd: HWND,
+    work: RECT,
+    dpi: u32,
+    extent: [u32; 2],
+    preserve_within_work: bool,
+) -> Result<[i32; 2]> {
     let mut frame = RECT::default();
     frame::outer_rect(hwnd, &mut frame, dpi)?;
+    let inv = frame::invisible_insets(hwnd, &frame);
+    let visible_w = if preserve_within_work {
+        0
+    } else {
+        (frame.right - frame.left - inv[0] - inv[2]).max(0)
+    };
+    let visible_h = if preserve_within_work {
+        if frame::hidden_caption() {
+            0
+        } else {
+            (-frame.top - inv[1]).max(0)
+        }
+    } else {
+        (frame.bottom - frame.top - inv[1] - inv[3]).max(0)
+    };
     let usable = [
-        (work.right - work.left - (frame.right - frame.left)).max(1) as u32,
-        (work.bottom - work.top - (frame.bottom - frame.top)).max(1) as u32,
+        (work.right - work.left - visible_w).max(1) as u32,
+        (work.bottom - work.top - visible_h).max(1) as u32,
     ];
     let fitted = if extent[0] > usable[0] || extent[1] > usable[1] {
         viewport::fit(extent, usable)
@@ -1360,7 +1387,7 @@ impl Viewer {
         let _scope = self.state.enter();
         popup::clear();
         let work = work_area(self.hwnd)?;
-        let [w, h] = outer_for_client(self.hwnd, work, dpi, extent)?;
+        let [w, h] = outer_for_client(self.hwnd, work, dpi, extent, false)?;
         let [x, y] = if let Some([x, y]) = origin {
             let mut frame = RECT::default();
             frame::outer_rect(self.hwnd, &mut frame, dpi)?;
@@ -1478,7 +1505,7 @@ impl Viewer {
                 return Ok(());
             }
             let work = work_area(self.hwnd)?;
-            let [w, h] = outer_for_client(self.hwnd, work, view.dpi, actual)?;
+            let [w, h] = outer_for_client(self.hwnd, work, view.dpi, actual, true)?;
             let previous = self.state.exact_video_resize.replace(true);
             let result = SetWindowPos(
                 self.hwnd,
@@ -2117,6 +2144,37 @@ mod tests {
                 assert_eq!(client_extent(viewer.surface).unwrap(), [500, 300]);
             }
         }
+        viewer.hide_mapping();
+    }
+
+    #[test]
+    fn native_size_adoption_keeps_full_work_height_for_custom_frame_windows() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let _scope = viewer.state.enter();
+        viewer
+            .update_frame(Some(anyremote_session::WindowFrame {
+                system_caption: false,
+                can_minimize: true,
+                can_maximize: true,
+                can_resize: true,
+            }))
+            .unwrap();
+        // Simulate a 4K @ 200% (192 DPI) monitor work area where a snapped
+        // custom-frame window reaches full work height (2062px client + 16px
+        // invisible DWM bottom border). Adopting a 1px width rounding from the
+        // remote app must never shrink height by the invisible border.
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2064,
+        };
+        let mut frame = RECT::default();
+        frame::outer_rect(viewer.hwnd, &mut frame, 192).unwrap();
+        let [w, h] = outer_for_client(viewer.hwnd, work, 192, [1918, 2062], true).unwrap();
+        assert_eq!(w, 1918 + frame.right - frame.left);
+        assert_eq!(h, 2062 + frame.bottom - frame.top);
         viewer.hide_mapping();
     }
 }

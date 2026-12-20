@@ -111,6 +111,7 @@ fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
             original: target.snapshot().unwrap(),
             anchor: [10, 20],
             follow_root: false,
+            follow_maximized_caption: false,
             observe_resize: false,
             caption_origin: false,
             motion: Motion::Undecided,

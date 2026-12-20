@@ -738,7 +738,12 @@ impl Runtime {
                     native::fit_for_invisible_frame(&snapshot, work),
                 )?
             } else {
-                native::ResizePlan::new(&snapshot, size, area)?
+                native::ResizePlan::fit_to(
+                    &snapshot,
+                    size,
+                    area,
+                    native::fit_for_invisible_frame(&snapshot, area.work),
+                )?
             };
             if source.start_viewport_resize(plan, request.deadline)? == ResizeStart::Submitted {
                 let pending = self.viewport.request.as_mut().expect("live request");

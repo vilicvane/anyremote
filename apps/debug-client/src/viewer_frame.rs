@@ -175,6 +175,37 @@ pub(super) fn outer_rect(hwnd: HWND, rect: &mut RECT, dpi: u32) -> Result<()> {
     adjust_rect(hwnd, rect, style, dpi, hidden_caption())
 }
 
+/// Invisible DWM resize-border overhang `[left, top, right, bottom]` of a live
+/// normal window, bounded by the corresponding non-client `frame` margins.
+pub(super) fn invisible_insets(hwnd: HWND, frame: &RECT) -> [i32; 4] {
+    use windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS;
+    let mut win = RECT::default();
+    let mut ext = RECT::default();
+    // SAFETY: read-only geometry queries on the live GUI-thread HWND.
+    let ok = unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !IsZoomed(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut win).is_ok()
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut ext).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_ok()
+    };
+    if !ok {
+        return [0, 0, 0, 0];
+    }
+    [
+        (ext.left - win.left).clamp(0, (-frame.left).max(0)),
+        (ext.top - win.top).clamp(0, (-frame.top).max(0)),
+        (win.right - ext.right).clamp(0, frame.right.max(0)),
+        (win.bottom - ext.bottom).clamp(0, frame.bottom.max(0)),
+    ]
+}
+
 /// SAFETY: called only with the original arguments of WM_NCCALCSIZE.
 pub(super) unsafe fn nonclient(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: WM_NCCALCSIZE supplies writable storage that is valid until

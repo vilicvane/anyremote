@@ -70,6 +70,17 @@ impl Modes {
         self.needs_viewport = true;
     }
 
+    /// Record that the local viewer has already restored itself in lockstep
+    /// with a remote drag-to-restore transition, without triggering a deferred
+    /// `reflect_mode` / `set_viewport` that would cancel the native move loop.
+    pub(in crate::client) fn accept_remote_normal(&mut self) {
+        self.catalog = Some(WindowMode::Normal);
+        self.actual = Some(WindowMode::Normal);
+        self.reflect = None;
+        self.local = None;
+        self.needs_viewport = false;
+    }
+
     pub(in crate::client) fn blocks_input(&self) -> bool {
         self.local.is_some()
             || self.wire.is_some()
@@ -431,5 +442,20 @@ mod tests {
             assert!(modes.needs_viewport);
             assert!(modes.local.is_none());
         }
+    }
+
+    #[test]
+    fn accept_remote_normal_clears_pending_mode_reflection_after_drag_to_restore() {
+        let mut modes = Modes::default();
+        modes.observe(Some(WindowMode::Maximized), false);
+        assert!(modes.blocks_input());
+        modes.accept_remote_normal();
+        assert!(!modes.blocks_input());
+        assert!(modes.reflect.is_none());
+        assert_eq!(modes.actual, Some(WindowMode::Normal));
+        // Subsequent catalog delivery of Normal is a no-op and does not re-gate input.
+        modes.observe(Some(WindowMode::Normal), false);
+        assert!(!modes.blocks_input());
+        assert!(modes.reflect.is_none());
     }
 }
