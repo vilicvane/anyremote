@@ -655,6 +655,7 @@ impl Runtime {
             )
             .chain(self.broker_attach_wait.as_ref().map(|wait| wait.deadline))
             .chain(self.hit_tests.shield_deadline())
+            .chain(self.cursor.deadline())
             .min()
             .map_or(INFINITE, |deadline| {
                 deadline
@@ -1297,7 +1298,7 @@ impl Runtime {
         if !self.authority.allowed() || !self.ordinary_desktop_ready() {
             return;
         }
-        if let Some((connections, shape)) = self.cursor.poll() {
+        if let Some((connections, shape)) = self.cursor.poll(Instant::now()) {
             for connection in connections {
                 self.control_event(
                     connection,
@@ -1615,7 +1616,7 @@ impl Runtime {
         }
         if let InputCommand::Hover { mapping_id, point } = &request.command {
             self.hover_input(connection, request, *mapping_id, *point, None);
-            self.cursor.mark_dirty();
+            self.cursor.mark_dirty(Instant::now());
             return true;
         }
         if let InputCommand::HoverWheel {
@@ -1632,7 +1633,7 @@ impl Runtime {
                 *point,
                 Some((*delta, *horizontal)),
             );
-            self.cursor.mark_dirty();
+            self.cursor.mark_dirty(Instant::now());
             return true;
         }
         if matches!(
@@ -1642,7 +1643,7 @@ impl Runtime {
                 | InputCommand::Wheel { .. }
                 | InputCommand::BeginClick { .. }
         ) {
-            self.cursor.mark_dirty();
+            self.cursor.mark_dirty(Instant::now());
         }
         if self.active.as_ref().is_some_and(|active| {
             active.identity.id == request.attachment

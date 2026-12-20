@@ -29,6 +29,8 @@ mod feedback;
 mod frame;
 #[path = "viewer_fullscreen.rs"]
 mod fullscreen;
+#[path = "viewer_menu.rs"]
+mod menu;
 #[path = "viewer_mode.rs"]
 mod mode;
 #[path = "viewer_popup.rs"]
@@ -46,6 +48,7 @@ pub use ui::Action;
 
 pub const WAKE: u32 = WM_APP + 31;
 const START_FRAME_GESTURE: u32 = WM_APP + 32;
+const OPEN_SYSTEM_MENU: u32 = WM_APP + 33;
 const MAX_EVENTS: usize = 256;
 const MODAL_DEADLINE: usize = 1;
 type Service = Box<dyn Fn() -> Option<u32>>;
@@ -384,6 +387,41 @@ unsafe extern "system" fn surface_proc(
                 }
                 return LRESULT(0);
             }
+            if message == WM_SYSKEYDOWN
+                && wparam.0 == usize::from(VK_SPACE.0)
+                && (lparam.0 & (1 << 29)) != 0
+                && current().mapped_only.get()
+                && !current().desktop.get().is_fullscreen()
+                && current()
+                    .presented
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.scene.window().is_some())
+                // SAFETY: read-only modifier check + post to our owned root HWND.
+                && unsafe {
+                    [VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+                        .iter()
+                        .all(|k| GetKeyState(i32::from(k.0)) >= 0)
+                }
+            {
+                if (lparam.0 & (1 << 30)) == 0 {
+                    current().swallow_sys_space_up.set(true);
+                    // SAFETY: surface is a live child of our owned root HWND.
+                    unsafe {
+                        if let Ok(root) = GetParent(hwnd) {
+                            let _ =
+                                PostMessageW(Some(root), OPEN_SYSTEM_MENU, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            if message == WM_SYSKEYUP
+                && wparam.0 == usize::from(VK_SPACE.0)
+                && current().swallow_sys_space_up.replace(false)
+            {
+                return LRESULT(0);
+            }
             if let Ok(raw) = RawKey::from_win32_message(message, wparam.0 as u16, lparam.0) {
                 enqueue(Event::Key(raw));
             }
@@ -478,6 +516,7 @@ unsafe extern "system" fn surface_proc(
         }
         WM_SETFOCUS => enqueue(Event::Focus(true)),
         WM_KILLFOCUS => {
+            current().swallow_sys_space_up.set(false);
             current().contact.set(0);
             current().left_press.set(None);
             // A global hotkey can transfer focus without changing capture.
@@ -578,6 +617,11 @@ unsafe extern "system" fn window_proc(
         }
         WM_SYSCOMMAND if wparam.0 & 0xfff0 == UNMAP_COMMAND => {
             enqueue(Event::Unmap);
+            return LRESULT(0);
+        }
+        OPEN_SYSTEM_MENU => {
+            let pos = (wparam.0 != 0).then(|| point(lparam));
+            menu::show(hwnd, pos);
             return LRESULT(0);
         }
         WM_WINDOWPOSCHANGED if current().mapped_only.get() => {
@@ -1075,6 +1119,35 @@ impl Viewer {
 
     pub fn in_live_resize(&self) -> bool {
         self.in_modal_loop() || self.in_remote_resize()
+    }
+
+    pub fn has_hidden_caption(&self) -> bool {
+        self.state
+            .frame
+            .get()
+            .is_some_and(|frame| !frame.system_caption)
+    }
+
+    pub fn open_system_menu(&self, screen: Option<[i32; 2]>) {
+        // SAFETY: posts our private message to this thread's live owned root HWND.
+        unsafe {
+            match screen {
+                Some([x, y]) => {
+                    if let (Ok(px), Ok(py)) = (i16::try_from(x), i16::try_from(y)) {
+                        let packed = u32::from(px as u16) | (u32::from(py as u16) << 16);
+                        let _ = PostMessageW(
+                            Some(self.hwnd),
+                            OPEN_SYSTEM_MENU,
+                            WPARAM(1),
+                            LPARAM(packed as i32 as isize),
+                        );
+                    }
+                }
+                None => {
+                    let _ = PostMessageW(Some(self.hwnd), OPEN_SYSTEM_MENU, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
     }
 
     pub fn sync_remote_driven_frame(&self, header: &VideoHeader, crop: Crop) {

@@ -304,6 +304,7 @@ fn native_hit_replies_echo_the_presented_target_and_validate_image_coordinates()
         presented_landings: false,
         layout_generation: None,
         preserves_drag_modifiers: false,
+        caption_menu: true,
         request_id: request(),
         attachment: 9,
         mapping_id: 4,

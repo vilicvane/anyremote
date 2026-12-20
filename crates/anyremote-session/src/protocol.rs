@@ -1251,6 +1251,10 @@ pub enum ServerEvent {
         /// pointer route. Older Hosts end their observation on any key input.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         preserves_drag_modifiers: bool,
+        /// True when the probed pixel sits on a caption or system-menu surface
+        /// (including XAML Islands custom title bars hosted in a child HWND).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        caption_menu: bool,
     },
     KeyframeRequested {
         request_id: RequestId,

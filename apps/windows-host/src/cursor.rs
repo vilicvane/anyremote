@@ -5,7 +5,19 @@
 //! loop with zero polling timers, and compares against cached shared system
 //! `IDC_*` handles before falling back to custom cursor plane extraction.
 use anyremote_session::{CursorShape, StandardCursor};
-use std::{cell::Cell, collections::HashSet};
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+/// Bounded post-input settle probes after pointer injection.
+/// Electron, Chromium, and WinUI 3 often apply `SetCursor()` asynchronously on
+/// their next UI/compositor tick without emitting `EVENT_OBJECT_NAMECHANGE` for
+/// `OBJID_CURSOR`. Two short one-shot checks (+16 ms, +48 ms) capture the
+/// settled cursor shape even when the pointer stops over an unfocused window,
+/// then return to zero-timer event-driven idle.
+const SETTLE_DELAYS_MS: [u64; 2] = [16, 48];
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -122,6 +134,8 @@ pub(crate) struct Watcher {
     standard_handles: Vec<(usize, StandardCursor)>,
     last_key: Option<(bool, usize)>,
     last_shape: Option<CursorShape>,
+    settle_base: Option<Instant>,
+    settle_step: usize,
 }
 
 impl Default for Watcher {
@@ -140,6 +154,8 @@ impl Default for Watcher {
             standard_handles,
             last_key: None,
             last_shape: None,
+            settle_base: None,
+            settle_step: 0,
         }
     }
 }
@@ -165,20 +181,44 @@ impl Watcher {
             self.hook = None;
             self.last_key = None;
             self.last_shape = None;
+            self.settle_base = None;
+            self.settle_step = 0;
         }
     }
 
-    pub fn mark_dirty(&self) {
+    pub fn mark_dirty(&mut self, now: Instant) {
         if !self.watchers.is_empty() {
             CURSOR_DIRTY.set(true);
+            self.settle_base = Some(now);
+            self.settle_step = 0;
         }
     }
 
-    pub fn poll(&mut self) -> Option<(Vec<u64>, CursorShape)> {
-        if self.watchers.is_empty() || !CURSOR_DIRTY.replace(false) {
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.watchers.is_empty() {
             return None;
         }
-        if !self.sample_now() {
+        let base = self.settle_base?;
+        let delay = *SETTLE_DELAYS_MS.get(self.settle_step)?;
+        Some(base + Duration::from_millis(delay))
+    }
+
+    pub fn poll(&mut self, now: Instant) -> Option<(Vec<u64>, CursorShape)> {
+        if self.watchers.is_empty() {
+            return None;
+        }
+        let mut due = CURSOR_DIRTY.replace(false);
+        while let Some(next) = self.deadline() {
+            if now < next {
+                break;
+            }
+            due = true;
+            self.settle_step += 1;
+            if self.settle_step >= SETTLE_DELAYS_MS.len() {
+                self.settle_base = None;
+            }
+        }
+        if !due || !self.sample_now() {
             return None;
         }
         let shape = self.last_shape.clone()?;
@@ -272,5 +312,20 @@ mod tests {
                 .iter()
                 .any(|(_, k)| *k == StandardCursor::Hand)
         );
+    }
+
+    #[test]
+    fn settle_schedule_is_bounded_and_returns_to_idle() {
+        let mut watcher = Watcher::default();
+        watcher.watchers.insert(1);
+        let t0 = Instant::now();
+        watcher.mark_dirty(t0);
+        assert_eq!(watcher.deadline(), Some(t0 + Duration::from_millis(16)));
+        let _ = watcher.poll(t0);
+        assert_eq!(watcher.deadline(), Some(t0 + Duration::from_millis(16)));
+        let _ = watcher.poll(t0 + Duration::from_millis(16));
+        assert_eq!(watcher.deadline(), Some(t0 + Duration::from_millis(48)));
+        let _ = watcher.poll(t0 + Duration::from_millis(48));
+        assert_eq!(watcher.deadline(), None);
     }
 }

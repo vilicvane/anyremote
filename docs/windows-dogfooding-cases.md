@@ -26,6 +26,8 @@
 | F12 | Explorer 右键“在终端中打开”后点击终端窗口立刻消失（`InputHost.dll` `0xc0000409` 崩溃） | 未覆盖外部右键菜单拉起的 WinUI 3 / XAML Islands 应用在 `InputSite` 获焦状态下被点击附着文本服务的路径 | Explorer 右键“在终端中打开”后点击/输入/关闭；在 Explorer 搜索框 / Notepad 查找栏等 `InputSite` 获焦状态切出再切回（确保永不对 `InputHost.dll` 子类化导致进程崩溃） |
 | F13 | 禁用映射窗口视频缩放、改为远端驱动实时 resize，并消除 PowerToys FancyZones 打开时的缩放闪烁 | 此前仅检查 resize 结束后的最终分辨率，未检查拖拽过程与外部瞬间贴边期间的视频拉伸/居中黑边跳动 | 映射窗口严格 1:1 左上角对齐裁切（零 `viewport::fit` 拉伸）、手动拖边框实时远端驱动 resize（含最小尺寸 clamp 松手回正）、后台停靠窗外部改尺寸后保持 1:1 及点击即刻收敛、独立桌面模式仍保留自适应缩放 |
 | F14 | 拖边框时本地容器明显比内容跟手、且静止时窗口圆角处可见黑色背景三角 | 此前仅用原生 `SC_SIZE` 模态循环检验拖完结果，未在**拖动按住中途**抓帧比对容器与视频是否同步，也未在本地窗口被 PowerToys FancyZones 设为 `DWMWCP_DONOTROUND` 直角（而远端仍为圆角）的状态下放大检查四角 | 纯远端驱动同步更新（拖边框期间按住中途截图核验 `container == content` 零黑缝、左/上边框对侧锚定、低于最小宽度零越界零弹跳、`Esc` 中途取消回原尺寸、未聚焦停靠窗直接拖边框）、远端捕获期 `CornerSquareGuard`（`DWMWCP_DONOTROUND`）与本地直角/圆角 6× 放大核验及取消映射自动还原 |
+| F15 | 映射窗口菜单上没有“取消映射” | 此前仅在 `GetSystemMenu` 追加了 `UNMAP_COMMAND` 并测了任务栏预览右键菜单，未测试现代 Win11 自绘标题栏应用（Explorer / Notepad / Terminal / VS Code）的**标题栏右键**与 **`Alt+Space`**，导致两者直接透传到远端打开无“取消映射”的远端系统菜单 | 自绘标题栏空白处右键（Explorer `TITLE_BAR_SCAFFOLDING_WINDOW_CLASS`、Notepad、VS Code、Terminal）与 `Alt+Space` 统一弹出本地系统菜单（含“取消映射”），同时确保右键标签页/搜索框仍正常打开远端应用自身上下文菜单，并核验点击“取消映射”仅本地解除而不关闭远端应用 |
+| F16 | 未获取焦点时鼠标光标形状似乎未同步 | 此前仅用经典 Win32/Notepad 连续多步移动测过未聚焦悬停，未在 Electron / Chromium（VS Code）与 WinUI 3 上测**单次移入即停**时的光标收敛，且未发现 `hover_in_flight` 在 `ServerEvent::Error` 下可能死锁 | 在 Host 指针输入后增加有界两段收敛采样（`+16ms` / `+48ms` 后归零休眠）捕获异步 `SetCursor`，修复 `hover_in_flight` 错误清理与非前台窗口悬停回退，在 VS Code（编辑区 `IBeam` / 按钮 `Hand` / 标题栏 `Arrow`）聚焦与未聚焦单步移动下验证零滞后同步 |
 
 ---
 
@@ -37,6 +39,11 @@
 - [x] **A3. `InputSite` 获焦切出再切回稳定性**（2026-12-19 双 VM 实测通过）：在 Explorer 搜索框 / 地址栏或 Notepad `Ctrl+F` 查找栏保持焦点（此时远端焦点位于 `InputSiteWindowClass` / `Windows.UI.Input.InputSite.WindowClass`）→ 切换到另一映射窗口 → 再点击切回原窗口，确认远端进程零崩溃且文本服务正常恢复。
 - [ ] **A4. 同应用多窗口任务栏分组**：打开 2 个 Notepad 或 2 个 Explorer（`Ctrl+N`）→ 验证本机任务栏图标合并为同一组（与本地原生应用一致）→ 分别切换、独立缩放、关闭其中一个窗口不影响另一个。
 - [ ] **A5. 模态对话框与公共文件对话框**：在 Notepad 按 `Ctrl+S` 打开“另存为”对话框（或 Explorer 右键“属性”）→ 确认对话框正常显示、可拖动、可输入中文文件名、取消/保存后焦点干净回到主窗口。
+- [x] **A6. 映射窗口系统菜单“取消映射”全入口**（2026-12-20 双 VM 截图实测通过）：
+  - 右键 Notepad / Explorer 自绘标题栏空白处弹出本地系统菜单（含“取消映射”），点击“取消映射”仅本地解除映射且远端应用保持存活；
+  - 右键 Notepad 标签页仍正常弹出远端应用标签菜单（`New tab / Close tab / Close other tabs`），不被标题栏探测误劫持；
+  - `Alt+Space` 与任务栏缩略图预览右键均弹出带“取消映射”的本地系统菜单；
+  - PowerToys FancyZones 快捷键+拖动标题栏贴边保持正常可用。
 
 ### B. 文本输入与中文输入法（IME）全控件矩阵
 > 每项均须同时验证：**1) 中文拼音预编辑/上屏正确；2) 本地候选框紧贴输入光标或输入框正下方（不得退回屏幕右下角）；3) 切回非编辑区或退出组合后物理快捷键正常。**
@@ -59,8 +66,8 @@
   - 网页 `<input type="password">` 密码框必须识别为受保护输入（禁用远端预编辑组合、不泄露文本）。
 
 ### C. 鼠标光标形状同步
-- [x] **C1. 聚焦窗口多区域切换**（2026-12-19 双 VM 实测通过）：Notepad 正文（`IDC_IBEAM`）↔ 菜单栏（`IDC_ARROW`）；Explorer 搜索框（`IDC_IBEAM`）↔ 文件列表（`IDC_ARROW`）。（待补充扩展：边栏分隔条 `IDC_SIZEWE`、Edge/VS Code 链接 `IDC_HAND`。）
-- [x] **C2. 未聚焦悬停光标同步**（2026-12-19 双 VM 实测通过）：Explorer 在前台时，鼠标悬停到后台映射的 Notepad 正文区 → 光标同步为 `IDC_IBEAM`。
+- [x] **C1. 聚焦窗口多区域切换**（2026-12-20 双 VM 实测通过）：Notepad 正文（`IDC_IBEAM`）↔ 标题栏（`IDC_ARROW`）；Explorer 搜索框（`IDC_IBEAM`）↔ 文件列表（`IDC_ARROW`）；VS Code 编辑区（`IDC_IBEAM`）↔ `Open Folder` 按钮（`IDC_HAND`）↔ 侧栏空白（`IDC_ARROW`）单步即刻切换零滞后。
+- [x] **C2. 未聚焦悬停光标同步**（2026-12-20 双 VM 实测通过）：本机任务栏或本机应用在前台（非 AnyRemote 进程前台）及另一映射窗在前台时，单步悬停并停留在后台映射的 VS Code（`ed=ibeam / btn=hand / spl=arrow`）、Notepad（`ibeam / arrow`）与 Explorer（搜索框 `ibeam` / 链接 `hand`）均于首步即刻同步，无滞后一拍或卡死。
 - [x] **C3. 新开映射窗口首帧光标继承**（2026-12-19 双 VM 实测通过）：双击文件新开 Notepad，鼠标直接落在正文区即刻显示 `IDC_IBEAM`。
 - [x] **C4. 移出映射到本机桌面恢复**（2026-12-19 双 VM 实测通过）：光标从 `IDC_IBEAM` 移到本机桌面立即恢复 `IDC_ARROW`，无残留。
 - [ ] **C5. 窗口边缘缩放光标与自定义光标**：悬停窗口四边/四角显示正确缩放箭头；在支持自定义光标的应用/网页上不报错且热点位置准确。

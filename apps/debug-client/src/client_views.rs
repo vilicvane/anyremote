@@ -759,6 +759,7 @@ impl Client {
         self.viewport = Default::default();
         self.restoration = None;
         self.desktop_picture = None;
+        self.caption_menu = None;
         self.core.input.focus(self.view.viewer.has_input_focus());
         Ok(true)
     }

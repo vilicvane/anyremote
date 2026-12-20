@@ -582,6 +582,7 @@ fn a_root_resize_during_an_authorized_press_preserves_one_move_and_one_release()
             presented_landings: false,
             layout_generation: None,
             preserves_drag_modifiers: false,
+            caption_menu: false,
         },
         now,
     )

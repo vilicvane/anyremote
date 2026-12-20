@@ -36,6 +36,10 @@ impl MappedInput {
         self.steps.clear();
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
     fn next_step(
         &mut self,
         route: &PointerRoute,

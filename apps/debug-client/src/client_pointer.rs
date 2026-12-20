@@ -12,6 +12,20 @@ pub(super) struct CaptionSnap {
     stage: SnapStage,
 }
 
+/// Right-click probe inside the top caption band of a custom-frame mapped
+/// window (`!system_caption`). Distinguishes empty title bar (opens local
+/// system menu with "取消映射") from tabs/controls (forwarded to remote app).
+pub(super) struct CaptionMenuProbe {
+    pub(super) request: u64,
+    pub(super) attachment: u64,
+    pub(super) mapping_id: u64,
+    pub(super) point: [i32; 2],
+    pub(super) screen: [i32; 2],
+    pub(super) deadline: Instant,
+    pub(super) released: bool,
+    pub(super) confirmed: bool,
+}
+
 #[derive(PartialEq, Eq)]
 enum SnapStage {
     AwaitRelease,
@@ -177,6 +191,16 @@ impl Client {
         if matches!(event, viewer::Event::Button(_, _, true)) {
             self.caption_snap = None;
         }
+        if let Some(handled) = self.handle_caption_menu_event(&event)?
+            && handled
+        {
+            return Ok(());
+        }
+        if let viewer::Event::Button(sample, Button::Right, true) = &event
+            && self.try_start_caption_menu(*sample)?
+        {
+            return Ok(());
+        }
         // Physical placement runs before either transport enqueues this sample.
         if let Some(drag) = self.pointer_route.projection()
             && drag.projects_caption()
@@ -331,11 +355,164 @@ impl Client {
         Ok(())
     }
 
+    fn try_start_caption_menu(&mut self, sample: viewer::SurfacePoint) -> Result<bool> {
+        if self.observer.is_none()
+            || !self.view.viewer.has_hidden_caption()
+            || self.core.is_desktop()
+            || !self.input_geometry_ready()
+            || !self.core.remote_allowed()
+            || !self.core.input.focused()
+            || self.core.switching.busy()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+            || self.mapped_input.has_pending()
+            || self.core.input.has_pressed_buttons()
+            || sample.buttons != 0x02 // solo MK_RBUTTON
+            || sample.modified
+        {
+            return Ok(false);
+        }
+        let Some(screen) = sample.screen else {
+            return Ok(false);
+        };
+        let Some(header) = self.view.video.header().cloned() else {
+            return Ok(false);
+        };
+        let Some((window_id, geometry, _)) = header.mapping.window() else {
+            return Ok(false);
+        };
+        let Some(point) = sample
+            .in_frame(&header)
+            .filter(|p| in_view(*p, header.size, &header.mapping))
+        else {
+            return Ok(false);
+        };
+        let dpi = self
+            .view
+            .viewer
+            .local_viewport(header.attachment)
+            .map_or(96, |v| v.dpi)
+            .max(96);
+        let client_top_y = geometry.client[1] - geometry.capture_origin[1];
+        let rel_y = point[1] - client_top_y;
+        let band = ((60 * u64::from(dpi)) / 96).max(48) as i32;
+        if rel_y < 0 || rel_y > band {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        let request = self.core.control(
+            0,
+            Control::WindowHitTest {
+                detached_feedback: false,
+                presented_landings: false,
+                layout_generation: None,
+                attachment: header.attachment,
+                mapping_id: header.mapping_id,
+                window_id,
+                point,
+            },
+            now,
+        )?;
+        self.caption_menu = Some(CaptionMenuProbe {
+            request,
+            attachment: header.attachment,
+            mapping_id: header.mapping_id,
+            point,
+            screen,
+            deadline: now + std::time::Duration::from_millis(120),
+            released: false,
+            confirmed: false,
+        });
+        Ok(true)
+    }
+
+    fn flush_caption_menu_to_remote(&mut self, probe: CaptionMenuProbe) -> Result<()> {
+        let Some(header) = self.view.video.header().cloned() else {
+            return Ok(());
+        };
+        if header.attachment != probe.attachment {
+            return Ok(());
+        }
+        if self.drag.down(&header, probe.point, Button::Right) {
+            self.forward_pointer(
+                &header,
+                Pointer::Button {
+                    point: probe.point,
+                    button: Button::Right,
+                    down: true,
+                },
+            )?;
+            if probe.released {
+                let _ =
+                    self.drag
+                        .finish(&header, Button::Right, Some(probe.point), Some(probe.point));
+                self.forward_pointer(
+                    &header,
+                    Pointer::Button {
+                        point: probe.point,
+                        button: Button::Right,
+                        down: false,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_caption_menu_event(&mut self, event: &viewer::Event) -> Result<Option<bool>> {
+        let Some(mut probe) = self.caption_menu.take() else {
+            return Ok(None);
+        };
+        match event {
+            viewer::Event::Move(sample) => {
+                if let Some(screen) = sample.screen {
+                    let dx = (screen[0] - probe.screen[0]).abs();
+                    let dy = (screen[1] - probe.screen[1]).abs();
+                    if dx > 8 || dy > 8 {
+                        // Right-drag: forward the buffered press and continue normally.
+                        self.flush_caption_menu_to_remote(probe)?;
+                        return Ok(Some(false));
+                    }
+                }
+                self.caption_menu = Some(probe);
+                Ok(Some(true))
+            }
+            viewer::Event::Button(_, Button::Right, false) => {
+                if probe.confirmed {
+                    self.view.viewer.open_system_menu(Some(probe.screen));
+                } else {
+                    probe.released = true;
+                    self.caption_menu = Some(probe);
+                }
+                Ok(Some(true))
+            }
+            _ => {
+                self.flush_caption_menu_to_remote(probe)?;
+                Ok(Some(false))
+            }
+        }
+    }
+
+    pub(super) fn expire_caption_menu(&mut self) -> Result<()> {
+        if self
+            .caption_menu
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.deadline)
+            && let Some(probe) = self.caption_menu.take()
+        {
+            self.flush_caption_menu_to_remote(probe)?;
+        }
+        Ok(())
+    }
+
     fn ordinary_pointer(&mut self, event: viewer::Event) -> Result<()> {
         if !self.input_geometry_ready()
             || !self.core.remote_allowed()
             || !self.core.input.focused()
             || self.core.switching.busy()
+            || (matches!(&event, viewer::Event::Move(s) if s.buttons == 0 && s.contact == 0)
+                && !self.core.is_desktop()
+                && !self.core.foreground())
         {
             if let viewer::Event::Move(sample) = event
                 && let (Some(attachment), Some(header)) =
@@ -794,6 +971,38 @@ impl Client {
     }
 
     pub(super) fn hit_reply(&mut self, event: &ServerEvent) -> Result<()> {
+        if self
+            .caption_menu
+            .as_ref()
+            .is_some_and(|p| event.request_id().is_some_and(|id| id.get() == p.request))
+        {
+            let probe = self.caption_menu.take().unwrap();
+            let is_caption = matches!(
+                event,
+                ServerEvent::WindowHitTest {
+                    attachment,
+                    mapping_id,
+                    hit,
+                    caption_menu,
+                    ..
+                } if *attachment == probe.attachment
+                    && *mapping_id == probe.mapping_id
+                    && (*hit == anyremote_session::WindowHit::Caption || *caption_menu)
+            );
+            if is_caption {
+                if probe.released {
+                    self.view.viewer.open_system_menu(Some(probe.screen));
+                } else {
+                    self.caption_menu = Some(CaptionMenuProbe {
+                        confirmed: true,
+                        ..probe
+                    });
+                }
+            } else {
+                self.flush_caption_menu_to_remote(probe)?;
+            }
+            return Ok(());
+        }
         if !matches!(&self.pointer_route, PointerRoute::Hit { test, .. }
             if event.request_id().is_some_and(|id| id.get() == test.request))
         {

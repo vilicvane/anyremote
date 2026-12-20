@@ -35,11 +35,13 @@ struct NativeHit {
     hit: WindowHit,
     observe_root: bool,
     caption_child: Option<usize>,
+    caption_menu: bool,
 }
 
 impl NativeHit {
     fn new(hit: WindowHit, observe_root: bool) -> Self {
         Self {
+            caption_menu: hit == WindowHit::Caption,
             hit,
             observe_root,
             caption_child: None,
@@ -232,6 +234,7 @@ impl Runtime {
                         supports_root_drag: self.hit_tests.drag.offered.is_some(),
                         supports_ordered_release: self.hit_tests.drag.offered.is_some(),
                         preserves_drag_modifiers: self.hit_tests.drag.offered.is_some(),
+                        caption_menu: hit.caption_menu,
                         presented_landings: self.hit_tests.drag.offered.as_ref().is_some_and(
                             |offer| query.presented_landings && offer.workspace.is_some(),
                         ),
@@ -390,11 +393,19 @@ fn native_hit(work: &Work) -> Result<NativeHit> {
             let thread = GetWindowThreadProcessId(root, None);
             thread != 0 && GetWindowThreadProcessId(actual, None) == thread
         };
+        let actual_hit = native_hit_code(actual, packed, 20);
         let caption_child = (observe
             && caption_receiver(root, screen, actual)
-            && native_hit_code(actual, packed, 20) == Some(HTCAPTION)
+            && actual_hit == Some(HTCAPTION)
             && caption_receiver(root, screen, actual))
         .then_some(actual.0 as usize);
+        let caption_menu = caption_child.is_some()
+            || matches!(actual_hit, Some(HTCAPTION | HTSYSMENU))
+            || (actual_hit == Some(HTTRANSPARENT as u32)
+                && matches!(
+                    native_hit_code(root, packed, 20),
+                    Some(HTCAPTION | HTSYSMENU)
+                ));
         work.target.validate()?;
         if window_at_pixel(root, screen) != actual {
             return Ok(NativeHit::new(WindowHit::Other, false));
@@ -403,6 +414,7 @@ fn native_hit(work: &Work) -> Result<NativeHit> {
             hit: WindowHit::Client,
             observe_root: observe,
             caption_child,
+            caption_menu,
         });
     }
     let hit = native_hit_code(root, packed, 100);
@@ -413,7 +425,7 @@ fn native_hit(work: &Work) -> Result<NativeHit> {
     Ok(NativeHit::new(
         match hit {
             HTCLIENT => WindowHit::Client,
-            HTCAPTION => WindowHit::Caption,
+            HTCAPTION | HTSYSMENU => WindowHit::Caption,
             HTLEFT => WindowHit::Left,
             HTRIGHT => WindowHit::Right,
             HTTOP => WindowHit::Top,

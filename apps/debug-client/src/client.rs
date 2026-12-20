@@ -139,6 +139,7 @@ struct Client {
     reported_attachment: Option<u64>,
     pointer_route: PointerRoute,
     caption_snap: Option<pointer::CaptionSnap>,
+    caption_menu: Option<pointer::CaptionMenuProbe>,
     released_input: Option<crate::hit_test::ReleaseOrder>,
     recent_client_hit: Option<crate::hit_test::RecentClientHit>,
     mapped_input: pointer::MappedInput,
@@ -1822,6 +1823,9 @@ impl Client {
                 self.view.viewer.end_feedback();
                 self.view.viewer.reset_remote_cursor();
                 self.views.reset_remote_cursor();
+                self.pending_hover = None;
+                self.hover_in_flight = None;
+                self.caption_menu = None;
                 self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
                 self.views.resume = Default::default();
@@ -1864,8 +1868,9 @@ impl Client {
                     self.view.viewer.set_remote_cursor(shape);
                     self.views.set_remote_cursor(shape);
                 }
-                if let ServerEvent::InputResult { request_id, .. } = &*event
-                    && self.hover_in_flight == Some(request_id.get())
+                if event
+                    .request_id()
+                    .is_some_and(|id| self.hover_in_flight == Some(id.get()))
                 {
                     self.hover_in_flight = None;
                 }
@@ -2024,6 +2029,7 @@ impl Client {
                         self.activate(0)?;
                     }
                 } else {
+                    self.caption_menu = None;
                     self.abandon_pointer_gesture()?;
                 }
                 self.emit(
@@ -2344,6 +2350,7 @@ fn run_viewer(
         released_input: None,
         recent_client_hit: None,
         caption_snap: None,
+        caption_menu: None,
         mapped_input: Default::default(),
         viewport: ViewportState::default(),
         restoration: None,
@@ -2504,6 +2511,7 @@ impl ViewerPump {
         client.apply_video(update)?;
         let parked_ready = client.tick_parked()?;
         client.flush_selection_press()?;
+        client.expire_caption_menu()?;
         client.flush_pointer()?;
         client.flush_hover()?;
         // Poll may have armed keyboard input on a static frame. Deliver keys
@@ -2556,6 +2564,7 @@ impl ViewerPump {
             client.view.video.deadline(),
             client.core.input.deadline(),
             client.pointer_route.deadline(),
+            client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
                 .released_input
                 .as_ref()

@@ -724,6 +724,7 @@ mod tests {
             presented_landings: false,
             layout_generation: None,
             preserves_drag_modifiers: false,
+            caption_menu: false,
             request_id: RequestId::new(5).unwrap(),
             attachment: 10,
             mapping_id: 8,
