@@ -38,6 +38,7 @@ pub(crate) struct NativeState {
     pub(super) resize_anchor: Cell<Option<super::resize::ResizeAnchor>>,
     pub(super) swallow_sys_space_up: Cell<bool>,
     pub(super) chorded_press: Cell<bool>,
+    pub(super) non_drag_chord: Cell<bool>,
     pub(super) next_press: Cell<u64>,
     pub(super) contact: Cell<u64>,
     pub(super) left_press: Cell<Option<(u64, [i32; 2])>>,

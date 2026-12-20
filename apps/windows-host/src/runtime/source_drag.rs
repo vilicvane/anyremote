@@ -830,12 +830,17 @@ impl Runtime {
         };
         // A successful BeginClick can establish the same foreground root as a
         // warm DOWN. Native move/size and capture are still checked on each
-        // MOVE before following its window.
+        // MOVE before following its window. Drag modifiers (Shift/Ctrl) held on
+        // a confirmed child HTCAPTION still enter a native top-level move loop.
         let follow_root = !original.maximized
-            && self
-                .active
-                .as_ref()
-                .is_some_and(|a| a.view.keyboard_state().pressed.is_empty());
+            && self.active.as_ref().is_some_and(|a| {
+                let pressed = &a.view.keyboard_state().pressed;
+                pressed.is_empty()
+                    || (caption_child.is_some()
+                        && pressed.iter().all(|key| {
+                            anyremote_session::KeyIdentity::from(*key).is_drag_modifier()
+                        }))
+            });
         if let Some(workspace) = &workspace
             && let Some(view) = self.active.as_mut().and_then(|a| a.view.window_mut().ok())
         {

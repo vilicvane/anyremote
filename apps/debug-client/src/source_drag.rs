@@ -632,6 +632,45 @@ impl Viewer {
         }
     }
 
+    /// Hands off a remote-confirmed top-level titlebar drag (`GUI_INMOVESIZE` on
+    /// the remote root) to Windows' native `WM_NCLBUTTONDOWN(HTCAPTION)` move
+    /// loop on the local viewer HWND, emitting `EVENT_SYSTEM_MOVESIZESTART` so
+    /// native OS snap layouts and window managers (e.g. Shift+Drag zone snappers)
+    /// work identically for custom-frame child-hosted apps and standard frames.
+    pub fn handoff_caption_move(&self, drag: &mut SourceDrag, header: &VideoHeader) -> bool {
+        if self.native_caption_press(drag.contact()) != NativePress::Held
+            || header.attachment != drag.attachment
+            || !root(&header.mapping, drag.window)
+                .is_some_and(|g| g.layout_revision == drag.source.layout_revision)
+            || !self
+                .state
+                .mapped_view
+                .get()
+                .is_some_and(|v| v.attachment == drag.attachment)
+            || outer(self.hwnd) != Some(drag.last_local)
+            || !self.handles_hit(anyremote_session::WindowHit::Caption)
+        {
+            return false;
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: cursor is writable and this thread uses physical coordinates.
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            return false;
+        }
+        // Apply the small pre-handoff displacement once so the grab anchor stays
+        // glued to the live pointer when native WM_NCLBUTTONDOWN takes over.
+        if !self.place_caption(drag, [cursor.x, cursor.y]) {
+            return false;
+        }
+        self.frame_gesture(
+            drag.contact(),
+            drag.attachment,
+            anyremote_session::WindowHit::Caption,
+            Instant::now() + Duration::from_millis(250),
+        )
+        .is_ok()
+    }
+
     pub fn begin_caption_projection(&self, drag: &mut SourceDrag, header: &VideoHeader) {
         if self.native_press(drag.contact()) != NativePress::Held
             || header.attachment != drag.attachment
@@ -740,12 +779,17 @@ impl Viewer {
         }
     }
 
-    fn native_press(&self, press: u64) -> NativePress {
+    fn native_press_for(&self, press: u64, allow_drag_modifiers: bool) -> NativePress {
         let state = &self.state;
+        let chorded = if allow_drag_modifiers {
+            state.non_drag_chord.get()
+        } else {
+            state.chorded_press.get()
+        };
         // SAFETY: the viewer's STA owns the HWND, child and native input queue.
         unsafe {
             if state.next_press.get() != press
-                || state.chorded_press.get()
+                || chorded
                 || GetFocus() != self.surface
                 || GetForegroundWindow() != self.hwnd
                 || IsZoomed(self.hwnd).as_bool()
@@ -762,6 +806,14 @@ impl Viewer {
                 self.surface,
             )
         }
+    }
+
+    fn native_caption_press(&self, press: u64) -> NativePress {
+        self.native_press_for(press, true)
+    }
+
+    fn native_press(&self, press: u64) -> NativePress {
+        self.native_press_for(press, false)
     }
 
     pub fn observe_drag(
@@ -859,7 +911,7 @@ impl Viewer {
         let newer = self.newer_surface_press(drag.contact());
         match (
             drag.release_deadline.is_some(),
-            self.native_press(drag.contact()),
+            self.native_press_for(drag.contact(), drag.preserves_drag_modifiers()),
         ) {
             (false, NativePress::Held) | (true, NativePress::Released) => (),
             // The physical button may already be up before WM_LBUTTONUP is dispatched,

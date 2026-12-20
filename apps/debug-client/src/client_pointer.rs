@@ -657,6 +657,11 @@ impl Client {
                 return;
             }
             if self.core.foreground() && drag.awaiting_caption_projection() {
+                if self.view.viewer.handoff_caption_move(drag, header) {
+                    self.end_pointer_route();
+                    let _ = self.core.release(Instant::now());
+                    return;
+                }
                 self.view.viewer.begin_caption_projection(drag, header);
             }
             if !self.core.foreground() || !self.view.viewer.follow_drag(drag, header) {
@@ -1052,7 +1057,7 @@ impl Client {
             && (!test.chord || (*preserves_drag_modifiers && test.only_drag_modifiers))
             && (active
                 || (source_landing_enabled(*supports_ordered_release, *supports_source_landing)
-                    && !test.chord
+                    && (!test.chord || (*preserves_drag_modifiers && test.only_drag_modifiers))
                     && (*presented_landings
                         || layout_generation.is_some_and(|g| {
                             self.views.layout.confirmed_generation(header.attachment) == Some(g)
@@ -1140,7 +1145,9 @@ impl Client {
             }
             return self.continue_source_press(test, tracking);
         }
-        if test.chord || !self.view.viewer.handles_hit(hit) {
+        let allow_caption_modifiers =
+            hit == anyremote_session::WindowHit::Caption && test.only_drag_modifiers;
+        if (test.chord && !allow_caption_modifiers) || !self.view.viewer.handles_hit(hit) {
             return self.finish_hit(test, &header, true);
         }
         if test.released {
@@ -1297,6 +1304,11 @@ impl Client {
             && !self.core.switching.busy()
             && let Some(header) = self.view.video.header()
         {
+            if self.view.viewer.handoff_caption_move(projection, header) {
+                self.end_pointer_route();
+                self.core.release(Instant::now())?;
+                return Ok(());
+            }
             self.view
                 .viewer
                 .begin_caption_projection(projection, header);

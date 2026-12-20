@@ -369,6 +369,10 @@ unsafe extern "system" fn surface_proc(
             && crate::hit_test::modifier(wparam.0 as u16)
         {
             current().chorded_press.set(true);
+            let vk = wparam.0 as u16;
+            if message == WM_SYSKEYDOWN || !matches!(vk, 0x10 | 0x11 | 0xa0..=0xa3) {
+                current().non_drag_chord.set(true);
+            }
         }
         // SAFETY: these are the unmodified arguments of this surface's window procedure.
         if let Some(result) = unsafe { crate::native_ime::message(hwnd, message, wparam, lparam) } {
@@ -466,6 +470,7 @@ unsafe extern "system" fn surface_proc(
                         )
                     {
                         current().chorded_press.set(wparam.0 & 0x0c != 0);
+                        current().non_drag_chord.set(false);
                         let [x, y] = point(lparam);
                         let mut screen = POINT { x, y };
                         let press = current().contact.get();
@@ -480,6 +485,7 @@ unsafe extern "system" fn surface_proc(
                             current().left_press.set(None);
                         }
                         current().chorded_press.set(true);
+                        current().non_drag_chord.set(true);
                     }
                 }
             }
@@ -661,45 +667,73 @@ unsafe extern "system" fn window_proc(
                         && GetCapture() == surface
                         && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
                     {
-                        let chord = current().chorded_press.get()
-                            || [
-                                VK_RBUTTON,
-                                VK_MBUTTON,
-                                VK_XBUTTON1,
-                                VK_XBUTTON2,
-                                VK_SHIFT,
-                                VK_CONTROL,
-                                VK_MENU,
-                                VK_LWIN,
-                                VK_RWIN,
-                            ]
-                            .iter()
-                            .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0);
+                        // Standard Win32 DefWindowProc(WM_NCLBUTTONDOWN, HTCAPTION) starts a
+                        // window move even when Shift or Ctrl is held (e.g., Shift+Drag zone
+                        // snapping). Only secondary mouse buttons or system keys cancel it.
+                        let chord = if hit == anyremote_session::WindowHit::Caption {
+                            current().non_drag_chord.get()
+                                || [
+                                    VK_RBUTTON,
+                                    VK_MBUTTON,
+                                    VK_XBUTTON1,
+                                    VK_XBUTTON2,
+                                    VK_MENU,
+                                    VK_LWIN,
+                                    VK_RWIN,
+                                ]
+                                .iter()
+                                .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+                        } else {
+                            current().chorded_press.get()
+                                || [
+                                    VK_RBUTTON,
+                                    VK_MBUTTON,
+                                    VK_XBUTTON1,
+                                    VK_XBUTTON2,
+                                    VK_SHIFT,
+                                    VK_CONTROL,
+                                    VK_MENU,
+                                    VK_LWIN,
+                                    VK_RWIN,
+                                ]
+                                .iter()
+                                .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+                        };
                         if chord || !frame::can_handle(hit, current().frame.get()) {
                             outcome = GestureOutcome::Forward;
-                        } else if let (Some(ht), Ok(x), Ok(y)) = (
-                            native_hit(hit),
-                            i16::try_from(screen[0]),
-                            i16::try_from(screen[1]),
-                        ) {
-                            enqueue(Event::FrameGesture(press, GestureOutcome::Started));
-                            current().left_press.set(None);
-                            current().contact.set(0);
-                            current().releasing_capture.set(true);
-                            let _ = ReleaseCapture();
-                            current().releasing_capture.set(false);
-                            if resize::is_resize_hit(ht) {
-                                if resize::start(hwnd, ht, screen) {
-                                    return LRESULT(0);
-                                }
+                        } else if let Some(ht) = native_hit(hit) {
+                            let anchor = if resize::is_resize_hit(ht) {
+                                screen
                             } else {
-                                let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
-                                return DefWindowProcW(
-                                    hwnd,
-                                    WM_NCLBUTTONDOWN,
-                                    WPARAM(ht as usize),
-                                    LPARAM(packed as i32 as isize),
-                                );
+                                let mut cursor = POINT::default();
+                                if GetCursorPos(&mut cursor).is_ok() {
+                                    [cursor.x, cursor.y]
+                                } else {
+                                    screen
+                                }
+                            };
+                            if let (Ok(x), Ok(y)) =
+                                (i16::try_from(anchor[0]), i16::try_from(anchor[1]))
+                            {
+                                enqueue(Event::FrameGesture(press, GestureOutcome::Started));
+                                current().left_press.set(None);
+                                current().contact.set(0);
+                                current().releasing_capture.set(true);
+                                let _ = ReleaseCapture();
+                                current().releasing_capture.set(false);
+                                if resize::is_resize_hit(ht) {
+                                    if resize::start(hwnd, ht, screen) {
+                                        return LRESULT(0);
+                                    }
+                                } else {
+                                    let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+                                    return DefWindowProcW(
+                                        hwnd,
+                                        WM_NCLBUTTONDOWN,
+                                        WPARAM(ht as usize),
+                                        LPARAM(packed as i32 as isize),
+                                    );
+                                }
                             }
                         }
                     }
