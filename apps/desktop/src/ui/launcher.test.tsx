@@ -1637,6 +1637,28 @@ describe('Carbon launcher', () => {
     },
   );
 
+  it('keeps pending focus handoff when the pointer passively hovers another row', async () => {
+    const { gateway, user } = await setup();
+    const focus = vi.fn(async () => {});
+    let present!: () => void;
+    vi.spyOn(gateway as ClientGateway, 'openWindow').mockReturnValueOnce(
+      new Promise((resolve) => {
+        present = () => resolve({ focus });
+      }),
+    );
+    const [first, second] = screen.getAllByRole('option');
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    await user.click(first!);
+    fireEvent.pointerMove(second!, {
+      pointerType: 'mouse',
+      clientX: 48,
+      clientY: 120,
+    });
+    await act(async () => present());
+    expect(focus).toHaveBeenCalledOnce();
+  });
+
   it('discards a failure after the user moves to another result', async () => {
     const { gateway, user, error } = await setup();
     let fail!: (error: Error) => void;

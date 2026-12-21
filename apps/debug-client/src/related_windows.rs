@@ -99,6 +99,10 @@ impl RelatedWindows {
 
     pub fn opening_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
         self.is_opening(Some(window.window_id)).then_some(())?;
+        self.project_origin(window)
+    }
+
+    pub fn project_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
         if self.workspace_displays {
             return Some([window.geometry.client[0], window.geometry.client[1]]);
         }
@@ -109,6 +113,28 @@ impl RelatedWindows {
             .and_then(|w| w.anchor)
             .or(self.last_anchor)?;
         anchor.project(window.geometry.client)
+    }
+
+    pub fn project_client_rect(&self, window_id: u64, client: [i32; 4]) -> Option<[i32; 4]> {
+        let [origin_x, origin_y] = if self.workspace_displays {
+            [client[0], client[1]]
+        } else {
+            let anchor = self
+                .watches
+                .iter()
+                .find(|w| w.seen.contains(&window_id))
+                .and_then(|w| w.anchor)
+                .or(self.last_anchor)?;
+            anchor.project(client)?
+        };
+        let width = client[2].checked_sub(client[0])?;
+        let height = client[3].checked_sub(client[1])?;
+        Some([
+            origin_x,
+            origin_y,
+            origin_x.checked_add(width)?,
+            origin_y.checked_add(height)?,
+        ])
     }
 
     pub fn is_opening(&self, id: Option<u64>) -> bool {
@@ -420,7 +446,17 @@ impl RelatedWindows {
         });
     }
 
+    #[cfg(test)]
     pub fn advance(&mut self, core: &mut ClientCore, now: Instant) -> anyhow::Result<()> {
+        self.advance_with_drag(core, false, now)
+    }
+
+    pub fn advance_with_drag(
+        &mut self,
+        core: &mut ClientCore,
+        drag_active: bool,
+        now: Instant,
+    ) -> anyhow::Result<()> {
         if !self.sync(core) || core.view_transition() || core.releasing_view() {
             return Ok(());
         }
@@ -428,15 +464,15 @@ impl RelatedWindows {
         if core.retained.len() >= MAX_WINDOW_VIEWS {
             self.pending.clear();
         }
-        let desktop_following = self.desktop_following(core, false, now);
+        let desktop_following = !drag_active && self.desktop_following(core, false, now);
         let mut next = None;
         self.pending.retain(|&id| {
             let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {
                 return false;
             };
+            let watched = self.watches.iter().any(|watch| watch.instance.includes(w));
             if w.role != WindowRole::Independent
-                || (!desktop_following
-                    && !self.watches.iter().any(|watch| watch.instance.includes(w)))
+                || (!desktop_following && !watched && !drag_active)
                 || core
                     .retained
                     .values()
@@ -444,7 +480,7 @@ impl RelatedWindows {
             {
                 return false;
             }
-            if next.is_none() && w.visible && !w.minimized {
+            if next.is_none() && w.visible && !w.minimized && (!drag_active || watched) {
                 next = Some(id);
                 return false;
             }

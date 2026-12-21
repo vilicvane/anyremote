@@ -162,9 +162,16 @@ impl Runtime {
         }
         // The normal path never enters the queue. Reconciliation can retire
         // resources, so admission rechecks this retained scope after observing.
-        let waiting = match observe(self) {
-            Ok(()) => self.attempt_window_attach(pending),
-            Err(error) => self.attach_read_error(pending, error, "catalog"),
+        // During an active sibling drag/capture handoff, continuous cursor
+        // motion advances the desktop WinEvent revision on every move; passive
+        // attachment still validates the live target HWND in prepare_window_attach.
+        let waiting = if self.passive_sibling_attach_ready() {
+            self.attempt_window_attach(pending)
+        } else {
+            match observe(self) {
+                Ok(()) => self.attempt_window_attach(pending),
+                Err(error) => self.attach_read_error(pending, error, "catalog"),
+            }
         };
         if let Some(pending) = waiting {
             self.pending_attaches.queue.push_front(pending);
@@ -232,9 +239,11 @@ impl Runtime {
             }
         }
         while let Some(p) = self.pending_attaches.queue.front() {
+            let sibling_ready = self.passive_sibling_attach_ready();
             if self.viewport.busy()
-                || p.after_observation == Some(self.observation_generation)
-                || self.check_observed().is_err()
+                || (!sibling_ready
+                    && (p.after_observation == Some(self.observation_generation)
+                        || self.check_observed().is_err()))
             {
                 break;
             }
@@ -333,7 +342,9 @@ impl Runtime {
                 return None;
             }
         };
-        if let Err(error) = self.check_observed() {
+        if !self.passive_sibling_attach_ready()
+            && let Err(error) = self.check_observed()
+        {
             return self.attach_read_error(p, error, "final_catalog");
         }
         // A provider read may outlive the original wait budget. Do not begin
@@ -357,6 +368,10 @@ impl Runtime {
             }
         }
         None
+    }
+
+    fn passive_sibling_attach_ready(&self) -> bool {
+        self.active.is_some() && self.catalog_fault.is_none() && self.sibling_move_capture()
     }
 
     fn attach_read_error(

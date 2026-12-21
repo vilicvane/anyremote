@@ -164,6 +164,7 @@ impl Drop for WindowStream {
 }
 
 impl WindowStream {
+    #[cfg(test)]
     pub fn new(
         identity: Attachment,
         root: &TrackedWindow,
@@ -171,12 +172,24 @@ impl WindowStream {
         media: Rc<RefCell<MediaProcess>>,
         diagnostics: bool,
     ) -> Result<Self> {
+        Self::new_with_translation(identity, root, members, media, diagnostics, false)
+    }
+
+    pub fn new_with_translation(
+        identity: Attachment,
+        root: &TrackedWindow,
+        members: &[Member],
+        media: Rc<RefCell<MediaProcess>>,
+        diagnostics: bool,
+        allow_translation: bool,
+    ) -> Result<Self> {
         let scene = SceneSpec {
             identity: identity.clone(),
             revision: 1,
             capture_epoch: 0,
             source: SceneSource::WindowFamily {
                 drag_visual: None,
+                allow_translation,
                 surfaces: members
                     .iter()
                     .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
@@ -198,6 +211,20 @@ impl WindowStream {
         })
     }
 
+    pub fn set_allow_translation(&mut self, allow: bool) -> Result<()> {
+        let SceneSource::WindowFamily {
+            allow_translation, ..
+        } = &mut self.scene.source
+        else {
+            anyhow::bail!("window stream requires a window family");
+        };
+        if *allow_translation != allow {
+            *allow_translation = allow;
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
     pub fn trace(&self, stage: &str) {
         if self.diagnostics {
             native::trace(stage, Some(self.identity.id));
@@ -211,12 +238,23 @@ impl WindowStream {
             .collect::<Vec<_>>();
         self.members = members.to_vec();
         let SceneSource::WindowFamily {
-            surfaces: previous, ..
+            surfaces: previous,
+            allow_translation,
+            ..
         } = &mut self.scene.source
         else {
             anyhow::bail!("window stream requires a window family");
         };
-        if *previous != surfaces {
+        let changed = if *allow_translation {
+            previous.len() != surfaces.len()
+                || previous
+                    .iter()
+                    .zip(&surfaces)
+                    .any(|(a, b)| !a.same_layout_as(b))
+        } else {
+            *previous != surfaces
+        };
+        if changed {
             *previous = surfaces;
             self.refresh()?;
         }
@@ -368,33 +406,78 @@ impl WindowStream {
             return Ok(None);
         };
         let SceneSource::WindowFamily {
-            surfaces: specs, ..
+            surfaces: specs,
+            allow_translation,
+            ..
         } = &self.scene.source
         else {
             unreachable!()
         };
-        let valid = self.mapping_state(&snapshots)? == MappingState::Current
-            && *window_id == self.root.id().value()
-            && wire_surfaces.len() == snapshots.len()
-            && wire_surfaces
-                .iter()
-                .zip(&snapshots)
-                .all(|(wire, snapshot)| {
-                    let spec = SurfaceSpec::from_snapshot(snapshot);
-                    wire.window_id == snapshot.id.value()
-                        && wire.geometry.window == spec.geometry.window
-                        && wire.geometry.client == spec.geometry.client
-                        && wire.enabled == snapshot.enabled
-                        && wire.foreground == snapshot.foreground
+        let allow_translation = *allow_translation;
+        let rect_size = |r: [i32; 4]| (r[2].saturating_sub(r[0]), r[3].saturating_sub(r[1]));
+        let (valid, bound_snapshots) = if allow_translation {
+            let members = self.visible();
+            let mut live_snapshots = Vec::with_capacity(members.len());
+            let mut ok = members.len() == snapshots.len()
+                && *window_id == self.root.id().value()
+                && wire_surfaces.len() == snapshots.len()
+                && specs.iter().any(|s| {
+                    s.window_id == self.root.id().value() && s.matches_native_layout(&root)
                 })
-            && specs
-                .iter()
-                .any(|s| s.window_id == self.root.id().value() && s.matches_native(&root))
-            && wire_geometry.window == SurfaceSpec::from_snapshot(&root).geometry.window
-            && wire_geometry.client == SurfaceSpec::from_snapshot(&root).geometry.client;
+                && rect_size(wire_geometry.window)
+                    == rect_size(SurfaceSpec::from_snapshot(&root).geometry.window)
+                && rect_size(wire_geometry.client)
+                    == rect_size(SurfaceSpec::from_snapshot(&root).geometry.client);
+            if ok {
+                for ((snapshot, member), wire) in
+                    snapshots.iter().zip(members).zip(wire_surfaces.iter())
+                {
+                    let live = member.target.snapshot()?;
+                    let live_spec = SurfaceSpec::from_snapshot(&live);
+                    if snapshot.id != member.target.id()
+                        || snapshot.owner != live.owner
+                        || snapshot.visible != live.visible
+                        || snapshot.enabled != live.enabled
+                        || snapshot.minimized != live.minimized
+                        || snapshot.maximized != live.maximized
+                        || !snapshot.layout_matches(&live)
+                        || wire.window_id != snapshot.id.value()
+                        || rect_size(wire.geometry.window) != rect_size(live_spec.geometry.window)
+                        || rect_size(wire.geometry.client) != rect_size(live_spec.geometry.client)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    live_snapshots.push(live);
+                }
+            }
+            (ok, live_snapshots)
+        } else {
+            let ok = self.mapping_state(&snapshots)? == MappingState::Current
+                && *window_id == self.root.id().value()
+                && wire_surfaces.len() == snapshots.len()
+                && wire_surfaces
+                    .iter()
+                    .zip(&snapshots)
+                    .all(|(wire, snapshot)| {
+                        let spec = SurfaceSpec::from_snapshot(snapshot);
+                        wire.window_id == snapshot.id.value()
+                            && wire.geometry.window == spec.geometry.window
+                            && wire.geometry.client == spec.geometry.client
+                            && wire.enabled == snapshot.enabled
+                            && wire.foreground == snapshot.foreground
+                    })
+                && specs
+                    .iter()
+                    .any(|s| s.window_id == self.root.id().value() && s.matches_native(&root))
+                && wire_geometry.window == SurfaceSpec::from_snapshot(&root).geometry.window
+                && wire_geometry.client == SurfaceSpec::from_snapshot(&root).geometry.client;
+            (ok, snapshots)
+        };
         if !valid {
             return Ok(None);
         }
+        let snapshots = bound_snapshots;
         let origin = wire_geometry.capture_origin;
         let mapping_id = self.next_mapping;
         self.next_mapping = self

@@ -324,12 +324,14 @@ impl Runtime {
                 window_id,
             },
         )?;
-        let stream = match WindowStream::new(
+        let selected = self.state.snapshot().selected_attachment == Some(identity.id);
+        let stream = match WindowStream::new_with_translation(
             identity.clone(),
             &target,
             &members,
             worker.clone(),
             self.diagnostics,
+            !selected,
         ) {
             Ok(stream) => stream,
             Err(error) => {
@@ -341,7 +343,6 @@ impl Runtime {
             self.state.detach(connection, identity.id)?;
             return Err(error);
         }
-        let selected = self.state.snapshot().selected_attachment == Some(identity.id);
         let view = Passive {
             identity: identity.clone(),
             target,
@@ -357,10 +358,16 @@ impl Runtime {
             self.worker_error = None;
             self.active =
                 Some(view.activate(input.expect("first view prepared the only input controller")));
+            self.advance_input_scene("window attachment committed");
         } else {
             self.parallel.parked.insert(identity.id, view);
+            // A passive parallel view owns no input controller. Keep an active
+            // drag on the selected view alive (for example, attaching a newly
+            // torn-off sibling window while the user is still dragging it).
+            if !self.has_active_or_pending_drag() {
+                self.advance_input_scene("window attachment committed");
+            }
         }
-        self.advance_input_scene("window attachment committed");
         self.control_event(
             connection,
             ServerEvent::Attached {
@@ -486,6 +493,9 @@ impl Runtime {
             .remove(&attachment)
             .expect("view checked")
             .activate(input);
+        if let ViewResources::Window(window) = &mut next.view {
+            let _ = window.stream.set_allow_translation(false);
+        }
         // A fresh frame plus the caller's new KeyboardReset/BeginClick is still
         // required; selection never synthesizes an epoch or native activation.
         next.view.request_keyframe();
@@ -603,5 +613,50 @@ impl Runtime {
 
     pub(super) fn forget_view_input(&mut self, attachment: u64) {
         self.parallel.sequences.remove(&attachment);
+    }
+
+    /// Publish live position updates for parked passive views while a sibling
+    /// drag/move handoff is active, even when continuous motion keeps full
+    /// desktop catalog discovery retrying.
+    pub(in crate::runtime) fn publish_live_parked_positions(&mut self) {
+        if self.parallel.parked.is_empty() {
+            return;
+        }
+        let mut updates = Vec::new();
+        let mut closed = Vec::new();
+        for (&id, view) in &self.parallel.parked {
+            match view.target.snapshot() {
+                Ok(snapshot) => {
+                    if snapshot.client != view.previous.client
+                        || snapshot.window != view.previous.window
+                        || snapshot.visible != view.previous.visible
+                    {
+                        if let Ok(window) = self.info(&view.target, &snapshot) {
+                            updates.push((id, snapshot, window));
+                        }
+                    }
+                }
+                Err(
+                    anyremote_windows_control::Error::Closed
+                    | anyremote_windows_control::Error::StaleTarget,
+                ) => {
+                    closed.push(id);
+                }
+                Err(_) => {}
+            }
+        }
+        for (id, snapshot, window) in updates {
+            if let Some(view) = self.parallel.parked.get_mut(&id) {
+                view.previous = snapshot;
+            }
+            self.announced.insert(window.window_id, window.clone());
+            self.broadcast(ServerEvent::WindowChanged {
+                window,
+                root_translation: None,
+            });
+        }
+        for attachment in closed {
+            self.retire_view_unsolicited(attachment, RetirementReason::SourceClosed);
+        }
     }
 }

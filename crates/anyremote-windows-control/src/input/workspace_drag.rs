@@ -139,7 +139,11 @@ impl DragWorkspace {
             {
                 return Err(Error::StaleInput);
             }
-            let current = owner.pointer_geometry(source)?;
+            let current = match owner.pointer_geometry(source) {
+                Ok(current) => current,
+                Err(Error::StateChanged) => return Ok(false),
+                Err(error) => return Err(error),
+            };
             let captures = || {
                 Ok::<_, Error>([
                     gui_info(current.thread_id)?.hwndCapture,
@@ -218,7 +222,7 @@ impl DragWorkspace {
                 return Ok(false);
             }
             if owner.held_drag_cursor()? != cursor {
-                return Err(Error::StateChanged);
+                return Ok(false);
             }
             landing.validate()?;
             self.landing.replace(Some(landing));

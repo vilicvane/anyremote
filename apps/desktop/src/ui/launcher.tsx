@@ -513,9 +513,11 @@ export function Launcher({
     setTargetId(entry.id);
   }
 
-  function selectResult(id: string) {
-    if (selected?.id !== id) interaction.current++;
-    setSelectedId(id);
+  function selectResult(id: string, cancelPending = true) {
+    if (selected?.id !== id) {
+      if (cancelPending) interaction.current++;
+      setSelectedId(id);
+    }
   }
 
   function navigateRemotePage(page: typeof remotePage) {
@@ -842,7 +844,7 @@ export function Launcher({
         aria-disabled={pending.has(entry.id)}
         onFocus={() => selectResult(entry.id)}
         onPointerMove={(event) =>
-          pointerSelect(event, () => selectResult(entry.id))
+          pointerSelect(event, () => selectResult(entry.id, false))
         }
         onContextMenu={(event) => {
           event.preventDefault();

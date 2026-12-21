@@ -1470,7 +1470,10 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
-        self.advance_input_scene("attachment retired");
+        let is_parked = self.parallel.parked.contains_key(&attachment);
+        if !is_parked || !self.has_active_or_pending_drag() {
+            self.advance_input_scene("attachment retired");
+        }
         self.cancel_held_moves(Some(connection), Some(attachment), "attachment retired");
         self.retire_view_selection(connection, attachment);
         self.forget_view_input(attachment);
@@ -1700,23 +1703,37 @@ impl Runtime {
                         "display observation is unavailable"
                     );
                 } else {
-                    self.observe();
-                    if matches!(&request.command, InputCommand::Keyboard { events, .. }
-                        if events.iter().all(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })))
-                    {
-                        if let Err(error) =
-                            self.finish_key_observation(connection, request.id.get())
+                    // During an active same-thread sibling move/capture handoff,
+                    // every injected mouse move moves the sibling window and
+                    // advances the desktop WinEvent revision. The sibling move
+                    // path validates live Win32 state directly before SendInput
+                    // without reading the cached catalog, so skip the per-move
+                    // catalog barrier and let the actor loop publish WindowChanged
+                    // asynchronously without stalling or expiring held moves.
+                    let active_sibling_move =
+                        matches!(request.command, InputCommand::PointerMove { .. })
+                            && self.catalog_fault.is_none()
+                            && self.sibling_move_capture();
+                    if !active_sibling_move {
+                        self.observe();
+                        if matches!(&request.command, InputCommand::Keyboard { events, .. }
+                            if events.iter().all(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })))
                         {
-                            if self.window_revision_advanced() {
-                                rejection_code = ErrorCode::Busy;
+                            if let Err(error) =
+                                self.finish_key_observation(connection, request.id.get())
+                            {
+                                if self.window_revision_advanced() {
+                                    rejection_code = ErrorCode::Busy;
+                                }
+                                return Err(error.context(
+                                    "keyboard batch not submitted during window observation",
+                                ));
                             }
-                            return Err(error.context(
-                                "keyboard batch not submitted during window observation",
-                            ));
+                        } else {
+                            self.check_observed().map_err(|error| {
+                                self.held_observation_error(held.as_ref(), error)
+                            })?;
                         }
-                    } else {
-                        self.check_observed()
-                            .map_err(|error| self.held_observation_error(held.as_ref(), error))?;
                     }
                     if let Some(active) = &self.active
                         && let ViewResources::Window(view) = &active.view
@@ -2403,9 +2420,21 @@ impl Runtime {
                 )
             ) {
                 let now = Instant::now();
+                let sibling_active = !published
+                    && matches!(
+                        error.downcast_ref::<anyremote_windows_control::Error>(),
+                        Some(anyremote_windows_control::Error::StateChanged)
+                    )
+                    && self.sibling_move_capture();
                 let recovery = self
                     .observation_recovery
                     .get_or_insert_with(|| ObservationRecovery::new(now));
+                if sibling_active && !recovery.cleanup_started {
+                    // A live dragged sibling window legitimately moves across
+                    // screens for multiple seconds; keep retrying discovery
+                    // without escalating continuous motion into a session fault.
+                    recovery.started = now;
+                }
                 if recovery.retry(now) {
                     let may_preserve = !recovery.cleanup_started
                         && !published

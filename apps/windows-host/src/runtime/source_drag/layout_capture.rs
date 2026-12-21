@@ -216,6 +216,8 @@ impl Runtime {
             })
         };
         let destination = sample.over.map(|p| p.attachment);
+        let returned_from_sibling =
+            destination == Some(req.attachment) && press.delivery.is_sibling();
         if let Some(workspace) = &layout.workspace
             && (destination != Some(req.attachment)
                 || press.delivery.outside(req.attachment)
@@ -225,6 +227,15 @@ impl Runtime {
             return self.workspace_control_input(connection, req, &current);
         }
         if destination == Some(req.attachment) {
+            if returned_from_sibling {
+                // The dragged sibling window was re-docked back into the source
+                // root, restoring source foreground. Hand control cleanly back
+                // to the source route for subsequent motion or release.
+                let state = &mut self.hit_tests.drag;
+                state.shield.hide();
+                state.active.as_mut().unwrap().delivery.return_to_source();
+                return Ok(false);
+            }
             let (_, point) = self
                 .layout_pixel(connection, req.attachment, layout.generation, sample.over)
                 .map_err(deferred::prewrite_error)?
@@ -405,13 +416,15 @@ impl Runtime {
                     .record_workspace(req.attachment, motion, Instant::now());
                 return Ok(true);
             }
-        } else if press.delivery.workspace_motion().is_some() {
-            if let Err(error) =
-                press
-                    .delivery
-                    .check_workspace_release(req, down, &motion, Instant::now(), || {
-                        source_owns_capture(current)
-                    })
+        } else if press.delivery.workspace_motion().is_some() || press.delivery.is_sibling() {
+            if press.delivery.workspace_motion().is_some()
+                && let Err(error) = press.delivery.check_workspace_release(
+                    req,
+                    down,
+                    &motion,
+                    Instant::now(),
+                    || source_owns_capture(current),
+                )
             {
                 if !super::deferred::is_deferred(&error) {
                     shield.hide();
@@ -508,6 +521,7 @@ impl Runtime {
                 }
             };
             press.delivery.record_sibling(delivered);
+            self.publish_live_parked_positions();
             return Ok(true);
         }
 

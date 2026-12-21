@@ -98,9 +98,15 @@ struct Configured {
 }
 impl Configured {
     fn members(&mut self, tracker: &WindowTracker) -> Result<Vec<Member>> {
-        let SceneSource::WindowFamily { surfaces, .. } = &self.spec.source else {
+        let SceneSource::WindowFamily {
+            surfaces,
+            allow_translation,
+            ..
+        } = &self.spec.source
+        else {
             anyhow::bail!("monitor scene has no window members")
         };
+        let allow_translation = *allow_translation;
         let ViewTarget::Window { app_id, window_id } = self.spec.identity.target else {
             anyhow::bail!("window scene target differs")
         };
@@ -130,7 +136,12 @@ impl Configured {
                     }
                 };
                 let snapshot = target.snapshot()?;
-                if !spec.matches_native(&snapshot) {
+                let matched = if allow_translation {
+                    spec.matches_native_layout(&snapshot)
+                } else {
+                    spec.matches_native(&snapshot)
+                };
+                if !matched {
                     return Err(anyremote_windows_control::Error::StateChanged.into());
                 }
                 Ok(Member {
@@ -275,9 +286,14 @@ impl Worker {
         let configured = self.configured.as_mut().context("missing scene")?;
         let device = self.device.as_ref().expect("initialized above").clone();
         match configured.spec.source.clone() {
-            SceneSource::WindowFamily { drag_visual, .. } => {
+            SceneSource::WindowFamily {
+                drag_visual,
+                allow_translation,
+                ..
+            } => {
                 let members = configured.members(&self.tracker)?;
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
+                    stream.set_allow_translation(allow_translation);
                     stream.observe(configured.spec.revision, &members)?;
                 } else {
                     let ViewTarget::Window { app_id, window_id } = configured.spec.identity.target
@@ -298,6 +314,7 @@ impl Worker {
                         device.clone(),
                         (self.thread, WAKE),
                         self.diagnostics,
+                        allow_translation,
                     )?));
                 }
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {

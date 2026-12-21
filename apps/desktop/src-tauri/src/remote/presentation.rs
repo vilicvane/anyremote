@@ -312,8 +312,18 @@ impl Observation {
                 open.target.label()
             )));
         }
-        self.ready(open.target, attachment)
-            .map(|generation| Ok((attachment, generation)))
+        match open.target {
+            Target::Window(_) => self.frames.get(&attachment).and_then(|frame| {
+                (frame.target == open.target
+                    && !matches!(frame.state, WindowPresentation::Failed(_)))
+                .then_some(frame.last_ready_generation)
+                .flatten()
+                .map(|generation| Ok((attachment, generation)))
+            }),
+            Target::Display(_) => self
+                .ready(open.target, attachment)
+                .map(|generation| Ok((attachment, generation))),
+        }
     }
 }
 

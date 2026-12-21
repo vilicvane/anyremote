@@ -114,6 +114,9 @@ impl Viewer {
     }
 
     fn hidden_from_layout(&self) -> bool {
+        if self.state.drag_passthrough.get() {
+            return true;
+        }
         let mut cloaked = 0u32;
         // SAFETY: DWM writes exactly one DWORD for this attribute. User32 can
         // report a visible root even when the shell cloaks its virtual desktop.

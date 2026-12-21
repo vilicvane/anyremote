@@ -7,9 +7,16 @@ use anyremote_session::{
     media::{VideoHeader, ViewMapping},
 };
 use windows::Win32::{
-    Foundation::{HWND, POINT, WPARAM},
-    Graphics::Gdi::{ClientToScreen, ScreenToClient},
-    UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
+    Foundation::{HWND, POINT, RECT, WPARAM},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Gdi::{ClientToScreen, ScreenToClient},
+    },
+    UI::WindowsAndMessaging::{
+        GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        WindowFromPoint,
+    },
 };
 
 #[derive(Clone, Copy, Default)]
@@ -33,8 +40,73 @@ fn image_point(crop: Crop, local: [i32; 2], size: [u32; 2]) -> Option<[i32; 2]> 
         .or_else(|| popup::image_point(local, crop, size))
 }
 
+fn is_passthrough_window(hwnd: HWND) -> bool {
+    state::registered(hwnd).is_some_and(|owner| owner.drag_passthrough.get())
+}
+
+fn resolve_non_passthrough_hit(screen: POINT, hit: HWND) -> HWND {
+    if hit.0.is_null() || !is_passthrough_window(hit) {
+        return hit;
+    }
+    // A newly born sibling window gliding visibly above the drag source marks
+    // itself drag_passthrough so it never obscures real landing surfaces
+    // underneath (such as the source tab strip or another mapped window).
+    // SAFETY: read-only z-order walk on this desktop starting below hit's root.
+    unsafe {
+        let mut cursor = GetAncestor(hit, GA_ROOT);
+        for _ in 0..4096 {
+            let Ok(next) = GetWindow(cursor, GW_HWNDNEXT) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            cursor = next;
+            if !IsWindowVisible(cursor).as_bool() || IsIconic(cursor).as_bool() {
+                continue;
+            }
+            let ex_style = GetWindowLongPtrW(cursor, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TRANSPARENT.0) != 0 && (ex_style & WS_EX_LAYERED.0) != 0 {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                cursor,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(cursor, &mut rect).is_err() {
+                continue;
+            }
+            if screen.x < rect.left
+                || screen.x >= rect.right
+                || screen.y < rect.top
+                || screen.y >= rect.bottom
+            {
+                continue;
+            }
+            if is_passthrough_window(cursor) {
+                continue;
+            }
+            return cursor;
+        }
+    }
+    HWND::default()
+}
+
 fn landing(screen: POINT, hit: HWND) -> Option<MappedPointerPoint> {
+    let hit = resolve_non_passthrough_hit(screen, hit);
     let owner = state::registered(hit)?;
+    if owner.drag_passthrough.get() {
+        return None;
+    }
     let primary = owner.primary.get();
     // A native caption or resize hit can name the root while the same pixel is
     // inside the presented source. The image bounds below still apply.

@@ -168,7 +168,7 @@ impl Surface {
             .is_none_or(|bound| bound.snapshot.layout_revision != self.last_layout_revision);
         (missing_current_layout && self.restarts < MAX_INITIAL_BIND_RESTARTS).then_some(32)
     }
-    fn observe(&mut self, snapshot: &WindowSnapshot) -> bool {
+    fn observe(&mut self, snapshot: &WindowSnapshot, allow_translation: bool) -> bool {
         let Some(raw) = &mut self.binding.bound else {
             return false;
         };
@@ -178,7 +178,12 @@ impl Surface {
         let Ok(origin) = native::capture_origin(snapshot, raw.image.size()) else {
             return false;
         };
-        let changed = !same_input(&raw.snapshot, snapshot) || raw.origin != origin;
+        let same = if allow_translation {
+            same_layout_state(&raw.snapshot, snapshot)
+        } else {
+            same_input(&raw.snapshot, snapshot)
+        };
+        let changed = !same || raw.origin != origin;
         raw.snapshot = snapshot.clone();
         raw.origin = origin;
         changed
@@ -214,6 +219,7 @@ pub(crate) struct MediaStream {
     order: Vec<u64>,
     delivery: MediaDelivery<Scene>,
     diagnostics: bool,
+    allow_translation: bool,
     device: Arc<Device>,
     compositor: Compositor,
     drag_visual: Option<drag_visual::DragVisual>,
@@ -238,6 +244,7 @@ impl MediaStream {
         device: Arc<Device>,
         wake: (u32, u32),
         diagnostics: bool,
+        allow_translation: bool,
     ) -> Result<Self> {
         let mut stream = Self {
             identity: identity.clone(),
@@ -247,6 +254,7 @@ impl MediaStream {
             order: Vec::new(),
             delivery: MediaDelivery::new(identity.id)?,
             diagnostics,
+            allow_translation,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
             device,
@@ -255,6 +263,13 @@ impl MediaStream {
         };
         stream.observe(revision, members)?;
         Ok(stream)
+    }
+
+    pub fn set_allow_translation(&mut self, allow: bool) {
+        if self.allow_translation != allow {
+            self.allow_translation = allow;
+            self.delivery.dirty(true);
+        }
     }
     pub fn trace(&self, stage: &str) {
         if self.diagnostics {
@@ -289,7 +304,8 @@ impl MediaStream {
                     surface.last_layout_revision = member.snapshot.layout_revision;
                     surface.restarts = 0;
                 }
-                self.delivery.dirty(surface.observe(&member.snapshot));
+                self.delivery
+                    .dirty(surface.observe(&member.snapshot, self.allow_translation));
             } else {
                 let wake = (self.thread, self.wake);
                 let capture =
@@ -355,7 +371,12 @@ impl MediaStream {
     }
 
     fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> Result<bool> {
-        current(&self.surfaces, &self.order, snapshots)
+        current(
+            &self.surfaces,
+            &self.order,
+            snapshots,
+            self.allow_translation,
+        )
     }
     pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
         if let Some(visual) = &mut self.drag_visual {
@@ -367,7 +388,7 @@ impl MediaStream {
         if !self.delivery.ready() || self.order.is_empty() {
             return Ok(());
         }
-        let Some(surfaces) = self
+        let Some(mut surfaces) = self
             .order
             .iter()
             .map(|id| self.surfaces[id].binding.bound.clone())
@@ -375,6 +396,18 @@ impl MediaStream {
         else {
             return Ok(());
         };
+        if self.allow_translation {
+            for bound in &mut surfaces {
+                if let Some(surface) = self.surfaces.get(&bound.snapshot.id.value())
+                    && let Ok(live) = surface.target.snapshot()
+                    && same_layout_state(&bound.snapshot, &live)
+                    && let Ok(origin) = native::capture_origin(&live, bound.image.size())
+                {
+                    bound.snapshot = live;
+                    bound.origin = origin;
+                }
+            }
+        }
         let mut scene = Scene {
             revision: self.revision,
             surfaces,
@@ -424,6 +457,7 @@ impl MediaStream {
         let surfaces = &self.surfaces;
         let order = &self.order;
         let visual = &self.drag_visual;
+        let allow_translation = self.allow_translation;
         self.delivery.complete(completion, self.revision, |scene| {
             if let Some((spec, origin, size)) = scene.feedback
                 && !visual
@@ -432,7 +466,12 @@ impl MediaStream {
             {
                 return Ok(false);
             }
-            current(surfaces, order, scene.surfaces.iter().map(|s| &s.snapshot))
+            current(
+                surfaces,
+                order,
+                scene.surfaces.iter().map(|s| &s.snapshot),
+                allow_translation,
+            )
         })
     }
 }
@@ -440,6 +479,7 @@ fn current<'a>(
     surfaces: &HashMap<u64, Surface>,
     order: &[u64],
     snapshots: impl Iterator<Item = &'a WindowSnapshot>,
+    allow_translation: bool,
 ) -> Result<bool> {
     let snapshots: Vec<_> = snapshots.collect();
     if snapshots
@@ -453,11 +493,24 @@ fn current<'a>(
         let Some(current) = surfaces.get(&snapshot.id.value()) else {
             return Ok(false);
         };
-        if !same_input(snapshot, &current.target.snapshot()?) {
+        let live = current.target.snapshot()?;
+        let matches = if allow_translation {
+            same_layout_state(snapshot, &live)
+        } else {
+            same_input(snapshot, &live)
+        };
+        if !matches {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn same_layout_state(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
+    a.layout_matches(b)
+        && a.visible == b.visible
+        && a.enabled == b.enabled
+        && a.minimized == b.minimized
 }
 
 fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {

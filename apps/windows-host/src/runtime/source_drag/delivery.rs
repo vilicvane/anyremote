@@ -64,6 +64,10 @@ impl DeliveryLedger {
         }
     }
 
+    pub(super) fn is_sibling(&self) -> bool {
+        matches!(self.last, Some(Delivery::Sibling(_)))
+    }
+
     pub(super) fn last_submitted_point(&self) -> Option<ScreenPoint> {
         match &self.last {
             Some(Delivery::Source(submitted)) => Some(submitted.point),
@@ -413,11 +417,13 @@ mod tests {
 
         let sibling_pt = ScreenPoint { x: 640, y: 360 };
         ledger.record_sibling(sibling_pt);
+        assert!(ledger.is_sibling());
         assert_eq!(ledger.last_submitted_point(), Some(sibling_pt));
         assert!(ledger.outside(1));
         assert_eq!(ledger.destination_dispatch, None);
 
         ledger.clear();
+        assert!(!ledger.is_sibling());
         assert_eq!(ledger.last_submitted_point(), None);
     }
 }

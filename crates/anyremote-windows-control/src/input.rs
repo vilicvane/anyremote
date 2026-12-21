@@ -899,6 +899,20 @@ impl InputController {
             return Ok(None);
         }
 
+        // If this same-thread visible sibling top-level window is foreground and
+        // holds live mouse capture (either directly or via one of its child
+        // windows, e.g. dragging a tab across another window's tab strip or in
+        // a custom non-SC_MOVE drag loop), treat the handoff as Active immediately.
+        if foreground == candidate
+            && !source_gui.hwndCapture.0.is_null()
+            && source_gui.hwndCapture == fg_gui.hwndCapture
+            && (source_gui.hwndCapture == candidate
+                // SAFETY: read-only parent/child HWND relationship query.
+                || unsafe { IsChild(candidate, source_gui.hwndCapture).as_bool() })
+        {
+            return Ok(Some(SiblingMoveHandoff::Active(candidate)));
+        }
+
         Ok(Some(SiblingMoveHandoff::Pending(candidate)))
     }
 

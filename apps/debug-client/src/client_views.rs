@@ -25,6 +25,7 @@ pub(super) struct ViewSlot {
     pub reopening_background: bool,
     pub related_foreground_once: bool,
     pub related_born_foreground: bool,
+    pub related_dragging: bool,
     pub modes: window_mode::Modes,
 }
 
@@ -159,6 +160,7 @@ impl Views {
             reopening_background: false,
             related_foreground_once: false,
             related_born_foreground: false,
+            related_dragging: false,
             modes: Default::default(),
         })
     }
@@ -517,15 +519,51 @@ impl Client {
         false
     }
 
-    fn follow_foreground(&mut self) {
-        // A target may take foreground while handling a native drag. Local
-        // focus must remain with the capture owner until its physical UP.
-        if self.views.drop_focus.is_some()
+    pub(super) fn is_pointer_drag_active(&self) -> bool {
+        self.views.drop_focus.is_some()
             || self.pointer_route.holds_pointer_focus()
             || self.released_input.is_some()
             || self.core.input.has_pressed_buttons()
-            || self.core.view_transition()
-        {
+    }
+
+    fn finish_related_drags(&mut self) {
+        if self.is_pointer_drag_active() {
+            return;
+        }
+        let mut finished = false;
+        for (id, view) in &mut self.views.parked {
+            if !view.related_dragging {
+                continue;
+            }
+            if let Some(attachment) = self.core.retained.get(id)
+                && let Some(window) = self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|w| Some(w.window_id) == attachment.target.window_id())
+                && let Some(rect) = self
+                    .views
+                    .related
+                    .project_client_rect(window.window_id, window.geometry.client)
+            {
+                view.viewer.reposition_related_client(rect, false);
+            }
+            view.related_dragging = false;
+            view.viewer.set_drag_passthrough(false);
+            finished = true;
+        }
+        if finished {
+            if let Some(local) = self.focused_mapping() {
+                self.views.follow.settled = Some(local);
+            }
+            self.views.follow.changed = true;
+        }
+    }
+
+    fn follow_foreground(&mut self) {
+        // A target may take foreground while handling a native drag. Local
+        // focus must remain with the capture owner until its physical UP.
+        if self.is_pointer_drag_active() || self.core.view_transition() {
             return;
         }
         let local = self.focused_mapping();
@@ -636,6 +674,14 @@ impl Client {
                     .find(|window| Some(window.window_id) == attachment.target.window_id())
                 {
                     view.viewer.sync_source_frame(window)?;
+                    if view.related_dragging
+                        && let Some(rect) = self
+                            .views
+                            .related
+                            .project_client_rect(window.window_id, window.geometry.client)
+                    {
+                        view.viewer.reposition_related_client(rect, false);
+                    }
                     if self.core.window_mode_control {
                         view.modes.observe(window.mode, Some(attachment.id) == next);
                     }
@@ -694,6 +740,10 @@ impl Client {
             view.reopening_background = reopening && Some(attachment.id) != next;
             view.related_foreground_once = related_opening;
             view.related_born_foreground = related_born_fg;
+            if related_opening && Some(attachment.id) != next && self.is_pointer_drag_active() {
+                view.related_dragging = true;
+                view.viewer.set_drag_passthrough(true);
+            }
             if Some(attachment.id) != next
                 && let Some(window) = self
                     .core
@@ -737,7 +787,7 @@ impl Client {
 
         self.cancel_pointer_gesture();
         crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
-        let next_view = match next {
+        let mut next_view = match next {
             Some(id) => self
                 .views
                 .parked
@@ -745,6 +795,8 @@ impl Client {
                 .context("selected view is missing")?,
             None => self.views.idle.take().context("idle viewer is missing")?,
         };
+        next_view.related_dragging = false;
+        next_view.viewer.set_drag_passthrough(false);
         let previous = std::mem::replace(&mut self.view, next_view);
         match previous.attachment {
             Some(id) if allowed && self.core.retained.contains_key(&id) => {
@@ -1016,6 +1068,7 @@ impl Client {
 
     pub(super) fn flush_view_requests(&mut self) -> Result<()> {
         self.finish_drop_focus()?;
+        self.finish_related_drags();
         self.follow_foreground();
         if !self.core.remote_allowed() {
             self.forget_selection_presses();
@@ -1083,15 +1136,13 @@ impl Client {
     }
 
     pub(super) fn tick_parked(&mut self) -> Result<bool> {
+        self.finish_related_drags();
         let local_viewer_foreground = self.view.viewer.is_foreground()
             || self.views.parked.values().any(|v| v.viewer.is_foreground());
         let selected_hwnd = self.view.viewer.hwnd();
         let foreground_root = crate::window_catalog::foreground_root(&self.core.windows);
-        let drag_active = self.views.drop_focus.is_some()
-            || self.pointer_route.holds_pointer_focus()
-            || self.released_input.is_some()
-            || self.core.input.has_pressed_buttons()
-            || self.core.view_transition();
+        let drag_active = self.is_pointer_drag_active();
+        let defer_focus = drag_active || self.core.view_transition();
         let mut defer_foreground_follow = false;
         let mut ready = false;
         for (id, view) in &mut self.views.parked {
@@ -1117,10 +1168,33 @@ impl Client {
                 && self.core.accepts_view_frame(header)
             {
                 view.viewer.surface_presented();
+                let live_rect = match &header.mapping {
+                    anyremote_session::media::ViewMapping::Window {
+                        window_id,
+                        geometry,
+                        ..
+                    } => self
+                        .views
+                        .related
+                        .project_client_rect(*window_id, geometry.client),
+                    _ => None,
+                };
                 let recovered =
                     std::mem::take(&mut view.background_once) && view.picture.unrestricted();
                 let requested = view.picture.presented(header);
-                if (recovered || requested) && self.defer_window_focus {
+                if view.related_dragging && drag_active {
+                    if recovered || requested {
+                        let _ = std::mem::take(&mut view.related_born_foreground);
+                        let _ = std::mem::take(&mut view.related_foreground_once);
+                        let _ = std::mem::take(&mut view.reopening_background);
+                        // Show the live torn-off sibling visibly above the drag source
+                        // at its current position without stealing focus or capture.
+                        view.viewer.show_above_noactivate(live_rect);
+                        defer_foreground_follow = true;
+                    } else if let Some(rect) = live_rect {
+                        view.viewer.reposition_related_client(rect, false);
+                    }
+                } else if (recovered || requested) && self.defer_window_focus {
                     let born_fg = std::mem::take(&mut view.related_born_foreground);
                     let focus_related = std::mem::take(&mut view.related_foreground_once)
                         && (born_fg
@@ -1131,7 +1205,7 @@ impl Client {
                         && (local_viewer_foreground
                             || crate::uac_view::take_recent_uac_foreground_handoff());
                     let below_selected = std::mem::take(&mut view.reopening_background);
-                    if focus_related && !drag_active {
+                    if focus_related && !defer_focus {
                         view.viewer.show_mapping();
                     } else if focus_related {
                         // Never steal local capture from an active pointer drag

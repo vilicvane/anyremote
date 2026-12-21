@@ -248,6 +248,7 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
         revision: 5,
         capture_epoch: 2,
         source: SceneSource::WindowFamily {
+            allow_translation: false,
             drag_visual: Some(super::DragVisualSpec {
                 detached: None,
                 press: 15,

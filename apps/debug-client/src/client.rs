@@ -2330,6 +2330,7 @@ fn run_viewer(
             reopening_background: false,
             related_foreground_once: false,
             related_born_foreground: false,
+            related_dragging: false,
             modes: Default::default(),
         },
         views,
@@ -2541,18 +2542,27 @@ impl ViewerPump {
                 .views
                 .resume
                 .advance(&mut client.core, viewport_pending)?;
-            if !viewport_pending
+            let drag_active = client.is_pointer_drag_active();
+            let related_blocked = if drag_active {
+                client.viewport.has_pending_work()
+                    || !matches!(
+                        client.pointer_route,
+                        PointerRoute::Mapped(_) | PointerRoute::Source(_) | PointerRoute::Direct
+                    )
+            } else {
+                viewport_pending
+            };
+            if !related_blocked
                 && !client.views.resume.has_pending()
                 && client.views.close_requests.is_empty()
                 && client.views.deferred_api_view.is_none()
-                && matches!(client.pointer_route, PointerRoute::Direct)
                 && client.released_input.is_none()
-                && !client.core.input.has_pressed_buttons()
             {
-                client
-                    .views
-                    .related
-                    .advance(&mut client.core, Instant::now())?;
+                client.views.related.advance_with_drag(
+                    &mut client.core,
+                    drag_active,
+                    Instant::now(),
+                )?;
             }
         }
         client.core.timeout(Instant::now())?;

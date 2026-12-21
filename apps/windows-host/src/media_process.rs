@@ -1128,6 +1128,7 @@ pub(crate) mod tests {
             source: crate::media_ipc::SceneSource::WindowFamily {
                 surfaces: Vec::new(),
                 drag_visual: None,
+                allow_translation: false,
             },
         }
     }

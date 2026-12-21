@@ -59,6 +59,42 @@ impl SurfaceSpec {
             && self.minimized == other.minimized
             && self.foreground == other.foreground
     }
+
+    /// Passive views may translate continuously across the desktop (for example,
+    /// a live torn-off tab window being dragged). Match identity, dimensions,
+    /// client-to-window inset, DPI, and visibility without rejecting pure `(x, y)`
+    /// movement or foreground transitions.
+    pub fn matches_native_layout(&self, snapshot: &WindowSnapshot) -> bool {
+        let other = Self::from_snapshot(snapshot);
+        self.same_native_layout(&other)
+    }
+
+    pub fn same_layout_as(&self, other: &Self) -> bool {
+        self.window_id == other.window_id && self.same_native_layout(other)
+    }
+
+    fn same_native_layout(&self, other: &Self) -> bool {
+        let rect_size = |r: [i32; 4]| (r[2].saturating_sub(r[0]), r[3].saturating_sub(r[1]));
+        let client_inset = |w: [i32; 4], c: [i32; 4]| {
+            (
+                c[0].saturating_sub(w[0]),
+                c[1].saturating_sub(w[1]),
+                w[2].saturating_sub(c[2]),
+                w[3].saturating_sub(c[3]),
+            )
+        };
+        self.hwnd == other.hwnd
+            && self.pid == other.pid
+            && self.thread_id == other.thread_id
+            && rect_size(self.geometry.window) == rect_size(other.geometry.window)
+            && rect_size(self.geometry.client) == rect_size(other.geometry.client)
+            && client_inset(self.geometry.window, self.geometry.client)
+                == client_inset(other.geometry.window, other.geometry.client)
+            && self.dpi == other.dpi
+            && self.visible == other.visible
+            && self.enabled == other.enabled
+            && self.minimized == other.minimized
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +113,8 @@ pub(crate) enum SceneSource {
     WindowFamily {
         surfaces: Vec<SurfaceSpec>,
         drag_visual: Option<DragVisualSpec>,
+        #[serde(default)]
+        allow_translation: bool,
     },
     Monitor {
         spec: MonitorSpec,

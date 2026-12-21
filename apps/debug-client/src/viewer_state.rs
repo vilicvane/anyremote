@@ -47,6 +47,7 @@ pub(crate) struct NativeState {
     pub(super) remote_cursor: RefCell<RemoteCursor>,
     pub(super) iconic_thumbnail: Cell<bool>,
     pub(super) thumbnail_clip: Cell<Option<[i32; 4]>>,
+    pub(super) drag_passthrough: Cell<bool>,
     pub ime: native_ime::SurfaceState,
 }
 

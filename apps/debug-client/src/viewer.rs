@@ -1592,6 +1592,91 @@ impl Viewer {
         Ok((viewer, saved.is_some()))
     }
 
+    pub(crate) fn set_drag_passthrough(&self, enabled: bool) {
+        if self.state.drag_passthrough.replace(enabled) != enabled {
+            layout::changed();
+        }
+    }
+
+    pub(crate) fn reposition_related_client(&self, client: [i32; 4], raise_above: bool) {
+        let _scope = self.state.enter();
+        // SAFETY: repositions only this thread's own passive viewer HWND without activating it.
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() || IsZoomed(self.hwnd).as_bool() {
+                return;
+            }
+            let dpi = GetDpiForWindow(self.hwnd).max(1);
+            let mut frame = RECT::default();
+            if frame::outer_rect(self.hwnd, &mut frame, dpi).is_err() {
+                return;
+            }
+            let outer_x = client[0].saturating_add(frame.left);
+            let outer_y = client[1].saturating_add(frame.top);
+            let client_w = client[2].saturating_sub(client[0]);
+            let client_h = client[3].saturating_sub(client[1]);
+            let mut flags = SWP_NOACTIVATE;
+            let insert_after = if raise_above {
+                Some(HWND_TOP)
+            } else {
+                flags |= SWP_NOZORDER;
+                None
+            };
+            let (outer_w, outer_h) = if client_w > 0 && client_h > 0 {
+                let extra_w = frame.right - frame.left;
+                let extra_h = frame.bottom - frame.top;
+                (
+                    client_w.saturating_add(extra_w),
+                    client_h.saturating_add(extra_h),
+                )
+            } else {
+                flags |= SWP_NOSIZE;
+                (0, 0)
+            };
+            let mut cur = RECT::default();
+            if !raise_above
+                && GetWindowRect(self.hwnd, &mut cur).is_ok()
+                && cur.left == outer_x
+                && cur.top == outer_y
+                && (flags.contains(SWP_NOSIZE)
+                    || (cur.right - cur.left == outer_w && cur.bottom - cur.top == outer_h))
+            {
+                return;
+            }
+            let previous = self.state.exact_video_resize.replace(true);
+            let _ = SetWindowPos(
+                self.hwnd,
+                insert_after,
+                outer_x,
+                outer_y,
+                outer_w,
+                outer_h,
+                flags,
+            );
+            self.state.exact_video_resize.set(previous);
+        }
+    }
+
+    pub(crate) fn show_above_noactivate(&self, client: Option<[i32; 4]>) {
+        if let Some(rect) = client {
+            self.reposition_related_client(rect, true);
+        }
+        // SAFETY: shows and raises only this thread's owned viewer without activating.
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                self.show_without_mode_intent(SW_SHOWNA);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub(crate) fn show_background(&self) {
         let command = if self.state.resume_minimized.replace(false) {
             SW_SHOWMINNOACTIVE
@@ -1645,6 +1730,15 @@ impl Viewer {
                 SW_SHOW
             };
             self.show_without_mode_intent(show);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
             let _ = BringWindowToTop(self.hwnd);
             let _ = SetForegroundWindow(self.hwnd);
 
@@ -1659,6 +1753,15 @@ impl Viewer {
                 let cur_tid = GetCurrentThreadId();
                 if fg_pid == GetCurrentProcessId() && fg_tid != 0 && fg_tid != cur_tid {
                     let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE,
+                    );
                     let _ = BringWindowToTop(self.hwnd);
                     let _ = SetForegroundWindow(self.hwnd);
                     if attached {

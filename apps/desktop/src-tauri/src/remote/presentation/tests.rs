@@ -407,3 +407,37 @@ fn a_changed_selection_cannot_complete_a_desktop_open_or_release_a_preexisting_v
             .contains("远端桌面")
     );
 }
+
+#[test]
+fn window_open_result_survives_healthy_post_ready_renegotiation() {
+    let source = source();
+    let window = Target::Window(source.windows[0].window_id);
+    let mut frames = Observation::default();
+    let _watch = frames.begin(window, Some(7), None);
+    frames.directory(&source, None, false, Grant::from_directory(&source));
+    frames.window_event(
+        window,
+        7,
+        1,
+        WindowPresentation::Ready { mapping_id: 1 },
+        true,
+    );
+    assert_eq!(frames.result(Some(7)), Some(Ok((7, 1))));
+
+    // An external move/snap (such as FancyZones on SW_SHOWNA) can immediately
+    // start a second viewport negotiation before open_target finishes locking.
+    frames.window_event(window, 7, 2, WindowPresentation::Pending, true);
+    assert_eq!(frames.result(Some(7)), Some(Ok((7, 1))));
+    assert!(frames.focusable(window, 7, 1));
+
+    // A genuine failure still revokes readiness immediately.
+    frames.window_event(
+        window,
+        7,
+        2,
+        WindowPresentation::Failed("viewport lost".into()),
+        true,
+    );
+    assert!(frames.result(Some(7)).unwrap().is_err());
+    assert!(!frames.focusable(window, 7, 1));
+}

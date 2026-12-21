@@ -44,11 +44,19 @@ impl OpenReceipt {
                 origin,
                 move || {
                     let fg = crate::launcher::foreground();
-                    crate::launcher::activation() == activation
-                        && (fg == origin
-                            || crate::launcher::is_owned_by(fg, origin)
-                            || anyremote_debug_client::is_uac_viewer_window(fg))
-                        && current()
+                    let active = crate::launcher::activation() == activation;
+                    let owned = fg == origin
+                        || crate::launcher::is_owned_by(fg, origin)
+                        || anyremote_debug_client::is_uac_viewer_window(fg);
+                    let ok = active && owned && current();
+                    if !ok {
+                        diagnostic!(
+                            "Skipping launcher focus handoff: active={active} fg=0x{:X} origin=0x{:X}",
+                            fg as usize,
+                            origin as usize
+                        );
+                    }
+                    ok
                 },
             )
             .await?;

@@ -717,7 +717,11 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn sibling_move_capture(&self) -> bool {
+    pub(in crate::runtime) fn has_active_or_pending_drag(&self) -> bool {
+        self.hit_tests.drag.active.is_some() || self.hit_tests.drag.pending.is_some()
+    }
+
+    pub(in crate::runtime) fn sibling_move_capture(&self) -> bool {
         let Some(press) = self.hit_tests.drag.active.as_ref() else {
             return false;
         };
@@ -898,7 +902,15 @@ impl Runtime {
     pub(in crate::runtime) fn held_move_deadline(&self) -> Option<Instant> {
         let pending = self.hit_tests.drag.pending.as_ref()?;
         let dispatch = self.dispatch_deadline(&pending.requests.front()?.request);
-        Some(dispatch.map_or(pending.deadline(), |at| at.min(pending.deadline())))
+        let mut deadline = dispatch.map_or(pending.deadline(), |at| at.min(pending.deadline()));
+        if self.catalog_fault.is_none() && self.sibling_move_capture() {
+            deadline = deadline.min(Instant::now());
+        } else if self.sibling_handoff_pending() {
+            // Bounded short wakeup only while a same-thread sibling window is
+            // settling capture / GUI_INMOVESIZE (at most SIBLING_HANDOFF_GRACE).
+            deadline = deadline.min(Instant::now() + Duration::from_millis(8));
+        }
+        Some(deadline)
     }
 
     pub(in crate::runtime) fn advance_held_moves(&mut self) {
@@ -971,7 +983,8 @@ impl Runtime {
             Instant::now(),
         );
         if !(pending.ready(sealed)
-            || sealed.is_some() && (dispatch_ready || self.sibling_move_capture()))
+            || sealed.is_some() && dispatch_ready
+            || self.catalog_fault.is_none() && self.sibling_move_capture())
         {
             self.hit_tests.drag.pending = Some(pending);
             return;
