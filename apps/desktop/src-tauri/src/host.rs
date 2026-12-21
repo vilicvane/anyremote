@@ -45,7 +45,9 @@ impl OpenReceipt {
                 move || {
                     let fg = crate::launcher::foreground();
                     crate::launcher::activation() == activation
-                        && (fg == origin || anyremote_debug_client::is_uac_viewer_window(fg))
+                        && (fg == origin
+                            || crate::launcher::is_owned_by(fg, origin)
+                            || anyremote_debug_client::is_uac_viewer_window(fg))
                         && current()
                 },
             )

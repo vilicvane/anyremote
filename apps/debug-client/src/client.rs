@@ -1615,14 +1615,17 @@ impl Client {
                             && SelectionTarget::from(a.target) == target
                     })
                     && self.view.attachment == Some(attachment)
-                    && self.view.picture.ready_generation() == Some(generation)
-                    && (target.window().is_some()
-                        || (!self.core.switching.busy()
+                    && if target.window().is_some() {
+                        self.view.picture.focusable_window_generation(generation)
+                    } else {
+                        self.view.picture.ready_generation() == Some(generation)
+                            && !self.core.switching.busy()
                             && !self.core.input_view_changing()
                             && self
                                 .view
                                 .picture
-                                .ready_display(self.current_desktop_picture())));
+                                .ready_display(self.current_desktop_picture())
+                    };
                 let anchor = match &focus {
                     crate::embedded::FocusAction::Display(display) => Some(display.anchor),
                     crate::embedded::FocusAction::Window(_) => None,
@@ -2061,16 +2064,13 @@ impl Client {
                 current,
             } => {
                 if self.restoration.is_none()
+                    && !self.view.modes.blocks_input()
                     && self
                         .viewport_target()
                         .is_some_and(|t| t.attachment == attachment)
                 {
-                    if self.view.modes.blocks_input() {
-                        self.view.parked_presentation = self.viewport.defer(current);
-                    } else {
-                        self.set_viewport(0, current)
-                            .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
-                    }
+                    self.set_viewport(0, current)
+                        .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
                 }
             }
             viewer::Event::Overflow => {

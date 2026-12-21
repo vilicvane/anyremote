@@ -346,3 +346,52 @@ fn failed_cleanup_bounds_multibyte_diagnostics_and_retains_native_identity() {
     });
     assert_eq!(closed.cleanup, failed.cleanup);
 }
+
+#[test]
+fn idle_focus_lost_marks_focus_lost_only_while_active_edit_or_pending_cleanup_does_not() {
+    let identity = Attachment {
+        id: 3,
+        connection_id: 1,
+        target: anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 2,
+        },
+    };
+
+    let mut idle = active();
+    let lost = idle.receive(Event::Failed {
+        failure: failure(FailureKind::FocusLost, "sibling took foreground"),
+        detail: String::new(),
+    });
+    assert!(lost.revoke);
+    assert!(lost.focus_lost_only);
+
+    let mut poll = Poll::default();
+    poll.observe(&identity, &lost);
+    assert_eq!(poll.revoke_control, Some(identity.clone()));
+    assert!(poll.revoke_focus_lost_only);
+
+    let mut editing = active();
+    editing.pending = Some(Pending::Operation(id(9)));
+    let edit_lost = editing.receive(Event::Failed {
+        failure: failure(FailureKind::FocusLost, "focus changed during apply"),
+        detail: String::new(),
+    });
+    assert!(edit_lost.revoke);
+    assert!(!edit_lost.focus_lost_only);
+
+    let mut edit_poll = Poll::default();
+    edit_poll.observe(&identity, &edit_lost);
+    assert_eq!(edit_poll.revoke_control, Some(identity.clone()));
+    assert!(!edit_poll.revoke_focus_lost_only);
+
+    let mut pending_close = active();
+    let closed_pending = pending_close.receive(Event::Closed {
+        cleanup: Cleanup::Pending,
+    });
+    assert!(closed_pending.revoke);
+    assert!(!closed_pending.focus_lost_only);
+
+    poll.observe(&identity, &closed_pending);
+    assert!(!poll.revoke_focus_lost_only);
+}

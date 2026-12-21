@@ -12,6 +12,11 @@ use anyremote_windows_control::{
     WindowSnapshot,
 };
 
+/// Bounded grace period for a same-thread visible sibling top-level window
+/// foregrounded during an owned left drag to enter `GUI_INMOVESIZE` (e.g.
+/// Chromium/Edge detaching a tab before invoking `RunMoveLoop`).
+pub(crate) const SIBLING_HANDOFF_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+
 #[derive(Clone, Copy)]
 pub(crate) struct DragPress {
     pub down: anyremote_session::RequestId,
@@ -22,11 +27,67 @@ pub(crate) struct WindowView {
     pub input: InputController,
     /// Accepted DOWN that owns native artwork for this selection.
     pub drag_visual_press: Option<DragPress>,
+    /// Bounded transition window for a same-thread sibling foregrounded mid-drag.
+    pub pending_sibling_handoff: Option<(windows::Win32::Foundation::HWND, std::time::Instant)>,
     /// Ended epoch retained when a passive view receives a fresh native owner.
     pub input_epoch_floor: u64,
     pub previous: WindowSnapshot,
     pub family_foreground: bool,
     pub stream: WindowStream,
+}
+
+impl WindowView {
+    pub(crate) fn retain_pending_sibling_handoff(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        now: std::time::Instant,
+    ) -> bool {
+        retain_pending_sibling_handoff_slot(&mut self.pending_sibling_handoff, hwnd, now)
+    }
+
+    pub(crate) fn allows_pending_sibling_handoff(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        now: std::time::Instant,
+    ) -> bool {
+        allows_pending_sibling_handoff_slot(self.pending_sibling_handoff, hwnd, now)
+    }
+}
+
+fn retain_pending_sibling_handoff_slot(
+    slot: &mut Option<(windows::Win32::Foundation::HWND, std::time::Instant)>,
+    hwnd: windows::Win32::Foundation::HWND,
+    now: std::time::Instant,
+) -> bool {
+    match *slot {
+        Some((_, deadline)) => {
+            if now < deadline {
+                // Preserve the original deadline even if the UI thread replaces
+                // an intermediate sibling HWND before entering GUI_INMOVESIZE.
+                *slot = Some((hwnd, deadline));
+                true
+            } else {
+                *slot = None;
+                false
+            }
+        }
+        None => {
+            *slot = Some((hwnd, now + SIBLING_HANDOFF_GRACE));
+            true
+        }
+    }
+}
+
+fn allows_pending_sibling_handoff_slot(
+    slot: Option<(windows::Win32::Foundation::HWND, std::time::Instant)>,
+    hwnd: windows::Win32::Foundation::HWND,
+    now: std::time::Instant,
+) -> bool {
+    match slot {
+        Some((existing, deadline)) if existing == hwnd => now < deadline,
+        Some(_) => false,
+        None => true,
+    }
 }
 
 pub(crate) struct DesktopView {
@@ -584,5 +645,38 @@ mod tests {
             CleanupResult::Complete
         ));
         assert_eq!(state.snapshot().lease, LeaseState::Available);
+    }
+
+    #[test]
+    fn pending_sibling_handoff_grace_is_bounded_per_hwnd() {
+        use std::time::Instant;
+        use windows::Win32::Foundation::HWND;
+
+        let sibling_a = HWND(0x1111 as *mut _);
+        let sibling_b = HWND(0x2222 as *mut _);
+        let start = Instant::now();
+        let mut slot = None;
+
+        assert!(allows_pending_sibling_handoff_slot(slot, sibling_a, start));
+        assert!(retain_pending_sibling_handoff_slot(
+            &mut slot, sibling_a, start
+        ));
+        assert!(allows_pending_sibling_handoff_slot(
+            slot,
+            sibling_a,
+            start + SIBLING_HANDOFF_GRACE - std::time::Duration::from_millis(1)
+        ));
+        assert!(!allows_pending_sibling_handoff_slot(slot, sibling_b, start));
+        assert!(!allows_pending_sibling_handoff_slot(
+            slot,
+            sibling_a,
+            start + SIBLING_HANDOFF_GRACE
+        ));
+        assert!(!retain_pending_sibling_handoff_slot(
+            &mut slot,
+            sibling_a,
+            start + SIBLING_HANDOFF_GRACE
+        ));
+        assert!(slot.is_none());
     }
 }

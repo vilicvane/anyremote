@@ -16,6 +16,7 @@ use windows::{
             Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::*,
         },
+        System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -1634,7 +1635,9 @@ impl Viewer {
 
     pub fn show_mapping(&self) {
         // SAFETY: restore/show and request foreground for this process's own
-        // window. Windows can decline foreground; clicking still grants focus.
+        // window. Any thread-input attachment is strictly limited to another UI
+        // thread of this same process (e.g. launcher -> viewer handoff) and is
+        // detached immediately after the foreground request.
         unsafe {
             let show = if IsIconic(self.hwnd).as_bool() {
                 SW_RESTORE
@@ -1642,7 +1645,28 @@ impl Viewer {
                 SW_SHOW
             };
             self.show_without_mode_intent(show);
+            let _ = BringWindowToTop(self.hwnd);
             let _ = SetForegroundWindow(self.hwnd);
+
+            if GetForegroundWindow() != self.hwnd {
+                let fg = GetForegroundWindow();
+                let mut fg_pid = 0u32;
+                let fg_tid = if !fg.0.is_null() {
+                    GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+                } else {
+                    0
+                };
+                let cur_tid = GetCurrentThreadId();
+                if fg_pid == GetCurrentProcessId() && fg_tid != 0 && fg_tid != cur_tid {
+                    let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                    let _ = BringWindowToTop(self.hwnd);
+                    let _ = SetForegroundWindow(self.hwnd);
+                    if attached {
+                        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                    }
+                }
+            }
+
             if GetForegroundWindow() == self.hwnd {
                 let _ = SetFocus(Some(self.surface));
             }

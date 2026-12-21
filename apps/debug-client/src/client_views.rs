@@ -1087,6 +1087,12 @@ impl Client {
             || self.views.parked.values().any(|v| v.viewer.is_foreground());
         let selected_hwnd = self.view.viewer.hwnd();
         let foreground_root = crate::window_catalog::foreground_root(&self.core.windows);
+        let drag_active = self.views.drop_focus.is_some()
+            || self.pointer_route.holds_pointer_focus()
+            || self.released_input.is_some()
+            || self.core.input.has_pressed_buttons()
+            || self.core.view_transition();
+        let mut defer_foreground_follow = false;
         let mut ready = false;
         for (id, view) in &mut self.views.parked {
             let Some(attachment) = self
@@ -1125,8 +1131,14 @@ impl Client {
                         && (local_viewer_foreground
                             || crate::uac_view::take_recent_uac_foreground_handoff());
                     let below_selected = std::mem::take(&mut view.reopening_background);
-                    if focus_related {
+                    if focus_related && !drag_active {
                         view.viewer.show_mapping();
+                    } else if focus_related {
+                        // Never steal local capture from an active pointer drag
+                        // (such as a browser tab tear-out). Show the related window
+                        // passively and let follow_foreground activate it on UP.
+                        view.viewer.show_background_if_hidden();
+                        defer_foreground_follow = true;
                     } else if below_selected {
                         view.viewer.show_background_below_if_hidden(selected_hwnd);
                     } else {
@@ -1139,6 +1151,9 @@ impl Client {
             }
             ready |= view.video.can_submit()
                 && view.frames.lock().expect("frame queue poisoned").len() != 0;
+        }
+        if defer_foreground_follow {
+            self.views.follow.changed = true;
         }
         Ok(ready)
     }

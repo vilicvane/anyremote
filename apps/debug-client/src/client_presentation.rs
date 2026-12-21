@@ -15,6 +15,7 @@ struct Observer {
 pub(super) struct Picture {
     observer: Option<Observer>,
     generation: u64,
+    last_ready_generation: Option<u64>,
     display_revision: Option<u64>,
     wire: Option<u64>,
     floor: Option<FrameFloor>,
@@ -173,11 +174,25 @@ impl Picture {
             self.begin();
         }
         self.floor = None;
+        self.last_ready_generation = None;
         self.publish(WindowPresentation::Failed(reason.to_owned()));
     }
 
     pub fn ready_generation(&self) -> Option<u64> {
         matches!(self.state, Some(WindowPresentation::Ready { .. })).then_some(self.generation)
+    }
+
+    /// Whether a mapped window that already presented `generation` remains healthy
+    /// enough to receive launcher foreground focus even while a follow-up viewport
+    /// negotiation (e.g. an external window manager resize or maximize reflection)
+    /// is pending or has since completed.
+    pub fn focusable_window_generation(&self, generation: u64) -> bool {
+        !self.retired
+            && self.window().is_some()
+            && !matches!(self.state, Some(WindowPresentation::Failed(_)))
+            && self
+                .last_ready_generation
+                .is_some_and(|ready| ready >= generation)
     }
 
     /// Reconcile the image already presented in this HWND with the monitor
@@ -210,11 +225,13 @@ impl Picture {
             || (mapping.is_some() && newly_presented && self.can_retry())
         {
             self.display_revision = Some(display.revision);
+            self.last_ready_generation = None;
             self.begin();
         }
         if let Some(mapping_id) = mapping
             && self.state == Some(WindowPresentation::Pending)
         {
+            self.last_ready_generation = Some(self.generation);
             self.publish(WindowPresentation::Ready { mapping_id });
             return true;
         }
@@ -247,6 +264,7 @@ impl Picture {
         if self.state == Some(WindowPresentation::Pending)
             && self.floor.is_some_and(|floor| floor.admits(frame))
         {
+            self.last_ready_generation = Some(self.generation);
             self.publish(WindowPresentation::Ready {
                 mapping_id: frame.mapping_id,
             });
@@ -611,5 +629,49 @@ mod tests {
             ]
         );
         assert_eq!(picture.ready_generation(), Some(2));
+        assert!(picture.focusable_window_generation(2));
+        assert!(!picture.focusable_window_generation(3));
+    }
+
+    #[test]
+    fn post_ready_window_renegotiation_remains_focusable_until_failed_or_retired() {
+        let (mut picture, _) = fixture();
+        picture.prepare();
+        picture.sent(1);
+        picture.observe(&ack(1, 5));
+        assert!(!picture.focusable_window_generation(1));
+
+        assert!(picture.presented(&header(5, 1)));
+        assert!(picture.focusable_window_generation(1));
+
+        // An external WM resize or maximize transition starts a newer viewport
+        // generation while the HWND still shows a real picture.
+        picture.sent(2);
+        assert_eq!(picture.ready_generation(), None);
+        assert!(picture.focusable_window_generation(1));
+        assert!(!picture.focusable_window_generation(2));
+
+        picture.observe(&ack(2, 9));
+        assert!(picture.presented(&header(9, 1)));
+        assert!(picture.focusable_window_generation(1));
+        assert!(picture.focusable_window_generation(2));
+
+        // Failure revokes prior receipts even if a later retry becomes pending.
+        picture.sent(3);
+        picture.observe(&error(3));
+        assert!(!picture.focusable_window_generation(1));
+        assert!(!picture.focusable_window_generation(2));
+
+        picture.prepare();
+        picture.sent(4);
+        assert!(!picture.focusable_window_generation(1));
+        assert!(!picture.focusable_window_generation(2));
+
+        picture.observe(&ack(4, 12));
+        assert!(picture.presented(&header(12, 1)));
+        assert!(picture.focusable_window_generation(4));
+
+        picture.observe(&retired(10));
+        assert!(!picture.focusable_window_generation(4));
     }
 }

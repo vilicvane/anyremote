@@ -46,6 +46,7 @@ struct Transition {
     context: Option<(Context, Option<WindowSnapshot>)>,
     cleanup: Option<CleanupResult>,
     revoke: bool,
+    focus_lost_only: bool,
     released: bool,
 }
 
@@ -101,10 +102,13 @@ impl Lifecycle {
         if self.failed.is_some() {
             return;
         }
+        let idle_focus_lost = error.kind == FailureKind::FocusLost
+            && !matches!(self.pending, Some(Pending::Operation(_)));
         self.failed = Some(error.clone());
         self.closing = true;
         self.closing_announced = true;
         transition.revoke = true;
+        transition.focus_lost_only = idle_focus_lost;
         let cleanup = failed_cleanup(Some(&error));
         transition.cleanup = Some(cleanup.clone());
         if let Some(pending) = self.pending.take() {
@@ -221,12 +225,16 @@ impl Lifecycle {
                         "native text cleanup is unconfirmed",
                     ));
                     transition.revoke = true;
+                    transition.focus_lost_only = false;
                 }
                 if let Some(pending) = self.pending.take() {
                     let request = pending.id();
                     // Cleanup can be proven even when an edit's result is unknown.
                     // The keyboard lease still needs revocation in that case.
-                    transition.revoke |= matches!(pending, Pending::Operation(_));
+                    if matches!(pending, Pending::Operation(_)) {
+                        transition.revoke = true;
+                        transition.focus_lost_only = false;
+                    }
                     let error = match pending {
                         Pending::Open(_) => {
                             failure(FailureKind::Cancelled, "text open was revoked")
@@ -281,12 +289,19 @@ pub(crate) struct Poll {
     pub outputs: Vec<Output>,
     pub released: Option<Attachment>,
     pub revoke_control: Option<Attachment>,
+    pub revoke_focus_lost_only: bool,
 }
 
 impl Poll {
     fn observe(&mut self, identity: &Attachment, transition: &Transition) {
         if transition.revoke {
+            let first = self.revoke_control.is_none();
             self.revoke_control = Some(identity.clone());
+            if first {
+                self.revoke_focus_lost_only = transition.focus_lost_only;
+            } else {
+                self.revoke_focus_lost_only &= transition.focus_lost_only;
+            }
         }
         if transition.released {
             self.released = Some(identity.clone());
@@ -427,6 +442,12 @@ impl TextHost {
         self.lease
             .as_ref()
             .is_some_and(|lease| lease.lifecycle.closing)
+    }
+
+    pub fn has_pending_operation(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| matches!(lease.lifecycle.pending, Some(Pending::Operation(_))))
     }
 
     /// Identify the lease whose asynchronous close can finish a waiting view switch.

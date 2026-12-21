@@ -541,6 +541,7 @@ pub(crate) fn run(
             runtime.observe_displays(false);
             runtime.hit_tests.poll_shield();
             runtime.observe();
+            runtime.expire_pending_sibling_handoff();
             runtime.advance_launch_handoffs();
             runtime.advance_held_moves();
             runtime.announce_attention();
@@ -639,6 +640,7 @@ impl Runtime {
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.held_move_deadline())
+            .chain(self.pending_sibling_handoff_deadline())
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.workspace_launch.as_ref().map(|launch| launch.next))
@@ -1369,6 +1371,7 @@ impl Runtime {
             && let ViewResources::Window(view) = &mut active.view
         {
             view.drag_visual_press = None;
+            view.pending_sibling_handoff = None;
         }
         self.cancel_held_moves(None, None, "input ownership is being released");
         // A view release ends every offered, delivered and released gesture
@@ -2455,6 +2458,96 @@ impl Runtime {
         }
     }
 
+    pub(in crate::runtime) fn sibling_move_handoff_retained(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let Ok(view) = active.view.window() else {
+            return false;
+        };
+        if !view.family_foreground || !view.input.owns_button(anyremote_input::Button::Left) {
+            return false;
+        }
+        let now = Instant::now();
+        let state = view
+            .target
+            .snapshot()
+            .ok()
+            .and_then(|snap| view.input.sibling_move_handoff_state(&snap).ok().flatten());
+        match state {
+            Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => true,
+            Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
+                view.allows_pending_sibling_handoff(hwnd, now)
+            }
+            None => {
+                // SAFETY: read-only foreground query during a bounded pending transition.
+                unsafe { GetForegroundWindow() }.0.is_null()
+                    && view
+                        .pending_sibling_handoff
+                        .is_some_and(|(_, deadline)| now < deadline)
+            }
+        }
+    }
+
+    fn pending_sibling_handoff_deadline(&self) -> Option<Instant> {
+        self.active
+            .as_ref()?
+            .view
+            .window()
+            .ok()?
+            .pending_sibling_handoff
+            .map(|(_, deadline)| deadline)
+    }
+
+    fn expire_pending_sibling_handoff(&mut self) {
+        let should_release = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let Ok(view) = active.view.window_mut() else {
+                return;
+            };
+            let Some((_, deadline)) = view.pending_sibling_handoff else {
+                return;
+            };
+            let now = Instant::now();
+            let snapshot = view.target.snapshot().ok();
+            let state = snapshot
+                .as_ref()
+                .and_then(|snap| view.input.sibling_move_handoff_state(snap).ok().flatten());
+            if snapshot.as_ref().is_some_and(|snap| snap.foreground)
+                || matches!(
+                    state,
+                    Some(anyremote_windows_control::SiblingMoveHandoff::Active(_))
+                )
+            {
+                view.pending_sibling_handoff = None;
+                false
+            } else if now >= deadline || !view.input.owns_button(anyremote_input::Button::Left) {
+                view.pending_sibling_handoff = None;
+                view.family_foreground
+            } else if let Some(anyremote_windows_control::SiblingMoveHandoff::Pending(h)) = state {
+                view.pending_sibling_handoff = Some((h, deadline));
+                false
+            } else {
+                // Keep waiting through transient null-foreground flickers until
+                // deadline; release early only if another non-null foreign window
+                // actually took foreground.
+                // SAFETY: read-only foreground query on the current input desktop.
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0.is_null() {
+                    false
+                } else {
+                    view.pending_sibling_handoff = None;
+                    view.family_foreground
+                }
+            }
+        };
+        if should_release {
+            self.release_view();
+        }
+    }
+
     fn refresh_family(&mut self) -> Result<()> {
         self.refresh_family_with(InputController::set_targets_preserving_root_drag)
     }
@@ -2492,16 +2585,51 @@ impl Runtime {
         let foreground = members
             .iter()
             .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.snapshot.foreground);
-        let sibling_handoff = active
-            .view
-            .window()?
-            .input
-            .sibling_move_handoff(&previous)
-            .ok()
-            .flatten()
-            .is_some();
-        let retain_foreground = foreground || sibling_handoff;
-        if active.view.window()?.family_foreground && !retain_foreground {
+        let (was_family_foreground, retain_foreground) = {
+            let view = self
+                .active
+                .as_mut()
+                .expect("retained attachment")
+                .view
+                .window_mut()?;
+            let sibling_state = view
+                .input
+                .sibling_move_handoff_state(&previous)
+                .ok()
+                .flatten();
+            let retain = if foreground {
+                view.pending_sibling_handoff = None;
+                true
+            } else {
+                match sibling_state {
+                    Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => {
+                        view.pending_sibling_handoff = None;
+                        true
+                    }
+                    Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
+                        view.retain_pending_sibling_handoff(hwnd, Instant::now())
+                    }
+                    None => {
+                        let now = Instant::now();
+                        // SAFETY: read-only foreground query during a bounded pending transition.
+                        let fg_null = unsafe { GetForegroundWindow() }.0.is_null();
+                        if fg_null
+                            && view.input.owns_button(anyremote_input::Button::Left)
+                            && view
+                                .pending_sibling_handoff
+                                .is_some_and(|(_, deadline)| now < deadline)
+                        {
+                            true
+                        } else {
+                            view.pending_sibling_handoff = None;
+                            false
+                        }
+                    }
+                }
+            };
+            (view.family_foreground, retain)
+        };
+        if was_family_foreground && !retain_foreground {
             self.release_view();
         }
         let active = self.active.as_mut().expect("retained attachment");

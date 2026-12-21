@@ -211,7 +211,13 @@ impl DragWorkspace {
                     .as_ref()
                     .and_then(system_drag::Drag::detached_broker_capture)
                     .is_some();
-            if captures()? != before || !broker_intact || owner.held_drag_cursor()? != cursor {
+            if captures()? != before || !broker_intact {
+                // Capture transitioned before any input was written (for example,
+                // a browser tearing off or merging a tab); let the caller re-observe
+                // instead of cancelling the held press.
+                return Ok(false);
+            }
+            if owner.held_drag_cursor()? != cursor {
                 return Err(Error::StateChanged);
             }
             landing.validate()?;

@@ -58,6 +58,7 @@ impl Target {
 pub(super) struct Frame {
     pub(super) target: Target,
     pub(super) generation: u64,
+    pub(super) last_ready_generation: Option<u64>,
     pub(super) display_revision: Option<u64>,
     pub(super) state: WindowPresentation,
 }
@@ -211,7 +212,7 @@ impl Observation {
         }
     }
 
-    pub(super) fn event(&mut self, attachment: u64, frame: Frame, admitted: bool) {
+    pub(super) fn event(&mut self, attachment: u64, mut frame: Frame, admitted: bool) {
         let target = frame.target;
         if let Target::Display(display) = target
             && self
@@ -248,6 +249,16 @@ impl Observation {
         }) {
             return;
         }
+        let prev_ready = self
+            .frames
+            .get(&attachment)
+            .filter(|f| f.target == target && f.display_revision == frame.display_revision)
+            .and_then(|f| f.last_ready_generation);
+        frame.last_ready_generation = match frame.state {
+            WindowPresentation::Ready { .. } => Some(frame.generation),
+            WindowPresentation::Pending => prev_ready,
+            WindowPresentation::Failed(_) => None,
+        };
         if let Some(open) = open.filter(|o| o.attachment == Some(attachment)) {
             if frame.current(&self.display_revisions)
                 && let WindowPresentation::Failed(reason) = &frame.state
@@ -266,6 +277,19 @@ impl Observation {
                 && matches!(frame.state, WindowPresentation::Ready { .. }))
             .then_some(frame.generation)
         })
+    }
+
+    fn focusable(&self, target: Target, attachment: u64, generation: u64) -> bool {
+        match target {
+            Target::Window(_) => self.frames.get(&attachment).is_some_and(|frame| {
+                frame.target == target
+                    && !matches!(frame.state, WindowPresentation::Failed(_))
+                    && frame
+                        .last_ready_generation
+                        .is_some_and(|ready| ready >= generation)
+            }),
+            Target::Display(_) => self.ready(target, attachment) == Some(generation),
+        }
     }
 
     pub(super) fn has_ready_frame(&self, target: Target, attachment: u64) -> bool {
@@ -366,8 +390,11 @@ impl RemoteSession {
         (state.selected == Some(presented.attachment)
             && state.launch.grant == presented.grant
             && frame.target.token(self.attempt(), session, connection) == presented.target_id
-            && state.presentation.ready(frame.target, presented.attachment)
-                == Some(presented.generation))
+            && state.presentation.focusable(
+                frame.target,
+                presented.attachment,
+                presented.generation,
+            ))
         .then_some(((session, connection), frame.target))
     }
 

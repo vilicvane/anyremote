@@ -1029,11 +1029,24 @@ impl Runtime {
             "source no longer owns the press"
         );
         let current = deferred::prewrite_read(|| view.target.snapshot())?;
-        let sibling_handoff = view
+        let sibling_state = view
             .input
-            .sibling_move_handoff(&current)
-            .map_err(anyhow::Error::from)?
-            .is_some();
+            .sibling_move_handoff_state(&current)
+            .map_err(anyhow::Error::from)?;
+        let sibling_active = matches!(
+            sibling_state,
+            Some(anyremote_windows_control::SiblingMoveHandoff::Active(_))
+        );
+        let sibling_pending = match sibling_state {
+            Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
+                view.retain_pending_sibling_handoff(hwnd, Instant::now())
+            }
+            Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => {
+                view.pending_sibling_handoff = None;
+                false
+            }
+            None => false,
+        };
         if press.maximized_caption_handoff(view, &current) {
             // The remote window just un-maximized directly into a native
             // top-level move loop; keep this press active so the imminent
@@ -1042,14 +1055,21 @@ impl Runtime {
             return Ok(());
         }
         ensure!(
-            (current.foreground || sibling_handoff)
+            (current.foreground || sibling_active || sibling_pending)
                 && current.visible
                 && current.enabled
                 && !current.minimized
                 && current.maximized == original.maximized,
             "source drag target changed"
         );
-        if sibling_handoff {
+        if sibling_pending {
+            ensure!(
+                !matches!(press.motion, Motion::Resizing(_)) && original.layout_matches(&current),
+                "source geometry changed before sibling handoff"
+            );
+            return Err(deferred::awaiting_observation());
+        }
+        if sibling_active {
             ensure!(
                 !matches!(press.motion, Motion::Resizing(_)) && original.layout_matches(&current),
                 "source geometry changed before sibling handoff"

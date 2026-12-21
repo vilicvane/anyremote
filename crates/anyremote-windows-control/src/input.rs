@@ -532,6 +532,20 @@ pub fn hover_desktop_wheel(
     })
 }
 
+/// State of a same-thread sibling top-level window foreground handoff during an
+/// owned left-button drag (for example, a browser or IDE tearing out a tab into
+/// a new top-level window on the same UI thread).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiblingMoveHandoff {
+    /// The origin window's UI thread foregrounded a visible top-level sibling
+    /// outside the origin's owned family, before that sibling enters its native
+    /// `WM_SYSCOMMAND` move/size loop (`GUI_INMOVESIZE`).
+    Pending(HWND),
+    /// The sibling top-level window is foreground and actively owns
+    /// `GUI_INMOVESIZE` and mouse capture on the origin's UI thread.
+    Active(HWND),
+}
+
 impl InputController {
     /// Claims the current active desktop for this process's input controller.
     /// The tracked window need not be foreground until actual input is requested.
@@ -699,11 +713,7 @@ impl InputController {
         else {
             return false;
         };
-        if !self.only_left_owned()
-            || !keys.synchronized
-            || !keys.pressed.is_empty()
-            || origin.id() != self.target().id()
-        {
+        if !self.only_left_owned() || !keys.synchronized || origin.id() != self.target().id() {
             return false;
         }
         let Ok(current) = origin.snapshot() else {
@@ -712,16 +722,22 @@ impl InputController {
         if self
             .keyboard
             .backend()
-            .eligible_target(&current, &[])
+            .eligible_target(&current, &keys.pressed)
             .is_err()
         {
             return false;
         }
-        self.system_drag
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok())
-            || self.sibling_move_handoff(&current).ok().flatten().is_some()
+        (keys.pressed.is_empty()
+            && self
+                .system_drag
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok()))
+            || self
+                .sibling_move_handoff_state(&current)
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     /// Actual accepted keyboard ownership, including incomplete cleanup.
@@ -784,12 +800,14 @@ impl InputController {
                 .is_some()
     }
 
-    /// If an owned, unmodified left-button press on the primary window has been
-    /// handed off by that window's own UI thread into a newly foregrounded
-    /// sibling top-level window's native `WM_SYSCOMMAND` move/size loop (such
-    /// as Chromium or Edge tearing off a browser tab mid-drag), returns that
-    /// sibling `HWND`.
-    pub fn sibling_move_handoff(&self, source: &WindowSnapshot) -> Result<Option<HWND>, Error> {
+    /// Reports whether an owned left-button drag on the primary window is
+    /// transitioning into (`Pending`) or actively inside (`Active`) a
+    /// same-thread sibling top-level window's native `WM_SYSCOMMAND` move/size
+    /// loop (for example, tearing a browser tab out into a new top-level window).
+    pub fn sibling_move_handoff_state(
+        &self,
+        source: &WindowSnapshot,
+    ) -> Result<Option<SiblingMoveHandoff>, Error> {
         let keys = self.keyboard.state();
         let [(Button::Left, PointerTarget::Window(origin, _))] = self.pointer_targets.as_slice()
         else {
@@ -797,7 +815,6 @@ impl InputController {
         };
         if !self.only_left_owned()
             || !keys.synchronized
-            || !keys.pressed.is_empty()
             || origin.id() != self.target().id()
             || origin.id() != source.id
             || self
@@ -811,37 +828,90 @@ impl InputController {
 
         self.desktop.ensure_active()?;
         origin.validate()?;
-        self.keyboard.backend().eligible_target(source, &[])?;
+        self.keyboard
+            .backend()
+            .eligible_target(source, &keys.pressed)?;
 
         let source_gui = gui_info(source.thread_id)?;
         let fg_gui = gui_info(0)?;
         let sibling = source_gui.hwndMoveSize;
-        if !source_gui.flags.contains(GUI_INMOVESIZE)
-            || sibling.0.is_null()
-            || sibling == origin.hwnd()
-            || source_gui.hwndCapture != sibling
-            || fg_gui.hwndCapture != sibling
-            || fg_gui.hwndMoveSize != sibling
+        if source_gui.flags.contains(GUI_INMOVESIZE)
+            && !sibling.0.is_null()
+            && sibling != origin.hwnd()
+        {
+            // SAFETY: Read-only foreground, root ancestor, and visibility queries.
+            let (foreground, root, visible) = unsafe {
+                (
+                    GetForegroundWindow(),
+                    GetAncestor(sibling, GA_ROOT),
+                    IsWindowVisible(sibling).as_bool(),
+                )
+            };
+            if root == sibling && origin.owns_thread_capture(sibling)? {
+                if source_gui.hwndCapture == sibling
+                    && fg_gui.hwndCapture == sibling
+                    && fg_gui.hwndMoveSize == sibling
+                    && foreground == sibling
+                    && visible
+                {
+                    return Ok(Some(SiblingMoveHandoff::Active(sibling)));
+                }
+                return Ok(Some(SiblingMoveHandoff::Pending(sibling)));
+            }
+            return Ok(None);
+        }
+
+        let menu_flags = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        if (source_gui.flags & menu_flags).0 != 0 || (fg_gui.flags & menu_flags).0 != 0 {
+            return Ok(None);
+        }
+
+        // SAFETY: Read-only foreground query on this controller's desktop.
+        let foreground = unsafe { GetForegroundWindow() };
+        let candidate = if !foreground.0.is_null() {
+            foreground
+        } else {
+            source_gui.hwndActive
+        };
+        if candidate.0.is_null() || candidate == origin.hwnd() {
+            return Ok(None);
+        }
+        if self
+            .scope
+            .borrow()
+            .iter()
+            .any(|member| member.hwnd() == candidate)
         {
             return Ok(None);
         }
 
-        // SAFETY: Read-only foreground, root ancestor, and visibility queries.
-        let (foreground, root, visible) = unsafe {
+        // SAFETY: Read-only root ancestor and visibility queries on the candidate handle.
+        let (root, visible) = unsafe {
             (
-                GetForegroundWindow(),
-                GetAncestor(sibling, GA_ROOT),
-                IsWindowVisible(sibling).as_bool(),
+                GetAncestor(candidate, GA_ROOT),
+                IsWindowVisible(candidate).as_bool(),
             )
         };
-        if foreground != sibling || root != sibling || !visible {
+        if root != candidate || !visible || !origin.owns_thread_capture(candidate)? {
+            return Ok(None);
+        }
+        if !fg_gui.hwndCapture.0.is_null() && !origin.owns_thread_capture(fg_gui.hwndCapture)? {
             return Ok(None);
         }
 
-        if !origin.owns_thread_capture(sibling)? {
-            return Ok(None);
-        }
-        Ok(Some(sibling))
+        Ok(Some(SiblingMoveHandoff::Pending(candidate)))
+    }
+
+    /// If an owned left-button press on the primary window has been handed off
+    /// by that window's own UI thread into a newly foregrounded sibling
+    /// top-level window's native `WM_SYSCOMMAND` move/size loop (such as
+    /// Chromium or Edge tearing off a browser tab mid-drag), returns that
+    /// sibling `HWND`.
+    pub fn sibling_move_handoff(&self, source: &WindowSnapshot) -> Result<Option<HWND>, Error> {
+        Ok(match self.sibling_move_handoff_state(source)? {
+            Some(SiblingMoveHandoff::Active(sibling)) => Some(sibling),
+            _ => None,
+        })
     }
 
     /// Moves the physical pointer during an active same-thread sibling native
@@ -2042,7 +2112,13 @@ impl InputController {
                 } else if endpoint.is_none()
                     && button == Button::Left
                     && let Ok(current) = target.snapshot()
-                    && self.sibling_move_handoff(&current)? == Some(capture)
+                    && matches!(
+                        self.sibling_move_handoff_state(&current)?,
+                        Some(
+                            SiblingMoveHandoff::Active(sibling)
+                                | SiblingMoveHandoff::Pending(sibling)
+                        ) if sibling == capture
+                    )
                 {
                     let _dpi = DpiScope::new()?;
                     let cursor = self.held_drag_cursor()?;

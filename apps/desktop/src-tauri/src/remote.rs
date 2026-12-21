@@ -593,6 +593,7 @@ impl Observer {
                 presentation::Frame {
                     target: Target::Window(window_id),
                     generation,
+                    last_ready_generation: None,
                     display_revision: None,
                     state,
                 },
@@ -612,6 +613,7 @@ impl Observer {
                 presentation::Frame {
                     target: Target::Display(display_id),
                     generation,
+                    last_ready_generation: None,
                     display_revision: Some(revision),
                     state,
                 },

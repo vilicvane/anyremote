@@ -30,6 +30,19 @@ pub(crate) fn foreground() -> isize {
 }
 
 #[cfg(windows)]
+pub(crate) fn is_owned_by(hwnd: isize, owner: isize) -> bool {
+    if hwnd == 0 || owner == 0 {
+        return false;
+    }
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor},
+    };
+    // SAFETY: read-only root-owner lookup on the supplied handles.
+    unsafe { GetAncestor(HWND(hwnd as _), GA_ROOTOWNER).0 as isize == owner }
+}
+
+#[cfg(windows)]
 #[path = "launcher_hotkey.rs"]
 mod hotkey;
 #[cfg(windows)]

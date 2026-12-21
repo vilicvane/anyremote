@@ -144,23 +144,52 @@ impl Runtime {
                 "workspace grant expired"
             );
         }
-        let view = self.active.as_ref().context("view ended")?.view.window()?;
-        let current = deferred::prewrite_read(|| view.target.snapshot())?;
-        let sibling_handoff = view
-            .input
-            .sibling_move_handoff(&current)
-            .map_err(anyhow::Error::from)?
-            .is_some();
+        let original_id = press.original.id;
+        let original_position_revision = press.original.position_revision;
+        let original_snapshot = press.original.clone();
+        let (current, sibling_active, sibling_pending) = {
+            let view = self
+                .active
+                .as_mut()
+                .context("view ended")?
+                .view
+                .window_mut()?;
+            let current = deferred::prewrite_read(|| view.target.snapshot())?;
+            let sibling_state = view
+                .input
+                .sibling_move_handoff_state(&current)
+                .map_err(anyhow::Error::from)?;
+            let active = matches!(
+                sibling_state,
+                Some(anyremote_windows_control::SiblingMoveHandoff::Active(_))
+            );
+            let pending = match sibling_state {
+                Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
+                    view.retain_pending_sibling_handoff(hwnd, Instant::now())
+                }
+                Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => {
+                    view.pending_sibling_handoff = None;
+                    false
+                }
+                None => false,
+            };
+            (current, active, pending)
+        };
         ensure!(
-            current.id == press.original.id
-                && (current.foreground || sibling_handoff)
-                && current.layout_matches(&press.original)
-                && current.position_revision == press.original.position_revision,
+            current.id == original_id
+                && (current.foreground || sibling_active || sibling_pending)
+                && current.layout_matches(&original_snapshot)
+                && current.position_revision == original_position_revision,
             "source placement changed"
         );
-        if sibling_handoff {
+        if sibling_pending {
+            return Err(deferred::awaiting_observation());
+        }
+        if sibling_active {
             return self.sibling_handoff_control_input(req, &current);
         }
+        let press = self.hit_tests.drag.active.as_ref().context("press ended")?;
+        let layout = press.layout.as_ref().context("layout offer ended")?;
         let epoch = press.identity.epoch();
         let moving = matches!(req.command, InputCommand::PointerMove { .. });
         let displaced = if let InputCommand::PointerMove { point, .. } = req.command {
@@ -467,12 +496,16 @@ impl Runtime {
                 Some(workspace) => workspace.reachable_point(requested)?,
                 None => requested,
             };
-            press.delivery.clear();
-            let Some(delivered) =
-                view.input
-                    .try_move_sibling_handoff(epoch, current, destination)?
-            else {
-                return Err(deferred::awaiting_observation());
+            let delivered = match view
+                .input
+                .try_move_sibling_handoff(epoch, current, destination)
+            {
+                Ok(Some(delivered)) => delivered,
+                Ok(None) => return Err(deferred::awaiting_observation()),
+                Err(error) => {
+                    press.delivery.clear();
+                    return Err(error.into());
+                }
             };
             press.delivery.record_sibling(delivered);
             return Ok(true);

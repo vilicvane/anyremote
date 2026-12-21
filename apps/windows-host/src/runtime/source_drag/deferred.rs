@@ -468,12 +468,24 @@ impl Runtime {
         let member = self.catalog.members.get(&identity.root().value())?;
         let input = active.input_snapshot()?;
         let sibling_handoff = left_held
-            && view
+            && match view
                 .input
-                .sibling_move_handoff(&member.snapshot)
+                .sibling_move_handoff_state(&member.snapshot)
                 .ok()
                 .flatten()
-                .is_some();
+            {
+                Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => true,
+                Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
+                    view.allows_pending_sibling_handoff(hwnd, Instant::now())
+                }
+                None => {
+                    // SAFETY: read-only foreground query during a bounded pending transition.
+                    unsafe { GetForegroundWindow() }.0.is_null()
+                        && view
+                            .pending_sibling_handoff
+                            .is_some_and(|(_, deadline)| Instant::now() < deadline)
+                }
+            };
         if !self.gesture_identity_current(&identity)
             || self.catalog_fault.is_some()
             || self.viewport.busy()
@@ -721,6 +733,32 @@ impl Runtime {
                 .is_some()
     }
 
+    pub(super) fn sibling_handoff_pending(&self) -> bool {
+        let Some(press) = self.hit_tests.drag.active.as_ref() else {
+            return false;
+        };
+        let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
+            return false;
+        };
+        view.target.id() == press.original.id
+            && view
+                .target
+                .snapshot()
+                .ok()
+                .and_then(|snapshot| {
+                    view.input
+                        .sibling_move_handoff_state(&snapshot)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|state| match state {
+                    anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd) => {
+                        view.allows_pending_sibling_handoff(hwnd, Instant::now())
+                    }
+                    anyremote_windows_control::SiblingMoveHandoff::Active(_) => false,
+                })
+    }
+
     pub(in crate::runtime) fn content_release_endpoint(
         &self,
         connection: u64,
@@ -877,6 +915,9 @@ impl Runtime {
             if rt.root_move_capture().is_ok() || rt.sibling_move_capture() {
                 return rt.input_once_at(connection, request, None);
             }
+            if rt.sibling_handoff_pending() {
+                return false;
+            }
             if !require_root
                 && let Some(endpoint) = rt.content_release_endpoint(connection, request)
             {
@@ -929,7 +970,9 @@ impl Runtime {
                 .request,
             Instant::now(),
         );
-        if !(pending.ready(sealed) || sealed.is_some() && dispatch_ready) {
+        if !(pending.ready(sealed)
+            || sealed.is_some() && (dispatch_ready || self.sibling_move_capture()))
+        {
             self.hit_tests.drag.pending = Some(pending);
             return;
         }

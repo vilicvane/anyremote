@@ -15,6 +15,7 @@ impl Observation {
             Frame {
                 target,
                 generation,
+                last_ready_generation: None,
                 display_revision: None,
                 state,
             },
@@ -56,10 +57,30 @@ fn delayed_ready_from_a_previous_connection_cannot_activate_a_reused_window_or_a
         .observer
         .event(event(21, 8, WindowPresentation::Ready { mapping_id: 3 }));
     assert!(remote.presented_target(&presented).is_some());
+
+    // A follow-up viewport renegotiation (e.g. an external window manager snap
+    // or maximize transition right after SW_SHOWNA) keeps the same window
+    // receipt focusable until it fails or switches connection.
     remote
         .observer
         .event(event(21, 9, WindowPresentation::Pending));
+    assert!(remote.presented_target(&presented).is_some());
+    remote
+        .observer
+        .event(event(21, 9, WindowPresentation::Ready { mapping_id: 4 }));
+    assert!(remote.presented_target(&presented).is_some());
+
+    remote.observer.event(event(
+        21,
+        10,
+        WindowPresentation::Failed("viewport failed".into()),
+    ));
     assert!(remote.presented_target(&presented).is_none());
+    remote
+        .observer
+        .event(event(21, 11, WindowPresentation::Pending));
+    assert!(remote.presented_target(&presented).is_none());
+
     let mut next = source();
     next.connection_id = Some(22);
     next.attachments[0].connection_id = 22;
