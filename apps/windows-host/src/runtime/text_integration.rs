@@ -146,10 +146,10 @@ impl Runtime {
             // Native layout/focus events trigger a coalesced read. Publishing a
             // read completion alone never schedules another read on a static APP.
             self.text.refresh();
-        } else if self.sibling_move_handoff_retained() && !self.text.has_pending_operation() {
-            // A same-thread sibling window took foreground for a native move loop
-            // while pointer drag input remains active on this view. Revoke only
-            // the text lease so TSF cleans up without aborting the drag.
+        } else if self.thread_drag_retained() && !self.text.has_pending_operation() {
+            // A same-thread window drag (primary translation or sibling handoff)
+            // remains active on this view. Revoke only the text lease so TSF
+            // cleans up without aborting the drag.
             self.text.revoke(owner.id);
         } else if self
             .active
@@ -184,7 +184,7 @@ impl Runtime {
                 == (LeaseState::Held {
                     attachment: owner.id,
                 })
-            && !(poll.revoke_focus_lost_only && self.sibling_move_handoff_retained())
+            && !(poll.revoke_focus_lost_only && self.thread_drag_retained())
         {
             self.release_view();
         }

@@ -467,36 +467,59 @@ impl Runtime {
         let view = active.view.window().ok()?;
         let member = self.catalog.members.get(&identity.root().value())?;
         let input = active.input_snapshot()?;
-        let sibling_handoff = left_held
-            && match view
-                .input
-                .sibling_move_handoff_state(&member.snapshot)
-                .ok()
-                .flatten()
-            {
-                Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => true,
-                Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
-                    view.allows_pending_sibling_handoff(hwnd, Instant::now())
-                }
+        let now = Instant::now();
+        let live_snapshot = live_snapshot_retry(&view.target).ok();
+        let probe = live_snapshot.as_ref().unwrap_or(&member.snapshot);
+        let thread_owner = left_held
+            .then(|| {
+                thread_drag_owner_retry(&view.input, original, probe)
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        let sibling_drag = left_held
+            && match thread_owner {
+                Some(ThreadDragOwner::SiblingActive(_)) => true,
+                Some(ThreadDragOwner::SiblingPending(hwnd)) => view.allows_pending_thread_drag(
+                    crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
+                    now,
+                ),
                 None => {
                     // SAFETY: read-only foreground query during a bounded pending transition.
                     unsafe { GetForegroundWindow() }.0.is_null()
                         && view
-                            .pending_sibling_handoff
-                            .is_some_and(|(_, deadline)| Instant::now() < deadline)
+                            .pending_thread_drag
+                            .is_some_and(|pending| now < pending.deadline)
                 }
+                _ => false,
             };
+        let source_drag = left_held
+            && match thread_owner {
+                Some(ThreadDragOwner::SourceMove { .. }) => true,
+                Some(ThreadDragOwner::SourcePending) => view.allows_pending_thread_drag(
+                    crate::attachment::PendingThreadDragTarget::Source,
+                    now,
+                ),
+                _ => false,
+            };
+        let source_pending_gap = left_held
+            && matches!(thread_owner, Some(ThreadDragOwner::SourcePending))
+            && view.allows_pending_thread_drag(
+                crate::attachment::PendingThreadDragTarget::Source,
+                now,
+            );
         if !self.gesture_identity_current(&identity)
             || self.catalog_fault.is_some()
             || self.viewport.busy()
             || self.cleanup_recovery.is_some()
             || member.role != WindowRole::Independent
-            || member.snapshot.owner != original.owner
-            || (!member.snapshot.foreground && !sibling_handoff)
-            || !member.snapshot.visible
-            || !member.snapshot.enabled
-            || member.snapshot.minimized
-            || member.snapshot.maximized != original.maximized
+            || probe.owner != original.owner
+            || (!probe.foreground && !sibling_drag && !source_pending_gap)
+            || (!probe.visible && !sibling_drag)
+            || !probe.enabled
+            || probe.minimized
+            || (probe.maximized != original.maximized
+                && !(source_drag && original.maximized && !probe.maximized))
             || view.target.id() != original.id
             || member.target.id() != original.id
             || !input.keyboard.synchronized
@@ -519,20 +542,23 @@ impl Runtime {
         let Some((identity, original, held)) = self.hit_tests.drag.observation_binding(now) else {
             return false;
         };
+        let active_or_pending_thread_drag =
+            held && (self.thread_drag_active() || self.thread_drag_pending());
         self.root_gesture_scope(identity, original, held)
             .is_some_and(|(scope, target)| {
                 let desktop = self.desktop_catalog_revision();
                 let desktop_active = desktop.is_some() && desktop == self.observed_desktop_revision;
                 self.catalog
                     .retains_root_grant(scope.identity.app(), original, desktop_active)
-                    && target.snapshot().is_ok_and(|current| {
-                        resize::same_content_frame(original, &current)
-                            && (!original.maximized
-                                || original.layout_matches(&current)
-                                    && original.position_revision == current.position_revision
-                                    && original.window == current.window
-                                    && original.client == current.client)
-                    })
+                    && (active_or_pending_thread_drag
+                        || live_snapshot_retry(target).is_ok_and(|current| {
+                            resize::same_content_frame(original, &current)
+                                && (!original.maximized
+                                    || original.layout_matches(&current)
+                                        && original.position_revision == current.position_revision
+                                        && original.window == current.window
+                                        && original.client == current.client)
+                        }))
             })
     }
 
@@ -660,7 +686,7 @@ impl Runtime {
                 }
                 // Record terminal intent, without authorizing a write. If the
                 // root already owned a native loop it must retain that route.
-                let root = self.root_move_capture().is_ok() || self.sibling_move_capture();
+                let root = self.root_move_capture().is_ok() || self.thread_drag_active();
                 self.hit_tests
                     .drag
                     .pending
@@ -721,46 +747,79 @@ impl Runtime {
         self.hit_tests.drag.active.is_some() || self.hit_tests.drag.pending.is_some()
     }
 
-    pub(in crate::runtime) fn sibling_move_capture(&self) -> bool {
+    pub(in crate::runtime) fn thread_drag_active(&self) -> bool {
         let Some(press) = self.hit_tests.drag.active.as_ref() else {
             return false;
         };
+        if matches!(press.motion, Motion::Resizing(_)) {
+            return false;
+        }
         let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
             return false;
         };
-        view.target.id() == press.original.id
-            && view
-                .target
-                .snapshot()
-                .ok()
-                .and_then(|snapshot| view.input.sibling_move_handoff(&snapshot).ok().flatten())
-                .is_some()
+        if view.target.id() != press.original.id {
+            return false;
+        }
+        let live = live_snapshot_retry(&view.target).ok();
+        let probe = live.as_ref().unwrap_or(&view.previous);
+        match thread_drag_owner_retry(&view.input, &press.original, probe) {
+            Ok(Some(owner)) => press.handles_thread_drag(owner, probe),
+            _ => false,
+        }
     }
 
-    pub(super) fn sibling_handoff_pending(&self) -> bool {
+    pub(super) fn thread_drag_source_releasable(&self) -> bool {
         let Some(press) = self.hit_tests.drag.active.as_ref() else {
             return false;
         };
         let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
             return false;
         };
-        view.target.id() == press.original.id
-            && view
-                .target
-                .snapshot()
-                .ok()
-                .and_then(|snapshot| {
-                    view.input
-                        .sibling_move_handoff_state(&snapshot)
-                        .ok()
-                        .flatten()
-                })
-                .is_some_and(|state| match state {
-                    anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd) => {
-                        view.allows_pending_sibling_handoff(hwnd, Instant::now())
-                    }
-                    anyremote_windows_control::SiblingMoveHandoff::Active(_) => false,
-                })
+        if view.target.id() != press.original.id {
+            return false;
+        }
+        let live = live_snapshot_retry(&view.target).ok();
+        let probe = live.as_ref().unwrap_or(&view.previous);
+        matches!(
+            thread_drag_owner_retry(&view.input, &press.original, probe),
+            Ok(Some(ThreadDragOwner::SourcePending))
+        )
+    }
+
+    pub(super) fn thread_drag_pending(&self) -> bool {
+        let Some(press) = self.hit_tests.drag.active.as_ref() else {
+            return false;
+        };
+        let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
+            return false;
+        };
+        if view.target.id() != press.original.id {
+            return false;
+        }
+        let now = Instant::now();
+        let live = live_snapshot_retry(&view.target).ok();
+        let probe = live.as_ref().unwrap_or(&view.previous);
+        match thread_drag_owner_retry(&view.input, &press.original, probe)
+            .ok()
+            .flatten()
+        {
+            Some(ThreadDragOwner::SiblingPending(hwnd)) => view.allows_pending_thread_drag(
+                crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
+                now,
+            ),
+            Some(ThreadDragOwner::SourcePending) => view.allows_pending_thread_drag(
+                crate::attachment::PendingThreadDragTarget::Source,
+                now,
+            ),
+            None => {
+                // SAFETY: read-only foreground query during a bounded pending transition.
+                unsafe { GetForegroundWindow() }.0.is_null()
+                    && view
+                        .pending_thread_drag
+                        .is_some_and(|pending| now < pending.deadline)
+            }
+            _ => false,
+        }
     }
 
     pub(in crate::runtime) fn content_release_endpoint(
@@ -789,7 +848,8 @@ impl Runtime {
                 .is_some_and(|id| id != press.identity.hit())
             || press.motion != Motion::Undecided
             || self.root_move_capture().is_ok()
-            || self.sibling_move_capture()
+            || self.thread_drag_active()
+            || self.thread_drag_source_releasable()
         {
             return None;
         }
@@ -903,11 +963,11 @@ impl Runtime {
         let pending = self.hit_tests.drag.pending.as_ref()?;
         let dispatch = self.dispatch_deadline(&pending.requests.front()?.request);
         let mut deadline = dispatch.map_or(pending.deadline(), |at| at.min(pending.deadline()));
-        if self.catalog_fault.is_none() && self.sibling_move_capture() {
+        if self.catalog_fault.is_none() && self.thread_drag_active() {
             deadline = deadline.min(Instant::now());
-        } else if self.sibling_handoff_pending() {
-            // Bounded short wakeup only while a same-thread sibling window is
-            // settling capture / GUI_INMOVESIZE (at most SIBLING_HANDOFF_GRACE).
+        } else if self.thread_drag_pending() {
+            // Bounded short wakeup only while a same-thread drag transition is
+            // settling capture / GUI_INMOVESIZE (at most THREAD_DRAG_GRACE).
             deadline = deadline.min(Instant::now() + Duration::from_millis(8));
         }
         Some(deadline)
@@ -924,10 +984,13 @@ impl Runtime {
             if !is_left_up(request) {
                 return rt.input_once(connection, request);
             }
-            if rt.root_move_capture().is_ok() || rt.sibling_move_capture() {
+            if rt.root_move_capture().is_ok()
+                || rt.thread_drag_active()
+                || rt.thread_drag_source_releasable()
+            {
                 return rt.input_once_at(connection, request, None);
             }
-            if rt.sibling_handoff_pending() {
+            if rt.thread_drag_pending() {
                 return false;
             }
             if !require_root
@@ -984,7 +1047,7 @@ impl Runtime {
         );
         if !(pending.ready(sealed)
             || sealed.is_some() && dispatch_ready
-            || self.catalog_fault.is_none() && self.sibling_move_capture())
+            || self.catalog_fault.is_none() && self.thread_drag_active())
         {
             self.hit_tests.drag.pending = Some(pending);
             return;

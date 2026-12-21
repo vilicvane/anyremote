@@ -53,7 +53,7 @@ impl Passive {
             target,
             input,
             drag_visual_press: _,
-            pending_sibling_handoff: _,
+            pending_thread_drag: _,
             input_epoch_floor,
             previous,
             family_foreground,
@@ -81,7 +81,7 @@ impl Passive {
                 target: self.target,
                 input,
                 drag_visual_press: None,
-                pending_sibling_handoff: None,
+                pending_thread_drag: None,
                 input_epoch_floor: self.epoch_floor,
                 previous: self.previous,
                 family_foreground: self.family_foreground,
@@ -615,10 +615,53 @@ impl Runtime {
         self.parallel.sequences.remove(&attachment);
     }
 
-    /// Publish live position updates for parked passive views while a sibling
-    /// drag/move handoff is active, even when continuous motion keeps full
-    /// desktop catalog discovery retrying.
-    pub(in crate::runtime) fn publish_live_parked_positions(&mut self) {
+    /// Publish live position updates during an active same-thread window drag,
+    /// even when continuous motion keeps full desktop catalog discovery retrying.
+    /// For `SourceMove`, broadcasts the moving primary window with its live
+    /// `RootTranslation` tag; for `SiblingActive`, broadcasts moving parked
+    /// sibling views.
+    pub(in crate::runtime) fn publish_live_drag_positions(
+        &mut self,
+        owner: anyremote_windows_control::ThreadDragOwner,
+    ) {
+        if owner.is_source_move() {
+            let update = self
+                .active
+                .as_ref()
+                .and_then(|active| active.view.window().ok())
+                .and_then(|view| {
+                    let snapshot =
+                        crate::runtime::hit_test::live_snapshot_retry(&view.target).ok()?;
+                    if snapshot.client == view.previous.client
+                        && snapshot.window == view.previous.window
+                        && snapshot.maximized == view.previous.maximized
+                    {
+                        return None;
+                    }
+                    let window = self.info(&view.target, &snapshot).ok()?;
+                    Some((snapshot, window))
+                });
+            if let Some((snapshot, window)) = update {
+                if let Some(active) = self.active.as_mut()
+                    && let Ok(view) = active.view.window_mut()
+                {
+                    view.previous = snapshot.clone();
+                }
+                self.announced.insert(window.window_id, window.clone());
+                for connection in self.clients.keys().copied().collect::<Vec<_>>() {
+                    let root_translation =
+                        self.directory_translation_with(connection, &window, Some(&snapshot));
+                    self.control_event(
+                        connection,
+                        ServerEvent::WindowChanged {
+                            window: window.clone(),
+                            root_translation,
+                        },
+                    );
+                }
+            }
+            return;
+        }
         if self.parallel.parked.is_empty() {
             return;
         }

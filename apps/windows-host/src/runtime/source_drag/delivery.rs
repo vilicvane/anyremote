@@ -30,7 +30,7 @@ enum Delivery {
     Source(Submitted),
     Mapped(MappedLanding),
     Workspace(WorkspaceMotion),
-    Sibling(ScreenPoint),
+    ThreadDrag(ScreenPoint),
 }
 
 #[derive(Default)]
@@ -64,8 +64,8 @@ impl DeliveryLedger {
         }
     }
 
-    pub(super) fn is_sibling(&self) -> bool {
-        matches!(self.last, Some(Delivery::Sibling(_)))
+    pub(super) fn is_thread_drag(&self) -> bool {
+        matches!(self.last, Some(Delivery::ThreadDrag(_)))
     }
 
     pub(super) fn last_submitted_point(&self) -> Option<ScreenPoint> {
@@ -73,7 +73,7 @@ impl DeliveryLedger {
             Some(Delivery::Source(submitted)) => Some(submitted.point),
             Some(Delivery::Mapped(landing)) => Some(landing.point),
             Some(Delivery::Workspace(motion)) => Some(motion.point),
-            Some(Delivery::Sibling(point)) => Some(*point),
+            Some(Delivery::ThreadDrag(point)) => Some(*point),
             None => None,
         }
     }
@@ -86,7 +86,7 @@ impl DeliveryLedger {
     pub(super) fn outside(&self, source: u64) -> bool {
         match &self.last {
             Some(Delivery::Source(_)) | None => false,
-            Some(Delivery::Mapped(_)) | Some(Delivery::Sibling(_)) => true,
+            Some(Delivery::Mapped(_)) | Some(Delivery::ThreadDrag(_)) => true,
             Some(Delivery::Workspace(motion)) => motion.attachment != Some(source),
         }
     }
@@ -117,8 +117,8 @@ impl DeliveryLedger {
         self.destination_dispatch = None;
     }
 
-    pub(super) fn record_sibling(&mut self, point: ScreenPoint) {
-        self.last = Some(Delivery::Sibling(point));
+    pub(super) fn record_thread_drag(&mut self, point: ScreenPoint) {
+        self.last = Some(Delivery::ThreadDrag(point));
         self.destination_dispatch = None;
     }
 
@@ -416,14 +416,14 @@ mod tests {
         assert_eq!(ledger.last_submitted_point(), Some(workspace_pt));
 
         let sibling_pt = ScreenPoint { x: 640, y: 360 };
-        ledger.record_sibling(sibling_pt);
-        assert!(ledger.is_sibling());
+        ledger.record_thread_drag(sibling_pt);
+        assert!(ledger.is_thread_drag());
         assert_eq!(ledger.last_submitted_point(), Some(sibling_pt));
         assert!(ledger.outside(1));
         assert_eq!(ledger.destination_dispatch, None);
 
         ledger.clear();
-        assert!(!ledger.is_sibling());
+        assert!(!ledger.is_thread_drag());
         assert_eq!(ledger.last_submitted_point(), None);
     }
 }

@@ -9,7 +9,7 @@ use windows::Win32::{
 };
 #[path = "source_drag.rs"]
 mod source_drag;
-pub(super) use source_drag::awaiting_drop_target;
+pub(super) use source_drag::{awaiting_drop_target, live_snapshot_retry};
 #[cfg(test)]
 mod tests;
 

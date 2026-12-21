@@ -510,10 +510,17 @@ fn scene_invalidated(error: &anyhow::Error) -> bool {
         Some(
             anyremote_windows_control::Error::StateChanged
                 | anyremote_windows_control::Error::StaleTarget
+                | anyremote_windows_control::Error::InvalidTarget(_)
         )
     ) || error
         .downcast_ref::<anyremote_windows_capture::Error>()
-        .is_some_and(|error| error.kind() == anyremote_windows_capture::ErrorKind::SourceClosed)
+        .is_some_and(|error| {
+            matches!(
+                error.kind(),
+                anyremote_windows_capture::ErrorKind::SourceClosed
+                    | anyremote_windows_capture::ErrorKind::InvalidArgument
+            )
+        })
 }
 
 pub(crate) fn run(software: bool, diagnostics: bool) -> Result<()> {
@@ -648,9 +655,21 @@ mod tests {
     #[test]
     fn topology_races_retire_the_scene_instead_of_failing_the_worker() {
         use anyremote_windows_control::Error;
-        for error in [Error::StateChanged, Error::StaleTarget] {
+        for error in [
+            Error::StateChanged,
+            Error::StaleTarget,
+            Error::InvalidTarget("window is not a top-level window on this desktop"),
+        ] {
             assert!(scene_invalidated(&error.into()));
         }
+        let invalid_capture = anyremote_windows_capture::Capture::start(
+            anyremote_windows_capture::Target::Window(HWND::default()),
+            anyremote_windows_capture::Options::default(),
+            || {},
+        )
+        .err()
+        .unwrap();
+        assert!(scene_invalidated(&invalid_capture.into()));
         // A broken packet/codec is a terminal worker error, not a request to
         // silently retry a poisoned encoder or retain incomplete credit state.
         assert!(!scene_invalidated(&anyhow::anyhow!("codec failed")));

@@ -6,7 +6,7 @@ use anyremote_windows_control::{DragWorkspace, ScreenPoint};
 /// native deliveries are owned by the press ledger.
 pub(super) struct LandingGrant {
     generation: Option<u64>,
-    workspace: Option<DragWorkspace>,
+    pub(super) workspace: Option<DragWorkspace>,
 }
 
 // Ordinary captured controls handle their own button sequence. Only the
@@ -19,6 +19,32 @@ fn source_owns_capture(source: &WindowSnapshot) -> bool {
     };
     // SAFETY: compare capture HWND relationship against the source window.
     unsafe { info.hwndCapture == source.hwnd || IsChild(source.hwnd, info.hwndCapture).as_bool() }
+}
+
+fn prewrite_landing_error(
+    error: anyhow::Error,
+    baseline: &WindowSnapshot,
+    target: &TrackedWindow,
+) -> anyhow::Error {
+    let error = deferred::prewrite_error(error);
+    if deferred::is_deferred(&error) {
+        return error;
+    }
+    // If the source root moved, lost foreground (e.g. spawned a sibling), or
+    // hid (e.g. merged its single tab into another window) during the prewrite
+    // landing read, defer to the next observation instead of treating the race
+    // as stale client geometry.
+    match target.snapshot() {
+        Err(anyremote_windows_control::Error::StateChanged) => deferred::awaiting_observation(),
+        Ok(live)
+            if !live.visible
+                || !live.foreground
+                || !crate::window_stream::same_landing(baseline, &live) =>
+        {
+            deferred::awaiting_observation()
+        }
+        _ => error,
+    }
 }
 
 fn current_physical_cursor() -> Option<ScreenPoint> {
@@ -129,11 +155,6 @@ impl Runtime {
             "source landing press expired"
         );
         let sample = req.gesture.context("missing pointer landing")?;
-        // Real root move/size loops retain their dedicated observed geometry
-        // route. A content receiver never gains this permission from its layout.
-        if self.root_move_capture().is_ok() {
-            return Ok(false);
-        }
         let press = self.hit_tests.drag.active.as_ref().context("press ended")?;
         let layout = press.layout.as_ref().context("layout offer ended")?;
         if layout.workspace.is_some() {
@@ -147,46 +168,51 @@ impl Runtime {
         let original_id = press.original.id;
         let original_position_revision = press.original.position_revision;
         let original_snapshot = press.original.clone();
-        let (current, sibling_active, sibling_pending) = {
-            let view = self
-                .active
-                .as_mut()
-                .context("view ended")?
-                .view
-                .window_mut()?;
-            let current = deferred::prewrite_read(|| view.target.snapshot())?;
-            let sibling_state = view
-                .input
-                .sibling_move_handoff_state(&current)
-                .map_err(anyhow::Error::from)?;
-            let active = matches!(
-                sibling_state,
-                Some(anyremote_windows_control::SiblingMoveHandoff::Active(_))
-            );
-            let pending = match sibling_state {
-                Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
-                    view.retain_pending_sibling_handoff(hwnd, Instant::now())
-                }
-                Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => {
-                    view.pending_sibling_handoff = None;
-                    false
-                }
-                None => false,
-            };
-            (current, active, pending)
+        let current = {
+            let view = self.active.as_ref().context("view ended")?.view.window()?;
+            deferred::prewrite_read(|| view.target.snapshot())?
         };
-        ensure!(
-            current.id == original_id
-                && (current.foreground || sibling_active || sibling_pending)
-                && current.layout_matches(&original_snapshot)
-                && current.position_revision == original_position_revision,
-            "source placement changed"
-        );
-        if sibling_pending {
-            return Err(deferred::awaiting_observation());
+        if let Some(handled) = self.try_thread_drag_input(req, &current)? {
+            return Ok(handled);
         }
-        if sibling_active {
-            return self.sibling_handoff_control_input(req, &current);
+        // Real root resize loops retain their dedicated observed geometry
+        // route. A content receiver never gains this permission from its layout.
+        if self.root_move_capture().is_ok() {
+            return Ok(false);
+        }
+        if !(current.id == original_id
+            && current.foreground
+            && current.layout_matches(&original_snapshot)
+            && current.position_revision == original_position_revision)
+        {
+            let src_gui = gui_thread_info(current.thread_id).ok();
+            let fg_gui = gui_thread_info(0).ok();
+            // SAFETY: read-only diagnostic foreground query on error path only.
+            let fg_hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            crate::diagnostic!(
+                "{}",
+                serde_json::json!({
+                    "event": "source_placement_changed",
+                    "request_id": req.id,
+                    "orig_max": original_snapshot.maximized,
+                    "cur_max": current.maximized,
+                    "orig_pos": original_position_revision,
+                    "cur_pos": current.position_revision,
+                    "orig_layout": original_snapshot.layout_revision,
+                    "cur_layout": current.layout_revision,
+                    "orig_win": [original_snapshot.window.left, original_snapshot.window.top, original_snapshot.window.right, original_snapshot.window.bottom],
+                    "cur_win": [current.window.left, current.window.top, current.window.right, current.window.bottom],
+                    "cur_fg": current.foreground,
+                    "cur_vis": current.visible,
+                    "src_hwnd": current.hwnd.0 as usize,
+                    "fg_hwnd": fg_hwnd.0 as usize,
+                    "src_flags": src_gui.map(|g| g.flags.0),
+                    "src_movesize": src_gui.map(|g| g.hwndMoveSize.0 as usize),
+                    "src_cap": src_gui.map(|g| g.hwndCapture.0 as usize),
+                    "fg_cap": fg_gui.map(|g| g.hwndCapture.0 as usize),
+                })
+            );
+            anyhow::bail!("source placement changed");
         }
         let press = self.hit_tests.drag.active.as_ref().context("press ended")?;
         let layout = press.layout.as_ref().context("layout offer ended")?;
@@ -216,8 +242,8 @@ impl Runtime {
             })
         };
         let destination = sample.over.map(|p| p.attachment);
-        let returned_from_sibling =
-            destination == Some(req.attachment) && press.delivery.is_sibling();
+        let returned_from_thread_drag =
+            destination == Some(req.attachment) && press.delivery.is_thread_drag();
         if let Some(workspace) = &layout.workspace
             && (destination != Some(req.attachment)
                 || press.delivery.outside(req.attachment)
@@ -227,7 +253,7 @@ impl Runtime {
             return self.workspace_control_input(connection, req, &current);
         }
         if destination == Some(req.attachment) {
-            if returned_from_sibling {
+            if returned_from_thread_drag {
                 // The dragged sibling window was re-docked back into the source
                 // root, restoring source foreground. Hand control cleanly back
                 // to the source route for subsequent motion or release.
@@ -236,9 +262,17 @@ impl Runtime {
                 state.active.as_mut().unwrap().delivery.return_to_source();
                 return Ok(false);
             }
+            let source_target = self
+                .active
+                .as_ref()
+                .context("view ended")?
+                .view
+                .window()?
+                .target
+                .clone();
             let (_, point) = self
                 .layout_pixel(connection, req.attachment, layout.generation, sample.over)
-                .map_err(deferred::prewrite_error)?
+                .map_err(|err| prewrite_landing_error(err, &current, &source_target))?
                 .context("source landing is covered")?;
             if moving {
                 ensure!(
@@ -266,9 +300,17 @@ impl Runtime {
             state.active.as_mut().unwrap().delivery.return_to_source();
             return Ok(false);
         }
+        let source_target = self
+            .active
+            .as_ref()
+            .context("view ended")?
+            .view
+            .window()?
+            .target
+            .clone();
         let point = self
             .layout_pixel(connection, req.attachment, layout.generation, sample.over)
-            .map_err(deferred::prewrite_error)?;
+            .map_err(|err| prewrite_landing_error(err, &current, &source_target))?;
         let press = self.hit_tests.drag.active.as_mut().unwrap();
         let last = press.delivery.take_mapped();
         let view = self.active.as_mut().unwrap().view.window_mut()?;
@@ -321,9 +363,17 @@ impl Runtime {
         let epoch = press.identity.epoch();
         let anchor = press.anchor;
         let down = press.identity.point();
+        let source_target = self
+            .active
+            .as_ref()
+            .context("view ended")?
+            .view
+            .window()?
+            .target
+            .clone();
         let target = self
             .layout_destination(connection, req.attachment, generation, sample.over)
-            .map_err(deferred::prewrite_error)?;
+            .map_err(|err| prewrite_landing_error(err, current, &source_target))?;
         let signed = match req.command {
             InputCommand::PointerMove { point, .. } | InputCommand::Button { point, .. } => point,
             _ => unreachable!(),
@@ -346,7 +396,8 @@ impl Runtime {
         let shield_landing = if let Some((root, _)) = &target {
             self.hit_tests.drag.shield.prepare_mapped(cursor, point);
             if moving && captured {
-                self.reveal_workspace_member(connection, req.attachment, generation, root, point)?;
+                self.reveal_workspace_member(connection, req.attachment, generation, root, point)
+                    .map_err(deferred::prewrite_error)?;
             }
             None
         } else if captured {
@@ -416,7 +467,7 @@ impl Runtime {
                     .record_workspace(req.attachment, motion, Instant::now());
                 return Ok(true);
             }
-        } else if press.delivery.workspace_motion().is_some() || press.delivery.is_sibling() {
+        } else if press.delivery.workspace_motion().is_some() || press.delivery.is_thread_drag() {
             if press.delivery.workspace_motion().is_some()
                 && let Err(error) = press.delivery.check_workspace_release(
                     req,
@@ -474,78 +525,6 @@ impl Runtime {
         // Use the existing source route until there is an observed handoff.
         press.delivery.return_to_source();
         Ok(false)
-    }
-
-    fn sibling_handoff_control_input(
-        &mut self,
-        req: &InputRequest,
-        current: &WindowSnapshot,
-    ) -> Result<bool> {
-        let super::State {
-            active: active_press,
-            shield,
-            ..
-        } = &mut self.hit_tests.drag;
-        shield.hide();
-        let press = active_press
-            .as_mut()
-            .context("sibling handoff press ended")?;
-        let epoch = press.identity.epoch();
-        let anchor = press.anchor;
-        let down = press.identity.point();
-        let view = self
-            .active
-            .as_mut()
-            .context("view ended")?
-            .view
-            .window_mut()?;
-
-        if let InputCommand::PointerMove { point: signed, .. } = req.command {
-            let requested = ScreenPoint {
-                x: i32::try_from(i64::from(anchor[0]) + i64::from(signed[0]) - i64::from(down[0]))?,
-                y: i32::try_from(i64::from(anchor[1]) + i64::from(signed[1]) - i64::from(down[1]))?,
-            };
-            let destination = match press.layout.as_ref().and_then(|l| l.workspace.as_ref()) {
-                Some(workspace) => workspace.reachable_point(requested)?,
-                None => requested,
-            };
-            let delivered = match view
-                .input
-                .try_move_sibling_handoff(epoch, current, destination)
-            {
-                Ok(Some(delivered)) => delivered,
-                Ok(None) => return Err(deferred::awaiting_observation()),
-                Err(error) => {
-                    press.delivery.clear();
-                    return Err(error.into());
-                }
-            };
-            press.delivery.record_sibling(delivered);
-            self.publish_live_parked_positions();
-            return Ok(true);
-        }
-
-        let expected = press
-            .delivery
-            .last_submitted_point()
-            .context("sibling release lacks a submitted endpoint")?;
-        if !view
-            .input
-            .try_release_sibling_handoff(epoch, current, expected)?
-        {
-            return Err(deferred::awaiting_observation());
-        }
-        view.drag_visual_press = None;
-        crate::diagnostic!(
-            "{}",
-            serde_json::json!({
-                "event": "sibling_handoff_release",
-                "request_id": req.id,
-                "source": req.attachment,
-                "landed": [expected.x, expected.y],
-            })
-        );
-        Ok(true)
     }
 }
 

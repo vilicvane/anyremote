@@ -282,7 +282,7 @@ fn microphone_scope_uses_live_selection_and_lifetime_without_cached_foreground()
         view: ViewResources::Window(Box::new(WindowView {
             input: InputController::new(target.clone()).unwrap(),
             drag_visual_press: None,
-            pending_sibling_handoff: None,
+            pending_thread_drag: None,
             input_epoch_floor: 0,
             target: target.clone(),
             previous,

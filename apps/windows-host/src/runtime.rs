@@ -541,7 +541,7 @@ pub(crate) fn run(
             runtime.observe_displays(false);
             runtime.hit_tests.poll_shield();
             runtime.observe();
-            runtime.expire_pending_sibling_handoff();
+            runtime.expire_pending_thread_drag();
             runtime.advance_launch_handoffs();
             runtime.advance_held_moves();
             runtime.announce_attention();
@@ -640,7 +640,7 @@ impl Runtime {
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.held_move_deadline())
-            .chain(self.pending_sibling_handoff_deadline())
+            .chain(self.pending_thread_drag_deadline())
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.workspace_launch.as_ref().map(|launch| launch.next))
@@ -1371,7 +1371,8 @@ impl Runtime {
             && let ViewResources::Window(view) = &mut active.view
         {
             view.drag_visual_press = None;
-            view.pending_sibling_handoff = None;
+            view.pending_thread_drag = None;
+            let _ = view.stream.set_allow_translation(false);
         }
         self.cancel_held_moves(None, None, "input ownership is being released");
         // A view release ends every offered, delivered and released gesture
@@ -1703,18 +1704,18 @@ impl Runtime {
                         "display observation is unavailable"
                     );
                 } else {
-                    // During an active same-thread sibling move/capture handoff,
-                    // every injected mouse move moves the sibling window and
-                    // advances the desktop WinEvent revision. The sibling move
-                    // path validates live Win32 state directly before SendInput
-                    // without reading the cached catalog, so skip the per-move
-                    // catalog barrier and let the actor loop publish WindowChanged
+                    // During an active same-thread window drag (either the primary
+                    // root translating or a torn-off/target sibling window), every
+                    // injected mouse move advances the desktop WinEvent revision.
+                    // The thread-drag path validates live Win32 state directly
+                    // before SendInput without reading the cached catalog, so skip
+                    // the per-move catalog barrier and publish WindowChanged
                     // asynchronously without stalling or expiring held moves.
-                    let active_sibling_move =
+                    let active_thread_drag =
                         matches!(request.command, InputCommand::PointerMove { .. })
                             && self.catalog_fault.is_none()
-                            && self.sibling_move_capture();
-                    if !active_sibling_move {
+                            && self.thread_drag_active();
+                    if !active_thread_drag {
                         self.observe();
                         if matches!(&request.command, InputCommand::Keyboard { events, .. }
                             if events.iter().all(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })))
@@ -2104,13 +2105,20 @@ impl Runtime {
                 .as_ref()
                 .and_then(|active| active.view.window().ok())
                 .is_some_and(|view| {
-                    view.family_foreground
-                        && view
-                            .target
-                            .snapshot()
-                            .is_ok_and(|snapshot| !snapshot.foreground)
+                    crate::runtime::hit_test::live_snapshot_retry(&view.target).is_ok_and(
+                        |snapshot| {
+                            (view.family_foreground && !snapshot.foreground)
+                                || snapshot.window != view.previous.window
+                                || snapshot.maximized != view.previous.maximized
+                        },
+                    )
                 })
         {
+            if let Some(active) = &mut self.active
+                && let ViewResources::Window(view) = &mut active.view
+            {
+                let _ = view.stream.set_allow_translation(false);
+            }
             self.observe();
         }
         true
@@ -2420,19 +2428,20 @@ impl Runtime {
                 )
             ) {
                 let now = Instant::now();
-                let sibling_active = !published
+                let thread_drag_active = !published
                     && matches!(
                         error.downcast_ref::<anyremote_windows_control::Error>(),
                         Some(anyremote_windows_control::Error::StateChanged)
                     )
-                    && self.sibling_move_capture();
+                    && self.thread_drag_active();
                 let recovery = self
                     .observation_recovery
                     .get_or_insert_with(|| ObservationRecovery::new(now));
-                if sibling_active && !recovery.cleanup_started {
-                    // A live dragged sibling window legitimately moves across
-                    // screens for multiple seconds; keep retrying discovery
-                    // without escalating continuous motion into a session fault.
+                if thread_drag_active && !recovery.cleanup_started {
+                    // A live dragged window (primary root or same-thread sibling)
+                    // legitimately moves across screens for multiple seconds; keep
+                    // retrying discovery without escalating continuous motion into
+                    // a session fault.
                     recovery.started = now;
                 }
                 if recovery.retry(now) {
@@ -2487,7 +2496,7 @@ impl Runtime {
         }
     }
 
-    pub(in crate::runtime) fn sibling_move_handoff_retained(&self) -> bool {
+    pub(in crate::runtime) fn thread_drag_retained(&self) -> bool {
         let Some(active) = &self.active else {
             return false;
         };
@@ -2498,37 +2507,47 @@ impl Runtime {
             return false;
         }
         let now = Instant::now();
-        let state = view
-            .target
-            .snapshot()
-            .ok()
-            .and_then(|snap| view.input.sibling_move_handoff_state(&snap).ok().flatten());
+        let snap = crate::runtime::hit_test::live_snapshot_retry(&view.target).ok();
+        let probe = snap.as_ref().unwrap_or(&view.previous);
+        let original = self.active_drag_original().unwrap_or(&view.previous);
+        let state = view.input.thread_drag_owner(original, probe).ok().flatten();
         match state {
-            Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => true,
-            Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
-                view.allows_pending_sibling_handoff(hwnd, now)
-            }
+            Some(
+                anyremote_windows_control::ThreadDragOwner::SourceMove { .. }
+                | anyremote_windows_control::ThreadDragOwner::SiblingActive(_),
+            ) => true,
+            Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(hwnd)) => view
+                .allows_pending_thread_drag(
+                    crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
+                    now,
+                ),
+            Some(anyremote_windows_control::ThreadDragOwner::SourcePending) => view
+                .allows_pending_thread_drag(
+                    crate::attachment::PendingThreadDragTarget::Source,
+                    now,
+                ),
             None => {
                 // SAFETY: read-only foreground query during a bounded pending transition.
                 unsafe { GetForegroundWindow() }.0.is_null()
                     && view
-                        .pending_sibling_handoff
-                        .is_some_and(|(_, deadline)| now < deadline)
+                        .pending_thread_drag
+                        .is_some_and(|pending| now < pending.deadline)
             }
         }
     }
 
-    fn pending_sibling_handoff_deadline(&self) -> Option<Instant> {
+    fn pending_thread_drag_deadline(&self) -> Option<Instant> {
         self.active
             .as_ref()?
             .view
             .window()
             .ok()?
-            .pending_sibling_handoff
-            .map(|(_, deadline)| deadline)
+            .pending_thread_drag
+            .map(|pending| pending.deadline)
     }
 
-    fn expire_pending_sibling_handoff(&mut self) {
+    fn expire_pending_thread_drag(&mut self) {
+        let drag_original = self.active_drag_original().cloned();
         let should_release = {
             let Some(active) = &mut self.active else {
                 return;
@@ -2536,27 +2555,49 @@ impl Runtime {
             let Ok(view) = active.view.window_mut() else {
                 return;
             };
-            let Some((_, deadline)) = view.pending_sibling_handoff else {
+            let Some(pending) = view.pending_thread_drag else {
                 return;
             };
             let now = Instant::now();
-            let snapshot = view.target.snapshot().ok();
-            let state = snapshot
-                .as_ref()
-                .and_then(|snap| view.input.sibling_move_handoff_state(snap).ok().flatten());
-            if snapshot.as_ref().is_some_and(|snap| snap.foreground)
-                || matches!(
-                    state,
-                    Some(anyremote_windows_control::SiblingMoveHandoff::Active(_))
+            let snapshot = crate::runtime::hit_test::live_snapshot_retry(&view.target).ok();
+            let probe = snapshot.as_ref().unwrap_or(&view.previous);
+            let original = drag_original.as_ref().unwrap_or(&view.previous);
+            let state = view.input.thread_drag_owner(original, probe).ok().flatten();
+            if matches!(
+                state,
+                Some(
+                    anyremote_windows_control::ThreadDragOwner::SourceMove { .. }
+                        | anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
                 )
+            ) || (snapshot.as_ref().is_some_and(|snap| snap.foreground)
+                && !matches!(
+                    state,
+                    Some(anyremote_windows_control::ThreadDragOwner::SourcePending)
+                ))
             {
-                view.pending_sibling_handoff = None;
+                view.pending_thread_drag = None;
                 false
-            } else if now >= deadline || !view.input.owns_button(anyremote_input::Button::Left) {
-                view.pending_sibling_handoff = None;
-                view.family_foreground
-            } else if let Some(anyremote_windows_control::SiblingMoveHandoff::Pending(h)) = state {
-                view.pending_sibling_handoff = Some((h, deadline));
+            } else if now >= pending.deadline
+                || !view.input.owns_button(anyremote_input::Button::Left)
+            {
+                view.pending_thread_drag = None;
+                view.family_foreground && !snapshot.as_ref().is_some_and(|snap| snap.foreground)
+            } else if let Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(h)) =
+                state
+            {
+                view.pending_thread_drag = Some(crate::attachment::PendingThreadDrag {
+                    target: crate::attachment::PendingThreadDragTarget::Sibling(h),
+                    deadline: pending.deadline,
+                });
+                false
+            } else if matches!(
+                state,
+                Some(anyremote_windows_control::ThreadDragOwner::SourcePending)
+            ) {
+                view.pending_thread_drag = Some(crate::attachment::PendingThreadDrag {
+                    target: crate::attachment::PendingThreadDragTarget::Source,
+                    deadline: pending.deadline,
+                });
                 false
             } else {
                 // Keep waiting through transient null-foreground flickers until
@@ -2567,7 +2608,7 @@ impl Runtime {
                 if fg.0.is_null() {
                     false
                 } else {
-                    view.pending_sibling_handoff = None;
+                    view.pending_thread_drag = None;
                     view.family_foreground
                 }
             }
@@ -2614,6 +2655,7 @@ impl Runtime {
         let foreground = members
             .iter()
             .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.snapshot.foreground);
+        let drag_original = self.active_drag_original().cloned();
         let (was_family_foreground, retain_foreground) = {
             let view = self
                 .active
@@ -2621,36 +2663,44 @@ impl Runtime {
                 .expect("retained attachment")
                 .view
                 .window_mut()?;
-            let sibling_state = view
+            let original = drag_original.as_ref().unwrap_or(&view.previous);
+            let owner = view
                 .input
-                .sibling_move_handoff_state(&previous)
+                .thread_drag_owner(original, &previous)
                 .ok()
                 .flatten();
             let retain = if foreground {
-                view.pending_sibling_handoff = None;
+                if !matches!(
+                    owner,
+                    Some(anyremote_windows_control::ThreadDragOwner::SourcePending)
+                ) {
+                    view.pending_thread_drag = None;
+                }
                 true
             } else {
-                match sibling_state {
-                    Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => {
-                        view.pending_sibling_handoff = None;
+                match owner {
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_)) => {
+                        view.pending_thread_drag = None;
                         true
                     }
-                    Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
-                        view.retain_pending_sibling_handoff(hwnd, Instant::now())
-                    }
-                    None => {
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(hwnd)) => view
+                        .retain_pending_thread_drag(
+                            crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
+                            Instant::now(),
+                        ),
+                    _ => {
                         let now = Instant::now();
                         // SAFETY: read-only foreground query during a bounded pending transition.
                         let fg_null = unsafe { GetForegroundWindow() }.0.is_null();
                         if fg_null
                             && view.input.owns_button(anyremote_input::Button::Left)
                             && view
-                                .pending_sibling_handoff
-                                .is_some_and(|(_, deadline)| now < deadline)
+                                .pending_thread_drag
+                                .is_some_and(|pending| now < pending.deadline)
                         {
                             true
                         } else {
-                            view.pending_sibling_handoff = None;
+                            view.pending_thread_drag = None;
                             false
                         }
                     }

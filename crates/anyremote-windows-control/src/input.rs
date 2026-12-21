@@ -532,18 +532,65 @@ pub fn hover_desktop_wheel(
     })
 }
 
-/// State of a same-thread sibling top-level window foreground handoff during an
-/// owned left-button drag (for example, a browser or IDE tearing out a tab into
-/// a new top-level window on the same UI thread).
+/// Live same-thread ownership of an active held left-button window drag started
+/// on the controller's primary window (same UI thread, no menu mode, and no
+/// out-of-process system drag handoff).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SiblingMoveHandoff {
-    /// The origin window's UI thread foregrounded a visible top-level sibling
-    /// outside the origin's owned family, before that sibling enters its native
-    /// `WM_SYSCOMMAND` move/size loop (`GUI_INMOVESIZE`).
-    Pending(HWND),
-    /// The sibling top-level window is foreground and actively owns
-    /// `GUI_INMOVESIZE` and mouse capture on the origin's UI thread.
-    Active(HWND),
+pub enum ThreadDragOwner {
+    /// The primary window itself is being moved (translated) by its own UI
+    /// thread — either inside Windows' native `WM_SYSCOMMAND` move loop
+    /// (`native_loop == true`) or via application-driven `SetWindowPos` while
+    /// the primary window or one of its children holds live mouse capture
+    /// (`native_loop == false`, e.g. dragging a single-tab window by its tab).
+    /// Also covers a maximized primary window that just un-maximized into
+    /// either form of translation.
+    SourceMove {
+        /// True when the primary window owns `GUI_INMOVESIZE` with
+        /// `hwndMoveSize == root` and `hwndCapture == root`.
+        native_loop: bool,
+    },
+    /// The primary window already translated or un-maximized during this held
+    /// press and is momentarily between capture/move-loop transitions (no
+    /// foreign capture). Callers bound this transition with a short grace window.
+    SourcePending,
+    /// A same-thread visible foreground top-level sibling window outside the
+    /// primary window's owned popup family actively owns `GUI_INMOVESIZE` or
+    /// live mouse capture on the primary window's UI thread.
+    SiblingActive(HWND),
+    /// The primary window's UI thread foregrounded a visible top-level sibling
+    /// outside the primary window's owned family before that sibling settled
+    /// into `GUI_INMOVESIZE` or mouse capture.
+    SiblingPending(HWND),
+}
+
+impl ThreadDragOwner {
+    /// Whether input can be injected immediately in screen coordinates.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::SourceMove { .. } | Self::SiblingActive(_))
+    }
+
+    /// Whether the gesture is currently translating the primary window itself.
+    pub fn is_source_move(self) -> bool {
+        matches!(self, Self::SourceMove { .. })
+    }
+
+    /// Whether the gesture currently belongs to the primary window (active or pending).
+    pub fn is_source(self) -> bool {
+        matches!(self, Self::SourceMove { .. } | Self::SourcePending)
+    }
+
+    /// Whether the gesture currently belongs to a same-thread sibling window.
+    pub fn is_sibling(self) -> bool {
+        matches!(self, Self::SiblingActive(_) | Self::SiblingPending(_))
+    }
+
+    /// Sibling window handle, if owned by a sibling.
+    pub fn sibling_hwnd(self) -> Option<HWND> {
+        match self {
+            Self::SiblingActive(hwnd) | Self::SiblingPending(hwnd) => Some(hwnd),
+            Self::SourceMove { .. } | Self::SourcePending => None,
+        }
+    }
 }
 
 impl InputController {
@@ -709,7 +756,8 @@ impl InputController {
 
     fn held_on_primary(&self) -> bool {
         let keys = self.keyboard.state();
-        let [(Button::Left, PointerTarget::Window(origin, _))] = self.pointer_targets.as_slice()
+        let [(Button::Left, PointerTarget::Window(origin, motion))] =
+            self.pointer_targets.as_slice()
         else {
             return false;
         };
@@ -719,6 +767,17 @@ impl InputController {
         let Ok(current) = origin.snapshot() else {
             return false;
         };
+        let moved = motion.down.is_some_and(|down| {
+            current.position_revision != down.position && current.layout_revision == down.layout
+        });
+        if self
+            .classify_thread_drag(None, &current, moved)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return true;
+        }
         if self
             .keyboard
             .backend()
@@ -727,17 +786,12 @@ impl InputController {
         {
             return false;
         }
-        (keys.pressed.is_empty()
+        keys.pressed.is_empty()
             && self
                 .system_drag
                 .borrow_mut()
                 .as_mut()
-                .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok()))
-            || self
-                .sibling_move_handoff_state(&current)
-                .ok()
-                .flatten()
-                .is_some()
+                .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok())
     }
 
     /// Actual accepted keyboard ownership, including incomplete cleanup.
@@ -800,14 +854,28 @@ impl InputController {
                 .is_some()
     }
 
-    /// Reports whether an owned left-button drag on the primary window is
-    /// transitioning into (`Pending`) or actively inside (`Active`) a
-    /// same-thread sibling top-level window's native `WM_SYSCOMMAND` move/size
-    /// loop (for example, tearing a browser tab out into a new top-level window).
-    pub fn sibling_move_handoff_state(
+    /// Classifies live same-thread window-drag ownership for an owned left
+    /// press that began on the primary window (`original` at DOWN, `current`
+    /// now). Unifies primary-window moves (`GUI_INMOVESIZE` and app-driven
+    /// `SetWindowPos + SetCapture`, including maximized restore-and-drag) and
+    /// same-thread sibling window drags (tab tear-out and cross-window merge).
+    pub fn thread_drag_owner(
         &self,
-        source: &WindowSnapshot,
-    ) -> Result<Option<SiblingMoveHandoff>, Error> {
+        original: &WindowSnapshot,
+        current: &WindowSnapshot,
+    ) -> Result<Option<ThreadDragOwner>, Error> {
+        let moved = current.position_revision != original.position_revision
+            || !current.layout_matches(original)
+            || (original.maximized && !current.maximized);
+        self.classify_thread_drag(Some(original), current, moved)
+    }
+
+    fn classify_thread_drag(
+        &self,
+        original: Option<&WindowSnapshot>,
+        current: &WindowSnapshot,
+        moved: bool,
+    ) -> Result<Option<ThreadDragOwner>, Error> {
         let keys = self.keyboard.state();
         let [(Button::Left, PointerTarget::Window(origin, _))] = self.pointer_targets.as_slice()
         else {
@@ -816,7 +884,8 @@ impl InputController {
         if !self.only_left_owned()
             || !keys.synchronized
             || origin.id() != self.target().id()
-            || origin.id() != source.id
+            || origin.id() != current.id
+            || original.is_some_and(|orig| orig.id != current.id)
             || self
                 .system_drag
                 .borrow()
@@ -830,50 +899,116 @@ impl InputController {
         origin.validate()?;
         self.keyboard
             .backend()
-            .eligible_target(source, &keys.pressed)?;
+            .check_foreign_modifiers(current.thread_id, &keys.pressed)?;
 
-        let source_gui = gui_info(source.thread_id)?;
+        let source_gui = gui_info(current.thread_id)?;
         let fg_gui = gui_info(0)?;
-        let sibling = source_gui.hwndMoveSize;
-        if source_gui.flags.contains(GUI_INMOVESIZE)
-            && !sibling.0.is_null()
-            && sibling != origin.hwnd()
-        {
-            // SAFETY: Read-only foreground, root ancestor, and visibility queries.
-            let (foreground, root, visible) = unsafe {
-                (
-                    GetForegroundWindow(),
-                    GetAncestor(sibling, GA_ROOT),
-                    IsWindowVisible(sibling).as_bool(),
-                )
-            };
-            if root == sibling && origin.owns_thread_capture(sibling)? {
-                if source_gui.hwndCapture == sibling
-                    && fg_gui.hwndCapture == sibling
-                    && fg_gui.hwndMoveSize == sibling
-                    && foreground == sibling
-                    && visible
-                {
-                    return Ok(Some(SiblingMoveHandoff::Active(sibling)));
-                }
-                return Ok(Some(SiblingMoveHandoff::Pending(sibling)));
-            }
-            return Ok(None);
-        }
-
         let menu_flags = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
         if (source_gui.flags & menu_flags).0 != 0 || (fg_gui.flags & menu_flags).0 != 0 {
             return Ok(None);
         }
 
+        // 1. Same-thread sibling inside Windows' native move/size loop.
+        let move_hwnd = source_gui.hwndMoveSize;
+        if source_gui.flags.contains(GUI_INMOVESIZE)
+            && !move_hwnd.0.is_null()
+            && move_hwnd != origin.hwnd()
+        {
+            // SAFETY: Read-only foreground, root ancestor, and visibility queries.
+            let (foreground, root, visible) = unsafe {
+                (
+                    GetForegroundWindow(),
+                    GetAncestor(move_hwnd, GA_ROOT),
+                    IsWindowVisible(move_hwnd).as_bool(),
+                )
+            };
+            if root == move_hwnd && origin.owns_thread_capture(move_hwnd)? {
+                if source_gui.hwndCapture == move_hwnd
+                    && fg_gui.hwndCapture == move_hwnd
+                    && fg_gui.hwndMoveSize == move_hwnd
+                    && foreground == move_hwnd
+                    && visible
+                {
+                    return Ok(Some(ThreadDragOwner::SiblingActive(move_hwnd)));
+                }
+                return Ok(Some(ThreadDragOwner::SiblingPending(move_hwnd)));
+            }
+            return Ok(None);
+        }
+
         // SAFETY: Read-only foreground query on this controller's desktop.
         let foreground = unsafe { GetForegroundWindow() };
+
+        // 2. Primary window itself translating (either GUI_INMOVESIZE or
+        //    app-driven SetWindowPos + live capture, e.g. 1-tab window drag,
+        //    including maximized drag-to-restore while WS_MAXIMIZE is still
+        //    clearing or once restored).
+        if current.foreground
+            && foreground == origin.hwnd()
+            && current.visible
+            && current.enabled
+            && !current.minimized
+        {
+            let layout_eligible = match original {
+                Some(orig) if current.maximized => orig.maximized && moved,
+                Some(orig) => current.layout_matches(orig) || orig.maximized,
+                None => !current.maximized,
+            };
+            if layout_eligible {
+                if source_gui.flags.contains(GUI_INMOVESIZE) && move_hwnd == origin.hwnd() {
+                    if source_gui.hwndCapture == origin.hwnd()
+                        && fg_gui.hwndCapture == origin.hwnd()
+                    {
+                        return Ok(Some(ThreadDragOwner::SourceMove { native_loop: true }));
+                    }
+                    if source_gui.hwndCapture.0.is_null() && fg_gui.hwndCapture.0.is_null() {
+                        return Ok(Some(ThreadDragOwner::SourcePending));
+                    }
+                }
+                if moved {
+                    let source_cap = source_gui.hwndCapture;
+                    let fg_cap = fg_gui.hwndCapture;
+                    if !source_cap.0.is_null()
+                        && source_cap == fg_cap
+                        && belongs(origin.hwnd(), source_cap)
+                    {
+                        return Ok(Some(ThreadDragOwner::SourceMove { native_loop: false }));
+                    }
+                    // Transient gap (e.g. ReleaseCapture right before
+                    // SendMessage(WM_SYSCOMMAND, SC_MOVE)) with no foreign capture.
+                    if source_cap.0.is_null() && fg_cap.0.is_null() {
+                        return Ok(Some(ThreadDragOwner::SourcePending));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        // 3. Same-thread visible top-level sibling outside the primary window's
+        //    owned family (active capture/tab-strip drag or pending transition).
+        //    Intentionally permits `!current.visible` because dragging a 1-tab
+        //    window into another window's tab strip hides the empty origin root
+        //    while the same UI thread continues the drag on the target window.
         let candidate = if !foreground.0.is_null() {
             foreground
         } else {
             source_gui.hwndActive
         };
         if candidate.0.is_null() || candidate == origin.hwnd() {
+            // Brief foreground gap while a same-thread sibling closes/re-docks
+            // back into the original root window (GetForegroundWindow() is
+            // transiently NULL while our UI thread holds active/capture state).
+            if foreground.0.is_null()
+                && current.visible
+                && current.enabled
+                && !current.minimized
+                && (source_gui.hwndActive == origin.hwnd()
+                    || belongs(origin.hwnd(), source_gui.hwndCapture))
+                && (fg_gui.hwndCapture.0.is_null()
+                    || origin.owns_thread_capture(fg_gui.hwndCapture)?)
+            {
+                return Ok(Some(ThreadDragOwner::SourcePending));
+            }
             return Ok(None);
         }
         if self
@@ -899,42 +1034,27 @@ impl InputController {
             return Ok(None);
         }
 
-        // If this same-thread visible sibling top-level window is foreground and
-        // holds live mouse capture (either directly or via one of its child
-        // windows, e.g. dragging a tab across another window's tab strip or in
-        // a custom non-SC_MOVE drag loop), treat the handoff as Active immediately.
         if foreground == candidate
             && !source_gui.hwndCapture.0.is_null()
             && source_gui.hwndCapture == fg_gui.hwndCapture
-            && (source_gui.hwndCapture == candidate
-                // SAFETY: read-only parent/child HWND relationship query.
-                || unsafe { IsChild(candidate, source_gui.hwndCapture).as_bool() })
+            && belongs(candidate, source_gui.hwndCapture)
         {
-            return Ok(Some(SiblingMoveHandoff::Active(candidate)));
+            return Ok(Some(ThreadDragOwner::SiblingActive(candidate)));
         }
 
-        Ok(Some(SiblingMoveHandoff::Pending(candidate)))
+        Ok(Some(ThreadDragOwner::SiblingPending(candidate)))
     }
 
-    /// If an owned left-button press on the primary window has been handed off
-    /// by that window's own UI thread into a newly foregrounded sibling
-    /// top-level window's native `WM_SYSCOMMAND` move/size loop (such as
-    /// Chromium or Edge tearing off a browser tab mid-drag), returns that
-    /// sibling `HWND`.
-    pub fn sibling_move_handoff(&self, source: &WindowSnapshot) -> Result<Option<HWND>, Error> {
-        Ok(match self.sibling_move_handoff_state(source)? {
-            Some(SiblingMoveHandoff::Active(sibling)) => Some(sibling),
-            _ => None,
-        })
-    }
-
-    /// Moves the physical pointer during an active same-thread sibling native
-    /// move/size handoff (`sibling_move_handoff`), clamping to reachable
-    /// monitor and clip-cursor bounds. Returns `Ok(None)` without injecting
-    /// input if window geometry or handoff state is mid-transition.
-    pub fn try_move_sibling_handoff(
+    /// Moves the physical pointer in screen coordinates during an active
+    /// same-thread window drag (`ThreadDragOwner::SourceMove` or
+    /// `ThreadDragOwner::SiblingActive`), clamping to reachable monitor and
+    /// clip-cursor bounds. Returns `Ok(None)` without injecting input or
+    /// releasing buttons if geometry or drag ownership is mid-transition
+    /// (including prewrite `Error::StateChanged`).
+    pub fn try_move_thread_drag(
         &mut self,
         epoch: u64,
+        original: &WindowSnapshot,
         geometry: &WindowSnapshot,
         point: ScreenPoint,
     ) -> Result<Option<ScreenPoint>, ControlError> {
@@ -968,8 +1088,10 @@ impl InputController {
             let Some(current) = observed_move_geometry(sample, true)? else {
                 return Ok(None);
             };
-            let Some(sibling) = self.sibling_move_handoff(&current)? else {
-                return Ok(None);
+            let owner = match self.thread_drag_owner(original, &current) {
+                Ok(Some(owner)) if owner.is_active() => owner,
+                Ok(_) | Err(Error::StateChanged) => return Ok(None),
+                Err(error) => return Err(error),
             };
 
             let _dpi = DpiScope::new()?;
@@ -991,8 +1113,10 @@ impl InputController {
                     source_motion: None,
                 },
             };
-            if self.sibling_move_handoff(&current)? != Some(sibling) {
-                return Ok(None);
+            match self.thread_drag_owner(original, &current) {
+                Ok(Some(live)) if live == owner => {}
+                Ok(_) | Err(Error::StateChanged) => return Ok(None),
+                Err(error) => return Err(error),
             }
             self.inject_pointer_motion(prepared).map(Some)
         })();
@@ -1000,11 +1124,14 @@ impl InputController {
         result.map_err(|error| self.fail(error))
     }
 
-    /// Releases the owned left button at `expected` to commit an active
-    /// same-thread sibling native move/size handoff (`sibling_move_handoff`).
-    pub fn try_release_sibling_handoff(
+    /// Releases the owned left button at `expected` to commit a same-thread
+    /// window drag (`SourceMove`, `SiblingActive`, or a post-translation
+    /// `SourcePending` with no foreign capture). Returns `Ok(false)` without
+    /// releasing buttons on prewrite observation races (`Error::StateChanged`).
+    pub fn try_release_thread_drag(
         &mut self,
         epoch: u64,
+        original: &WindowSnapshot,
         geometry: &WindowSnapshot,
         expected: ScreenPoint,
     ) -> Result<bool, ControlError> {
@@ -1026,9 +1153,15 @@ impl InputController {
             let Some(current) = observed_move_geometry(sample, true)? else {
                 return Ok(false);
             };
-            let Some(_sibling) = self.sibling_move_handoff(&current)? else {
-                return Ok(false);
-            };
+            match self.thread_drag_owner(original, &current) {
+                Ok(Some(
+                    ThreadDragOwner::SourceMove { .. }
+                    | ThreadDragOwner::SourcePending
+                    | ThreadDragOwner::SiblingActive(_),
+                )) => {}
+                Ok(_) | Err(Error::StateChanged) => return Ok(false),
+                Err(error) => return Err(error),
+            }
 
             let _dpi = DpiScope::new()?;
             let cursor = self.held_drag_cursor()?;
@@ -1836,9 +1969,11 @@ impl InputController {
             }
         }
         let requested = screen_point(&current, point)?;
-        let Some(destination) = self.pointer_route(epoch, &current, requested, true, bounds)?
-        else {
-            return Ok(None);
+        let destination = match self.pointer_route(epoch, &current, requested, true, bounds) {
+            Ok(Some(destination)) => destination,
+            Ok(None) => return Ok(None),
+            Err(Error::StateChanged) if wait_for_observation => return Ok(None),
+            Err(error) => return Err(error),
         };
         Ok(Some(PreparedMotion {
             input: absolute_motion(destination.point)?,
@@ -2127,11 +2262,11 @@ impl InputController {
                     && button == Button::Left
                     && let Ok(current) = target.snapshot()
                     && matches!(
-                        self.sibling_move_handoff_state(&current)?,
+                        self.classify_thread_drag(None, &current, false)?,
                         Some(
-                            SiblingMoveHandoff::Active(sibling)
-                                | SiblingMoveHandoff::Pending(sibling)
-                        ) if sibling == capture
+                            ThreadDragOwner::SiblingActive(sibling)
+                                | ThreadDragOwner::SiblingPending(sibling)
+                        ) if belongs(sibling, capture)
                     )
                 {
                     let _dpi = DpiScope::new()?;

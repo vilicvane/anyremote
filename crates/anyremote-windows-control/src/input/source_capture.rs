@@ -78,7 +78,10 @@ impl InputController {
     ) -> Result<bool, ControlError> {
         self.check_epoch(epoch)?;
         let result = (|| {
-            let current = self.pointer_geometry(geometry)?;
+            let Some(current) = observed_move_geometry(self.pointer_geometry(geometry), true)?
+            else {
+                return Ok(false);
+            };
             let pixel = POINT {
                 x: point.x,
                 y: point.y,
@@ -155,7 +158,10 @@ impl InputController {
             {
                 return Err(Error::StaleInput);
             }
-            let current = self.pointer_geometry(geometry)?;
+            let Some(current) = observed_move_geometry(self.pointer_geometry(geometry), true)?
+            else {
+                return Ok(false);
+            };
             let _dpi = DpiScope::new()?;
             let mut point = POINT::default();
             // SAFETY: read the current physical cursor, without moving it.

@@ -2,8 +2,41 @@
 //! all of its input remain owned by the target APP, including a tab tear-out.
 use super::*;
 use anyremote_session::{Geometry, media::ViewMapping};
-use anyremote_windows_control::WindowSnapshot;
+use anyremote_windows_control::{ScreenPoint, ThreadDragOwner, WindowSnapshot};
 use windows::Win32::UI::WindowsAndMessaging::{GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo};
+
+/// Retries a read-only `TrackedWindow::snapshot()` across transient `StateChanged`
+/// races during continuous drag motion so read-only state queries never spuriously
+/// report `false` / `None` on a concurrent `EVENT_OBJECT_LOCATIONCHANGE`.
+pub(in crate::runtime) fn live_snapshot_retry(
+    target: &TrackedWindow,
+) -> std::result::Result<WindowSnapshot, anyremote_windows_control::Error> {
+    for attempt in 0..4 {
+        match target.snapshot() {
+            Err(anyremote_windows_control::Error::StateChanged) if attempt < 3 => continue,
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
+/// Retries a read-only `InputController::thread_drag_owner()` query across
+/// transient `StateChanged` races (e.g. a sibling window destroying itself
+/// during re-dock) so read-only scope/routing queries never transiently lose
+/// ownership.
+pub(super) fn thread_drag_owner_retry(
+    input: &anyremote_windows_control::InputController,
+    original: &WindowSnapshot,
+    current: &WindowSnapshot,
+) -> std::result::Result<Option<ThreadDragOwner>, anyremote_windows_control::Error> {
+    for attempt in 0..4 {
+        match input.thread_drag_owner(original, current) {
+            Err(anyremote_windows_control::Error::StateChanged) if attempt < 3 => continue,
+            other => return other,
+        }
+    }
+    unreachable!()
+}
 #[path = "source_resize.rs"]
 mod resize;
 use resize::Motion;
@@ -240,13 +273,8 @@ impl Press {
             && self.original.layout_matches(current)
             && current.window != self.original.window
             && current.position_revision > self.original.position_revision
-            && self.delivery.source().is_some_and(|sent| {
-                caption_translation_agrees(
-                    self.anchor,
-                    self.original.window,
-                    sent.point,
-                    current.window,
-                )
+            && self.delivery.last_submitted_point().is_some_and(|point| {
+                caption_translation_agrees(self.anchor, self.original.window, point, current.window)
             })
     }
 
@@ -291,11 +319,6 @@ impl Press {
         })
     }
 
-    fn observed(&self, view: &WindowView, current: &WindowSnapshot) -> Option<Motion> {
-        self.observed_native(view, current)
-            .map(|(motion, _)| motion)
-    }
-
     fn observed_native(
         &self,
         view: &WindowView,
@@ -315,19 +338,76 @@ impl Press {
             .map(|motion| (motion, gui.hwndCapture))
     }
 
-    /// True once a held drag on a maximized window transitions that same root
-    /// out of maximized state directly into its native `GUI_INMOVESIZE` move
-    /// loop, allowing the client to restore and hand off seamlessly in one step.
-    fn maximized_caption_handoff(&self, view: &WindowView, current: &WindowSnapshot) -> bool {
-        if !self.follow_maximized_caption || !self.original.maximized || current.maximized {
+    fn observed_source_translation(
+        &self,
+        view: &WindowView,
+        current: &WindowSnapshot,
+    ) -> Option<(Motion, HWND, bool)> {
+        if let Some((motion, capture)) = self.observed_native(view, current) {
+            return Some((motion, capture, true));
+        }
+        if self.observe_resize
+            || matches!(self.motion, Motion::Resizing(_))
+            || self.original.maximized
+            || current.maximized
+        {
+            return None;
+        }
+        match view.input.thread_drag_owner(&self.original, current) {
+            Ok(Some(ThreadDragOwner::SourceMove { native_loop }))
+                if resize::same_frame(&self.original, current)
+                    && self.original.layout_matches(current)
+                    && current.window != self.original.window =>
+            {
+                Some((Motion::Translating, current.hwnd, native_loop))
+            }
+            _ => None,
+        }
+    }
+
+    /// Single source of truth shared by `thread_drag_active()` and
+    /// `try_thread_drag_input()`: decides whether an active `ThreadDragOwner`
+    /// should run on the unified screen-space thread-drag lane instead of the
+    /// resize/source-geometry lane. Border resizes stay undecided until the
+    /// window translates with unchanged layout/frame.
+    pub(super) fn handles_thread_drag(
+        &self,
+        owner: ThreadDragOwner,
+        current: &WindowSnapshot,
+    ) -> bool {
+        if matches!(self.motion, Motion::Resizing(_)) {
             return false;
+        }
+        match owner {
+            ThreadDragOwner::SiblingActive(_)
+            | ThreadDragOwner::SourceMove { native_loop: false } => true,
+            ThreadDragOwner::SourceMove { native_loop: true } => {
+                !self.observe_resize
+                    || self.original.maximized
+                    || (current.window != self.original.window
+                        && resize::same_frame(&self.original, current)
+                        && self.original.layout_matches(current))
+            }
+            ThreadDragOwner::SourcePending | ThreadDragOwner::SiblingPending(_) => false,
+        }
+    }
+
+    /// True once a held drag on a maximized window transitions that same root
+    /// out of maximized state directly into a same-thread window move. Returns
+    /// `Some(true)` for a genuine `GUI_INMOVESIZE` caption drag (hand off to
+    /// local native `HTCAPTION` for FancyZones / OS snap) or `Some(false)` for
+    /// a client-control move (e.g. maximized 1-tab browser window drag, which
+    /// stays in remote `SourceMove` without sending `WM_CANCELMODE`).
+    fn maximized_source_move(&self, view: &WindowView, current: &WindowSnapshot) -> Option<bool> {
+        if !self.follow_maximized_caption || !self.original.maximized || current.maximized {
+            return None;
         }
         let keys = view.input.keyboard_state();
         if !keys.synchronized
             || keys.epoch != self.identity.epoch()
             || !view.input.owns_button(anyremote_input::Button::Left)
         {
-            return false;
+            return None;
         }
         if current.id != self.original.id
             || current.hwnd != self.original.hwnd
@@ -339,9 +419,20 @@ impl Press {
             || current.client.width() == 0
             || current.client.height() == 0
         {
-            return false;
+            return None;
         }
-        native_loop(&view.target, current).is_ok_and(|gui| gui.hwndCapture == current.hwnd)
+        match view.input.thread_drag_owner(&self.original, current) {
+            Ok(Some(ThreadDragOwner::SourceMove { native_loop })) => {
+                // Only hand off to local WM_NCLBUTTONDOWN(HTCAPTION) when the
+                // press originated on a titlebar (HTCAPTION) inside GUI_INMOVESIZE
+                // or when an Electron/custom titlebar entered GUI_INMOVESIZE
+                // without a tab-drag controller (caption_origin == true).
+                // For HTCLIENT single-tab drags (caption_origin == false), stay
+                // in remote SourceMove so WM_CANCELMODE never triggers RevertDrag.
+                Some(self.caption_origin && native_loop)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -585,12 +676,29 @@ impl State {
 }
 
 impl Runtime {
+    pub(in crate::runtime) fn active_drag_original(&self) -> Option<&WindowSnapshot> {
+        self.hit_tests
+            .drag
+            .active
+            .as_ref()
+            .map(|press| &press.original)
+    }
+
     /// Annotate a real directory observation for the controller which owns
     /// the press. Consuming a video mapping and updating placement are independent.
     pub(in crate::runtime) fn directory_translation(
         &mut self,
         connection: u64,
         window: &anyremote_session::WindowInfo,
+    ) -> Option<anyremote_session::RootTranslation> {
+        self.directory_translation_with(connection, window, None)
+    }
+
+    pub(in crate::runtime) fn directory_translation_with(
+        &mut self,
+        connection: u64,
+        window: &anyremote_session::WindowInfo,
+        sampled: Option<&WindowSnapshot>,
     ) -> Option<anyremote_session::RootTranslation> {
         let drag = &self.hit_tests.drag;
         let identity = drag
@@ -617,7 +725,10 @@ impl Runtime {
             return None;
         }
         let view = active.view.window().ok()?;
-        let current = view.target.snapshot().ok()?;
+        let current = match sampled {
+            Some(snapshot) => snapshot.clone(),
+            None => live_snapshot_retry(&view.target).ok()?,
+        };
         if current.id.value() != window.window_id
             || window.geometry
                 != crate::window_stream::geometry(&current, window.geometry.capture_origin)
@@ -632,13 +743,15 @@ impl Runtime {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
                 GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
             };
-            if let Some((motion, capture)) = press.observed_native(view, &current) {
+            if let Some((motion, capture, native_loop)) =
+                press.observed_source_translation(view, &current)
+            {
                 if motion != Motion::Translating {
                     return None;
                 }
-                press.caption_feedback(&current, capture) && lbutton_down
-            } else if press.maximized_caption_handoff(view, &current) && lbutton_down {
-                true
+                native_loop && press.caption_feedback(&current, capture) && lbutton_down
+            } else if let Some(handoff_caption) = press.maximized_source_move(view, &current) {
+                handoff_caption && lbutton_down
             } else {
                 return None;
             }
@@ -753,12 +866,25 @@ impl Runtime {
         let Ok(view) = active.view.window() else {
             return;
         };
-        let Ok(current) = view.target.snapshot() else {
+        let Ok(current) = live_snapshot_retry(&view.target) else {
             return;
         };
-        if let Some((motion, capture)) = press.observed_native(view, &current) {
+        if let Some((motion, capture, _)) = press.observed_source_translation(view, &current) {
             self.hit_tests.drag.released =
                 press.released(req.id, current, motion, capture, Instant::now());
+        } else if press.delivery.is_thread_drag()
+            && !press.original.maximized
+            && resize::same_frame(&press.original, &current)
+            && press.original.layout_matches(&current)
+            && current.window != press.original.window
+        {
+            self.hit_tests.drag.released = press.released(
+                req.id,
+                current.clone(),
+                Motion::Translating,
+                current.hwnd,
+                Instant::now(),
+            );
         }
     }
 
@@ -969,7 +1095,7 @@ impl Runtime {
             {
                 return;
             }
-            if let Some(motion) = press.observed(view, &current) {
+            if let Some((motion, _, _)) = press.observed_source_translation(view, &current) {
                 press.motion = motion;
                 if matches!(motion, Motion::Resizing(_)) {
                     *root_resize = Some(identity.hit());
@@ -992,6 +1118,190 @@ impl Runtime {
         }
     }
 
+    /// Unified screen-space same-thread window-drag router for both
+    /// `layout_control_input` and `anchored_drag_motion`. Handles primary-root
+    /// moves (`GUI_INMOVESIZE` and app-driven `SetWindowPos + SetCapture`,
+    /// normal or maximized-to-normal) and same-thread sibling drags (tab
+    /// tear-out / cross-window merge) through one path with zero prewrite
+    /// `StateChanged` leaks.
+    pub(super) fn try_thread_drag_input(
+        &mut self,
+        req: &InputRequest,
+        current: &WindowSnapshot,
+    ) -> Result<Option<bool>> {
+        let (original, resizing, epoch, anchor, down, has_workspace, handles_native_loop) = {
+            let press = self
+                .hit_tests
+                .drag
+                .active
+                .as_ref()
+                .context("thread drag press ended")?;
+            (
+                press.original.clone(),
+                matches!(press.motion, Motion::Resizing(_)),
+                press.identity.epoch(),
+                press.anchor,
+                press.identity.point(),
+                press
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.workspace.as_ref())
+                    .is_some(),
+                press.handles_thread_drag(
+                    ThreadDragOwner::SourceMove { native_loop: true },
+                    current,
+                ),
+            )
+        };
+        if resizing {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let moving = matches!(req.command, InputCommand::PointerMove { .. });
+        let owner = {
+            let view = self
+                .active
+                .as_mut()
+                .context("view ended")?
+                .view
+                .window_mut()?;
+            let owner =
+                deferred::prewrite_read(|| view.input.thread_drag_owner(&original, current))?;
+            match owner {
+                Some(ThreadDragOwner::SourceMove { native_loop: true }) if !handles_native_loop => {
+                    return Ok(None);
+                }
+                Some(ThreadDragOwner::SourceMove { native_loop }) => {
+                    view.pending_thread_drag = None;
+                    Some(ThreadDragOwner::SourceMove { native_loop })
+                }
+                Some(ThreadDragOwner::SiblingActive(hwnd)) => {
+                    view.pending_thread_drag = None;
+                    Some(ThreadDragOwner::SiblingActive(hwnd))
+                }
+                Some(ThreadDragOwner::SiblingPending(hwnd)) => {
+                    if view.retain_pending_thread_drag(
+                        crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
+                        now,
+                    ) {
+                        return Err(deferred::awaiting_observation());
+                    }
+                    None
+                }
+                Some(ThreadDragOwner::SourcePending) => {
+                    if moving {
+                        if view.retain_pending_thread_drag(
+                            crate::attachment::PendingThreadDragTarget::Source,
+                            now,
+                        ) {
+                            return Err(deferred::awaiting_observation());
+                        }
+                        None
+                    } else {
+                        view.pending_thread_drag = None;
+                        Some(ThreadDragOwner::SourcePending)
+                    }
+                }
+                None => {
+                    // SAFETY: read-only foreground query on the current input desktop.
+                    if unsafe { GetForegroundWindow() }.0.is_null()
+                        && view
+                            .pending_thread_drag
+                            .is_some_and(|pending| now < pending.deadline)
+                    {
+                        return Err(deferred::awaiting_observation());
+                    }
+                    None
+                }
+            }
+        };
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+
+        let State {
+            active: active_press,
+            shield,
+            ..
+        } = &mut self.hit_tests.drag;
+        shield.hide();
+        let press = active_press.as_mut().context("thread drag press ended")?;
+
+        if moving {
+            let InputCommand::PointerMove { point: signed, .. } = req.command else {
+                unreachable!()
+            };
+            let requested = ScreenPoint {
+                x: i32::try_from(i64::from(anchor[0]) + i64::from(signed[0]) - i64::from(down[0]))?,
+                y: i32::try_from(i64::from(anchor[1]) + i64::from(signed[1]) - i64::from(down[1]))?,
+            };
+            let destination = match press.layout.as_ref().and_then(|l| l.workspace.as_ref()) {
+                Some(workspace) if has_workspace => workspace.reachable_point(requested)?,
+                _ => requested,
+            };
+            let view = self
+                .active
+                .as_mut()
+                .context("view ended")?
+                .view
+                .window_mut()?;
+            if owner.is_source_move() {
+                let _ = view.stream.set_allow_translation(true);
+            }
+            let delivered =
+                match view
+                    .input
+                    .try_move_thread_drag(epoch, &original, current, destination)
+                {
+                    Ok(Some(delivered)) => delivered,
+                    Ok(None) => return Err(deferred::awaiting_observation()),
+                    Err(error) => {
+                        press.delivery.clear();
+                        return Err(error.into());
+                    }
+                };
+            if owner.is_source_move() && !original.maximized && current.window != original.window {
+                press.motion = Motion::Translating;
+            }
+            press.delivery.record_thread_drag(delivered);
+            self.publish_live_drag_positions(owner);
+            return Ok(Some(true));
+        }
+
+        let expected = press
+            .delivery
+            .last_submitted_point()
+            .unwrap_or(ScreenPoint {
+                x: anchor[0],
+                y: anchor[1],
+            });
+        let view = self
+            .active
+            .as_mut()
+            .context("view ended")?
+            .view
+            .window_mut()?;
+        if !view
+            .input
+            .try_release_thread_drag(epoch, &original, current, expected)?
+        {
+            return Err(deferred::awaiting_observation());
+        }
+        view.drag_visual_press = None;
+        let _ = view.stream.set_allow_translation(false);
+        crate::diagnostic!(
+            "{}",
+            serde_json::json!({
+                "event": "thread_drag_release",
+                "request_id": req.id,
+                "source": req.attachment,
+                "owner": if owner.is_sibling() { "sibling" } else { "source" },
+                "landed": [expected.x, expected.y],
+            })
+        );
+        Ok(Some(true))
+    }
+
     pub(in crate::runtime) fn anchored_drag_motion(
         &mut self,
         connection: u64,
@@ -1005,91 +1315,57 @@ impl Runtime {
         else {
             anyhow::bail!("expected held motion")
         };
+        let (q, original_id) = {
+            let press = self
+                .hit_tests
+                .drag
+                .active
+                .as_ref()
+                .context("root drag has expired")?;
+            let q = press.identity.query();
+            ensure!(
+                q.connection == connection
+                    && q.attachment == req.attachment
+                    && Some(q.request) == req.observe_root_drag
+                    && press.identity.epoch() == *epoch
+                    && *mapping_id >= q.mapping,
+                "stale root press"
+            );
+            (q, press.original.id)
+        };
+        let current = {
+            let active = self.active.as_ref().context("inactive source drag")?;
+            let view = active.view.window()?;
+            ensure!(
+                view.target.id() == original_id
+                    && view.input.owns_button(anyremote_input::Button::Left),
+                "source no longer owns the press"
+            );
+            deferred::prewrite_read(|| view.target.snapshot())?
+        };
+        if self.try_thread_drag_input(req, &current)?.is_some() {
+            return Ok(());
+        }
         let press = self
             .hit_tests
             .drag
             .active
             .as_mut()
             .context("root drag has expired")?;
-        let q = press.identity.query();
         let original = &press.original;
-        ensure!(
-            q.connection == connection
-                && q.attachment == req.attachment
-                && Some(q.request) == req.observe_root_drag
-                && press.identity.epoch() == *epoch
-                && *mapping_id >= q.mapping,
-            "stale root press"
-        );
         let active = self.active.as_mut().context("inactive source drag")?;
         let view = active.view.window_mut()?;
-        ensure!(
-            view.target.id() == original.id
-                && view.input.owns_button(anyremote_input::Button::Left),
-            "source no longer owns the press"
-        );
-        let current = deferred::prewrite_read(|| view.target.snapshot())?;
-        let sibling_state = view
-            .input
-            .sibling_move_handoff_state(&current)
-            .map_err(anyhow::Error::from)?;
-        let sibling_active = matches!(
-            sibling_state,
-            Some(anyremote_windows_control::SiblingMoveHandoff::Active(_))
-        );
-        let sibling_pending = match sibling_state {
-            Some(anyremote_windows_control::SiblingMoveHandoff::Pending(hwnd)) => {
-                view.retain_pending_sibling_handoff(hwnd, Instant::now())
-            }
-            Some(anyremote_windows_control::SiblingMoveHandoff::Active(_)) => {
-                view.pending_sibling_handoff = None;
-                false
-            }
-            None => false,
-        };
-        if press.maximized_caption_handoff(view, &current) {
-            // The remote window just un-maximized directly into a native
-            // top-level move loop; keep this press active so the imminent
-            // WindowChanged notification delivers `caption_drag: true` for
-            // seamless local handoff.
+        if press.maximized_source_move(view, &current).is_some() {
             return Ok(());
         }
         ensure!(
-            (current.foreground || sibling_active || sibling_pending)
+            current.foreground
                 && current.visible
                 && current.enabled
                 && !current.minimized
                 && current.maximized == original.maximized,
             "source drag target changed"
         );
-        if sibling_pending {
-            ensure!(
-                !matches!(press.motion, Motion::Resizing(_)) && original.layout_matches(&current),
-                "source geometry changed before sibling handoff"
-            );
-            return Err(deferred::awaiting_observation());
-        }
-        if sibling_active {
-            ensure!(
-                !matches!(press.motion, Motion::Resizing(_)) && original.layout_matches(&current),
-                "source geometry changed before sibling handoff"
-            );
-            let p = anchored_client_point(press.anchor, *point, q.point, current.client)?;
-            let screen = anyremote_windows_control::ScreenPoint {
-                x: i32::try_from(i64::from(current.client.left) + i64::from(p.x))?,
-                y: i32::try_from(i64::from(current.client.top) + i64::from(p.y))?,
-            };
-            return match view
-                .input
-                .try_move_sibling_handoff(*epoch, &current, screen)?
-            {
-                Some(delivered) => {
-                    press.delivery.record_sibling(delivered);
-                    Ok(())
-                }
-                None => Err(deferred::awaiting_observation()),
-            };
-        }
         let gui = press
             .follow_root
             .then(|| native_loop(&view.target, &current).ok())

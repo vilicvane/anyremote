@@ -35,7 +35,7 @@ pub use geometry::Rect;
 pub use input::{
     CleanupError, ClientPoint, ControlError, ControlFailure, DesktopInputController, DragVisual,
     DragWorkspace, HeldPointerBounds, HeldPointerMove, InputController, ScreenPoint,
-    SiblingMoveHandoff, SourcePointerMove, WorkspaceDragInput, hover_desktop_pointer,
+    SourcePointerMove, ThreadDragOwner, WorkspaceDragInput, hover_desktop_pointer,
     hover_desktop_wheel, hover_pointer, hover_wheel,
 };
 #[cfg(windows)]

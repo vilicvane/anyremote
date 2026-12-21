@@ -131,114 +131,123 @@ impl DragWorkspace {
             WorkspaceDragInput::Release(p) => (true, p),
         };
         owner.check_epoch(epoch)?;
-        let result = (|| {
-            let _dpi = DpiScope::new()?;
-            if !owner.only_left_owned()
-                || self.windows.input_desktop != owner.desktop
-                || owner.target().id() != source.id
-            {
-                return Err(Error::StaleInput);
-            }
-            let current = match owner.pointer_geometry(source) {
-                Ok(current) => current,
-                Err(Error::StateChanged) => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            let captures = || {
-                Ok::<_, Error>([
-                    gui_info(current.thread_id)?.hwndCapture,
-                    gui_info(0)?.hwndCapture,
-                ])
-            };
-            let before = captures()?;
-            let pixel = POINT {
-                x: point.x,
-                y: point.y,
-            };
-            let cursor = owner.held_drag_cursor()?;
-            let (system, motion) = {
-                let mut binding = owner.system_drag.borrow_mut();
-                let Some(drag) = binding.as_mut() else {
-                    return Ok(false);
-                };
-                let system = match system_drag::capture_route_with_broker(
-                    before,
-                    || drag.detached_broker_capture(),
-                    |h| Ok(belongs(current.hwnd, h)),
-                )? {
-                    system_drag::CaptureRoute::System(receiver) => {
-                        match drag.display_handoff(epoch, &current, receiver) {
-                            Err(Error::CleanupPending | Error::StateChanged) => return Ok(false),
-                            proof => proof?,
-                        }
-                        true
-                    }
-                    system_drag::CaptureRoute::Scoped
-                        if !drag.handed_off() && before[0] == before[1] =>
-                    {
-                        false
-                    }
-                    _ => return Ok(false),
-                };
-                if cursor != drag.last_point() || release && cursor != pixel {
-                    return Err(Error::StaleGeometry);
+        let prewrite =
+            (|| -> Result<Option<(WindowId, Option<MotionDestination>, TrackedWindow)>, Error> {
+                let _dpi = DpiScope::new()?;
+                if !owner.only_left_owned()
+                    || self.windows.input_desktop != owner.desktop
+                    || owner.target().id() != source.id
+                {
+                    return Err(Error::StaleInput);
                 }
-                (
-                    system,
-                    (!system)
-                        .then(|| drag.source_motion(&current, pixel, before))
-                        .flatten(),
-                )
-            };
-            if !system && owner.source_capture(&current)? != Some(before[0]) {
-                return Ok(false);
-            }
-            self.live_point(ScreenPoint {
-                x: cursor.x,
-                y: cursor.y,
-            })?;
-            self.live_point(point)?;
-            let here = self.target_at(owner, cursor, &permits)?;
-            let landing = if cursor == pixel {
-                here
-            } else {
-                self.target_at(owner, pixel, &permits)?
-            };
-            if mapped.is_some_and(|w| w.id() != landing.id()) {
-                return Err(Error::OutsideTarget);
-            }
-            let broker_intact = !system
-                || before != [HWND::default(); 2]
-                || owner
-                    .system_drag
-                    .borrow()
-                    .as_ref()
-                    .and_then(system_drag::Drag::detached_broker_capture)
-                    .is_some();
-            if captures()? != before || !broker_intact {
-                // Capture transitioned before any input was written (for example,
-                // a browser tearing off or merging a tab); let the caller re-observe
-                // instead of cancelling the held press.
-                return Ok(false);
-            }
-            if owner.held_drag_cursor()? != cursor {
-                return Ok(false);
-            }
-            landing.validate()?;
-            self.landing.replace(Some(landing));
-            if release {
-                owner.submit_button_up(Button::Left)?;
-            } else {
-                owner.inject_pointer_motion(PreparedMotion {
-                    input: absolute_motion(pixel)?,
-                    window: current.id,
-                    destination: MotionDestination {
-                        point: pixel,
-                        translation_revision: None,
-                        system_receiver: system,
-                        source_motion: motion,
-                    },
+                let current = owner.pointer_geometry(source)?;
+                let captures = || {
+                    Ok::<_, Error>([
+                        gui_info(current.thread_id)?.hwndCapture,
+                        gui_info(0)?.hwndCapture,
+                    ])
+                };
+                let before = captures()?;
+                let pixel = POINT {
+                    x: point.x,
+                    y: point.y,
+                };
+                let cursor = owner.held_drag_cursor()?;
+                let (system, motion) = {
+                    let mut binding = owner.system_drag.borrow_mut();
+                    let Some(drag) = binding.as_mut() else {
+                        return Ok(None);
+                    };
+                    let system = match system_drag::capture_route_with_broker(
+                        before,
+                        || drag.detached_broker_capture(),
+                        |h| Ok(belongs(current.hwnd, h)),
+                    )? {
+                        system_drag::CaptureRoute::System(receiver) => {
+                            match drag.display_handoff(epoch, &current, receiver) {
+                                Err(Error::CleanupPending | Error::StateChanged) => {
+                                    return Ok(None);
+                                }
+                                proof => proof?,
+                            }
+                            true
+                        }
+                        system_drag::CaptureRoute::Scoped
+                            if !drag.handed_off() && before[0] == before[1] =>
+                        {
+                            false
+                        }
+                        _ => return Ok(None),
+                    };
+                    if cursor != drag.last_point() || release && cursor != pixel {
+                        return Err(Error::StaleGeometry);
+                    }
+                    (
+                        system,
+                        (!system)
+                            .then(|| drag.source_motion(&current, pixel, before))
+                            .flatten(),
+                    )
+                };
+                if !system && owner.source_capture(&current)? != Some(before[0]) {
+                    return Ok(None);
+                }
+                self.live_point(ScreenPoint {
+                    x: cursor.x,
+                    y: cursor.y,
                 })?;
+                self.live_point(point)?;
+                let here = self.target_at(owner, cursor, &permits)?;
+                let landing = if cursor == pixel {
+                    here
+                } else {
+                    self.target_at(owner, pixel, &permits)?
+                };
+                if mapped.is_some_and(|w| w.id() != landing.id()) {
+                    return Err(Error::OutsideTarget);
+                }
+                let broker_intact = !system
+                    || before != [HWND::default(); 2]
+                    || owner
+                        .system_drag
+                        .borrow()
+                        .as_ref()
+                        .and_then(system_drag::Drag::detached_broker_capture)
+                        .is_some();
+                if captures()? != before || !broker_intact {
+                    // Capture transitioned before any input was written (for example,
+                    // a browser tearing off or merging a tab); let the caller re-observe
+                    // instead of cancelling the held press.
+                    return Ok(None);
+                }
+                if owner.held_drag_cursor()? != cursor {
+                    return Ok(None);
+                }
+                landing.validate()?;
+                let destination = (!release).then_some(MotionDestination {
+                    point: pixel,
+                    translation_revision: None,
+                    system_receiver: system,
+                    source_motion: motion,
+                });
+                Ok(Some((current.id, destination, landing)))
+            })();
+        let (window, destination, landing) = match prewrite {
+            Ok(Some(ready)) => ready,
+            Ok(None) | Err(Error::StateChanged) => return Ok(false),
+            Err(error) => return Err(owner.fail(error)),
+        };
+        let result = (|| -> Result<bool, Error> {
+            let _dpi = DpiScope::new()?;
+            self.landing.replace(Some(landing));
+            if let Some(destination) = destination {
+                owner.inject_pointer_motion(PreparedMotion {
+                    input: absolute_motion(destination.point)?,
+                    window,
+                    destination,
+                })?;
+            } else {
+                owner.submit_button_up(Button::Left)?;
             }
             Ok(true)
         })();

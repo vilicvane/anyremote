@@ -83,9 +83,21 @@ pub struct Error {
     source: anyhow::Error,
 }
 impl Error {
-    fn platform(source: anyhow::Error) -> Self {
+    pub(crate) fn platform(source: anyhow::Error) -> Self {
         Self {
             kind: ErrorKind::Platform,
+            source,
+        }
+    }
+    pub(crate) fn source_closed(source: anyhow::Error) -> Self {
+        Self {
+            kind: ErrorKind::SourceClosed,
+            source,
+        }
+    }
+    pub(crate) fn invalid_source(source: anyhow::Error) -> Self {
+        Self {
+            kind: ErrorKind::InvalidArgument,
             source,
         }
     }
@@ -153,9 +165,7 @@ impl Capture {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, Error> {
         Self::validate_target(target, options)?;
-        backend::WindowCapture::start(device, target, options, Arc::new(wake))
-            .map(Self)
-            .map_err(Error::platform)
+        backend::WindowCapture::start(device, target, options, Arc::new(wake)).map(Self)
     }
     fn validate_target(target: Target, options: Options) -> Result<(), Error> {
         if matches!(target, Target::Window(h) if h.0.is_null())
@@ -263,5 +273,21 @@ mod tests {
         assert_eq!(rate::interval_100ns(60), 166667);
         assert_eq!(rate::interval_100ns(0), 0);
         assert_eq!(rate::interval_100ns(500), 20000);
+    }
+    #[test]
+    fn dead_window_create_target_errors_classify_as_source_closed_preserving_hresult() {
+        use windows::Win32::Foundation::{E_INVALIDARG, ERROR_INVALID_WINDOW_HANDLE};
+        let dead = HWND(0x7FFF_FFFFusize as *mut _);
+        for code in [
+            E_INVALIDARG,
+            windows::core::HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0),
+        ] {
+            let err = backend::classify_create_target_error(
+                Target::Window(dead),
+                windows::core::Error::from(code),
+            );
+            assert_eq!(err.kind(), ErrorKind::SourceClosed);
+            assert_eq!(err.hresult(), Some(code.0));
+        }
     }
 }

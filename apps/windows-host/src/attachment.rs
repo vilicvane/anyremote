@@ -12,10 +12,22 @@ use anyremote_windows_control::{
     WindowSnapshot,
 };
 
-/// Bounded grace period for a same-thread visible sibling top-level window
-/// foregrounded during an owned left drag to enter `GUI_INMOVESIZE` (e.g.
-/// Chromium/Edge detaching a tab before invoking `RunMoveLoop`).
-pub(crate) const SIBLING_HANDOFF_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+/// Bounded grace period for a same-thread window-drag transition (for example,
+/// a newly torn-off sibling window settling into `GUI_INMOVESIZE`/capture, or
+/// a brief `ReleaseCapture` -> `WM_SYSCOMMAND(SC_MOVE)` gap on the primary root).
+pub(crate) const THREAD_DRAG_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingThreadDragTarget {
+    Source,
+    Sibling(windows::Win32::Foundation::HWND),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingThreadDrag {
+    pub target: PendingThreadDragTarget,
+    pub deadline: std::time::Instant,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct DragPress {
@@ -27,8 +39,8 @@ pub(crate) struct WindowView {
     pub input: InputController,
     /// Accepted DOWN that owns native artwork for this selection.
     pub drag_visual_press: Option<DragPress>,
-    /// Bounded transition window for a same-thread sibling foregrounded mid-drag.
-    pub pending_sibling_handoff: Option<(windows::Win32::Foundation::HWND, std::time::Instant)>,
+    /// Bounded transition window for a same-thread drag handoff or capture gap.
+    pub pending_thread_drag: Option<PendingThreadDrag>,
     /// Ended epoch retained when a passive view receives a fresh native owner.
     pub input_epoch_floor: u64,
     pub previous: WindowSnapshot,
@@ -37,34 +49,37 @@ pub(crate) struct WindowView {
 }
 
 impl WindowView {
-    pub(crate) fn retain_pending_sibling_handoff(
+    pub(crate) fn retain_pending_thread_drag(
         &mut self,
-        hwnd: windows::Win32::Foundation::HWND,
+        target: PendingThreadDragTarget,
         now: std::time::Instant,
     ) -> bool {
-        retain_pending_sibling_handoff_slot(&mut self.pending_sibling_handoff, hwnd, now)
+        retain_pending_thread_drag_slot(&mut self.pending_thread_drag, target, now)
     }
 
-    pub(crate) fn allows_pending_sibling_handoff(
+    pub(crate) fn allows_pending_thread_drag(
         &self,
-        hwnd: windows::Win32::Foundation::HWND,
+        target: PendingThreadDragTarget,
         now: std::time::Instant,
     ) -> bool {
-        allows_pending_sibling_handoff_slot(self.pending_sibling_handoff, hwnd, now)
+        allows_pending_thread_drag_slot(self.pending_thread_drag, target, now)
     }
 }
 
-fn retain_pending_sibling_handoff_slot(
-    slot: &mut Option<(windows::Win32::Foundation::HWND, std::time::Instant)>,
-    hwnd: windows::Win32::Foundation::HWND,
+fn retain_pending_thread_drag_slot(
+    slot: &mut Option<PendingThreadDrag>,
+    target: PendingThreadDragTarget,
     now: std::time::Instant,
 ) -> bool {
     match *slot {
-        Some((_, deadline)) => {
-            if now < deadline {
+        Some(existing) => {
+            if now < existing.deadline {
                 // Preserve the original deadline even if the UI thread replaces
-                // an intermediate sibling HWND before entering GUI_INMOVESIZE.
-                *slot = Some((hwnd, deadline));
+                // an intermediate HWND before settling capture or GUI_INMOVESIZE.
+                *slot = Some(PendingThreadDrag {
+                    target,
+                    deadline: existing.deadline,
+                });
                 true
             } else {
                 *slot = None;
@@ -72,19 +87,22 @@ fn retain_pending_sibling_handoff_slot(
             }
         }
         None => {
-            *slot = Some((hwnd, now + SIBLING_HANDOFF_GRACE));
+            *slot = Some(PendingThreadDrag {
+                target,
+                deadline: now + THREAD_DRAG_GRACE,
+            });
             true
         }
     }
 }
 
-fn allows_pending_sibling_handoff_slot(
-    slot: Option<(windows::Win32::Foundation::HWND, std::time::Instant)>,
-    hwnd: windows::Win32::Foundation::HWND,
+fn allows_pending_thread_drag_slot(
+    slot: Option<PendingThreadDrag>,
+    target: PendingThreadDragTarget,
     now: std::time::Instant,
 ) -> bool {
     match slot {
-        Some((existing, deadline)) if existing == hwnd => now < deadline,
+        Some(existing) if existing.target == target => now < existing.deadline,
         Some(_) => false,
         None => true,
     }
@@ -648,34 +666,32 @@ mod tests {
     }
 
     #[test]
-    fn pending_sibling_handoff_grace_is_bounded_per_hwnd() {
+    fn pending_thread_drag_grace_is_bounded_per_target() {
         use std::time::Instant;
         use windows::Win32::Foundation::HWND;
 
-        let sibling_a = HWND(0x1111 as *mut _);
-        let sibling_b = HWND(0x2222 as *mut _);
+        let sibling_a = PendingThreadDragTarget::Sibling(HWND(0x1111 as *mut _));
+        let sibling_b = PendingThreadDragTarget::Sibling(HWND(0x2222 as *mut _));
         let start = Instant::now();
         let mut slot = None;
 
-        assert!(allows_pending_sibling_handoff_slot(slot, sibling_a, start));
-        assert!(retain_pending_sibling_handoff_slot(
-            &mut slot, sibling_a, start
-        ));
-        assert!(allows_pending_sibling_handoff_slot(
+        assert!(allows_pending_thread_drag_slot(slot, sibling_a, start));
+        assert!(retain_pending_thread_drag_slot(&mut slot, sibling_a, start));
+        assert!(allows_pending_thread_drag_slot(
             slot,
             sibling_a,
-            start + SIBLING_HANDOFF_GRACE - std::time::Duration::from_millis(1)
+            start + THREAD_DRAG_GRACE - std::time::Duration::from_millis(1)
         ));
-        assert!(!allows_pending_sibling_handoff_slot(slot, sibling_b, start));
-        assert!(!allows_pending_sibling_handoff_slot(
+        assert!(!allows_pending_thread_drag_slot(slot, sibling_b, start));
+        assert!(!allows_pending_thread_drag_slot(
             slot,
             sibling_a,
-            start + SIBLING_HANDOFF_GRACE
+            start + THREAD_DRAG_GRACE
         ));
-        assert!(!retain_pending_sibling_handoff_slot(
+        assert!(!retain_pending_thread_drag_slot(
             &mut slot,
             sibling_a,
-            start + SIBLING_HANDOFF_GRACE
+            start + THREAD_DRAG_GRACE
         ));
         assert!(slot.is_none());
     }

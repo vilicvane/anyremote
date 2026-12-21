@@ -21,6 +21,7 @@ use windows::{
         SizeInt32,
     },
     Win32::{
+        Foundation::{E_INVALIDARG, ERROR_INVALID_WINDOW_HANDLE},
         Graphics::{
             Direct3D11::{
                 D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -33,8 +34,9 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
             RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
         },
+        UI::WindowsAndMessaging::{IsWindow, IsWindowVisible},
     },
-    core::{IInspectable, Interface},
+    core::{HRESULT, IInspectable, Interface},
 };
 
 const BUFFER_COUNT: i32 = 2;
@@ -82,6 +84,32 @@ pub struct WindowCapture {
     _apartment: Apartment,
 }
 
+pub(crate) fn classify_create_target_error(
+    target: crate::Target,
+    error: windows::core::Error,
+) -> crate::Error {
+    let code = error.code();
+    let invalid_target =
+        code == E_INVALIDARG || code == HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0);
+    let source = anyhow::Error::from(error).context("create capture target");
+    if !invalid_target {
+        return crate::Error::platform(source);
+    }
+    match target {
+        crate::Target::Window(hwnd) => {
+            // SAFETY: read-only HWND validity and visibility probes on the target handle.
+            let live_visible =
+                unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() };
+            if live_visible {
+                crate::Error::invalid_source(source)
+            } else {
+                crate::Error::source_closed(source)
+            }
+        }
+        crate::Target::Monitor(_) => crate::Error::source_closed(source),
+    }
+}
+
 impl WindowCapture {
     /// Control whether WGC paints the source pointer into returned pixels.
     /// APP remoting disables it and carries cursor shape separately; observation
@@ -108,7 +136,7 @@ impl WindowCapture {
         target: crate::Target,
         options: crate::Options,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, crate::Error> {
         Self::new_item_configured(
             device,
             |interop| {
@@ -119,7 +147,7 @@ impl WindowCapture {
                         crate::Target::Monitor(monitor) => interop.CreateForMonitor(monitor),
                     }
                 }
-                .context("create capture target")
+                .map_err(|error| classify_create_target_error(target, error))
             },
             options.include_secondary_windows,
             Some(options.cursor),
@@ -130,49 +158,69 @@ impl WindowCapture {
 
     fn new_item_configured(
         gpu_device: Arc<Device>,
-        create_item: impl FnOnce(&IGraphicsCaptureItemInterop) -> Result<GraphicsCaptureItem>,
+        create_item: impl FnOnce(
+            &IGraphicsCaptureItemInterop,
+        ) -> std::result::Result<GraphicsCaptureItem, crate::Error>,
         include_secondary: bool,
         cursor_enabled: Option<bool>,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
         max_fps: u16,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, crate::Error> {
         let interval = crate::rate::interval_100ns(max_fps);
-        let apartment = initialize()?;
-        ensure!(
-            GraphicsCaptureSession::IsSupported().context("query WGC support")?,
-            "Windows Graphics Capture is unavailable in this environment"
-        );
+        let apartment = initialize().map_err(crate::Error::platform)?;
+        let supported = GraphicsCaptureSession::IsSupported()
+            .context("query WGC support")
+            .map_err(crate::Error::platform)?;
+        if !supported {
+            return Err(crate::Error::platform(anyhow::anyhow!(
+                "Windows Graphics Capture is unavailable in this environment"
+            )));
+        }
 
-        let dxgi_device: IDXGIDevice = gpu_device.raw().cast().context("query IDXGIDevice")?;
+        let dxgi_device: IDXGIDevice = gpu_device
+            .raw()
+            .cast()
+            .context("query IDXGIDevice")
+            .map_err(crate::Error::platform)?;
         let winrt_device: IDirect3DDevice =
             // SAFETY: dxgi_device remains alive; the API returns an owned WinRT wrapper.
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
-                .context("wrap D3D11 device for WinRT")?
+                .context("wrap D3D11 device for WinRT")
+                .map_err(crate::Error::platform)?
                 .cast()
-                .context("query WinRT IDirect3DDevice")?;
+                .context("query WinRT IDirect3DDevice")
+                .map_err(crate::Error::platform)?;
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                .context("activate GraphicsCaptureItem interop")?;
+                .context("activate GraphicsCaptureItem interop")
+                .map_err(crate::Error::platform)?;
         let item = create_item(&interop)?;
-        let size = item.Size().context("read initial capture size")?;
-        ensure!(
-            size.Width > 0 && size.Height > 0,
-            "capture window has no usable size ({} x {})",
-            size.Width,
-            size.Height
-        );
+        let size = item
+            .Size()
+            .context("read initial capture size")
+            .map_err(crate::Error::platform)?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(crate::Error::source_closed(anyhow::anyhow!(
+                "capture window has no usable size ({} x {})",
+                size.Width,
+                size.Height
+            )));
+        }
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             PIXEL_FORMAT,
             BUFFER_COUNT,
             size,
         )
-        .context("create free-threaded WGC frame pool")?;
+        .context("create free-threaded WGC frame pool")
+        .map_err(crate::Error::platform)?;
         let session = match pool.CreateCaptureSession(&item) {
             Ok(session) => session,
             Err(error) => {
                 let _ = pool.Close();
-                return Err(error).context("create WGC session");
+                return Err(crate::Error::platform(
+                    anyhow::Error::from(error).context("create WGC session"),
+                ));
             }
         };
         // Construct the owner before further fallible calls so partial startup
@@ -207,26 +255,34 @@ impl WindowCapture {
                         Ok(())
                     }),
                 )
-                .context("subscribe to capture item closure")?,
+                .context("subscribe to capture item closure")
+                .map_err(crate::Error::platform)?,
         );
-        capture.subscribe_frame_arrival()?;
+        capture
+            .subscribe_frame_arrival()
+            .map_err(crate::Error::platform)?;
         if include_secondary {
             capture
                 .session
                 .SetIncludeSecondaryWindows(true)
-                .context("enable secondary windows (requires Windows 11 24H2 or later)")?;
+                .context("enable secondary windows (requires Windows 11 24H2 or later)")
+                .map_err(crate::Error::platform)?;
         }
         if let Some(enabled) = cursor_enabled {
-            capture.set_cursor_capture_enabled(enabled)?;
+            capture
+                .set_cursor_capture_enabled(enabled)
+                .map_err(crate::Error::platform)?;
         }
         capture
             .session
             .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
-            .context("set native capture interval")?;
+            .context("set native capture interval")
+            .map_err(crate::Error::platform)?;
         capture
             .session
             .StartCapture()
-            .context("start WGC session")?;
+            .context("start WGC session")
+            .map_err(crate::Error::platform)?;
         Ok(capture)
     }
 

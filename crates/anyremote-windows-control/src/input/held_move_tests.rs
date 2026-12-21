@@ -324,3 +324,56 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
         }
     }
 }
+
+#[test]
+fn thread_drag_owner_classifies_source_and_sibling_states_uniformly() {
+    let sibling = HWND(0x4242 as *mut _);
+    for (owner, active, source, source_move, is_sib, hwnd) in [
+        (
+            ThreadDragOwner::SourceMove { native_loop: true },
+            true,
+            true,
+            true,
+            false,
+            None,
+        ),
+        (
+            ThreadDragOwner::SourceMove { native_loop: false },
+            true,
+            true,
+            true,
+            false,
+            None,
+        ),
+        (
+            ThreadDragOwner::SourcePending,
+            false,
+            true,
+            false,
+            false,
+            None,
+        ),
+        (
+            ThreadDragOwner::SiblingActive(sibling),
+            true,
+            false,
+            false,
+            true,
+            Some(sibling),
+        ),
+        (
+            ThreadDragOwner::SiblingPending(sibling),
+            false,
+            false,
+            false,
+            true,
+            Some(sibling),
+        ),
+    ] {
+        assert_eq!(owner.is_active(), active);
+        assert_eq!(owner.is_source(), source);
+        assert_eq!(owner.is_source_move(), source_move);
+        assert_eq!(owner.is_sibling(), is_sib);
+        assert_eq!(owner.sibling_hwnd(), hwnd);
+    }
+}

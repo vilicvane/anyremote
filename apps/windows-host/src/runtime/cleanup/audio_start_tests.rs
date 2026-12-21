@@ -44,7 +44,7 @@ impl Fixture {
             view: ViewResources::Window(Box::new(WindowView {
                 input: InputController::new(a.clone()).unwrap(),
                 drag_visual_press: None,
-                pending_sibling_handoff: None,
+                pending_thread_drag: None,
                 input_epoch_floor: 0,
                 target: a.clone(),
                 previous,

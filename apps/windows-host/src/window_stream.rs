@@ -432,7 +432,11 @@ impl WindowStream {
                 for ((snapshot, member), wire) in
                     snapshots.iter().zip(members).zip(wire_surfaces.iter())
                 {
-                    let live = member.target.snapshot()?;
+                    let live = if member.target.id() == self.root.id() {
+                        root.clone()
+                    } else {
+                        member.target.snapshot()?
+                    };
                     let live_spec = SurfaceSpec::from_snapshot(&live);
                     if snapshot.id != member.target.id()
                         || snapshot.owner != live.owner
@@ -478,7 +482,16 @@ impl WindowStream {
             return Ok(None);
         }
         let snapshots = bound_snapshots;
-        let origin = wire_geometry.capture_origin;
+        let origin = if allow_translation {
+            [
+                wire_geometry.capture_origin[0]
+                    .saturating_add(root.window.left.saturating_sub(wire_geometry.window[0])),
+                wire_geometry.capture_origin[1]
+                    .saturating_add(root.window.top.saturating_sub(wire_geometry.window[1])),
+            ]
+        } else {
+            wire_geometry.capture_origin
+        };
         let mapping_id = self.next_mapping;
         self.next_mapping = self
             .next_mapping
@@ -553,31 +566,80 @@ impl WindowStream {
     }
 
     /// For a captured press on its own root, the old foreground/input revision
-    /// is not the authority. The caller also checks current native hit/capture.
-    /// Keep strict scene arbitration whenever another surface is involved.
+    /// is not the authority, and transient or non-activating owned popups (such
+    /// as hover preview cards or tooltips with `WS_EX_NOACTIVATE`) appearing,
+    /// floating under the drag trajectory, or disappearing in the window family
+    /// do not steal capture from the root. Reject only if an activating owned
+    /// surface (`!no_activate`, e.g. a modal dialog or menu) covers the pixel.
     pub fn source_landing_point(&self, mapping_id: u64, point: [i32; 2]) -> Result<ClientPoint> {
-        if let Some(m) = self.mappings.iter().find(|m| m.id == mapping_id)
-            && let [old] = m.snapshots.as_slice()
-            && old.id == self.root.id()
-            && self.visible().len() == 1
-        {
-            let live = self.root.snapshot()?;
+        let m = self
+            .mappings
+            .iter()
+            .find(|m| m.id == mapping_id)
+            .context("mapping is retired or was never published")?;
+        let screen = [
+            i32::try_from(i64::from(m.origin[0]) + i64::from(point[0]))?,
+            i32::try_from(i64::from(m.origin[1]) + i64::from(point[1]))?,
+        ];
+        let is_blocking_owned = |id: anyremote_windows_control::WindowId| {
+            id != self.root.id()
+                && self
+                    .members
+                    .iter()
+                    .find(|member| member.target.id() == id)
+                    .is_some_and(|member| !member.no_activate)
+        };
+        let mut presented = None;
+        for snapshot in &m.snapshots {
+            if !snapshot.window.contains(screen[0], screen[1]) {
+                continue;
+            }
+            if snapshot.id == self.root.id() {
+                presented = Some(snapshot);
+                break;
+            }
             ensure!(
-                live.foreground && same_landing(old, &live),
-                anyremote_windows_control::Error::StaleGeometry
+                !is_blocking_owned(snapshot.id),
+                "an owned surface covers the root"
             );
-            let local = translate_point(point, m.origin, [live.client.left, live.client.top])?;
-            ensure!(
-                local.x >= 0
-                    && local.y >= 0
-                    && (local.x as u32) < live.client.width()
-                    && (local.y as u32) < live.client.height(),
-                "landing outside source client"
-            );
-            Ok(local)
-        } else {
-            Ok(self.hit_point(mapping_id, point)?.1)
         }
+        let presented = presented.context("pointer lies outside the captured window family")?;
+        ensure!(
+            presented.enabled && presented.client.contains(screen[0], screen[1]),
+            "topmost surface is disabled or pointer is in its nonclient area"
+        );
+        let live = self.root.snapshot()?;
+        ensure!(
+            live.foreground && same_landing(presented, &live),
+            anyremote_windows_control::Error::StaleGeometry
+        );
+        for member in self.visible() {
+            if member.target.id() == self.root.id() || member.no_activate {
+                continue;
+            }
+            match member.target.snapshot() {
+                Ok(snapshot) => {
+                    ensure!(
+                        !snapshot.window.contains(screen[0], screen[1]),
+                        "an owned surface covers the root"
+                    );
+                }
+                Err(
+                    anyremote_windows_control::Error::Closed
+                    | anyremote_windows_control::Error::StaleTarget,
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let local = translate_point(point, m.origin, [live.client.left, live.client.top])?;
+        ensure!(
+            local.x >= 0
+                && local.y >= 0
+                && (local.x as u32) < live.client.width()
+                && (local.y as u32) < live.client.height(),
+            "landing outside source client"
+        );
+        Ok(local)
     }
 
     fn mapped_point(
@@ -669,22 +731,35 @@ impl WindowStream {
             };
             let [x, y] = project(old)?;
             let presented = m.snapshots.iter().find(|s| s.window.contains(x, y));
-            let client_hit = old.client.contains(x, y);
-            // Diagnose both sides of this comparison from this admission. The
-            // receiver and the surface painted at the destination can differ.
-            let native = check_root(project(now)?);
-            if !client_hit || presented.is_none_or(|s| s.id != old.id) || native.is_err() {
-                bail!(
-                    "held motion crosses another surface (presented_client={client_hit}, presented_surface={}, native={})",
-                    match presented {
-                        Some(s) if s.id == old.id => "root",
-                        Some(_) => "other",
-                        None => "none",
-                    },
-                    native
-                        .err()
-                        .map_or_else(|| "root".to_string(), |err| err.to_string())
-                );
+            let blocking_visible = visible
+                .iter()
+                .any(|member| member.target.id() != self.root.id() && !member.no_activate);
+            let crosses_blocking_presented = presented.is_some_and(|s| {
+                s.id != old.id
+                    && self
+                        .members
+                        .iter()
+                        .find(|member| member.target.id() == s.id)
+                        .is_some_and(|member| !member.no_activate)
+            });
+            if blocking_visible || crosses_blocking_presented {
+                let client_hit = old.client.contains(x, y);
+                // Diagnose both sides of this comparison from this admission. The
+                // receiver and the surface painted at the destination can differ.
+                let native = check_root(project(now)?);
+                if !client_hit || presented.is_none_or(|s| s.id != old.id) || native.is_err() {
+                    bail!(
+                        "held motion crosses another surface (presented_client={client_hit}, presented_surface={}, native={})",
+                        match presented {
+                            Some(s) if s.id == old.id => "root",
+                            Some(_) => "other",
+                            None => "none",
+                        },
+                        native
+                            .err()
+                            .map_or_else(|| "root".to_string(), |err| err.to_string())
+                    );
+                }
             }
         }
         let activated = !old.foreground

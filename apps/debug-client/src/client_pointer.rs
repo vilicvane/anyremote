@@ -656,6 +656,19 @@ impl Client {
             if drag.awaits_foreground_frame(header, self.core.foreground()) {
                 return;
             }
+            if self.core.foreground() && drag.has_pending_remote_restore() {
+                if self.view.viewer.apply_remote_source_restore(
+                    drag,
+                    header,
+                    self.core.workspace_displays,
+                ) {
+                    self.view.modes.accept_remote_normal();
+                    self.view.layout = None;
+                } else {
+                    self.stop_pointer_projection();
+                    return;
+                }
+            }
             if self.core.foreground() && drag.awaiting_caption_projection() {
                 let was_maximized = drag.was_maximized();
                 if self.view.viewer.handoff_caption_move(drag, header) {

@@ -69,8 +69,10 @@ pub(crate) struct SourceDrag {
     applied: u64,
     position_revision: u64,
     translation: Option<Geometry>,
+    remote_restore: Option<Geometry>,
     system_move_size: bool,
     was_maximized: bool,
+    unmaximized_remote: bool,
     awaiting_foreground: bool,
     caption_offered: bool,
     // The input lease remains on the source until physical UP. Only the
@@ -95,6 +97,13 @@ impl SourceDrag {
 
     pub fn awaiting_caption_projection(&self) -> bool {
         self.caption_offered && !self.local_caption && self.release_deadline.is_none()
+    }
+
+    pub fn has_pending_remote_restore(&self) -> bool {
+        self.remote_restore.is_some()
+            && self.was_maximized
+            && !self.local_caption
+            && self.release_deadline.is_none()
     }
     pub fn reobserve(&self, viewer: &Viewer, request: u64, frame: &VideoHeader) -> Option<Self> {
         let next = viewer.observe_drag(
@@ -343,13 +352,16 @@ impl SourceDrag {
             if same_window
                 && self.was_maximized
                 && window.mode == Some(anyremote_session::WindowMode::Normal)
-                && tag.caption_drag
                 && !self.local_caption
                 && self.release_deadline.is_none()
             {
                 self.system_move_size = true;
-                self.caption_offered = true;
-                return true;
+                if tag.caption_drag {
+                    self.caption_offered = true;
+                    return true;
+                }
+                self.remote_restore = Some(g.clone());
+                return false;
             }
             if same_window
                 && g.layout_revision == self.source.layout_revision
@@ -442,10 +454,26 @@ enum Follow {
 
 impl SourceDrag {
     fn frame(&mut self, header: &VideoHeader) -> Follow {
+        if header.attachment != self.attachment {
+            return Follow::End;
+        }
+        if self.unmaximized_remote {
+            if let Some(g) = self.translation.take()
+                && g.layout_revision == self.source.layout_revision
+                && size(g.window) == size(self.source.window)
+                && g.position_revision > self.position_revision
+            {
+                self.position_revision = g.position_revision;
+                return self
+                    .destination(g.window)
+                    .map_or(Follow::End, Follow::Apply);
+            }
+            return Follow::Wait;
+        }
         let Some(geometry) = root(&header.mapping, self.window) else {
             return Follow::End;
         };
-        if header.attachment != self.attachment || edges(geometry) != edges(&self.source) {
+        if edges(geometry) != edges(&self.source) {
             return Follow::End;
         }
         if let Some(g) = self.translation.take()
@@ -764,6 +792,113 @@ impl Viewer {
         .is_ok()
     }
 
+    /// Restores a maximized local viewer HWND in lockstep with a remote
+    /// non-caption `SourceMove` (for example, dragging a maximized single-tab
+    /// browser window by its tab), keeping `SetCapture(self.surface)` and the
+    /// remote left-button drag active without triggering `WM_CANCELMODE`.
+    pub fn apply_remote_source_restore(
+        &self,
+        drag: &mut SourceDrag,
+        header: &VideoHeader,
+        workspace_displays: bool,
+    ) -> bool {
+        let _scope = self.state.enter();
+        let Some(restored) = drag.remote_restore.take() else {
+            return false;
+        };
+        if self.native_press_for(drag.contact(), true, true) != NativePress::Held
+            || header.attachment != drag.attachment
+            || !self
+                .state
+                .mapped_view
+                .get()
+                .is_some_and(|v| v.attachment == drag.attachment)
+        {
+            return false;
+        }
+        let Some([src_w, src_h]) = size(restored.window) else {
+            return false;
+        };
+        // SAFETY: queries and placement belong to this GUI thread's live HWND.
+        let actual = unsafe {
+            if !IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return false;
+            }
+            let previous = self.state.exact_video_resize.replace(true);
+            self.show_without_mode_intent(SW_SHOWNORMAL);
+            let dpi = GetDpiForWindow(self.hwnd).max(1);
+            let bounds = if workspace_displays {
+                let mut frame = RECT::default();
+                if frame::outer_rect(self.hwnd, &mut frame, dpi).is_ok() {
+                    let client_w = (restored.client[2] - restored.client[0]).max(160);
+                    let client_h = (restored.client[3] - restored.client[1]).max(120);
+                    Some((
+                        restored.client[0].saturating_add(frame.left),
+                        restored.client[1].saturating_add(frame.top),
+                        client_w.saturating_add(frame.right - frame.left),
+                        client_h.saturating_add(frame.bottom - frame.top),
+                    ))
+                } else {
+                    None
+                }
+            } else if let (Ok(cursor), Ok(work)) = (
+                {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt).map(|()| pt)
+                },
+                work_area(self.hwnd),
+            ) {
+                let origin = drag.gesture.origin();
+                let w = ((i64::from(src_w) * i64::from(origin.extent[0]))
+                    / i64::from(origin.pixels[0].max(1)))
+                .clamp(160, i64::from(work.right - work.left).max(160))
+                    as i32;
+                let h = ((i64::from(src_h) * i64::from(origin.extent[1]))
+                    / i64::from(origin.pixels[1].max(1)))
+                .clamp(120, i64::from(work.bottom - work.top).max(120))
+                    as i32;
+                let max_w = (work.right - work.left).max(1);
+                let ratio =
+                    (f64::from(origin.screen[0] - work.left) / f64::from(max_w)).clamp(0.0, 1.0);
+                let x = cursor.x - (f64::from(w) * ratio).round() as i32;
+                let grab_y = (origin.screen[1] - work.top).clamp(8, (h / 4).max(32));
+                let y = cursor.y - grab_y;
+                Some((x, y, w, h))
+            } else {
+                None
+            };
+            let moved = bounds.map(|(x, y, w, h)| {
+                SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+            });
+            self.state.exact_video_resize.set(previous);
+            if !matches!(moved, Some(Ok(()))) || IsZoomed(self.hwnd).as_bool() {
+                return false;
+            }
+            if let Some(mut view) = self.state.mapped_view.get() {
+                view.last_viewport = None;
+                self.state.mapped_view.set(Some(view));
+            }
+            if GetCapture() != self.surface {
+                SetCapture(self.surface);
+            }
+            let Some(actual) = outer(self.hwnd) else {
+                return false;
+            };
+            actual
+        };
+        let (monitor, dpi) = display(self.hwnd);
+        drag.was_maximized = false;
+        drag.unmaximized_remote = true;
+        drag.source = restored;
+        drag.local = actual;
+        drag.last_local = actual;
+        drag.monitor = monitor;
+        drag.dpi = dpi;
+        drag.position_revision = drag.source.position_revision;
+        drag.confirmed.clear();
+        true
+    }
+
     pub fn begin_caption_projection(&self, drag: &mut SourceDrag, header: &VideoHeader) {
         if self.native_press(drag.contact()) != NativePress::Held
             || header.attachment != drag.attachment
@@ -975,8 +1110,10 @@ impl Viewer {
             applied: header.mapping_id,
             position_revision: geometry.position_revision,
             translation: None,
+            remote_restore: None,
             system_move_size: false,
             was_maximized,
+            unmaximized_remote: false,
             awaiting_foreground: true,
             caption_offered: false,
             local_caption: false,
@@ -1038,15 +1175,16 @@ impl Viewer {
             Follow::Apply(to) if to == drag.last_local => true,
             Follow::Apply(to) if newer && size(to) != size(drag.last_local) => false,
             Follow::Apply(to) => {
-                if !self.apply_source_bounds(
+                let Some(next_monitor) = self.apply_source_bounds(
                     drag.attachment,
                     drag.monitor,
                     drag.dpi,
                     drag.last_local,
                     to,
-                ) {
+                ) else {
                     return false;
-                }
+                };
+                drag.monitor = next_monitor;
                 drag.last_local = to;
                 true
             }
@@ -1060,10 +1198,8 @@ impl Viewer {
         dpi: u32,
         before: [i32; 4],
         to: [i32; 4],
-    ) -> bool {
-        let Some([width, height]) = size(to) else {
-            return false;
-        };
+    ) -> Option<HMONITOR> {
+        let [width, height] = size(to)?;
         let bounds = RECT {
             left: to[0],
             top: to[1],
@@ -1075,39 +1211,41 @@ impl Viewer {
         if !resize {
             flags |= SWP_NOSIZE;
         }
-        // SAFETY: move only this viewer's HWND on its original monitor. User32
-        // dispatches nested WM_SIZE on this thread. Layout of the video child
-        // proceeds normally, but this source write must not negotiate a viewport.
-        unsafe {
-            if monitor.0.is_null() || MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) != monitor {
-                return false;
+        // SAFETY: move only this viewer's HWND across valid same-DPI monitors.
+        // User32 dispatches nested WM_SIZE on this thread. Layout of the video
+        // child proceeds normally, but this source write must not negotiate a viewport.
+        let next_monitor = unsafe {
+            let target_monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
+            if monitor.0.is_null() || target_monitor.0.is_null() {
+                return None;
+            }
+            if resize && target_monitor != monitor {
+                return None;
             }
             let previous = self.state.exact_video_resize.replace(true);
             let result = SetWindowPos(self.hwnd, None, to[0], to[1], width, height, flags);
             self.state.exact_video_resize.set(previous);
+            let landed_monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL);
             if result.is_err()
-                || MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) != monitor
+                || landed_monitor.0.is_null()
+                || (resize && landed_monitor != monitor)
                 || GetDpiForWindow(self.hwnd) != dpi
             {
-                return false;
+                return None;
             }
-        }
+            landed_monitor
+        };
         if resize {
-            let Some(mut view) = self
+            let mut view = self
                 .state
                 .mapped_view
                 .get()
-                .filter(|v| v.attachment == attachment)
-            else {
-                return false;
-            };
-            let Some(viewport) = self.local_viewport(attachment) else {
-                return false;
-            };
+                .filter(|v| v.attachment == attachment)?;
+            let viewport = self.local_viewport(attachment)?;
             view.last_viewport = Some(viewport);
             self.state.mapped_view.set(Some(view));
         }
-        outer(self.hwnd) == Some(to)
+        (outer(self.hwnd) == Some(to)).then_some(next_monitor)
     }
 }
 
@@ -1150,8 +1288,10 @@ impl SourceDrag {
             applied: 0,
             position_revision: 0,
             translation: None,
+            remote_restore: None,
             system_move_size: false,
             was_maximized: false,
+            unmaximized_remote: false,
             awaiting_foreground: false,
             caption_offered: false,
             local_caption: false,
@@ -1842,7 +1982,11 @@ mod tests {
         unsafe {
             let monitor = MonitorFromWindow(viewer.hwnd, MONITOR_DEFAULTTONULL);
             let dpi = GetDpiForWindow(viewer.hwnd);
-            assert!(viewer.apply_source_bounds(10, monitor, dpi, before, to));
+            assert!(
+                viewer
+                    .apply_source_bounds(10, monitor, dpi, before, to)
+                    .is_some()
+            );
             assert_eq!(outer(viewer.hwnd), Some(to));
             SendMessageW(viewer.hwnd, WM_SIZE, None, None);
             assert!(!drain().iter().any(|e| matches!(
@@ -1866,5 +2010,58 @@ mod tests {
             );
             assert!(!IsWindowVisible(viewer.hwnd).as_bool());
         }
+    }
+
+    #[test]
+    fn maximized_remote_source_move_distinguishes_caption_handoff_from_non_caption_restore() {
+        let mut window = crate::test_support::window(true, 1);
+        window.mode = Some(anyremote_session::WindowMode::Normal);
+        window.geometry.layout_revision = 9;
+        window.geometry.position_revision = 5;
+        window.geometry.window = [200, 120, 800, 520];
+        window.geometry.client = window.geometry.window;
+
+        let make_event =
+            |caption_drag, w: anyremote_session::WindowInfo| ServerEvent::WindowChanged {
+                window: w,
+                root_translation: Some(anyremote_session::RootTranslation {
+                    attachment: 10,
+                    press: RequestId::new(2).unwrap(),
+                    caption_drag,
+                }),
+            };
+
+        // Non-caption maximized drag (e.g. single-tab window drag): arms remote
+        // restore without triggering local caption handoff / WM_CANCELMODE.
+        let mut non_caption = SourceDrag::test_press();
+        non_caption.was_maximized = true;
+        assert!(!non_caption.observe(&make_event(false, window.clone())));
+        assert!(non_caption.has_pending_remote_restore());
+        assert!(!non_caption.awaiting_caption_projection());
+
+        // Simulate applied remote restore and verify subsequent translations
+        // apply even while the video header still carries the older maximized frame.
+        let restored = non_caption.remote_restore.take().unwrap();
+        non_caption.was_maximized = false;
+        non_caption.unmaximized_remote = true;
+        non_caption.source = restored;
+        non_caption.position_revision = 5;
+        non_caption.local = [200, 120, 800, 520];
+        non_caption.last_local = non_caption.local;
+
+        let mut moved = window.clone();
+        moved.geometry.position_revision = 6;
+        moved.geometry.window = [240, 150, 840, 550];
+        moved.geometry.client = moved.geometry.window;
+        assert!(!non_caption.observe(&make_event(false, moved)));
+        let stale_header = crate::test_support::header(10, 1);
+        assert!(matches!(non_caption.frame(&stale_header), Follow::Apply(_)));
+
+        // Caption maximized drag (HTCAPTION): still requests local caption handoff.
+        let mut caption = SourceDrag::test_press();
+        caption.was_maximized = true;
+        assert!(caption.observe(&make_event(true, window)));
+        assert!(caption.awaiting_caption_projection());
+        assert!(!caption.has_pending_remote_restore());
     }
 }
