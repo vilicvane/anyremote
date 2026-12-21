@@ -1134,20 +1134,41 @@ impl Client {
         }
         // Reconcile any external resize (for example PowerToys FancyZones
         // auto-snapping a newly opened window) whose WM_SIZE arrived while
-        // mode handshake, view switching, or parking was in progress.
+        // mode handshake, view switching, or parking was in progress, or a
+        // remote app that adjusted its own dimensions (e.g. DPI rounding during
+        // a drag) once the interaction has completely settled.
         if !self.viewport.has_pending_work()
             && !self.viewport.failed()
             && !self.view.viewer.fixed_source_size()
             && !self.view.viewer.in_remote_resize()
             && !self.view.viewer.has_resize_anchor()
             && let Some(live) = self.view.viewer.local_viewport(target.attachment)
-            && self.view.layout.is_some_and(|confirmed| {
-                confirmed.floor.target == target && confirmed.local != live
-            })
+            && let Some(confirmed) = self.view.layout
+            && confirmed.floor.target == target
         {
-            return self
-                .set_viewport(0, live)
-                .inspect_err(|error| self.view.picture.fail(&error.to_string()));
+            let remote_drifted = confirmed.local == live
+                && confirmed.monitor_dpi == live.dpi
+                && !self.is_pointer_drag_active()
+                && !self.core.switching.busy()
+                && !self.core.view_transition()
+                && self.view.selection_press.is_none()
+                && !self.views.has_focus_transition()
+                && self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == target.root)
+                    .is_some_and(|w| w.mode == Some(anyremote_session::WindowMode::Normal))
+                && self.view.video.header().is_some_and(|header| {
+                    confirmed.floor.admits(header)
+                        && self.view.viewer.source_crop(header).size != confirmed.source_size
+                        && self.view.viewer.source_crop(header).size != live.size
+                });
+            if confirmed.local != live || remote_drifted {
+                return self
+                    .set_viewport(0, live)
+                    .inspect_err(|error| self.view.picture.fail(&error.to_string()));
+            }
         }
         Ok(())
     }

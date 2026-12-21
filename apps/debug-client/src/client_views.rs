@@ -101,6 +101,10 @@ impl Views {
         }
     }
 
+    pub(super) fn has_focus_transition(&self) -> bool {
+        self.focus_request.is_some() || self.native_selection.is_some()
+    }
+
     pub fn is_surface(&self, hwnd: HWND) -> bool {
         self.parked
             .values()

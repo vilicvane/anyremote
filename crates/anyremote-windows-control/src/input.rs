@@ -764,19 +764,30 @@ impl InputController {
         if !self.only_left_owned() || !keys.synchronized || origin.id() != self.target().id() {
             return false;
         }
-        let Ok(current) = origin.snapshot() else {
+        let mut snapshot = None;
+        for attempt in 0..4 {
+            match origin.snapshot() {
+                Ok(sample) => {
+                    snapshot = Some(sample);
+                    break;
+                }
+                Err(Error::StateChanged) if attempt < 3 => continue,
+                Err(_) => return false,
+            }
+        }
+        let Some(current) = snapshot else {
             return false;
         };
         let moved = motion.down.is_some_and(|down| {
-            current.position_revision != down.position && current.layout_revision == down.layout
+            current.position_revision != down.position || current.layout_revision != down.layout
         });
-        if self
-            .classify_thread_drag(None, &current, moved)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return true;
+        for attempt in 0..4 {
+            match self.classify_thread_drag(None, &current, moved) {
+                Ok(Some(_)) => return true,
+                Ok(None) => break,
+                Err(Error::StateChanged) if attempt < 3 => continue,
+                Err(_) => break,
+            }
         }
         if self
             .keyboard
@@ -786,12 +797,29 @@ impl InputController {
         {
             return false;
         }
-        keys.pressed.is_empty()
-            && self
-                .system_drag
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok())
+        if !current.foreground || !current.visible || !current.enabled || current.minimized {
+            return false;
+        }
+        if self
+            .system_drag
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|drag| drag.remains_on_root(keys.epoch, &current).is_ok())
+        {
+            return true;
+        }
+        // The press began on the primary root itself, not on the owned popup
+        // (such as a hover card or tooltip) that just left the family. Retain
+        // ownership while capture belongs to this root/thread or is transiently
+        // empty, and no foreign window has captured the pointer.
+        let Ok(source_gui) = gui_info(current.thread_id) else {
+            return false;
+        };
+        let Ok(fg_gui) = gui_info(0) else {
+            return false;
+        };
+        let own_or_empty = |cap: HWND| cap.0.is_null() || belongs(current.hwnd, cap);
+        own_or_empty(source_gui.hwndCapture) && own_or_empty(fg_gui.hwndCapture)
     }
 
     /// Actual accepted keyboard ownership, including incomplete cleanup.
@@ -951,7 +979,12 @@ impl InputController {
         {
             let layout_eligible = match original {
                 Some(orig) if current.maximized => orig.maximized && moved,
-                Some(orig) => current.layout_matches(orig) || orig.maximized,
+                Some(orig) => {
+                    orig.maximized
+                        || current.layout_matches(orig)
+                        || (current.position_revision != orig.position_revision
+                            && is_dpi_rounded_translation(orig.window, current.window))
+                }
                 None => !current.maximized,
             };
             if layout_eligible {
@@ -1076,18 +1109,20 @@ impl InputController {
                 }
             }
 
+            // Screen-space thread drags intentionally move the window and update
+            // sibling/root animations; validate live identity and active thread-
+            // drag ownership rather than demanding static pre-move revisions.
             let sample = self
                 .keyboard
                 .backend()
                 .find(geometry.id)
-                .and_then(|target| target.snapshot())
-                .and_then(|current| {
-                    check_geometry(geometry, &current)?;
-                    Ok(current)
-                });
+                .and_then(|target| target.snapshot());
             let Some(current) = observed_move_geometry(sample, true)? else {
                 return Ok(None);
             };
+            if current.id != original.id {
+                return Err(Error::StaleTarget);
+            }
             let owner = match self.thread_drag_owner(original, &current) {
                 Ok(Some(owner)) if owner.is_active() => owner,
                 Ok(_) | Err(Error::StateChanged) => return Ok(None),
@@ -1145,14 +1180,13 @@ impl InputController {
                 .keyboard
                 .backend()
                 .find(geometry.id)
-                .and_then(|target| target.snapshot())
-                .and_then(|current| {
-                    check_geometry(geometry, &current)?;
-                    Ok(current)
-                });
+                .and_then(|target| target.snapshot());
             let Some(current) = observed_move_geometry(sample, true)? else {
                 return Ok(false);
             };
+            if current.id != original.id {
+                return Err(Error::StaleTarget);
+            }
             match self.thread_drag_owner(original, &current) {
                 Ok(Some(
                     ThreadDragOwner::SourceMove { .. }
@@ -2858,6 +2892,25 @@ fn belongs(parent: HWND, window: HWND) -> bool {
     // SAFETY: Native identity query only; invalid handles simply fail the check.
     window == parent || unsafe { IsChild(parent, window).as_bool() }
 }
+
+/// True when a window's outer rectangle shifted as a genuine translation (both
+/// opposite edges of at least one axis moved in the same direction, or the
+/// top-left returned to the exact starting point after translating) while width
+/// and height changed by at most minor DPI/frame rounding (`<= 16px`).
+/// Anchored single-edge or corner resizes (even 1px) always return `false`.
+fn is_dpi_rounded_translation(before: crate::Rect, after: crate::Rect) -> bool {
+    const MAX_ROUNDING_DELTA: u32 = 16;
+    let dl = i64::from(after.left) - i64::from(before.left);
+    let dr = i64::from(after.right) - i64::from(before.right);
+    let dt = i64::from(after.top) - i64::from(before.top);
+    let db = i64::from(after.bottom) - i64::from(before.bottom);
+    let x_shifted = (dl > 0 && dr > 0) || (dl < 0 && dr < 0);
+    let y_shifted = (dt > 0 && db > 0) || (dt < 0 && db < 0);
+    let returned_to_origin = dl == 0 && dt == 0;
+    (x_shifted || y_shifted || returned_to_origin)
+        && after.width().abs_diff(before.width()) <= MAX_ROUNDING_DELTA
+        && after.height().abs_diff(before.height()) <= MAX_ROUNDING_DELTA
+}
 fn desktop_menu_owner(target: &WindowSnapshot, info: &GUITHREADINFO) -> bool {
     target.foreground
         && info.flags.contains(GUI_INMENUMODE)
@@ -3008,6 +3061,55 @@ mod tests {
                 assert!(current_is(DPI_AWARENESS_CONTEXT_UNAWARE));
             }
         }
+    }
+
+    #[test]
+    fn anchored_edge_resize_distinguishes_dpi_rounded_translation_from_border_resize() {
+        let orig = crate::Rect {
+            left: 331,
+            top: 80,
+            right: 2011,
+            bottom: 1088,
+        };
+        // High-DPI window drag moving (+16, +3) while rounding width/height by +2px.
+        let moved_rounded = crate::Rect {
+            left: 347,
+            top: 83,
+            right: 2029,
+            bottom: 1093,
+        };
+        assert!(is_dpi_rounded_translation(orig, moved_rounded));
+        // Dragging back to the exact starting top-left with +2px width / +8px height drift.
+        let returned_rounded = crate::Rect {
+            left: 331,
+            top: 80,
+            right: 2013,
+            bottom: 1096,
+        };
+        assert!(is_dpi_rounded_translation(orig, returned_rounded));
+        // Genuine HTLEFT border resize (even 1px or 100px: right edge stationary).
+        let left_resize = crate::Rect {
+            left: 431,
+            top: 80,
+            right: 2011,
+            bottom: 1088,
+        };
+        assert!(!is_dpi_rounded_translation(orig, left_resize));
+        let small_left_resize = crate::Rect {
+            left: 330,
+            top: 80,
+            right: 2011,
+            bottom: 1088,
+        };
+        assert!(!is_dpi_rounded_translation(orig, small_left_resize));
+        // Genuine HTTOP border resize (bottom edge stationary).
+        let top_resize = crate::Rect {
+            left: 331,
+            top: 130,
+            right: 2011,
+            bottom: 1088,
+        };
+        assert!(!is_dpi_rounded_translation(orig, top_resize));
     }
 
     #[test]

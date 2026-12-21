@@ -248,7 +248,11 @@ impl Runtime {
             && (destination != Some(req.attachment)
                 || press.delivery.outside(req.attachment)
                 || press.delivery.workspace_motion().is_some()
-                || moving && workspace.reachable_point(displaced)? != displaced)
+                || moving
+                    && workspace
+                        .reachable_point(displaced)
+                        .map_err(|err| deferred::prewrite_error(err.into()))?
+                        != displaced)
         {
             return self.workspace_control_input(connection, req, &current);
         }
@@ -386,7 +390,8 @@ impl Runtime {
             .workspace
             .as_ref()
             .unwrap()
-            .reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))?;
+            .reachable_point(target.as_ref().map_or(requested, |(_, p)| *p))
+            .map_err(|err| deferred::prewrite_error(err.into()))?;
         let captured = self
             .active
             .as_ref()

@@ -364,9 +364,7 @@ impl SourceDrag {
                 return false;
             }
             if same_window
-                && g.layout_revision == self.source.layout_revision
-                && size(g.window) == size(self.source.window)
-                && edges(g) == edges(&self.source)
+                && size(g.window).is_some()
                 && g.position_revision >= self.position_revision
                 && g.position_revision > self.source.position_revision
                 && self
@@ -400,18 +398,21 @@ impl SourceDrag {
         let Some(geometry) = root(mapping, self.window) else {
             return false;
         };
-        if edges(geometry) != edges(&self.source) {
-            return false;
-        }
         let change = match (root_drag, root_resize) {
             (Some(id), None)
                 if Some(*id) == self.gesture.hit()
-                    && geometry.layout_revision == self.source.layout_revision
-                    && size(geometry.window) == size(self.source.window) =>
+                    && size(geometry.window).is_some()
+                    && ((geometry.layout_revision == self.source.layout_revision
+                        && size(geometry.window) == size(self.source.window))
+                        || geometry.position_revision > self.source.position_revision) =>
             {
                 Change::Move
             }
-            (None, Some(id)) if Some(*id) == self.gesture.hit() => Change::Resize,
+            (None, Some(id))
+                if Some(*id) == self.gesture.hit() && edges(geometry) == edges(&self.source) =>
+            {
+                Change::Resize
+            }
             _ => return false,
         };
         self.system_move_size = true;
@@ -427,6 +428,27 @@ impl SourceDrag {
             self.confirmed.pop_first();
         }
         false
+    }
+
+    fn translation_destination(&self, new: [i32; 4]) -> Option<[i32; 4]> {
+        size(new)?;
+        let origin = self.gesture.origin();
+        let shift = |axis: usize| {
+            let delta = i64::from(new[axis]) - i64::from(self.source.window[axis]);
+            delta
+                .checked_mul(i64::from(origin.extent[axis]))?
+                .checked_div(i64::from(origin.pixels[axis]))
+        };
+        let dx = shift(0)?;
+        let dy = shift(1)?;
+        let bounds = [
+            i32::try_from(i64::from(self.local[0]).checked_add(dx)?).ok()?,
+            i32::try_from(i64::from(self.local[1]).checked_add(dy)?).ok()?,
+            i32::try_from(i64::from(self.local[2]).checked_add(dx)?).ok()?,
+            i32::try_from(i64::from(self.local[3]).checked_add(dy)?).ok()?,
+        ];
+        size(bounds)?;
+        Some(bounds)
     }
 
     fn destination(&self, new: [i32; 4]) -> Option<[i32; 4]> {
@@ -459,13 +481,12 @@ impl SourceDrag {
         }
         if self.unmaximized_remote {
             if let Some(g) = self.translation.take()
-                && g.layout_revision == self.source.layout_revision
-                && size(g.window) == size(self.source.window)
+                && size(g.window).is_some()
                 && g.position_revision > self.position_revision
             {
                 self.position_revision = g.position_revision;
                 return self
-                    .destination(g.window)
+                    .translation_destination(g.window)
                     .map_or(Follow::End, Follow::Apply);
             }
             return Follow::Wait;
@@ -473,18 +494,13 @@ impl SourceDrag {
         let Some(geometry) = root(&header.mapping, self.window) else {
             return Follow::End;
         };
-        if edges(geometry) != edges(&self.source) {
-            return Follow::End;
-        }
         if let Some(g) = self.translation.take()
             && g.position_revision > self.position_revision
             && g.position_revision >= geometry.position_revision
-            && g.layout_revision == geometry.layout_revision
-            && Crop::for_frame(header, true).size == self.gesture.origin().pixels
         {
             self.position_revision = g.position_revision;
             return self
-                .destination(g.window)
+                .translation_destination(g.window)
                 .map_or(Follow::End, Follow::Apply);
         }
         // A pure translation does not change a single pixel in this surface's
@@ -494,16 +510,14 @@ impl SourceDrag {
             && id > self.applied.max(header.mapping_id)
             && mark.change == Change::Move
             && mark.geometry.position_revision >= self.position_revision
-            && mark.size == header.size
-            && geometry.layout_revision == self.source.layout_revision
-            && size(geometry.window) == size(self.source.window)
-            && Crop::for_frame(header, true).size == self.gesture.origin().pixels
         {
             let to = mark.geometry.window;
             self.position_revision = mark.geometry.position_revision;
             self.applied = id;
             self.confirmed.clear();
-            return self.destination(to).map_or(Follow::End, Follow::Apply);
+            return self
+                .translation_destination(to)
+                .map_or(Follow::End, Follow::Apply);
         }
         if header.mapping_id <= self.applied {
             return Follow::Wait;
@@ -516,8 +530,7 @@ impl SourceDrag {
         };
         if mark.geometry != *geometry
             || mark.size != header.size
-            || (mark.change == Change::Move
-                && Crop::for_frame(header, true).size != self.gesture.origin().pixels)
+            || (mark.change == Change::Resize && edges(geometry) != edges(&self.source))
         {
             return Follow::End;
         }
@@ -526,8 +539,12 @@ impl SourceDrag {
             return Follow::Wait;
         }
         self.position_revision = self.position_revision.max(mark.geometry.position_revision);
-        self.destination(geometry.window)
-            .map_or(Follow::End, Follow::Apply)
+        let next = if mark.change == Change::Move {
+            self.translation_destination(geometry.window)
+        } else {
+            self.destination(geometry.window)
+        };
+        next.map_or(Follow::End, Follow::Apply)
     }
 }
 
@@ -688,8 +705,7 @@ impl Viewer {
         }
         if self.native_caption_press(drag.contact()) != NativePress::Held
             || header.attachment != drag.attachment
-            || !root(&header.mapping, drag.window)
-                .is_some_and(|g| g.layout_revision == drag.source.layout_revision)
+            || root(&header.mapping, drag.window).is_none()
             || !self
                 .state
                 .mapped_view
@@ -902,8 +918,7 @@ impl Viewer {
     pub fn begin_caption_projection(&self, drag: &mut SourceDrag, header: &VideoHeader) {
         if self.native_press(drag.contact()) != NativePress::Held
             || header.attachment != drag.attachment
-            || !root(&header.mapping, drag.window)
-                .is_some_and(|g| g.layout_revision == drag.source.layout_revision)
+            || root(&header.mapping, drag.window).is_none()
             || !self
                 .state
                 .mapped_view
@@ -1128,10 +1143,7 @@ impl Viewer {
             // while the local monitor still has room. They never reposition
             // this HWND once it follows the grip.
             return header.attachment == drag.attachment
-                && root(&header.mapping, drag.window).is_some_and(|g| {
-                    g.layout_revision == drag.source.layout_revision
-                        && size(g.window) == size(drag.source.window)
-                });
+                && root(&header.mapping, drag.window).is_some();
         }
         if drag
             .release_deadline
@@ -2063,5 +2075,39 @@ mod tests {
         assert!(caption.observe(&make_event(true, window)));
         assert!(caption.awaiting_caption_projection());
         assert!(!caption.has_pending_remote_restore());
+    }
+
+    #[test]
+    fn dpi_rounded_source_translation_follows_top_left_without_resizing_local_viewer() {
+        let mut d = SourceDrag::test_press();
+        let initial_size = size(d.local).unwrap();
+        let mut window = crate::test_support::window(true, 1);
+        window.window_id = d.window;
+        window.geometry = d.source.clone();
+        // Remote window moved (+16, +4) and grew +2px/+4px due to high-DPI rounding.
+        window.geometry.window = [16, 4, 118, 108];
+        window.geometry.client = window.geometry.window;
+        window.geometry.layout_revision += 1;
+        window.geometry.position_revision += 1;
+        let event = ServerEvent::WindowChanged {
+            window,
+            root_translation: Some(anyremote_session::RootTranslation {
+                attachment: d.attachment,
+                press: d.hit().unwrap(),
+                caption_drag: false,
+            }),
+        };
+        assert!(!d.observe(&event));
+        assert!(d.moving_window());
+        // Video header also reflects the new slightly larger remote crop.
+        let mut resized_header = frame(7, [16, 4, 118, 108]);
+        resized_header.attachment = d.attachment;
+        let Follow::Apply(bounds) = d.frame(&resized_header) else {
+            panic!("expected Follow::Apply for DPI-rounded translation");
+        };
+        // Top-left shifts by scaled (+16*150/100=+24, +4*150/100=+6); local extent stays constant.
+        assert_eq!(bounds[0], d.local[0] + 24);
+        assert_eq!(bounds[1], d.local[1] + 6);
+        assert_eq!(size(bounds).unwrap(), initial_size);
     }
 }

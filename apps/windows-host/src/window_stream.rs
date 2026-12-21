@@ -552,17 +552,95 @@ impl WindowStream {
         mapping_id: u64,
         point: [i32; 2],
     ) -> Result<(WindowSnapshot, ClientPoint)> {
-        self.mapped_point(mapping_id, point, None)
+        self.mapped_point(mapping_id, point)
     }
 
     /// A read-only hit can be queried again on a newly presented frame.
-    /// Only distinguish a stale frame for the same eligible surface family.
+    /// Non-activating owned popups (such as tab hover cards or tooltips)
+    /// appearing or disappearing without covering the hit pixel do not
+    /// invalidate a root hit test.
     pub fn hit_point(
         &self,
         mapping_id: u64,
         point: [i32; 2],
     ) -> Result<(WindowSnapshot, ClientPoint)> {
-        self.mapped_point(mapping_id, point, Some(self.root.id()))
+        let mapping = self
+            .mappings
+            .iter()
+            .find(|m| m.id == mapping_id)
+            .context("mapping is retired or was never published")?;
+        let screen = [
+            i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
+            i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
+        ];
+        let is_blocking_owned = |id: anyremote_windows_control::WindowId| {
+            id != self.root.id()
+                && self
+                    .members
+                    .iter()
+                    .find(|member| member.target.id() == id)
+                    .is_some_and(|member| !member.no_activate)
+        };
+        let mut presented = None;
+        for snapshot in &mapping.snapshots {
+            if !snapshot.window.contains(screen[0], screen[1]) {
+                continue;
+            }
+            if snapshot.id == self.root.id() {
+                presented = Some(snapshot);
+                break;
+            }
+            ensure!(
+                !is_blocking_owned(snapshot.id),
+                "an owned surface covers the root"
+            );
+        }
+        let presented = presented.context("pointer lies outside the captured window family")?;
+        ensure!(
+            presented.enabled && presented.client.contains(screen[0], screen[1]),
+            "topmost surface is disabled or pointer is in its nonclient area"
+        );
+        let live = self.root.snapshot()?;
+        for member in self.visible() {
+            if member.target.id() == self.root.id() || member.no_activate {
+                continue;
+            }
+            match member.target.snapshot() {
+                Ok(snapshot) => {
+                    ensure!(
+                        !snapshot.window.contains(screen[0], screen[1]),
+                        "an owned surface covers the root"
+                    );
+                }
+                Err(
+                    anyremote_windows_control::Error::Closed
+                    | anyremote_windows_control::Error::StaleTarget,
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !same_landing(presented, &live) {
+            if live.id == presented.id
+                && live.owner == presented.owner
+                && live.visible
+                && live.enabled
+                && !live.minimized
+                && live.maximized == presented.maximized
+            {
+                return Err(anyremote_windows_control::Error::StaleGeometry)
+                    .context("window frame changed before hit testing the presented point");
+            }
+            bail!("window family changed since the presented mapping");
+        }
+        let local = translate_point(point, mapping.origin, [live.client.left, live.client.top])?;
+        ensure!(
+            local.x >= 0
+                && local.y >= 0
+                && (local.x as u32) < live.client.width()
+                && (local.y as u32) < live.client.height(),
+            "hit point outside root client"
+        );
+        Ok((live, local))
     }
 
     /// For a captured press on its own root, the old foreground/input revision
@@ -646,7 +724,6 @@ impl WindowStream {
         &self,
         mapping_id: u64,
         point: [i32; 2],
-        hit_root: Option<anyremote_windows_control::WindowId>,
     ) -> Result<(WindowSnapshot, ClientPoint)> {
         let mapping = self
             .mappings
@@ -657,23 +734,62 @@ impl WindowStream {
             i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
             i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
         ];
+        let is_blocking_owned = |id: anyremote_windows_control::WindowId| {
+            id != self.root.id()
+                && self
+                    .members
+                    .iter()
+                    .find(|member| member.target.id() == id)
+                    .is_some_and(|member| !member.no_activate)
+        };
         let snapshot = mapping
             .snapshots
             .iter()
-            .find(|s| s.window.contains(screen[0], screen[1]))
+            .find(|s| {
+                s.window.contains(screen[0], screen[1])
+                    && (s.id == self.root.id() || is_blocking_owned(s.id))
+            })
+            .or_else(|| {
+                mapping
+                    .snapshots
+                    .iter()
+                    .find(|s| s.window.contains(screen[0], screen[1]))
+            })
             .context("pointer lies outside the captured window family")?;
         ensure!(
             snapshot.enabled && snapshot.client.contains(screen[0], screen[1]),
             "topmost surface is disabled or pointer is in its nonclient area"
         );
-        if let Some(root) = hit_root {
-            ensure!(snapshot.id == root, "an owned surface covers the root");
-        }
         match self.mapping_state(&mapping.snapshots)? {
             MappingState::Current => {}
-            MappingState::ChangedFrame if hit_root.is_some() => {
-                return Err(anyremote_windows_control::Error::StaleGeometry)
-                    .context("window frame changed before hit testing the presented point");
+            _ if snapshot.id == self.root.id() => {
+                // Non-activating owned popups (such as tab hover cards or
+                // tooltips) appearing or disappearing elsewhere in the window
+                // family do not invalidate input addressed to an unchanged,
+                // unobstructed root pixel.
+                let live = self.root.snapshot()?;
+                ensure!(
+                    MappingState::member(snapshot, &live) == MappingState::Current,
+                    "window family changed since the presented mapping"
+                );
+                for member in self.visible() {
+                    if member.target.id() == self.root.id() || member.no_activate {
+                        continue;
+                    }
+                    match member.target.snapshot() {
+                        Ok(owned) => {
+                            ensure!(
+                                !owned.window.contains(screen[0], screen[1]),
+                                "window family changed since the presented mapping"
+                            );
+                        }
+                        Err(
+                            anyremote_windows_control::Error::Closed
+                            | anyremote_windows_control::Error::StaleTarget,
+                        ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
             _ => bail!("window family changed since the presented mapping"),
         }

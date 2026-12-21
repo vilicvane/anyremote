@@ -509,6 +509,7 @@ fn scene_invalidated(error: &anyhow::Error) -> bool {
         error.downcast_ref::<anyremote_windows_control::Error>(),
         Some(
             anyremote_windows_control::Error::StateChanged
+                | anyremote_windows_control::Error::Closed
                 | anyremote_windows_control::Error::StaleTarget
                 | anyremote_windows_control::Error::InvalidTarget(_)
         )
@@ -657,6 +658,7 @@ mod tests {
         use anyremote_windows_control::Error;
         for error in [
             Error::StateChanged,
+            Error::Closed,
             Error::StaleTarget,
             Error::InvalidTarget("window is not a top-level window on this desktop"),
         ] {

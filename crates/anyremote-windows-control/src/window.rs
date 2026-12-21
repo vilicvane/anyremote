@@ -12,8 +12,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0,
-            WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
+            CloseHandle, ERROR_INVALID_WINDOW_HANDLE, FILETIME, GetLastError, HANDLE, HWND, LPARAM,
+            SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
         System::{
             StationsAndDesktops::*,
@@ -768,19 +768,19 @@ impl TrackedWindow {
         self.0.validate_native(true)
     }
 
-    /// Authorizes cleanup or native move-handoff tracking for a capture HWND
-    /// owned by this window's exact live process and UI thread on the same
-    /// desktop (including a newly created sibling top-level window such as a
-    /// torn-off browser tab), while rejecting cross-thread `AttachThreadInput`
-    /// queues, foreign processes, and other desktops.
-    pub(crate) fn owns_thread_capture(&self, capture: HWND) -> Result<bool, Error> {
-        if capture.0.is_null() {
+    /// Returns whether `hwnd` belongs to this tracked window's exact live
+    /// process and UI thread on the same desktop (including child windows and
+    /// sibling top-level windows such as a torn-off tab), while rejecting
+    /// cross-thread `AttachThreadInput` queues, foreign processes, and other
+    /// desktops. Requires an input-authorized (marked) `TrackedWindow`.
+    pub fn owns_thread_window(&self, hwnd: HWND) -> Result<bool, Error> {
+        if hwnd.0.is_null() {
             return Ok(false);
         }
 
         self.validate_cleanup_identity()?;
         // SAFETY: Read-only native child check on a live candidate handle.
-        if capture == self.hwnd() || unsafe { IsChild(self.hwnd(), capture) }.as_bool() {
+        if hwnd == self.hwnd() || unsafe { IsChild(self.hwnd(), hwnd) }.as_bool() {
             return Ok(true);
         }
 
@@ -788,8 +788,8 @@ impl TrackedWindow {
         // SAFETY: Read-only thread/process and root ancestor queries.
         let (tid, root) = unsafe {
             (
-                GetWindowThreadProcessId(capture, Some(&mut pid)),
-                GetAncestor(capture, GA_ROOT),
+                GetWindowThreadProcessId(hwnd, Some(&mut pid)),
+                GetAncestor(hwnd, GA_ROOT),
             )
         };
         if tid != self.0.thread_id || pid != self.0.pid || root.0.is_null() {
@@ -799,6 +799,10 @@ impl TrackedWindow {
         let same_desktop = desktop_contains(self.0.shared.desktop.0, root)?;
         self.validate_cleanup_identity()?;
         Ok(same_desktop)
+    }
+
+    pub(crate) fn owns_thread_capture(&self, capture: HWND) -> Result<bool, Error> {
+        self.owns_thread_window(capture)
     }
 
     // Cleanup may outlive the observer, but never the original native identity.
@@ -972,8 +976,13 @@ impl TrackedWindow {
             // USER32 returns both rectangles in screen coordinates. Reading
             // them separately can combine opposite sides of a native move and
             // permanently advance the layout revision for a pure translation.
-            GetWindowInfo(hwnd, &mut info)
-                .map_err(|e| Error::native("read window and client rectangles", e))?;
+            GetWindowInfo(hwnd, &mut info).map_err(|e| {
+                if e.code() == ERROR_INVALID_WINDOW_HANDLE.to_hresult() {
+                    Error::StaleTarget
+                } else {
+                    Error::native("read window and client rectangles", e)
+                }
+            })?;
             let owner = GetWindow(hwnd, GW_OWNER)
                 .ok()
                 .filter(|owner| !owner.0.is_null());

@@ -163,24 +163,25 @@ fn a_later_invalid_proof_or_native_identity_error_cleans_once_and_never_revives(
     ) {
         return;
     }
-    for error in [
-        ControlError::StateChanged,
-        ControlError::Closed,
-        ControlError::StaleTarget,
+    for make_error in [
+        || ControlError::StateChanged,
+        || ControlError::Closed,
+        || ControlError::StaleTarget,
     ] {
         let mut fixture = prepared();
-        fail(&mut fixture, ControlError::StateChanged, true);
-        let state_changed = matches!(error, ControlError::StateChanged);
+        fail(&mut fixture, make_error(), true);
         let calls = Cell::new(0);
         fixture.host.observe_with_gesture(
-            |_| Err(error.into()),
+            |_| Err(make_error().into()),
             |_, _| {
                 calls.set(calls.get() + 1);
                 false
             },
         );
-        // Only StateChanged can consult the gesture proof at all.
-        assert_eq!(calls.get(), usize::from(state_changed));
+        // Transient discovery races (StateChanged, Closed, StaleTarget from an
+        // unrelated closing popup/sibling) consult the live root gesture proof;
+        // once that proof returns false, cleanup starts once and never revives.
+        assert_eq!(calls.get(), 1);
         assert!(
             fixture
                 .host

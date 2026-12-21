@@ -105,6 +105,24 @@ pub(super) fn capture_keeps_mapping(
         && earlier.input_revision <= current.input_revision
 }
 
+/// True when both opposite edges of at least one axis shifted in the same
+/// direction (or the top-left returned to the starting origin after moving)
+/// while width/height changed by at most minor DPI rounding (`<= 16px`).
+/// Anchored border and corner resizes always return `false`.
+pub(super) fn is_dpi_rounded_translation(before: Rect, after: Rect) -> bool {
+    const MAX_ROUNDING_DELTA: u32 = 16;
+    let dl = i64::from(after.left) - i64::from(before.left);
+    let dr = i64::from(after.right) - i64::from(before.right);
+    let dt = i64::from(after.top) - i64::from(before.top);
+    let db = i64::from(after.bottom) - i64::from(before.bottom);
+    let x_shifted = (dl > 0 && dr > 0) || (dl < 0 && dr < 0);
+    let y_shifted = (dt > 0 && db > 0) || (dt < 0 && db < 0);
+    let returned_to_origin = dl == 0 && dt == 0;
+    (x_shifted || y_shifted || returned_to_origin)
+        && after.width().abs_diff(before.width()) <= MAX_ROUNDING_DELTA
+        && after.height().abs_diff(before.height()) <= MAX_ROUNDING_DELTA
+}
+
 impl Motion {
     /// Called only for a validated root currently in its own system loop.
     pub(super) fn observe(
@@ -116,7 +134,11 @@ impl Motion {
         if !same_frame(original, current) {
             return None;
         }
-        if original.layout_matches(current) && !matches!(self, Self::Resizing(_)) {
+        if (original.layout_matches(current)
+            || (current.position_revision != original.position_revision
+                && is_dpi_rounded_translation(original.window, current.window)))
+            && !matches!(self, Self::Resizing(_))
+        {
             return Some(if original.window != current.window {
                 Self::Translating
             } else {
@@ -144,7 +166,8 @@ impl Motion {
     ) -> bool {
         match self {
             Self::Translating => {
-                earlier.layout_matches(current)
+                (earlier.layout_matches(current)
+                    || is_dpi_rounded_translation(earlier.window, current.window))
                     && earlier.position_revision != current.position_revision
                     && earlier.window != current.window
             }

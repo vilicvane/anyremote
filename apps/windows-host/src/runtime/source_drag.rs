@@ -24,7 +24,7 @@ pub(in crate::runtime) fn live_snapshot_retry(
 /// transient `StateChanged` races (e.g. a sibling window destroying itself
 /// during re-dock) so read-only scope/routing queries never transiently lose
 /// ownership.
-pub(super) fn thread_drag_owner_retry(
+pub(in crate::runtime) fn thread_drag_owner_retry(
     input: &anyremote_windows_control::InputController,
     original: &WindowSnapshot,
     current: &WindowSnapshot,
@@ -346,17 +346,21 @@ impl Press {
         if let Some((motion, capture)) = self.observed_native(view, current) {
             return Some((motion, capture, true));
         }
-        if self.observe_resize
-            || matches!(self.motion, Motion::Resizing(_))
+        if matches!(self.motion, Motion::Resizing(_))
             || self.original.maximized
             || current.maximized
         {
             return None;
         }
-        match view.input.thread_drag_owner(&self.original, current) {
+        match thread_drag_owner_retry(&view.input, &self.original, current) {
             Ok(Some(ThreadDragOwner::SourceMove { native_loop }))
                 if resize::same_frame(&self.original, current)
-                    && self.original.layout_matches(current)
+                    && (self.original.layout_matches(current)
+                        || (current.position_revision != self.original.position_revision
+                            && resize::is_dpi_rounded_translation(
+                                self.original.window,
+                                current.window,
+                            )))
                     && current.window != self.original.window =>
             {
                 Some((Motion::Translating, current.hwnd, native_loop))
@@ -386,7 +390,12 @@ impl Press {
                     || self.original.maximized
                     || (current.window != self.original.window
                         && resize::same_frame(&self.original, current)
-                        && self.original.layout_matches(current))
+                        && (self.original.layout_matches(current)
+                            || (current.position_revision != self.original.position_revision
+                                && resize::is_dpi_rounded_translation(
+                                    self.original.window,
+                                    current.window,
+                                ))))
             }
             ThreadDragOwner::SourcePending | ThreadDragOwner::SiblingPending(_) => false,
         }
@@ -421,7 +430,7 @@ impl Press {
         {
             return None;
         }
-        match view.input.thread_drag_owner(&self.original, current) {
+        match thread_drag_owner_retry(&view.input, &self.original, current) {
             Ok(Some(ThreadDragOwner::SourceMove { native_loop })) => {
                 // Only hand off to local WM_NCLBUTTONDOWN(HTCAPTION) when the
                 // press originated on a titlebar (HTCAPTION) inside GUI_INMOVESIZE
@@ -684,6 +693,14 @@ impl Runtime {
             .map(|press| &press.original)
     }
 
+    pub(in crate::runtime) fn active_thread_drag(&self) -> bool {
+        self.hit_tests
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|press| press.delivery.is_thread_drag())
+    }
+
     /// Annotate a real directory observation for the controller which owns
     /// the press. Consuming a video mapping and updating placement are independent.
     pub(in crate::runtime) fn directory_translation(
@@ -875,7 +892,9 @@ impl Runtime {
         } else if press.delivery.is_thread_drag()
             && !press.original.maximized
             && resize::same_frame(&press.original, &current)
-            && press.original.layout_matches(&current)
+            && (press.original.layout_matches(&current)
+                || (current.position_revision != press.original.position_revision
+                    && resize::is_dpi_rounded_translation(press.original.window, current.window)))
             && current.window != press.original.window
         {
             self.hit_tests.drag.released = press.released(
@@ -1179,21 +1198,15 @@ impl Runtime {
                     view.pending_thread_drag = None;
                     Some(ThreadDragOwner::SiblingActive(hwnd))
                 }
-                Some(ThreadDragOwner::SiblingPending(hwnd)) => {
-                    if view.retain_pending_thread_drag(
-                        crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
-                        now,
-                    ) {
+                Some(ThreadDragOwner::SiblingPending(_)) => {
+                    if view.retain_pending_thread_drag(now) {
                         return Err(deferred::awaiting_observation());
                     }
                     None
                 }
                 Some(ThreadDragOwner::SourcePending) => {
                     if moving {
-                        if view.retain_pending_thread_drag(
-                            crate::attachment::PendingThreadDragTarget::Source,
-                            now,
-                        ) {
+                        if view.retain_pending_thread_drag(now) {
                             return Err(deferred::awaiting_observation());
                         }
                         None
@@ -1204,10 +1217,25 @@ impl Runtime {
                 }
                 None => {
                     // SAFETY: read-only foreground query on the current input desktop.
-                    if unsafe { GetForegroundWindow() }.0.is_null()
+                    let fg = unsafe { GetForegroundWindow() };
+                    if fg.0.is_null()
                         && view
                             .pending_thread_drag
                             .is_some_and(|pending| now < pending.deadline)
+                    {
+                        return Err(deferred::awaiting_observation());
+                    }
+                    let was_thread_drag = self
+                        .hit_tests
+                        .drag
+                        .active
+                        .as_ref()
+                        .is_some_and(|p| p.delivery.is_thread_drag());
+                    if was_thread_drag
+                        && (fg.0.is_null()
+                            || (fg != view.target.hwnd()
+                                && view.target.owns_thread_window(fg).unwrap_or(false)))
+                        && view.retain_pending_thread_drag(now)
                     {
                         return Err(deferred::awaiting_observation());
                     }
@@ -1236,7 +1264,9 @@ impl Runtime {
                 y: i32::try_from(i64::from(anchor[1]) + i64::from(signed[1]) - i64::from(down[1]))?,
             };
             let destination = match press.layout.as_ref().and_then(|l| l.workspace.as_ref()) {
-                Some(workspace) if has_workspace => workspace.reachable_point(requested)?,
+                Some(workspace) if has_workspace => workspace
+                    .reachable_point(requested)
+                    .map_err(|err| deferred::prewrite_error(err.into()))?,
                 _ => requested,
             };
             let view = self
@@ -1289,6 +1319,14 @@ impl Runtime {
         }
         view.drag_visual_press = None;
         let _ = view.stream.set_allow_translation(false);
+        if owner.is_source_move()
+            && let Ok(settled) = live_snapshot_retry(&view.target)
+            && let Some(released) = self.hit_tests.drag.released.as_mut()
+            && released.measured.id == settled.id
+            && !settled.maximized
+        {
+            released.measured = settled;
+        }
         crate::diagnostic!(
             "{}",
             serde_json::json!({

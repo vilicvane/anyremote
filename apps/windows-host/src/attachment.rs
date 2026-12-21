@@ -17,15 +17,8 @@ use anyremote_windows_control::{
 /// a brief `ReleaseCapture` -> `WM_SYSCOMMAND(SC_MOVE)` gap on the primary root).
 pub(crate) const THREAD_DRAG_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PendingThreadDragTarget {
-    Source,
-    Sibling(windows::Win32::Foundation::HWND),
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingThreadDrag {
-    pub target: PendingThreadDragTarget,
     pub deadline: std::time::Instant,
 }
 
@@ -49,26 +42,17 @@ pub(crate) struct WindowView {
 }
 
 impl WindowView {
-    pub(crate) fn retain_pending_thread_drag(
-        &mut self,
-        target: PendingThreadDragTarget,
-        now: std::time::Instant,
-    ) -> bool {
-        retain_pending_thread_drag_slot(&mut self.pending_thread_drag, target, now)
+    pub(crate) fn retain_pending_thread_drag(&mut self, now: std::time::Instant) -> bool {
+        retain_pending_thread_drag_slot(&mut self.pending_thread_drag, now)
     }
 
-    pub(crate) fn allows_pending_thread_drag(
-        &self,
-        target: PendingThreadDragTarget,
-        now: std::time::Instant,
-    ) -> bool {
-        allows_pending_thread_drag_slot(self.pending_thread_drag, target, now)
+    pub(crate) fn allows_pending_thread_drag(&self, now: std::time::Instant) -> bool {
+        allows_pending_thread_drag_slot(self.pending_thread_drag, now)
     }
 }
 
 fn retain_pending_thread_drag_slot(
     slot: &mut Option<PendingThreadDrag>,
-    target: PendingThreadDragTarget,
     now: std::time::Instant,
 ) -> bool {
     match *slot {
@@ -76,10 +60,6 @@ fn retain_pending_thread_drag_slot(
             if now < existing.deadline {
                 // Preserve the original deadline even if the UI thread replaces
                 // an intermediate HWND before settling capture or GUI_INMOVESIZE.
-                *slot = Some(PendingThreadDrag {
-                    target,
-                    deadline: existing.deadline,
-                });
                 true
             } else {
                 *slot = None;
@@ -88,7 +68,6 @@ fn retain_pending_thread_drag_slot(
         }
         None => {
             *slot = Some(PendingThreadDrag {
-                target,
                 deadline: now + THREAD_DRAG_GRACE,
             });
             true
@@ -98,12 +77,10 @@ fn retain_pending_thread_drag_slot(
 
 fn allows_pending_thread_drag_slot(
     slot: Option<PendingThreadDrag>,
-    target: PendingThreadDragTarget,
     now: std::time::Instant,
 ) -> bool {
     match slot {
-        Some(existing) if existing.target == target => now < existing.deadline,
-        Some(_) => false,
+        Some(existing) => now < existing.deadline,
         None => true,
     }
 }
@@ -666,31 +643,29 @@ mod tests {
     }
 
     #[test]
-    fn pending_thread_drag_grace_is_bounded_per_target() {
+    fn pending_thread_drag_grace_keeps_original_deadline() {
         use std::time::Instant;
-        use windows::Win32::Foundation::HWND;
 
-        let sibling_a = PendingThreadDragTarget::Sibling(HWND(0x1111 as *mut _));
-        let sibling_b = PendingThreadDragTarget::Sibling(HWND(0x2222 as *mut _));
         let start = Instant::now();
         let mut slot = None;
 
-        assert!(allows_pending_thread_drag_slot(slot, sibling_a, start));
-        assert!(retain_pending_thread_drag_slot(&mut slot, sibling_a, start));
+        assert!(allows_pending_thread_drag_slot(slot, start));
+        assert!(retain_pending_thread_drag_slot(&mut slot, start));
         assert!(allows_pending_thread_drag_slot(
             slot,
-            sibling_a,
             start + THREAD_DRAG_GRACE - std::time::Duration::from_millis(1)
         ));
-        assert!(!allows_pending_thread_drag_slot(slot, sibling_b, start));
+        // Repeated retention before expiry keeps the original deadline rather than extending it.
+        assert!(retain_pending_thread_drag_slot(
+            &mut slot,
+            start + THREAD_DRAG_GRACE - std::time::Duration::from_millis(1)
+        ));
         assert!(!allows_pending_thread_drag_slot(
             slot,
-            sibling_a,
             start + THREAD_DRAG_GRACE
         ));
         assert!(!retain_pending_thread_drag_slot(
             &mut slot,
-            sibling_a,
             start + THREAD_DRAG_GRACE
         ));
         assert!(slot.is_none());

@@ -477,37 +477,39 @@ impl Runtime {
                     .flatten()
             })
             .flatten();
+        let was_thread_drag = self
+            .hit_tests
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|p| p.delivery.is_thread_drag());
         let sibling_drag = left_held
             && match thread_owner {
                 Some(ThreadDragOwner::SiblingActive(_)) => true,
-                Some(ThreadDragOwner::SiblingPending(hwnd)) => view.allows_pending_thread_drag(
-                    crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
-                    now,
-                ),
+                Some(ThreadDragOwner::SiblingPending(_)) => view.allows_pending_thread_drag(now),
                 None => {
                     // SAFETY: read-only foreground query during a bounded pending transition.
-                    unsafe { GetForegroundWindow() }.0.is_null()
+                    let fg = unsafe { GetForegroundWindow() };
+                    (fg.0.is_null()
                         && view
                             .pending_thread_drag
-                            .is_some_and(|pending| now < pending.deadline)
+                            .is_some_and(|pending| now < pending.deadline))
+                        || (was_thread_drag
+                            && (fg.0.is_null()
+                                || view.target.owns_thread_window(fg).unwrap_or(false))
+                            && view.allows_pending_thread_drag(now))
                 }
                 _ => false,
             };
         let source_drag = left_held
             && match thread_owner {
                 Some(ThreadDragOwner::SourceMove { .. }) => true,
-                Some(ThreadDragOwner::SourcePending) => view.allows_pending_thread_drag(
-                    crate::attachment::PendingThreadDragTarget::Source,
-                    now,
-                ),
+                Some(ThreadDragOwner::SourcePending) => view.allows_pending_thread_drag(now),
                 _ => false,
             };
         let source_pending_gap = left_held
             && matches!(thread_owner, Some(ThreadDragOwner::SourcePending))
-            && view.allows_pending_thread_drag(
-                crate::attachment::PendingThreadDragTarget::Source,
-                now,
-            );
+            && view.allows_pending_thread_drag(now);
         if !self.gesture_identity_current(&identity)
             || self.catalog_fault.is_some()
             || self.viewport.busy()
@@ -542,8 +544,15 @@ impl Runtime {
         let Some((identity, original, held)) = self.hit_tests.drag.observation_binding(now) else {
             return false;
         };
-        let active_or_pending_thread_drag =
-            held && (self.thread_drag_active() || self.thread_drag_pending());
+        let active_or_pending_thread_drag = held
+            && (self.thread_drag_active()
+                || self.thread_drag_pending()
+                || self
+                    .hit_tests
+                    .drag
+                    .active
+                    .as_ref()
+                    .is_some_and(|p| p.delivery.is_thread_drag()));
         self.root_gesture_scope(identity, original, held)
             .is_some_and(|(scope, target)| {
                 let desktop = self.desktop_catalog_revision();
@@ -803,14 +812,9 @@ impl Runtime {
             .ok()
             .flatten()
         {
-            Some(ThreadDragOwner::SiblingPending(hwnd)) => view.allows_pending_thread_drag(
-                crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
-                now,
-            ),
-            Some(ThreadDragOwner::SourcePending) => view.allows_pending_thread_drag(
-                crate::attachment::PendingThreadDragTarget::Source,
-                now,
-            ),
+            Some(ThreadDragOwner::SiblingPending(_) | ThreadDragOwner::SourcePending) => {
+                view.allows_pending_thread_drag(now)
+            }
             None => {
                 // SAFETY: read-only foreground query during a bounded pending transition.
                 unsafe { GetForegroundWindow() }.0.is_null()

@@ -146,10 +146,11 @@ impl Runtime {
             // Native layout/focus events trigger a coalesced read. Publishing a
             // read completion alone never schedules another read on a static APP.
             self.text.refresh();
-        } else if self.thread_drag_retained() && !self.text.has_pending_operation() {
+        } else if self.thread_drag_retained() {
             // A same-thread window drag (primary translation or sibling handoff)
             // remains active on this view. Revoke only the text lease so TSF
-            // cleans up without aborting the drag.
+            // cleans up without aborting the drag, even if a text open/read
+            // operation was in flight when focus moved to the sibling window.
             self.text.revoke(owner.id);
         } else if self
             .active

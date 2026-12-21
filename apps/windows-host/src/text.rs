@@ -444,12 +444,6 @@ impl TextHost {
             .is_some_and(|lease| lease.lifecycle.closing)
     }
 
-    pub fn has_pending_operation(&self) -> bool {
-        self.lease
-            .as_ref()
-            .is_some_and(|lease| matches!(lease.lifecycle.pending, Some(Pending::Operation(_))))
-    }
-
     /// Identify the lease whose asynchronous close can finish a waiting view switch.
     pub fn closing_generation(&self, attachment: u64) -> Option<u64> {
         #[cfg(test)]

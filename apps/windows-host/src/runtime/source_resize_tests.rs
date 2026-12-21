@@ -141,6 +141,32 @@ fn release(measured: WindowSnapshot, at: Instant) -> Released {
 }
 
 #[test]
+fn non_resize_move_admits_dpi_rounded_translation_while_border_resize_stays_resizing() {
+    samples(|orig, _| {
+        // High-DPI window drag moves (+16, +3) while rounding width/height by +2px,
+        // admitted as Translating regardless of allow_resize.
+        let rounded_move = resized(&orig, [16, 3, 18, 5], 1);
+        assert_eq!(
+            Motion::Undecided.observe(&orig, &rounded_move, false),
+            Some(Motion::Translating)
+        );
+        assert_eq!(
+            Motion::Undecided.observe(&orig, &rounded_move, true),
+            Some(Motion::Translating)
+        );
+        assert!(Motion::Translating.admits(&orig, &orig, &rounded_move));
+        // A border resize with right edge anchored stays Resizing when allow_resize = true
+        // and is rejected (never misclassified as Translating) when allow_resize = false.
+        let left_resize = resized(&orig, [20, 0, 0, 0], 1);
+        assert!(matches!(
+            Motion::Undecided.observe(&orig, &left_resize, true),
+            Some(Motion::Resizing(_))
+        ));
+        assert_eq!(Motion::Undecided.observe(&orig, &left_resize, false), None);
+    });
+}
+
+#[test]
 fn maximized_content_can_keep_its_press_without_authorizing_native_frame_motion() {
     samples(|mut first, second| {
         first.maximized = true;

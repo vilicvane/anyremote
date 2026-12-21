@@ -2445,12 +2445,7 @@ impl Runtime {
                     recovery.started = now;
                 }
                 if recovery.retry(now) {
-                    let may_preserve = !recovery.cleanup_started
-                        && !published
-                        && matches!(
-                            error.downcast_ref::<anyremote_windows_control::Error>(),
-                            Some(anyremote_windows_control::Error::StateChanged)
-                        );
+                    let may_preserve = !recovery.cleanup_started && !published;
                     let preserve = may_preserve && preserve_gesture(self, now);
                     // Keep independently authorized roots' icon hints only
                     // while bounded catalog recovery is actually admitted.
@@ -2510,22 +2505,18 @@ impl Runtime {
         let snap = crate::runtime::hit_test::live_snapshot_retry(&view.target).ok();
         let probe = snap.as_ref().unwrap_or(&view.previous);
         let original = self.active_drag_original().unwrap_or(&view.previous);
-        let state = view.input.thread_drag_owner(original, probe).ok().flatten();
+        let state = crate::runtime::hit_test::thread_drag_owner_retry(&view.input, original, probe)
+            .ok()
+            .flatten();
         match state {
             Some(
                 anyremote_windows_control::ThreadDragOwner::SourceMove { .. }
                 | anyremote_windows_control::ThreadDragOwner::SiblingActive(_),
             ) => true,
-            Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(hwnd)) => view
-                .allows_pending_thread_drag(
-                    crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
-                    now,
-                ),
-            Some(anyremote_windows_control::ThreadDragOwner::SourcePending) => view
-                .allows_pending_thread_drag(
-                    crate::attachment::PendingThreadDragTarget::Source,
-                    now,
-                ),
+            Some(
+                anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
+                | anyremote_windows_control::ThreadDragOwner::SourcePending,
+            ) => view.allows_pending_thread_drag(now),
             None => {
                 // SAFETY: read-only foreground query during a bounded pending transition.
                 unsafe { GetForegroundWindow() }.0.is_null()
@@ -2562,7 +2553,20 @@ impl Runtime {
             let snapshot = crate::runtime::hit_test::live_snapshot_retry(&view.target).ok();
             let probe = snapshot.as_ref().unwrap_or(&view.previous);
             let original = drag_original.as_ref().unwrap_or(&view.previous);
-            let state = view.input.thread_drag_owner(original, probe).ok().flatten();
+            let state_result =
+                crate::runtime::hit_test::thread_drag_owner_retry(&view.input, original, probe);
+            let state = match state_result {
+                Ok(state) => state,
+                Err(anyremote_windows_control::Error::StateChanged) => {
+                    if now < pending.deadline
+                        && view.input.owns_button(anyremote_input::Button::Left)
+                    {
+                        return;
+                    }
+                    None
+                }
+                Err(_) => None,
+            };
             if matches!(
                 state,
                 Some(
@@ -2581,31 +2585,30 @@ impl Runtime {
                 || !view.input.owns_button(anyremote_input::Button::Left)
             {
                 view.pending_thread_drag = None;
-                view.family_foreground && !snapshot.as_ref().is_some_and(|snap| snap.foreground)
-            } else if let Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(h)) =
-                state
-            {
-                view.pending_thread_drag = Some(crate::attachment::PendingThreadDrag {
-                    target: crate::attachment::PendingThreadDragTarget::Sibling(h),
-                    deadline: pending.deadline,
-                });
-                false
+                // SAFETY: read-only foreground query when the grace deadline expires.
+                let source_fg = snapshot.as_ref().map_or_else(
+                    || unsafe { GetForegroundWindow() } == view.target.hwnd(),
+                    |snap| snap.foreground,
+                );
+                view.family_foreground && !source_fg
             } else if matches!(
                 state,
-                Some(anyremote_windows_control::ThreadDragOwner::SourcePending)
+                Some(
+                    anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
+                        | anyremote_windows_control::ThreadDragOwner::SourcePending
+                )
             ) {
-                view.pending_thread_drag = Some(crate::attachment::PendingThreadDrag {
-                    target: crate::attachment::PendingThreadDragTarget::Source,
-                    deadline: pending.deadline,
-                });
                 false
             } else {
-                // Keep waiting through transient null-foreground flickers until
-                // deadline; release early only if another non-null foreign window
-                // actually took foreground.
+                // Keep waiting through transient null-foreground or same-thread
+                // transitions until deadline; release early only if a genuinely
+                // foreign window actually took foreground.
                 // SAFETY: read-only foreground query on the current input desktop.
                 let fg = unsafe { GetForegroundWindow() };
-                if fg.0.is_null() {
+                if fg.0.is_null()
+                    || fg == view.target.hwnd()
+                    || view.target.owns_thread_window(fg).unwrap_or(false)
+                {
                     false
                 } else {
                     view.pending_thread_drag = None;
@@ -2656,6 +2659,7 @@ impl Runtime {
             .iter()
             .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.snapshot.foreground);
         let drag_original = self.active_drag_original().cloned();
+        let was_thread_drag = self.active_thread_drag();
         let (was_family_foreground, retain_foreground) = {
             let view = self
                 .active
@@ -2664,39 +2668,46 @@ impl Runtime {
                 .view
                 .window_mut()?;
             let original = drag_original.as_ref().unwrap_or(&view.previous);
-            let owner = view
-                .input
-                .thread_drag_owner(original, &previous)
-                .ok()
-                .flatten();
+            let owner =
+                crate::runtime::hit_test::thread_drag_owner_retry(&view.input, original, &previous);
             let retain = if foreground {
                 if !matches!(
                     owner,
-                    Some(anyremote_windows_control::ThreadDragOwner::SourcePending)
+                    Ok(Some(
+                        anyremote_windows_control::ThreadDragOwner::SourcePending
+                    ))
                 ) {
                     view.pending_thread_drag = None;
                 }
                 true
             } else {
                 match owner {
-                    Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_)) => {
+                    Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_))) => {
                         view.pending_thread_drag = None;
                         true
                     }
-                    Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(hwnd)) => view
-                        .retain_pending_thread_drag(
-                            crate::attachment::PendingThreadDragTarget::Sibling(hwnd),
-                            Instant::now(),
-                        ),
+                    Ok(Some(
+                        anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
+                        | anyremote_windows_control::ThreadDragOwner::SourcePending,
+                    )) => view.retain_pending_thread_drag(Instant::now()),
                     _ => {
                         let now = Instant::now();
                         // SAFETY: read-only foreground query during a bounded pending transition.
-                        let fg_null = unsafe { GetForegroundWindow() }.0.is_null();
-                        if fg_null
+                        let fg = unsafe { GetForegroundWindow() };
+                        let same_thread_or_null = fg.0.is_null()
+                            || fg == view.target.hwnd()
+                            || view.target.owns_thread_window(fg).unwrap_or(false);
+                        if same_thread_or_null
                             && view.input.owns_button(anyremote_input::Button::Left)
-                            && view
+                            && (view
                                 .pending_thread_drag
                                 .is_some_and(|pending| now < pending.deadline)
+                                || ((was_thread_drag
+                                    || matches!(
+                                        owner,
+                                        Err(anyremote_windows_control::Error::StateChanged)
+                                    ))
+                                    && view.retain_pending_thread_drag(now)))
                         {
                             true
                         } else {
