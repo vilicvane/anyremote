@@ -201,7 +201,6 @@ struct Before {
     maximized: bool,
     position: u64,
     layout: u64,
-    input: u64,
 }
 impl From<&WindowSnapshot> for Before {
     fn from(value: &WindowSnapshot) -> Self {
@@ -220,7 +219,6 @@ impl From<&WindowSnapshot> for Before {
             maximized: value.maximized,
             position: value.position_revision,
             layout: value.layout_revision,
-            input: value.input_revision,
         }
     }
 }

@@ -88,6 +88,7 @@ impl Runtime {
             dpi: None,
             observed_dpi: Some(dpi),
             deadline,
+            hopped: false,
             stage: Stage::Resizing(None, dpi),
         });
         Ok(())

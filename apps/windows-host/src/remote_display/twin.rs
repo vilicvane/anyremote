@@ -29,6 +29,21 @@ impl DriverAbi {
     }
 }
 
+pub(crate) fn twin_scale_percent(dpi: u32) -> u32 {
+    let clamped = dpi.clamp(96, 480);
+    *STANDARD_PERCENT
+        .iter()
+        .min_by_key(|&&percent| {
+            let effective = (percent * 96 + 50) / 100;
+            (effective.abs_diff(clamped), std::cmp::Reverse(percent))
+        })
+        .expect("non-empty STANDARD_PERCENT")
+}
+
+pub(crate) fn twin_effective_dpi(dpi: u32) -> u32 {
+    (twin_scale_percent(dpi) * 96 + 50) / 100
+}
+
 fn request(monitors: &[WorkspaceMonitor]) -> Paths {
     let mut paths = [0u32; 2 + MAX_PATHS * 5];
     paths[0] = 1;
@@ -41,7 +56,7 @@ fn request(monitors: &[WorkspaceMonitor]) -> Paths {
             t as u32,
             (r - l) as u32,
             (b - t) as u32,
-            (m.dpi * 100 + 48) / 96,
+            twin_scale_percent(m.dpi),
         ]);
     }
 
@@ -237,7 +252,13 @@ impl TwinDisplays {
 
         let observed = self.verify(authority, &wanted, false)?;
         for (path, monitor) in observed.0.iter().zip(monitors) {
-            let (bounds, current) = monitor_work(path)?;
+            let (bounds, current) = match monitor_work(path) {
+                Ok(work) => work,
+                Err(_) => {
+                    self.adapter.verify_device(authority, false)?;
+                    bail!(anyremote_windows_control::Error::StateChanged);
+                }
+            };
             let [left, top, right, bottom] = monitor.work;
             let desired = Rect {
                 left,
@@ -246,11 +267,14 @@ impl TwinDisplays {
                 bottom,
             };
             let slot = &mut self.work[path.connector];
-            if let Some(owned) = slot.as_ref() {
-                ensure!(
-                    owned.owns(&path.identity, (bounds, current)),
-                    "assigned monitor work area changed externally"
-                );
+            if let Some(owned) = slot.as_ref()
+                && !owned.owns(&path.identity, (bounds, current))
+            {
+                // Explorer/shell can update rcWork asynchronously after a DPI or
+                // topology change (e.g. taskbar repositioning via ABM_SETPOS).
+                // Drop the stale original baseline and reconcile to the client's
+                // active workspace instead of permanently rejecting future updates.
+                *slot = None;
             }
             if current != desired {
                 let original = slot.as_ref().map_or(current, |s| s.original);
@@ -275,7 +299,20 @@ impl TwinDisplays {
     }
 
     fn verify(&mut self, authority: &Authority, expected: &Paths, cleanup: bool) -> Result<Layout> {
-        let observed = self.adapter.layout(authority, cleanup)?;
+        self.adapter.verify_device(authority, cleanup)?;
+        let observed = match self.adapter.layout(authority, cleanup) {
+            Ok(layout) => layout,
+            Err(error) => {
+                if error.is::<EpochEnded>() {
+                    return Err(error);
+                }
+                // Re-verify the display grant and adapter identity. If both are
+                // intact, a monitor count/interface/connector mismatch right after
+                // IddCxMonitorDeparture/Arrival is a transient PnP transition.
+                self.adapter.verify_device(authority, cleanup)?;
+                bail!(anyremote_windows_control::Error::StateChanged);
+            }
+        };
         let matches = observed.0.len() == expected[1] as usize
             && observed
                 .0
@@ -299,17 +336,30 @@ impl TwinDisplays {
         if self.work.iter().all(Option::is_none) {
             return Ok(());
         }
-        let observed = self.adapter.layout(authority, cleanup)?;
+        let observed = match self.adapter.layout(authority, cleanup) {
+            Ok(layout) => layout,
+            Err(error) if !cleanup && !error.is::<EpochEnded>() => {
+                self.adapter.verify_device(authority, false)?;
+                for slot in &mut self.work {
+                    *slot = None;
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         for (connector, slot) in self.work.iter_mut().enumerate() {
             if let Some(owned) = slot.as_ref()
                 && let Some(path) = observed.0.iter().find(|p| p.connector == connector)
-                && owned.owns(&path.identity, monitor_work(path)?)
+                && let Ok(current) = monitor_work(path)
+                && owned.owns(&path.identity, current)
             {
-                set_work(owned.original)?;
-                ensure!(
-                    monitor_work(path)?.1 == owned.original,
-                    "assigned monitor work area restoration pending"
-                );
+                let _ = set_work(owned.original);
+                if cleanup {
+                    ensure!(
+                        monitor_work(path)?.1 == owned.original,
+                        "assigned monitor work area restoration pending"
+                    );
+                }
             }
             *slot = None;
         }
@@ -390,5 +440,31 @@ mod tests {
         assert_eq!(wire[7] as i32, -1024);
         assert_eq!(&wire[8..12], &[450, 1024, 768, 125]);
         assert_eq!(&wire[12..], &[0; 30]);
+    }
+
+    #[test]
+    fn twin_scale_snaps_nonstandard_rdp_dpi_to_nearest_standard_idd_percent() {
+        // All standard Windows DPIs map losslessly.
+        for (dpi, pct) in [
+            (96, 100),
+            (120, 125),
+            (144, 150),
+            (168, 175),
+            (192, 200),
+            (216, 225),
+            (240, 250),
+            (288, 300),
+        ] {
+            assert_eq!(twin_scale_percent(dpi), pct);
+            assert_eq!(twin_effective_dpi(dpi), dpi);
+        }
+        // Custom/fractional RDP DPIs snap to the nearest standard IDD percentage
+        // (ties select the higher percentage), preventing verify() timeout loops.
+        assert_eq!(twin_scale_percent(128), 125);
+        assert_eq!(twin_effective_dpi(128), 120);
+        assert_eq!(twin_scale_percent(132), 150);
+        assert_eq!(twin_effective_dpi(132), 144);
+        assert_eq!(twin_scale_percent(134), 150);
+        assert_eq!(twin_effective_dpi(134), 144);
     }
 }

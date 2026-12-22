@@ -7,10 +7,19 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_windows_control::{Error as ControlError, Rect, TrackedWindow, WindowSnapshot};
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
+
+/// Bounded observation budget for a single posted SWP_ASYNCWINDOWPOS restoration.
+/// If the target app clamps, rounds, or declines the exact original rectangle,
+/// cleanup resolves to PreservedExternal without retrying or wedging the lease.
+const RESTORE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded observation budget for WM_DPICHANGED settling after an owned display
+/// scale rollback.
+const RESTORE_DISPLAY_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlacementGeometry {
@@ -565,7 +574,16 @@ impl PlacementModel {
         }
     }
 
+    #[cfg(test)]
     fn decide(&mut self, current: Observation) -> Result<Decision> {
+        self.decide_with_display_rollback(current, true)
+    }
+
+    fn decide_with_display_rollback(
+        &mut self,
+        current: Observation,
+        expect_display_rollback: bool,
+    ) -> Result<Decision> {
         if let Phase::Finished(status) = self.phase {
             return Ok(Decision::Status(status));
         }
@@ -588,6 +606,15 @@ impl PlacementModel {
         if current.display.dpi != self.original.display.dpi
             || current.geometry.dpi != self.original.geometry.dpi
         {
+            if !expect_display_rollback {
+                // Without an owned per-window display rollback (e.g. session-wide
+                // twin display switched DPI while this window was mapped), the
+                // original DPI will never return on detach. Preserve cleanly
+                // instead of blocking the session lease indefinitely.
+                return Ok(Decision::Status(
+                    self.finish(RestoreStatus::PreservedExternal),
+                ));
+            }
             return Ok(Decision::Status(RestoreStatus::Pending(
                 PendingReason::Display,
             )));
@@ -662,11 +689,20 @@ impl PlacementModel {
 pub(crate) struct PlacementLease {
     target: TrackedWindow,
     model: PlacementModel,
+    restore_wait_deadline: Option<Instant>,
+    display_wait_deadline: Option<Instant>,
     #[cfg(test)]
     last_restore_observation: Option<String>,
 }
 
 impl PlacementLease {
+    pub(super) fn restore_deadline(&self) -> Option<Instant> {
+        match (self.restore_wait_deadline, self.display_wait_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub(super) fn pending_native_update(&self) -> bool {
         self.model.resize.is_some() || self.model.scale.is_some()
     }
@@ -682,6 +718,8 @@ impl PlacementLease {
         Ok(Self {
             target: target.clone(),
             model: PlacementModel::captured(original),
+            restore_wait_deadline: None,
+            display_wait_deadline: None,
             #[cfg(test)]
             last_restore_observation: None,
         })
@@ -719,25 +757,51 @@ impl PlacementLease {
     /// The mode owner will restore the complete native placement. This gate
     /// checks the same display rollback without issuing the ordinary rectangle
     /// write, which could overwrite the saved normal bounds of a maximized APP.
-    pub(super) fn mode_restore_ready(&mut self) -> Result<RestoreStatus> {
+    pub(super) fn mode_restore_ready(
+        &mut self,
+        expect_display_rollback: bool,
+    ) -> Result<RestoreStatus> {
         let current = match self.read()? {
             Ok(value) => value,
             Err(status) => return Ok(status),
         };
         if let Phase::Finished(status) = self.model.phase {
+            self.display_wait_deadline = None;
             return Ok(status);
         }
         let Phase::Frozen(frozen) = self.model.phase else {
             return Ok(RestoreStatus::Pending(PendingReason::Observation));
         };
         if current.display.device != frozen.display.device || !current.same_state(frozen) {
+            self.display_wait_deadline = None;
             return Ok(self.model.finish(RestoreStatus::PreservedExternal));
         }
         if current.display.dpi != self.model.original.display.dpi
             || current.geometry.dpi != self.model.original.geometry.dpi
         {
+            if !expect_display_rollback {
+                self.display_wait_deadline = None;
+                return Ok(self.model.finish(RestoreStatus::PreservedExternal));
+            }
+            let now = Instant::now();
+            let deadline = *self
+                .display_wait_deadline
+                .get_or_insert_with(|| now + RESTORE_DISPLAY_TIMEOUT);
+            if now >= deadline {
+                self.display_wait_deadline = None;
+                crate::diagnostic!(
+                    "mode placement display rollback timed out: original_dpi={:?}, current_dpi={:?}",
+                    [
+                        self.model.original.display.dpi,
+                        self.model.original.geometry.dpi
+                    ],
+                    [current.display.dpi, current.geometry.dpi]
+                );
+                return Ok(self.model.finish(RestoreStatus::PreservedExternal));
+            }
             return Ok(RestoreStatus::Pending(PendingReason::Display));
         }
+        self.display_wait_deadline = None;
         if !mode_restore_ownership(current, frozen) {
             return Ok(self.model.finish(RestoreStatus::PreservedExternal));
         }
@@ -748,9 +812,25 @@ impl PlacementLease {
         Ok(Self {
             target: target.clone(),
             model: PlacementModel::new(observe(target)?)?,
+            restore_wait_deadline: None,
+            display_wait_deadline: None,
             #[cfg(test)]
             last_restore_observation: None,
         })
+    }
+
+    /// Rebaseline placement after a twin-display cross-monitor hop whose
+    /// WM_DPICHANGED may have reshaped the window on the destination monitor.
+    /// Relinquishes restoration of the old display's rectangle while adopting
+    /// the settled destination geometry for subsequent resizes.
+    pub(super) fn rebaseline_after_twin_hop(&mut self) -> Result<()> {
+        let current = observe(&self.target)?;
+        self.model.resize = None;
+        self.model.scale = None;
+        self.model.preserve_external = true;
+        self.model.unwritten_external = false;
+        self.model.managed = current;
+        Ok(())
     }
 
     /// Call before EACH viewport operation, before modifying either display or
@@ -934,25 +1014,79 @@ impl PlacementLease {
 
     /// Call only after observing the exact original display configuration,
     /// including fallback resolution, not merely setter success. Pending(Display)
-    /// waits for native monitor/HWND DPI; Pending(Observation) retries a read only;
-    /// Pending(NativeWrite) waits for the single posted write. Application clamping
-    /// remains Pending and never silently discards restoration ownership.
+    /// waits for native monitor/HWND DPI (only when an owned display rollback is
+    /// active); Pending(Observation) retries a read only; Pending(NativeWrite)
+    /// waits up to RESTORE_WAIT_TIMEOUT for the single posted write, then
+    /// finishes cleanly as PreservedExternal if the app clamped or declined it.
     pub(crate) fn restore_after_display(
         &mut self,
+        expect_display_rollback: bool,
         mut same_login_authorized: impl FnMut() -> Result<bool>,
     ) -> Result<RestoreStatus> {
         if let Some(status) = self.model.authority(same_login_authorized()) {
+            self.restore_wait_deadline = None;
+            self.display_wait_deadline = None;
             return Ok(status);
         }
         if let Phase::Finished(status) = self.model.phase {
+            self.restore_wait_deadline = None;
+            self.display_wait_deadline = None;
             return Ok(status);
         }
         let current = match self.read()? {
             Ok(value) => value,
             Err(status) => return Ok(status),
         };
-        match self.model.decide(current)? {
-            Decision::Status(status) => Ok(status),
+        match self
+            .model
+            .decide_with_display_rollback(current, expect_display_rollback)?
+        {
+            Decision::Status(RestoreStatus::Pending(PendingReason::NativeWrite)) => {
+                let now = Instant::now();
+                let deadline = *self
+                    .restore_wait_deadline
+                    .get_or_insert_with(|| now + RESTORE_WAIT_TIMEOUT);
+                if now >= deadline {
+                    self.restore_wait_deadline = None;
+                    self.display_wait_deadline = None;
+                    crate::diagnostic!(
+                        "placement restore write did not match original within {:?}; preserving actual geometry: original={:?} current={:?}",
+                        RESTORE_WAIT_TIMEOUT,
+                        self.model.original.geometry,
+                        current.geometry
+                    );
+                    return Ok(self.model.finish(RestoreStatus::PreservedExternal));
+                }
+                Ok(RestoreStatus::Pending(PendingReason::NativeWrite))
+            }
+            Decision::Status(RestoreStatus::Pending(PendingReason::Display)) => {
+                let now = Instant::now();
+                let deadline = *self
+                    .display_wait_deadline
+                    .get_or_insert_with(|| now + RESTORE_DISPLAY_TIMEOUT);
+                if now >= deadline {
+                    self.restore_wait_deadline = None;
+                    self.display_wait_deadline = None;
+                    crate::diagnostic!(
+                        "placement display rollback timed out after {:?}; preserving actual geometry: original_dpi={:?} current_dpi={:?}",
+                        RESTORE_DISPLAY_TIMEOUT,
+                        [
+                            self.model.original.display.dpi,
+                            self.model.original.geometry.dpi
+                        ],
+                        [current.display.dpi, current.geometry.dpi]
+                    );
+                    return Ok(self.model.finish(RestoreStatus::PreservedExternal));
+                }
+                Ok(RestoreStatus::Pending(PendingReason::Display))
+            }
+            Decision::Status(status) => {
+                if !matches!(status, RestoreStatus::Pending(_)) {
+                    self.restore_wait_deadline = None;
+                    self.display_wait_deadline = None;
+                }
+                Ok(status)
+            }
             Decision::Write {
                 rectangle,
                 keep_anchor,
@@ -977,6 +1111,8 @@ impl PlacementLease {
                 // Set this before dispatch, including the error path. Native
                 // failure never opens an implicit second-write budget.
                 self.model.phase = Phase::Waiting;
+                self.display_wait_deadline = None;
+                self.restore_wait_deadline = Some(Instant::now() + RESTORE_WAIT_TIMEOUT);
                 let mut flags =
                     SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                 if keep_anchor {
@@ -2244,6 +2380,30 @@ mod tests {
         assert_eq!(
             model.decide(clamped).unwrap(),
             Decision::Status(RestoreStatus::Pending(PendingReason::NativeWrite))
+        );
+    }
+
+    #[test]
+    fn twin_mode_without_display_rollback_preserves_external_instead_of_hanging_on_dpi() {
+        let mut model = frozen();
+        // With an owned per-window display rollback, wait for the original DPI.
+        assert_eq!(
+            model.decide_with_display_rollback(adapted(), true).unwrap(),
+            Decision::Status(RestoreStatus::Pending(PendingReason::Display))
+        );
+        // Without a display rollback (session-wide twin displays), DPI will never
+        // revert on detach; finish cleanly instead of wedging the session lease.
+        assert_eq!(
+            model
+                .decide_with_display_rollback(adapted(), false)
+                .unwrap(),
+            Decision::Status(RestoreStatus::PreservedExternal)
+        );
+        assert_eq!(
+            model
+                .decide_with_display_rollback(original(), false)
+                .unwrap(),
+            Decision::Status(RestoreStatus::PreservedExternal)
         );
     }
 }

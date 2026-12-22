@@ -366,6 +366,33 @@ fn center_on_active_monitor(window: &WebviewWindow) {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        // Moving across monitors with different DPIs (e.g. Dual-4K 200% ->
+        // VR Glasses 100%) triggers WM_DPICHANGED and changes the launcher's
+        // physical size. Re-center with the post-DPI dimensions while hidden.
+        let mut after = RECT::default();
+        if GetWindowRect(hwnd, &mut after).is_ok() {
+            let new_w = (after.right - after.left).max(1);
+            let new_h = (after.bottom - after.top).max(1);
+            if new_w != width || new_h != height {
+                let (nx, ny) = compute_centered_origin(
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right,
+                    info.rcWork.bottom,
+                    new_w,
+                    new_h,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 }
 

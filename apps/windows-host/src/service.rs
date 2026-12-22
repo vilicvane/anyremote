@@ -684,6 +684,61 @@ fn find_pwsh(protected_dir: &Path, configured: Option<&Path>) -> Option<PathBuf>
         .map(|_| PathBuf::from("pwsh.exe"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServiceStatusKey {
+    running: bool,
+    phase: ServicePhase,
+    active_mode: Option<ServerMode>,
+    run_id: Option<String>,
+    last_error: Option<String>,
+}
+
+struct ServiceStatusPublisher<'a> {
+    state_dir: &'a Path,
+    last: Option<ServiceStatusKey>,
+}
+
+impl<'a> ServiceStatusPublisher<'a> {
+    fn new(state_dir: &'a Path) -> Self {
+        Self {
+            state_dir,
+            last: None,
+        }
+    }
+
+    fn publish(
+        &mut self,
+        running: bool,
+        phase: ServicePhase,
+        active_mode: Option<ServerMode>,
+        run_id: Option<String>,
+        last_error: Option<String>,
+    ) -> bool {
+        let key = ServiceStatusKey {
+            running,
+            phase,
+            active_mode,
+            run_id,
+            last_error,
+        };
+        if self.last.as_ref() == Some(&key) {
+            return false;
+        }
+        let published = publish_service_status(
+            self.state_dir,
+            key.running,
+            key.phase,
+            key.active_mode,
+            key.run_id.clone(),
+            key.last_error.clone(),
+        );
+        if published {
+            self.last = Some(key);
+        }
+        published
+    }
+}
+
 fn publish_service_status(
     state_dir: &Path,
     running: bool,
@@ -691,8 +746,8 @@ fn publish_service_status(
     active_mode: Option<ServerMode>,
     run_id: Option<String>,
     last_error: Option<String>,
-) {
-    let _ = write_json_atomic(
+) -> bool {
+    write_json_atomic(
         &state_dir.join(SERVICE_STATUS_FILE),
         &ServiceStatus {
             service_pid: std::process::id(),
@@ -703,7 +758,8 @@ fn publish_service_status(
             run_id,
             last_error,
         },
-    );
+    )
+    .is_ok()
 }
 
 fn stop_direct_child(state_dir: &Path, child: Process) {
@@ -1265,6 +1321,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     let mut last_error: Option<String> = None;
     let mut last_cmd_id = 0u64;
     let mut next_retry_after: Option<Instant> = None;
+    let mut status_publisher = ServiceStatusPublisher::new(&state_dir);
 
     loop {
         // SAFETY: check whether SCM signaled stop_event (timeout 0).
@@ -1404,15 +1461,14 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             paused_takeover = false;
             last_error = None;
             next_retry_after = None;
-            publish_service_status(&state_dir, true, ServicePhase::Stopped, None, None, None);
+            status_publisher.publish(true, ServicePhase::Stopped, None, None, None);
         } else if active.is_none() {
             let retry_ready = next_retry_after.is_none_or(|at| Instant::now() >= at);
             match config.mode {
                 ServerMode::DirectDesktop => {
                     paused_takeover = false;
                     if retry_ready {
-                        publish_service_status(
-                            &state_dir,
+                        status_publisher.publish(
                             true,
                             ServicePhase::DirectStarting,
                             Some(ServerMode::DirectDesktop),
@@ -1437,8 +1493,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 }
                 ServerMode::ExclusiveVirtual => {
                     if paused_takeover {
-                        publish_service_status(
-                            &state_dir,
+                        status_publisher.publish(
                             true,
                             ServicePhase::PausedLocalTakeover,
                             Some(ServerMode::ExclusiveVirtual),
@@ -1446,8 +1501,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             None,
                         );
                     } else if retry_ready {
-                        publish_service_status(
-                            &state_dir,
+                        status_publisher.publish(
                             true,
                             ServicePhase::ExclusiveStarting,
                             Some(ServerMode::ExclusiveVirtual),
@@ -1525,30 +1579,33 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         }
 
         match &active {
-            Some(ActiveChild::Direct { .. }) => publish_service_status(
-                &state_dir,
-                true,
-                ServicePhase::DirectRunning,
-                Some(ServerMode::DirectDesktop),
-                None,
-                None,
-            ),
-            Some(ActiveChild::Exclusive { run_id, .. }) => publish_service_status(
-                &state_dir,
-                true,
-                ServicePhase::ExclusiveReady,
-                Some(ServerMode::ExclusiveVirtual),
-                Some(run_id.clone()),
-                None,
-            ),
-            None if config.enabled && !paused_takeover => publish_service_status(
-                &state_dir,
-                true,
-                ServicePhase::Error,
-                Some(config.mode),
-                None,
-                last_error.clone(),
-            ),
+            Some(ActiveChild::Direct { .. }) => {
+                status_publisher.publish(
+                    true,
+                    ServicePhase::DirectRunning,
+                    Some(ServerMode::DirectDesktop),
+                    None,
+                    None,
+                );
+            }
+            Some(ActiveChild::Exclusive { run_id, .. }) => {
+                status_publisher.publish(
+                    true,
+                    ServicePhase::ExclusiveReady,
+                    Some(ServerMode::ExclusiveVirtual),
+                    Some(run_id.clone()),
+                    None,
+                );
+            }
+            None if config.enabled && !paused_takeover => {
+                status_publisher.publish(
+                    true,
+                    ServicePhase::Error,
+                    Some(config.mode),
+                    None,
+                    last_error.clone(),
+                );
+            }
             _ => {}
         }
 
@@ -1650,5 +1707,46 @@ mod tests {
             classify_exclusive_journal(&pending_failure, false),
             Some(ExclusiveRunEnd::Failed(msg)) if msg.contains("0x80070005")
         ));
+    }
+
+    #[test]
+    fn service_status_publisher_deduplicates_unchanged_idle_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-service-status-dedup-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut publisher = ServiceStatusPublisher::new(&dir);
+        assert!(publisher.publish(
+            true,
+            ServicePhase::ExclusiveReady,
+            Some(ServerMode::ExclusiveVirtual),
+            Some("run-1".into()),
+            None,
+        ));
+        let path = dir.join(SERVICE_STATUS_FILE);
+        let first_content = fs::read(&path).unwrap();
+        // Repeating the same state must not rewrite service-status.json or
+        // self-trigger DirectoryWatch in a loop.
+        assert!(!publisher.publish(
+            true,
+            ServicePhase::ExclusiveReady,
+            Some(ServerMode::ExclusiveVirtual),
+            Some("run-1".into()),
+            None,
+        ));
+        assert_eq!(fs::read(&path).unwrap(), first_content);
+        // Any real phase/run/error change publishes immediately.
+        assert!(publisher.publish(
+            true,
+            ServicePhase::PausedLocalTakeover,
+            Some(ServerMode::ExclusiveVirtual),
+            None,
+            None,
+        ));
+        let updated: ServiceStatus = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(updated.phase, ServicePhase::PausedLocalTakeover);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

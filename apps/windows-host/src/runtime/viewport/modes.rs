@@ -481,7 +481,7 @@ impl Source {
                     RestoreStatus::PreservedExternal
                 });
             } else if !matches!(self.modes.cleanup, Cleanup::Finished(_)) {
-                match self.placement.mode_restore_ready()? {
+                match self.placement.mode_restore_ready(self.display.is_some())? {
                     RestoreStatus::Ready => {}
                     RestoreStatus::Pending(reason) => return Ok(RestoreStatus::Pending(reason)),
                     outcome => self.modes.cleanup = Cleanup::Finished(outcome),

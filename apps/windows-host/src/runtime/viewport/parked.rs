@@ -15,6 +15,14 @@ impl Placements {
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.recovery.as_ref().map(|retry| retry.next)
     }
+
+    pub(super) fn restore_deadline(&self) -> Option<Instant> {
+        self.sources
+            .values()
+            .filter(|s| s.retiring)
+            .filter_map(Source::restore_deadline)
+            .min()
+    }
 }
 
 impl Viewports {
@@ -73,6 +81,7 @@ impl Runtime {
         if !requested
             && placements.observed == revision
             && placements.deadline().is_none_or(|t| t > now)
+            && placements.restore_deadline().is_none_or(|t| t > now)
             && !placements.sources.values().any(|source| {
                 source.retiring && (source.resize.completed() || source.modes.worker.completed())
             })

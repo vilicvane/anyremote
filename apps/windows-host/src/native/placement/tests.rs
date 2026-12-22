@@ -409,7 +409,15 @@ mod native {
             );
             assert_eq!(WRITES.with(Cell::get), 0);
             let mut other = before.clone();
+            // Focus/title/same-shape WinEvents bump input_revision without changing
+            // geometry or placement; they must not spuriously starve resize plans.
             other.input_revision += 1;
+            assert!(plan.matches_before(&other));
+            other = before.clone();
+            other.layout_revision += 1;
+            assert!(!plan.matches_before(&other));
+            other = before.clone();
+            other.position_revision += 1;
             assert!(!plan.matches_before(&other));
             other = before.clone();
             other.maximized = true;

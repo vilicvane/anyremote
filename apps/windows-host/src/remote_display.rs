@@ -14,7 +14,7 @@ mod topology;
 mod twin;
 use topology::Layout;
 pub(crate) use topology::{DisplayPool, Path, PathLease};
-pub(crate) use twin::TwinDisplays;
+pub(crate) use twin::{TwinDisplays, twin_effective_dpi};
 use windows::{
     Win32::{
         Devices::{
@@ -119,12 +119,17 @@ impl Adapter {
         })
     }
 
-    fn layout(&mut self, authority: &Authority, cleanup: bool) -> Result<Layout> {
+    fn verify_device(&self, authority: &Authority, cleanup: bool) -> Result<()> {
         authority.verify_display_grant(&self.grant, cleanup)?;
         ensure!(
             interface_for(&self.instance)?.eq_ignore_ascii_case(&self.interface),
             "assigned remote IDD interface changed"
         );
+        Ok(())
+    }
+
+    fn layout(&mut self, authority: &Authority, cleanup: bool) -> Result<Layout> {
+        self.verify_device(authority, cleanup)?;
         let monitors = self.tracker.refresh()?;
         ensure!(
             (1..=MAX_PATHS).contains(&monitors.len()),

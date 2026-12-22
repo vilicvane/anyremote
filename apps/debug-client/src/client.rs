@@ -931,12 +931,29 @@ impl Client {
             .viewport_target()
             .context("viewport requires an authorized window attachment")?;
         let size = local.size.map(|v| v.clamp(64, 8192));
+        let workspace = if self.core.workspace_displays {
+            match self.view.viewer.workspace() {
+                Ok(workspace) => Some(workspace),
+                Err(error) => {
+                    // During RDP reconnect / lock / display switch Windows can
+                    // briefly report zero monitors or a changing topology. Retry
+                    // automatically for native viewport events instead of failing.
+                    if id == 0
+                        && self.observer.is_some()
+                        && self.viewport.schedule_retry(local, Instant::now())
+                    {
+                        self.view.parked_presentation = viewport_state::Presentation::Wait;
+                        self.refresh_mapping_title()?;
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let command = Control::SetWindowViewport {
-            workspace: self
-                .core
-                .workspace_displays
-                .then(|| self.view.viewer.workspace())
-                .transpose()?,
+            workspace,
             attachment: target.attachment,
             size,
             dpi: local.dpi,
@@ -1146,6 +1163,14 @@ impl Client {
             && let Some(confirmed) = self.view.layout
             && confirmed.floor.target == target
         {
+            let dpi_reconverged = confirmed.local == live
+                && confirmed.monitor_dpi != live.dpi
+                && self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == target.root)
+                    .is_some_and(|w| w.monitor_dpi == live.dpi);
             let remote_drifted = confirmed.local == live
                 && confirmed.monitor_dpi == live.dpi
                 && !self.is_pointer_drag_active()
@@ -1164,7 +1189,7 @@ impl Client {
                         && self.view.viewer.source_crop(header).size != confirmed.source_size
                         && self.view.viewer.source_crop(header).size != live.size
                 });
-            if confirmed.local != live || remote_drifted {
+            if confirmed.local != live || remote_drifted || dpi_reconverged {
                 return self
                     .set_viewport(0, live)
                     .inspect_err(|error| self.view.picture.fail(&error.to_string()));

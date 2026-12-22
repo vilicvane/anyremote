@@ -821,7 +821,22 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_SIZE if current().mapped_only.get() => {
+            let was_minimized = current().window_mode.get() == Some(WindowMode::Minimized);
             mode::observe(hwnd);
+            if was_minimized
+                && wparam.0 != SIZE_MINIMIZED as usize
+                && let Some(mut view) = current().mapped_view.get()
+            {
+                // Display DPI can change while a window is minimized without
+                // delivering WM_DPICHANGED until restore.
+                // SAFETY: query live DPI of this thread's owned PMv2 root HWND.
+                let live_dpi = unsafe { GetDpiForWindow(hwnd) };
+                if live_dpi != 0 && live_dpi != view.dpi {
+                    view.dpi = live_dpi;
+                    view.last_viewport = None;
+                    current().mapped_view.set(Some(view));
+                }
+            }
             if !current().exact_video_resize.get() && current().remote_resize.get().is_none() {
                 current().resize_anchor.set(None);
             }
@@ -859,31 +874,114 @@ unsafe extern "system" fn window_proc(
             let _ = fullscreen::refit(hwnd, false);
             return LRESULT(0);
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE if current().mapped_only.get() => {
+        WM_DISPLAYCHANGE if current().mapped_only.get() => {
+            resize::finish(hwnd, false);
+            current().resize_anchor.set(None);
+            layout::changed();
+            // SAFETY: queries and clamps only this thread's owned mapped HWND.
+            unsafe {
+                if current().modal_depth.get() == 0
+                    && IsWindowVisible(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                    && !IsZoomed(hwnd).as_bool()
+                    && let Ok(work) = work_area(hwnd)
+                {
+                    let mut outer = RECT::default();
+                    if GetWindowRect(hwnd, &mut outer).is_ok()
+                        && let Some([l, t, r, b]) = clamp_rect_to_work(
+                            [outer.left, outer.top, outer.right, outer.bottom],
+                            [work.left, work.top, work.right, work.bottom],
+                        )
+                    {
+                        let previous = current().exact_video_resize.replace(true);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            l,
+                            t,
+                            r - l,
+                            b - t,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        current().exact_video_resize.set(previous);
+                    }
+                }
+                if let Some(mut view) = current().mapped_view.get() {
+                    let live_dpi = GetDpiForWindow(hwnd);
+                    if live_dpi != 0 {
+                        view.dpi = live_dpi;
+                    }
+                    // Force workspace + viewport re-sync even if client size and
+                    // DPI stayed identical across a monitor topology change.
+                    view.last_viewport = None;
+                    current().mapped_view.set(Some(view));
+                }
+            }
+            layout_picture(hwnd);
+            viewport_changed(hwnd);
+        }
+        WM_SETTINGCHANGE if current().mapped_only.get() => {
             layout::changed();
         }
         WM_DPICHANGED => {
+            resize::finish(hwnd, false);
+            current().resize_anchor.set(None);
             // SAFETY: WM_DPICHANGED provides a live RECT for the duration of this callback.
             let suggested = unsafe { *(lparam.0 as *const RECT) };
-            let previous = current().exact_video_resize.replace(true);
-            // SAFETY: resize only this owned top-level window to the system's suggested bounds.
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            // SAFETY: skip SetWindowPos on maximized/iconic windows so Windows
+            // keeps their native maximized/iconic state across RDP DPI switches.
+            let should_apply = unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            if should_apply {
+                let target = if let Ok(monitor) =
+                    // SAFETY: read-only nearest monitor lookup for suggested bounds.
+                    monitor_details(unsafe {
+                        MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST)
+                    }) {
+                    let work = monitor.rcWork;
+                    clamp_rect_to_work(
+                        [
+                            suggested.left,
+                            suggested.top,
+                            suggested.right,
+                            suggested.bottom,
+                        ],
+                        [work.left, work.top, work.right, work.bottom],
+                    )
+                    .unwrap_or([
+                        suggested.left,
+                        suggested.top,
+                        suggested.right,
+                        suggested.bottom,
+                    ])
+                } else {
+                    [
+                        suggested.left,
+                        suggested.top,
+                        suggested.right,
+                        suggested.bottom,
+                    ]
+                };
+                let previous = current().exact_video_resize.replace(true);
+                // SAFETY: resize only this owned top-level window to the target bounds.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        target[0],
+                        target[1],
+                        target[2] - target[0],
+                        target[3] - target[1],
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                current().exact_video_resize.set(previous);
             }
-            current().exact_video_resize.set(previous);
             if current().mapped_only.get() {
                 if let Some(mut view) = current().mapped_view.get() {
                     view.dpi = u32::from(wparam.0 as u16).max(1);
                     current().mapped_view.set(Some(view));
                 }
+                layout::changed();
                 layout_picture(hwnd);
                 viewport_changed(hwnd);
             } else {
@@ -943,6 +1041,31 @@ fn monitor_details(monitor: HMONITOR) -> Result<MONITORINFO> {
 
 fn work_area(hwnd: HWND) -> Result<RECT> {
     Ok(monitor_info(hwnd)?.rcWork)
+}
+
+fn clamp_rect_to_work(rect: [i32; 4], work: [i32; 4]) -> Option<[i32; 4]> {
+    let [l, t, r, b] = rect;
+    let [wl, wt, wr, wb] = work;
+    let w = r.checked_sub(l)?;
+    let h = b.checked_sub(t)?;
+    let ww = wr.checked_sub(wl)?;
+    let wh = wb.checked_sub(wt)?;
+    if w <= 0 || h <= 0 || ww <= 0 || wh <= 0 {
+        return None;
+    }
+    // Preserve normal snapped windows with invisible DWM border overhang.
+    let overhang = 24;
+    let offscreen = r <= wl + 48 || l >= wr - 48 || b <= wt + 48 || t >= wb - 48;
+    let titlebar_unreachable = t < wt - overhang || t > wb - 48;
+    let oversized = w > ww + overhang * 2 || h > wh + overhang * 2;
+    if !offscreen && !titlebar_unreachable && !oversized {
+        return None;
+    }
+    let new_w = w.min(ww);
+    let new_h = h.min(wh);
+    let new_l = l.clamp(wl, wr - new_w);
+    let new_t = t.clamp(wt, wb - new_h);
+    Some([new_l, new_t, new_l + new_w, new_t + new_h])
 }
 
 fn outer_for_client(
@@ -2303,5 +2426,23 @@ mod tests {
         assert_eq!(w, 1918 + frame.right - frame.left);
         assert_eq!(h, 2062 + frame.bottom - frame.top);
         viewer.hide_mapping();
+    }
+
+    #[test]
+    fn clamp_rect_to_work_recovers_offscreen_and_oversized_windows_without_nudging_snapped() {
+        let work_4k = [0, 0, 3840, 2064];
+        // Snapped FancyZones window with 14px invisible DWM borders is left untouched.
+        assert_eq!(clamp_rect_to_work([-14, 0, 1934, 2078], work_4k), None);
+        // Stranded on unplugged second monitor -> brought back onto single 1080p work area.
+        let work_vr = [0, 0, 1920, 1040];
+        assert_eq!(
+            clamp_rect_to_work([4000, 500, 5600, 1500], work_vr),
+            Some([320, 40, 1920, 1040])
+        );
+        // Oversized 4K window on 1080p VR Glasses -> fitted into work area.
+        assert_eq!(
+            clamp_rect_to_work([100, 50, 2500, 1650], work_vr),
+            Some([0, 0, 1920, 1040])
+        );
     }
 }

@@ -113,7 +113,10 @@ fn edge_resize_fits_client_and_restores_only_our_placement() {
             loop {
                 ui.pump();
                 pump();
-                let status = source.placement.restore_after_display(|| Ok(true)).unwrap();
+                let status = source
+                    .placement
+                    .restore_after_display(false, || Ok(true))
+                    .unwrap();
                 if !matches!(status, RestoreStatus::Pending(_)) {
                     assert_eq!(
                         status,

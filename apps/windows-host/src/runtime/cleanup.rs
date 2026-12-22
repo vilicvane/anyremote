@@ -104,6 +104,7 @@ impl Runtime {
             self.cleanup_recovery = Some(rec);
         }
         let resize_completed = self.viewport.restoring() && self.viewport.resize_completed();
+        let restore_due = self.viewport.restore_deadline_due(now);
         let recovery = self.cleanup_recovery.as_mut().expect("cleanup scheduled");
         let parked_changed = recovery.observe_parked(parked_complete);
         if !recovery.due(
@@ -111,7 +112,7 @@ impl Runtime {
             observed,
             text_complete,
             broker_notice,
-            requested || resize_completed || parked_changed,
+            requested || resize_completed || parked_changed || restore_due,
         ) {
             return recovery.result.clone();
         }

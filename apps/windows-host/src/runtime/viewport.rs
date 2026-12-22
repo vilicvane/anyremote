@@ -38,6 +38,11 @@ enum Stage {
         target_dpi: Option<u32>,
         preserve_natural: bool,
     },
+    /// Moves a window onto a different-DPI twin monitor before final sizing.
+    TwinHop {
+        target_dpi: u32,
+        preserve_natural: bool,
+    },
     Resizing(Option<u32>, u32),
     Settle {
         target_dpi: Option<u32>,
@@ -65,6 +70,7 @@ struct Request {
     dpi: Option<u32>,
     deadline: Instant,
     observed_dpi: Option<u32>,
+    hopped: bool,
     stage: Stage,
 }
 
@@ -125,6 +131,7 @@ impl Viewports {
             dpi: None,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
+            hopped: false,
             stage: Stage::Frame {
                 target_dpi: None,
                 floor: 1,
@@ -148,10 +155,25 @@ impl Viewports {
         request
             .into_iter()
             .chain(self.mode_request.map(|request| request.deadline))
+            .chain(
+                self.source
+                    .as_ref()
+                    .filter(|s| s.retiring)
+                    .and_then(Source::restore_deadline),
+            )
             .chain(self.parked.deadline())
+            .chain(self.parked.restore_deadline())
             .chain(self.layout.as_ref().and_then(|layout| layout.deadline))
             .chain(self.pending_layout.as_ref().map(|pending| pending.deadline))
             .min()
+    }
+
+    pub(super) fn restore_deadline_due(&self, now: Instant) -> bool {
+        self.source
+            .as_ref()
+            .filter(|s| s.retiring)
+            .and_then(Source::restore_deadline)
+            .is_some_and(|deadline| now >= deadline)
     }
 
     pub(super) fn restoring(&self) -> bool {
@@ -198,6 +220,30 @@ fn viewport_resize_size(
     // A same-size normal window can still need a minimal fit translation.
     // Only the native plan can prove that the whole operation is a no-op.
     Some(requested)
+}
+
+fn twin_monitor_for_origin(
+    workspace: &anyremote_session::ViewerWorkspace,
+) -> Option<anyremote_session::WorkspaceMonitor> {
+    let [x, y] = workspace.anchor_origin;
+    if let Some(exact) = workspace
+        .monitors
+        .iter()
+        .find(|m| x >= m.bounds[0] && x < m.bounds[2] && y >= m.bounds[1] && y < m.bounds[3])
+    {
+        return Some(*exact);
+    }
+    workspace
+        .monitors
+        .iter()
+        .min_by_key(|m| {
+            let cx = i64::from(x).clamp(i64::from(m.bounds[0]), i64::from(m.bounds[2]) - 1);
+            let cy = i64::from(y).clamp(i64::from(m.bounds[1]), i64::from(m.bounds[3]) - 1);
+            let dx = i64::from(x) - cx;
+            let dy = i64::from(y) - cy;
+            dx * dx + dy * dy
+        })
+        .copied()
 }
 
 /// Only called after the frame and source have both reached the selected DPI.
@@ -297,6 +343,7 @@ impl Runtime {
             dpi,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
+            hopped: false,
             stage: Stage::Admission,
         });
         self.advance_viewport();
@@ -497,6 +544,10 @@ impl Runtime {
                 target_dpi,
                 preserve_natural,
             } => self.size_viewport(request, target_dpi, preserve_natural),
+            Stage::TwinHop {
+                target_dpi,
+                preserve_natural,
+            } => self.finish_twin_hop(request, target_dpi, preserve_natural),
             Stage::Resizing(target, dpi) => self.finish_viewport_resize(request, target, dpi),
             Stage::Settle {
                 target_dpi,
@@ -505,6 +556,67 @@ impl Runtime {
             } => self.settle_viewport(request, target_dpi, monitor_dpi, owned_resize),
             Stage::Frame { .. } => Ok(()),
         }
+    }
+
+    fn finish_twin_hop(
+        &mut self,
+        _request: Request,
+        target_dpi: u32,
+        preserve_natural: bool,
+    ) -> Result<()> {
+        let source = self
+            .viewport
+            .source
+            .as_mut()
+            .context("viewport source retired")?;
+        if source.resize.busy() {
+            match source.take_resize_completion() {
+                None => return Ok(()),
+                Some(viewport_resize::Completion::Cancelled) => {
+                    anyhow::bail!("twin monitor hop cancelled")
+                }
+                Some(viewport_resize::Completion::Resized {
+                    result: Err(error), ..
+                }) if error.is::<native::ResizeNotApplied>() => {
+                    let pending = self.viewport.request.as_mut().expect("live request");
+                    pending.stage = Stage::Display {
+                        target_dpi: Some(target_dpi),
+                        preserve_natural,
+                    };
+                    return Err(error.downcast::<native::ResizeNotApplied>().unwrap().0);
+                }
+                Some(_) => {}
+            }
+        }
+        let snapshot = source.target.snapshot()?;
+        let monitor_dpi = native::monitor_dpi(&source.target)?;
+        if monitor_dpi != target_dpi {
+            // The app declined to leave its source monitor; proceed with normal
+            // Adjusted sizing on its current monitor instead of looping until timeout.
+            source.placement.rebaseline_after_twin_hop()?;
+            source.modes.before_update(&source.target, false)?;
+            let pending = self.viewport.request.as_mut().expect("live request");
+            pending.stage = Stage::Display {
+                target_dpi: None,
+                preserve_natural,
+            };
+            let updated = *pending;
+            self.observed = 0;
+            return self.size_viewport(updated, None, preserve_natural);
+        }
+        if !window_layout_ready(&source.target, &snapshot, monitor_dpi)? {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        source.placement.rebaseline_after_twin_hop()?;
+        source.modes.before_update(&source.target, false)?;
+        let pending = self.viewport.request.as_mut().expect("live request");
+        pending.stage = Stage::Display {
+            target_dpi: Some(target_dpi),
+            preserve_natural,
+        };
+        let updated = *pending;
+        self.observed = 0;
+        self.size_viewport(updated, Some(target_dpi), preserve_natural)
     }
 
     fn finish_viewport_resize(
@@ -597,6 +709,24 @@ impl Runtime {
         }
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
+        if let Some(workspace) = &twin {
+            // Confirm that the target window's monitor is part of the newly
+            // applied twin topology and that WM_DPICHANGED has settled BEFORE
+            // capturing or updating PlacementLease. Otherwise original/managed
+            // snapshots can record a transient (display.dpi=NEW, hwnd.dpi=OLD)
+            // mismatch that blocks resize admission or cleanup.
+            let area = native::WorkArea::for_window(target)?;
+            let monitor_dpi = native::monitor_dpi(target)?;
+            let b = area.bounds;
+            let matched = workspace.monitors.iter().any(|m| {
+                m.bounds == [b.left, b.top, b.right, b.bottom]
+                    && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
+            });
+            let snapshot = target.snapshot()?;
+            if !matched || !window_layout_ready(target, &snapshot, monitor_dpi)? {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+        }
         if self.viewport.source.is_none() {
             self.viewport.source = Some(Source::capture(target, self.thread_id, false)?);
         }
@@ -695,12 +825,15 @@ impl Runtime {
                     .monitors
                     .iter()
                     .find(|m| {
-                        m.bounds == [b.left, b.top, b.right, b.bottom] && m.dpi == monitor_dpi
+                        m.bounds == [b.left, b.top, b.right, b.bottom]
+                            && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
                     })
                     .ok_or(anyremote_windows_control::Error::StateChanged)
             })
             .transpose()?;
-        let target_dpi = twin_monitor.map(|m| m.dpi).or(target_dpi);
+        let target_dpi = twin_monitor
+            .map(|m| crate::remote_display::twin_effective_dpi(m.dpi))
+            .or(target_dpi);
         let snapshot = source.target.snapshot()?;
         if let Some(target_dpi) = target_dpi
             && (monitor_dpi != target_dpi
@@ -712,6 +845,77 @@ impl Runtime {
             snapshot.visible && !snapshot.minimized,
             "source window is not visible"
         );
+        // In mixed-DPI twin workspaces (e.g. 200% Surface + 100% VR Glasses),
+        // move normal windows onto the twin monitor matching the viewer's
+        // anchor_origin before final sizing so the window adopts the target
+        // DPI and renders crisp 1:1 Adapted pixels instead of zoomed Adjusted.
+        if !request.hopped
+            && !snapshot.maximized
+            && let Some(workspace) = self.viewport.requested_workspace.as_ref()
+            && let Some(desired) = twin_monitor_for_origin(workspace)
+        {
+            let desired_dpi = crate::remote_display::twin_effective_dpi(desired.dpi);
+            let b = area.bounds;
+            if desired.bounds != [b.left, b.top, b.right, b.bottom] && desired_dpi != monitor_dpi {
+                let dest_bounds = anyremote_windows_control::Rect {
+                    left: desired.bounds[0],
+                    top: desired.bounds[1],
+                    right: desired.bounds[2],
+                    bottom: desired.bounds[3],
+                };
+                let dest_work = anyremote_windows_control::Rect {
+                    left: desired.work[0],
+                    top: desired.work[1],
+                    right: desired.work[2],
+                    bottom: desired.work[3],
+                };
+                if let Ok(dest_area) = native::WorkArea::for_rect(dest_bounds)
+                    && dest_area.bounds == dest_bounds
+                {
+                    let client_offset = [
+                        i64::from(snapshot.window.left) - i64::from(snapshot.client.left),
+                        i64::from(snapshot.window.top) - i64::from(snapshot.client.top),
+                    ];
+                    let anchor = [
+                        i64::from(workspace.anchor_origin[0]) + client_offset[0],
+                        i64::from(workspace.anchor_origin[1]) + client_offset[1],
+                    ];
+                    let current_extent = [
+                        i32::try_from(snapshot.window.width()).unwrap_or(1).max(1),
+                        i32::try_from(snapshot.window.height()).unwrap_or(1).max(1),
+                    ];
+                    if let Ok(outer) = native::fit_outer_rect(anchor, current_extent, dest_work)
+                        && let Ok(plan) = native::ResizePlan::fit_to(
+                            &snapshot,
+                            [
+                                snapshot.client.width().clamp(64, 8192),
+                                snapshot.client.height().clamp(64, 8192),
+                            ],
+                            area,
+                            dest_work,
+                        )
+                    {
+                        let mut hop_plan = plan;
+                        hop_plan.outer = outer;
+                        if source.start_twin_hop(
+                            hop_plan,
+                            dest_area,
+                            desired_dpi,
+                            request.deadline,
+                        )? == ResizeStart::Submitted
+                        {
+                            let pending = self.viewport.request.as_mut().expect("live request");
+                            pending.hopped = true;
+                            pending.stage = Stage::TwinHop {
+                                target_dpi: desired_dpi,
+                                preserve_natural,
+                            };
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         let size = request.dpi.map_or(request.size, |dpi| {
             physical_extent(request.size, monitor_dpi, dpi)
         });
@@ -905,6 +1109,13 @@ impl Runtime {
         let Some(current) = self.viewport.request.take() else {
             return;
         };
+        crate::diagnostic!(
+            "viewport failed: attachment={} stage={:?} requested_dpi={:?} observed_dpi={:?} error={error:#}",
+            request.attachment,
+            current.stage,
+            request.dpi,
+            current.observed_dpi
+        );
         let failure = Self::failure(ErrorCode::Platform, format!("{error:#}"));
         if let Some(id) = request.id {
             self.control_event(
@@ -964,12 +1175,42 @@ impl Runtime {
 }
 
 impl Source {
+    pub(super) fn restore_deadline(&self) -> Option<Instant> {
+        self.placement.restore_deadline()
+    }
+
     fn begin_viewport_scale(&mut self, dpi: u32) -> Result<ResizePreparation> {
         let prepared = self.placement.begin_scale(dpi)?;
         if prepared == ResizePreparation::PreservedExternal {
             self.modes.preserve_external();
         }
         Ok(prepared)
+    }
+
+    fn start_twin_hop(
+        &mut self,
+        plan: native::ResizePlan,
+        destination: native::WorkArea,
+        destination_dpi: u32,
+        deadline: Instant,
+    ) -> Result<ResizeStart> {
+        if self
+            .placement
+            .prepare_placement(&plan, Some((destination, destination_dpi)))?
+            == ResizePreparation::PreservedExternal
+        {
+            self.modes.preserve_external();
+            return Ok(ResizeStart::PreservedExternal);
+        }
+        if plan.is_noop() {
+            self.placement.cancel_resize();
+            return Ok(ResizeStart::Unchanged);
+        }
+        if let Err(error) = self.resize.submit(&self.target, plan, None, deadline) {
+            self.placement.cancel_resize();
+            return Err(error);
+        }
+        Ok(ResizeStart::Submitted)
     }
 
     fn start_viewport_resize(
@@ -1099,8 +1340,11 @@ impl Source {
             }
             return Err(error);
         }
+        let expect_display_rollback = self.display.is_some();
         self.placement
-            .restore_after_display(|| placement_permission(&mut self.display, authority))
+            .restore_after_display(expect_display_rollback, || {
+                placement_permission(&mut self.display, authority)
+            })
     }
 }
 
@@ -1148,6 +1392,36 @@ mod tests {
         assert_eq!(physical_extent([840, 580], 120, 128), [788, 544]);
         assert_eq!(viewport_mode(Some(128), 128), WindowViewportMode::Adapted);
         assert_eq!(viewport_mode(None, 128), WindowViewportMode::Preserved);
+    }
+
+    #[test]
+    fn twin_monitor_for_origin_picks_containing_or_nearest_monitor() {
+        let workspace = anyremote_session::ViewerWorkspace {
+            monitors: vec![
+                anyremote_session::WorkspaceMonitor {
+                    bounds: [0, 0, 2880, 1920],
+                    work: [0, 0, 2880, 1824],
+                    dpi: 192,
+                },
+                anyremote_session::WorkspaceMonitor {
+                    bounds: [2880, 0, 4800, 1080],
+                    work: [2880, 0, 4800, 1040],
+                    dpi: 96,
+                },
+            ],
+            anchor_origin: [3000, 100],
+        };
+        assert_eq!(twin_monitor_for_origin(&workspace).unwrap().dpi, 96);
+        let overhang = anyremote_session::ViewerWorkspace {
+            anchor_origin: [3500, 1200],
+            ..workspace.clone()
+        };
+        assert_eq!(twin_monitor_for_origin(&overhang).unwrap().dpi, 96);
+        let primary = anyremote_session::ViewerWorkspace {
+            anchor_origin: [-8, 100],
+            ..workspace
+        };
+        assert_eq!(twin_monitor_for_origin(&primary).unwrap().dpi, 192);
     }
 }
 

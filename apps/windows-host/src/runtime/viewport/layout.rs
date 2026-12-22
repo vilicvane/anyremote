@@ -579,7 +579,8 @@ impl Runtime {
                                         ]
                             })
                             .context("layout destination left the confirmed twin workspace")?;
-                        destination = Some((area, monitor.dpi));
+                        destination =
+                            Some((area, crate::remote_display::twin_effective_dpi(monitor.dpi)));
                     }
                 }
                 Ok(Member {

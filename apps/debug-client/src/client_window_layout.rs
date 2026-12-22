@@ -216,11 +216,17 @@ impl Client {
         else {
             return Ok(());
         };
-        let workspace = self
-            .core
-            .workspace_displays
-            .then(|| self.view.viewer.workspace())
-            .transpose()?;
+        let workspace = if self.core.workspace_displays {
+            match self.view.viewer.workspace() {
+                Ok(workspace) => Some(workspace),
+                // Display hotplug, session lock, or RDP reconnect can transiently
+                // expose zero monitors or a mid-transition topology. Wait for the
+                // next display/layout wake instead of terminating the connection.
+                Err(_) => return Ok(()),
+            }
+        } else {
+            None
+        };
         let state = &mut self.views.layout;
         state.sampled_revision = Some(revision);
         let same_monitors = state.workspace.as_ref().map(|w| &w.monitors)
