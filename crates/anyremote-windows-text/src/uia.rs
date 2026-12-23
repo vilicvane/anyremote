@@ -22,11 +22,15 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-                IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-                UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_TextPatternId,
-                UIA_ValuePatternId,
+                IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+                UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+                UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+                UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+                UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
+                UIA_TextEditPatternId, UIA_TextPatternId, UIA_ThumbControlTypeId,
+                UIA_TreeItemControlTypeId, UIA_ValuePatternId,
             },
-            WindowsAndMessaging::{GA_ROOT, GetAncestor, GetClassNameW},
+            WindowsAndMessaging::{GA_ROOT, GetAncestor, GetClassNameW, GetWindowThreadProcessId},
         },
     },
     core::Interface,
@@ -59,7 +63,13 @@ pub(crate) fn is_input_site_hwnd(hwnd: HWND) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UiaFocus {
-    Editable { rect: Option<[i32; 4]> },
+    Editable {
+        rect: Option<[i32; 4]>,
+    },
+    /// Foreground window/pane/custom canvas with no UIA Edit/Document tree
+    /// (for example Qt/Skia/Direct2D/Terminal apps such as WeChat) that is
+    /// neither password-protected nor read-only and accepts committed Unicode.
+    CustomCanvas,
     Sensitive,
     ReadOnly,
     NotEditable,
@@ -85,20 +95,31 @@ impl UiaClient {
         }
     }
 
-    pub(crate) fn probe_focused(&self, target_pid: u32, focus_hwnd: HWND) -> Option<UiaFocus> {
-        if !is_input_site_hwnd(focus_hwnd) {
-            return None;
-        }
-        self.probe_focused_any(target_pid)
-    }
-
-    pub(crate) fn probe_focused_any(&self, target_pid: u32) -> Option<UiaFocus> {
+    pub(crate) fn probe_focused_any(
+        &self,
+        root_hwnd: HWND,
+        target_pid: u32,
+        focus_hwnd: Option<HWND>,
+    ) -> Option<UiaFocus> {
         let automation = self.automation.as_ref()?;
         // SAFETY: Out-of-process UIA queries on the worker MTA thread.
         unsafe {
             let element = automation.GetFocusedElement().ok()?;
-            let pid = element.CurrentProcessId().ok()?;
-            if pid as u32 != target_pid {
+            let pid = element.CurrentProcessId().ok()? as u32;
+            let focus_pid = focus_hwnd
+                .filter(|h| !h.0.is_null())
+                .map(|h| {
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut p));
+                    p
+                })
+                .unwrap_or(0);
+            let same_root = element
+                .CurrentNativeWindowHandle()
+                .ok()
+                .filter(|h| !h.0.is_null())
+                .is_some_and(|h| GetAncestor(h, GA_ROOT) == root_hwnd);
+            if pid != target_pid && (focus_pid == 0 || pid != focus_pid) && !same_root {
                 return Some(UiaFocus::NotEditable);
             }
             if !element.CurrentIsEnabled().ok()?.as_bool() {
@@ -132,10 +153,10 @@ impl UiaClient {
         }
     }
 
-    /// Out-of-process editability probe for commit-only Unicode fallback when
-    /// no TSF TIP is registered. Distinguishes editable controls (including
-    /// TextEditPattern controls and input-site editors) from read-only web
-    /// documents, buttons, lists, and password fields.
+    /// Out-of-process editability probe for commit-only Unicode input when
+    /// native TSF1 composition is unavailable. Distinguishes editable controls,
+    /// custom-rendered canvases (Qt/Skia/Terminal/WeChat), explicit non-text
+    /// interactive widgets, read-only controls, and password fields.
     pub(crate) fn probe_focused_for_unicode(
         &self,
         root_hwnd: HWND,
@@ -148,12 +169,20 @@ impl UiaClient {
         unsafe {
             let element = automation.GetFocusedElement().ok()?;
             let pid = element.CurrentProcessId().ok()? as u32;
+            let focus_pid = focus_hwnd
+                .filter(|h| !h.0.is_null())
+                .map(|h| {
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut p));
+                    p
+                })
+                .unwrap_or(0);
             let same_root = element
                 .CurrentNativeWindowHandle()
                 .ok()
                 .filter(|h| !h.0.is_null())
                 .is_some_and(|h| GetAncestor(h, GA_ROOT) == root_hwnd);
-            if pid != target_pid && !same_root {
+            if pid != target_pid && (focus_pid == 0 || pid != focus_pid) && !same_root {
                 return Some(UiaFocus::NotEditable);
             }
             if !element.CurrentIsEnabled().ok()?.as_bool() {
@@ -173,31 +202,38 @@ impl UiaClient {
             }
             let has_text_edit = element.GetCurrentPattern(UIA_TextEditPatternId).is_ok();
             let control_type = element.CurrentControlType().ok()?;
-            let editable = if control_type == UIA_EditControlTypeId {
-                true
-            } else if control_type == UIA_ComboBoxControlTypeId {
-                value_pattern.is_some()
-            } else if control_type == UIA_DocumentControlTypeId {
-                value_pattern.is_some()
-                    || has_text_edit
-                    || has_win32_caret
-                    || focus_hwnd.is_some_and(is_input_site_hwnd)
-            } else {
-                has_text_edit
-            };
-            if !editable {
+            if control_type == UIA_EditControlTypeId
+                || (control_type == UIA_ComboBoxControlTypeId && value_pattern.is_some())
+                || (control_type == UIA_DocumentControlTypeId
+                    && (value_pattern.is_some()
+                        || has_text_edit
+                        || has_win32_caret
+                        || focus_hwnd.is_some_and(is_input_site_hwnd)
+                        || caret_rect_from_text_pattern(&element).is_some()))
+                || has_text_edit
+            {
+                let rect = caret_rect_from_text_pattern(&element)
+                    .or_else(|| element.CurrentBoundingRectangle().ok().and_then(valid_rect));
+                return Some(UiaFocus::Editable { rect });
+            }
+            if is_explicit_non_text_control(control_type) {
                 return Some(UiaFocus::NotEditable);
             }
-            let rect = caret_rect_from_text_pattern(&element)
-                .or_else(|| element.CurrentBoundingRectangle().ok().and_then(valid_rect));
-            Some(UiaFocus::Editable { rect })
+            // Custom-rendered surfaces (Pane, Window, Custom, Group, Text, or
+            // WebView Document panes) may host their own IME-aware text inputs
+            // without exposing UIA Edit controls (for example Qt/Skia apps such
+            // as WeChat, terminals, or custom editors). Allow Unicode commit
+            // when neither password nor read-only.
+            Some(UiaFocus::CustomCanvas)
         }
     }
 
     pub(crate) fn augment_context(
         &self,
+        root_hwnd: HWND,
         target_pid: u32,
         focus_hwnd: Option<HWND>,
+        win32_caret: Option<[i32; 4]>,
         context: &mut Context,
     ) {
         if context.read_only || context.sensitive {
@@ -205,13 +241,17 @@ impl UiaClient {
         }
         // WinUI 3 / XAML Islands TSF contexts (e.g. Win11 File Explorer Search
         // Box and Address Bar) often report clipped or empty GetTextExt rects.
-        // Fall back to UIA's focused control bounding rect so the local IME
-        // candidate window still opens right under the text box.
+        // Fall back to Win32 caret or UIA's focused control bounding rect so
+        // the local IME candidate window still opens right under the text box.
         if context.supported || context.can_insert {
             if context.caret.is_none() || context.clipped {
-                if let Some(UiaFocus::Editable { rect: Some(rect) }) =
-                    self.probe_focused_any(target_pid)
-                {
+                let fallback = win32_caret.or_else(|| {
+                    match self.probe_focused_any(root_hwnd, target_pid, focus_hwnd) {
+                        Some(UiaFocus::Editable { rect }) => rect,
+                        _ => None,
+                    }
+                });
+                if let Some(rect) = fallback {
                     context.caret = Some(rect);
                     context.clipped = false;
                 }
@@ -221,33 +261,51 @@ impl UiaClient {
         let focus = focus_hwnd
             .filter(|h| !h.0.is_null())
             .or_else(|| (context.hwnd != 0).then_some(HWND(context.hwnd as usize as *mut _)));
-        let Some(focus) = focus else {
-            return;
-        };
-        let Some(probed) = self.probe_focused(target_pid, focus) else {
-            return;
-        };
+        let probed =
+            self.probe_focused_for_unicode(root_hwnd, target_pid, focus, win32_caret.is_some());
         match probed {
-            UiaFocus::Editable { rect } => {
-                context.hwnd = focus.0 as u64;
+            Some(UiaFocus::Editable { rect }) => {
+                if let Some(focus) = focus {
+                    context.hwnd = focus.0 as u64;
+                }
                 context.can_insert = true;
-                context.caret = rect;
-                context.clipped = rect.is_none();
+                context.caret = win32_caret.or(rect);
+                context.clipped = context.caret.is_none();
                 context.detail = "Unicode input available; native composition unavailable".into();
             }
-            UiaFocus::Sensitive => {
+            Some(UiaFocus::CustomCanvas) | None => {
+                if let Some(focus) = focus {
+                    context.hwnd = focus.0 as u64;
+                }
+                context.can_insert = true;
+                context.caret = win32_caret;
+                context.clipped = context.caret.is_none();
+                context.detail = "Unicode input available; native composition unavailable".into();
+            }
+            Some(UiaFocus::Sensitive) => {
                 context.sensitive = true;
                 context.can_insert = false;
                 context.caret = None;
                 context.detail = "protected input".into();
             }
-            UiaFocus::ReadOnly => {
+            Some(UiaFocus::ReadOnly) => {
                 context.read_only = true;
                 context.can_insert = false;
                 context.caret = None;
                 context.detail = "read-only control".into();
             }
-            UiaFocus::NotEditable => {}
+            Some(UiaFocus::NotEditable) => {
+                if let Some(caret) = win32_caret {
+                    if let Some(focus) = focus {
+                        context.hwnd = focus.0 as u64;
+                    }
+                    context.can_insert = true;
+                    context.caret = Some(caret);
+                    context.clipped = false;
+                    context.detail =
+                        "Unicode input available; native composition unavailable".into();
+                }
+            }
         }
     }
 }
@@ -262,6 +320,27 @@ impl Drop for UiaClient {
             }
         }
     }
+}
+
+fn is_explicit_non_text_control(
+    control_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> bool {
+    [
+        UIA_ButtonControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_ScrollBarControlTypeId,
+        UIA_SliderControlTypeId,
+        UIA_ThumbControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_HeaderItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_ImageControlTypeId,
+    ]
+    .contains(&control_type)
 }
 
 fn valid_rect(rect: RECT) -> Option<[i32; 4]> {

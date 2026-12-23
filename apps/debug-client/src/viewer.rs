@@ -333,6 +333,14 @@ fn release_surface_capture(hwnd: HWND) {
     }
 }
 
+/// In independent mapped-window mode (not full remote desktop), the Windows
+/// keys (`VK_LWIN`/`VK_RWIN`) and any key chorded with them (`Win+Space` local
+/// IME switch, `Win+Arrows` snap, `Win+Tab`, `Win+V`, `Win+.`, etc.) belong to
+/// the local OS shell and must never leak to the remote host.
+fn is_local_shell_key(mapped_window: bool, vk: u16, win_down: bool) -> bool {
+    mapped_window && (matches!(vk, 0x5B | 0x5C) || win_down)
+}
+
 unsafe extern "system" fn surface_proc(
     hwnd: HWND,
     message: u32,
@@ -384,8 +392,41 @@ unsafe extern "system" fn surface_proc(
     }
     match message {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let mapped_window =
+                current().mapped_only.get() && !current().desktop.get().is_fullscreen();
+            let vk = wparam.0 as u16;
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 frame::clear_click();
+                // SAFETY: read-only modifier query; local shell keys pass to DefWindowProcW.
+                let win_down = unsafe {
+                    GetKeyState(i32::from(VK_LWIN.0)) < 0 || GetKeyState(i32::from(VK_RWIN.0)) < 0
+                };
+                if is_local_shell_key(mapped_window, vk, win_down) {
+                    if !matches!(vk, 0x5B | 0x5C) {
+                        let state = current();
+                        let mut keys = state.swallowed_win_keys.borrow_mut();
+                        if !keys.contains(&vk) {
+                            keys.push(vk);
+                        }
+                    }
+                    // SAFETY: forward unmodified local shell key message to DefWindowProcW.
+                    return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+                }
+            } else if mapped_window {
+                let was_swallowed = {
+                    let state = current();
+                    let mut keys = state.swallowed_win_keys.borrow_mut();
+                    if let Some(pos) = keys.iter().position(|k| *k == vk) {
+                        keys.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if matches!(vk, 0x5B | 0x5C) || was_swallowed {
+                    // SAFETY: forward unmodified local shell key-up to DefWindowProcW.
+                    return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+                }
             }
             if current().remote_resize.get().is_some() {
                 if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
@@ -462,6 +503,9 @@ unsafe extern "system" fn surface_proc(
                 if down {
                     if button != Button::Left {
                         frame::clear_click();
+                    } else {
+                        current().last_click.set(Some(point(lparam)));
+                        crate::native_ime::reposition(hwnd);
                     }
                     let _ = SetFocus(Some(hwnd));
                     SetCapture(hwnd);
@@ -533,6 +577,7 @@ unsafe extern "system" fn surface_proc(
         WM_KILLFOCUS => {
             frame::clear_click();
             current().swallow_sys_space_up.set(false);
+            current().swallowed_win_keys.borrow_mut().clear();
             current().contact.set(0);
             current().left_press.set(None);
             // A global hotkey can transfer focus without changing capture.
@@ -2558,5 +2603,20 @@ mod tests {
             clamp_rect_to_work([100, 50, 2500, 1650], work_vr),
             Some([0, 0, 1920, 1040])
         );
+    }
+
+    #[test]
+    fn mapped_windows_keep_win_key_and_win_space_strictly_local() {
+        // Mapped app window: LWin/RWin and any chorded key (e.g. Win+Space) stay local.
+        assert!(is_local_shell_key(true, VK_LWIN.0, false));
+        assert!(is_local_shell_key(true, VK_RWIN.0, false));
+        assert!(is_local_shell_key(true, VK_SPACE.0, true));
+        assert!(is_local_shell_key(true, b'D' as u16, true));
+        // Plain Space or normal keys without Win still forward to remote.
+        assert!(!is_local_shell_key(true, VK_SPACE.0, false));
+        assert!(!is_local_shell_key(true, b'A' as u16, false));
+        // Fullscreen remote desktop still forwards Win shortcuts to the remote desktop.
+        assert!(!is_local_shell_key(false, VK_LWIN.0, false));
+        assert!(!is_local_shell_key(false, VK_SPACE.0, true));
     }
 }

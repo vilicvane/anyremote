@@ -5,7 +5,7 @@ use anyremote_text::{Operation, Reply};
 use anyremote_windows_control::TrackedWindow;
 use std::{
     mem::transmute,
-    os::windows::io::{FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -44,9 +44,13 @@ pub(crate) struct Bridge {
     timeout: Duration,
 }
 
-/// Returns the currently focused child/root HWND and UI thread inside `root`
-/// belonging to `pid`, if the foreground thread's focus currently lies within `root`.
-pub(crate) fn focused_dispatch_target(root: HWND, pid: u32) -> Option<(HWND, u32)> {
+/// Returns the currently focused child/root HWND, PID, and UI thread inside
+/// `root`, if the foreground thread's focus currently lies within `root`.
+///
+/// Permits cross-process embedded child windows (such as WebView2
+/// `msedgewebview2.exe` inside New Outlook `olk.exe` or UWP host frames) as
+/// long as `GetAncestor(hwndFocus, GA_ROOT) == root`.
+pub(crate) fn focused_dispatch_target(root: HWND) -> Option<(HWND, u32, u32)> {
     // SAFETY: Read-only Win32 focus/thread queries on live window handles.
     unsafe {
         let mut fg_gui = GUITHREADINFO {
@@ -59,29 +63,30 @@ pub(crate) fn focused_dispatch_target(root: HWND, pid: u32) -> Option<(HWND, u32
         {
             let mut focus_pid = 0u32;
             let focus_tid = GetWindowThreadProcessId(fg_gui.hwndFocus, Some(&mut focus_pid));
-            if focus_tid != 0 && focus_pid == pid {
-                return Some((fg_gui.hwndFocus, focus_tid));
+            if focus_tid != 0 && focus_pid != 0 {
+                return Some((fg_gui.hwndFocus, focus_pid, focus_tid));
             }
         }
         None
     }
 }
 
-/// Resolves the UI thread and window inside `root` that actually hosts text
-/// focus (for example Windows 11 Notepad's `RichEditD2DPT` child running on a
-/// dedicated thread distinct from the top-level XAML frame thread).
+/// Resolves the UI window, PID, and thread inside `root` that actually hosts
+/// text focus (for example Windows 11 Notepad's `RichEditD2DPT` child running on
+/// a dedicated thread, or WebView2 `Chrome_RenderWidgetHostHWND` running in a
+/// child process inside New Outlook).
 ///
 /// Never returns an `InputHost.dll` input-site HWND (`InputSiteWindowClass` /
 /// `Windows.UI.Input.InputSite.WindowClass`), because `InputHost.dll` enforces
 /// WndProc integrity with `__fastfail` (`0xc0000409`) if subclassed. When the
-/// focused child shares `root_tid`, always returns `(root, root_tid)`.
-pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (HWND, u32) {
-    if let Some((focus_hwnd, focus_tid)) = focused_dispatch_target(root, pid) {
-        if focus_tid == root_tid {
-            return (root, root_tid);
+/// focused child shares `root_tid`, always returns `(root, pid, root_tid)`.
+pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (HWND, u32, u32) {
+    if let Some((focus_hwnd, focus_pid, focus_tid)) = focused_dispatch_target(root) {
+        if focus_tid == root_tid && focus_pid == pid {
+            return (root, pid, root_tid);
         }
         if !crate::uia::is_input_site_hwnd(focus_hwnd) {
-            return (focus_hwnd, focus_tid);
+            return (focus_hwnd, focus_pid, focus_tid);
         }
     }
     // SAFETY: Read-only Win32 child enumeration and thread focus queries.
@@ -90,8 +95,8 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
             root: HWND,
             pid: u32,
             root_tid: u32,
-            focused_child: Option<(HWND, u32)>,
-            editor_child: Option<(HWND, u32)>,
+            focused_child: Option<(HWND, u32, u32)>,
+            editor_child: Option<(HWND, u32, u32)>,
         }
 
         unsafe extern "system" fn inspect_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -103,7 +108,10 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
                 }
                 let mut child_pid = 0u32;
                 let child_tid = GetWindowThreadProcessId(hwnd, Some(&mut child_pid));
-                if child_pid != state.pid || child_tid == 0 || child_tid == state.root_tid {
+                if child_pid == 0
+                    || child_tid == 0
+                    || (child_pid == state.pid && child_tid == state.root_tid)
+                {
                     return BOOL(1);
                 }
                 if state.focused_child.is_none() {
@@ -118,20 +126,20 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
                     {
                         let mut fpid = 0u32;
                         let ftid = GetWindowThreadProcessId(child_gui.hwndFocus, Some(&mut fpid));
-                        if fpid == state.pid && ftid == child_tid {
-                            state.focused_child = Some((child_gui.hwndFocus, child_tid));
+                        if fpid == child_pid && ftid == child_tid {
+                            state.focused_child = Some((child_gui.hwndFocus, child_pid, child_tid));
                             return BOOL(0);
                         }
                     }
                 }
-                if state.editor_child.is_none() {
+                if state.editor_child.is_none() && child_pid == state.pid {
                     let mut class_buf = [0u16; 64];
                     let len = GetClassNameW(hwnd, &mut class_buf);
                     if len > 0 {
                         let class = String::from_utf16_lossy(&class_buf[..len as usize])
                             .to_ascii_lowercase();
                         if class.starts_with("richedit") || class == "edit" {
-                            state.editor_child = Some((hwnd, child_tid));
+                            state.editor_child = Some((hwnd, child_pid, child_tid));
                         }
                     }
                 }
@@ -154,7 +162,7 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
         search
             .focused_child
             .or(search.editor_child)
-            .unwrap_or((root, root_tid))
+            .unwrap_or((root, pid, root_tid))
     }
 }
 
@@ -179,16 +187,26 @@ impl Bridge {
                 GetAncestor(target.hwnd(), GA_ROOT) == target.hwnd(),
                 "text target must be an explicit top-level window"
             );
+            let (dispatch_hwnd, dispatch_pid, dispatch_tid) =
+                resolve_dispatch_target(target.hwnd(), snapshot.pid, snapshot.thread_id);
+            let dispatch_proc = if dispatch_pid == snapshot.pid {
+                None
+            } else {
+                Some(OwnedHandle::from_raw_handle(
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, dispatch_pid)?.0,
+                ))
+            };
+            let arch_handle = dispatch_proc
+                .as_ref()
+                .map_or(shared.target_process(), |h| HANDLE(h.as_raw_handle()));
             let (mut target_arch, mut caller_arch) = (Default::default(), Default::default());
-            let checked = IsWow64Process2(shared.target_process(), &mut target_arch, None)
+            let checked = IsWow64Process2(arch_handle, &mut target_arch, None)
                 .and_then(|_| IsWow64Process2(GetCurrentProcess(), &mut caller_arch, None));
             checked?;
             ensure!(
                 target_arch == caller_arch,
                 "text service requires matching target architecture"
             );
-            let (dispatch_hwnd, dispatch_tid) =
-                resolve_dispatch_target(target.hwnd(), snapshot.pid, snapshot.thread_id);
             let target_thread = OpenThread(THREAD_SYNCHRONIZE, false, dispatch_tid)
                 .ok()
                 .map(|h| OwnedHandle::from_raw_handle(h.0));
@@ -233,7 +251,7 @@ impl Bridge {
             let this = Self {
                 target,
                 dispatch_hwnd,
-                pid: snapshot.pid,
+                pid: dispatch_pid,
                 tid: dispatch_tid,
                 hook,
                 module,

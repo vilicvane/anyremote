@@ -103,6 +103,12 @@ impl Runtime {
             self.record_user_activity();
         }
         if let Err(failure) = result {
+            crate::diagnostic!(
+                "text command rejected: attachment={} kind={:?} detail={}",
+                request.attachment,
+                failure.kind,
+                failure.message
+            );
             self.input_event(
                 connection,
                 ServerEvent::TextResult {

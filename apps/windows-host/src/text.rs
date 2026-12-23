@@ -656,6 +656,28 @@ impl TextHost {
                     detail: "native event stream failed".into(),
                 },
             };
+            match &event {
+                Event::Ready { context, .. } => {
+                    crate::diagnostic!(
+                        "text lease ready: attachment={} supported={} can_insert={} sensitive={} read_only={} caret={} detail={}",
+                        lease.identity.id,
+                        context.supported,
+                        context.can_insert,
+                        context.sensitive,
+                        context.read_only,
+                        context.caret.is_some(),
+                        context.detail
+                    );
+                }
+                Event::Failed { failure, detail } => {
+                    crate::diagnostic!(
+                        "text lease failed: attachment={} kind={:?} detail={detail}",
+                        lease.identity.id,
+                        failure.kind
+                    );
+                }
+                _ => {}
+            }
             let transition = lease.lifecycle.receive(event);
             poll.observe(&lease.identity, &transition);
             if transition.revoke {

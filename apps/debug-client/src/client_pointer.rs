@@ -671,7 +671,11 @@ impl Client {
                     return;
                 }
             }
-            if self.core.foreground() && drag.awaiting_caption_projection() {
+            if self.core.foreground()
+                && (drag.awaiting_caption_projection()
+                    || self.view.viewer.should_handoff_snap_edge(drag))
+            {
+                let awaiting_projection = drag.awaiting_caption_projection();
                 let was_maximized = drag.was_maximized();
                 if self.view.viewer.handoff_caption_move(drag, header) {
                     self.end_pointer_route();
@@ -682,7 +686,9 @@ impl Client {
                     let _ = self.core.release(Instant::now());
                     return;
                 }
-                self.view.viewer.begin_caption_projection(drag, header);
+                if awaiting_projection {
+                    self.view.viewer.begin_caption_projection(drag, header);
+                }
             }
             if !self.core.foreground() || !self.view.viewer.follow_drag(drag, header) {
                 self.stop_pointer_projection();

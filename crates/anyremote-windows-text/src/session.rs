@@ -654,7 +654,13 @@ fn probe_unicode_context(
                 ctx.clipped = ctx.caret.is_none();
                 ctx.detail = "Unicode input available; native composition unavailable".into();
             }
-            Some(UiaFocus::NotEditable) | None => {
+            Some(UiaFocus::CustomCanvas) | None => {
+                ctx.can_insert = true;
+                ctx.caret = win32_caret;
+                ctx.clipped = ctx.caret.is_none();
+                ctx.detail = "Unicode input available; native composition unavailable".into();
+            }
+            Some(UiaFocus::NotEditable) => {
                 if let Some(caret) = win32_caret {
                     ctx.can_insert = true;
                     ctx.caret = Some(caret);
@@ -717,6 +723,10 @@ fn send_unicode_units(units: &[u16]) -> Result<(), Error> {
 
 fn run_unicode(shared: Arc<Shared>, target: TrackedWindow) -> Cleanup {
     let uia = UiaClient::new();
+    run_unicode_with_uia(shared, target, uia)
+}
+
+fn run_unicode_with_uia(shared: Arc<Shared>, target: TrackedWindow, uia: UiaClient) -> Cleanup {
     let target_pid = target.snapshot().map_or(0, |snap| snap.pid);
     let _focus_hook = FocusHook::install(target_pid);
     let mut epoch = 1u64;
@@ -1055,6 +1065,141 @@ fn pump_focus_events() -> bool {
     FOCUS_EVENT_PENDING.replace(false)
 }
 
+/// Transiently enables our hidden TSF TIP profile ONLY for the target thread's
+/// active language during an active remote text lease, and disables it again
+/// immediately on drop so the workstation's local `Win+Space` input switcher
+/// stays completely uncluttered while idle or after control returns.
+///
+/// If the profile was already explicitly enabled for this user (e.g. via
+/// `anyremote-windows-text-service enable`), this guard is a no-op.
+struct TransientProfileGuard {
+    disable_lang: Option<u16>,
+}
+
+impl TransientProfileGuard {
+    fn acquire_for_thread(tid: u32) -> Self {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+        // SAFETY: read-only keyboard layout query for the target thread.
+        let hkl = unsafe {
+            let layout = GetKeyboardLayout(tid);
+            if layout.0.is_null() {
+                GetKeyboardLayout(0)
+            } else {
+                layout
+            }
+        };
+        let lang = (hkl.0 as usize & 0xffff) as u16;
+        if lang == 0 {
+            return Self { disable_lang: None };
+        }
+        let enabled_by_us = Self::run_sta(move || Self::try_enable(lang)).unwrap_or(false);
+        Self {
+            disable_lang: enabled_by_us.then_some(lang),
+        }
+    }
+
+    fn run_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        std::thread::Builder::new()
+            .name("anyremote-tsf-profile".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+                };
+                // SAFETY: fresh short-lived STA thread balanced with CoUninitialize.
+                let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let out = f();
+                if init.is_ok() {
+                    // SAFETY: balances the successful CoInitializeEx above.
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+                out
+            })
+            .ok()?
+            .join()
+            .ok()
+    }
+
+    fn try_enable(lang: u16) -> bool {
+        use crate::service_support::{CLSID, PROFILE};
+        use windows::Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            UI::{
+                Input::KeyboardAndMouse::HKL,
+                TextServices::{
+                    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr,
+                    ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE,
+                    TF_PROFILETYPE_INPUTPROCESSOR,
+                },
+            },
+        };
+        use windows::core::Interface;
+        // SAFETY: STA COM calls scoped to this helper thread.
+        unsafe {
+            let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                return false;
+            };
+            let mut profile = TF_INPUTPROCESSORPROFILE::default();
+            if mgr
+                .GetProfile(
+                    TF_PROFILETYPE_INPUTPROCESSOR,
+                    lang,
+                    &CLSID,
+                    &PROFILE,
+                    HKL::default(),
+                    &mut profile,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(profiles) = mgr.cast::<ITfInputProcessorProfiles>() else {
+                return false;
+            };
+            let Ok(already) = profiles.IsEnabledLanguageProfile(&CLSID, lang, &PROFILE) else {
+                return false;
+            };
+            if already.as_bool() {
+                return false;
+            }
+            profiles
+                .EnableLanguageProfile(&CLSID, lang, &PROFILE, true)
+                .is_ok()
+        }
+    }
+
+    fn try_disable(lang: u16) {
+        use crate::service_support::{CLSID, PROFILE};
+        use windows::Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles},
+        };
+        // SAFETY: STA COM call disabling only the profile transiently enabled above.
+        unsafe {
+            if let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                let _ = profiles.EnableLanguageProfile(&CLSID, lang, &PROFILE, false);
+            }
+        }
+    }
+}
+
+impl Drop for TransientProfileGuard {
+    fn drop(&mut self) {
+        if let Some(lang) = self.disable_lang.take() {
+            let _ = Self::run_sta(move || Self::try_disable(lang));
+        }
+    }
+}
+
 fn run(
     shared: Arc<Shared>,
     target: TrackedWindow,
@@ -1065,6 +1210,10 @@ fn run(
     let uia = UiaClient::new();
     let before = target.snapshot().ok();
     let target_pid = before.as_ref().map_or(0, |snap| snap.pid);
+    let initial_dispatch_tid = before.as_ref().map_or(0, |snap| {
+        crate::bridge::resolve_dispatch_target(target.hwnd(), snap.pid, snap.thread_id).2
+    });
+    let mut profile_guard = TransientProfileGuard::acquire_for_thread(initial_dispatch_tid);
     let _focus_hook = FocusHook::install(target_pid);
     let dispatched = AtomicBool::new(false);
     let attached = Bridge::attach(
@@ -1079,29 +1228,35 @@ fn run(
     let (mut bridge, mut reply) = match attached {
         Ok(value) => value,
         Err(error) => {
-            let detail = format!("text attach: {error:#}");
             let uncertain = dispatched.load(Ordering::Acquire);
-            let kind = if uncertain {
-                FailureKind::OutcomeUnknown
-            } else {
-                FailureKind::Native {
-                    hresult: error
-                        .downcast_ref::<windows::core::Error>()
-                        .map(|error| error.code().0),
-                }
-            };
+            if !uncertain {
+                // Tier-1 TIP attach could not enter the target (e.g. AppContainer
+                // ACL, 32-bit process, or protected target). Fall back cleanly
+                // to Tier-2 commit-only Unicode input without blocking IME.
+                drop(profile_guard);
+                return run_unicode_with_uia(shared, target, uia);
+            }
+            let detail = format!("text attach: {error:#}");
             shared.emit(Event::Failed {
-                failure: Failure::new(kind, detail.clone()),
+                failure: Failure::new(FailureKind::OutcomeUnknown, detail.clone()),
                 detail,
             });
-            return if uncertain {
-                Cleanup::Pending
-            } else {
-                Cleanup::Complete
-            };
+            drop(profile_guard);
+            return Cleanup::Pending;
         }
     };
     if !reply.accepted {
+        let can_fallback = reply.failure.as_ref().is_none_or(|failure| {
+            matches!(
+                failure.kind,
+                FailureKind::Unavailable | FailureKind::Native { .. }
+            )
+        });
+        if can_fallback {
+            drop(bridge);
+            drop(profile_guard);
+            return run_unicode_with_uia(shared, target, uia);
+        }
         shared.emit(Event::Failed {
             failure: reply
                 .failure
@@ -1121,13 +1276,33 @@ fn run(
         };
         shared.revoke();
         drop(bridge);
+        drop(profile_guard);
         return cleanup;
     }
+    let mut last_tsf_supported = reply.context.supported;
+    let mut last_tsf_can_insert = reply.context.can_insert;
+    let mut last_epoch = reply.context.epoch.max(1);
     if !shared.revoked.load(Ordering::Acquire) {
         if target_pid != 0 {
-            let focus_hwnd = crate::bridge::focused_dispatch_target(target.hwnd(), target_pid)
-                .map(|(hwnd, _)| hwnd);
-            uia.augment_context(target_pid, focus_hwnd, &mut reply.context);
+            let (focus_hwnd, win32_caret, win32_password) = win32_focus_and_caret(target.hwnd());
+            if win32_password {
+                reply.context.sensitive = true;
+                reply.context.can_insert = false;
+                reply.context.supported = false;
+                reply.context.caret = None;
+                reply.context.detail = "protected input".into();
+            } else {
+                let focus = crate::bridge::focused_dispatch_target(target.hwnd())
+                    .map(|(hwnd, _, _)| hwnd)
+                    .or(focus_hwnd);
+                uia.augment_context(
+                    target.hwnd(),
+                    target_pid,
+                    focus,
+                    win32_caret,
+                    &mut reply.context,
+                );
+            }
         }
         let observed = geometry(&target, before, &mut reply.context);
         shared.emit(Event::Ready {
@@ -1159,43 +1334,102 @@ fn run(
         if let Some((request, operation)) = command {
             let before = target.snapshot().ok();
             let current_pid = before.as_ref().map_or(target_pid, |snap| snap.pid);
-            // Re-verify out-of-process UIA editability before inserting Unicode
-            // into a WinUI 3 / CoreWindow input site so password fields or
-            // non-editable controls never receive committed text.
-            if matches!(operation, Operation::Insert { .. })
-                && current_pid != 0
-                && let Some((focus_hwnd, _)) =
-                    crate::bridge::focused_dispatch_target(target.hwnd(), current_pid)
-                && let Some(probed) = uia.probe_focused(current_pid, focus_hwnd)
-                && !matches!(probed, UiaFocus::Editable { .. })
+            // When the focused editor is handled via out-of-process UIA or
+            // custom canvas Unicode commit (e.g. WeChat, WinUI 3, Terminal)
+            // rather than in-process TSF1/Win32 Edit, verify editability and
+            // commit Unicode directly while keeping our TIP suppressing the
+            // host's local IME on this thread.
+            if let Operation::Insert { ref text, .. } = operation
+                && !last_tsf_supported
+                && !last_tsf_can_insert
             {
-                let (kind, msg) = match probed {
-                    UiaFocus::Sensitive => (FailureKind::Sensitive, "protected input"),
-                    UiaFocus::ReadOnly => (FailureKind::ReadOnly, "read-only control"),
-                    UiaFocus::NotEditable | UiaFocus::Editable { .. } => (
-                        FailureKind::StaleContext,
-                        "focused XAML element is not editable",
-                    ),
-                };
-                let mut ctx = Context::default();
-                ctx.hwnd = focus_hwnd.0 as u64;
-                ctx.sensitive = matches!(probed, UiaFocus::Sensitive);
-                ctx.read_only = matches!(probed, UiaFocus::ReadOnly);
-                ctx.detail = msg.into();
-                shared.emit(Event::Completed {
-                    request,
-                    reply: Reply::rejected(Failure::new(kind, msg), ctx),
-                    geometry: None,
-                });
+                let eligible = before
+                    .as_ref()
+                    .is_some_and(|s| s.foreground && s.visible && s.enabled && !s.minimized);
+                if !eligible {
+                    shared.emit(Event::Completed {
+                        request,
+                        reply: Reply::rejected(
+                            Failure::new(
+                                FailureKind::FocusLost,
+                                "target window lost foreground before text commit",
+                            ),
+                            Context::default(),
+                        ),
+                        geometry: None,
+                    });
+                    continue;
+                }
+                let (ctx, _) = probe_unicode_context(&target, &uia, last_epoch);
+                if ctx.sensitive || ctx.read_only || !ctx.can_insert {
+                    let (kind, msg) = if ctx.sensitive {
+                        (FailureKind::Sensitive, "protected input")
+                    } else if ctx.read_only {
+                        (FailureKind::ReadOnly, "read-only control")
+                    } else {
+                        (FailureKind::StaleContext, "focused element is not editable")
+                    };
+                    shared.emit(Event::Completed {
+                        request,
+                        reply: Reply::rejected(Failure::new(kind, msg), ctx),
+                        geometry: None,
+                    });
+                    continue;
+                }
+                if let Err(error) = send_unicode_units(text) {
+                    shared.emit(Event::Completed {
+                        request,
+                        reply: Reply::rejected(
+                            Failure::new(FailureKind::Native { hresult: None }, error.to_string()),
+                            ctx,
+                        ),
+                        geometry: None,
+                    });
+                } else {
+                    let (after_ctx, after_geo) = probe_unicode_context(&target, &uia, last_epoch);
+                    shared.emit(Event::Completed {
+                        request,
+                        reply: Reply::accepted(after_ctx),
+                        geometry: after_geo,
+                    });
+                }
+                if refresh {
+                    shared
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .refresh = true;
+                }
                 continue;
             }
             match bridge.invoke(operation) {
                 Ok(mut reply) => {
+                    last_tsf_supported = reply.context.supported;
+                    last_tsf_can_insert = reply.context.can_insert;
+                    if reply.context.epoch != 0 {
+                        last_epoch = reply.context.epoch;
+                    }
                     if current_pid != 0 {
-                        let focus_hwnd =
-                            crate::bridge::focused_dispatch_target(target.hwnd(), current_pid)
-                                .map(|(hwnd, _)| hwnd);
-                        uia.augment_context(current_pid, focus_hwnd, &mut reply.context);
+                        let (focus_hwnd, win32_caret, win32_password) =
+                            win32_focus_and_caret(target.hwnd());
+                        if win32_password {
+                            reply.context.sensitive = true;
+                            reply.context.can_insert = false;
+                            reply.context.supported = false;
+                            reply.context.caret = None;
+                            reply.context.detail = "protected input".into();
+                        } else {
+                            let focus = crate::bridge::focused_dispatch_target(target.hwnd())
+                                .map(|(hwnd, _, _)| hwnd)
+                                .or(focus_hwnd);
+                            uia.augment_context(
+                                target.hwnd(),
+                                current_pid,
+                                focus,
+                                win32_caret,
+                                &mut reply.context,
+                            );
+                        }
                     }
                     let observed = geometry(&target, before, &mut reply.context);
                     let unknown = reply.failure.as_ref().is_some_and(|failure| {
@@ -1229,12 +1463,14 @@ fn run(
             continue;
         }
         if refresh {
-            // In multi-threaded apps like Windows 11 Notepad, switching tabs or
-            // moving between chrome and RichEditD2DPT shifts focus to another UI
-            // thread inside the same top-level window. Cleanly rebind to it.
+            // In multi-threaded or multi-process apps (Win11 Notepad's
+            // RichEditD2DPT or New Outlook's WebView2 msedgewebview2.exe),
+            // switching focus moves to another UI thread inside the same
+            // top-level window. Cleanly rebind to it.
             if let Ok(snap) = target.snapshot()
-                && crate::bridge::resolve_dispatch_target(target.hwnd(), snap.pid, snap.thread_id).1
-                    != bridge.dispatch_thread()
+                && let (_, _, next_tid) =
+                    crate::bridge::resolve_dispatch_target(target.hwnd(), snap.pid, snap.thread_id)
+                && next_tid != bridge.dispatch_thread()
             {
                 let deadline = Instant::now() + options.deadline;
                 let detach = bridge.detach();
@@ -1251,12 +1487,16 @@ fn run(
                     .is_ok_and(|r| r.accepted && r.context.composition.is_none())
                     || shared.observe_release(wait);
                 if !released {
+                    drop(profile_guard);
                     return cleanup_result(&shared, detach, false);
                 }
                 if shared.revoked.load(Ordering::Acquire) {
+                    drop(profile_guard);
                     return Cleanup::Complete;
                 }
                 shared.released.reset();
+                drop(profile_guard);
+                profile_guard = TransientProfileGuard::acquire_for_thread(next_tid);
                 let switch_dispatched = AtomicBool::new(false);
                 match Bridge::attach(
                     target.clone(),
@@ -1269,9 +1509,22 @@ fn run(
                 ) {
                     Ok((next_bridge, next_reply)) if next_reply.accepted => {
                         bridge = next_bridge;
+                        if next_reply.context.epoch != 0 {
+                            last_epoch = next_reply.context.epoch;
+                        }
                     }
                     Ok((next_bridge, next_reply)) => {
-                        bridge = next_bridge;
+                        let can_fallback = next_reply.failure.as_ref().is_none_or(|failure| {
+                            matches!(
+                                failure.kind,
+                                FailureKind::Unavailable | FailureKind::Native { .. }
+                            )
+                        });
+                        drop(next_bridge);
+                        drop(profile_guard);
+                        if can_fallback {
+                            return run_unicode_with_uia(shared, target, uia);
+                        }
                         let failure = next_reply.failure.unwrap_or_else(|| {
                             Failure::new(FailureKind::Unavailable, "rebind attach rejected")
                         });
@@ -1280,27 +1533,20 @@ fn run(
                             failure,
                         });
                         shared.revoke();
-                        break;
+                        return Cleanup::Complete;
                     }
                     Err(error) => {
-                        let detail = format!("text rebind attach: {error:#}");
                         let uncertain = switch_dispatched.load(Ordering::Acquire);
+                        drop(profile_guard);
+                        if !uncertain {
+                            return run_unicode_with_uia(shared, target, uia);
+                        }
+                        let detail = format!("text rebind attach: {error:#}");
                         shared.emit(Event::Failed {
-                            failure: Failure::new(
-                                if uncertain {
-                                    FailureKind::OutcomeUnknown
-                                } else {
-                                    FailureKind::Unavailable
-                                },
-                                detail.clone(),
-                            ),
+                            failure: Failure::new(FailureKind::OutcomeUnknown, detail.clone()),
                             detail,
                         });
-                        return if uncertain {
-                            Cleanup::Pending
-                        } else {
-                            Cleanup::Complete
-                        };
+                        return Cleanup::Pending;
                     }
                 }
             }
@@ -1308,11 +1554,32 @@ fn run(
             let current_pid = before.as_ref().map_or(target_pid, |snap| snap.pid);
             match bridge.invoke(Operation::Snapshot) {
                 Ok(mut reply) => {
+                    last_tsf_supported = reply.context.supported;
+                    last_tsf_can_insert = reply.context.can_insert;
+                    if reply.context.epoch != 0 {
+                        last_epoch = reply.context.epoch;
+                    }
                     if current_pid != 0 {
-                        let focus_hwnd =
-                            crate::bridge::focused_dispatch_target(target.hwnd(), current_pid)
-                                .map(|(hwnd, _)| hwnd);
-                        uia.augment_context(current_pid, focus_hwnd, &mut reply.context);
+                        let (focus_hwnd, win32_caret, win32_password) =
+                            win32_focus_and_caret(target.hwnd());
+                        if win32_password {
+                            reply.context.sensitive = true;
+                            reply.context.can_insert = false;
+                            reply.context.supported = false;
+                            reply.context.caret = None;
+                            reply.context.detail = "protected input".into();
+                        } else {
+                            let focus = crate::bridge::focused_dispatch_target(target.hwnd())
+                                .map(|(hwnd, _, _)| hwnd)
+                                .or(focus_hwnd);
+                            uia.augment_context(
+                                target.hwnd(),
+                                current_pid,
+                                focus,
+                                win32_caret,
+                                &mut reply.context,
+                            );
+                        }
                     }
                     let observed = geometry(&target, before, &mut reply.context);
                     if !emit_observation(&shared, reply, observed) {
@@ -1392,7 +1659,9 @@ fn run(
     } else {
         0
     };
-    cleanup_result(&shared, result, shared.observe_release(wait))
+    let released = shared.observe_release(wait);
+    drop(profile_guard);
+    cleanup_result(&shared, result, released)
 }
 fn emit_observation(shared: &Shared, reply: Reply, geometry: Option<WindowSnapshot>) -> bool {
     if !reply.accepted {

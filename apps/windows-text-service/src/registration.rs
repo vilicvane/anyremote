@@ -11,10 +11,11 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
+        Globalization::GetUserDefaultUILanguage,
         System::{Com::*, Registry::*},
-        UI::TextServices::*,
+        UI::{Input::KeyboardAndMouse::HKL, TextServices::*},
     },
-    core::{GUID, PCWSTR, w},
+    core::{GUID, Interface, PCWSTR, w},
 };
 
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
@@ -364,9 +365,16 @@ fn cleanup(
     }
     match profiles() {
         Ok(api) => {
+            let mgr = api.cast::<ITfInputProcessorProfileMgr>().ok();
             for language in registered_languages {
                 // SAFETY: the exact class, recorded language and profile are supplied.
-                let result = unsafe { api.RemoveLanguageProfile(&CLSID, *language, &PROFILE) };
+                let result = if let Some(mgr) = &mgr {
+                    unsafe { mgr.UnregisterProfile(&CLSID, *language, &PROFILE, 0) }.or_else(
+                        |_| unsafe { api.RemoveLanguageProfile(&CLSID, *language, &PROFILE) },
+                    )
+                } else {
+                    unsafe { api.RemoveLanguageProfile(&CLSID, *language, &PROFILE) }
+                };
                 if let Err(error) = result {
                     failures.push(format!("remove profile {language:#06x}: {error}"));
                 }
@@ -422,8 +430,15 @@ fn install(dll: PathBuf, record_path: PathBuf) -> Result<()> {
     }
     let _apartment = Apartment::new()?;
     let api = profiles()?;
+    // Register ONLY for the machine/user's actually installed TSF languages.
+    // Never inject unrelated languages (e.g. zh-TW/ja-JP/ko-KR) into the user's
+    // taskbar input switcher.
     let mut languages = languages(&api)?;
-    languages.extend([0x0409, 0x0804, 0x0404, 0x0411, 0x0412]);
+    if languages.is_empty() {
+        // SAFETY: read-only user UI language lookup.
+        let fallback = unsafe { GetUserDefaultUILanguage() };
+        languages.insert(if fallback != 0 { fallback } else { 0x0409 });
+    }
     // SAFETY: CoCreateGuid writes no shared application state.
     let installation = unsafe { CoCreateGuid()? };
     let record = Record {
@@ -459,16 +474,27 @@ fn install(dll: PathBuf, record_path: PathBuf) -> Result<()> {
         unsafe {
             api.Register(&CLSID)?;
         }
+        let mgr: ITfInputProcessorProfileMgr = api.cast()?;
+        let desc = wide("AnyRemote remote text");
+        let icon = wide(dll);
         for language in &record.languages {
-            // SAFETY: slices are valid for this call and identities belong to the record.
+            // SAFETY: NUL-terminated UTF-16 slices belong to this call; hidden from
+            // Windows Settings UI and disabled by default so the local Win+Space
+            // switcher stays uncluttered while idle. The Host transiently enables
+            // only the target thread's active language during an active remote text
+            // lease and restores it to disabled immediately on release.
             unsafe {
-                api.AddLanguageProfile(
+                mgr.RegisterProfile(
                     &CLSID,
                     *language,
                     &PROFILE,
-                    &"AnyRemote remote text".encode_utf16().collect::<Vec<_>>(),
-                    &dll.encode_utf16().collect::<Vec<_>>(),
+                    &desc,
+                    &icon,
                     0,
+                    HKL::default(),
+                    0,
+                    false,
+                    TF_RP_HIDDENINSETTINGUI,
                 )?;
             }
             added.push(*language);

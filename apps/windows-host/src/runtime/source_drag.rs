@@ -263,14 +263,99 @@ fn caption_translation_agrees(
         && (axis_moved(req_dx, act_dx) || axis_moved(req_dy, act_dy))
 }
 
+/// Returns true if another genuine visible, enabled, non-minimized, unowned
+/// top-level window exists on `thread_id` (for example, a second browser window
+/// that could accept a single-tab merge). Custom-titlebar single-window apps
+/// (such as Qt/Electron/Skia windows) have no sibling merge target and can hand
+/// off smoothly to local `WM_NCLBUTTONDOWN(HTCAPTION)` for OS snap & maximize.
+fn has_same_thread_sibling_window(root: HWND, thread_id: u32) -> bool {
+    use windows::Win32::{
+        Foundation::{LPARAM, RECT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        UI::{
+            Input::KeyboardAndMouse::IsWindowEnabled,
+            WindowsAndMessaging::{
+                EnumThreadWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect,
+                IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+            },
+        },
+    };
+    if thread_id == 0 {
+        return false;
+    }
+    struct Probe {
+        root: HWND,
+        found: bool,
+    }
+    unsafe extern "system" fn inspect(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: lparam points to Probe live for the EnumThreadWindows call.
+        let probe = unsafe { &mut *(lparam.0 as *mut Probe) };
+        if hwnd == probe.root {
+            return windows::core::BOOL(1);
+        }
+        // SAFETY: read-only visibility, style, cloaking, and bounds checks.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || !IsWindowEnabled(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+            {
+                return windows::core::BOOL(1);
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null()) {
+                return windows::core::BOOL(1);
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return windows::core::BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return windows::core::BOOL(1);
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err()
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
+                return windows::core::BOOL(1);
+            }
+        }
+        probe.found = true;
+        windows::core::BOOL(0)
+    }
+    let mut probe = Probe { root, found: false };
+    // SAFETY: EnumThreadWindows reads top-level HWNDs for `thread_id`.
+    let _ = unsafe { EnumThreadWindows(thread_id, Some(inspect), LPARAM(&raw mut probe as isize)) };
+    probe.found
+}
+
 impl Press {
-    /// Called only while input still owns this press and the same root is in
-    /// its native move loop. A child caption can also belong to a tab or pane.
-    fn caption_feedback(&self, current: &WindowSnapshot, capture: HWND) -> bool {
-        self.caption_origin
-            && capture == self.original.hwnd
+    /// Called only while input still owns this press and the same root is
+    /// translating in lockstep with the pointer. A child caption can belong to
+    /// a tab or pane, so client-area origins only qualify when allowed (e.g.
+    /// no same-thread sibling window exists to receive a tab merge).
+    fn caption_feedback(
+        &self,
+        current: &WindowSnapshot,
+        capture: HWND,
+        allow_client_caption: bool,
+    ) -> bool {
+        let capture_belongs = capture == self.original.hwnd
+            // SAFETY: value-only Win32 parent/child relationship query.
+            || (!capture.0.is_null() && unsafe { IsChild(self.original.hwnd, capture).as_bool() });
+        (self.caption_origin || allow_client_caption)
+            && capture_belongs
             && resize::same_frame(&self.original, current)
-            && self.original.layout_matches(current)
+            && (self.original.layout_matches(current)
+                || resize::is_dpi_rounded_translation(self.original.window, current.window))
             && current.window != self.original.window
             && current.position_revision > self.original.position_revision
             && self.delivery.last_submitted_point().is_some_and(|point| {
@@ -432,13 +517,16 @@ impl Press {
         }
         match thread_drag_owner_retry(&view.input, &self.original, current) {
             Ok(Some(ThreadDragOwner::SourceMove { native_loop })) => {
-                // Only hand off to local WM_NCLBUTTONDOWN(HTCAPTION) when the
-                // press originated on a titlebar (HTCAPTION) inside GUI_INMOVESIZE
-                // or when an Electron/custom titlebar entered GUI_INMOVESIZE
-                // without a tab-drag controller (caption_origin == true).
-                // For HTCLIENT single-tab drags (caption_origin == false), stay
-                // in remote SourceMove so WM_CANCELMODE never triggers RevertDrag.
-                Some(self.caption_origin && native_loop)
+                // Hand off to local WM_NCLBUTTONDOWN(HTCAPTION) when either:
+                // - the press originated on a titlebar (HTCAPTION) inside GUI_INMOVESIZE, or
+                // - no same-thread sibling window exists to receive a tab merge (e.g. custom
+                //   Qt/Electron/Skia titlebars whose root/child returned HTCLIENT).
+                // For HTCLIENT multi-window single-tab drags, stay in remote SourceMove so
+                // dragging into a sibling window's tab strip still merges cleanly.
+                Some(
+                    (self.caption_origin && native_loop)
+                        || !has_same_thread_sibling_window(current.hwnd, current.thread_id),
+                )
             }
             _ => None,
         }
@@ -766,7 +854,15 @@ impl Runtime {
                 if motion != Motion::Translating {
                     return None;
                 }
-                native_loop && press.caption_feedback(&current, capture) && lbutton_down
+                let no_sibling = !has_same_thread_sibling_window(current.hwnd, current.thread_id);
+                let moved_enough = (current.window.left - press.original.window.left)
+                    .abs()
+                    .max((current.window.top - press.original.window.top).abs())
+                    >= 6;
+                let allow_client_caption = no_sibling && (native_loop || moved_enough);
+                (native_loop || allow_client_caption)
+                    && press.caption_feedback(&current, capture, allow_client_caption)
+                    && lbutton_down
             } else if let Some(handoff_caption) = press.maximized_source_move(view, &current) {
                 handoff_caption && lbutton_down
             } else {

@@ -205,8 +205,21 @@ fn cancel(hwnd: HWND) {
 /// Reapply it so the input method updates an already visible candidate popup.
 pub(crate) fn reposition(hwnd: HWND) {
     let _scope = viewer::enter_window(hwnd);
-    if let Some(placement) = read_local(|s| s.placement) {
-        set_position(hwnd, Some(placement.caret), 0xf);
+    let caret = read_local(|s| {
+        s.editor
+            .is_some()
+            .then(|| {
+                s.placement.map(|p| p.caret).or_else(|| {
+                    viewer::surface_context()
+                        .last_click
+                        .get()
+                        .map(|[x, y]| [x, y, x + 2, y + 20])
+                })
+            })
+            .flatten()
+    });
+    if let Some(caret) = caret {
+        set_position(hwnd, Some(caret), 0xf);
     }
 }
 
@@ -275,7 +288,17 @@ fn update_document(
         write_local(|s| s.editor = editor);
     }
     if place {
-        set_position(hwnd, effective_placement.map(|p| p.caret), 0xf);
+        let fallback_caret = editor.and_then(|_| {
+            viewer::surface_context()
+                .last_click
+                .get()
+                .map(|[x, y]| [x, y, x + 2, y + 20])
+        });
+        set_position(
+            hwnd,
+            effective_placement.map(|p| p.caret).or(fallback_caret),
+            0xf,
+        );
     }
     if let Some(scopes) = scopes {
         input_scopes::apply(hwnd, &scopes);

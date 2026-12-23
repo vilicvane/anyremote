@@ -615,7 +615,66 @@ impl NativePress {
     }
 }
 
+/// Returns true when a translating remote window should hand off to local
+/// `WM_NCLBUTTONDOWN(HTCAPTION)` so OS Snap / Snap Layouts / top-edge maximize /
+/// FancyZones can take over even when a same-thread sibling window exists.
+fn at_snap_edge(
+    bounds: RECT,
+    point: [i32; 2],
+    shift_down: bool,
+    other_viewer_at_top: bool,
+) -> bool {
+    if shift_down {
+        return true;
+    }
+    let [x, y] = point;
+    let at_left_or_right = x <= bounds.left + 12 || x >= bounds.right - 13;
+    let at_top = y <= bounds.top + 8 && !other_viewer_at_top;
+    at_left_or_right || at_top
+}
+
 impl Viewer {
+    /// When a remote window stays in remote `SourceMove` (for example, because
+    /// another top-level window exists on the same remote UI thread), hand off
+    /// to local `WM_NCLBUTTONDOWN(HTCAPTION)` once the user drags into a
+    /// client monitor snap edge or holds `Shift` for zone snapping.
+    pub fn should_handoff_snap_edge(&self, drag: &SourceDrag) -> bool {
+        if !drag.moving_window()
+            || drag.projects_caption()
+            || drag.was_maximized()
+            || !self.handles_hit(anyremote_session::WindowHit::Caption)
+        {
+            return false;
+        }
+        let mut cursor = POINT::default();
+        // SAFETY: read-only cursor, monitor, and modifier state queries on the viewer STA.
+        unsafe {
+            if GetCursorPos(&mut cursor).is_err() {
+                return false;
+            }
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
+            let Ok(info) = monitor_details(monitor) else {
+                return false;
+            };
+            let shift_down = GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0;
+            let other_viewer_at_top = cursor.y <= info.rcMonitor.top + 8 && {
+                let hit = WindowFromPoint(cursor);
+                let root = if hit.0.is_null() {
+                    HWND::default()
+                } else {
+                    GetAncestor(hit, GA_ROOT)
+                };
+                !root.0.is_null() && root != self.hwnd && state::registered(root).is_some()
+            };
+            at_snap_edge(
+                info.rcMonitor,
+                [cursor.x, cursor.y],
+                shift_down,
+                other_viewer_at_top,
+            )
+        }
+    }
+
     /// Capture the intent at the physical UP; the caller waits for the source
     /// to release its native move loop before changing the viewer's show state.
     pub fn caption_snap_monitor(&self, point: [i32; 2]) -> Option<HMONITOR> {
@@ -2114,5 +2173,22 @@ mod tests {
         assert_eq!(bounds[0], d.local[0] + 24);
         assert_eq!(bounds[1], d.local[1] + 6);
         assert_eq!(size(bounds).unwrap(), initial_size);
+    }
+
+    #[test]
+    fn snap_edge_handoff_triggers_on_sides_shift_and_empty_top_only() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 2880,
+            bottom: 1920,
+        };
+        assert!(!at_snap_edge(monitor, [1440, 400], false, false));
+        assert!(at_snap_edge(monitor, [1440, 400], true, true));
+        assert!(at_snap_edge(monitor, [8, 400], false, false));
+        assert!(at_snap_edge(monitor, [2870, 400], false, false));
+        assert!(at_snap_edge(monitor, [1440, 4], false, false));
+        // Maximized sibling mapped viewer covering top edge keeps tab merge intact.
+        assert!(!at_snap_edge(monitor, [1440, 4], false, true));
     }
 }
