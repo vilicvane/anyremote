@@ -580,3 +580,68 @@ fn png_thumbnail_artwork_passes_through_without_reencoding() {
         .is_err()
     );
 }
+
+#[test]
+fn restricted_session_status_reports_transient_disconnect_or_lock_without_local_return() {
+    use anyremote_session::{
+        CleanupResult, WindowsSessionInfo, WindowsSessionReason, WindowsSessionState,
+    };
+    let config = RemoteConfig::profile(
+        "work".into(),
+        "Work".into(),
+        ([127, 0, 0, 1], 4713).into(),
+        "test.json".into(),
+    );
+    let project = |state, reason| {
+        let mut src = source();
+        src.remote_allowed = false;
+        src.windows_session = Some(WindowsSessionInfo {
+            windows_session_id: 1,
+            session_identity: "test".into(),
+            generation: 1,
+            revision: 2,
+            state,
+            reason,
+            cleanup: CleanupResult::Complete,
+        });
+        config.project(Attempt(1), &src).backends[0]
+            .description
+            .clone()
+    };
+
+    assert_eq!(
+        project(
+            WindowsSessionState::Returning,
+            Some(WindowsSessionReason::Locked)
+        ),
+        "远端 Windows 会话已锁定。"
+    );
+    assert_eq!(
+        project(
+            WindowsSessionState::Returning,
+            Some(WindowsSessionReason::Disconnected)
+        ),
+        "远端 Windows 会话已结束或断开。"
+    );
+    assert_eq!(
+        project(
+            WindowsSessionState::Returning,
+            Some(WindowsSessionReason::Unavailable)
+        ),
+        "等待 Windows 会话允许远程访问。"
+    );
+    assert_eq!(
+        project(
+            WindowsSessionState::Returning,
+            Some(WindowsSessionReason::ExplicitReturn)
+        ),
+        "正在将控制权交还给远端电脑。"
+    );
+    assert_eq!(
+        project(
+            WindowsSessionState::LocalOnly,
+            Some(WindowsSessionReason::LocalTakeover)
+        ),
+        "远端电脑正在本地使用此会话。"
+    );
+}

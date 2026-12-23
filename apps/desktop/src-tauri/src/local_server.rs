@@ -12,17 +12,24 @@ use std::{
     fs,
     io::Write,
     net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tempfile::NamedTempFile;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HLOCAL, LocalFree,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Security::{
             Authorization::ConvertSidToStringSidW,
             Cryptography::{
@@ -48,7 +55,8 @@ use windows::{
             },
             Threading::{
                 CREATE_NO_WINDOW, CreateEventW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-                OpenProcessToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+                OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+                WaitForSingleObject,
             },
         },
         UI::{
@@ -269,9 +277,36 @@ fn default_true() -> bool {
     true
 }
 
+/// Brief settle window after a healthy DirectDesktop host exits cleanly
+/// (e.g., to establish a new authority/display epoch after RDP or unlock),
+/// letting the previous process finish releasing its UDP listen socket.
+const DIRECT_CLEAN_RESTART_DELAY: Duration = Duration::from_millis(200);
+/// Minimum healthy uptime required before an exit is treated as a clean session
+/// handover rather than a rapid startup failure.
+const DIRECT_HEALTHY_UPTIME: Duration = Duration::from_secs(2);
+/// Bounded recovery backoff when a DirectDesktop child exits rapidly or with an
+/// error (for example, when launched while the Windows session is locked).
+const DIRECT_ERROR_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
+
 struct DirectChildState {
     child: Child,
     config: ServerConfig,
+    launched_at: Instant,
+}
+
+fn direct_restart_delay(
+    status: ExitStatus,
+    ran_for: Duration,
+    rapid_restarts: &mut u32,
+) -> Duration {
+    if status.success() && ran_for >= DIRECT_HEALTHY_UPTIME {
+        *rapid_restarts = 0;
+        DIRECT_CLEAN_RESTART_DELAY
+    } else {
+        let idx = (*rapid_restarts as usize).min(DIRECT_ERROR_BACKOFF_MS.len() - 1);
+        *rapid_restarts = rapid_restarts.saturating_add(1);
+        Duration::from_millis(DIRECT_ERROR_BACKOFF_MS[idx])
+    }
 }
 
 struct CachedPairing {
@@ -281,6 +316,7 @@ struct CachedPairing {
 
 struct StateWatcher {
     stop_event: isize,
+    wake_event: isize,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -301,6 +337,13 @@ impl Drop for StateWatcher {
                 let _ = CloseHandle(HANDLE(self.stop_event as *mut core::ffi::c_void));
             }
             self.stop_event = 0;
+        }
+        if self.wake_event != 0 {
+            // SAFETY: close owned wake event handle once thread has exited.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.wake_event as *mut core::ffi::c_void));
+            }
+            self.wake_event = 0;
         }
     }
 }
@@ -868,31 +911,104 @@ impl LocalServer {
 
     pub(crate) fn initialize(&self, app: &AppHandle) {
         let _ = fs::create_dir_all(&self.user_root);
-        self.start_state_watcher(app.clone());
         let (_, service_running) = query_windows_service();
-        if service_running {
-            return;
+        if !service_running {
+            let config = self.load_config();
+            if config.enabled
+                && config.mode == ServerMode::DirectDesktop
+                && let Err(error) = self.ensure_user_direct_host(&config)
+            {
+                diagnostic!("Cannot start local direct host on startup: {error}");
+            }
         }
-        let config = self.load_config();
-        if config.enabled
-            && config.mode == ServerMode::DirectDesktop
-            && let Err(error) = self.ensure_user_direct_host(&config)
+        self.start_state_watcher(app.clone());
+    }
+
+    fn notify_watcher(&self) {
+        let guard = self.watcher.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(watcher) = guard.as_ref()
+            && watcher.wake_event != 0
         {
-            diagnostic!("Cannot start local direct host on startup: {error}");
+            // SAFETY: signal owned auto-reset event while holding watcher lock so
+            // the handle cannot be closed concurrently.
+            unsafe {
+                let _ = SetEvent(HANDLE(watcher.wake_event as *mut core::ffi::c_void));
+            }
         }
     }
 
+    fn duplicate_direct_child_handle(&self) -> Option<OwnedHandle> {
+        let guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
+        let state = guard.as_ref()?;
+        let mut duplicated = HANDLE::default();
+        // SAFETY: duplicate the live child process handle with wait-only rights
+        // so the supervisor thread can wait on it without holding `direct_child`.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                HANDLE(state.child.as_raw_handle()),
+                GetCurrentProcess(),
+                &mut duplicated,
+                SYNCHRONIZATION_SYNCHRONIZE.0,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+            .ok()?;
+            Some(OwnedHandle::from_raw_handle(duplicated.0))
+        }
+    }
+
+    fn take_exited_direct_child(&self) -> Option<(ExitStatus, Instant)> {
+        let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
+        let status = guard
+            .as_mut()
+            .and_then(|state| state.child.try_wait().ok().flatten())?;
+        let exited = guard.take()?;
+        Some((status, exited.launched_at))
+    }
+
+    fn should_supervise_direct_child(&self) -> bool {
+        let (_, service_running) = query_windows_service();
+        if service_running {
+            return false;
+        }
+        let config = self.load_config();
+        config.enabled && config.mode == ServerMode::DirectDesktop
+    }
+
+    fn reconcile_direct_child_if_needed(&self) -> Result<bool, String> {
+        let _guard = self.op_lock.lock().map_err(|_| "被控配置正在更新中。")?;
+        let (_, service_running) = query_windows_service();
+        if service_running {
+            return Ok(false);
+        }
+        let config = self.load_config();
+        if !config.enabled || config.mode != ServerMode::DirectDesktop {
+            return Ok(false);
+        }
+        self.ensure_user_direct_host(&config)?;
+        Ok(true)
+    }
+
     fn start_state_watcher(&self, app: AppHandle) {
-        // SAFETY: create anonymous manual-reset event handle owned by StateWatcher.
+        // SAFETY: create anonymous manual-reset stop event owned by StateWatcher.
         let Ok(stop_handle) = (unsafe { CreateEventW(None, true, false, None) }) else {
             return;
         };
+        // SAFETY: create anonymous auto-reset wake event owned by StateWatcher.
+        let Ok(wake_handle) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            // SAFETY: close stop_handle on partial initialization failure.
+            unsafe {
+                let _ = CloseHandle(stop_handle);
+            }
+            return;
+        };
         let stop_raw = stop_handle.0 as isize;
+        let wake_raw = wake_handle.0 as isize;
         let user_dir = self.user_root.clone();
         let svc_dir = Path::new(SERVICE_ROOT).join("state");
         let thread = std::thread::spawn(move || {
             let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
-            let mut handles = vec![HANDLE(stop_raw as *mut core::ffi::c_void)];
             let mut watches = Vec::new();
             for dir in [user_dir, svc_dir] {
                 if dir.is_dir() {
@@ -903,29 +1019,113 @@ impl LocalServer {
                     if let Ok(h) = notified
                         && !h.is_invalid()
                     {
-                        handles.push(h);
                         watches.push(h);
                     }
                 }
             }
-            if watches.is_empty() {
-                return;
-            }
+            let mut next_restart_at: Option<Instant> = None;
+            let mut rapid_restarts: u32 = 0;
             loop {
-                // SAFETY: block on stop event + directory notification handles with zero polling timers.
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                let mut child_handle = app
+                    .try_state::<LocalServer>()
+                    .and_then(|server| server.duplicate_direct_child_handle());
+                if child_handle.is_none()
+                    && next_restart_at.is_some_and(|at| Instant::now() >= at)
+                {
+                    if let Some(server) = app.try_state::<LocalServer>() {
+                        match server.reconcile_direct_child_if_needed() {
+                            Ok(true) => {
+                                next_restart_at = None;
+                                let _ = app.emit("local-server-changed", ());
+                                child_handle = server.duplicate_direct_child_handle();
+                            }
+                            Ok(false) => {
+                                next_restart_at = None;
+                                rapid_restarts = 0;
+                            }
+                            Err(error) => {
+                                diagnostic!("Cannot restart local direct host: {error}");
+                                let idx = (rapid_restarts as usize)
+                                    .min(DIRECT_ERROR_BACKOFF_MS.len() - 1);
+                                rapid_restarts = rapid_restarts.saturating_add(1);
+                                next_restart_at = Some(
+                                    Instant::now()
+                                        + Duration::from_millis(DIRECT_ERROR_BACKOFF_MS[idx]),
+                                );
+                            }
+                        }
+                    } else {
+                        next_restart_at = None;
+                    }
+                }
+                let mut handles = Vec::with_capacity(2 + watches.len() + usize::from(child_handle.is_some()));
+                handles.push(HANDLE(stop_raw as *mut core::ffi::c_void));
+                handles.push(HANDLE(wake_raw as *mut core::ffi::c_void));
+                handles.extend(watches.iter().copied());
+                let child_idx = child_handle.as_ref().map(|owned| {
+                    let idx = handles.len();
+                    handles.push(HANDLE(owned.as_raw_handle()));
+                    idx
+                });
+                let timeout_ms = if child_handle.is_none()
+                    && let Some(at) = next_restart_at
+                {
+                    at.saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(50, 15_000) as u32
+                } else {
+                    INFINITE
+                };
+                // SAFETY: block on owned stop/wake events, directory notifications,
+                // and duplicated child process handle with zero idle polling timers.
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
                 if wait == WAIT_OBJECT_0 {
                     break;
                 }
+                if wait == WAIT_TIMEOUT {
+                    continue;
+                }
                 let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-                if idx == 0 || idx >= handles.len() {
-                    break;
+                if idx == 1 {
+                    next_restart_at = None;
+                    rapid_restarts = 0;
+                    continue;
                 }
-                let _ = app.emit("local-server-changed", ());
-                // SAFETY: re-arm notification handle before next wait iteration.
-                if unsafe { FindNextChangeNotification(handles[idx]) }.is_err() {
-                    break;
+                if child_idx == Some(idx) {
+                    if let Some(server) = app.try_state::<LocalServer>()
+                        && let Some((status, launched_at)) = server.take_exited_direct_child()
+                    {
+                        let _ = app.emit("local-server-changed", ());
+                        if server.should_supervise_direct_child() {
+                            let delay = direct_restart_delay(
+                                status,
+                                launched_at.elapsed(),
+                                &mut rapid_restarts,
+                            );
+                            diagnostic!(
+                                "Local direct host exited ({status}); scheduling respawn in {}ms",
+                                delay.as_millis()
+                            );
+                            next_restart_at = Some(Instant::now() + delay);
+                        } else {
+                            next_restart_at = None;
+                            rapid_restarts = 0;
+                        }
+                    }
+                    continue;
                 }
+                let watch_idx = idx.saturating_sub(2);
+                if idx >= 2 && watch_idx < watches.len() {
+                    let _ = app.emit("local-server-changed", ());
+                    // SAFETY: re-arm notification handle before next wait iteration.
+                    if unsafe { FindNextChangeNotification(watches[watch_idx]) }.is_err() {
+                        let dead = watches.remove(watch_idx);
+                        // SAFETY: close failed directory notification handle.
+                        let _ = unsafe { FindCloseChangeNotification(dead) };
+                    }
+                    continue;
+                }
+                break;
             }
             for h in watches {
                 // SAFETY: close owned directory notification handle on thread exit.
@@ -934,25 +1134,33 @@ impl LocalServer {
         });
         *self.watcher.lock().unwrap_or_else(|p| p.into_inner()) = Some(StateWatcher {
             stop_event: stop_raw,
+            wake_event: wake_raw,
             thread: Some(thread),
         });
     }
 
     fn stop_direct_child(&self) {
-        let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(mut state) = guard.take() {
-            let (_, state_dir) = self.active_paths();
-            let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
-            for _ in 0..20 {
-                if state.child.try_wait().ok().flatten().is_some() {
-                    break;
+        let mut stopped = false;
+        {
+            let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mut state) = guard.take() {
+                stopped = true;
+                let (_, state_dir) = self.active_paths();
+                let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
+                for _ in 0..20 {
+                    if state.child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                let _ = state.child.kill();
+                let _ = state.child.wait();
+                let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
+                let _ = fs::remove_file(state_dir.join(HOST_STATUS_FILE));
             }
-            let _ = state.child.kill();
-            let _ = state.child.wait();
-            let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
-            let _ = fs::remove_file(state_dir.join(HOST_STATUS_FILE));
+        }
+        if stopped {
+            self.notify_watcher();
         }
     }
 
@@ -1091,6 +1299,7 @@ impl LocalServer {
         *guard = Some(DirectChildState {
             child,
             config: config.clone(),
+            launched_at: Instant::now(),
         });
         Ok(())
     }
@@ -1369,6 +1578,7 @@ impl LocalServer {
             self.stop_direct_child();
         } else if next.mode == ServerMode::DirectDesktop {
             self.ensure_user_direct_host(&next)?;
+            self.notify_watcher();
         } else {
             self.stop_direct_child();
         }
@@ -1699,5 +1909,31 @@ mod tests {
             .filter(|e| e.path().is_dir())
             .count();
         assert_eq!(remaining, 10);
+    }
+
+    #[test]
+    fn direct_restart_delay_distinguishes_clean_handover_from_rapid_failures() {
+        use std::os::windows::process::ExitStatusExt;
+        let ok = ExitStatus::from_raw(0);
+        let fail = ExitStatus::from_raw(1);
+        // Clean recovery exit after healthy uptime uses brief settle and resets backoff.
+        let mut rapid = 3;
+        assert_eq!(
+            direct_restart_delay(ok, Duration::from_secs(10), &mut rapid),
+            DIRECT_CLEAN_RESTART_DELAY
+        );
+        assert_eq!(rapid, 0);
+
+        // Rapid exit (even code 0) or failure exit applies bounded exponential backoff.
+        for expected_ms in DIRECT_ERROR_BACKOFF_MS {
+            assert_eq!(
+                direct_restart_delay(fail, Duration::from_secs(10), &mut rapid),
+                Duration::from_millis(expected_ms)
+            );
+        }
+        assert_eq!(
+            direct_restart_delay(ok, Duration::from_millis(500), &mut rapid),
+            Duration::from_millis(*DIRECT_ERROR_BACKOFF_MS.last().unwrap())
+        );
     }
 }

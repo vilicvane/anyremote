@@ -494,7 +494,12 @@ pub(crate) fn run(
             runtime.observe_authority()?;
             runtime.observe_input_desktop(false)?;
             runtime.poll_broker();
-            if runtime.authority.stopping() {
+            if runtime.authority.stopping() || runtime.authority.should_restart_direct_session() {
+                if runtime.authority.should_restart_direct_session() {
+                    crate::diagnostic!(
+                        "DirectDesktop Windows session is active and unlocked again; exiting cleanly for fresh host run"
+                    );
+                }
                 break;
             }
             let mut stop = false;
@@ -555,6 +560,12 @@ pub(crate) fn run(
                 runtime.tick_idle_console_twins();
             }
             runtime.confirm_session_cleanup()?;
+            if runtime.authority.should_restart_direct_session() {
+                crate::diagnostic!(
+                    "DirectDesktop Windows session is active and unlocked again; exiting cleanly for fresh host run"
+                );
+                break;
+            }
             runtime.advance_window_attaches();
             runtime.advance_view_selection();
             runtime.complete_activation();

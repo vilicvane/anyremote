@@ -71,8 +71,9 @@ fn main() {
                         config_dir.clone(),
                     )));
                     let local_server = local_server::LocalServer::new(config_dir.clone());
-                    local_server.initialize(app.handle());
                     app.manage(local_server);
+                    app.state::<local_server::LocalServer>()
+                        .initialize(app.handle());
                     let profiles = profile_commands::Profiles::new(config_dir);
                     profiles.initialize(app.handle());
                     app.manage(profiles);

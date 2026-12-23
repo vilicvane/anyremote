@@ -19,6 +19,8 @@ fn granted() -> Authority {
         },
         console: false,
         cleaned: false,
+        session_active_unlocked: false,
+        observer_failed: false,
         admitted_connect_time_100ns: None,
         display_grant: None,
         placement_grant: None,
@@ -243,4 +245,138 @@ fn activity_notification_preserves_native_access_denied() {
         windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
     );
     assert_eq!(wait_event(&activity), WAIT_TIMEOUT);
+}
+
+fn snapshot(
+    state: ConnectionState,
+    lock: LockState,
+    console_session_id: Option<u32>,
+    connect_time_100ns: i64,
+) -> anyremote_windows_session::SessionSnapshot {
+    anyremote_windows_session::SessionSnapshot {
+        session_id: 2,
+        state,
+        lock,
+        console_session_id,
+        logon_time_100ns: 100,
+        connect_time_100ns,
+        disconnect_time_100ns: 0,
+        protocol: if console_session_id == Some(2) { 0 } else { 2 },
+    }
+}
+
+#[test]
+fn direct_desktop_requests_clean_restart_after_rdp_or_lock_recovers_active_unlocked() {
+    use anyremote_windows_session::SessionCauses;
+
+    // Case 1: Console -> RDP transition (coalesced console_disconnect + remote_connect).
+    let mut authority = granted();
+    authority.console = true;
+    authority.session_active_unlocked = true;
+    authority.placement_grant = Some(PlacementGrant {
+        session: SessionIdentity {
+            session_id: 2,
+            user_sid: "S-1-5-21-1".into(),
+            authentication_id: 1,
+            logon_time_100ns: 100,
+        },
+        connect_time_100ns: 200,
+        console: true,
+        retired: false,
+    });
+    let rdp_change = SessionChange {
+        revision: 2,
+        snapshot: snapshot(ConnectionState::Active, LockState::Unlocked, Some(3), 300),
+        causes: SessionCauses {
+            console_disconnect: true,
+            remote_connect: true,
+            console_changed: true,
+            ..Default::default()
+        },
+    };
+    let reason = authority
+        .apply_observation(&rdp_change)
+        .expect("RDP switch must revoke current authority epoch");
+    assert_eq!(reason, Reason::Disconnected);
+    assert!(authority.placement_grant.as_ref().unwrap().retired);
+    assert!(authority.revoke(reason).unwrap());
+    assert!(!authority.allowed());
+    assert!(
+        !authority.should_restart_direct_session(),
+        "must finish terminal cleanup before restarting"
+    );
+    authority.cleanup(CleanupResult::Complete).unwrap();
+    assert!(authority.should_restart_direct_session());
+
+    // Case 2: Lock -> stay locked -> unlock.
+    let mut locked = granted();
+    locked.session_active_unlocked = true;
+    let lock_change = SessionChange {
+        revision: 2,
+        snapshot: snapshot(ConnectionState::Active, LockState::Locked, Some(2), 200),
+        causes: SessionCauses {
+            lock: true,
+            ..Default::default()
+        },
+    };
+    let reason = locked.apply_observation(&lock_change).unwrap();
+    assert_eq!(reason, Reason::Locked);
+    locked.revoke(reason).unwrap();
+    locked.cleanup(CleanupResult::Complete).unwrap();
+    assert!(
+        !locked.should_restart_direct_session(),
+        "must stay alive reporting Locked while session remains locked"
+    );
+    let unlock_change = SessionChange {
+        revision: 3,
+        snapshot: snapshot(ConnectionState::Active, LockState::Unlocked, Some(2), 200),
+        causes: SessionCauses {
+            unlock: true,
+            ..Default::default()
+        },
+    };
+    assert_eq!(locked.apply_observation(&unlock_change), None);
+    assert!(locked.should_restart_direct_session());
+
+    // Case 3: RDP -> Console in shared DirectDesktop vs coordinated ExclusiveVirtual.
+    let back_to_console = SessionChange {
+        revision: 4,
+        snapshot: snapshot(ConnectionState::Active, LockState::Unlocked, Some(2), 400),
+        causes: SessionCauses {
+            remote_disconnect: true,
+            console_connect: true,
+            console_changed: true,
+            local_takeover: true,
+            ..Default::default()
+        },
+    };
+    let mut direct = granted();
+    assert_eq!(
+        direct.apply_observation(&back_to_console),
+        Some(Reason::Disconnected)
+    );
+    direct.revoke(Reason::Disconnected).unwrap();
+    direct.cleanup(CleanupResult::Complete).unwrap();
+    assert!(direct.should_restart_direct_session());
+
+    let (mut exclusive, _control) = coordinated();
+    assert_eq!(
+        exclusive.apply_observation(&back_to_console),
+        Some(Reason::LocalTakeover)
+    );
+    exclusive.revoke(Reason::LocalTakeover).unwrap();
+    exclusive.cleanup(CleanupResult::Complete).unwrap();
+    assert!(
+        !exclusive.should_restart_direct_session(),
+        "coordinated exclusive sessions must never self-restart"
+    );
+
+    // Case 4: ExplicitReturn and Logoff never trigger direct restart.
+    for terminal in [Reason::ExplicitReturn, Reason::Logoff] {
+        let mut auth = granted();
+        auth.session_active_unlocked = true;
+        auth.revoke(terminal).unwrap();
+        auth.cleanup(CleanupResult::Complete).unwrap();
+        assert!(!auth.should_restart_direct_session());
+    }
 }

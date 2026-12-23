@@ -919,7 +919,7 @@ fn stop_exclusive_run(
 }
 
 fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session> {
-    let mut fallback: Option<Session> = None;
+    let mut best: Option<(u8, Session)> = None;
     for snap in anyremote_windows_session::enumerate()? {
         if snap.session_id == 0 {
             continue;
@@ -928,15 +928,24 @@ fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session> {
             && let Ok(live) = session.read()
             && owner_sid.is_none_or(|sid| session.identity().user_sid.eq_ignore_ascii_case(sid))
         {
-            if live.is_console() {
+            let active_unlocked = live.state == anyremote_windows_session::ConnectionState::Active
+                && live.lock == anyremote_windows_session::LockState::Unlocked;
+            let rank = match (active_unlocked, live.is_console()) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+            if rank == 0 {
                 return Ok(session);
             }
-            if fallback.is_none() {
-                fallback = Some(session);
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, session));
             }
         }
     }
-    fallback.context("未找到当前登录的本地用户会话")
+    best.map(|(_, session)| session)
+        .context("未找到当前登录的本地用户会话")
 }
 
 fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {

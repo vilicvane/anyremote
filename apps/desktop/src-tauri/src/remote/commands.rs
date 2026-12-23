@@ -74,11 +74,13 @@ pub(super) fn session_status(source: &EmbeddedDirectory) -> &'static str {
         }
     }
     match source.windows_session.as_ref().map(|s| (s.state, s.reason)) {
-        Some((WindowsSessionState::Returning, _)) => "正在将控制权交还给远端电脑。",
         Some((_, Some(SecureDesktop))) => "远端正在显示受保护的系统界面，映射已暂停。",
         Some((_, Some(Locked))) => "远端 Windows 会话已锁定。",
-        Some((_, Some(LocalTakeover | ExplicitReturn))) => "远端电脑正在本地使用此会话。",
         Some((_, Some(Logoff | Disconnected))) => "远端 Windows 会话已结束或断开。",
+        Some((WindowsSessionState::Returning, Some(LocalTakeover | ExplicitReturn))) => {
+            "正在将控制权交还给远端电脑。"
+        }
+        Some((_, Some(LocalTakeover | ExplicitReturn))) => "远端电脑正在本地使用此会话。",
         _ => "等待 Windows 会话允许远程访问。",
     }
 }

@@ -5,7 +5,7 @@ use anyremote_session::{
     CleanupResult, WindowsSessionInfo, WindowsSessionReason as Reason, WindowsSessionState as State,
 };
 use anyremote_windows_session::{
-    ConnectionState, LockState, Session, SessionIdentity, SessionObserver,
+    ConnectionState, LockState, Session, SessionChange, SessionIdentity, SessionObserver,
 };
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
@@ -146,6 +146,8 @@ pub(crate) struct Authority {
     status: WindowsSessionInfo,
     console: bool,
     cleaned: bool,
+    session_active_unlocked: bool,
+    observer_failed: bool,
     admitted_connect_time_100ns: Option<i64>,
     display_grant: Option<DisplayGrant>,
     placement_grant: Option<PlacementGrant>,
@@ -232,6 +234,8 @@ impl Authority {
             status,
             console: snapshot.is_console(),
             cleaned: false,
+            session_active_unlocked: allowed,
+            observer_failed: false,
             admitted_connect_time_100ns,
         })
     }
@@ -286,6 +290,25 @@ impl Authority {
             .as_ref()
             .is_some_and(|c| unsafe { WaitForSingleObject(c.stop.0, 0) == WAIT_OBJECT_0 })
     }
+    /// Returns true when an unmanaged `DirectDesktop` host has retired and
+    /// completed terminal cleanup after a transient session transition (such as
+    /// RDP connect/disconnect, console switch, or lock/unlock) and WTS now
+    /// confirms the logon session is active and unlocked again.
+    ///
+    /// Exiting cleanly lets the supervising desktop app or Windows service
+    /// launch a fresh host process with a new authority, display/capture epoch,
+    /// and placement grant without ever renewing a revoked `Authority` in place.
+    pub fn should_restart_direct_session(&self) -> bool {
+        self.control.is_none()
+            && !self.allowed()
+            && self.cleaned
+            && !self.observer_failed
+            && self.session_active_unlocked
+            && !matches!(
+                self.status.reason,
+                Some(Reason::ExplicitReturn | Reason::Logoff)
+            )
+    }
     /// Retained coordinator acknowledgement, without the already-revoked handles.
     pub fn stop_handle(&self) -> Option<HANDLE> {
         self.control.as_ref().map(|control| control.stop.0)
@@ -332,6 +355,52 @@ impl Authority {
         }
         Ok(true)
     }
+    fn apply_observation(&mut self, change: &SessionChange) -> Option<Reason> {
+        let mut epoch_changed = false;
+        if let Some(grant) = &mut self.placement_grant
+            && (change.causes.local_takeover
+                || change.causes.logoff
+                || change.causes.lock
+                || change.causes.remote_disconnect
+                || change.causes.console_disconnect
+                || change.causes.remote_connect
+                || display::same_placement_epoch(grant, &change.snapshot).is_ok_and(|same| !same))
+        {
+            grant.retired = true;
+            self.mode_epoch = Arc::new(());
+            epoch_changed = true;
+        }
+        self.console = change.snapshot.is_console();
+        self.session_active_unlocked = change.snapshot.state == ConnectionState::Active
+            && change.snapshot.lock == LockState::Unlocked;
+        if change.causes.local_takeover {
+            // In coordinated exclusive sessions, physical console attachment
+            // means a local user reclaimed the machine. In shared DirectDesktop
+            // mode, moving between RDP and the physical console is a session
+            // transport transition rather than an exclusive local takeover.
+            Some(if self.control.is_some() {
+                Reason::LocalTakeover
+            } else {
+                Reason::Disconnected
+            })
+        } else if change.causes.logoff {
+            Some(Reason::Logoff)
+        } else if change.causes.lock || change.snapshot.lock != LockState::Unlocked {
+            Some(Reason::Locked)
+        } else if change.causes.remote_disconnect
+            || change.causes.console_disconnect
+            || change.causes.remote_connect
+            || epoch_changed
+            || change.snapshot.state != ConnectionState::Active
+            || self
+                .admitted_connect_time_100ns
+                .is_some_and(|epoch| epoch != change.snapshot.connect_time_100ns)
+        {
+            Some(Reason::Disconnected)
+        } else {
+            None
+        }
+    }
     /// Returns true only when this call revoked an existing local grant.
     pub fn poll(&mut self) -> Result<bool> {
         let mut reason = None;
@@ -348,31 +417,8 @@ impl Authority {
         if let Some(observer) = &mut self.observer {
             match observer.try_recv() {
                 Ok(Some(change)) => {
-                    if let Some(grant) = &mut self.placement_grant
-                        && (change.causes.local_takeover
-                            || change.causes.logoff
-                            || change.causes.lock
-                            || change.causes.remote_disconnect
-                            || display::same_placement_epoch(grant, &change.snapshot)
-                                .is_ok_and(|same| !same))
-                    {
-                        grant.retired = true;
-                        self.mode_epoch = Arc::new(());
-                    }
-                    self.console = change.snapshot.is_console();
-                    if change.causes.local_takeover {
-                        reason = Some(Reason::LocalTakeover);
-                    } else if change.causes.logoff {
-                        reason = Some(Reason::Logoff);
-                    } else if change.causes.lock || change.snapshot.lock != LockState::Unlocked {
-                        reason = Some(Reason::Locked);
-                    } else if change.causes.remote_disconnect
-                        || change.snapshot.state != ConnectionState::Active
-                        || self
-                            .admitted_connect_time_100ns
-                            .is_some_and(|epoch| epoch != change.snapshot.connect_time_100ns)
-                    {
-                        reason = Some(Reason::Disconnected);
+                    if let Some(observed_reason) = self.apply_observation(&change) {
+                        reason = Some(observed_reason);
                     }
                 }
                 Ok(None) => {}
@@ -381,12 +427,15 @@ impl Authority {
                     // refreshing native facts. Revoke before another request;
                     // keep observing so console/cleanup completion is visible.
                     self.console = false;
+                    self.session_active_unlocked = false;
                     reason = Some(Reason::Unavailable);
                 }
                 Err(error) => {
                     crate::diagnostic!("Windows session observation failed: {error}");
                     self.observer = None;
                     self.console = false;
+                    self.session_active_unlocked = false;
+                    self.observer_failed = true;
                     reason = Some(Reason::Unavailable);
                 }
             }
