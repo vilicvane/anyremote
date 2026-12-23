@@ -63,7 +63,7 @@ pub use embedded::{
 #[cfg(windows)]
 pub use uac_view::{focus_live_uac_viewer_window, is_uac_viewer_window};
 #[cfg(windows)]
-pub use viewer::mapped_window_client_point;
+pub use viewer::{mapped_window_client_point, record_tray_popup_anchor};
 
 #[cfg(any(windows, test))]
 mod core;

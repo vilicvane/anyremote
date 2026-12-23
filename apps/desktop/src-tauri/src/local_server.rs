@@ -627,7 +627,7 @@ fn query_idd_installed() -> bool {
                     .map(u16::from_le_bytes)
                     .collect();
                 let text = String::from_utf16_lossy(&units).to_ascii_lowercase();
-                if text.contains("anyremote") {
+                if text.contains("anyremote remote display") {
                     found = true;
                 }
             }

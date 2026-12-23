@@ -22,6 +22,10 @@ pub(crate) const MAX_SURFACES: usize = 16;
 
 struct Application {
     seeds: HashSet<u64>,
+    /// Explicit seed windows that were already hidden when authorized (e.g.
+    /// explicit `--window` fixtures). Any window observed visible retires as
+    /// closed once it hides (such as closing to the notification area).
+    hidden_seeds: HashSet<u64>,
     process: Option<native::ProcessLease>,
     managed: Option<Vec<native::ProcessLease>>,
     prior_windows: HashSet<u64>,
@@ -147,6 +151,7 @@ pub(crate) struct Member {
     pub parent: Option<u64>,
     pub role: WindowRole,
     pub no_activate: bool,
+    pub transient_popup: bool,
     pub z_order: u32,
 }
 
@@ -154,8 +159,7 @@ impl Member {
     pub fn activatable(&self) -> bool {
         self.snapshot.visible
             && self.snapshot.enabled
-            && self.role != WindowRole::Menu
-            && !self.no_activate
+            && (self.transient_popup || (self.role != WindowRole::Menu && !self.no_activate))
     }
 
     pub fn info(&self) -> Result<WindowInfo> {
@@ -166,14 +170,35 @@ impl Member {
         } else {
             raw_title
         };
+        let frame = if self.transient_popup {
+            Some(anyremote_session::WindowFrame {
+                system_caption: false,
+                can_minimize: false,
+                can_maximize: false,
+                can_resize: false,
+            })
+        } else {
+            (self.role == WindowRole::Independent)
+                .then(|| crate::window_frame::read(&self.target, &self.snapshot, monitor_dpi))
+                .flatten()
+        };
+        let mode = if self.transient_popup {
+            Some(anyremote_session::WindowMode::Normal)
+        } else {
+            (self.role == WindowRole::Independent).then_some(if self.snapshot.minimized {
+                anyremote_session::WindowMode::Minimized
+            } else if self.snapshot.maximized {
+                anyremote_session::WindowMode::Maximized
+            } else {
+                anyremote_session::WindowMode::Normal
+            })
+        };
         Ok(WindowInfo {
             window_id: self.target.id().value(),
             app_id: self.app_id,
             parent_window_id: self.parent,
             role: self.role,
-            frame: (self.role == WindowRole::Independent)
-                .then(|| crate::window_frame::read(&self.target, &self.snapshot, monitor_dpi))
-                .flatten(),
+            frame,
             title,
             app_name: self.app_name.clone(),
             app_group_id: self.app_group_id.clone(),
@@ -188,14 +213,9 @@ impl Member {
             visible: self.snapshot.visible,
             enabled: self.snapshot.enabled,
             minimized: self.snapshot.minimized,
-            mode: (self.role == WindowRole::Independent).then_some(if self.snapshot.minimized {
-                anyremote_session::WindowMode::Minimized
-            } else if self.snapshot.maximized {
-                anyremote_session::WindowMode::Maximized
-            } else {
-                anyremote_session::WindowMode::Normal
-            }),
+            mode,
             foreground: self.snapshot.foreground,
+            transient_popup: self.transient_popup,
         })
     }
 }
@@ -207,6 +227,9 @@ pub(crate) struct Catalog {
     // grant or a managed Job. Keep its identity across hide/show while the
     // tracker still observes the same lifetime on the authorized desktop.
     desktop_apps: HashMap<u64, u64>,
+    /// Standalone transient popups (such as notification-area context menus)
+    /// explicitly admitted on the authorized desktop until they hide or close.
+    transient_popups: HashSet<u64>,
     pub members: HashMap<u64, Member>,
     app_names: RefCell<crate::app_identity::AppNameCache>,
     next_app: u64,
@@ -233,6 +256,19 @@ impl Observation {
 }
 
 impl Catalog {
+    pub(crate) fn admit_transient_popup(&mut self, window_id: u64) {
+        self.transient_popups.clear();
+        self.transient_popups.insert(window_id);
+    }
+
+    pub(crate) fn retire_transient_popup(&mut self, window_id: u64) -> bool {
+        self.transient_popups.remove(&window_id)
+    }
+
+    pub(crate) fn is_transient_popup(&self, window_id: u64) -> bool {
+        self.transient_popups.contains(&window_id)
+    }
+
     /// True for a published window whose membership came from the desktop
     /// grant, including a popup belonging to a discovered root.
     pub(crate) fn is_desktop_member(&self, window: u64) -> bool {
@@ -275,6 +311,7 @@ impl Catalog {
             self.next_app,
             Application {
                 seeds: HashSet::new(),
+                hidden_seeds: HashSet::new(),
                 process: None,
                 managed: Some(Vec::new()),
                 prior_windows,
@@ -357,6 +394,7 @@ impl Catalog {
                 self.next_app,
                 Application {
                     seeds: HashSet::new(),
+                    hidden_seeds: HashSet::new(),
                     process,
                     managed: None,
                     prior_windows: HashSet::new(),
@@ -364,11 +402,11 @@ impl Catalog {
             );
             self.next_app
         };
-        self.applications
-            .get_mut(&app_id)
-            .expect("authorized app")
-            .seeds
-            .insert(target.id().value());
+        let app = self.applications.get_mut(&app_id).expect("authorized app");
+        app.seeds.insert(target.id().value());
+        if !snapshot.visible {
+            app.hidden_seeds.insert(target.id().value());
+        }
         let identity = self
             .app_names
             .borrow_mut()
@@ -389,6 +427,7 @@ impl Catalog {
                 parent: None,
                 role: WindowRole::Independent,
                 no_activate,
+                transient_popup: false,
                 z_order: u32::MAX,
             },
         );
@@ -401,7 +440,22 @@ impl Catalog {
         desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
         mapped: &HashSet<u64>,
     ) -> Result<Observation> {
-        let desktop_roots = desktop_grant.map(|grant| &grant.roots);
+        let combined_desktop_roots: Option<HashSet<u64>> = desktop_grant.map(|grant| {
+            let mut roots = grant.roots.clone();
+            for window in &desktop.windows {
+                let id = window.target.id().value();
+                if self.transient_popups.contains(&id)
+                    && window.snapshot.visible
+                    && !window.snapshot.minimized
+                    && window.snapshot.window.width() > 0
+                    && window.snapshot.window.height() > 0
+                {
+                    roots.insert(id);
+                }
+            }
+            roots
+        });
+        let desktop_roots = combined_desktop_roots.as_ref();
         let desktop_owned = desktop_grant.map(|grant| &grant.owned);
         let old: HashSet<_> = self.members.keys().copied().collect();
         let observed: HashSet<_> = desktop
@@ -455,12 +509,20 @@ impl Catalog {
                 .applications
                 .values()
                 .any(|app| app.seeds.contains(&id));
-            if !old.contains(&id)
-                && !explicit
+            let allow_hidden_seed = self
+                .applications
+                .values()
+                .any(|app| app.hidden_seeds.contains(&id))
+                || self
+                    .members
+                    .get(&id)
+                    .is_some_and(|m| !m.snapshot.visible && !m.snapshot.minimized);
+            let hidden = !window.snapshot.visible && !window.snapshot.minimized;
+            let empty = !window.snapshot.minimized
+                && (window.snapshot.window.width() == 0 || window.snapshot.window.height() == 0);
+            if !allow_hidden_seed
                 && !desktop_roots.is_some_and(|roots| roots.contains(&id))
-                && (!window.snapshot.visible
-                    || window.snapshot.window.width() == 0
-                    || window.snapshot.window.height() == 0)
+                && (hidden || empty)
             {
                 continue;
             }
@@ -584,6 +646,7 @@ impl Catalog {
                         parent: relation.parent,
                         role: relation.role,
                         no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0,
+                        transient_popup: self.transient_popups.contains(&id),
                         z_order: window.z_order,
                     },
                 );
@@ -629,6 +692,8 @@ impl Catalog {
         }
         self.members = observation.members;
         self.desktop_apps = observation.desktop_apps;
+        self.transient_popups
+            .retain(|id| self.members.contains_key(id));
         observation.changes
     }
     pub fn family(&self, root: u64) -> Result<Vec<Member>> {
@@ -1102,6 +1167,206 @@ mod tests {
             assert!(changes.closed.contains(&transient_target.id().value()));
             assert!(!catalog.members.contains_key(&transient_target.id().value()));
             assert!(catalog.members.contains_key(&frame_target.id().value()));
+        });
+    }
+
+    #[test]
+    fn hiding_a_managed_window_retires_it_as_closed_and_reshowing_readmits_it() {
+        crate::runtime::native_test_desktop::run(|| {
+            use anyremote_windows_control::{Error as ControlError, WindowTracker};
+            use std::time::{Duration, Instant};
+            use windows::{Win32::System::Threading::GetCurrentThreadId, core::w};
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys the private test HWND created on this thread.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            // SAFETY: opt out only this fresh private-desktop test thread before creating HWNDs.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            // SAFETY: visible only on the owned private test desktop with activation disabled.
+            let win = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("tray-hiding-app"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    20,
+                    20,
+                    360,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+
+            let tracker = WindowTracker::new().unwrap();
+            let target = tracker.track(win.0).unwrap();
+
+            let discover = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match tracker.discover() {
+                        Ok(desktop) => break desktop,
+                        Err(ControlError::StateChanged) if Instant::now() < deadline => {
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("private desktop discover failed: {error}"),
+                    }
+                }
+            };
+
+            let mut catalog = Catalog::default();
+            let app_id = catalog.reserve_managed().unwrap();
+            catalog
+                .update_managed(
+                    app_id,
+                    vec![native::ProcessLease::open(std::process::id()).unwrap()],
+                )
+                .unwrap();
+
+            let initial = catalog
+                .observe(discover(), None, &Default::default())
+                .unwrap();
+            catalog.apply(initial);
+            assert!(catalog.members.contains_key(&target.id().value()));
+
+            // Simulate closing to system tray (ShowWindow(SW_HIDE)).
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(win.0, SW_HIDE);
+            }
+            let hidden = catalog
+                .observe(discover(), None, &Default::default())
+                .unwrap();
+            let changes = catalog.apply(hidden);
+            assert!(
+                changes.closed.contains(&target.id().value()),
+                "hiding a managed window must emit WindowClosed so clients tear down the mapping"
+            );
+            assert!(!catalog.members.contains_key(&target.id().value()));
+
+            // Restoring from tray (ShowWindow(SW_SHOWNOACTIVATE)) re-admits the window cleanly.
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(win.0, SW_SHOWNOACTIVATE);
+            }
+            let shown = catalog
+                .observe(discover(), None, &Default::default())
+                .unwrap();
+            let shown_changes = catalog.apply(shown);
+            assert!(shown_changes.closed.is_empty());
+            assert!(catalog.members.contains_key(&target.id().value()));
+            assert_eq!(catalog.members[&target.id().value()].app_id, app_id);
+        });
+    }
+
+    #[test]
+    fn transient_popup_admits_toolwindow_popup_and_retires_when_hidden() {
+        crate::runtime::native_test_desktop::run(|| {
+            use anyremote_windows_control::{Error as ControlError, WindowTracker};
+            use std::time::{Duration, Instant};
+            use windows::{Win32::System::Threading::GetCurrentThreadId, core::w};
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys only this private test HWND on this thread.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            // SAFETY: opt out only this fresh private-desktop test thread before creating HWNDs.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            // Simulate a tray context menu (WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).
+            // SAFETY: visible only on the owned private test desktop with activation disabled.
+            let popup = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    w!("STATIC"),
+                    w!("tray-menu"),
+                    WS_POPUP | WS_VISIBLE,
+                    20,
+                    20,
+                    220,
+                    180,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+
+            let tracker = WindowTracker::new().unwrap();
+            let target = tracker.track(popup.0).unwrap();
+            let popup_id = target.id().value();
+
+            let discover = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match tracker.discover() {
+                        Ok(desktop) => break desktop,
+                        Err(ControlError::StateChanged) if Instant::now() < deadline => {
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("private desktop discover failed: {error}"),
+                    }
+                }
+            };
+
+            let mut catalog = Catalog::default();
+            let empty_desktop = native::desktop_windows::DesktopEligible::default();
+            catalog.admit_transient_popup(popup_id);
+
+            let obs = catalog
+                .observe(discover(), Some(&empty_desktop), &Default::default())
+                .unwrap();
+            catalog.apply(obs);
+            let member = catalog.members.get(&popup_id).expect("popup admitted");
+            assert!(member.transient_popup);
+            assert!(member.activatable());
+            let info = member.info().unwrap();
+            assert!(info.transient_popup);
+            assert_eq!(
+                info.frame,
+                Some(anyremote_session::WindowFrame {
+                    system_caption: false,
+                    can_minimize: false,
+                    can_maximize: false,
+                    can_resize: false,
+                })
+            );
+
+            // Hiding the popup (e.g. menu item clicked or dismissed) retires it immediately.
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(popup.0, SW_HIDE);
+            }
+            let after = catalog
+                .observe(discover(), Some(&empty_desktop), &Default::default())
+                .unwrap();
+            let changes = catalog.apply(after);
+            assert!(changes.closed.contains(&popup_id));
+            assert!(!catalog.is_transient_popup(popup_id));
         });
     }
 }

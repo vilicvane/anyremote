@@ -112,6 +112,10 @@ impl Viewer {
 
     pub(crate) fn update_frame(&self, frame: Option<WindowFrame>) -> Result<()> {
         let _scope = self.state.enter();
+        if self.state.transient_popup.get() {
+            self.state.frame.set(frame);
+            return Ok(());
+        }
         // A mapping HWND is bound to one source for its lifetime. Minimized
         // sources and an in-progress DPI change can temporarily have no hint.
         let Some(new) = frame else { return Ok(()) };

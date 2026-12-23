@@ -150,6 +150,7 @@ struct Client {
     ime_unavailable: bool,
     pending_hover: Option<(u64, u64, [i32; 2])>,
     hover_in_flight: Option<u64>,
+    transient_popup_focused: bool,
 }
 
 #[path = "client_pointer.rs"]
@@ -346,7 +347,7 @@ impl Client {
                 .cloned()
             {
                 self.view.viewer.sync_source_frame(&window)?;
-                if self.core.window_mode_control {
+                if self.core.window_mode_control && !window.transient_popup {
                     self.view
                         .modes
                         .observe(window.mode, self.shown != current || refocus);
@@ -430,12 +431,14 @@ impl Client {
                 }
                 self.update_mapping_title(&window)?;
                 if self.shown != current || refocus {
-                    observer(EmbeddedEvent::Presenting {
-                        app_id: window.app_id,
-                        app_group_id: window.app_group_id.clone(),
-                        window_id: window.window_id,
-                        hwnd: self.view.viewer.hwnd().0 as isize,
-                    });
+                    if !window.transient_popup {
+                        observer(EmbeddedEvent::Presenting {
+                            app_id: window.app_id,
+                            app_group_id: window.app_group_id.clone(),
+                            window_id: window.window_id,
+                            hwnd: self.view.viewer.hwnd().0 as isize,
+                        });
+                    }
                     self.show_selected();
                 }
             } else if let Some(display) = current
@@ -1893,6 +1896,7 @@ impl Client {
                 self.views.reset_remote_cursor();
                 self.pending_hover = None;
                 self.hover_in_flight = None;
+                self.transient_popup_focused = false;
                 self.caption_menu = None;
                 self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
@@ -2072,6 +2076,9 @@ impl Client {
             viewer::Event::Focus(focused) => {
                 self.core.input.focus(focused);
                 if focused {
+                    if self.view.viewer.is_transient_popup() {
+                        self.transient_popup_focused = true;
+                    }
                     // SAFETY: read-only physical state; blocking held keys does not synthesize input.
                     self.core.input.reconcile_released(
                         |key| unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0,
@@ -2099,6 +2106,15 @@ impl Client {
                 } else {
                     self.caption_menu = None;
                     self.abandon_pointer_gesture()?;
+                    if self.observer.is_some()
+                        && self.view.viewer.is_transient_popup()
+                        && self.transient_popup_focused
+                    {
+                        self.transient_popup_focused = false;
+                        if let Some(id) = self.view.attachment {
+                            self.views.close_requests.insert(id);
+                        }
+                    }
                 }
                 self.emit(
                     json!({"event":"focus","focused":focused,"epoch":self.core.input.epoch()}),
@@ -2426,6 +2442,7 @@ fn run_viewer(
         ime_unavailable: false,
         pending_hover: None,
         hover_in_flight: None,
+        transient_popup_focused: false,
         directory_dirty: true,
         last_directory: None,
     };

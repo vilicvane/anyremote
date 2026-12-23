@@ -223,6 +223,7 @@ fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
                 if let TrayIconEvent::Click {
                     button,
                     button_state: MouseButtonState::Up,
+                    position,
                     ..
                 } = event
                 {
@@ -232,10 +233,13 @@ fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
                         MouseButton::Middle => None,
                     };
                     if let Some(action) = action {
+                        let click_pos =
+                            Some([position.x.round() as i32, position.y.round() as i32]);
                         let handle = tray.app_handle().clone();
                         let tok = token.clone();
                         tauri::async_runtime::spawn(async move {
-                            if let Err(error) = dispatch_tray_activation(handle, tok, action).await
+                            if let Err(error) =
+                                dispatch_tray_activation(handle, tok, action, click_pos).await
                             {
                                 diagnostic!("Remote tray activation failed: {error}");
                             }
@@ -281,15 +285,19 @@ async fn dispatch_tray_activation(
     app: AppHandle,
     token: String,
     action: TrayIconAction,
+    click_pos: Option<[i32; 2]>,
 ) -> Result<(), String> {
+    if matches!(action, TrayIconAction::ContextClick)
+        && let Some(pos) = click_pos
+    {
+        anyremote_debug_client::record_tray_popup_anchor(pos);
+    }
     let window_to_open = {
         let host = app.state::<Host>();
         host.activate_remote_tray(&token, action).await?
     };
-    if let Some(window_id) = window_to_open {
-        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let origin = crate::launcher::foreground();
-        let _ = crate::host::open_taskbar_window(app, window_id, alive, origin).await;
+    if let Some((window_id, is_popup)) = window_to_open {
+        let _ = crate::host::open_tray_window(app, window_id, is_popup).await;
     }
     Ok(())
 }
@@ -334,7 +342,7 @@ pub async fn activate_remote_tray_icon(
     click: TrayClick,
 ) -> Result<(), String> {
     crate::host::authorize(&view, None)?;
-    dispatch_tray_activation(app, icon_id, click.into()).await
+    dispatch_tray_activation(app, icon_id, click.into(), None).await
 }
 
 #[cfg(test)]

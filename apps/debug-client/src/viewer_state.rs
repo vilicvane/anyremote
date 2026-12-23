@@ -51,6 +51,7 @@ pub(crate) struct NativeState {
     pub(super) iconic_thumbnail: Cell<bool>,
     pub(super) thumbnail_clip: Cell<Option<[i32; 4]>>,
     pub(super) drag_passthrough: Cell<bool>,
+    pub(super) transient_popup: Cell<bool>,
     pub ime: native_ime::SurfaceState,
 }
 

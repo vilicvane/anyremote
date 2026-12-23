@@ -13,7 +13,11 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Dwm::{
+                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_EXTENDED_FRAME_BOUNDS,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmGetWindowAttribute,
+                DwmSetWindowAttribute,
+            },
             Gdi::*,
         },
         System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
@@ -65,6 +69,52 @@ struct FrameGesture {
 }
 
 const UNMAP_COMMAND: usize = 0x1e10;
+
+static TRAY_POPUP_ANCHOR: std::sync::Mutex<Option<([i32; 2], std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Records the local physical screen position of a mirrored notification-area
+/// context click so the incoming remote tray context menu anchors right beside
+/// the clicked tray icon.
+pub fn record_tray_popup_anchor(point: [i32; 2]) {
+    let mut guard = TRAY_POPUP_ANCHOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((point, std::time::Instant::now()));
+}
+
+fn take_tray_popup_anchor() -> Option<[i32; 2]> {
+    let mut guard = TRAY_POPUP_ANCHOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (point, recorded_at) = guard.take()?;
+    (recorded_at.elapsed() <= std::time::Duration::from_secs(3)).then_some(point)
+}
+
+fn compute_transient_popup_rect(
+    anchor: [i32; 2],
+    size: [u32; 2],
+    monitor: [i32; 4],
+) -> [i32; 4] {
+    let [ml, mt, mr, mb] = monitor;
+    let mw = (mr - ml).max(1);
+    let mh = (mb - mt).max(1);
+    let w = (i32::try_from(size[0]).unwrap_or(mw)).clamp(1, mw);
+    let h = (i32::try_from(size[1]).unwrap_or(mh)).clamp(1, mh);
+    let x = if anchor[0].saturating_add(w) <= mr {
+        anchor[0]
+    } else {
+        anchor[0].saturating_sub(w)
+    }
+    .clamp(ml, (mr - w).max(ml));
+    let y = if anchor[1].saturating_sub(h) >= mt {
+        anchor[1].saturating_sub(h)
+    } else {
+        anchor[1]
+    }
+    .clamp(mt, (mb - h).max(mt));
+    [x, y, w, h]
+}
 
 pub enum Event {
     ImeUnavailable,
@@ -635,6 +685,12 @@ unsafe extern "system" fn window_proc(
         return LRESULT(0);
     }
     match message {
+        WM_NCCALCSIZE if current().transient_popup.get() => {
+            return LRESULT(0);
+        }
+        WM_NCHITTEST if current().transient_popup.get() => {
+            return LRESULT(HTCLIENT as isize);
+        }
         WM_NCCALCSIZE if frame::hidden_caption() => {
             // SAFETY: these are the original arguments supplied by User32.
             return unsafe { frame::nonclient(hwnd, wparam, lparam) };
@@ -1562,6 +1618,10 @@ impl Viewer {
         popup::update(self.hwnd, self.surface, crop, popup)
     }
 
+    pub(crate) fn is_transient_popup(&self) -> bool {
+        self.state.transient_popup.get()
+    }
+
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
         self.configure_mapping_at(attachment, window, None)
     }
@@ -1573,6 +1633,9 @@ impl Viewer {
         origin: Option<[i32; 2]>,
     ) -> Result<()> {
         self.leave_desktop_for_app()?;
+        if window.transient_popup {
+            return self.configure_transient_popup(attachment, window);
+        }
         if let Some([x, y]) = origin {
             // Select the destination monitor before measuring its DPI and decorations.
             // SAFETY: this newly created hidden viewer belongs to the current thread.
@@ -1602,6 +1665,97 @@ impl Viewer {
             }),
             origin,
         )
+    }
+
+    fn configure_transient_popup(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
+        let _scope = self.state.enter();
+        popup::clear();
+        self.state.transient_popup.set(true);
+        self.state.frame.set(window.frame);
+        let anchor = take_tray_popup_anchor().unwrap_or_else(|| {
+            let mut pt = POINT::default();
+            // SAFETY: read-only cursor position query fallback on local desktop.
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                [pt.x, pt.y]
+            } else {
+                [0, 0]
+            }
+        });
+        // SAFETY: updates styles and bounds of this thread's own hidden popup HWND.
+        unsafe {
+            let style = (WS_POPUP | WS_CLIPCHILDREN).0 as i32;
+            SetWindowLongW(self.hwnd, GWL_STYLE, style);
+            let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let next_ex =
+                (cur_ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_ex as i32);
+            let corner = DWMWCP_ROUNDSMALL;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            let monitor = MonitorFromPoint(
+                POINT {
+                    x: anchor[0],
+                    y: anchor[1],
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            ensure!(
+                GetMonitorInfoW(monitor, &mut info).as_bool(),
+                "cannot query monitor bounds for tray popup"
+            );
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                .is_ok()
+                && dpi_x >= 96
+            {
+                dpi_x
+            } else {
+                GetDpiForWindow(self.hwnd).max(96)
+            };
+            let extent = viewport::local_client_extent(window, dpi);
+            let [x, y, w, h] = compute_transient_popup_rect(
+                anchor,
+                extent,
+                [
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right,
+                    info.rcMonitor.bottom,
+                ],
+            );
+            self.state.mapped_view.set(Some(MappedView {
+                attachment,
+                dpi,
+                last_viewport: None,
+            }));
+            self.state.last_frame_click.set(None);
+            self.state.remote_resize.set(None);
+            self.state.resize_anchor.set(None);
+            self.state.presented.take();
+            self.state.exact_video_resize.set(true);
+            let res = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+            self.state.exact_video_resize.set(false);
+            res?;
+        }
+        viewport_changed(self.hwnd);
+        Ok(())
     }
 
     pub fn configure_desktop(&self, display: &DisplayInfo) -> Result<()> {
@@ -1973,10 +2127,15 @@ impl Viewer {
             } else {
                 SW_SHOW
             };
+            let z_order = if self.state.transient_popup.get() {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            };
             self.show_without_mode_intent(show);
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_TOP),
+                Some(z_order),
                 0,
                 0,
                 0,
@@ -1999,7 +2158,7 @@ impl Viewer {
                     let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
                     let _ = SetWindowPos(
                         self.hwnd,
-                        Some(HWND_TOP),
+                        Some(z_order),
                         0,
                         0,
                         0,
@@ -2619,5 +2778,25 @@ mod tests {
         // Fullscreen remote desktop still forwards Win shortcuts to the remote desktop.
         assert!(!is_local_shell_key(false, VK_LWIN.0, false));
         assert!(!is_local_shell_key(false, VK_SPACE.0, true));
+    }
+
+    #[test]
+    fn transient_popup_rect_anchors_above_bottom_right_tray_and_clamps_to_monitor() {
+        let monitor = [0, 0, 2880, 1920];
+        // Bottom-right Surface tray click: opens upward and left-aligned so it never clips right/bottom.
+        assert_eq!(
+            compute_transient_popup_rect([2750, 1880], [320, 400], monitor),
+            [2430, 1480, 320, 400]
+        );
+        // Top-left click: opens downward and right-aligned inside monitor.
+        assert_eq!(
+            compute_transient_popup_rect([80, 40], [320, 400], monitor),
+            [80, 40, 320, 400]
+        );
+        // Oversized popup clamps cleanly to monitor dimensions.
+        assert_eq!(
+            compute_transient_popup_rect([100, 100], [5000, 3000], monitor),
+            [0, 0, 2880, 1920]
+        );
     }
 }

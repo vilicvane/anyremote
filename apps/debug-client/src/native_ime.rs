@@ -262,7 +262,7 @@ fn set_position(hwnd: HWND, caret: Option<[i32; 4]>, indices: u32, set_font: boo
         composition.dwStyle = CFS_FORCE_POSITION;
         composition.ptCurrentPos = POINT { x: left, y: top };
         candidate.dwStyle = CFS_EXCLUDE;
-        candidate.ptCurrentPos = POINT { x: left, y: bottom };
+        candidate.ptCurrentPos = POINT { x: left, y: top };
         candidate.rcArea = RECT {
             left,
             top,

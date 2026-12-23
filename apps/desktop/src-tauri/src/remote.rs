@@ -185,7 +185,11 @@ impl RemoteConfig {
         for info in source
             .windows
             .iter()
-            .filter(|info| info.role == WindowRole::Independent && (info.visible || info.minimized))
+            .filter(|info| {
+                info.role == WindowRole::Independent
+                    && !info.transient_popup
+                    && (info.visible || info.minimized)
+            })
         {
             let source_app = source_apps.get(&info.app_id).copied();
             if let Some(launcher) = source_app.and_then(|app| app.launcher_id.as_deref()) {
@@ -574,6 +578,7 @@ impl Observer {
                             AssetTarget::Window(window, _) => source.windows.iter().any(|w| {
                                 w.window_id == *window
                                     && w.role == WindowRole::Independent
+                                    && !w.transient_popup
                                     && (w.visible || w.minimized)
                             }),
                             AssetTarget::LauncherIcon(launcher) => {
@@ -1062,7 +1067,7 @@ impl RemoteSession {
         &self,
         local: &str,
         action: anyremote_session::TrayIconAction,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, bool)>, String> {
         let (session, raw_icon_id, in_desktop, prior_visible) = {
             let observed = self.observer.observed.lock().unwrap();
             let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
@@ -1108,10 +1113,12 @@ impl RemoteSession {
             return Ok(None);
         }
 
-        // In standalone APP mode, if activating the tray icon caused a previously
-        // hidden/minimized or newly created independent window to appear on the
-        // remote desktop, return its token so the client maps and focuses it.
-        for _ in 0..6 {
+        // In standalone APP mode, if activating the tray icon caused a tray
+        // context menu (ContextClick) or a previously hidden/new independent
+        // window to appear on the remote desktop, return its token so the
+        // client maps and focuses it immediately.
+        let want_context = matches!(action, anyremote_session::TrayIconAction::ContextClick);
+        for _ in 0..25 {
             {
                 let observed = self.observer.observed.lock().unwrap();
                 if observed.connection == Some(session)
@@ -1124,22 +1131,22 @@ impl RemoteSession {
                             w.role == WindowRole::Independent
                                 && w.visible
                                 && !w.minimized
+                                && (want_context || !w.transient_popup)
                                 && !prior_visible.contains(&w.window_id)
                                 && !src.attachments.iter().any(|a| {
                                     a.connection_id == session.1
                                         && a.target.window_id() == Some(w.window_id)
                                 })
                         })
-                        .max_by_key(|w| (w.foreground, w.window_id))
+                        .max_by_key(|w| (want_context && w.transient_popup, w.foreground, w.window_id))
                 {
-                    return Ok(Some(self.attempt().window(
-                        session.0,
-                        session.1,
-                        win.window_id,
+                    return Ok(Some((
+                        self.attempt().window(session.0, session.1, win.window_id),
+                        win.transient_popup,
                     )));
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
         Ok(None)
     }

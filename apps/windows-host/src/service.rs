@@ -254,6 +254,28 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         }
     }
 
+    // ExclusiveVirtual validates that the registered TIP DLL (e.g.
+    // `C:\ProgramData\AnyRemote\text-service\anyremote_windows_text_tip.dll`)
+    // has a protected DACL owned by SYSTEM/Administrators while preserving
+    // read/execute for standard users and AppContainers (UWP apps).
+    if let Some(tip) = resolve_tip_dll(&protected_dir)
+        && let Some(anyremote_base) = root.parent()
+        && tip.starts_with(anyremote_base)
+        && !tip.starts_with(&bin_dir)
+    {
+        const TIP_DIR_SDDL: &str =
+            "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;AC)";
+        const TIP_FILE_SDDL: &str =
+            "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;AC)";
+        if let Some(tip_dir) = tip.parent()
+            && tip_dir != anyremote_base
+            && tip_dir.is_dir()
+        {
+            let _ = apply_sddl(tip_dir, TIP_DIR_SDDL);
+        }
+        let _ = apply_sddl(&tip, TIP_FILE_SDDL);
+    }
+
     if let Some(repo) = &opts.repo_root {
         let src_scripts = repo.join("scripts");
         for script in [

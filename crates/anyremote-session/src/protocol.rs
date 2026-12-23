@@ -134,6 +134,11 @@ pub struct WindowInfo {
     /// Observed native show state. Absence means unknown, not normal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<WindowMode>,
+    /// Transient top-level popup surface (such as a notification-area context
+    /// menu). Client viewers present it frameless, skip-taskbar, and topmost
+    /// near the triggering pointer without moving or resizing the host window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transient_popup: bool,
 }
 
 /// Native frame capabilities observed for this source window.

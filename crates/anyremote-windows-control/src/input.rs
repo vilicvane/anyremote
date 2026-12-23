@@ -2594,6 +2594,46 @@ impl NativeKeyboard {
             ))
     }
 
+    /// Resolves a hidden/unlisted foreground owner for an active standalone menu
+    /// or popup already in `self.scope` (e.g. a notification-area `TrackPopupMenu`
+    /// `#32768` or Qt5 `QMenu` whose foreground/capture resides on the app's hidden
+    /// tray message window on the same GUI thread).
+    fn active_menu_owner(&self) -> Option<(TrackedWindow, HWND)> {
+        if matches!(self.target, NativeTarget::Desktop { .. }) {
+            return None;
+        }
+        // SAFETY: Read-only native foreground query on the current input desktop.
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.0.is_null() {
+            return None;
+        }
+        for target in self.scope.borrow().iter() {
+            let Ok(snapshot) = target.snapshot() else {
+                continue;
+            };
+            if !snapshot.visible || !snapshot.enabled || snapshot.minimized {
+                continue;
+            }
+            let Ok(info) = gui_info(snapshot.thread_id) else {
+                continue;
+            };
+            let is_menu_owner = info.flags.contains(GUI_INMENUMODE)
+                && !info.hwndMenuOwner.0.is_null()
+                && belongs(foreground, info.hwndMenuOwner);
+            let is_popup_owner = snapshot.owner == Some(foreground)
+                && (info.hwndActive == foreground || info.hwndCapture == foreground);
+            // SAFETY: read-only thread & visibility check on the live foreground HWND.
+            let same_thread_hidden_owner = unsafe {
+                GetWindowThreadProcessId(foreground, None) == snapshot.thread_id
+                    && !IsWindowVisible(foreground).as_bool()
+            } && (info.hwndActive == foreground || info.hwndCapture == foreground);
+            if is_menu_owner || is_popup_owner || same_thread_hidden_owner {
+                return Some((target.clone(), foreground));
+            }
+        }
+        None
+    }
+
     fn contains_native(&self, hwnd: HWND) -> Result<bool, Error> {
         if hwnd.0.is_null() {
             return Ok(false);
@@ -2607,6 +2647,12 @@ impl NativeKeyboard {
                 target.validate()?;
                 return Ok(true);
             }
+        }
+        if let Some((target, owner_hwnd)) = self.active_menu_owner()
+            && belongs(owner_hwnd, hwnd)
+        {
+            target.validate()?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -2631,19 +2677,27 @@ impl NativeKeyboard {
             *self.foreground.borrow_mut() = Some(target);
             return Ok(snapshot);
         }
-        let target = self
+        if let Some(target) = self
             .scope
             .borrow()
             .iter()
             .find(|target| target.hwnd() == foreground)
             .cloned()
-            .ok_or(Error::NotForeground)?;
-        let snapshot = target.snapshot()?;
-        let info = gui_info(snapshot.thread_id)?;
-        if !snapshot.foreground || !self.contains_native(info.hwndFocus)? {
-            return Err(Error::NotForeground);
+        {
+            let snapshot = target.snapshot()?;
+            let info = gui_info(snapshot.thread_id)?;
+            let focus_ok = self.contains_native(info.hwndFocus)?
+                || (info.hwndFocus.0.is_null()
+                    && (info.flags.contains(GUI_INMENUMODE) || info.hwndActive == snapshot.hwnd));
+            if !snapshot.foreground || !focus_ok {
+                return Err(Error::NotForeground);
+            }
+            return Ok(snapshot);
         }
-        Ok(snapshot)
+        if let Some((target, _)) = self.active_menu_owner() {
+            return target.snapshot();
+        }
+        Err(Error::NotForeground)
     }
 
     fn eligible_target(&self, target: &WindowSnapshot, owned: &[KeyIdentity]) -> Result<(), Error> {

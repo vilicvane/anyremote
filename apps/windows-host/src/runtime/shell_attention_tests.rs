@@ -8,6 +8,7 @@ fn window(id: u64) -> WindowInfo {
         role: WindowRole::Independent,
         frame: None,
         mode: None,
+        transient_popup: false,
         parent_window_id: None,
         title: "own fixture".into(),
         app_name: None,

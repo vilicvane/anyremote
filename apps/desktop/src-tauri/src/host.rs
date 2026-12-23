@@ -404,7 +404,7 @@ impl Host {
         &self,
         token: &str,
         action: anyremote_session::TrayIconAction,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, bool)>, String> {
         let (remote, local) = self.route(token)?;
         remote.activate_tray_icon(local, action).await
     }
@@ -653,6 +653,35 @@ pub async fn open_mapped_window(
         .await?
         .map(OpenReceipt::encode)
         .transpose()
+}
+
+#[cfg(windows)]
+pub(crate) async fn open_tray_window(
+    app: AppHandle,
+    window_id: String,
+    is_popup: bool,
+) -> Result<(), String> {
+    let host = app.state::<Host>();
+    let activation = crate::launcher::activation();
+    let (session, local) = host.route(&window_id)?;
+    let presented = session.open(local).await?;
+    let task_view = app
+        .state::<std::sync::Arc<crate::task_view::TaskView>>()
+        .inner()
+        .clone();
+    // Clicking a tray icon (especially inside Windows 11's overflow flyout)
+    // naturally shifts local foreground away from the taskbar/flyout before
+    // the remote popup/window finishes presenting. Guard only against a newer
+    // launcher activation so tray-triggered menus and windows always focus.
+    session
+        .focus_presented(&presented, task_view, 0, move || {
+            crate::launcher::activation() == activation
+        })
+        .await?;
+    if !is_popup {
+        session.restore_parked_after_desktop().await;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

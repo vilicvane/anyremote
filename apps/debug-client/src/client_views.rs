@@ -763,7 +763,9 @@ impl Client {
                 if self.core.window_mode_control {
                     view.modes.observe(window.mode, false);
                 }
-                if let Some(observer) = &self.observer {
+                if let Some(observer) = &self.observer
+                    && !window.transient_popup
+                {
                     observer(EmbeddedEvent::Presenting {
                         app_id: window.app_id,
                         app_group_id: window.app_group_id.clone(),
@@ -816,6 +818,7 @@ impl Client {
         self.restoration = None;
         self.desktop_picture = None;
         self.caption_menu = None;
+        self.transient_popup_focused = false;
         self.core.input.focus(self.view.viewer.has_input_focus());
         Ok(true)
     }

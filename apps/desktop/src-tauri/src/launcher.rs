@@ -18,6 +18,12 @@ static FLOATING_PALETTE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 #[cfg(windows)]
 const PALETTE_SUBCLASS_ID: usize = 0x4159;
 
+/// Configured logical dimensions of the main launcher window (`tauri.conf.json`).
+#[cfg(windows)]
+const LAUNCHER_LOGICAL_WIDTH: i32 = 800;
+#[cfg(windows)]
+const LAUNCHER_LOGICAL_HEIGHT: i32 = 508;
+
 #[cfg(windows)]
 pub(crate) fn activation() -> u64 {
     ACTIVATION.load(std::sync::atomic::Ordering::Acquire)
@@ -223,7 +229,10 @@ unsafe extern "system" fn palette_window_proc(
     use std::sync::atomic::Ordering;
     use windows::Win32::UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass},
-        WindowsAndMessaging::{GWL_EXSTYLE, STYLESTRUCT, WM_NCDESTROY, WM_STYLECHANGING},
+        WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowRect, IsIconic, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
+        },
     };
     if message == WM_STYLECHANGING && FLOATING_PALETTE.load(Ordering::Acquire) && lparam.0 != 0 {
         // Intercept tao's WindowFlags::apply_diff SetWindowLongW(GWL_EXSTYLE) calls before Windows
@@ -235,6 +244,36 @@ unsafe extern "system" fn palette_window_proc(
         if which == GWL_EXSTYLE.0 {
             styles.styleNew = palette_ex_style(styles.styleNew as isize) as u32;
         }
+    } else if message == WM_DPICHANGED {
+        // Let tao update its internal scale factor and WebView2 controller first,
+        // then re-assert the exact logical launcher dimensions at the new DPI so
+        // cross-DPI switches (e.g. 100% VR Glasses <-> 200% Surface display) never
+        // leave the non-resizable launcher narrowed or clipped.
+        // SAFETY: forwards WM_DPICHANGED through the remaining subclass chain.
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        let new_dpi = u32::from((wparam.0 & 0xFFFF) as u16).max(96);
+        // SAFETY: queries and resizes only this owned launcher HWND on its UI thread.
+        unsafe {
+            if !IsIconic(hwnd).as_bool() {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let (target_w, target_h) = compute_launcher_size(new_dpi, None);
+                    if (rect.right - rect.left) != target_w || (rect.bottom - rect.top) != target_h
+                    {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            target_w,
+                            target_h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+        return result;
     } else if message == WM_NCDESTROY {
         // SAFETY: removes this live subclass before HWND destruction completes.
         unsafe {
@@ -249,6 +288,37 @@ unsafe extern "system" fn palette_window_proc(
 fn palette_ex_style(base_ex: isize) -> isize {
     use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_EX_TOOLWINDOW};
     (base_ex & !(WS_EX_APPWINDOW.0 as isize)) | (WS_EX_TOOLWINDOW.0 as isize)
+}
+
+#[cfg(windows)]
+fn compute_launcher_size(dpi: u32, work_extent: Option<(i32, i32)>) -> (i32, i32) {
+    let dpi = i64::from(dpi.max(96));
+    let mut width = ((i64::from(LAUNCHER_LOGICAL_WIDTH) * dpi + 48) / 96) as i32;
+    let mut height = ((i64::from(LAUNCHER_LOGICAL_HEIGHT) * dpi + 48) / 96) as i32;
+    if let Some((work_w, work_h)) = work_extent {
+        if work_w > 0 {
+            width = width.min(work_w);
+        }
+        if work_h > 0 {
+            height = height.min(work_h);
+        }
+    }
+    (width.max(1), height.max(1))
+}
+
+#[cfg(windows)]
+fn compute_launcher_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi: u32,
+) -> (i32, i32, i32, i32) {
+    let work_w = (work_right - work_left).max(0);
+    let work_h = (work_bottom - work_top).max(0);
+    let (width, height) = compute_launcher_size(dpi, Some((work_w, work_h)));
+    let (x, y) = compute_centered_origin(work_left, work_top, work_right, work_bottom, width, height);
+    (x, y, width, height)
 }
 
 #[cfg(windows)]
@@ -321,15 +391,18 @@ fn center_on_active_monitor(window: &WebviewWindow) {
     use windows::Win32::{
         Foundation::{POINT, RECT},
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-        UI::WindowsAndMessaging::{
-            GetCursorPos, GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        UI::{
+            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::{
+                GetCursorPos, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+            },
         },
     };
 
     let Ok(hwnd) = window.hwnd() else {
         return;
     };
-    // SAFETY: queries cursor monitor work area and repositions owned launcher HWND.
+    // SAFETY: queries cursor monitor work area & DPI and sizes/centers owned launcher HWND.
     unsafe {
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_err() {
@@ -343,54 +416,51 @@ fn center_on_active_monitor(window: &WebviewWindow) {
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return;
         }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return;
-        }
-        let width = (rect.right - rect.left).max(1);
-        let height = (rect.bottom - rect.top).max(1);
-        let (x, y) = compute_centered_origin(
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let monitor_dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            .is_ok()
+            && dpi_x >= 96
+        {
+            dpi_x
+        } else {
+            GetDpiForWindow(hwnd).max(96)
+        };
+        let (x, y, width, height) = compute_launcher_rect(
             info.rcWork.left,
             info.rcWork.top,
             info.rcWork.right,
             info.rcWork.bottom,
-            width,
-            height,
+            monitor_dpi,
         );
         let _ = SetWindowPos(
             hwnd,
             None,
             x,
             y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        // Moving across monitors with different DPIs (e.g. Dual-4K 200% ->
-        // VR Glasses 100%) triggers WM_DPICHANGED and changes the launcher's
-        // physical size. Re-center with the post-DPI dimensions while hidden.
+        // Moving across monitors with different DPIs (e.g. VR Glasses 100% <->
+        // Surface display 200%) triggers WM_DPICHANGED synchronously inside
+        // SetWindowPos, where tao may apply a stale suggested rect scaled from
+        // the prior display. Re-assert the exact DPI-scaled rect while hidden.
         let mut after = RECT::default();
         if GetWindowRect(hwnd, &mut after).is_ok() {
-            let new_w = (after.right - after.left).max(1);
-            let new_h = (after.bottom - after.top).max(1);
-            if new_w != width || new_h != height {
-                let (nx, ny) = compute_centered_origin(
-                    info.rcWork.left,
-                    info.rcWork.top,
-                    info.rcWork.right,
-                    info.rcWork.bottom,
-                    new_w,
-                    new_h,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    nx,
-                    ny,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            let (nx, ny, nw, nh) = compute_launcher_rect(
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+                monitor_dpi,
+            );
+            if after.left != nx
+                || after.top != ny
+                || (after.right - after.left) != nw
+                || (after.bottom - after.top) != nh
+            {
+                let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
     }
@@ -505,6 +575,7 @@ pub fn show_server(app: &AppHandle) -> Result<(), String> {
         task_view.place_on_current_desktop(hwnd);
     }
     apply_window_mode(&window, false)?;
+    center_on_active_monitor(&window);
     window
         .set_always_on_top(false)
         .map_err(|error| error.to_string())?;
@@ -557,5 +628,20 @@ mod tests {
         );
         // Oversized window clamps to work area origin rather than escaping off-screen.
         assert_eq!(compute_centered_origin(0, 40, 640, 480, 800, 508), (0, 40));
+    }
+
+    #[test]
+    fn launcher_rect_scales_logical_size_by_monitor_dpi_and_clamps_to_work_area() {
+        // 100% DPI (e.g. VR Glasses 1920x1040 work area): 800x508 physical px.
+        assert_eq!(compute_launcher_rect(0, 0, 1920, 1040, 96), (560, 266, 800, 508));
+        // 200% DPI (e.g. Surface Pro 11 2880x1824 work area): 1600x1016 physical px.
+        assert_eq!(
+            compute_launcher_rect(0, 0, 2880, 1824, 192),
+            (640, 404, 1600, 1016)
+        );
+        // 150% DPI: 1200x762 physical px.
+        assert_eq!(compute_launcher_size(144, None), (1200, 762));
+        // Small work area clamps cleanly without overflowing off-screen.
+        assert_eq!(compute_launcher_rect(0, 0, 1280, 720, 192), (0, 0, 1280, 720));
     }
 }

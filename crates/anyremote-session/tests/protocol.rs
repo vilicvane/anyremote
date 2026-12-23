@@ -228,6 +228,7 @@ fn window(foreground: bool) -> WindowInfo {
         foreground,
         frame: None,
         mode: None,
+        transient_popup: false,
     }
 }
 

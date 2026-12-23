@@ -33,6 +33,7 @@ pub(crate) fn opened(id: u64) -> ServerEvent {
             foreground: false,
             frame: None,
             mode: None,
+            transient_popup: false,
         },
     }
 }

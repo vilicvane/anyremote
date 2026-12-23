@@ -16,6 +16,7 @@ pub(super) fn source() -> EmbeddedDirectory {
         monitor_dpi: 144,
         frame: None,
         mode: None,
+        transient_popup: false,
         geometry: Geometry {
             position_revision: 1,
             layout_revision: 1,

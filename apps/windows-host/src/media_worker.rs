@@ -153,6 +153,7 @@ impl Configured {
                     parent: None,
                     role: WindowRole::Independent,
                     no_activate: false,
+                    transient_popup: false,
                     z_order: index as u32,
                 })
             })

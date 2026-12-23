@@ -71,9 +71,9 @@ use windows::{
             },
             WindowsAndMessaging::{
                 EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics,
-                GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, SM_CXVIRTUALSCREEN,
-                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
-                SetForegroundWindow,
+                GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsWindowVisible,
+                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+                SetCursorPos, SetForegroundWindow,
             },
         },
     },
@@ -91,6 +91,13 @@ const MAX_PNG_BYTES: usize = 65_536;
 /// sessions wait with `INFINITE`.
 const ACTIVE_POLL_INTERVAL_MS: u32 = 2_000;
 
+pub(crate) struct TrayActivation {
+    pub icon_id: String,
+    pub action: TrayIconAction,
+    pub owner_pids: Vec<u32>,
+    pub pre_existing_hwnds: Vec<isize>,
+}
+
 pub(crate) enum TrayOutcome {
     Listed {
         connection: u64,
@@ -103,7 +110,7 @@ pub(crate) enum TrayOutcome {
     Activated {
         connection: u64,
         request_id: RequestId,
-        result: Result<String>,
+        result: Result<TrayActivation>,
     },
 }
 
@@ -338,6 +345,7 @@ struct LiveIcon {
     info: TrayIconInfo,
     rect: RECT,
     is_promoted: Option<u32>,
+    owner_pids: Vec<u32>,
 }
 
 struct WorkerState {
@@ -412,7 +420,7 @@ impl WorkerState {
         )
     }
 
-    fn activate_icon(&mut self, icon_id: &str, action: TrayIconAction) -> Result<()> {
+    fn activate_icon(&mut self, icon_id: &str, action: TrayIconAction) -> Result<TrayActivation> {
         ensure!(
             self.allowed,
             "remote session does not currently allow tray interaction"
@@ -429,7 +437,7 @@ impl WorkerState {
             None
         };
 
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<TrayActivation> {
             // Wait up to 400ms if we just promoted the icon onto Shell_TrayWnd,
             // ensuring Shell_NotifyIconGetRect no longer points at the overflow
             // chevron before injecting mouse input.
@@ -457,12 +465,23 @@ impl WorkerState {
                 .and_then(|uia| find_uia_tray_button_rect(uia, live.rect))
                 .unwrap_or(live.rect);
 
+            let pre_existing_hwnds = if matches!(action, TrayIconAction::ContextClick) {
+                snapshot_visible_top_level_hwnds()
+            } else {
+                Vec::new()
+            };
+
             match action {
                 TrayIconAction::PrimaryClick => {
                     if let Some(uia) = &self.uia
                         && invoke_tray_button_via_uia(uia, click_rect)
                     {
-                        return Ok(());
+                        return Ok(TrayActivation {
+                            icon_id: icon_id.to_owned(),
+                            action,
+                            owner_pids: live.owner_pids,
+                            pre_existing_hwnds,
+                        });
                     }
                     click_tray_rect(click_rect, false)?;
                 }
@@ -470,7 +489,12 @@ impl WorkerState {
                     click_tray_rect(click_rect, true)?;
                 }
             }
-            Ok(())
+            Ok(TrayActivation {
+                icon_id: icon_id.to_owned(),
+                action,
+                owner_pids: live.owner_pids,
+                pre_existing_hwnds,
+            })
         })();
 
         if let Some(orig) = temp_promoted {
@@ -611,7 +635,7 @@ fn run_worker(
                     icon_id,
                     action,
                 } => {
-                    let res = state.activate_icon(&icon_id, action).map(|()| icon_id);
+                    let res = state.activate_icon(&icon_id, action);
                     outcomes.push(TrayOutcome::Activated {
                         connection,
                         request_id,
@@ -914,6 +938,32 @@ fn scan_live_icons(
         let icon_png = query_reg_binary(sub_hkey, "IconSnapshot", MAX_PNG_BYTES)
             .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
+        let mut owner_pids = Vec::new();
+        if let LiveTrayKey::HwndUid(hw, _) = live_key {
+            let mut pid = 0u32;
+            // SAFETY: read-only PID lookup for the verified tray icon HWND.
+            unsafe {
+                GetWindowThreadProcessId(HWND(hw as *mut _), Some(&mut pid));
+            }
+            if pid != 0 {
+                owner_pids.push(pid);
+            }
+        }
+        if let Some(exe) = resolved_exe.as_deref()
+            && let Some(hwnds) = session_windows.get(&exe.to_ascii_lowercase())
+        {
+            for &hw in hwnds {
+                let mut pid = 0u32;
+                // SAFETY: read-only PID lookup for an enumerated session HWND.
+                unsafe {
+                    GetWindowThreadProcessId(hw, Some(&mut pid));
+                }
+                if pid != 0 && !owner_pids.contains(&pid) {
+                    owner_pids.push(pid);
+                }
+            }
+        }
+
         let candidate = LiveIcon {
             info: TrayIconInfo {
                 icon_id: key_name,
@@ -923,6 +973,7 @@ fn scan_live_icons(
             },
             rect,
             is_promoted,
+            owner_pids,
         };
         let replace = match discovered.get(&live_key) {
             None => true,
@@ -998,6 +1049,29 @@ fn normalize_virtual_desktop_point(
     let ax = (i64::from(cx - vx) * 65535 / denom_x).clamp(0, 65535) as i32;
     let ay = (i64::from(cy - vy) * 65535 / denom_y).clamp(0, 65535) as i32;
     (ax, ay)
+}
+
+fn snapshot_visible_top_level_hwnds() -> Vec<isize> {
+    let mut visible: Vec<isize> = Vec::with_capacity(128);
+
+    unsafe extern "system" fn enum_visible(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam points to stack-allocated Vec<isize> for EnumWindows duration.
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let out = &mut *(lparam.0 as *mut Vec<isize>);
+                if out.len() < 2048 {
+                    out.push(hwnd.0 as isize);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: synchronous top-level HWND enumeration on current desktop.
+    unsafe {
+        let _ = EnumWindows(Some(enum_visible), LPARAM(&mut visible as *mut _ as isize));
+    }
+    visible
 }
 
 fn collect_session_windows_by_exe(session_id: u32) -> HashMap<String, Vec<HWND>> {

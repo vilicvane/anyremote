@@ -203,10 +203,11 @@ impl Client {
                 continue;
             };
             if attached.target.window_id().is_some_and(|root| {
-                self.core
-                    .windows
-                    .iter()
-                    .any(|w| w.window_id == root && w.role == WindowRole::Independent)
+                self.core.windows.iter().any(|w| {
+                    w.window_id == root
+                        && w.role == WindowRole::Independent
+                        && !w.transient_popup
+                })
             }) {
                 viewers.push((id, &slot.viewer));
             }

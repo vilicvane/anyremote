@@ -239,6 +239,7 @@ struct Runtime {
     last_ordinary_owner: Option<u64>,
     uac_target: tokio::sync::watch::Sender<Option<u64>>,
     tray: crate::tray::TrayHost,
+    pending_tray_popup: Option<PendingTrayPopup>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
     desktop_authorized: bool,
@@ -420,6 +421,7 @@ pub(crate) fn run(
             last_ordinary_owner: None,
             uac_target: uac_tx,
             tray,
+            pending_tray_popup: None,
             cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
@@ -670,6 +672,7 @@ impl Runtime {
             .chain(self.broker_attach_wait.as_ref().map(|wait| wait.deadline))
             .chain(self.hit_tests.shield_deadline())
             .chain(self.cursor.deadline())
+            .chain(self.pending_tray_popup.as_ref().map(|p| p.deadline))
             .min()
             .map_or(INFINITE, |deadline| {
                 deadline
@@ -1107,7 +1110,22 @@ impl Runtime {
                 self.select_view(connection, request.id, attachment)?;
             }
             Command::Detach { attachment } => {
+                let popup_to_dismiss = self
+                    .view(attachment)
+                    .and_then(|identity| identity.target.window_id())
+                    .filter(|&window_id| self.catalog.is_transient_popup(window_id))
+                    .and_then(|window_id| {
+                        self.catalog.members.get(&window_id).map(|member| {
+                            (window_id, member.target.hwnd(), member.snapshot.thread_id)
+                        })
+                    });
                 let cleanup = self.retire(connection, attachment)?;
+                if let Some((window_id, hwnd, thread_id)) = popup_to_dismiss {
+                    dismiss_transient_popup(hwnd, thread_id);
+                    if self.catalog.retire_transient_popup(window_id) {
+                        self.observed = 0;
+                    }
+                }
                 let pending_cleanup = !matches!(cleanup, CleanupResult::Complete);
                 if pending_cleanup {
                     self.lease_changed();
@@ -1134,7 +1152,8 @@ impl Runtime {
                     .active
                     .as_ref()
                     .context("attachment is no longer active")?;
-                let members = self.catalog.family(active.window_id()?)?;
+                let active_window_id = active.window_id()?;
+                let members = self.catalog.family(active_window_id)?;
                 let target = crate::family::select_activation_target(&members)
                     .context("window family has no activatable surface")?
                     .target
@@ -1143,6 +1162,25 @@ impl Runtime {
                     self.activation.is_none(),
                     "another activation is awaiting its observation"
                 );
+                if self.catalog.is_transient_popup(active_window_id)
+                    && let Ok(snapshot) = target.snapshot()
+                    && transient_popup_is_foreground(&snapshot)
+                {
+                    let window = self.info(&target, &snapshot)?;
+                    if let Some(member) = self.catalog.members.get_mut(&target.id().value()) {
+                        member.snapshot = snapshot;
+                    }
+                    self.control_event(
+                        connection,
+                        ServerEvent::Activation {
+                            request_id: request.id,
+                            attachment,
+                            outcome: ActivationOutcome::Foreground,
+                            window,
+                        },
+                    );
+                    return Ok(());
+                }
                 let activation = native::activate(&target, connection, request.id.get());
                 if let Err(error) = &activation
                     && !matches!(
@@ -1356,12 +1394,20 @@ impl Runtime {
                     request_id,
                     result,
                 } => match result {
-                    Ok(icon_id) => {
+                    Ok(activation) => {
+                        if activation.action == anyremote_session::TrayIconAction::ContextClick {
+                            self.pending_tray_popup = Some(PendingTrayPopup {
+                                owner_pids: activation.owner_pids.into_iter().collect(),
+                                pre_existing: activation.pre_existing_hwnds.into_iter().collect(),
+                                deadline: Instant::now() + Duration::from_millis(1_500),
+                            });
+                            self.observed = 0;
+                        }
                         self.control_event(
                             connection,
                             ServerEvent::TrayIconActivated {
                                 request_id,
-                                icon_id,
+                                icon_id: activation.icon_id,
                             },
                         );
                     }
@@ -2362,6 +2408,13 @@ impl Runtime {
         preserve_gesture: impl FnOnce(&Self, Instant) -> bool,
     ) {
         let desktop_revision = self.desktop_catalog_revision();
+        if self
+            .pending_tray_popup
+            .as_ref()
+            .is_some_and(|pending| Instant::now() >= pending.deadline)
+        {
+            self.pending_tray_popup = None;
+        }
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
             && self.observed_desktop_revision == desktop_revision
@@ -2382,6 +2435,7 @@ impl Runtime {
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
+            self.reconcile_pending_tray_popup(&desktop, desktop_grant.as_ref());
             let mapped = self
                 .active
                 .iter()
@@ -2438,7 +2492,12 @@ impl Runtime {
                     .as_ref()
                     .filter(|a| a.identity.target.window_id() == Some(window_id))
                 {
-                    let reason = if active.view.window()?.target.validate().is_err() {
+                    let target = &active.view.window()?.target;
+                    let reason = if target.validate().is_err()
+                        || target
+                            .snapshot()
+                            .is_ok_and(|snapshot| !snapshot.visible && !snapshot.minimized)
+                    {
                         RetirementReason::SourceClosed
                     } else {
                         RetirementReason::Failure(Failure {
@@ -2725,9 +2784,12 @@ impl Runtime {
         };
         let previous = root.snapshot.clone();
         let members = self.catalog.family(window_id)?;
-        let foreground = members
-            .iter()
-            .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.snapshot.foreground);
+        let foreground = members.iter().any(|m| {
+            m.snapshot.visible
+                && !m.snapshot.minimized
+                && (m.snapshot.foreground
+                    || (m.transient_popup && transient_popup_is_foreground(&m.snapshot)))
+        });
         let drag_original = self.active_drag_original().cloned();
         let was_thread_drag = self.active_thread_drag();
         let (was_family_foreground, retain_foreground) = {
@@ -2868,15 +2930,17 @@ impl Runtime {
                 "activation target left the attached window family"
             );
             let snapshot = pending.target.snapshot()?;
+            let popup_fg = self.catalog.is_transient_popup(pending.target.id().value())
+                && transient_popup_is_foreground(&snapshot);
             let window = self.info(&pending.target, &snapshot)?;
             if let Some(member) = self.catalog.members.get_mut(&pending.target.id().value()) {
                 member.snapshot = snapshot;
             }
-            Ok(window)
+            Ok((window, popup_fg))
         })();
         match result {
-            Ok(window) => {
-                let outcome = if window.foreground {
+            Ok((window, popup_fg)) => {
+                let outcome = if window.foreground || popup_fg {
                     ActivationOutcome::Foreground
                 } else {
                     ActivationOutcome::NotForeground
@@ -2916,6 +2980,190 @@ impl Runtime {
 
     fn video(&mut self) {
         self.video_views();
+    }
+
+    fn reconcile_pending_tray_popup(
+        &mut self,
+        desktop: &anyremote_windows_control::DesktopSnapshot,
+        desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
+    ) {
+        let Some(pending) = &self.pending_tray_popup else {
+            return;
+        };
+        if Instant::now() >= pending.deadline {
+            self.pending_tray_popup = None;
+            return;
+        }
+        let Some(grant) = desktop_grant else {
+            self.pending_tray_popup = None;
+            return;
+        };
+        if let Some(candidate) = find_tray_popup_candidate(desktop, grant, pending) {
+            self.catalog.admit_transient_popup(candidate);
+            self.pending_tray_popup = None;
+        }
+    }
+}
+
+struct PendingTrayPopup {
+    owner_pids: std::collections::HashSet<u32>,
+    pre_existing: std::collections::HashSet<isize>,
+    deadline: Instant,
+}
+
+fn find_tray_popup_candidate(
+    desktop: &anyremote_windows_control::DesktopSnapshot,
+    grant: &native::desktop_windows::DesktopEligible,
+    pending: &PendingTrayPopup,
+) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP};
+
+    let mut fallback: Option<u64> = None;
+    for w in &desktop.windows {
+        let id = w.target.id().value();
+        if !w.snapshot.visible
+            || w.snapshot.minimized
+            || w.snapshot.window.width() == 0
+            || w.snapshot.window.height() == 0
+            || pending.pre_existing.contains(&(w.snapshot.hwnd.0 as isize))
+            || grant.roots.contains(&id)
+            || (w.style.0 & WS_CHILD.0) != 0
+            || w.root != w.snapshot.hwnd
+        {
+            continue;
+        }
+        if matches!(
+            w.class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "EdgeUiInputTopWndClass"
+                | "tooltips_class32"
+                | "Windows.UI.Core.CoreWindow"
+                | "Windows.UI.Core.CoreComponentInputSource"
+                | "TaskListThumbnailWnd"
+        ) {
+            continue;
+        }
+        let is_menu_class = w.class_name == "#32768";
+        let is_popup_like = is_menu_class
+            || (w.style.0 & WS_POPUP.0) != 0
+            || (w.extended_style.0 & WS_EX_TOOLWINDOW.0) != 0;
+        if !is_popup_like {
+            continue;
+        }
+        let pid_matches = if pending.owner_pids.is_empty() {
+            is_menu_class || w.snapshot.foreground
+        } else {
+            pending.owner_pids.contains(&w.snapshot.pid)
+                || (is_menu_class
+                    && menu_owner_pid(w.snapshot.thread_id)
+                        .is_some_and(|pid| pending.owner_pids.contains(&pid)))
+        };
+        if !pid_matches {
+            continue;
+        }
+        if !native::desktop_windows::permits_drag_landing(&w.target).unwrap_or(false) {
+            continue;
+        }
+        if !pending.owner_pids.is_empty() {
+            return Some(id);
+        }
+        fallback.get_or_insert(id);
+    }
+    fallback
+}
+
+fn menu_owner_pid(thread_id: u32) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only GUI thread info lookup on the enumerated popup thread.
+    unsafe { GetGUIThreadInfo(thread_id, &mut info) }.ok()?;
+    if info.hwndMenuOwner.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: read-only PID lookup on the menu owner HWND.
+    unsafe {
+        GetWindowThreadProcessId(info.hwndMenuOwner, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+fn transient_popup_is_foreground(snapshot: &anyremote_windows_control::WindowSnapshot) -> bool {
+    if snapshot.foreground {
+        return true;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUI_INMENUMODE, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowThreadProcessId, IsWindowVisible,
+    };
+    // SAFETY: read-only foreground & GUI thread queries on the active desktop.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == snapshot.hwnd {
+            return true;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(snapshot.thread_id, &mut info).is_err() {
+            return false;
+        }
+        let is_menu_owner = info.flags.contains(GUI_INMENUMODE)
+            && !info.hwndMenuOwner.0.is_null()
+            && info.hwndMenuOwner == fg;
+        let is_popup_owner =
+            snapshot.owner == Some(fg) && (info.hwndActive == fg || info.hwndCapture == fg);
+        let same_thread_hidden_owner = GetWindowThreadProcessId(fg, None) == snapshot.thread_id
+            && !IsWindowVisible(fg).as_bool()
+            && (info.hwndActive == fg || info.hwndCapture == fg);
+        is_menu_owner || is_popup_owner || same_thread_hidden_owner
+    }
+}
+
+fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::VK_ESCAPE,
+            WindowsAndMessaging::{
+                GUITHREADINFO, GetGUIThreadInfo, IsWindow, IsWindowVisible, WM_CANCELMODE,
+                WM_KEYDOWN, WM_KEYUP,
+            },
+        },
+    };
+    // SAFETY: asynchronous dismissal messages posted to an already-authorized
+    // popup menu HWND being detached by the client.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(thread_id, &mut info).is_ok()
+            && !info.hwndMenuOwner.0.is_null()
+            && info.hwndMenuOwner != hwnd
+            && IsWindow(Some(info.hwndMenuOwner)).as_bool()
+        {
+            let _ = PostMessageW(Some(info.hwndMenuOwner), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        }
+        let esc = WPARAM(usize::from(VK_ESCAPE.0));
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, esc, LPARAM(0x0001_0001));
+        let _ = PostMessageW(Some(hwnd), WM_KEYUP, esc, LPARAM(0xC001_0001));
     }
 }
 

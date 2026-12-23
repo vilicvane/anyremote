@@ -323,6 +323,7 @@ impl RelatedWindows {
         if !self.sync(core)
             || !self.desktop_following(core, false, now)
             || window.role != WindowRole::Independent
+            || window.transient_popup
             || !window.visible
             || window.minimized
             || core
@@ -352,7 +353,7 @@ impl RelatedWindows {
         } else if twin_following && self.twin_seen.insert(w.window_id) && self.born_on_twin(w) {
             matched = true;
         }
-        if matched && w.role == WindowRole::Independent {
+        if matched && w.role == WindowRole::Independent && !w.transient_popup {
             if w.foreground {
                 self.foreground_born.insert(w.window_id);
             }
