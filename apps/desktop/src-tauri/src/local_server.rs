@@ -438,6 +438,41 @@ fn query_rds_allowed() -> bool {
     }
 }
 
+fn prepare_direct_log_dir(state_dir: &Path) -> Option<PathBuf> {
+    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let logs_root = state_dir.join("logs");
+    fs::create_dir_all(&logs_root).ok()?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let run_dir = logs_root.join(format!("direct-{now_ms}-{}-{seq}", std::process::id()));
+    fs::create_dir(&run_dir).ok()?;
+
+    // Keep the most recent 10 direct-desktop log directories so disk stays bounded
+    // while preserving recent crash/session logs across restarts.
+    const KEEP_RECENT: usize = 10;
+    if let Ok(entries) = fs::read_dir(&logs_root) {
+        let mut dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (path.is_dir() && name.starts_with("direct-")).then_some((name, path))
+            })
+            .collect();
+        if dirs.len() > KEEP_RECENT {
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            let excess = dirs.len() - KEEP_RECENT;
+            for (_, stale) in dirs.into_iter().take(excess) {
+                let _ = fs::remove_dir_all(stale);
+            }
+        }
+    }
+    Some(run_dir)
+}
+
 fn resolve_registered_tip_dll() -> Option<PathBuf> {
     let key_path = wide(r"SOFTWARE\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32");
     let mut key = HKEY::default();
@@ -1043,8 +1078,7 @@ impl LocalServer {
         if config.allow_passkey {
             cmd.arg("--allow-passkey");
         }
-        let log_dir = state_dir.join("logs");
-        if fs::create_dir_all(&log_dir).is_ok() {
+        if let Some(log_dir) = prepare_direct_log_dir(&state_dir) {
             cmd.arg("--log-directory").arg(&log_dir);
         }
         if let Some(tip_dll) = resolve_registered_tip_dll() {
@@ -1644,5 +1678,26 @@ mod tests {
         assert!(trust.revoke_client(&client.id).expect("revoke"));
         assert!(trust.list_clients().expect("list after revoke").is_empty());
         drop(server);
+    }
+
+    #[test]
+    fn direct_log_dirs_are_unique_per_launch_and_pruned() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut created = Vec::new();
+        for _ in 0..12 {
+            let dir = prepare_direct_log_dir(temp.path()).expect("log dir");
+            // Matches windows-host Logs::open File::create_new requirement.
+            fs::File::create_new(dir.join("host.stdout.jsonl")).expect("stdout log");
+            fs::File::create_new(dir.join("host.stderr.log")).expect("stderr log");
+            created.push(dir);
+        }
+        let unique: std::collections::HashSet<_> = created.iter().collect();
+        assert_eq!(unique.len(), 12);
+        let remaining = fs::read_dir(temp.path().join("logs"))
+            .expect("logs dir")
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count();
+        assert_eq!(remaining, 10);
     }
 }
