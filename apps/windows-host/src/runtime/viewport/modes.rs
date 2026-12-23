@@ -152,10 +152,21 @@ impl Modes {
                 }
             }
         }
-        let current = mode_native::inspect(target)?;
+        let current = match mode_native::inspect(target) {
+            Ok(current) => current,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<anyremote_windows_control::Error>(),
+                    Some(anyremote_windows_control::Error::StateChanged)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let pending = self.pending.as_ref().expect("retained native completion");
         match pending.completed.expect("completed native write") {
-            Some(observed) if current.same_placement(&observed) => {}
+            Some(observed) if current.same_settled_state(&observed) => {}
             Some(_) => {
                 // The synchronous operation ended, then another placement won.
                 // Preserve it; never adopt that later shape as our own result.
@@ -253,9 +264,20 @@ impl Runtime {
             source.target.id() == target.id() && !source.retiring,
             "window-mode root changed"
         );
+        source.modes.before_update(
+            target,
+            source.display.is_none() && !source.route.owns_connector(),
+        )?;
         source
             .modes
             .submit(target, mode_native::Action::Mode(action), permit)
+    }
+
+    pub(in crate::runtime) fn mode_worker_busy(&self) -> bool {
+        self.viewport
+            .source
+            .as_ref()
+            .is_some_and(|s| s.modes.worker.busy())
     }
 
     pub(in crate::runtime) fn poll_mode_action(&mut self) -> Result<Option<WindowMode>> {

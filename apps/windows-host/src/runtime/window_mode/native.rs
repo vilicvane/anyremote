@@ -119,6 +119,15 @@ impl Observation {
         first == *other
     }
 
+    /// True when two post-write observations describe the exact same window
+    /// identity, show state, placement, geometry, and monitor, ignoring only
+    /// trailing WinEvent revision bumps emitted by our own ShowWindow call.
+    pub(crate) fn same_settled_state(&self, other: &Self) -> bool {
+        let mut first = *self;
+        first.revisions = other.revisions;
+        first == *other
+    }
+
     /// Recheck native restore intent after the separate viewport geometry gate.
     /// A display rollback may change ordinary physical geometry, but does not
     /// authorize adopting new hidden restore bounds, flags or min/max positions.
@@ -275,6 +284,24 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    pub(super) fn expected_mode(self, before: Observation) -> Option<WindowMode> {
+        match self {
+            Self::Mode(WindowModeAction::Minimize) => Some(WindowMode::Minimized),
+            Self::Mode(WindowModeAction::Maximize) => Some(WindowMode::Maximized),
+            Self::Mode(WindowModeAction::ShowNormal) => Some(WindowMode::Normal),
+            Self::Mode(WindowModeAction::Restore) => {
+                if before.mode == WindowMode::Minimized
+                    && before.placement.flags & WPF_RESTORETOMAXIMIZED.0 != 0
+                {
+                    Some(WindowMode::Maximized)
+                } else {
+                    Some(WindowMode::Normal)
+                }
+            }
+            Self::Restore(placement) => mode_from_show(placement.show_command),
+        }
+    }
+
     fn prepare(self, target: &TrackedWindow, expected: Observation) -> Result<()> {
         let current = inspect(target)?;
         ensure!(

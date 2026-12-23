@@ -255,11 +255,19 @@ impl Runtime {
                         hit: hit.hit,
                     }
                 }
-                Err(error) => ServerEvent::Error {
-                    request_id: query.request,
-                    attachment: Some(query.attachment),
-                    error: Self::failure(control_error_code(&error), error),
-                },
+                Err(error) => {
+                    crate::diagnostic!(
+                        "window hit test rejected: attachment={} request={} error={}",
+                        query.attachment,
+                        query.request.get(),
+                        error
+                    );
+                    ServerEvent::Error {
+                        request_id: query.request,
+                        attachment: Some(query.attachment),
+                        error: Self::failure(control_error_code(&error), error),
+                    }
+                }
             };
         self.control_event(query.connection, event);
     }

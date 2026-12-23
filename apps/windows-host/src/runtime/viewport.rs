@@ -188,7 +188,7 @@ impl Viewports {
         });
         request
             .into_iter()
-            .chain(self.mode_request.map(|request| request.deadline))
+            .chain(self.mode_request.map(window_mode::Request::wake_at))
             .chain(
                 self.source
                     .as_ref()

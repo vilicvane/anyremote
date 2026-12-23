@@ -114,6 +114,15 @@ impl Ime {
             self.retried_open = true;
         }
     }
+    pub fn active_target(&self) -> Option<Target> {
+        (!self.blocked
+            && !self.retiring
+            && (self.generation.is_some()
+                || matches!(self.pending, Some((_, Request::Open)))))
+            .then_some(self.target)
+            .flatten()
+    }
+
     pub fn editor(&self) -> Option<Editor> {
         let context = self.context.as_ref()?;
         if self.blocked || self.retiring || !(context.can_insert || context.supported) {

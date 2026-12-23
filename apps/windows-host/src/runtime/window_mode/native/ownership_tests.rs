@@ -106,3 +106,34 @@ fn normal_dpi_geometry_requires_exact_workspace_offset_and_unchanged_restore_int
     after.placement.flags = WPF_RESTORETOMAXIMIZED.0;
     assert!(!after.matches_display_restoration(&before));
 }
+
+#[test]
+fn settled_state_ignores_trailing_revisions_and_expected_mode_tracks_restore_flag() {
+    let before = maximized();
+    let mut after = before;
+    after.revisions = [9, 10, 11];
+    assert!(after.same_settled_state(&before));
+    after.window.right += 1;
+    assert!(!after.same_settled_state(&before));
+
+    assert_eq!(
+        Action::Mode(WindowModeAction::Minimize).expected_mode(before),
+        Some(WindowMode::Minimized)
+    );
+    assert_eq!(
+        Action::Mode(WindowModeAction::ShowNormal).expected_mode(before),
+        Some(WindowMode::Normal)
+    );
+    let mut min_to_max = before;
+    min_to_max.mode = WindowMode::Minimized;
+    min_to_max.placement.flags = WPF_RESTORETOMAXIMIZED.0;
+    assert_eq!(
+        Action::Mode(WindowModeAction::Restore).expected_mode(min_to_max),
+        Some(WindowMode::Maximized)
+    );
+    min_to_max.placement.flags = 0;
+    assert_eq!(
+        Action::Mode(WindowModeAction::Restore).expected_mode(min_to_max),
+        Some(WindowMode::Normal)
+    );
+}

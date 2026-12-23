@@ -19,7 +19,7 @@ mod session;
 mod uia;
 
 #[cfg(windows)]
-pub use session::{Cleanup, Error, Event, Options, Session};
+pub use session::{Cleanup, Error, Event, Options, Session, TransientProfileLease};
 
 #[cfg(windows)]
 pub(crate) const CLSID: windows::core::GUID =

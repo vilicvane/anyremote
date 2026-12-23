@@ -68,7 +68,7 @@ fn physical_only(hwnd: HWND, physical: bool) {
         return;
     }
     if physical {
-        update_document(hwnd, None, None, None);
+        update_document(hwnd, None, None, None, false);
         // SAFETY: the viewer owns this HWND on the current GUI thread. Save
         // its exact prior association; the borrowed HIMC is never destroyed.
         let previous = unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
@@ -162,10 +162,10 @@ fn preedit(context: HIMC) -> Option<Preedit> {
 }
 
 fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
-    s.editor?;
     if let Some(placement) = s.placement {
         return Some(placement);
     }
+    s.editor?;
     let [x, y] = viewer::surface_context().last_click.get()?;
     // SAFETY: read-only DPI and client bounds queries on the viewer HWND.
     let (line_h, doc) = unsafe {
@@ -185,18 +185,26 @@ fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
     })
 }
 
-fn set_composition_font(hwnd: HWND, himc: HIMC, caret: Option<[i32; 4]>) {
-    // SAFETY: read-only DPI query on our viewer HWND.
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
-    let default_h = ((dpi * 18) / 96).max(14);
-    let min_h = ((dpi * 12) / 96).max(12);
-    let max_h = ((dpi * 36) / 96).max(32);
-    let height = caret
+fn composition_font_height(dpi: u32, caret: Option<[i32; 4]>) -> i32 {
+    let dpi = dpi.max(96) as i32;
+    let default_h = ((dpi * 20) / 96).max(16);
+    let min_h = ((dpi * 14) / 96).max(12);
+    let max_h = ((dpi * 48) / 96).max(36);
+    caret
         .map(|[_, top, _, bottom]| bottom.saturating_sub(top))
         .filter(|&h| h > 0)
-        .map_or(default_h, |h| h.clamp(min_h, max_h));
+        .map_or(default_h, |h| h.clamp(min_h, max_h))
+}
+
+fn set_composition_font(hwnd: HWND, himc: HIMC, caret: Option<[i32; 4]>) {
+    // SAFETY: read-only DPI query on our viewer HWND.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let height = composition_font_height(dpi, caret);
     let mut font = LOGFONTW {
-        lfHeight: -height,
+        // Positive lfHeight matches total cell height (tmHeight) to the caret
+        // height; negative lfHeight specifies em-height excluding internal
+        // leading, which oversizes the local composition box by ~33%.
+        lfHeight: height,
         lfWeight: FW_NORMAL.0 as i32,
         lfCharSet: DEFAULT_CHARSET,
         lfQuality: CLEARTYPE_QUALITY,
@@ -270,6 +278,14 @@ pub(crate) fn reposition(hwnd: HWND) {
     }
 }
 
+pub(crate) fn reposition_if_composing(hwnd: HWND) {
+    let _scope = viewer::enter_window(hwnd);
+    let composing = read_local(|s| s.composing);
+    if composing {
+        reposition(hwnd);
+    }
+}
+
 pub(crate) fn sync(
     hwnd: HWND,
     editor: Option<Editor>,
@@ -281,9 +297,35 @@ pub(crate) fn sync(
     // drains. Never repopulate an unfocused window's local document cache.
     // SAFETY: this queries the focus of the surface's owning thread.
     let editor = editor.filter(|_| unsafe { GetFocus() } == hwnd);
-    physical_only(hwnd, editor.is_none());
-    if editor.is_some() {
-        update_document(hwnd, editor, context, placement);
+    if editor.is_none() {
+        physical_only(hwnd, true);
+        return;
+    }
+    let was_suspended = viewer::surface_context()
+        .ime
+        .suspended_context
+        .get()
+        .is_some();
+    let prev_native = read_local(|s| s.editor.map(|e| e.native_composition));
+    // Populate `state.editor` before restoring the HIMC so the synchronous
+    // WM_IME_SETCONTEXT from ImmAssociateContext observes `native_composition`
+    // and suppresses ISC_SHOWUICOMPOSITIONWINDOW immediately.
+    if was_suspended {
+        write_local(|s| s.editor = editor);
+        physical_only(hwnd, false);
+    }
+    update_document(hwnd, editor, context, placement, was_suspended);
+    if !was_suspended && prev_native != editor.map(|e| e.native_composition) {
+        // SAFETY: Re-notify Windows' default IME UI window when switching
+        // between inline remote preedit and local fallback composition.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_IME_SETCONTEXT,
+                Some(WPARAM(1)),
+                Some(LPARAM(ISC_SHOWUIALL as isize)),
+            );
+        }
     }
 }
 
@@ -292,10 +334,11 @@ fn update_document(
     editor: Option<Editor>,
     context: Option<&Context>,
     placement: Option<ImePlacement>,
+    force_changed: bool,
 ) {
     let (cancel_old, place, scopes) = write_local(|state| {
         let old = state.editor;
-        let changed = old != editor;
+        let changed = force_changed || old != editor;
         let cancel_old = changed && state.composing;
         if changed {
             state.composing = false;
@@ -507,7 +550,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         }
         WM_IME_SETCONTEXT if w.0 == 0 => {
             // ImmAssociateContext itself can deliver this message synchronously.
-            update_document(hwnd, None, None, None);
+            update_document(hwnd, None, None, None, false);
             None
         }
         WM_IME_SETCONTEXT if editor.is_some_and(|e| e.native_composition) => {
@@ -528,12 +571,14 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                 cancel(hwnd);
                 return done;
             };
-            write_local(|s| {
+            let caret = write_local(|s| {
                 s.composing = true;
                 s.local_key = true;
                 s.cursor = 0;
                 s.echo.clear();
+                effective_placement(hwnd, s).map(|p| p.caret)
             });
+            set_position(hwnd, caret, 0xf, !editor.native_composition);
             viewer::enqueue(Event::Ime(editor, Edit::Start));
             editor.native_composition.then_some(LRESULT(0))
         }
@@ -670,23 +715,18 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
         }
         // SAFETY: the input length now covers the aligned Win32 ABI structure.
         let query = unsafe { &mut *ptr };
-        let (placement, cursor) = read_local(|s| {
-            let confirmed = if !s.composing {
-                Some(0)
-            } else if let Some(feed) = s.feed.as_ref() {
-                feed.composition.and_then(|[start, length]| {
-                    let [selection, selected] = feed.selection;
-                    let offset = selection.checked_sub(start)?;
-                    (selected == 0 && offset <= length && offset == s.cursor).then_some(offset)
-                })
-            } else if s.editor.is_some_and(|e| !e.native_composition) {
-                Some(s.cursor)
+        let (placement, valid_pos) = read_local(|s| {
+            // Windows IMEs (e.g. Microsoft Pinyin) query both dwCharPos = 0
+            // (start of composition) and dwCharPos = cursor while composing,
+            // often before remote surrounding-text feedback catches up over RTT.
+            let valid = if !s.composing {
+                query.dwCharPos == 0
             } else {
-                None
+                query.dwCharPos <= s.cursor
             };
-            (effective_placement(hwnd, s), confirmed)
+            (effective_placement(hwnd, s), valid)
         });
-        if Some(query.dwCharPos) == cursor
+        if valid_pos
             && let Some(ImePlacement {
                 caret: [left, top, _, bottom],
                 document: [l, t, r, b],

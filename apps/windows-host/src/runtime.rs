@@ -1599,6 +1599,9 @@ impl Runtime {
             }
         }
         self.state.disconnect(connection);
+        if self.clients.is_empty() {
+            self.text.release_profile_lease();
+        }
         if let Err(error) = self.restore_workspace_displays() {
             crate::diagnostic!("workspace display restore on disconnect: {error:#}");
         }
@@ -2066,6 +2069,28 @@ impl Runtime {
                 self.fit_unreachable_press(connection, request.attachment, mapping, point)
         {
             crate::diagnostic!("offscreen press placement skipped: {error:#}");
+        }
+        if let Err(error) = &result
+            && matches!(
+                request.command,
+                InputCommand::BeginClick { .. } | InputCommand::Button { .. }
+            )
+        {
+            let kind = match &request.command {
+                InputCommand::BeginClick { button, .. } => format!("begin_click:{button:?}"),
+                InputCommand::Button { button, down, .. } => {
+                    format!("button:{button:?}:{}", if *down { "down" } else { "up" })
+                }
+                _ => unreachable!(),
+            };
+            crate::diagnostic!(
+                "pointer input rejected: attachment={} request={} kind={} code={:?} error={}",
+                request.attachment,
+                request.id.get(),
+                kind,
+                rejection_code,
+                error
+            );
         }
         let (sequence, outcome) = match result {
             Ok(sequence) => (sequence, InputOutcome::Accepted),

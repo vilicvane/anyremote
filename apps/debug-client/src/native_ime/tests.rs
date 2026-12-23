@@ -144,6 +144,80 @@ fn document_feed_checks_capacity_and_utf16_offsets() {
 }
 
 #[test]
+fn composition_font_height_matches_caret_cell_height_and_clamps_by_dpi() {
+    assert_eq!(composition_font_height(96, Some([10, 20, 12, 42])), 22);
+    assert_eq!(composition_font_height(192, Some([10, 40, 12, 84])), 44);
+    assert_eq!(composition_font_height(192, None), 40);
+    assert_eq!(composition_font_height(192, Some([0, 0, 2, 4])), 28);
+    assert_eq!(composition_font_height(192, Some([0, 0, 2, 300])), 96);
+}
+
+#[test]
+fn query_char_position_answers_composition_start_and_cursor_without_feed_rtt() {
+    struct StaticWindow(HWND);
+    impl Drop for StaticWindow {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window created in this test.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    // SAFETY: hidden private STATIC window used solely for ClientToScreen in IMR_QUERYCHARPOSITION.
+    let window = StaticWindow(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            200,
+            200,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let hwnd = window.0;
+    write_local(|s| {
+        s.editor = Some(editor());
+        s.composing = true;
+        s.cursor = 4;
+        s.feed = None;
+        s.placement = Some(ImePlacement {
+            caret: [24, 48, 26, 92],
+            document: [0, 0, 200, 200],
+        });
+    });
+
+    for (pos, expected) in [(0, 1), (2, 1), (4, 1), (5, 0)] {
+        let mut query = IMECHARPOSITION {
+            dwSize: size_of::<IMECHARPOSITION>() as u32,
+            dwCharPos: pos,
+            ..Default::default()
+        };
+        // SAFETY: `query` is a valid, sized IMECHARPOSITION buffer.
+        let result = unsafe {
+            request(
+                hwnd,
+                IMR_QUERYCHARPOSITION as usize,
+                (&raw mut query) as isize,
+            )
+            .0
+        };
+        assert_eq!(result, expected, "dwCharPos={pos}");
+        if expected == 1 {
+            assert_eq!(query.cLineHeight, 44);
+        }
+    }
+
+    write_local(|s| *s = Local::default());
+}
+
+#[test]
 #[ignore = "requires a Windows interactive session with an IMM context"]
 fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};

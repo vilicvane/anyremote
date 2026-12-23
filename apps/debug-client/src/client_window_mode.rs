@@ -1,7 +1,7 @@
 //! Synchronize the OS show state separately from the drawable viewport. Only
 //! native user transitions enqueue commands. A directory update never does.
 use super::*;
-use anyremote_session::{ActivationOutcome, WindowMode, WindowModeAction};
+use anyremote_session::{ActivationOutcome, ErrorCode, WindowMode, WindowModeAction};
 
 #[derive(Clone, Copy)]
 struct LocalChange {
@@ -34,6 +34,8 @@ pub(in crate::client) struct Modes {
     local: Option<LocalChange>,
     generation: u64,
     wire: Option<u64>,
+    sent_action: Option<WindowModeAction>,
+    minimize_retries: u8,
     /// Wire ID and source root for the user's explicit foreground request.
     activation: Option<(u64, u64)>,
     needs_viewport: bool,
@@ -68,6 +70,7 @@ impl Modes {
         });
         self.reflect = None;
         self.needs_viewport = true;
+        self.minimize_retries = 0;
     }
 
     /// Record that the local viewer has already restored itself in lockstep
@@ -119,6 +122,8 @@ impl Modes {
         if event.request_id().is_none_or(|id| id.get() != wire) {
             return Ok(());
         }
+        let sent = self.sent_action.take();
+        let mut transient_error = false;
         match event {
             ServerEvent::WindowModeResult {
                 attachment: id,
@@ -127,13 +132,40 @@ impl Modes {
                 ..
             } if *id == attachment && *generation == self.generation => {
                 self.actual = Some(*mode);
+                self.minimize_retries = 0;
             }
-            ServerEvent::Error { attachment: id, .. } if id.is_none_or(|id| id == attachment) => {}
+            ServerEvent::Error {
+                attachment: id,
+                error,
+                ..
+            } if id.is_none_or(|id| id == attachment) => {
+                transient_error = matches!(
+                    error.code,
+                    ErrorCode::Busy | ErrorCode::StaleGeometry | ErrorCode::CleanupPending
+                );
+            }
             _ => bail!("unexpected reply to window mode request"),
         }
         self.wire = None;
         if self.local.is_none() {
-            self.reflect = self.actual;
+            if sent == Some(WindowModeAction::Minimize) {
+                if transient_error && self.minimize_retries < 3 {
+                    self.minimize_retries += 1;
+                    self.local = Some(LocalChange {
+                        previous: self.actual.unwrap_or(WindowMode::Normal),
+                        current: WindowMode::Minimized,
+                        requested_foreground: false,
+                    });
+                } else if self.actual == Some(WindowMode::Minimized) {
+                    self.reflect = Some(WindowMode::Minimized);
+                } else {
+                    // Never force a user-minimized local window back onto the
+                    // screen when the remote app refused or failed to minimize.
+                    self.reflect = None;
+                }
+            } else {
+                self.reflect = self.actual;
+            }
         }
         Ok(())
     }
@@ -177,13 +209,19 @@ impl Client {
         }
         for (id, slot) in &mut self.views.parked {
             // A title-bar click can deliver WM_SIZE before SelectView returns.
-            // Keep it only while that exact HWND owns the pending selection.
-            if slot.modes.local.is_some()
-                && !((self.views.native_selection == Some(*id)
+            // Keep non-minimize intents only while that exact HWND owns the
+            // pending selection, and never pop a locally minimized parked window
+            // back onto the screen.
+            if let Some(change) = slot.modes.local {
+                if change.current == WindowMode::Minimized {
+                    slot.modes.local = None;
+                    slot.modes.reflect = None;
+                } else if !((self.views.native_selection == Some(*id)
                     || self.views.focus_request == Some(*id))
                     && slot.viewer.has_input_focus())
-            {
-                slot.modes.discard_local();
+                {
+                    slot.modes.discard_local();
+                }
             }
             slot.modes.reflect(&slot.viewer);
         }
@@ -242,12 +280,14 @@ impl Client {
                 .generation
                 .checked_add(1)
                 .context("window mode generation exhausted")?;
+            let action = change.action(modes.actual);
             let command = Control::SetWindowMode {
                 attachment: target.attachment,
                 generation,
-                action: change.action(modes.actual),
+                action,
             };
             modes.wire = Some(self.core.control(0, command, Instant::now())?);
+            modes.sent_action = Some(action);
             modes.generation = generation;
             return Ok(());
         }
@@ -457,5 +497,55 @@ mod tests {
         modes.observe(Some(WindowMode::Normal), false);
         assert!(!modes.blocks_input());
         assert!(modes.reflect.is_none());
+    }
+
+    #[test]
+    fn failed_or_transient_minimize_never_unminimizes_the_local_window() {
+        let mut modes = Modes::default();
+        modes.observe(Some(WindowMode::Normal), false);
+        modes.local(WindowMode::Normal, WindowMode::Minimized);
+        modes.local.take();
+        modes.wire = Some(30);
+        modes.sent_action = Some(WindowModeAction::Minimize);
+        modes.generation = 1;
+
+        // Transient host error schedules a bounded retry without popping the window back up.
+        modes
+            .reply(
+                &ServerEvent::Error {
+                    request_id: RequestId::new(30).unwrap(),
+                    attachment: Some(9),
+                    error: anyremote_session::Failure {
+                        code: ErrorCode::Busy,
+                        message: "window catalog changed".into(),
+                    },
+                },
+                9,
+            )
+            .unwrap();
+        assert!(modes.reflect.is_none());
+        assert_eq!(
+            modes.local.map(|c| c.current),
+            Some(WindowMode::Minimized)
+        );
+
+        // Permanent refusal or Normal reply still keeps the user's local window minimized.
+        modes.local.take();
+        modes.wire = Some(31);
+        modes.sent_action = Some(WindowModeAction::Minimize);
+        modes.generation = 2;
+        modes
+            .reply(
+                &ServerEvent::WindowModeResult {
+                    request_id: RequestId::new(31).unwrap(),
+                    attachment: 9,
+                    generation: 2,
+                    mode: WindowMode::Normal,
+                },
+                9,
+            )
+            .unwrap();
+        assert!(modes.reflect.is_none());
+        assert!(modes.local.is_none());
     }
 }

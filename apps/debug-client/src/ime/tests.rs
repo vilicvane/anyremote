@@ -498,3 +498,21 @@ fn window_mode_accepts_caret_inside_custom_titlebar_within_outer_bounds() {
         })
     );
 }
+
+#[test]
+fn active_target_tracks_open_and_opening_leases_only() {
+    let mut ime = Ime::default();
+    assert_eq!(ime.active_target(), None);
+
+    let cmd = ime.next(Some(TARGET), AUTH, None).unwrap();
+    ime.sent(1, &cmd);
+    assert_eq!(ime.active_target(), Some(TARGET));
+
+    ime.server(&reply(1, snapshot(true)));
+    assert_eq!(ime.active_target(), Some(TARGET));
+
+    // Closing the lease immediately clears active_target so KeepOpen won't revive it.
+    let close = ime.next(None, AUTH, None).unwrap();
+    assert!(matches!(close, TextCommand::Close { generation: 9 }));
+    assert_eq!(ime.active_target(), None);
+}

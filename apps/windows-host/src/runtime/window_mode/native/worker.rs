@@ -1,5 +1,6 @@
 use super::{Action, Observation, inspect};
 use anyhow::{Context, Result, anyhow, ensure};
+use anyremote_session::WindowMode;
 use anyremote_windows_control::TrackedWindow;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -9,6 +10,7 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 const QUEUED: u8 = 0;
@@ -126,19 +128,11 @@ impl Worker {
                     },
                     |_pixels| {
                         let result = action.execute(&target, expected);
-                        // Reading twice can absorb our own delivered WinEvent. Never
-                        // issue a second write, and never convert uncertainty to success.
-                        let observation = match inspect(&target) {
-                            Err(error)
-                                if matches!(
-                                    error.downcast_ref::<anyremote_windows_control::Error>(),
-                                    Some(anyremote_windows_control::Error::StateChanged)
-                                ) =>
-                            {
-                                inspect(&target).ok()
-                            }
-                            result => result.ok(),
-                        };
+                        let observation = observe_after_execute(
+                            &target,
+                            action.expected_mode(expected),
+                            result.is_ok(),
+                        );
                         Completion::Finished {
                             result,
                             observation: observation.map(Box::new),
@@ -247,6 +241,46 @@ fn run<T>(
         return Completion::Cancelled;
     }
     execute(prepared)
+}
+
+/// Cross-process `ShowWindow` posts the show-state transition to the target UI
+/// thread and returns before that thread processes it. Poll boundedly (up to
+/// 250 ms) until `inspect` stabilizes at `target_mode`; in-process or already-
+/// settled windows return immediately on the first read with zero sleep.
+fn observe_after_execute(
+    target: &TrackedWindow,
+    target_mode: Option<WindowMode>,
+    succeeded: bool,
+) -> Option<Observation> {
+    let deadline = if succeeded {
+        Instant::now() + Duration::from_millis(250)
+    } else {
+        Instant::now()
+    };
+    let mut last_observed = None;
+    loop {
+        match inspect(target) {
+            Ok(obs) => {
+                let settled = target_mode.is_none_or(|want| obs.mode() == want);
+                if settled || Instant::now() >= deadline {
+                    return Some(obs);
+                }
+                last_observed = Some(obs);
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<anyremote_windows_control::Error>(),
+                    Some(anyremote_windows_control::Error::StateChanged)
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return inspect(target).ok().or(last_observed);
+                }
+            }
+            Err(_) => return last_observed,
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]

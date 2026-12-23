@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,6 +23,10 @@ use windows::{
         System::{StationsAndDesktops::*, Threading::*},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                SetThreadDpiAwarenessContext,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -757,6 +761,31 @@ fn execute_unicode_insert(
     Some(after_ctx)
 }
 
+struct PhysicalDpiScope(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalDpiScope {
+    fn enter() -> Self {
+        // SAFETY: Sets thread-local DPI awareness to PMv2 for the lifetime of
+        // this dedicated text worker thread so GetGUIThreadInfo, ClientToScreen,
+        // GetWindowRect, MSAA accLocation, and UIA queries all return physical
+        // pixels matching WindowSnapshot; Drop restores the prior context.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self(previous)
+    }
+}
+
+impl Drop for PhysicalDpiScope {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: restores this worker thread's previous DPI awareness context.
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
 fn run_worker(
     shared: Arc<Shared>,
     mut desktop: Desktop,
@@ -765,6 +794,7 @@ fn run_worker(
     lease: [u64; 2],
     notice: String,
 ) {
+    let _dpi = PhysicalDpiScope::enter();
     let had_tip = options.is_some();
     // SAFETY: this is a fresh worker with no windows/hooks. The initial handle
     // is borrowed and remains valid for the thread's lifetime; never close it.
@@ -966,19 +996,66 @@ fn pump_focus_events() -> bool {
     FOCUS_EVENT_PENDING.replace(false)
 }
 
+static ACTIVE_PROFILE_LEASES: AtomicUsize = AtomicUsize::new(0);
+static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Session-scoped lease that keeps the hidden TSF TIP profile transiently
+/// enabled for a single registered language across individual window text
+/// sessions, avoiding per-window `EnableLanguageProfile` registry/broadcast
+/// churn while keeping the workstation's local input switcher clean whenever
+/// no remote session is active.
+pub struct TransientProfileLease {
+    guard: Option<TransientProfileGuard>,
+}
+
+impl TransientProfileLease {
+    /// Enable one registered language of our hidden TIP if none is enabled yet.
+    /// Releasing the returned lease disables only the language it enabled.
+    pub fn acquire_for_thread(tid: u32) -> Self {
+        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) == 0 {
+            TransientProfileGuard::acquire_inner(tid)
+        } else {
+            TransientProfileGuard { disable_lang: None }
+        };
+        ACTIVE_PROFILE_LEASES.fetch_add(1, Ordering::AcqRel);
+        Self { guard: Some(guard) }
+    }
+}
+
+impl Drop for TransientProfileLease {
+    fn drop(&mut self) {
+        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.guard.take());
+        ACTIVE_PROFILE_LEASES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Transiently enables our hidden TSF TIP profile for a single registered
 /// language during an active remote text lease, and disables that exact
 /// language immediately on drop so the workstation's local `Win+Space` input
 /// switcher stays uncluttered while idle or after control returns.
 ///
-/// If any registered profile of our TIP is already explicitly enabled for this
-/// user (e.g. via `anyremote-windows-text-service enable`), this guard is a no-op.
+/// If a process-level `TransientProfileLease` is already active or any
+/// registered profile of our TIP is already explicitly enabled for this user
+/// (e.g. via `anyremote-windows-text-service enable`), this guard is a no-op.
 struct TransientProfileGuard {
     disable_lang: Option<u16>,
 }
 
 impl TransientProfileGuard {
     fn acquire_for_thread(tid: u32) -> Self {
+        if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) > 0 {
+            return Self { disable_lang: None };
+        }
+        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) > 0 {
+            return Self { disable_lang: None };
+        }
+        Self::acquire_inner(tid)
+    }
+
+    fn acquire_inner(tid: u32) -> Self {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
         // SAFETY: read-only keyboard layout query for the target thread.
         let hkl = unsafe {
@@ -1180,23 +1257,28 @@ fn run_session(
                 &dispatched,
             ) {
                 Ok((bridge, mut reply)) if reply.accepted => {
+                    let mut ready_before = before;
+                    if !shared.revoked.load(Ordering::Acquire) {
+                        let snap_before = target.snapshot().ok();
+                        if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
+                            && snap_reply.accepted
+                        {
+                            reply = snap_reply;
+                            if snap_before.is_some() {
+                                ready_before = snap_before;
+                            }
+                        }
+                    }
                     let last_tsf_supported = reply.context.supported;
                     let last_tsf_can_insert = reply.context.can_insert;
                     let last_epoch = reply.context.epoch.max(1);
                     if !shared.revoked.load(Ordering::Acquire) {
                         enrich_context(&target, target_pid, &uia, &mut reply.context);
-                        let observed = geometry(&target, before, &mut reply.context);
+                        let observed = geometry(&target, ready_before, &mut reply.context);
                         shared.emit(Event::Ready {
                             context: reply.context,
                             geometry: observed,
                         });
-                        // Collect an immediate post-Ready TSF snapshot so editors whose
-                        // TIP profile was already active publish full caret/context right away.
-                        shared
-                            .queue
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .refresh = true;
                     }
                     Backend::Tip {
                         bridge: Some(bridge),

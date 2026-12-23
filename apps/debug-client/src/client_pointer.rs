@@ -33,6 +33,20 @@ enum SnapStage {
     AwaitPlacement,
 }
 
+/// How the active pointer gesture interacts with remote text lease lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PointerTextPolicy {
+    /// Pointer is idle; IME may freely open or remain open for the focused target.
+    Ready,
+    /// A click or hit-test is active inside content: keep an already-open text
+    /// lease alive (avoiding TSF Close/Open churn on every click) while deferring
+    /// any brand-new text lease Open until the press settles.
+    KeepOpen,
+    /// A native frame or window-move gesture owns the pointer: close any active
+    /// text lease so local composition never collides with window movement.
+    Close,
+}
+
 /// A pending arbitration owns its DOWN observation. The source keeps the input
 /// route when projection of its native window geometry can no longer continue.
 #[derive(Default)]
@@ -72,13 +86,24 @@ impl PointerRoute {
         }
     }
 
-    /// A pending hit can change focus. Once Windows takes the press for a
-    /// system move/size, defer editor discovery until UP, across all frames.
-    pub(super) fn allows_text_input(&self) -> bool {
+    /// Ordinary clicks inside content must not tear down and reopen an already
+    /// active text lease (which triggers TSF profile/hook churn mid-click), nor
+    /// open a fresh text lease while a press is held. Native frame and window
+    /// move gestures always close the lease until UP.
+    pub(super) fn text_input_policy(&self) -> PointerTextPolicy {
         match self {
-            Self::Direct => true,
-            Self::Hit { .. } | Self::Activating { .. } | Self::Native(_) => false,
-            Self::Source(press) | Self::Mapped(press) => !press.moving_window(),
+            Self::Direct => PointerTextPolicy::Ready,
+            Self::Hit { .. } | Self::Activating { .. } => PointerTextPolicy::KeepOpen,
+            Self::Native(_) => PointerTextPolicy::Close,
+            Self::Source(press) | Self::Mapped(press) => {
+                if press.moving_window() {
+                    PointerTextPolicy::Close
+                } else if self.owns_delivered_press() {
+                    PointerTextPolicy::KeepOpen
+                } else {
+                    PointerTextPolicy::Ready
+                }
+            }
         }
     }
 
@@ -1711,5 +1736,44 @@ mod tests {
         assert!(input.original_point(10, Some([-490, 132])).is_some());
         assert!(input.release(10, Instant::now()));
         assert!(!route.holds_pointer_focus());
+    }
+
+    #[test]
+    fn content_clicks_keep_open_text_leases_while_frame_gestures_close_them() {
+        let frame = crate::test_support::header(1, 1);
+        assert_eq!(PointerRoute::Direct.text_input_policy(), PointerTextPolicy::Ready);
+
+        let pending_hit = PointerRoute::Hit {
+            test: HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()),
+            source: Some(Box::new(viewer::SourceDrag::test_press())),
+        };
+        assert_eq!(pending_hit.text_input_policy(), PointerTextPolicy::KeepOpen);
+
+        let activating = PointerRoute::Activating {
+            test: HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()),
+            press: Box::new(viewer::SourceDrag::test_press()),
+        };
+        assert_eq!(activating.text_input_policy(), PointerTextPolicy::KeepOpen);
+
+        let native = PointerRoute::Native(HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()));
+        assert_eq!(native.text_input_policy(), PointerTextPolicy::Close);
+
+        let mut source = viewer::SourceDrag::test_press();
+        assert!(source.promote(
+            anyremote_session::RequestId::new(6).unwrap(),
+            true,
+            true,
+            Vec::new(),
+            true,
+        ));
+        let mut route = PointerRoute::Source(Box::new(source));
+        assert_eq!(route.text_input_policy(), PointerTextPolicy::KeepOpen);
+
+        let PointerRoute::Source(press) = &mut route else {
+            unreachable!()
+        };
+        assert!(press.move_at(10, [-540, 72], None));
+        assert!(press.release(10, Instant::now()));
+        assert_eq!(route.text_input_policy(), PointerTextPolicy::Ready);
     }
 }

@@ -24,7 +24,22 @@ pub(super) struct Request {
     generation: u64,
     action: WindowModeAction,
     pub(super) deadline: Instant,
+    next_retry: Option<Instant>,
     submitted: bool,
+}
+
+impl Request {
+    pub(super) fn wake_at(self) -> Instant {
+        self.next_retry
+            .map_or(self.deadline, |retry| retry.min(self.deadline))
+    }
+}
+
+fn is_transient_mode_observation(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<anyremote_windows_control::Error>(),
+        Some(anyremote_windows_control::Error::StateChanged)
+    )
 }
 
 impl Runtime {
@@ -41,13 +56,25 @@ impl Runtime {
             !self.viewport.busy() && self.activation.is_none(),
             "window is changing"
         );
-        self.require_observed()?;
+        if let Err(error) = self.require_observed() {
+            if self.window_revision_advanced() {
+                self.require_observed()?;
+            } else {
+                return Err(error);
+            }
+        }
         let target = self.mode_target(connection, attachment)?;
         ensure!(
             self.authority.check_placement_cleanup()?,
             "original window placement grant expired"
         );
-        self.admit_mode_generation(&target, generation)?;
+        if let Err(error) = self.admit_mode_generation(&target, generation) {
+            if is_transient_mode_observation(&error) {
+                self.admit_mode_generation(&target, generation)?;
+            } else {
+                return Err(error);
+            }
+        }
         self.advance_input_scene("window mode started");
         self.viewport.mode_request = Some(Request {
             connection,
@@ -58,6 +85,7 @@ impl Runtime {
             // Bound the network wait. An entered native call retains its
             // cleanup owner beyond this deadline, just like a viewport resize.
             deadline: Instant::now() + Duration::from_secs(5),
+            next_retry: None,
             submitted: false,
         });
         self.release_view();
@@ -125,6 +153,15 @@ impl Runtime {
                     .is_some_and(|r| r.submitted);
                 let cause = error.downcast_ref::<NotApplied>().map_or(&error, |e| &e.0);
                 let failure = Self::failure(control_error_code(cause), format!("{error:#}"));
+                crate::diagnostic!(
+                    "window mode failed: attachment={} request={} action={:?} submitted={} code={:?} error={:#}",
+                    request.attachment,
+                    request.id.get(),
+                    request.action,
+                    submitted,
+                    failure.code,
+                    error
+                );
                 self.control_event(
                     request.connection,
                     ServerEvent::Error {
@@ -141,19 +178,36 @@ impl Runtime {
     }
 
     fn apply_window_mode(&mut self, request: Request) -> Result<Option<WindowMode>> {
-        ensure!(
-            Instant::now() < request.deadline,
-            "window mode confirmation timed out"
-        );
+        let now = Instant::now();
+        ensure!(now < request.deadline, "window mode confirmation timed out");
+        if let Some(slot) = self.viewport.mode_request.as_mut() {
+            slot.next_retry = None;
+        }
         self.require_selected(request.connection, request.attachment)?;
         if !request.submitted {
             if self.poll_cleanup(false) != CleanupResult::Complete {
                 return Ok(None);
             }
-            self.require_observed()?;
+            if let Err(error) = self.require_observed() {
+                if is_transient_mode_observation(&error) {
+                    if let Some(slot) = self.viewport.mode_request.as_mut() {
+                        slot.next_retry = Some(now + Duration::from_millis(10));
+                    }
+                    return Ok(None);
+                }
+                return Err(error);
+            }
             let target = self.mode_target(request.connection, request.attachment)?;
             let permit = self.authority.mode_permit(false)?;
-            self.submit_mode_action(&target, request.action, permit)?;
+            if let Err(error) = self.submit_mode_action(&target, request.action, permit) {
+                if is_transient_mode_observation(&error) {
+                    if let Some(slot) = self.viewport.mode_request.as_mut() {
+                        slot.next_retry = Some(now + Duration::from_millis(10));
+                    }
+                    return Ok(None);
+                }
+                return Err(error);
+            }
             self.viewport
                 .mode_request
                 .as_mut()
@@ -161,6 +215,14 @@ impl Runtime {
                 .submitted = true;
         }
         let Some(mode) = self.poll_mode_action()? else {
+            // If the worker already finished and actor-side inspect hit a
+            // transient StateChanged, schedule a short wake instead of sleeping
+            // until the 5-second request deadline.
+            if !self.mode_worker_busy()
+                && let Some(slot) = self.viewport.mode_request.as_mut()
+            {
+                slot.next_retry = Some(now + Duration::from_millis(10));
+            }
             return Ok(None);
         };
         // Retire mapping IDs and cached capture pixels even through a fast
@@ -209,6 +271,7 @@ mod tests {
             generation: 1,
             action: WindowModeAction::Minimize,
             deadline: Instant::now(),
+            next_retry: None,
             submitted: false,
         };
         host.viewport.mode_request = Some(waiting);

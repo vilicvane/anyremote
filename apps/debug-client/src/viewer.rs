@@ -503,12 +503,13 @@ unsafe extern "system" fn surface_proc(
                 if down {
                     if button != Button::Left {
                         frame::clear_click();
-                    } else {
-                        current().last_click.set(Some(point(lparam)));
-                        crate::native_ime::reposition(hwnd);
                     }
                     let _ = SetFocus(Some(hwnd));
                     SetCapture(hwnd);
+                    if button == Button::Left {
+                        current().last_click.set(Some(point(lparam)));
+                        crate::native_ime::reposition_if_composing(hwnd);
+                    }
                     if current().contact.get() == 0 {
                         let id = current().next_press.get().wrapping_add(1).max(1);
                         current().next_press.set(id);

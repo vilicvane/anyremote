@@ -6,7 +6,7 @@ use anyremote_session::{
 };
 use anyremote_text::{Context, Failure, FailureKind, Reply};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
-use anyremote_windows_text::{Cleanup, Event, Options, Session};
+use anyremote_windows_text::{Cleanup, Event, Options, Session, TransientProfileLease};
 use std::{path::PathBuf, time::Duration};
 use windows::Win32::Foundation::HANDLE;
 
@@ -312,6 +312,9 @@ pub(crate) struct TextHost {
     installation: Option<PathBuf>,
     next_generation: u64,
     lease: Option<Lease>,
+    // Declared after `lease` so active TSF sessions finish restoring before the
+    // transient TIP profile is disabled on drop.
+    profile_lease: Option<TransientProfileLease>,
     #[cfg(test)]
     cleanup_observation: Option<(u64, CleanupResult)>,
 }
@@ -412,8 +415,19 @@ impl TextHost {
             installation,
             next_generation: 1,
             lease: None,
+            profile_lease: None,
             #[cfg(test)]
             cleanup_observation: None,
+        }
+    }
+
+    pub fn has_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    pub fn release_profile_lease(&mut self) {
+        if self.lease.is_none() {
+            self.profile_lease = None;
         }
     }
 
@@ -480,16 +494,23 @@ impl TextHost {
         self.next_generation = generation
             .checked_add(1)
             .ok_or_else(|| failure(FailureKind::Unavailable, "text generation exhausted"))?;
-        let layout_revision = target.snapshot().map_err(control_failure)?.layout_revision;
+        let snapshot = target.snapshot().map_err(control_failure)?;
+        let layout_revision = snapshot.layout_revision;
         let session = match self.installation.clone() {
-            Some(dll) => Session::open(
-                target.clone(),
-                Options {
-                    tip_dll: dll,
-                    deadline: TEXT_DEADLINE,
-                },
-            )
-            .map_err(native_failure)?,
+            Some(dll) => {
+                if self.profile_lease.is_none() {
+                    self.profile_lease =
+                        Some(TransientProfileLease::acquire_for_thread(snapshot.thread_id));
+                }
+                Session::open(
+                    target.clone(),
+                    Options {
+                        tip_dll: dll,
+                        deadline: TEXT_DEADLINE,
+                    },
+                )
+                .map_err(native_failure)?
+            }
             None => Session::open_unicode_fallback(target.clone(), TEXT_DEADLINE)
                 .map_err(native_failure)?,
         };

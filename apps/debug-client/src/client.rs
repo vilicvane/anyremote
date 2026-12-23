@@ -191,55 +191,71 @@ impl Client {
             })
             .map(|attachment| (attachment, self.core.input.epoch()));
         let frame = self.view.video.header();
-        let target = authority.and_then(|(attachment, keyboard_epoch)| {
-            let frame = frame?;
-            if !self.core.input.focused()
-                || !self.core.input.synchronized()
-                || self.core.input.arming()
-                || !self.pointer_route.allows_text_input()
-                || !self.input_geometry_ready()
-                || frame.attachment != attachment
-            {
-                return None;
+        let policy = match self.pointer_route.text_input_policy() {
+            pointer::PointerTextPolicy::Ready if self.core.input.has_pressed_buttons() => {
+                pointer::PointerTextPolicy::KeepOpen
             }
-            let (window, desktop_revision) = if self.core.is_desktop() {
-                let w = crate::ime::desktop_window(frame, &self.core.windows)?;
-                (w.window_id, Some(w.geometry.input_revision))
-            } else {
-                (
-                    frame
-                        .mapping
-                        .surfaces()
-                        .iter()
-                        .find(|surface| {
-                            surface.foreground
-                                && surface.enabled
-                                && self.core.windows.iter().any(|w| {
-                                    w.window_id == surface.window_id
-                                        && w.foreground
-                                        && w.enabled
-                                        && w.visible
-                                        && !w.minimized
-                                        && w.role != anyremote_session::WindowRole::Menu
-                                        && w.geometry.position_revision
-                                            == surface.geometry.position_revision
-                                        && w.geometry.layout_revision
-                                            == surface.geometry.layout_revision
-                                        && w.geometry.window == surface.geometry.window
-                                        && w.geometry.client == surface.geometry.client
-                                })
-                        })?
-                        .window_id,
-                    None,
-                )
-            };
-            Some(crate::ime::Target {
-                attachment,
-                keyboard_epoch,
-                window,
-                desktop_revision,
+            policy => policy,
+        };
+        let candidate = if policy == pointer::PointerTextPolicy::Close {
+            None
+        } else {
+            authority.and_then(|(attachment, keyboard_epoch)| {
+                let frame = frame?;
+                if !self.core.input.focused()
+                    || !self.core.input.synchronized()
+                    || self.core.input.arming()
+                    || !self.input_geometry_ready()
+                    || frame.attachment != attachment
+                {
+                    return None;
+                }
+                let (window, desktop_revision) = if self.core.is_desktop() {
+                    let w = crate::ime::desktop_window(frame, &self.core.windows)?;
+                    (w.window_id, Some(w.geometry.input_revision))
+                } else {
+                    (
+                        frame
+                            .mapping
+                            .surfaces()
+                            .iter()
+                            .find(|surface| {
+                                surface.foreground
+                                    && surface.enabled
+                                    && self.core.windows.iter().any(|w| {
+                                        w.window_id == surface.window_id
+                                            && w.foreground
+                                            && w.enabled
+                                            && w.visible
+                                            && !w.minimized
+                                            && w.role != anyremote_session::WindowRole::Menu
+                                            && w.geometry.position_revision
+                                                == surface.geometry.position_revision
+                                            && w.geometry.layout_revision
+                                                == surface.geometry.layout_revision
+                                            && w.geometry.window == surface.geometry.window
+                                            && w.geometry.client == surface.geometry.client
+                                    })
+                            })?
+                            .window_id,
+                        None,
+                    )
+                };
+                Some(crate::ime::Target {
+                    attachment,
+                    keyboard_epoch,
+                    window,
+                    desktop_revision,
+                })
             })
-        });
+        };
+        let target = match policy {
+            pointer::PointerTextPolicy::Ready => candidate,
+            pointer::PointerTextPolicy::KeepOpen => {
+                candidate.filter(|c| self.ime.active_target() == Some(*c))
+            }
+            pointer::PointerTextPolicy::Close => None,
+        };
         let placement = frame.and_then(|header| {
             self.view.viewer.ime_placement(
                 header,
@@ -2096,16 +2112,17 @@ impl Client {
                 previous,
                 current,
             } => {
-                if self.core.window_mode_control
-                    && self
-                        .viewport_target()
-                        .is_some_and(|t| t.attachment == attachment)
-                {
+                if self.core.window_mode_control && self.view.attachment == Some(attachment) {
                     self.view.modes.local(previous, current);
                     self.cancel_pointer_gesture();
                     self.view.picture.prepare();
                     self.view.layout = None;
-                    self.core.release(Instant::now())?;
+                    if self
+                        .viewport_target()
+                        .is_some_and(|t| t.attachment == attachment)
+                    {
+                        self.core.release(Instant::now())?;
+                    }
                 }
             }
             viewer::Event::Viewport {

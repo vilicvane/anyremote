@@ -203,5 +203,8 @@ impl Runtime {
         {
             self.poll_cleanup(true);
         }
+        if !self.text.has_lease() && (!self.authority.allowed() || self.clients.is_empty()) {
+            self.text.release_profile_lease();
+        }
     }
 }
