@@ -26,6 +26,7 @@ pub(crate) struct SurfacePoint {
     pub(super) signed: Option<[i32; 2]>,
     pub press: u64,
     pub contact: u64,
+    pub down_at: Option<std::time::Instant>,
     pub screen: Option<[i32; 2]>,
     /// The real, visible destination on this session's viewer thread. An
     /// unrelated local window, another remote or a letterbox has no landing.
@@ -228,6 +229,7 @@ impl SurfacePoint {
             modified: keys.0 & 0x0c != 0, // MK_SHIFT | MK_CONTROL
             press: owner.left_press.get().map_or(0, |(press, _)| press),
             contact: owner.contact.get(),
+            down_at: down.then(std::time::Instant::now),
             route,
             point,
             signed,

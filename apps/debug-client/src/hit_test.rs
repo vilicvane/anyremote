@@ -18,6 +18,7 @@ pub(crate) enum Input {
         press: u64,
         origin: crate::drag::PressOrigin,
         modified: bool,
+        down_at: Instant,
     },
     /// The UP and its physical endpoint are one native event, including while
     /// hit arbitration or keyboard synchronization delays dispatch.
@@ -165,6 +166,8 @@ pub(crate) struct HitTest {
     pub request: u64,
     pub window: u64,
     pub point: [i32; 2],
+    pub screen: Option<[i32; 2]>,
+    pub pressed_at: Instant,
     pub press: u64,
     frame: VideoHeader,
     pub deadline: Instant,
@@ -377,6 +380,8 @@ impl HitTest {
             request,
             window,
             point,
+            screen: None,
+            pressed_at: now,
             press,
             frame: frame.clone(),
             deadline: now + Duration::from_secs(2),

@@ -56,11 +56,14 @@ pub(super) fn observe(hwnd: HWND) {
         && !state.applying_mode.get()
         && let Some(view) = state.mapped_view.get()
     {
+        frame::clear_click();
         enqueue(Event::WindowMode {
             attachment: view.attachment,
             previous,
             current: mode,
         });
+    } else if previous.is_some_and(|prev| prev != mode) {
+        frame::clear_click();
     }
 }
 

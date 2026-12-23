@@ -43,6 +43,7 @@ pub(crate) struct NativeState {
     pub(super) contact: Cell<u64>,
     pub(super) left_press: Cell<Option<(u64, [i32; 2])>>,
     pub(super) frame_gesture: Cell<Option<FrameGesture>>,
+    pub(super) last_frame_click: Cell<Option<super::frame::NativeFrameClick>>,
     pub(super) popup: popup::State,
     pub(super) remote_cursor: RefCell<RemoteCursor>,
     pub(super) iconic_thumbnail: Cell<bool>,

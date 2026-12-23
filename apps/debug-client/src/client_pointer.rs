@@ -579,6 +579,7 @@ impl Client {
                         press: local.press,
                         origin,
                         modified: local.modified,
+                        down_at: local.down_at.unwrap_or_else(Instant::now),
                     });
                 }
                 Pointer::Button {
@@ -751,6 +752,10 @@ impl Client {
             return Ok(());
         }
         let modified_down = matches!(input, PhysicalInput::PrimaryDown { modified: true, .. });
+        let down_at = match input {
+            PhysicalInput::PrimaryDown { down_at, .. } => Some(down_at),
+            _ => None,
+        };
         let (pointer, press, origin, landing) = match input {
             PhysicalInput::PrimaryDown { press, origin, .. } => (
                 Pointer::Button {
@@ -892,6 +897,8 @@ impl Client {
                     .observe_drag(hit, press, self.core.input.epoch(), origin?, &header)
             });
             let mut test = HitTest::new(request, root, point, press, &header, now);
+            test.screen = origin.map(|o| o.screen);
+            test.pressed_at = down_at.unwrap_or(now);
             test.chord = modified_down;
             self.pointer_route = PointerRoute::Hit {
                 test,
@@ -1052,6 +1059,7 @@ impl Client {
         let active =
             self.core.input.synchronized() && !self.core.input.arming() && self.core.foreground();
         if hit == anyremote_session::WindowHit::Client {
+            self.view.viewer.clear_native_frame_click();
             self.recent_client_hit = crate::hit_test::RecentClientHit::from_hit(
                 &header,
                 test.window,
@@ -1166,16 +1174,54 @@ impl Client {
         let allow_caption_modifiers =
             hit == anyremote_session::WindowHit::Caption && test.only_drag_modifiers;
         if (test.chord && !allow_caption_modifiers) || !self.view.viewer.handles_hit(hit) {
+            self.view.viewer.clear_native_frame_click();
             return self.finish_hit(test, &header, true);
         }
+        if !test.chord
+            && let Some(screen) = test.screen
+            && self.view.viewer.consume_native_frame_double_click(
+                header.attachment,
+                hit,
+                screen,
+                test.pressed_at,
+            )
+        {
+            self.view.viewer.frame_double_click(
+                test.press,
+                header.attachment,
+                hit,
+                screen,
+                test.deadline,
+            )?;
+            self.pointer_route = PointerRoute::Native(test);
+            return Ok(());
+        }
         if test.released {
+            if !test.chord
+                && let Some(screen) = test.screen
+            {
+                self.view.viewer.record_native_frame_click(
+                    header.attachment,
+                    hit,
+                    screen,
+                    test.pressed_at,
+                );
+            } else {
+                self.view.viewer.clear_native_frame_click();
+            }
             return self.finish_hit(test, &header, false);
         }
         // A queued mouse/key message can turn this solo press into a chord
         // before User32 takes capture. Hold its input until WndProc rechecks.
-        self.view
-            .viewer
-            .frame_gesture(test.press, header.attachment, hit, test.deadline)?;
+        self.view.viewer.frame_gesture_with_click(
+            test.press,
+            header.attachment,
+            hit,
+            (!test.chord)
+                .then(|| test.screen.map(|screen| (screen, test.pressed_at)))
+                .flatten(),
+            test.deadline,
+        )?;
         self.pointer_route = PointerRoute::Native(test);
         Ok(())
     }

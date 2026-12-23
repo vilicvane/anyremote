@@ -38,6 +38,7 @@ pub(super) struct RemoteResize {
     pub max_client: [u32; 2],
     pub dpi: u32,
     pub last_sent: [u32; 2],
+    pub click_origin: Option<(anyremote_session::WindowHit, std::time::Instant)>,
 }
 
 pub(super) fn is_resize_hit(hit: u32) -> bool {
@@ -72,6 +73,9 @@ impl RemoteResize {
     pub(super) fn target_client(&self, cursor: [i32; 2]) -> [u32; 2] {
         let dx = cursor[0] - self.start_cursor[0];
         let dy = cursor[1] - self.start_cursor[1];
+        if dx == 0 && dy == 0 {
+            return self.original_client;
+        }
         let [mut l, mut t, mut r, mut b] = self.anchor.outer;
         match self.anchor.edge {
             HTLEFT => l += dx,
@@ -125,6 +129,15 @@ pub(super) fn anchored_outer_rect(anchor: ResizeAnchor, client_size: [u32; 2]) -
 }
 
 pub(super) fn start(hwnd: HWND, hit: u32, cursor_screen: [i32; 2]) -> bool {
+    start_with_click(hwnd, hit, cursor_screen, None)
+}
+
+pub(super) fn start_with_click(
+    hwnd: HWND,
+    hit: u32,
+    cursor_screen: [i32; 2],
+    click_origin: Option<(anyremote_session::WindowHit, std::time::Instant)>,
+) -> bool {
     if !is_resize_hit(hit) {
         return false;
     }
@@ -153,11 +166,26 @@ pub(super) fn start(hwnd: HWND, hit: u32, cursor_screen: [i32; 2]) -> bool {
             (outer.right - outer.left) - client[0] as i32,
             (outer.bottom - outer.top) - client[1] as i32,
         ];
+        let mut frame_rect = RECT::default();
+        let dpi = super::GetDpiForWindow(hwnd).max(1);
+        let inv = if super::frame::outer_rect(hwnd, &mut frame_rect, dpi).is_ok() {
+            super::frame::invisible_insets(hwnd, &frame_rect)
+        } else {
+            [0, 0, 0, 0]
+        };
+        let visible_extra = [
+            (extra[0] - inv[0] - inv[2]).max(0),
+            (extra[1] - inv[1] - inv[3]).max(0),
+        ];
         let max_client = work_area(hwnd)
             .map(|work| {
                 [
-                    ((work.right - work.left) - extra[0]).clamp(MIN_CLIENT_W as i32, 8192) as u32,
-                    ((work.bottom - work.top) - extra[1]).clamp(MIN_CLIENT_H as i32, 8192) as u32,
+                    ((work.right - work.left) - visible_extra[0])
+                        .max(client[0] as i32)
+                        .clamp(MIN_CLIENT_W as i32, 8192) as u32,
+                    ((work.bottom - work.top) - visible_extra[1])
+                        .max(client[1] as i32)
+                        .clamp(MIN_CLIENT_H as i32, 8192) as u32,
                 ]
             })
             .unwrap_or([8192, 8192]);
@@ -175,6 +203,7 @@ pub(super) fn start(hwnd: HWND, hit: u32, cursor_screen: [i32; 2]) -> bool {
             max_client,
             dpi: view.dpi,
             last_sent: client,
+            click_origin,
         }));
         current().resize_anchor.set(Some(anchor));
         if GetForegroundWindow() != hwnd {
@@ -263,6 +292,20 @@ pub(super) fn finish(hwnd: HWND, cancelled: bool) {
     } else if state.last_sent == state.original_client {
         // Border click without movement sent no viewport update; clear anchor now.
         current().resize_anchor.set(None);
+        if let Some((hit, pressed_at)) = state.click_origin {
+            super::frame::record_click(
+                hwnd,
+                state.anchor.attachment,
+                hit,
+                state.start_cursor,
+                pressed_at,
+            );
+        }
+    } else {
+        super::frame::clear_click();
+    }
+    if cancelled {
+        super::frame::clear_click();
     }
     // SAFETY: resume input focus if this mapped window is still foreground.
     unsafe {
@@ -359,6 +402,7 @@ mod tests {
             max_client: [1920, 1080],
             dpi: 96,
             last_sent: [800, 600],
+            click_origin: None,
         }
     }
 
@@ -374,6 +418,16 @@ mod tests {
 
         let corner = sample(HTBOTTOMRIGHT);
         assert_eq!(corner.target_client([1116, 758]), [1000, 700]);
+    }
+
+    #[test]
+    fn stationary_cursor_never_shrinks_already_tall_window() {
+        let mut top = sample(HTTOP);
+        top.start_cursor = [500, 2];
+        top.original_client = [944, 1031];
+        top.max_client = [1920, 1031];
+        top.last_sent = [944, 1031];
+        assert_eq!(top.target_client([500, 2]), [944, 1031]);
     }
 
     #[test]

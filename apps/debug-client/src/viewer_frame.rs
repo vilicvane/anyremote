@@ -69,6 +69,47 @@ impl Viewer {
         can_handle(hit, self.state.frame.get())
     }
 
+    pub(crate) fn clear_native_frame_click(&self) {
+        self.state.last_frame_click.set(None);
+    }
+
+    pub(crate) fn record_native_frame_click(
+        &self,
+        attachment: u64,
+        hit: WindowHit,
+        screen: [i32; 2],
+        down_at: std::time::Instant,
+    ) {
+        let _scope = self.state.enter();
+        record_click(self.hwnd, attachment, hit, screen, down_at);
+    }
+
+    pub(crate) fn consume_native_frame_double_click(
+        &self,
+        attachment: u64,
+        hit: WindowHit,
+        screen: [i32; 2],
+        down_at: std::time::Instant,
+    ) -> bool {
+        let _scope = self.state.enter();
+        let Some(previous) = self.state.last_frame_click.get() else {
+            return false;
+        };
+        let Some((outer, zoomed)) = snapshot(self.hwnd) else {
+            self.state.last_frame_click.set(None);
+            return false;
+        };
+        let (max_time, max_delta) = double_click_limits(self.hwnd);
+        if matches_double_click(
+            previous, attachment, hit, screen, down_at, outer, zoomed, max_time, max_delta,
+        ) {
+            self.state.last_frame_click.set(None);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn update_frame(&self, frame: Option<WindowFrame>) -> Result<()> {
         let _scope = self.state.enter();
         // A mapping HWND is bound to one source for its lifetime. Minimized
@@ -141,6 +182,94 @@ impl Viewer {
 
 pub(super) fn can_handle(hit: WindowHit, frame: Option<WindowFrame>) -> bool {
     native_hit(hit).is_some_and(|ht| ht == HTCAPTION || frame.is_none_or(|f| f.can_resize))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeFrameClick {
+    pub attachment: u64,
+    pub hit: WindowHit,
+    pub screen: [i32; 2],
+    pub down_at: std::time::Instant,
+    pub outer: [i32; 4],
+    pub zoomed: bool,
+}
+
+pub(super) fn supports_double_click(hit: WindowHit) -> bool {
+    matches!(hit, WindowHit::Caption | WindowHit::Top | WindowHit::Bottom)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matches_double_click(
+    previous: NativeFrameClick,
+    attachment: u64,
+    hit: WindowHit,
+    screen: [i32; 2],
+    down_at: std::time::Instant,
+    outer: [i32; 4],
+    zoomed: bool,
+    max_time: std::time::Duration,
+    max_delta: [i32; 2],
+) -> bool {
+    supports_double_click(hit)
+        && previous.attachment == attachment
+        && previous.hit == hit
+        && previous.outer == outer
+        && previous.zoomed == zoomed
+        && down_at.saturating_duration_since(previous.down_at) <= max_time
+        && (screen[0] - previous.screen[0]).abs() <= max_delta[0]
+        && (screen[1] - previous.screen[1]).abs() <= max_delta[1]
+}
+
+pub(super) fn snapshot(hwnd: HWND) -> Option<([i32; 4], bool)> {
+    let mut rect = RECT::default();
+    // SAFETY: read-only geometry and state queries on this thread's live root HWND.
+    unsafe {
+        if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        Some((
+            [rect.left, rect.top, rect.right, rect.bottom],
+            IsZoomed(hwnd).as_bool(),
+        ))
+    }
+}
+
+pub(super) fn double_click_limits(hwnd: HWND) -> (std::time::Duration, [i32; 2]) {
+    // SAFETY: read-only OS double-click thresholds and this thread's window DPI.
+    unsafe {
+        let time_ms = u64::from(windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime())
+            .clamp(100, 5000);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let min_slop = ((4 * u64::from(dpi)) / 96).max(4) as i32;
+        let dx = (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(min_slop);
+        let dy = (GetSystemMetrics(SM_CYDOUBLECLK) / 2).max(min_slop);
+        (std::time::Duration::from_millis(time_ms), [dx, dy])
+    }
+}
+
+pub(super) fn clear_click() {
+    current().last_frame_click.set(None);
+}
+
+pub(super) fn record_click(
+    hwnd: HWND,
+    attachment: u64,
+    hit: WindowHit,
+    screen: [i32; 2],
+    down_at: std::time::Instant,
+) {
+    let next = supports_double_click(hit)
+        .then(|| snapshot(hwnd))
+        .flatten()
+        .map(|(outer, zoomed)| NativeFrameClick {
+            attachment,
+            hit,
+            screen,
+            down_at,
+            outer,
+            zoomed,
+        });
+    current().last_frame_click.set(next);
 }
 
 pub(super) fn hidden_caption() -> bool {
@@ -392,5 +521,172 @@ mod tests {
                 .iter()
                 .any(|(_, e)| matches!(e, Event::Viewport { .. }))
         );
+    }
+
+    #[test]
+    fn native_frame_double_click_matches_only_stationary_same_hit_taps() {
+        let t0 = std::time::Instant::now();
+        let outer = [100, 80, 900, 680];
+        let max_time = std::time::Duration::from_millis(500);
+        let max_delta = [8, 8];
+        for hit in [WindowHit::Caption, WindowHit::Top, WindowHit::Bottom] {
+            let first = NativeFrameClick {
+                attachment: 7,
+                hit,
+                screen: [420, 84],
+                down_at: t0,
+                outer,
+                zoomed: false,
+            };
+            assert!(matches_double_click(
+                first,
+                7,
+                hit,
+                [424, 88],
+                t0 + std::time::Duration::from_millis(180),
+                outer,
+                false,
+                max_time,
+                max_delta,
+            ));
+            // Moved outside spatial tolerance.
+            assert!(!matches_double_click(
+                first,
+                7,
+                hit,
+                [435, 84],
+                t0 + std::time::Duration::from_millis(180),
+                outer,
+                false,
+                max_time,
+                max_delta,
+            ));
+            // Exceeded double-click time.
+            assert!(!matches_double_click(
+                first,
+                7,
+                hit,
+                [420, 84],
+                t0 + std::time::Duration::from_millis(600),
+                outer,
+                false,
+                max_time,
+                max_delta,
+            ));
+            // Window moved or resized between clicks (click #1 was a drag).
+            assert!(!matches_double_click(
+                first,
+                7,
+                hit,
+                [420, 84],
+                t0 + std::time::Duration::from_millis(150),
+                [120, 80, 920, 680],
+                false,
+                max_time,
+                max_delta,
+            ));
+            // Window maximized/restored between clicks.
+            assert!(!matches_double_click(
+                first,
+                7,
+                hit,
+                [420, 84],
+                t0 + std::time::Duration::from_millis(150),
+                outer,
+                true,
+                max_time,
+                max_delta,
+            ));
+            // Different attachment.
+            assert!(!matches_double_click(
+                first,
+                8,
+                hit,
+                [420, 84],
+                t0 + std::time::Duration::from_millis(150),
+                outer,
+                false,
+                max_time,
+                max_delta,
+            ));
+        }
+        // Mismatched hit zone (Top -> Caption) must not double-click.
+        let top = NativeFrameClick {
+            attachment: 7,
+            hit: WindowHit::Top,
+            screen: [420, 82],
+            down_at: t0,
+            outer,
+            zoomed: false,
+        };
+        assert!(!matches_double_click(
+            top,
+            7,
+            WindowHit::Caption,
+            [420, 84],
+            t0 + std::time::Duration::from_millis(150),
+            outer,
+            false,
+            max_time,
+            max_delta,
+        ));
+        // Non-double-click hits never match.
+        for hit in [
+            WindowHit::Left,
+            WindowHit::Right,
+            WindowHit::TopLeft,
+            WindowHit::Client,
+            WindowHit::Other,
+        ] {
+            let first = NativeFrameClick {
+                attachment: 7,
+                hit,
+                screen: [100, 200],
+                down_at: t0,
+                outer,
+                zoomed: false,
+            };
+            assert!(!matches_double_click(
+                first,
+                7,
+                hit,
+                [100, 200],
+                t0 + std::time::Duration::from_millis(100),
+                outer,
+                false,
+                max_time,
+                max_delta,
+            ));
+        }
+    }
+
+    #[test]
+    fn viewer_consumes_double_click_once_and_resets_for_triple_click() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let t0 = std::time::Instant::now();
+        viewer.record_native_frame_click(5, WindowHit::Caption, [300, 20], t0);
+        assert!(viewer.consume_native_frame_double_click(
+            5,
+            WindowHit::Caption,
+            [302, 22],
+            t0 + std::time::Duration::from_millis(160),
+        ));
+        // Triple-click must not re-fire without a fresh first click.
+        assert!(!viewer.consume_native_frame_double_click(
+            5,
+            WindowHit::Caption,
+            [302, 22],
+            t0 + std::time::Duration::from_millis(240),
+        ));
+        // Clear removes pending click.
+        viewer.record_native_frame_click(5, WindowHit::Top, [300, 2], t0);
+        viewer.clear_native_frame_click();
+        assert!(!viewer.consume_native_frame_double_click(
+            5,
+            WindowHit::Top,
+            [300, 2],
+            t0 + std::time::Duration::from_millis(100),
+        ));
     }
 }

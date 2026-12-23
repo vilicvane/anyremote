@@ -60,6 +60,8 @@ struct FrameGesture {
     attachment: u64,
     hit: WindowHit,
     deadline: std::time::Instant,
+    click: Option<([i32; 2], std::time::Instant)>,
+    double_click: bool,
 }
 
 const UNMAP_COMMAND: usize = 0x1e10;
@@ -382,6 +384,9 @@ unsafe extern "system" fn surface_proc(
     }
     match message {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                frame::clear_click();
+            }
             if current().remote_resize.get().is_some() {
                 if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
                     && wparam.0 == usize::from(VK_ESCAPE.0)
@@ -455,6 +460,9 @@ unsafe extern "system" fn surface_proc(
             // SAFETY: capture and focus apply only to this application's window.
             unsafe {
                 if down {
+                    if button != Button::Left {
+                        frame::clear_click();
+                    }
                     let _ = SetFocus(Some(hwnd));
                     SetCapture(hwnd);
                     if current().contact.get() == 0 {
@@ -523,6 +531,7 @@ unsafe extern "system" fn surface_proc(
         }
         WM_SETFOCUS => enqueue(Event::Focus(true)),
         WM_KILLFOCUS => {
+            frame::clear_click();
             current().swallow_sys_space_up.set(false);
             current().contact.set(0);
             current().left_press.set(None);
@@ -645,6 +654,8 @@ unsafe extern "system" fn window_proc(
                 attachment,
                 hit,
                 deadline,
+                click,
+                double_click,
             }) = current().frame_gesture.take()
             else {
                 return LRESULT(0);
@@ -662,6 +673,35 @@ unsafe extern "system" fn window_proc(
                     && GetFocus() == surface
                     && GetForegroundWindow() == hwnd
                 {
+                    if double_click {
+                        if frame::can_handle(hit, current().frame.get())
+                            && let Some(ht) = native_hit(hit)
+                            && !(resize::is_resize_hit(ht) && IsZoomed(hwnd).as_bool())
+                            && let Some((screen, _)) = click
+                            && let (Ok(x), Ok(y)) =
+                                (i16::try_from(screen[0]), i16::try_from(screen[1]))
+                        {
+                            frame::clear_click();
+                            enqueue(Event::FrameGesture(press, GestureOutcome::Started));
+                            current().left_press.set(None);
+                            current().contact.set(0);
+                            if GetCapture() == surface {
+                                current().releasing_capture.set(true);
+                                let _ = ReleaseCapture();
+                                current().releasing_capture.set(false);
+                            }
+                            let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+                            return DefWindowProcW(
+                                hwnd,
+                                WM_NCLBUTTONDBLCLK,
+                                WPARAM(ht as usize),
+                                LPARAM(packed as i32 as isize),
+                            );
+                        }
+                        frame::clear_click();
+                        enqueue(Event::FrameGesture(press, GestureOutcome::Cancelled));
+                        return LRESULT(0);
+                    }
                     outcome = GestureOutcome::Released;
                     if let Some((held, screen)) = current().left_press.get()
                         && held == press
@@ -723,22 +763,53 @@ unsafe extern "system" fn window_proc(
                                 let _ = ReleaseCapture();
                                 current().releasing_capture.set(false);
                                 if resize::is_resize_hit(ht) {
-                                    if resize::start(hwnd, ht, screen) {
+                                    if resize::start_with_click(
+                                        hwnd,
+                                        ht,
+                                        screen,
+                                        click.map(|(_, at)| (hit, at)),
+                                    ) {
                                         return LRESULT(0);
                                     }
                                 } else {
+                                    let before = frame::snapshot(hwnd);
                                     let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
-                                    return DefWindowProcW(
+                                    let result = DefWindowProcW(
                                         hwnd,
                                         WM_NCLBUTTONDOWN,
                                         WPARAM(ht as usize),
                                         LPARAM(packed as i32 as isize),
                                     );
+                                    let after = frame::snapshot(hwnd);
+                                    if !current().chorded_press.get()
+                                        && before.is_some()
+                                        && before == after
+                                        && let Some((click_screen, pressed_at)) = click
+                                    {
+                                        frame::record_click(
+                                            hwnd,
+                                            attachment,
+                                            hit,
+                                            click_screen,
+                                            pressed_at,
+                                        );
+                                    } else {
+                                        frame::clear_click();
+                                    }
+                                    return result;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if matches!(outcome, GestureOutcome::Released)
+                && !current().chorded_press.get()
+                && let Some((click_screen, pressed_at)) = click
+            {
+                frame::record_click(hwnd, attachment, hit, click_screen, pressed_at);
+            } else {
+                frame::clear_click();
             }
             enqueue(Event::FrameGesture(press, outcome));
             if !matches!(outcome, GestureOutcome::Started) {
@@ -804,6 +875,7 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            frame::clear_click();
             current().remote_resize.set(None);
             current().resize_anchor.set(None);
             if MODAL_WINDOW.get() == hwnd {
@@ -875,6 +947,7 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE if current().mapped_only.get() => {
+            frame::clear_click();
             resize::finish(hwnd, false);
             current().resize_anchor.set(None);
             layout::changed();
@@ -924,6 +997,7 @@ unsafe extern "system" fn window_proc(
             layout::changed();
         }
         WM_DPICHANGED => {
+            frame::clear_click();
             resize::finish(hwnd, false);
             current().resize_anchor.set(None);
             // SAFETY: WM_DPICHANGED provides a live RECT for the duration of this callback.
@@ -1528,6 +1602,7 @@ impl Viewer {
             ]
         };
         self.state.mapped_view.set(mapping);
+        self.state.last_frame_click.set(None);
         self.state.remote_resize.set(None);
         self.state.resize_anchor.set(None);
         self.state.presented.take();
@@ -1906,6 +1981,7 @@ impl Viewer {
         self.state.left_press.set(None);
         self.state.contact.set(0);
         self.state.frame_gesture.set(None);
+        self.state.last_frame_click.set(None);
         self.state.remote_resize.set(None);
         self.state.resize_anchor.set(None);
         self.state.mapped_view.set(None);
@@ -1960,14 +2036,51 @@ impl Viewer {
         hit: WindowHit,
         deadline: std::time::Instant,
     ) -> Result<()> {
+        self.frame_gesture_with_click(press, attachment, hit, None, deadline)
+    }
+
+    pub fn frame_gesture_with_click(
+        &self,
+        press: u64,
+        attachment: u64,
+        hit: WindowHit,
+        click: Option<([i32; 2], std::time::Instant)>,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
         self.state.frame_gesture.set(Some(FrameGesture {
             press,
             attachment,
             hit,
             deadline,
+            click,
+            double_click: false,
         }));
         // SAFETY: User32 must enter its modal loop after returning to the outer
         // message pump, where the client state is available to native callbacks.
+        unsafe {
+            PostMessageW(Some(self.hwnd), START_FRAME_GESTURE, WPARAM(0), LPARAM(0))?;
+        }
+        Ok(())
+    }
+
+    pub fn frame_double_click(
+        &self,
+        press: u64,
+        attachment: u64,
+        hit: WindowHit,
+        screen: [i32; 2],
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        self.state.frame_gesture.set(Some(FrameGesture {
+            press,
+            attachment,
+            hit,
+            deadline,
+            click: Some((screen, std::time::Instant::now())),
+            double_click: true,
+        }));
+        // SAFETY: dispatch WM_NCLBUTTONDBLCLK from the outer message pump so
+        // synchronous WM_SIZE/WindowMode events queue cleanly in FIFO order.
         unsafe {
             PostMessageW(Some(self.hwnd), START_FRAME_GESTURE, WPARAM(0), LPARAM(0))?;
         }
@@ -1978,6 +2091,7 @@ impl Viewer {
         self.end_feedback();
         let _scope = self.state.enter();
         popup::clear();
+        self.state.last_frame_click.set(None);
         self.state.presented.take();
         layout::changed();
         self.state.surface_empty.set(true);
