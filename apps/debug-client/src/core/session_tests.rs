@@ -485,6 +485,7 @@ fn uac_winlogon_round_trip_restores_reindexed_windows_and_auto_maps_new_elevated
 
     let now = Instant::now();
     let mut core = tests::active();
+    core.exclusive_session = true;
     core.displays.push(DisplayInfo {
         display_id: 1,
         revision: 1,

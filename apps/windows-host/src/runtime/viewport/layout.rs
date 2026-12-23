@@ -78,7 +78,24 @@ impl Viewports {
     ) -> Result<()> {
         let id = member.entry.attachment;
         if self.layout_source(anchor, id).is_none() {
-            let captured = Source::capture(&member.target, thread, false)?;
+            let console_origin = match self.twins.as_ref() {
+                Some(WorkspaceTwins::Console(console)) => {
+                    let area = WorkArea::for_window(&member.target)?;
+                    let snap = member.target.snapshot()?;
+                    if console.is_twin_device(&area.device) {
+                        Some(ConsoleOrigin::BornOnTwin)
+                    } else {
+                        Some(ConsoleOrigin::Physical {
+                            device: area.device,
+                            window: snap.window,
+                            maximized: snap.maximized,
+                        })
+                    }
+                }
+                _ => None,
+            };
+            let captured =
+                Source::capture_with_origin(&member.target, thread, false, console_origin)?;
             if id == anchor {
                 self.source = Some(captured);
             } else {
@@ -700,15 +717,17 @@ impl Runtime {
         batch::pointer_idle()?;
         self.advance_input_scene("mapped window layout started");
         self.viewport.layout_receipt = None;
-        if let Some(workspace) = workspace {
-            self.confirm_workspace_displays(connection, workspace)?;
+        let translated_workspace = if let Some(workspace) = workspace {
+            Some(self.confirm_workspace_displays(connection, workspace)?)
         } else {
             ensure!(
                 self.viewport.twins.is_none(),
                 "workspace coordinates are required"
             );
-        }
-        let (placement, members) = self.layout_members(connection, anchor, entries, workspace)?;
+            None
+        };
+        let (placement, members) =
+            self.layout_members(connection, anchor, entries, translated_workspace.as_ref())?;
         if placement == Placement::Observe {
             let windows = batch::readback(&members, anchor, placement)?;
             self.viewport.layout_receipt = Some(Receipt {
@@ -718,6 +737,7 @@ impl Runtime {
                 placement,
             });
             self.advance_input_scene("mapped window layout observed");
+            let workspace_origin = self.workspace_origin();
             self.control_event(
                 connection,
                 ServerEvent::MappedWindowLayout {
@@ -725,6 +745,7 @@ impl Runtime {
                     generation,
                     anchor,
                     windows,
+                    workspace_origin,
                 },
             );
             return Ok(());
@@ -848,11 +869,13 @@ impl Runtime {
                                 members: std::mem::take(&mut t.members),
                                 placement: t.placement,
                             });
+                            let workspace_origin = self.workspace_origin();
                             ServerEvent::MappedWindowLayout {
                                 request_id: t.request,
                                 generation: t.generation,
                                 anchor: t.anchor,
                                 windows,
+                                workspace_origin,
                             }
                         }
                         Err(e) => ServerEvent::Error {

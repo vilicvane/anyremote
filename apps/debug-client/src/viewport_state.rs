@@ -470,6 +470,7 @@ mod tests {
             monitor_dpi: 144,
             mode: WindowViewportMode::Adapted,
             min_mapping_id: 8,
+            workspace_origin: [0, 0],
         };
         let mut latest = Some(header(8, 1));
         parked.parked_reply(&ack(18, 11));

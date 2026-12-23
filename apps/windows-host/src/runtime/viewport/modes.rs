@@ -178,6 +178,10 @@ impl Modes {
         Ok(Some(current))
     }
 
+    pub(super) fn poll_for_console_cleanup(&mut self, target: &TrackedWindow) -> Result<bool> {
+        Ok(self.poll(target)?.is_some())
+    }
+
     #[cfg(test)]
     pub(super) fn test_submit(
         &mut self,
@@ -205,7 +209,13 @@ impl Runtime {
         generation: u64,
     ) -> Result<()> {
         if self.viewport.source.is_none() {
-            self.viewport.source = Some(Source::capture(target, self.thread_id, true)?);
+            let origin = self.console_origin_for(target)?;
+            self.viewport.source = Some(Source::capture_with_origin(
+                target,
+                self.thread_id,
+                true,
+                origin,
+            )?);
         }
         let source = self.viewport.source.as_mut().expect("captured mode source");
         ensure!(
@@ -317,6 +327,15 @@ impl Source {
             .submit(&self.target, action, authority.mode_permit(true)?)
     }
     pub(super) fn capture(target: &TrackedWindow, thread_id: u32, mode_only: bool) -> Result<Self> {
+        Self::capture_with_origin(target, thread_id, mode_only, None)
+    }
+
+    pub(super) fn capture_with_origin(
+        target: &TrackedWindow,
+        thread_id: u32,
+        mode_only: bool,
+        console_origin: Option<ConsoleOrigin>,
+    ) -> Result<Self> {
         let modes = Modes::capture(target, thread_id)?;
         let placement = if mode_only {
             PlacementLease::capture_mode(target)?
@@ -337,6 +356,8 @@ impl Source {
             retiring: false,
             layout_write: None,
             frozen: false,
+            console_origin,
+            console_return: ConsoleReturnState::Idle,
         })
     }
 

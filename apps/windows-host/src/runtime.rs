@@ -839,6 +839,13 @@ impl Runtime {
                         },
                     );
                     let workspace_displays = self.open_workspace_displays(connection);
+                    let exclusive_session = self.workspace_drag
+                        || self
+                            .authority
+                            .remote_display_grant()
+                            .ok()
+                            .flatten()
+                            .is_some();
                     self.control_event(
                         connection,
                         ServerEvent::Welcome {
@@ -854,6 +861,7 @@ impl Runtime {
                             mapped_window_layout: self.authority.allowed(),
                             workspace_displays,
                             workspace_launch: workspace_displays,
+                            exclusive_session,
                             tray_icons: self.desktop_authorized,
                             hover_pointer: self.authority.allowed(),
                             cursor_shape: self.authority.allowed(),

@@ -701,6 +701,7 @@ mod tests {
     fn desktop_authorized_standalone_session_auto_attaches_cross_app_and_activated_windows() {
         let mut core = super::super::tests::active();
         core.workspace_displays = true;
+        core.exclusive_session = true;
         core.displays.push(DisplayInfo {
             display_id: 1,
             revision: 1,
@@ -833,6 +834,134 @@ mod tests {
         assert!(
             !follow.is_opening(Some(40)) && !follow.expects(40),
             "bounded to one retry"
+        );
+    }
+
+    #[test]
+    fn shared_desktop_session_never_auto_attaches_unrelated_host_windows_or_focus_switches() {
+        let mut core = super::super::tests::active();
+        core.workspace_displays = false;
+        core.exclusive_session = false;
+        core.displays.push(DisplayInfo {
+            display_id: 1,
+            revision: 1,
+            name: "DISPLAY1".into(),
+            primary: true,
+            dpi: 192,
+            bounds: [0, 0, 3840, 2160],
+        });
+        let unrelated_existing = WindowInfo {
+            window_id: 40,
+            app_id: 8,
+            process_id: 800,
+            process_start_time: Some(888),
+            foreground: false,
+            ..core.windows[0].clone()
+        };
+        core.update_window(&unrelated_existing);
+        let source = core.attachment.clone().unwrap();
+        core.retained.insert(source.id, source);
+
+        let mut follow = RelatedWindows::default();
+        follow.attached(&core, &core.windows[0]);
+
+        // Unrelated host window gaining foreground (e.g. local host user clicking
+        // or PowerToys/shell activating another window) must NEVER auto-map.
+        let mut activated = unrelated_existing;
+        activated.foreground = true;
+        core.update_window(&activated);
+        assert!(!follow.queue_activated(&core, &activated, Instant::now()));
+        follow.advance(&mut core, Instant::now()).unwrap();
+        assert!(!follow.is_opening(Some(40)));
+
+        // Unrelated brand-new window on the shared host desktop must NEVER auto-map.
+        let unrelated_new = WindowInfo {
+            window_id: 55,
+            app_id: 9,
+            process_id: 900,
+            process_start_time: Some(999),
+            visible: true,
+            foreground: true,
+            ..core.windows[0].clone()
+        };
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: unrelated_new,
+            },
+        );
+        assert!(!follow.is_opening(Some(55)));
+        assert!(!core.view_transition());
+
+        // Same-app sibling window (e.g. tab tear-out or Ctrl+N) STILL auto-maps.
+        let mut same_app_sibling = core.windows[0].clone();
+        same_app_sibling.window_id = 77;
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: same_app_sibling,
+            },
+        );
+        assert!(follow.is_opening(Some(77)));
+    }
+
+    #[test]
+    fn console_twin_session_translates_workspace_origin_and_only_auto_maps_twin_born_windows() {
+        let mut core = super::super::tests::active();
+        core.workspace_displays = true;
+        core.exclusive_session = false;
+        core.workspace_origin = [7680, 0];
+        core.client_workspace_monitors = vec![anyremote_session::WorkspaceMonitor {
+            bounds: [0, 0, 2880, 1920],
+            work: [0, 0, 2880, 1824],
+            dpi: 192,
+        }];
+        let source = core.attachment.clone().unwrap();
+        core.retained.insert(source.id, source);
+
+        let mut follow = RelatedWindows::default();
+        follow.attached(&core, &core.windows[0]);
+
+        // Unrelated window born on the host's physical monitor ([200, 200]) must NOT auto-map.
+        let mut physical_new = core.windows[0].clone();
+        physical_new.window_id = 61;
+        physical_new.app_id = 61;
+        physical_new.process_id = 6100;
+        physical_new.process_start_time = Some(6100);
+        physical_new.geometry.window = [200, 200, 1200, 900];
+        physical_new.geometry.client = [208, 232, 1192, 892];
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: physical_new,
+            },
+        );
+        assert!(!follow.is_opening(Some(61)));
+
+        // Brand-new window born INSIDE the coexisting twin monitor ([7680+300, 200])
+        // auto-maps AND projects back into client coordinates ([300, 200])!
+        let mut twin_new = core.windows[0].clone();
+        twin_new.window_id = 62;
+        twin_new.app_id = 62;
+        twin_new.process_id = 6200;
+        twin_new.process_start_time = Some(6200);
+        twin_new.geometry.window = [7680 + 300, 200, 7680 + 1300, 900];
+        twin_new.geometry.client = [7680 + 308, 232, 7680 + 1292, 892];
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowOpened {
+                window: twin_new.clone(),
+            },
+        );
+        assert!(follow.is_opening(Some(62)));
+        assert_eq!(follow.project_origin(&twin_new), Some([308, 232]));
+        assert_eq!(
+            follow.project_client_rect(62, twin_new.geometry.client),
+            Some([308, 232, 1292, 892])
         );
     }
 }

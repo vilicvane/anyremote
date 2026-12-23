@@ -31,6 +31,7 @@ fn only_one_entry_per_attachment_and_one_origin_for_the_selected_view() {
             anchor,
             generation: 1,
             windows,
+            workspace_origin: [0, 0],
         };
         assert_eq!(reply.request_id(), Some(id));
         assert_eq!(request.validate().is_ok(), reply.validate().is_ok());

@@ -32,6 +32,7 @@ fn launched(request_id: RequestId, launcher: Option<&str>) -> ServerEvent {
             process_id: None,
             state: anyremote_session::AppState::Running,
         },
+        workspace_origin: [0, 0],
     }
 }
 

@@ -74,9 +74,12 @@ impl Anchor {
 pub(super) struct RelatedWindows {
     scope: Option<(u64, u64)>,
     workspace_displays: bool,
+    workspace_origin: [i32; 2],
+    twin_bounds: Vec<[i32; 4]>,
     desktop_active: bool,
     desktop_grace_until: Option<Instant>,
     desktop_seen: BTreeSet<u64>,
+    twin_seen: BTreeSet<u64>,
     foreground_born: BTreeSet<u64>,
     retried: BTreeSet<u64>,
     last_anchor: Option<Anchor>,
@@ -104,7 +107,10 @@ impl RelatedWindows {
 
     pub fn project_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
         if self.workspace_displays {
-            return Some([window.geometry.client[0], window.geometry.client[1]]);
+            return Some([
+                window.geometry.client[0].saturating_sub(self.workspace_origin[0]),
+                window.geometry.client[1].saturating_sub(self.workspace_origin[1]),
+            ]);
         }
         let anchor = self
             .watches
@@ -117,7 +123,10 @@ impl RelatedWindows {
 
     pub fn project_client_rect(&self, window_id: u64, client: [i32; 4]) -> Option<[i32; 4]> {
         let [origin_x, origin_y] = if self.workspace_displays {
-            [client[0], client[1]]
+            [
+                client[0].saturating_sub(self.workspace_origin[0]),
+                client[1].saturating_sub(self.workspace_origin[1]),
+            ]
         } else {
             let anchor = self
                 .watches
@@ -158,14 +167,37 @@ impl RelatedWindows {
                     && !core.is_desktop()
             })
             .map(|(id, grant)| (id, grant.generation));
+        let twin_bounds = if core.workspace_displays
+            && !core.exclusive_session
+            && core.workspace_origin != [0, 0]
+        {
+            let [dx, dy] = core.workspace_origin;
+            core.client_workspace_monitors
+                .iter()
+                .map(|m| {
+                    [
+                        m.bounds[0].saturating_add(dx),
+                        m.bounds[1].saturating_add(dy),
+                        m.bounds[2].saturating_add(dx),
+                        m.bounds[3].saturating_add(dy),
+                    ]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if self.scope != scope {
             *self = Self {
                 scope,
                 workspace_displays: core.workspace_displays,
+                workspace_origin: core.workspace_origin,
+                twin_bounds,
                 ..Self::default()
             };
         } else {
             self.workspace_displays = core.workspace_displays;
+            self.workspace_origin = core.workspace_origin;
+            self.twin_bounds = twin_bounds;
         }
         if !core.remote_allowed() || core.switching.busy() {
             self.pending.clear();
@@ -177,8 +209,22 @@ impl RelatedWindows {
         scope.is_some()
     }
 
+    fn twin_following(&self, core: &ClientCore, resume_pending: bool, now: Instant) -> bool {
+        !core.exclusive_session
+            && core.workspace_displays
+            && !self.twin_bounds.is_empty()
+            && (resume_pending
+                || core.retained.keys().any(|&id| !core.closing_view(id))
+                || self.desktop_grace_until.is_some_and(|until| now < until))
+    }
+
+    fn born_on_twin(&self, w: &WindowInfo) -> bool {
+        window_in_bounds(&self.twin_bounds, w)
+    }
+
     fn desktop_following(&self, core: &ClientCore, resume_pending: bool, now: Instant) -> bool {
-        !core.displays.is_empty()
+        core.exclusive_session
+            && !core.displays.is_empty()
             && self.desktop_active
             && (resume_pending
                 || core.retained.keys().any(|&id| !core.closing_view(id))
@@ -210,17 +256,24 @@ impl RelatedWindows {
             self.watches.clear();
             self.pending.clear();
             self.desktop_seen.clear();
+            self.twin_seen.clear();
             self.foreground_born.clear();
             self.retried.clear();
             self.desktop_active = false;
             self.desktop_grace_until = None;
         }
-        if !core.displays.is_empty() {
+        if core.exclusive_session && !core.displays.is_empty() {
             if !self.desktop_active {
                 self.desktop_seen = core.windows.iter().map(|win| win.window_id).collect();
                 self.desktop_active = true;
             }
             self.desktop_seen.insert(w.window_id);
+            self.desktop_grace_until = None;
+        } else if core.workspace_displays {
+            if self.twin_seen.is_empty() {
+                self.twin_seen = core.windows.iter().map(|win| win.window_id).collect();
+            }
+            self.twin_seen.insert(w.window_id);
             self.desktop_grace_until = None;
         }
         if let Some(watch) = self
@@ -285,7 +338,7 @@ impl RelatedWindows {
         self.expects(window.window_id)
     }
 
-    fn observe_root(&mut self, w: &WindowInfo, desktop_following: bool) {
+    fn observe_root(&mut self, w: &WindowInfo, desktop_following: bool, twin_following: bool) {
         let mut matched = false;
         if let Some(watch) = self
             .watches
@@ -296,6 +349,8 @@ impl RelatedWindows {
         }
         if desktop_following {
             matched |= self.desktop_seen.insert(w.window_id);
+        } else if twin_following && self.twin_seen.insert(w.window_id) && self.born_on_twin(w) {
+            matched = true;
         }
         if matched && w.role == WindowRole::Independent {
             if w.foreground {
@@ -313,8 +368,9 @@ impl RelatedWindows {
             self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
         }
         let desktop_following = self.desktop_following(core, resume_pending, now);
+        let twin_following = self.twin_following(core, resume_pending, now);
         for w in &core.windows {
-            self.observe_root(w, desktop_following);
+            self.observe_root(w, desktop_following, twin_following);
         }
     }
 
@@ -333,7 +389,8 @@ impl RelatedWindows {
         if !self.sync(core) || (self.watches.is_empty() && !self.desktop_active) {
             return;
         }
-        if let ServerEvent::Displays { displays, .. } = event
+        if core.exclusive_session
+            && let ServerEvent::Displays { displays, .. } = event
             && !displays.is_empty()
             && !self.desktop_active
             && (resume_pending || core.retained.keys().any(|&id| !core.closing_view(id)))
@@ -356,8 +413,11 @@ impl RelatedWindows {
             self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
         }
         let desktop_following = self.desktop_following(core, resume_pending, now);
+        let twin_following = self.twin_following(core, resume_pending, now);
         match event {
-            ServerEvent::WindowOpened { window } => self.observe_root(window, desktop_following),
+            ServerEvent::WindowOpened { window } => {
+                self.observe_root(window, desktop_following, twin_following)
+            }
             ServerEvent::WindowChanged { window, .. } => {
                 if window.foreground && self.expects(window.window_id) {
                     self.foreground_born.insert(window.window_id);
@@ -365,7 +425,7 @@ impl RelatedWindows {
             }
             ServerEvent::Windows { windows, .. } => {
                 for w in windows {
-                    self.observe_root(w, desktop_following);
+                    self.observe_root(w, desktop_following, twin_following);
                 }
             }
             ServerEvent::WindowClosed { window_id } => {
@@ -375,7 +435,12 @@ impl RelatedWindows {
             }
             ServerEvent::Error { request_id, .. } => {
                 if let Some(window_id) = core.pending_native_open(request_id.get())
-                    && self.can_retry_live_window(core, window_id, desktop_following)
+                    && self.can_retry_live_window(
+                        core,
+                        window_id,
+                        desktop_following,
+                        twin_following,
+                    )
                     && self.retried.insert(window_id)
                 {
                     if self.opening == Some(window_id) {
@@ -393,7 +458,12 @@ impl RelatedWindows {
                     .retained
                     .get(attachment)
                     .and_then(|a| a.target.window_id())
-                    && self.can_retry_live_window(core, window_id, desktop_following)
+                    && self.can_retry_live_window(
+                        core,
+                        window_id,
+                        desktop_following,
+                        twin_following,
+                    )
                     && self.retried.insert(window_id)
                 {
                     if self.opening == Some(window_id) {
@@ -411,6 +481,7 @@ impl RelatedWindows {
         core: &ClientCore,
         window_id: u64,
         desktop_following: bool,
+        twin_following: bool,
     ) -> bool {
         core.windows.iter().any(|w| {
             w.window_id == window_id
@@ -418,6 +489,7 @@ impl RelatedWindows {
                 && w.visible
                 && !w.minimized
                 && (desktop_following
+                    || (twin_following && self.born_on_twin(w))
                     || self.watches.iter().any(|watch| watch.instance.includes(w)))
         })
     }
@@ -431,6 +503,7 @@ impl RelatedWindows {
             self.desktop_active = false;
             self.desktop_grace_until = None;
             self.desktop_seen.clear();
+            self.twin_seen.clear();
             self.retried.clear();
             self.pending.clear();
         }
@@ -465,14 +538,18 @@ impl RelatedWindows {
             self.pending.clear();
         }
         let desktop_following = !drag_active && self.desktop_following(core, false, now);
+        let twin_following = !drag_active && self.twin_following(core, false, now);
+        let twin_bounds = &self.twin_bounds;
+        let watches = &self.watches;
         let mut next = None;
         self.pending.retain(|&id| {
             let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {
                 return false;
             };
-            let watched = self.watches.iter().any(|watch| watch.instance.includes(w));
+            let watched = watches.iter().any(|watch| watch.instance.includes(w));
+            let on_twin = twin_following && window_in_bounds(twin_bounds, w);
             if w.role != WindowRole::Independent
-                || (!desktop_following && !watched && !drag_active)
+                || (!desktop_following && !on_twin && !watched && !drag_active)
                 || core
                     .retained
                     .values()
@@ -492,6 +569,21 @@ impl RelatedWindows {
         }
         Ok(())
     }
+}
+
+fn window_in_bounds(bounds: &[[i32; 4]], w: &WindowInfo) -> bool {
+    let r = w.geometry.window;
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return false;
+    }
+    let cx = i64::from(r[0]) + (i64::from(r[2]) - i64::from(r[0])) / 2;
+    let cy = i64::from(r[1]) + (i64::from(r[3]) - i64::from(r[1])) / 2;
+    bounds.iter().any(|b| {
+        cx >= i64::from(b[0])
+            && cx < i64::from(b[2])
+            && cy >= i64::from(b[1])
+            && cy < i64::from(b[3])
+    })
 }
 
 #[cfg(test)]

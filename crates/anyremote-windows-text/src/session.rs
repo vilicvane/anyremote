@@ -329,11 +329,16 @@ impl Desktop {
             if !name.contains(&0) {
                 return Err(Error::InvalidTarget("desktop name exceeds bound".into()));
             }
+            // Request MAXIMUM_ALLOWED so the worker retains every desktop right
+            // held by the caller (including DESKTOP_JOURNALPLAYBACK required by
+            // SendInput in commit-only Unicode fallback mode) without failing on
+            // restricted desktops.
+            const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
             OpenDesktopW(
                 PCWSTR(name.as_ptr()),
                 DESKTOP_CONTROL_FLAGS(0),
                 false,
-                DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_HOOKCONTROL.0,
+                MAXIMUM_ALLOWED,
             )
             .map(Self)
             .map_err(native)
@@ -343,6 +348,22 @@ impl Desktop {
 impl Session {
     /// Start asynchronous attach. Returning success does not mean the TIP is ready.
     pub fn open(target: TrackedWindow, options: Options) -> Result<Self, Error> {
+        Self::open_inner(target, Some(options.tip_dll), options.deadline)
+    }
+
+    /// Start an out-of-process, commit-only Unicode text session that requires
+    /// no installed machine-wide TSF TIP. Uses UI Automation and Win32 caret
+    /// inspection to guard password/read-only controls and commits finalized
+    /// UTF-16 strings via `SendInput(KEYEVENTF_UNICODE)`.
+    pub fn open_unicode_fallback(target: TrackedWindow, deadline: Duration) -> Result<Self, Error> {
+        Self::open_inner(target, None, deadline)
+    }
+
+    fn open_inner(
+        target: TrackedWindow,
+        tip_dll: Option<PathBuf>,
+        deadline: Duration,
+    ) -> Result<Self, Error> {
         let snapshot = target
             .snapshot()
             .map_err(|error| Error::InvalidTarget(error.to_string()))?;
@@ -364,7 +385,7 @@ impl Session {
             .validate()
             .map_err(|error| Error::InvalidTarget(error.to_string()))?;
         let desktop = Desktop::current()?;
-        if options.deadline.is_zero() || options.deadline > Duration::from_secs(30) {
+        if deadline.is_zero() || deadline > Duration::from_secs(30) {
             return Err(Error::InvalidTarget("deadline must be in (0,30s]".into()));
         }
         let lease = unique().map_err(|error| Error::InvalidTarget(error.to_string()))?;
@@ -390,7 +411,17 @@ impl Session {
         let worker = shared.clone();
         std::thread::Builder::new()
             .name("anyremote-text".into())
-            .spawn(move || run_worker(worker, desktop, target, options, lease, notice))
+            .spawn(move || match tip_dll {
+                Some(tip_dll) => run_worker(
+                    worker,
+                    desktop,
+                    target,
+                    Options { tip_dll, deadline },
+                    lease,
+                    notice,
+                ),
+                None => run_unicode_worker(worker, desktop, target),
+            })
             .map_err(|source| Error::Io {
                 operation: "start text worker",
                 source,
@@ -486,6 +517,393 @@ fn native_failure(shared: &Shared, operation: &str, error: windows::core::Error)
         detail,
     });
 }
+fn run_unicode_worker(shared: Arc<Shared>, mut desktop: Desktop, target: TrackedWindow) {
+    // SAFETY: fresh worker thread with no USER objects; initial desktop is borrowed.
+    let initial = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let cleanup = match initial {
+        Ok(initial) => {
+            // SAFETY: fresh worker binds target desktop before installing WinEvent hooks.
+            match unsafe { SetThreadDesktop(desktop.0) } {
+                Ok(()) => {
+                    let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_unicode(shared.clone(), target)
+                    }))
+                    .unwrap_or_else(|_| {
+                        shared.revoke();
+                        let detail = "unicode text worker panicked".to_owned();
+                        shared.emit(Event::Failed {
+                            failure: Failure::new(FailureKind::OutcomeUnknown, detail.clone()),
+                            detail,
+                        });
+                        Cleanup::Complete
+                    });
+                    // SAFETY: all hooks dropped before returning from run_unicode.
+                    if let Err(error) = unsafe { SetThreadDesktop(initial) } {
+                        native_failure(&shared, "restore text worker desktop", error);
+                    }
+                    cleanup
+                }
+                Err(error) => {
+                    native_failure(&shared, "bind text worker desktop", error);
+                    Cleanup::Complete
+                }
+            }
+        }
+        Err(error) => {
+            native_failure(&shared, "read initial text worker desktop", error);
+            Cleanup::Complete
+        }
+    };
+    if let Err(error) = desktop.close() {
+        native_failure(&shared, "close text worker desktop", error);
+    }
+    finish(&shared, cleanup);
+}
+
+fn win32_focus_and_caret(root: HWND) -> (Option<HWND>, Option<[i32; 4]>, bool) {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    // SAFETY: read-only Win32 focus/caret/style inspection on live window handles.
+    unsafe {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gui).is_err() {
+            return (None, None, false);
+        }
+        let focus = (!gui.hwndFocus.0.is_null() && GetAncestor(gui.hwndFocus, GA_ROOT) == root)
+            .then_some(gui.hwndFocus);
+        let password_edit = focus.is_some_and(|hwnd| {
+            let mut cls = [0u16; 32];
+            let len = GetClassNameW(hwnd, &mut cls);
+            if len <= 0 {
+                return false;
+            }
+            let lower = String::from_utf16_lossy(&cls[..len as usize]).to_ascii_lowercase();
+            // ES_PASSWORD == 0x0020 on classic Win32 Edit controls.
+            lower == "edit" && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & 0x0020) != 0
+        });
+        let caret = if !gui.hwndCaret.0.is_null()
+            && GetAncestor(gui.hwndCaret, GA_ROOT) == root
+            && gui.rcCaret.bottom > gui.rcCaret.top
+        {
+            let mut tl = POINT {
+                x: gui.rcCaret.left,
+                y: gui.rcCaret.top,
+            };
+            let mut br = POINT {
+                x: gui.rcCaret.right.max(gui.rcCaret.left + 2),
+                y: gui.rcCaret.bottom,
+            };
+            if ClientToScreen(gui.hwndCaret, &mut tl).as_bool()
+                && ClientToScreen(gui.hwndCaret, &mut br).as_bool()
+                && br.x > tl.x
+                && br.y > tl.y
+            {
+                Some([tl.x, tl.y, br.x, br.y])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (focus, caret, password_edit)
+    }
+}
+
+fn probe_unicode_context(
+    target: &TrackedWindow,
+    uia: &UiaClient,
+    epoch: u64,
+) -> (Context, Option<WindowSnapshot>) {
+    let before = target.snapshot().ok();
+    let target_pid = before.as_ref().map_or(0, |snap| snap.pid);
+    let (focus_hwnd, win32_caret, win32_password) = win32_focus_and_caret(target.hwnd());
+    let mut ctx = Context {
+        epoch,
+        hwnd: focus_hwnd.map_or(target.hwnd().0 as u64, |h| h.0 as u64),
+        supported: false,
+        can_insert: false,
+        sensitive: false,
+        read_only: false,
+        clipped: true,
+        ..Context::default()
+    };
+    if win32_password {
+        ctx.sensitive = true;
+        ctx.detail = "protected input".into();
+    } else if target_pid != 0 {
+        let probed = uia.probe_focused_for_unicode(
+            target.hwnd(),
+            target_pid,
+            focus_hwnd,
+            win32_caret.is_some(),
+        );
+        match probed {
+            Some(UiaFocus::Sensitive) => {
+                ctx.sensitive = true;
+                ctx.detail = "protected input".into();
+            }
+            Some(UiaFocus::ReadOnly) => {
+                ctx.read_only = true;
+                ctx.detail = "read-only control".into();
+            }
+            Some(UiaFocus::Editable { rect }) => {
+                ctx.can_insert = true;
+                ctx.caret = win32_caret.or(rect);
+                ctx.clipped = ctx.caret.is_none();
+                ctx.detail = "Unicode input available; native composition unavailable".into();
+            }
+            Some(UiaFocus::NotEditable) | None => {
+                if let Some(caret) = win32_caret {
+                    ctx.can_insert = true;
+                    ctx.caret = Some(caret);
+                    ctx.clipped = false;
+                    ctx.detail = "Unicode input available; native composition unavailable".into();
+                } else {
+                    ctx.detail = "focused element is not editable".into();
+                }
+            }
+        }
+    }
+    let observed = geometry(target, before, &mut ctx);
+    (ctx, observed)
+}
+
+fn send_unicode_units(units: &[u16]) -> Result<(), Error> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+    };
+    if units.is_empty() {
+        return Ok(());
+    }
+    let normalized: Vec<u16> = anyremote_text::text_store_newlines(units)
+        .into_iter()
+        .map(|unit| if unit == 10 { 13 } else { unit })
+        .collect();
+    let mut batch = Vec::with_capacity(normalized.len() * 2);
+    for &unit in &normalized {
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    ..Default::default()
+                },
+            },
+        });
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    // SAFETY: contiguous array of initialized Win32 keyboard INPUT entries.
+    let sent = unsafe { SendInput(&batch, size_of::<INPUT>() as i32) };
+    if sent as usize != batch.len() {
+        return Err(Error::Native {
+            operation: "send unicode text input",
+            source: windows::core::Error::from_thread(),
+        });
+    }
+    Ok(())
+}
+
+fn run_unicode(shared: Arc<Shared>, target: TrackedWindow) -> Cleanup {
+    let uia = UiaClient::new();
+    let target_pid = target.snapshot().map_or(0, |snap| snap.pid);
+    let _focus_hook = FocusHook::install(target_pid);
+    let mut epoch = 1u64;
+    let (mut last_ctx, initial_geo) = probe_unicode_context(&target, &uia, epoch);
+    if !shared.revoked.load(Ordering::Acquire) {
+        shared.emit(Event::Ready {
+            context: last_ctx.clone(),
+            geometry: initial_geo,
+        });
+    }
+    loop {
+        if shared.revoked.load(Ordering::Acquire) {
+            break;
+        }
+        let (command, refresh) = {
+            let mut queue = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                queue.commands.pop_front(),
+                std::mem::take(&mut queue.refresh),
+            )
+        };
+        if let Some((request, operation)) = command {
+            match operation {
+                Operation::Snapshot => {
+                    let (ctx, geo) = probe_unicode_context(&target, &uia, epoch);
+                    last_ctx = ctx.clone();
+                    shared.emit(Event::Completed {
+                        request,
+                        reply: Reply::accepted(ctx),
+                        geometry: geo,
+                    });
+                }
+                Operation::Insert { text, .. } => {
+                    let live = target.snapshot().ok();
+                    let eligible = live
+                        .as_ref()
+                        .is_some_and(|s| s.foreground && s.visible && s.enabled && !s.minimized);
+                    if !eligible {
+                        shared.emit(Event::Completed {
+                            request,
+                            reply: Reply::rejected(
+                                Failure::new(
+                                    FailureKind::FocusLost,
+                                    "target window lost foreground before text commit",
+                                ),
+                                last_ctx.clone(),
+                            ),
+                            geometry: None,
+                        });
+                    } else {
+                        let (ctx, _) = probe_unicode_context(&target, &uia, epoch);
+                        if ctx.sensitive || ctx.read_only || !ctx.can_insert {
+                            let (kind, msg) = if ctx.sensitive {
+                                (FailureKind::Sensitive, "protected input")
+                            } else if ctx.read_only {
+                                (FailureKind::ReadOnly, "read-only control")
+                            } else {
+                                (FailureKind::StaleContext, "focused element is not editable")
+                            };
+                            last_ctx = ctx.clone();
+                            shared.emit(Event::Completed {
+                                request,
+                                reply: Reply::rejected(Failure::new(kind, msg), ctx),
+                                geometry: None,
+                            });
+                        } else if let Err(error) = send_unicode_units(&text) {
+                            shared.emit(Event::Completed {
+                                request,
+                                reply: Reply::rejected(
+                                    Failure::new(
+                                        FailureKind::Native { hresult: None },
+                                        error.to_string(),
+                                    ),
+                                    ctx,
+                                ),
+                                geometry: None,
+                            });
+                        } else {
+                            let (after_ctx, after_geo) =
+                                probe_unicode_context(&target, &uia, epoch);
+                            last_ctx = after_ctx.clone();
+                            shared.emit(Event::Completed {
+                                request,
+                                reply: Reply::accepted(after_ctx),
+                                geometry: after_geo,
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    shared.emit(Event::Completed {
+                        request,
+                        reply: Reply::rejected(
+                            Failure::new(
+                                FailureKind::Unavailable,
+                                "native composition requires installed text service",
+                            ),
+                            last_ctx.clone(),
+                        ),
+                        geometry: None,
+                    });
+                }
+            }
+            if refresh {
+                shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .refresh = true;
+            }
+            continue;
+        }
+        if refresh {
+            let (mut ctx, geo) = probe_unicode_context(&target, &uia, epoch);
+            let identity_changed = ctx.hwnd != last_ctx.hwnd
+                || ctx.can_insert != last_ctx.can_insert
+                || ctx.sensitive != last_ctx.sensitive
+                || ctx.read_only != last_ctx.read_only;
+            if identity_changed {
+                epoch = epoch.saturating_add(1);
+                ctx.epoch = epoch;
+            }
+            if identity_changed || ctx.caret != last_ctx.caret || ctx.clipped != last_ctx.clipped {
+                last_ctx = ctx.clone();
+                shared.emit(Event::Context {
+                    context: ctx,
+                    geometry: geo,
+                });
+            }
+        }
+        if pump_focus_events() {
+            shared
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .refresh = true;
+            continue;
+        }
+        // SAFETY: shared retains both events until worker exit.
+        let wait = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&[shared.revoke.0, shared.request.0]),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
+        };
+        if wait == WAIT_OBJECT_0 {
+            break;
+        }
+        if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 2) {
+            if pump_focus_events() {
+                shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .refresh = true;
+            }
+        } else if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            shared.revoke();
+            break;
+        }
+    }
+    shared.revoke();
+    let pending = {
+        let mut queue = shared
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        queue.commands.drain(..).collect::<Vec<_>>()
+    };
+    for (request, _) in pending {
+        shared.emit(Event::Completed {
+            request,
+            reply: Reply::rejected(
+                Failure::new(FailureKind::Cancelled, "lease revoked before execution"),
+                Context::default(),
+            ),
+            geometry: None,
+        });
+    }
+    Cleanup::Complete
+}
+
 fn run_worker(
     shared: Arc<Shared>,
     mut desktop: Desktop,

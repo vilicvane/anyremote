@@ -343,6 +343,7 @@ mod tests {
             monitor_dpi: 96,
             mode: WindowViewportMode::Preserved,
             min_mapping_id: floor,
+            workspace_origin: [0, 0],
         }
     }
     fn error(wire: u64) -> ServerEvent {

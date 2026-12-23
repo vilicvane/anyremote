@@ -817,6 +817,7 @@ impl Viewer {
         drag: &mut SourceDrag,
         header: &VideoHeader,
         workspace_displays: bool,
+        workspace_origin: [i32; 2],
     ) -> bool {
         let _scope = self.state.enter();
         let Some(restored) = drag.remote_restore.take() else {
@@ -849,8 +850,12 @@ impl Viewer {
                     let client_w = (restored.client[2] - restored.client[0]).max(160);
                     let client_h = (restored.client[3] - restored.client[1]).max(120);
                     Some((
-                        restored.client[0].saturating_add(frame.left),
-                        restored.client[1].saturating_add(frame.top),
+                        restored.client[0]
+                            .saturating_sub(workspace_origin[0])
+                            .saturating_add(frame.left),
+                        restored.client[1]
+                            .saturating_sub(workspace_origin[1])
+                            .saturating_add(frame.top),
                         client_w.saturating_add(frame.right - frame.left),
                         client_h.saturating_add(frame.bottom - frame.top),
                     ))

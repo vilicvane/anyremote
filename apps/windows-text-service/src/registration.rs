@@ -1,4 +1,4 @@
-//! Explicit VM-only machine registration and separate current-user enablement.
+//! Explicit machine registration and separate current-user enablement.
 
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_windows_text::service_support::{CLSID, PROFILE};
@@ -20,8 +20,6 @@ use windows::{
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_LANGUAGES: usize = 1024;
 
-#[path = "../../windows-lab/computer.rs"]
-mod computer;
 mod preferences;
 
 fn wide(value: &str) -> Vec<u16> {
@@ -568,7 +566,6 @@ fn uninstall(record_path: PathBuf) -> Result<()> {
 }
 
 pub(crate) fn run() -> Result<()> {
-    computer::require_text_lab(&["ANYREMOTE-VIEW2"])?;
     let mut args = std::env::args().skip(1);
     let command = args.next().context(
         "use install --dll ABS --record NEW_JSON; enable/disable/uninstall --record JSON",

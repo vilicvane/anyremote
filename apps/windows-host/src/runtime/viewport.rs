@@ -4,7 +4,10 @@ use super::{
     viewport_placement::{PlacementLease, ResizePreparation, RestoreStatus},
     *,
 };
-use crate::remote_display::{Controller, DisplayPool, EpochEnded};
+use crate::remote_display::{
+    ConsoleTwinDisplays, Controller, DisplayPool, EpochEnded, PhysicalReturnPlan, WorkspaceTwins,
+    apply_physical_return_async, console_twin_available, plan_physical_return,
+};
 use anyremote_session::{WindowViewportMode, media::ViewMapping};
 mod layout;
 mod modes;
@@ -38,9 +41,12 @@ enum Stage {
         target_dpi: Option<u32>,
         preserve_natural: bool,
     },
-    /// Moves a window onto a different-DPI twin monitor before final sizing.
+    /// Moves a window onto a target twin monitor (either migrating from a
+    /// physical monitor in coexisting console mode, or hopping across
+    /// different-DPI twin monitors) before final sizing.
     TwinHop {
         target_dpi: u32,
+        target_bounds: [i32; 4],
         preserve_natural: bool,
     },
     Resizing(Option<u32>, u32),
@@ -74,6 +80,24 @@ struct Request {
     stage: Stage,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ConsoleOrigin {
+    /// Window lived on a physical workstation monitor prior to mapping.
+    Physical {
+        device: [u16; 32],
+        window: anyremote_windows_control::Rect,
+        maximized: bool,
+    },
+    /// Window was created while on a coexisting console twin virtual monitor.
+    BornOnTwin,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ConsoleReturnState {
+    Idle,
+    Submitted { deadline: Instant },
+}
+
 struct Source {
     target: TrackedWindow,
     display: Option<Controller>,
@@ -84,6 +108,8 @@ struct Source {
     retiring: bool,
     layout_write: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     frozen: bool,
+    console_origin: Option<ConsoleOrigin>,
+    console_return: ConsoleReturnState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,8 +130,12 @@ pub(super) struct Viewports {
     source: Option<Source>,
     parked: parked::Placements,
     displays: DisplayPool,
-    twins: Option<crate::remote_display::TwinDisplays>,
+    twins: Option<WorkspaceTwins>,
+    /// Original client-space workspace from the latest `SetWindowViewport`.
     requested_workspace: Option<anyremote_session::ViewerWorkspace>,
+    /// Host-space workspace translated by `twins.offset()` (identical to
+    /// `requested_workspace` in exclusive RDS mode).
+    active_workspace: Option<anyremote_session::ViewerWorkspace>,
     retry: Option<(Instant, u64)>,
 }
 
@@ -334,6 +364,7 @@ impl Runtime {
         self.advance_input_scene("window viewport started");
         self.viewport.retry = None;
         self.viewport.requested_workspace = workspace;
+        self.viewport.active_workspace = None;
         self.viewport.request = Some(Request {
             connection,
             id: Some(id),
@@ -350,6 +381,33 @@ impl Runtime {
         Ok(())
     }
 
+    pub(in crate::runtime) fn workspace_origin(&self) -> [i32; 2] {
+        self.viewport
+            .twins
+            .as_ref()
+            .map_or([0, 0], WorkspaceTwins::offset)
+    }
+
+    pub(in crate::runtime) fn console_origin_for(
+        &self,
+        target: &TrackedWindow,
+    ) -> Result<Option<ConsoleOrigin>> {
+        let Some(WorkspaceTwins::Console(console)) = self.viewport.twins.as_ref() else {
+            return Ok(None);
+        };
+        let area = native::WorkArea::for_window(target)?;
+        let snapshot = target.snapshot()?;
+        if console.is_twin_device(&area.device) {
+            Ok(Some(ConsoleOrigin::BornOnTwin))
+        } else {
+            Ok(Some(ConsoleOrigin::Physical {
+                device: area.device,
+                window: snapshot.window,
+                maximized: snapshot.maximized,
+            }))
+        }
+    }
+
     pub(in crate::runtime) fn has_workspace_displays(&self) -> bool {
         !self.viewport.displays.in_use()
             && (self.workspace_drag
@@ -358,7 +416,13 @@ impl Runtime {
                     .remote_display_grant()
                     .ok()
                     .flatten()
-                    .is_some())
+                    .is_some()
+                || self
+                    .viewport
+                    .twins
+                    .as_ref()
+                    .is_some_and(WorkspaceTwins::is_console)
+                || console_twin_available())
     }
 
     pub(in crate::runtime) fn open_workspace_displays(&mut self, connection: u64) -> bool {
@@ -369,21 +433,21 @@ impl Runtime {
             .viewport
             .twins
             .as_ref()
-            .is_some_and(|twins| !self.clients.contains_key(&twins.connection))
+            .is_some_and(|twins| !self.clients.contains_key(&twins.connection()))
         {
             let _ = self.restore_workspace_displays();
         }
         if self.viewport.twins.as_ref().is_some_and(|twins| {
-            twins.connection != connection
+            twins.connection() != connection
                 && self
                     .active
                     .as_ref()
-                    .is_none_or(|a| a.identity.connection_id != twins.connection)
+                    .is_none_or(|a| a.identity.connection_id != twins.connection())
                 && self
                     .parallel
                     .parked
                     .values()
-                    .all(|p| p.identity.connection_id != twins.connection)
+                    .all(|p| p.identity.connection_id != twins.connection())
                 && self.viewport.source.is_none()
                 && self.viewport.parked.sources.is_empty()
         }) {
@@ -391,43 +455,66 @@ impl Runtime {
             // owns no active or parked views (for example, a client reconnecting
             // after an abrupt termination before its old QUIC connection times out).
             if let Some(twins) = &mut self.viewport.twins {
-                twins.connection = connection;
+                twins.set_connection(connection);
             }
         }
         if self.viewport.twins.is_none() {
-            self.viewport.twins =
-                crate::remote_display::TwinDisplays::open(&self.authority, connection).ok();
+            let has_remote_grant = self
+                .authority
+                .remote_display_grant()
+                .ok()
+                .flatten()
+                .is_some();
+            self.viewport.twins = if has_remote_grant {
+                crate::remote_display::TwinDisplays::open(&self.authority, connection)
+                    .ok()
+                    .map(WorkspaceTwins::Remote)
+            } else {
+                ConsoleTwinDisplays::open(connection)
+                    .ok()
+                    .map(WorkspaceTwins::Console)
+            };
         }
         self.viewport
             .twins
             .as_ref()
-            .is_some_and(|twins| twins.connection == connection)
+            .is_some_and(|twins| twins.connection() == connection)
     }
 
     pub(in crate::runtime) fn confirm_workspace_displays(
         &mut self,
         connection: u64,
         workspace: &anyremote_session::ViewerWorkspace,
-    ) -> Result<()> {
+    ) -> Result<anyremote_session::ViewerWorkspace> {
         ensure!(
             self.has_workspace_displays() && self.ordinary_desktop_ready(),
-            "exclusive display workspace unavailable"
+            "display workspace unavailable"
         );
         workspace.validate()?;
         let mut opened = false;
         if self.viewport.twins.is_none() {
-            self.viewport.twins = Some(crate::remote_display::TwinDisplays::open(
-                &self.authority,
-                connection,
-            )?);
+            let has_remote_grant = self
+                .authority
+                .remote_display_grant()
+                .ok()
+                .flatten()
+                .is_some();
+            self.viewport.twins = Some(if has_remote_grant {
+                WorkspaceTwins::Remote(crate::remote_display::TwinDisplays::open(
+                    &self.authority,
+                    connection,
+                )?)
+            } else {
+                WorkspaceTwins::Console(ConsoleTwinDisplays::open(connection)?)
+            });
             opened = true;
         }
         ensure!(
             self.viewport
                 .twins
                 .as_ref()
-                .is_some_and(|twins| twins.connection == connection),
-            "another connection owns the remote displays"
+                .is_some_and(|twins| twins.connection() == connection),
+            "another connection owns the twin displays"
         );
         let twins = self
             .viewport
@@ -435,17 +522,44 @@ impl Runtime {
             .as_mut()
             .expect("opened display workspace");
         let mutated = twins.apply(&self.authority, &workspace.monitors)?;
+        let offset = twins.offset();
         if opened || mutated {
             self.advance_input_scene("twin display configuration applied");
         }
-        Ok(())
+        workspace.translated(offset)
+    }
+
+    pub(in crate::runtime) fn maybe_depart_idle_console_twins(&mut self) {
+        if self.active.is_some()
+            || !self.parallel.parked.is_empty()
+            || self.viewport.source.is_some()
+            || !self.viewport.parked.sources.is_empty()
+            || self.workspace_launch.is_some()
+            || !self.launch_handoffs.is_empty()
+            || self.viewport.request.is_some()
+        {
+            return;
+        }
+        if let Some(WorkspaceTwins::Console(console)) = self.viewport.twins.as_mut()
+            && console.active_monitor_count() > 0
+        {
+            match console.depart_monitors() {
+                Ok(()) => {
+                    crate::diagnostic!("departed idle console twin virtual monitors");
+                    self.advance_input_scene("idle console twin monitors departed");
+                }
+                Err(error) => {
+                    crate::diagnostic!("failed to depart idle console twin monitors: {error:#}");
+                }
+            }
+        }
     }
 
     pub(in crate::runtime) fn restore_workspace_displays(&mut self) -> Result<()> {
         let Some(twins) = &mut self.viewport.twins else {
             return Ok(());
         };
-        if self.clients.contains_key(&twins.connection) && self.authority.allowed() {
+        if self.clients.contains_key(&twins.connection()) && self.authority.allowed() {
             return Ok(());
         }
         if self.viewport.source.is_some() || !self.viewport.parked.sources.is_empty() {
@@ -546,8 +660,9 @@ impl Runtime {
             } => self.size_viewport(request, target_dpi, preserve_natural),
             Stage::TwinHop {
                 target_dpi,
+                target_bounds,
                 preserve_natural,
-            } => self.finish_twin_hop(request, target_dpi, preserve_natural),
+            } => self.finish_twin_hop(request, target_dpi, target_bounds, preserve_natural),
             Stage::Resizing(target, dpi) => self.finish_viewport_resize(request, target, dpi),
             Stage::Settle {
                 target_dpi,
@@ -562,6 +677,7 @@ impl Runtime {
         &mut self,
         _request: Request,
         target_dpi: u32,
+        target_bounds: [i32; 4],
         preserve_natural: bool,
     ) -> Result<()> {
         let source = self
@@ -589,8 +705,22 @@ impl Runtime {
             }
         }
         let snapshot = source.target.snapshot()?;
+        let area = native::WorkArea::for_window(&source.target)?;
         let monitor_dpi = native::monitor_dpi(&source.target)?;
-        if monitor_dpi != target_dpi {
+        let cur_bounds = [
+            area.bounds.left,
+            area.bounds.top,
+            area.bounds.right,
+            area.bounds.bottom,
+        ];
+        if cur_bounds != target_bounds || monitor_dpi != target_dpi {
+            if source.console_origin.is_some() && !source.resize.busy() {
+                // Async maximized-window migration may still be settling across
+                // the physical->twin monitor boundary; wait within the request deadline.
+                if snapshot.maximized {
+                    return Err(anyremote_windows_control::Error::StateChanged.into());
+                }
+            }
             // The app declined to leave its source monitor; proceed with normal
             // Adjusted sizing on its current monitor instead of looping until timeout.
             source.placement.rebaseline_after_twin_hop()?;
@@ -699,36 +829,61 @@ impl Runtime {
         self.require_observed()?;
         self.require_selected(request.connection, request.attachment)?;
         let twin = self.viewport.requested_workspace.clone();
-        if let Some(w) = &twin {
-            self.confirm_workspace_displays(request.connection, w)?;
+        let active_workspace = if let Some(w) = &twin {
+            Some(self.confirm_workspace_displays(request.connection, w)?)
         } else {
             ensure!(
                 self.viewport.twins.is_none(),
                 "this session owns a mirrored display topology"
             );
-        }
+            None
+        };
+        self.viewport.active_workspace = active_workspace.clone();
+        let is_console_twin = self
+            .viewport
+            .twins
+            .as_ref()
+            .is_some_and(WorkspaceTwins::is_console);
         let active = self.active.as_ref().context("attachment retired")?;
         let target = &active.view.window()?.target;
-        if let Some(workspace) = &twin {
-            // Confirm that the target window's monitor is part of the newly
-            // applied twin topology and that WM_DPICHANGED has settled BEFORE
-            // capturing or updating PlacementLease. Otherwise original/managed
-            // snapshots can record a transient (display.dpi=NEW, hwnd.dpi=OLD)
-            // mismatch that blocks resize admission or cleanup.
+        if let Some(workspace) = &active_workspace {
+            // Confirm that the target window's monitor (if already on a twin
+            // monitor, or always in exclusive RDS mode) matches the applied
+            // twin topology and that WM_DPICHANGED has settled BEFORE capturing
+            // or updating PlacementLease. In coexisting console twin mode, a
+            // window starting on a physical monitor is captured first (saving
+            // its exact original physical placement) and then migrated onto the
+            // matching twin monitor in `size_viewport`.
             let area = native::WorkArea::for_window(target)?;
-            let monitor_dpi = native::monitor_dpi(target)?;
-            let b = area.bounds;
-            let matched = workspace.monitors.iter().any(|m| {
-                m.bounds == [b.left, b.top, b.right, b.bottom]
-                    && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
-            });
-            let snapshot = target.snapshot()?;
-            if !matched || !window_layout_ready(target, &snapshot, monitor_dpi)? {
-                return Err(anyremote_windows_control::Error::StateChanged.into());
+            let on_physical = matches!(
+                self.viewport.twins.as_ref(),
+                Some(WorkspaceTwins::Console(console)) if !console.is_twin_device(&area.device)
+            );
+            if !on_physical {
+                let monitor_dpi = native::monitor_dpi(target)?;
+                let b = area.bounds;
+                let matched = workspace.monitors.iter().any(|m| {
+                    m.bounds == [b.left, b.top, b.right, b.bottom]
+                        && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
+                });
+                let snapshot = target.snapshot()?;
+                if !matched || !window_layout_ready(target, &snapshot, monitor_dpi)? {
+                    return Err(anyremote_windows_control::Error::StateChanged.into());
+                }
             }
         }
         if self.viewport.source.is_none() {
-            self.viewport.source = Some(Source::capture(target, self.thread_id, false)?);
+            let origin = if is_console_twin {
+                self.console_origin_for(target)?
+            } else {
+                None
+            };
+            self.viewport.source = Some(Source::capture_with_origin(
+                target,
+                self.thread_id,
+                false,
+                origin,
+            )?);
         }
         let source = self.viewport.source.as_mut().expect("retained source");
         ensure!(
@@ -815,22 +970,24 @@ impl Runtime {
             .as_mut()
             .context("viewport retired during scale observation")?
             .observed_dpi = Some(monitor_dpi);
-        let twin_monitor = self
+        let is_console_twin = self
             .viewport
-            .requested_workspace
+            .twins
             .as_ref()
-            .map(|workspace| {
-                let b = area.bounds;
-                workspace
-                    .monitors
-                    .iter()
-                    .find(|m| {
-                        m.bounds == [b.left, b.top, b.right, b.bottom]
-                            && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
-                    })
-                    .ok_or(anyremote_windows_control::Error::StateChanged)
-            })
-            .transpose()?;
+            .is_some_and(WorkspaceTwins::is_console);
+        let twin_monitor = if let Some(workspace) = self.viewport.active_workspace.as_ref() {
+            let b = area.bounds;
+            let found = workspace.monitors.iter().find(|m| {
+                m.bounds == [b.left, b.top, b.right, b.bottom]
+                    && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
+            });
+            if found.is_none() && !is_console_twin {
+                return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            found
+        } else {
+            None
+        };
         let target_dpi = twin_monitor
             .map(|m| crate::remote_display::twin_effective_dpi(m.dpi))
             .or(target_dpi);
@@ -845,18 +1002,22 @@ impl Runtime {
             snapshot.visible && !snapshot.minimized,
             "source window is not visible"
         );
-        // In mixed-DPI twin workspaces (e.g. 200% Surface + 100% VR Glasses),
-        // move normal windows onto the twin monitor matching the viewer's
-        // anchor_origin before final sizing so the window adopts the target
-        // DPI and renders crisp 1:1 Adapted pixels instead of zoomed Adjusted.
+        // Move windows onto the twin monitor matching the viewer's anchor_origin:
+        // - In coexisting console twin mode, ALWAYS migrate windows starting on
+        //   a physical monitor (both normal and maximized) onto the twin display.
+        // - In mixed-DPI twin workspaces, hop normal windows across twin monitors
+        //   when DPI differs so rendering stays crisp 1:1 Adapted pixels.
         if !request.hopped
-            && !snapshot.maximized
-            && let Some(workspace) = self.viewport.requested_workspace.as_ref()
+            && let Some(workspace) = self.viewport.active_workspace.as_ref()
             && let Some(desired) = twin_monitor_for_origin(workspace)
         {
             let desired_dpi = crate::remote_display::twin_effective_dpi(desired.dpi);
             let b = area.bounds;
-            if desired.bounds != [b.left, b.top, b.right, b.bottom] && desired_dpi != monitor_dpi {
+            let needs_migration = twin_monitor.is_none() && is_console_twin;
+            let needs_dpi_hop = !snapshot.maximized
+                && desired.bounds != [b.left, b.top, b.right, b.bottom]
+                && desired_dpi != monitor_dpi;
+            if needs_migration || needs_dpi_hop {
                 let dest_bounds = anyremote_windows_control::Rect {
                     left: desired.bounds[0],
                     top: desired.bounds[1],
@@ -869,7 +1030,31 @@ impl Runtime {
                     right: desired.work[2],
                     bottom: desired.work[3],
                 };
-                if let Ok(dest_area) = native::WorkArea::for_rect(dest_bounds)
+                if snapshot.maximized && needs_migration {
+                    let plan = plan_physical_return(
+                        snapshot.window,
+                        true,
+                        monitor_dpi,
+                        dest_work,
+                        desired_dpi,
+                        0,
+                    );
+                    crate::diagnostic!(
+                        "migrating maximized window from physical monitor onto console twin monitor {:?}",
+                        desired.bounds
+                    );
+                    apply_physical_return_async(source.target.hwnd(), plan);
+                    let pending = self.viewport.request.as_mut().expect("live request");
+                    pending.hopped = true;
+                    pending.stage = Stage::TwinHop {
+                        target_dpi: desired_dpi,
+                        target_bounds: desired.bounds,
+                        preserve_natural,
+                    };
+                    return Ok(());
+                }
+                if !snapshot.maximized
+                    && let Ok(dest_area) = native::WorkArea::for_rect(dest_bounds)
                     && dest_area.bounds == dest_bounds
                 {
                     let client_offset = [
@@ -908,6 +1093,7 @@ impl Runtime {
                             pending.hopped = true;
                             pending.stage = Stage::TwinHop {
                                 target_dpi: desired_dpi,
+                                target_bounds: desired.bounds,
                                 preserve_natural,
                             };
                             return Ok(());
@@ -1061,6 +1247,11 @@ impl Runtime {
             let Some(id) = request.id else {
                 return Ok(None);
             };
+            let workspace_origin = self
+                .viewport
+                .twins
+                .as_ref()
+                .map_or([0, 0], WorkspaceTwins::offset);
             let reply = if let Some(client_dpi) = request.dpi {
                 ServerEvent::WindowViewport {
                     request_id: id,
@@ -1070,6 +1261,7 @@ impl Runtime {
                     monitor_dpi: actual,
                     mode: viewport_mode(target_dpi, client_dpi),
                     min_mapping_id: frame.header.mapping_id,
+                    workspace_origin,
                 }
             } else {
                 ServerEvent::Resized {
@@ -1166,9 +1358,14 @@ impl Runtime {
         let Some(source) = self.viewport.source.as_mut() else {
             return CleanupResult::Complete;
         };
-        let result = source.cleanup(&self.authority);
+        let console = match self.viewport.twins.as_mut() {
+            Some(WorkspaceTwins::Console(console)) => Some(console),
+            _ => None,
+        };
+        let result = source.cleanup(&self.authority, console);
         if result == CleanupResult::Complete {
             self.viewport.source = None;
+            self.maybe_depart_idle_console_twins();
         }
         result
     }
@@ -1176,7 +1373,15 @@ impl Runtime {
 
 impl Source {
     pub(super) fn restore_deadline(&self) -> Option<Instant> {
-        self.placement.restore_deadline()
+        let placement = self.placement.restore_deadline();
+        let console = match self.console_return {
+            ConsoleReturnState::Submitted { deadline } => Some(deadline),
+            ConsoleReturnState::Idle => None,
+        };
+        match (placement, console) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn begin_viewport_scale(&mut self, dpi: u32) -> Result<ResizePreparation> {
@@ -1236,12 +1441,21 @@ impl Source {
         Ok(ResizeStart::Submitted)
     }
 
-    fn cleanup(&mut self, authority: &Authority) -> CleanupResult {
+    pub(super) fn cleanup(
+        &mut self,
+        authority: &Authority,
+        console: Option<&mut ConsoleTwinDisplays>,
+    ) -> CleanupResult {
         if let Some(write) = &self.layout_write {
             write.store(true, std::sync::atomic::Ordering::Release);
             return pending_restore();
         }
-        match self.restore(authority) {
+        let outcome = if let (Some(origin), Some(console)) = (self.console_origin, console) {
+            self.restore_console_twin(authority, origin, console)
+        } else {
+            self.restore(authority)
+        };
+        match outcome {
             Ok(
                 outcome @ (RestoreStatus::Restored
                 | RestoreStatus::PreservedExternal
@@ -1259,6 +1473,143 @@ impl Source {
                     format!("restore viewport: {error:#}"),
                 ),
             },
+        }
+    }
+
+    fn restore_console_twin(
+        &mut self,
+        authority: &Authority,
+        origin: ConsoleOrigin,
+        console: &mut ConsoleTwinDisplays,
+    ) -> Result<RestoreStatus> {
+        if self.resize.busy() && self.take_resize_completion().is_none() {
+            return Ok(RestoreStatus::Pending(
+                viewport_placement::PendingReason::NativeWrite,
+            ));
+        }
+        if self.modes.pending() {
+            match self.modes.poll_for_console_cleanup(&self.target) {
+                Ok(false) => {
+                    return Ok(RestoreStatus::Pending(
+                        viewport_placement::PendingReason::NativeWrite,
+                    ));
+                }
+                Ok(true) | Err(_) => {}
+            }
+        }
+        if !authority.check_placement_cleanup()? {
+            return Ok(RestoreStatus::AuthorityLost);
+        }
+        let snapshot = match self.target.snapshot() {
+            Ok(s) => s,
+            Err(anyremote_windows_control::Error::StaleTarget) => {
+                return Ok(RestoreStatus::Closed);
+            }
+            Err(anyremote_windows_control::Error::StateChanged) => {
+                return Ok(RestoreStatus::Pending(
+                    viewport_placement::PendingReason::Observation,
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !snapshot.visible || snapshot.minimized {
+            return Ok(RestoreStatus::PreservedExternal);
+        }
+        let area = match native::WorkArea::for_window(&self.target) {
+            Ok(a) => a,
+            Err(_) => {
+                return Ok(RestoreStatus::Pending(
+                    viewport_placement::PendingReason::Observation,
+                ));
+            }
+        };
+        if !console.is_twin_device(&area.device) {
+            return Ok(match self.console_return {
+                ConsoleReturnState::Submitted { .. } => RestoreStatus::Restored,
+                ConsoleReturnState::Idle => RestoreStatus::PreservedExternal,
+            });
+        }
+        match self.console_return {
+            ConsoleReturnState::Submitted { deadline } => {
+                if Instant::now() >= deadline {
+                    crate::diagnostic!(
+                        "console twin physical return timed out; leaving window cleanup"
+                    );
+                    return Ok(RestoreStatus::PreservedExternal);
+                }
+                Ok(RestoreStatus::Pending(
+                    viewport_placement::PendingReason::NativeWrite,
+                ))
+            }
+            ConsoleReturnState::Idle => {
+                let current_dpi = native::monitor_dpi(&self.target).unwrap_or(96);
+                let plan = match origin {
+                    ConsoleOrigin::Physical {
+                        device,
+                        window,
+                        maximized,
+                    } => {
+                        if let Some(phys_work) = console.physical_work_for_device(&device) {
+                            let (_, target_dpi) = console
+                                .physical_return_target(Some(&device))
+                                .unwrap_or((phys_work, 96));
+                            if maximized {
+                                plan_physical_return(
+                                    snapshot.window,
+                                    true,
+                                    current_dpi,
+                                    phys_work,
+                                    target_dpi,
+                                    0,
+                                )
+                            } else {
+                                let w = i32::try_from(window.width()).unwrap_or(800).max(64);
+                                let h = i32::try_from(window.height()).unwrap_or(600).max(64);
+                                let fitted = native::fit_outer_rect(
+                                    [i64::from(window.left), i64::from(window.top)],
+                                    [w, h],
+                                    phys_work,
+                                )
+                                .unwrap_or(window);
+                                PhysicalReturnPlan::Normal { outer: fitted }
+                            }
+                        } else {
+                            let (target_work, target_dpi) = console.physical_return_target(None)?;
+                            let slot = console.next_cascade_slot();
+                            plan_physical_return(
+                                snapshot.window,
+                                snapshot.maximized,
+                                current_dpi,
+                                target_work,
+                                target_dpi,
+                                slot,
+                            )
+                        }
+                    }
+                    ConsoleOrigin::BornOnTwin => {
+                        let (target_work, target_dpi) = console.physical_return_target(None)?;
+                        let slot = console.next_cascade_slot();
+                        plan_physical_return(
+                            snapshot.window,
+                            snapshot.maximized,
+                            current_dpi,
+                            target_work,
+                            target_dpi,
+                            slot,
+                        )
+                    }
+                };
+                crate::diagnostic!(
+                    "returning window from console twin to physical monitor: {plan:?}"
+                );
+                apply_physical_return_async(self.target.hwnd(), plan);
+                self.console_return = ConsoleReturnState::Submitted {
+                    deadline: Instant::now() + Duration::from_secs(2),
+                };
+                Ok(RestoreStatus::Pending(
+                    viewport_placement::PendingReason::NativeWrite,
+                ))
+            }
         }
     }
 }

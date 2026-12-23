@@ -933,7 +933,10 @@ impl Client {
         let size = local.size.map(|v| v.clamp(64, 8192));
         let workspace = if self.core.workspace_displays {
             match self.view.viewer.workspace() {
-                Ok(workspace) => Some(workspace),
+                Ok(workspace) => {
+                    self.core.client_workspace_monitors = workspace.monitors.clone();
+                    Some(workspace)
+                }
                 Err(error) => {
                     // During RDP reconnect / lock / display switch Windows can
                     // briefly report zero monitors or a changing topology. Retry

@@ -265,6 +265,7 @@ fn viewport_distinguishes_requested_display_scale_from_observed_legacy_window_dp
         window_dpi,
         monitor_dpi,
         min_mapping_id,
+        workspace_origin: [0, 0],
     };
     for mode in [
         WindowViewportMode::Adapted,

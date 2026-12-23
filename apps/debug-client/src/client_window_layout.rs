@@ -218,7 +218,10 @@ impl Client {
         };
         let workspace = if self.core.workspace_displays {
             match self.view.viewer.workspace() {
-                Ok(workspace) => Some(workspace),
+                Ok(workspace) => {
+                    self.core.client_workspace_monitors = workspace.monitors.clone();
+                    Some(workspace)
+                }
                 // Display hotplug, session lock, or RDP reconnect can transiently
                 // expose zero monitors or a mid-transition topology. Wait for the
                 // next display/layout wake instead of terminating the connection.
@@ -293,6 +296,7 @@ mod tests {
             generation: 7,
             anchor: 10,
             windows,
+            workspace_origin: [0, 0],
         };
         assert!(layout.members(10, 7).is_none());
         layout.reply(&reply(4, layout.sent.clone())).unwrap();

@@ -10,11 +10,68 @@ use std::{
     cell::{RefCell, RefMut},
     rc::{Rc, Weak},
 };
+mod console_twin;
 mod topology;
 mod twin;
+pub(crate) use console_twin::{
+    ConsoleTwinDisplays, PhysicalReturnPlan, apply_physical_return_async,
+    is_available as console_twin_available, plan_physical_return,
+};
 use topology::Layout;
 pub(crate) use topology::{DisplayPool, Path, PathLease};
 pub(crate) use twin::{TwinDisplays, twin_effective_dpi};
+
+/// Unified session twin-display handle covering both exclusive RDS sessions
+/// (`Remote`) and coexisting interactive Console sessions (`Console`).
+pub(crate) enum WorkspaceTwins {
+    Remote(TwinDisplays),
+    Console(ConsoleTwinDisplays),
+}
+
+impl WorkspaceTwins {
+    pub(crate) fn connection(&self) -> u64 {
+        match self {
+            Self::Remote(t) => t.connection,
+            Self::Console(c) => c.connection,
+        }
+    }
+
+    pub(crate) fn set_connection(&mut self, connection: u64) {
+        match self {
+            Self::Remote(t) => t.connection = connection,
+            Self::Console(c) => c.connection = connection,
+        }
+    }
+
+    pub(crate) fn is_console(&self) -> bool {
+        matches!(self, Self::Console(_))
+    }
+
+    pub(crate) fn offset(&self) -> [i32; 2] {
+        match self {
+            Self::Remote(_) => [0, 0],
+            Self::Console(c) => c.offset(),
+        }
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        authority: &Authority,
+        monitors: &[anyremote_session::WorkspaceMonitor],
+    ) -> Result<bool> {
+        match self {
+            Self::Remote(t) => t.apply(authority, monitors),
+            Self::Console(c) => c.apply(monitors),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, authority: &Authority) -> Result<()> {
+        match self {
+            Self::Remote(t) => t.restore(authority),
+            Self::Console(c) => c.restore(),
+        }
+    }
+}
 use windows::{
     Win32::{
         Devices::{

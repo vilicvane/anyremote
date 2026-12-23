@@ -251,6 +251,7 @@ fn path_launch_uses_the_existing_app_launched_reply() {
             process_id: Some(234),
             state: AppState::Starting,
         },
+        workspace_origin: [0, 0],
     };
     reply.validate().unwrap();
     assert_eq!(reply.request_id(), Some(request.id));

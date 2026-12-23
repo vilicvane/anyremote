@@ -476,25 +476,23 @@ impl TextHost {
                 "close the existing text lease and wait for its cleanup",
             ));
         }
-        let dll = self.installation.clone().ok_or_else(|| {
-            failure(
-                FailureKind::Unavailable,
-                "host was not started with --text-service",
-            )
-        })?;
         let generation = self.next_generation;
         self.next_generation = generation
             .checked_add(1)
             .ok_or_else(|| failure(FailureKind::Unavailable, "text generation exhausted"))?;
         let layout_revision = target.snapshot().map_err(control_failure)?.layout_revision;
-        let session = Session::open(
-            target.clone(),
-            Options {
-                tip_dll: dll,
-                deadline: TEXT_DEADLINE,
-            },
-        )
-        .map_err(native_failure)?;
+        let session = match self.installation.clone() {
+            Some(dll) => Session::open(
+                target.clone(),
+                Options {
+                    tip_dll: dll,
+                    deadline: TEXT_DEADLINE,
+                },
+            )
+            .map_err(native_failure)?,
+            None => Session::open_unicode_fallback(target.clone(), TEXT_DEADLINE)
+                .map_err(native_failure)?,
+        };
         self.lease = Some(Lease {
             identity,
             generation,

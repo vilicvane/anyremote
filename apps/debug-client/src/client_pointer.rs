@@ -662,6 +662,7 @@ impl Client {
                     drag,
                     header,
                     self.core.workspace_displays,
+                    self.core.workspace_origin,
                 ) {
                     self.view.modes.accept_remote_normal();
                     self.view.layout = None;

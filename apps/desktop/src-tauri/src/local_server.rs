@@ -438,6 +438,58 @@ fn query_rds_allowed() -> bool {
     }
 }
 
+fn resolve_registered_tip_dll() -> Option<PathBuf> {
+    let key_path = wide(r"SOFTWARE\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32");
+    let mut key = HKEY::default();
+    // SAFETY: read-only HKLM COM InprocServer32 lookup for AnyRemote's registered TIP DLL.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_path.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let mut kind = Default::default();
+    let mut bytes = vec![0u8; 2048];
+    let mut len = bytes.len() as u32;
+    // SAFETY: query default REG_SZ value into bounded stack-allocated vector and close key.
+    let status = unsafe {
+        let res = RegQueryValueExW(
+            key,
+            PCWSTR::null(),
+            None,
+            Some(&mut kind),
+            Some(bytes.as_mut_ptr()),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(key);
+        res
+    };
+    if status.is_ok() && kind == REG_SZ && len >= 2 {
+        let words = len as usize / 2;
+        let mut u16s = Vec::with_capacity(words);
+        for &chunk in bytes[..words * 2].as_chunks::<2>().0 {
+            u16s.push(u16::from_le_bytes(chunk));
+        }
+        if let Some(end) = u16s.iter().position(|&c| c == 0) {
+            u16s.truncate(end);
+        }
+        let text = String::from_utf16_lossy(&u16s);
+        let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text).trim();
+        let candidate = PathBuf::from(cleaned);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn query_idd_installed() -> bool {
     let subkey =
         wide(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
@@ -990,6 +1042,13 @@ impl LocalServer {
         }
         if config.allow_passkey {
             cmd.arg("--allow-passkey");
+        }
+        let log_dir = state_dir.join("logs");
+        if fs::create_dir_all(&log_dir).is_ok() {
+            cmd.arg("--log-directory").arg(&log_dir);
+        }
+        if let Some(tip_dll) = resolve_registered_tip_dll() {
+            cmd.arg("--text-service").arg(tip_dll);
         }
 
         let child = cmd

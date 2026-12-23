@@ -401,6 +401,7 @@ impl Runtime {
             Err(anyremote_windows_control::Error::StateChanged.into())
         } else {
             self.confirm_workspace_displays(pending.connection, workspace)
+                .map(|_| ())
         };
         if let Err(error) = prepare {
             if !viewport::transient_observation(&error) {
@@ -497,11 +498,13 @@ impl Runtime {
                 starting
             }
         };
+        let workspace_origin = self.workspace_origin();
         self.control_event(
             connection,
             ServerEvent::AppLaunched {
                 request_id: request,
                 app: app.clone(),
+                workspace_origin,
             },
         );
         self.broadcast(ServerEvent::AppChanged { app });

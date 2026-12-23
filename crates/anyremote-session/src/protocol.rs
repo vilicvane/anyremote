@@ -9,6 +9,10 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn is_zero_offset(value: &[i32; 2]) -> bool {
+    *value == [0, 0]
+}
+
 /// Active Windows input desktop observed in the locally bound Windows session.
 /// Winlogon identifies a desktop name. Its dialog or lock reason is unknown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -572,6 +576,48 @@ pub struct ViewerWorkspace {
 }
 
 impl ViewerWorkspace {
+    /// Translate every monitor rectangle and `anchor_origin` by `offset` (used
+    /// when coexisting console twin virtual monitors are positioned outside the
+    /// host's physical desktop monitors).
+    pub fn translated(&self, offset: [i32; 2]) -> anyhow::Result<Self> {
+        let [dx, dy] = offset;
+        let shift_rect = |r: [i32; 4]| -> anyhow::Result<[i32; 4]> {
+            Ok([
+                r[0].checked_add(dx)
+                    .ok_or_else(|| anyhow::anyhow!("workspace x overflow"))?,
+                r[1].checked_add(dy)
+                    .ok_or_else(|| anyhow::anyhow!("workspace y overflow"))?,
+                r[2].checked_add(dx)
+                    .ok_or_else(|| anyhow::anyhow!("workspace x overflow"))?,
+                r[3].checked_add(dy)
+                    .ok_or_else(|| anyhow::anyhow!("workspace y overflow"))?,
+            ])
+        };
+        let monitors = self
+            .monitors
+            .iter()
+            .map(|m| {
+                Ok(WorkspaceMonitor {
+                    bounds: shift_rect(m.bounds)?,
+                    work: shift_rect(m.work)?,
+                    dpi: m.dpi,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let anchor_origin = [
+            self.anchor_origin[0]
+                .checked_add(dx)
+                .ok_or_else(|| anyhow::anyhow!("workspace anchor x overflow"))?,
+            self.anchor_origin[1]
+                .checked_add(dy)
+                .ok_or_else(|| anyhow::anyhow!("workspace anchor y overflow"))?,
+        ];
+        Ok(Self {
+            monitors,
+            anchor_origin,
+        })
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             (1..=MAX_WORKSPACE_MONITORS).contains(&self.monitors.len()),
@@ -987,6 +1033,11 @@ pub enum ServerEvent {
     AppLaunched {
         request_id: RequestId,
         app: AppInfo,
+        /// Offset of the host's twin workspace relative to client coordinates
+        /// (`[0, 0]` for exclusive remote sessions; non-zero for coexisting
+        /// console twin virtual monitors).
+        #[serde(default, skip_serializing_if = "is_zero_offset")]
+        workspace_origin: [i32; 2],
     },
     /// Acknowledges only a normal close request; observe AppExited for termination.
     AppCloseRequested {
@@ -1082,6 +1133,10 @@ pub enum ServerEvent {
         /// Launch requests can wait for the negotiated displays before process creation.
         #[serde(default, skip_serializing_if = "is_false")]
         workspace_launch: bool,
+        /// True when the host owns an exclusive remote Windows session rather than
+        /// sharing the host's live interactive console desktop.
+        #[serde(default, skip_serializing_if = "is_false")]
+        exclusive_session: bool,
         /// Supports ListTrayIcons, SetTrayIconWatch, ActivateTrayIcon and TrayIconsChanged.
         #[serde(default, skip_serializing_if = "is_false")]
         tray_icons: bool,
@@ -1202,6 +1257,11 @@ pub enum ServerEvent {
         monitor_dpi: u32,
         mode: WindowViewportMode,
         min_mapping_id: u64,
+        /// Offset of the host's twin workspace relative to client coordinates
+        /// (`[0, 0]` for exclusive remote sessions; non-zero for coexisting
+        /// console twin virtual monitors).
+        #[serde(default, skip_serializing_if = "is_zero_offset")]
+        workspace_origin: [i32; 2],
     },
     /// Measured remote client rectangles and native front-to-back order.
     MappedWindowLayout {
@@ -1209,6 +1269,9 @@ pub enum ServerEvent {
         generation: u64,
         anchor: u64,
         windows: Vec<MappedWindowLayoutEntry>,
+        /// Offset of the host's twin workspace relative to client coordinates.
+        #[serde(default, skip_serializing_if = "is_zero_offset")]
+        workspace_origin: [i32; 2],
     },
     /// Observed native show state for the matching intent. This does not prove
     /// activation, a presented frame, input readiness or placement restoration.

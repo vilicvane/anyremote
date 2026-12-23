@@ -153,6 +153,13 @@ pub(crate) struct ClientCore {
     pub mapped_window_layout: bool,
     pub workspace_displays: bool,
     pub workspace_launch: bool,
+    pub exclusive_session: bool,
+    /// Host twin-workspace coordinate offset relative to client coordinates
+    /// (`[0, 0]` for exclusive remote displays; non-zero for coexisting
+    /// console twin virtual monitors).
+    pub workspace_origin: [i32; 2],
+    /// Most recent client workspace monitor layout sent to the host.
+    pub client_workspace_monitors: Vec<anyremote_session::WorkspaceMonitor>,
     pub tray_icons_supported: bool,
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
     pub hover_pointer: bool,
@@ -231,6 +238,9 @@ impl ClientCore {
             mapped_window_layout: false,
             workspace_displays: false,
             workspace_launch: false,
+            exclusive_session: false,
+            workspace_origin: [0, 0],
+            client_workspace_monitors: Vec::new(),
             tray_icons_supported: false,
             tray_icons: None,
             hover_pointer: false,
@@ -1461,6 +1471,9 @@ impl ClientCore {
         self.mapped_window_layout = false;
         self.workspace_displays = false;
         self.workspace_launch = false;
+        self.exclusive_session = false;
+        self.workspace_origin = [0, 0];
+        self.client_workspace_monitors.clear();
         self.tray_icons_supported = false;
         self.tray_icons = None;
         self.hover_pointer = false;
@@ -1788,6 +1801,7 @@ impl ClientCore {
 
                 workspace_displays,
                 workspace_launch,
+                exclusive_session,
                 tray_icons,
                 hover_pointer,
                 cursor_shape,
@@ -1804,6 +1818,9 @@ impl ClientCore {
                 self.mapped_window_layout = *mapped_window_layout;
                 self.workspace_displays = *workspace_displays;
                 self.workspace_launch = *workspace_launch;
+                self.exclusive_session = *exclusive_session;
+                self.workspace_origin = [0, 0];
+                self.client_workspace_monitors.clear();
                 self.tray_icons_supported = *tray_icons;
                 self.tray_icons = None;
                 self.hover_pointer = *hover_pointer;
@@ -1896,9 +1913,19 @@ impl ClientCore {
                 self.effects.push(Effect::WindowsChanged);
             }
             ServerEvent::Apps { apps, .. } => self.apps.clone_from(apps),
-            ServerEvent::AppLaunched { app, .. }
-            | ServerEvent::AppCloseRequested { app, .. }
-            | ServerEvent::AppChanged { app } => self.update_app(app)?,
+            ServerEvent::AppLaunched {
+                app,
+                workspace_origin,
+                ..
+            } => {
+                if self.workspace_displays {
+                    self.workspace_origin = *workspace_origin;
+                }
+                self.update_app(app)?;
+            }
+            ServerEvent::AppCloseRequested { app, .. } | ServerEvent::AppChanged { app } => {
+                self.update_app(app)?
+            }
             ServerEvent::AppExited { app_id, exit_code } => {
                 self.apps.retain(|app| app.app_id != *app_id);
                 if let Some(connection_id) = self.connection_id {
@@ -1993,6 +2020,16 @@ impl ClientCore {
                     .is_some_and(|a| !display_exists(a.target.into()))
                 {
                     self.clear_attachment(true)?;
+                }
+            }
+            ServerEvent::WindowViewport {
+                workspace_origin, ..
+            }
+            | ServerEvent::MappedWindowLayout {
+                workspace_origin, ..
+            } => {
+                if self.workspace_displays {
+                    self.workspace_origin = *workspace_origin;
                 }
             }
             ServerEvent::Mapping {
