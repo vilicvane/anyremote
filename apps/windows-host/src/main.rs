@@ -121,6 +121,16 @@ fn main() -> std::process::ExitCode {
 fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{net::SocketAddr, path::PathBuf};
+    // Ensure every host thread (runtime, tray, text, cursor, capture) defaults
+    // to physical pixels on mixed-DPI / high-DPI monitors instead of 96-DPI
+    // virtualization. Individual scopes can still override per thread.
+    // SAFETY: standard process-wide Win32 DPI awareness initialization at startup.
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let mut args = std::env::args().skip(1);
     if std::env::args().nth(1).as_deref() == Some("--drag-feedback-worker") {
         ensure!(

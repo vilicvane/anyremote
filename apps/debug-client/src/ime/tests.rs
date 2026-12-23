@@ -516,3 +516,80 @@ fn active_target_tracks_open_and_opening_leases_only() {
     assert!(matches!(close, TextCommand::Close { generation: 9 }));
     assert_eq!(ime.active_target(), None);
 }
+
+#[test]
+fn transient_window_open_busy_retries_with_bounded_backoff_and_recovers() {
+    let start = Instant::now();
+    let mut ime = Ime::default();
+    let cmd = ime.next_at(Some(TARGET), AUTH, None, start).unwrap();
+    assert!(matches!(cmd, TextCommand::Open { window_id: 20 }));
+    ime.sent(1, &cmd);
+    ime.server_at(
+        &ServerEvent::TextResult {
+            request_id: RequestId::new(1).unwrap(),
+            attachment: 10,
+            generation: None,
+            outcome: Err(Failure::new(
+                FailureKind::Busy,
+                "window changed during observation",
+            )),
+            cleanup: None,
+        },
+        start,
+    );
+    // Before backoff elapses, next_at waits and exposes a wake deadline.
+    let wake = ime.deadline().expect("transient Busy schedules retry");
+    assert!(wake > start);
+    assert!(ime.next_at(Some(TARGET), AUTH, None, start).is_none());
+
+    // Once the deadline arrives, Open retries and succeeds cleanly.
+    let retry = ime.next_at(Some(TARGET), AUTH, None, wake).unwrap();
+    assert!(matches!(retry, TextCommand::Open { window_id: 20 }));
+    ime.sent(2, &retry);
+    ime.server_at(&reply(2, snapshot(true)), wake);
+    assert!(ime.editor().is_some());
+    assert!(ime.deadline().is_none());
+}
+
+#[test]
+fn text_result_reply_on_same_epoch_preserves_verified_caret_placement() {
+    let (mut ime, _) = open(true);
+    let mut frame = crate::test_support::header(21, 2);
+    let ViewMapping::Window { surfaces, .. } = &mut frame.mapping else {
+        panic!()
+    };
+    let source = &surfaces[0].geometry;
+    let g = TextGeometry {
+        position_revision: source.position_revision,
+        layout_revision: source.layout_revision,
+        input_revision: source.input_revision,
+        client: source.client,
+        window: source.window,
+        dpi: 192,
+    };
+    let mut ctx = snapshot(true);
+    ctx.caret = Some([source.client[0] + 20, source.client[1] + 20, source.client[0] + 22, source.client[1] + 44]);
+    ime.server(&ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: g,
+        context: ctx,
+    });
+    let before = ime.placement_in_image(&frame, &[]).expect("initial placement");
+
+    // Simulate a TextResult(Apply) reply whose caret was stripped by the host
+    // and whose revision advanced before the companion TextContext arrives.
+    let mut reply_ctx = snapshot(true);
+    reply_ctx.revision = 2;
+    reply_ctx.caret = None;
+    ime.observe(&reply_ctx, None);
+    assert_eq!(ime.placement_in_image(&frame, &[]), Some(before));
+
+    // A new editor epoch clears stale placement until the new TextContext arrives.
+    let mut next_epoch = snapshot(true);
+    next_epoch.epoch = 4;
+    next_epoch.revision = 1;
+    ime.observe(&next_epoch, None);
+    assert_eq!(ime.placement_in_image(&frame, &[]), None);
+}

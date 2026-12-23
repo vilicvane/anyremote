@@ -267,14 +267,9 @@ fn cancel(hwnd: HWND) {
 /// Reapply it so the input method updates an already visible candidate popup.
 pub(crate) fn reposition(hwnd: HWND) {
     let _scope = viewer::enter_window(hwnd);
-    let (caret, set_font) = read_local(|s| {
-        (
-            effective_placement(hwnd, s).map(|p| p.caret),
-            s.editor.is_some_and(|e| !e.native_composition),
-        )
-    });
+    let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
     if let Some(caret) = caret {
-        set_position(hwnd, Some(caret), 0xf, set_font);
+        set_position(hwnd, Some(caret), 0xf, true);
     }
 }
 
@@ -378,13 +373,8 @@ fn update_document(
         write_local(|s| s.editor = editor);
     }
     if place {
-        let (caret, set_font) = read_local(|s| {
-            (
-                effective_placement(hwnd, s).map(|p| p.caret),
-                s.editor.is_some_and(|e| !e.native_composition),
-            )
-        });
-        set_position(hwnd, caret, 0xf, set_font);
+        let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
+        set_position(hwnd, caret, 0xf, caret.is_some());
     }
     if let Some(scopes) = scopes {
         input_scopes::apply(hwnd, &scopes);
@@ -578,7 +568,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                 s.echo.clear();
                 effective_placement(hwnd, s).map(|p| p.caret)
             });
-            set_position(hwnd, caret, 0xf, !editor.native_composition);
+            set_position(hwnd, caret, 0xf, caret.is_some());
             viewer::enqueue(Event::Ime(editor, Edit::Start));
             editor.native_composition.then_some(LRESULT(0))
         }
@@ -650,14 +640,11 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             done
         }
         WM_SYSCHAR => done,
-        WM_IME_NOTIFY if w.0 == IMN_OPENCANDIDATE as usize => {
-            let (caret, set_font) = read_local(|s| {
-                (
-                    effective_placement(hwnd, s).map(|p| p.caret),
-                    s.editor.is_some_and(|e| !e.native_composition),
-                )
-            });
-            set_position(hwnd, caret, l.0 as u32, set_font);
+        WM_IME_NOTIFY
+            if w.0 == IMN_OPENCANDIDATE as usize || w.0 == IMN_CHANGECANDIDATE as usize =>
+        {
+            let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
+            set_position(hwnd, caret, l.0 as u32, caret.is_some());
             None
         }
         WM_IME_REQUEST => {
@@ -716,14 +703,14 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
         // SAFETY: the input length now covers the aligned Win32 ABI structure.
         let query = unsafe { &mut *ptr };
         let (placement, valid_pos) = read_local(|s| {
-            // Windows IMEs (e.g. Microsoft Pinyin) query both dwCharPos = 0
-            // (start of composition) and dwCharPos = cursor while composing,
-            // often before remote surrounding-text feedback catches up over RTT.
-            let valid = if !s.composing {
-                query.dwCharPos == 0
-            } else {
-                query.dwCharPos <= s.cursor
-            };
+            // Windows 11 TSF/CUAS IMEs (such as Microsoft Pinyin) query
+            // IMR_QUERYCHARPOSITION for both start (0) and end (len) of the
+            // preedit during TranslateMessage *before* WM_IME_COMPOSITION
+            // updates `s.cursor`, as well as when moving the caret inside
+            // preedit. Answering any in-range character offset during an active
+            // composition with the live remote caret keeps CUAS from falling
+            // back to `(0, 0)` on the client screen.
+            let valid = query.dwCharPos == 0 || (s.composing && query.dwCharPos <= MAX_TEXT as u32);
             (effective_placement(hwnd, s), valid)
         });
         if valid_pos

@@ -71,8 +71,9 @@ use windows::{
             },
             WindowsAndMessaging::{
                 EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics,
-                GetWindowThreadProcessId, HWND_MESSAGE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetForegroundWindow,
+                GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
+                SetForegroundWindow,
             },
         },
     },
@@ -429,13 +430,16 @@ impl WorkerState {
         };
 
         let result = (|| -> Result<()> {
-            // Wait up to 300ms if we just promoted the icon onto Shell_TrayWnd.
+            // Wait up to 400ms if we just promoted the icon onto Shell_TrayWnd,
+            // ensuring Shell_NotifyIconGetRect no longer points at the overflow
+            // chevron before injecting mouse input.
+            let chevron = explorer_chevron_rect();
             let deadline = Instant::now()
-                + Duration::from_millis(if temp_promoted.is_some() { 320 } else { 60 });
+                + Duration::from_millis(if temp_promoted.is_some() { 400 } else { 120 });
             let live = loop {
                 let icons = self.scan();
                 if let Some(found) = icons.into_iter().find(|i| i.info.icon_id == icon_id) {
-                    if is_distinct_tray_rect(found.rect) || Instant::now() >= deadline {
+                    if is_distinct_tray_rect(found.rect, chevron) || Instant::now() >= deadline {
                         break found;
                     }
                 } else if Instant::now() >= deadline {
@@ -443,18 +447,27 @@ impl WorkerState {
                 }
                 thread::sleep(Duration::from_millis(35));
             };
+            ensure!(
+                is_distinct_tray_rect(live.rect, chevron),
+                "remote tray icon is still collapsed in the overflow chevron"
+            );
+            let click_rect = self
+                .uia
+                .as_ref()
+                .and_then(|uia| find_uia_tray_button_rect(uia, live.rect))
+                .unwrap_or(live.rect);
 
             match action {
                 TrayIconAction::PrimaryClick => {
                     if let Some(uia) = &self.uia
-                        && invoke_tray_button_via_uia(uia, live.rect)
+                        && invoke_tray_button_via_uia(uia, click_rect)
                     {
                         return Ok(());
                     }
-                    click_tray_rect(live.rect, false)?;
+                    click_tray_rect(click_rect, false)?;
                 }
                 TrayIconAction::ContextClick => {
-                    click_tray_rect(live.rect, true)?;
+                    click_tray_rect(click_rect, true)?;
                 }
             }
             Ok(())
@@ -473,6 +486,11 @@ fn run_worker(
     reply_event: SendableEvent,
     initial_allowed: bool,
 ) {
+    // Keep this worker in Per-Monitor-V2 physical pixels so GetSystemMetrics,
+    // GetWindowRect(Shell_TrayWnd), UIA rects, and SendInput normalization
+    // match Shell_NotifyIconGetRect on high-DPI and mixed-DPI desktops.
+    let _dpi = crate::native::PhysicalPixels::new().ok();
+
     // SAFETY: initialize apartment-threaded COM on dedicated tray worker thread.
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let _com = com_ok.then_some(ComGuard);
@@ -809,6 +827,7 @@ fn scan_live_icons(
         HwndUid(isize, u32),
     }
 
+    let chevron = explorer_chevron_rect();
     let mut discovered: BTreeMap<LiveTrayKey, LiveIcon> = BTreeMap::new();
     for key_name in subkeys {
         if discovered.len() >= MAX_TRAY_ICONS {
@@ -876,7 +895,7 @@ fn scan_live_icons(
             query_reg_sz(sub_hkey, "InitialTooltip").and_then(|s| sanitize_tooltip(&s));
 
         // Match promoted UIA tooltip by overlapping tray button center when promoted.
-        let uia_tip = if is_promoted == Some(1) && is_distinct_tray_rect(rect) {
+        let uia_tip = if is_promoted == Some(1) && is_distinct_tray_rect(rect, chevron) {
             let cx = (rect.left + rect.right) / 2;
             let cy = (rect.top + rect.bottom) / 2;
             uia_tooltips
@@ -944,10 +963,41 @@ fn notify_icon_rect(hwnd: HWND, uid: u32, guid: GUID) -> Option<RECT> {
     unsafe { Shell_NotifyIconGetRect(&id) }.ok()
 }
 
-fn is_distinct_tray_rect(rect: RECT) -> bool {
+fn explorer_chevron_rect() -> Option<RECT> {
+    parse_braced_guid(EXPLORER_CHEVRON_GUID)
+        .and_then(|guid| notify_icon_rect(HWND::default(), 0, guid))
+}
+
+fn rects_close(a: RECT, b: RECT, tolerance: i32) -> bool {
+    (a.left - b.left).abs() <= tolerance
+        && (a.top - b.top).abs() <= tolerance
+        && (a.right - b.right).abs() <= tolerance
+        && (a.bottom - b.bottom).abs() <= tolerance
+}
+
+fn is_distinct_tray_rect(rect: RECT, chevron: Option<RECT>) -> bool {
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
-    w > 4 && h > 4
+    w > 4 && h > 4 && !chevron.is_some_and(|c| rects_close(rect, c, 4))
+}
+
+fn point_in_rect(x: i32, y: i32, rect: RECT) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn normalize_virtual_desktop_point(
+    cx: i32,
+    cy: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let denom_x = i64::from((vw - 1).max(1));
+    let denom_y = i64::from((vh - 1).max(1));
+    let ax = (i64::from(cx - vx) * 65535 / denom_x).clamp(0, 65535) as i32;
+    let ay = (i64::from(cy - vy) * 65535 / denom_y).clamp(0, 65535) as i32;
+    (ax, ay)
 }
 
 fn collect_session_windows_by_exe(session_id: u32) -> HashMap<String, Vec<HWND>> {
@@ -1070,6 +1120,14 @@ fn read_promoted_tray_tooltips(uia: &IUIAutomation) -> Vec<(RECT, String)> {
     }
 }
 
+fn find_uia_tray_button_rect(uia: &IUIAutomation, target_rect: RECT) -> Option<RECT> {
+    let cx = (target_rect.left + target_rect.right) / 2;
+    let cy = (target_rect.top + target_rect.bottom) / 2;
+    read_promoted_tray_tooltips(uia)
+        .into_iter()
+        .find_map(|(r, _)| point_in_rect(cx, cy, r).then_some(r))
+}
+
 fn invoke_tray_button_via_uia(uia: &IUIAutomation, target_rect: RECT) -> bool {
     // SAFETY: locate matching NotifyItemIcon on Shell_TrayWnd and invoke its InvokePattern.
     unsafe {
@@ -1115,13 +1173,29 @@ fn invoke_tray_button_via_uia(uia: &IUIAutomation, target_rect: RECT) -> bool {
 }
 
 fn click_tray_rect(rect: RECT, right_button: bool) -> Result<()> {
+    let _dpi = crate::native::PhysicalPixels::new().ok();
     let cx = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
-    // SAFETY: read virtual screen metrics and current cursor position.
-    let (vx, vy, vw, vh, saved_cursor) = unsafe {
+    // SAFETY: verify target point lies inside Shell_TrayWnd in physical pixels
+    // before injecting mouse input so we can never click the desktop background.
+    let (tray_hwnd, vx, vy, vw, vh, saved_cursor) = unsafe {
+        let tray_hwnd = FindWindowW(w!("Shell_TrayWnd"), None)?;
+        ensure!(!tray_hwnd.0.is_null(), "Shell_TrayWnd not found");
+        let mut tray_rect = RECT::default();
+        GetWindowRect(tray_hwnd, &mut tray_rect)
+            .context("query Shell_TrayWnd bounds")?;
+        ensure!(
+            point_in_rect(cx, cy, tray_rect),
+            "tray icon center ({cx}, {cy}) lies outside Shell_TrayWnd ({},{})..({},{})",
+            tray_rect.left,
+            tray_rect.top,
+            tray_rect.right,
+            tray_rect.bottom
+        );
         let mut pt = POINT::default();
         let saved = GetCursorPos(&mut pt).is_ok().then_some(pt);
         (
+            tray_hwnd,
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
@@ -1129,16 +1203,11 @@ fn click_tray_rect(rect: RECT, right_button: bool) -> Result<()> {
             saved,
         )
     };
-    let ax = (((cx - vx) as i64 * 65535) / ((vw - 1).max(1) as i64)).clamp(0, 65535) as i32;
-    let ay = (((cy - vy) as i64 * 65535) / ((vh - 1).max(1) as i64)).clamp(0, 65535) as i32;
+    let (ax, ay) = normalize_virtual_desktop_point(cx, cy, vx, vy, vw, vh);
 
     // SAFETY: activate Shell_TrayWnd so any context menu receives foreground permission.
     unsafe {
-        if let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None)
-            && !tray_hwnd.0.is_null()
-        {
-            let _ = SetForegroundWindow(tray_hwnd);
-        }
+        let _ = SetForegroundWindow(tray_hwnd);
     }
 
     let (down_flag, up_flag) = if right_button {
@@ -1376,5 +1445,50 @@ mod tests {
                 .ends_with(r"\system32\securityhealthsystray.exe"),
             "unexpected resolved path: {resolved}"
         );
+    }
+
+    #[test]
+    fn tray_rect_validation_rejects_overflow_chevron_and_normalizes_hidpi_virtual_screen() {
+        let chevron = RECT {
+            left: 2876,
+            top: 2064,
+            right: 2940,
+            bottom: 2160,
+        };
+        let promoted = RECT {
+            left: 2940,
+            top: 2064,
+            right: 3004,
+            bottom: 2160,
+        };
+        assert!(!is_distinct_tray_rect(chevron, Some(chevron)));
+        assert!(is_distinct_tray_rect(promoted, Some(chevron)));
+        assert!(!is_distinct_tray_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 2,
+            },
+            Some(chevron)
+        ));
+
+        // Dual 4K (200% DPI) virtual desktop: 7680x2610, taskbar icon center at (2972, 2112).
+        let (ax, ay) = normalize_virtual_desktop_point(2972, 2112, 0, 0, 7680, 2610);
+        assert_eq!(ax, ((2972_i64 * 65535) / 7679) as i32);
+        assert_eq!(ay, ((2112_i64 * 65535) / 2609) as i32);
+        // Negative virtual origin (monitor to the left of primary).
+        let (ax_neg, ay_neg) = normalize_virtual_desktop_point(-1000, 100, -1920, 0, 3840, 1080);
+        assert_eq!(ax_neg, ((920_i64 * 65535) / 3839) as i32);
+        assert_eq!(ay_neg, ((100_i64 * 65535) / 1079) as i32);
+
+        let tray = RECT {
+            left: 0,
+            top: 2064,
+            right: 3840,
+            bottom: 2160,
+        };
+        assert!(point_in_rect(2972, 2112, tray));
+        assert!(!point_in_rect(5800, 2610, tray));
     }
 }

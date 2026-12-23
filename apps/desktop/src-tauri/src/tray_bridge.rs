@@ -314,11 +314,16 @@ impl From<TrayClick> for TrayIconAction {
 pub async fn set_remote_tray_icon_mapped(
     view: WebviewWindow,
     host: tauri::State<'_, Host>,
+    profiles: tauri::State<'_, crate::profile_commands::Profiles>,
     icon_id: String,
     mapped: bool,
 ) -> Result<(), String> {
     crate::host::authorize(&view, None)?;
-    host.set_remote_tray_mapped(&icon_id, mapped).await
+    let (backend_id, desired) = host.set_remote_tray_mapped(&icon_id, mapped).await?;
+    if let Err(error) = profiles.set_mapped_tray_icons(&backend_id, desired) {
+        diagnostic!("Cannot persist mapped tray icons for {backend_id}: {error}");
+    }
+    Ok(())
 }
 
 #[tauri::command]

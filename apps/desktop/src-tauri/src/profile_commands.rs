@@ -48,6 +48,7 @@ fn config(profile: &Profile) -> RemoteConfig {
         profile.address,
         profile.identity_path.clone(),
     )
+    .with_mapped_tray_icons(profile.mapped_tray_icons.clone())
 }
 
 fn local_client_device_name() -> String {
@@ -88,6 +89,16 @@ impl Profiles {
             Ok(None) => {}
             Err(error) => diagnostic!("Invalid environment connection: {error}"),
         }
+    }
+
+    pub(crate) fn set_mapped_tray_icons(
+        &self,
+        id: &str,
+        icon_ids: Vec<String>,
+    ) -> Result<(), String> {
+        let _change = self.changing()?;
+        let _ = self.store.set_mapped_tray_icons(id, icon_ids)?;
+        Ok(())
     }
 
     fn changing(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {

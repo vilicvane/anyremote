@@ -28,6 +28,19 @@ pub(crate) struct Profile {
     pub address: SocketAddr,
     pub identity_path: PathBuf,
     pub auto_connect: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_tray_icons: Vec<String>,
+}
+
+fn normalize_tray_icons(icons: Vec<String>) -> Vec<String> {
+    let mut unique = std::collections::BTreeSet::new();
+    for icon in icons {
+        let trimmed = icon.trim();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+            unique.insert(trimmed.to_owned());
+        }
+    }
+    unique.into_iter().collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +92,7 @@ impl ProfileDraft {
             address,
             identity_path: self.identity_path,
             auto_connect: self.auto_connect,
+            mapped_tray_icons: Vec::new(),
         })
     }
 }
@@ -129,6 +143,8 @@ impl ProfileStore {
                 return Err("连接配置包含无效的数据，请检查 profiles.json。".into());
             }
             profile.id = id.to_string();
+            profile.mapped_tray_icons =
+                normalize_tray_icons(std::mem::take(&mut profile.mapped_tray_icons));
         }
         Ok(saved.profiles)
     }
@@ -173,10 +189,15 @@ impl ProfileStore {
                     .ok_or("此连接已被移除。")
             })
             .transpose()?;
-        let profile = draft.normalize(
+        let mut profile = draft.normalize(
             id.map(str::to_owned)
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
         )?;
+        if let Some(i) = index {
+            profile
+                .mapped_tray_icons
+                .clone_from(&profiles[i].mapped_tray_icons);
+        }
         // An unavailable credential can still be renamed or have auto-connect
         // switched off. A newly selected credential must be a real file.
         let same_identity =
@@ -201,6 +222,28 @@ impl ProfileStore {
         }
         self.write(profiles)?;
         Ok(profile)
+    }
+
+    pub(crate) fn set_mapped_tray_icons(
+        &self,
+        id: &str,
+        icon_ids: Vec<String>,
+    ) -> Result<bool, String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        let mut profiles = self.read()?;
+        let Some(profile) = profiles.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        let normalized = normalize_tray_icons(icon_ids);
+        if profile.mapped_tray_icons == normalized {
+            return Ok(true);
+        }
+        profile.mapped_tray_icons = normalized;
+        self.write(profiles)?;
+        Ok(true)
     }
 
     pub(crate) fn remove(&self, id: &str) -> Result<(), String> {

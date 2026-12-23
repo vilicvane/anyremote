@@ -389,9 +389,14 @@ impl Host {
         &self,
         token: &str,
         mapped: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(String, Vec<String>), String> {
         let (remote, local) = self.route(token)?;
-        remote.set_tray_icon_mapped(local, mapped).await
+        let (backend_id, desired) = remote.set_tray_icon_mapped(local, mapped).await?;
+        self.remotes
+            .lock()
+            .unwrap()
+            .set_mapped_tray_icons(&backend_id, desired.clone());
+        Ok((backend_id, desired))
     }
 
     #[cfg(windows)]

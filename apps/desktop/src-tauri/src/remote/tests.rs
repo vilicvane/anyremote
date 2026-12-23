@@ -171,6 +171,74 @@ fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
 }
 
 #[test]
+fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
+    let config = RemoteConfig::profile(
+        "windows".into(),
+        "First".into(),
+        "127.0.0.1:47990".parse().unwrap(),
+        PathBuf::new(),
+    )
+    .with_mapped_tray_icons(vec!["1002".into()]);
+    let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Directory>::new()));
+    let sink = published.clone();
+    let session = RemoteSession::new(
+        config,
+        Attempt(4),
+        move |dir| sink.lock().unwrap().push(dir),
+        |_, _| {},
+    );
+
+    let mut online = source();
+    online.tray_icons_supported = true;
+    online.tray_icons = Some(vec![
+        anyremote_session::TrayIconInfo {
+            icon_id: "1001".into(),
+            title: "OneDrive".into(),
+            app_name: None,
+            icon_png: None,
+        },
+        anyremote_session::TrayIconInfo {
+            icon_id: "1002".into(),
+            title: "WeChat".into(),
+            app_name: Some("WeChat".into()),
+            icon_png: None,
+        },
+    ]);
+    session.observer.event(EmbeddedEvent::Directory(Box::new(online.clone())));
+    {
+        let dirs = published.lock().unwrap();
+        let last = dirs.last().unwrap();
+        assert!(!last.tray_icons[0].mapped);
+        assert!(last.tray_icons[1].mapped);
+    }
+
+    // Disconnect clears live mirrored tray icons immediately (Record 98) while
+    // retaining persisted desired_tray_icons for the next connection.
+    session
+        .observer
+        .event(EmbeddedEvent::Disconnected("network reset".into()));
+    assert!(published.lock().unwrap().last().unwrap().tray_icons.is_empty());
+
+    // Reconnect while remote app 1002 is temporarily closed, then reappears.
+    let mut reconnected = online.clone();
+    reconnected.connection_id = Some(22);
+    reconnected.tray_icons = Some(vec![online.tray_icons.as_ref().unwrap()[0].clone()]);
+    session
+        .observer
+        .event(EmbeddedEvent::Directory(Box::new(reconnected)));
+    assert!(!published.lock().unwrap().last().unwrap().tray_icons[0].mapped);
+
+    let mut returned = online;
+    returned.connection_id = Some(22);
+    session
+        .observer
+        .event(EmbeddedEvent::Directory(Box::new(returned)));
+    let last = published.lock().unwrap().last().unwrap().clone();
+    assert!(!last.tray_icons[0].mapped);
+    assert!(last.tray_icons[1].mapped);
+}
+
+#[test]
 fn projected_ids_keep_host_precision_and_only_independent_windows_are_candidates() {
     let config = RemoteConfig::profile(
         "windows".into(),

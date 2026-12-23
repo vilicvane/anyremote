@@ -698,15 +698,26 @@ fn send_unicode_units(units: &[u16]) -> Result<(), Error> {
     Ok(())
 }
 
+struct UnicodeInsertTarget<'a> {
+    shared: &'a Shared,
+    target: &'a TrackedWindow,
+    uia: &'a UiaClient,
+    bridge: Option<&'a Bridge>,
+}
+
 fn execute_unicode_insert(
-    shared: &Shared,
-    target: &TrackedWindow,
-    uia: &UiaClient,
+    dst: UnicodeInsertTarget<'_>,
     request: u64,
     text: &[u16],
     epoch: u64,
     fallback_ctx: &Context,
 ) -> Option<Context> {
+    let UnicodeInsertTarget {
+        shared,
+        target,
+        uia,
+        bridge,
+    } = dst;
     let live = target.snapshot().ok();
     let eligible = live
         .as_ref()
@@ -751,6 +762,23 @@ fn execute_unicode_insert(
             geometry: None,
         });
         return Some(ctx);
+    }
+    if let Some(active_bridge) = bridge {
+        let before = target.snapshot().ok();
+        let pid = before.as_ref().map_or(0, |snap| snap.pid);
+        if let Ok(mut snap_reply) = active_bridge.invoke(Operation::Snapshot)
+            && snap_reply.accepted
+        {
+            enrich_context(target, pid, uia, &mut snap_reply.context);
+            let observed = geometry(target, before, &mut snap_reply.context);
+            let after_ctx = snap_reply.context.clone();
+            shared.emit(Event::Completed {
+                request,
+                reply: snap_reply,
+                geometry: observed,
+            });
+            return Some(after_ctx);
+        }
     }
     let (after_ctx, after_geo) = probe_unicode_context(target, uia, epoch);
     shared.emit(Event::Completed {
@@ -1016,7 +1044,9 @@ impl TransientProfileLease {
         let guard = if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) == 0 {
             TransientProfileGuard::acquire_inner(tid)
         } else {
-            TransientProfileGuard { disable_lang: None }
+            TransientProfileGuard {
+                disable_langs: Vec::new(),
+            }
         };
         ACTIVE_PROFILE_LEASES.fetch_add(1, Ordering::AcqRel);
         Self { guard: Some(guard) }
@@ -1031,44 +1061,66 @@ impl Drop for TransientProfileLease {
     }
 }
 
-/// Transiently enables our hidden TSF TIP profile for a single registered
-/// language during an active remote text lease, and disables that exact
-/// language immediately on drop so the workstation's local `Win+Space` input
-/// switcher stays uncluttered while idle or after control returns.
+/// Transiently enables our hidden TSF TIP profile for the user's already-loaded
+/// keyboard languages during an active remote text session, and disables only
+/// the exact languages it enabled on drop so the workstation's local `Win+Space`
+/// input switcher stays uncluttered while idle or after control returns.
 ///
-/// If a process-level `TransientProfileLease` is already active or any
-/// registered profile of our TIP is already explicitly enabled for this user
-/// (e.g. via `anyremote-windows-text-service enable`), this guard is a no-op.
+/// Never adds languages the user does not already have installed. If a
+/// process-level `TransientProfileLease` is already active, this guard is a no-op.
 struct TransientProfileGuard {
-    disable_lang: Option<u16>,
+    disable_langs: Vec<u16>,
 }
 
 impl TransientProfileGuard {
     fn acquire_for_thread(tid: u32) -> Self {
         if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) > 0 {
-            return Self { disable_lang: None };
+            return Self {
+                disable_langs: Vec::new(),
+            };
         }
         let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) > 0 {
-            return Self { disable_lang: None };
+            return Self {
+                disable_langs: Vec::new(),
+            };
         }
         Self::acquire_inner(tid)
     }
 
     fn acquire_inner(tid: u32) -> Self {
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-        // SAFETY: read-only keyboard layout query for the target thread.
-        let hkl = unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyboardLayout, GetKeyboardLayoutList, HKL,
+        };
+        // SAFETY: read-only keyboard layout queries for the target thread and user session.
+        let (thread_lang, user_langs) = unsafe {
             let layout = GetKeyboardLayout(tid);
-            if layout.0.is_null() {
+            let layout = if layout.0.is_null() {
                 GetKeyboardLayout(0)
             } else {
                 layout
+            };
+            let thread_lang = (layout.0 as usize & 0xffff) as u16;
+            let mut list = [HKL::default(); 32];
+            let count = GetKeyboardLayoutList(Some(&mut list));
+            let mut langs = Vec::with_capacity(8);
+            if thread_lang != 0 {
+                langs.push(thread_lang);
             }
+            if count > 0 {
+                for hkl in &list[..(count as usize).min(list.len())] {
+                    let lang = (hkl.0 as usize & 0xffff) as u16;
+                    if lang != 0 && !langs.contains(&lang) {
+                        langs.push(lang);
+                    }
+                }
+            }
+            (thread_lang, langs)
         };
-        let thread_lang = (hkl.0 as usize & 0xffff) as u16;
-        let disable_lang = Self::run_sta(move || Self::try_enable_single(thread_lang)).flatten();
-        Self { disable_lang }
+        let disable_langs =
+            Self::run_sta(move || Self::try_enable_user_languages(thread_lang, user_langs))
+                .unwrap_or_default();
+        Self { disable_langs }
     }
 
     fn run_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -1094,10 +1146,10 @@ impl TransientProfileGuard {
             .ok()
     }
 
-    fn try_enable_single(thread_lang: u16) -> Option<u16> {
+    fn try_enable_user_languages(thread_lang: u16, mut candidates: Vec<u16>) -> Vec<u16> {
         use crate::service_support::{CLSID, PROFILE};
         use windows::Win32::{
-            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             UI::{
                 Input::KeyboardAndMouse::HKL,
                 TextServices::{
@@ -1110,39 +1162,30 @@ impl TransientProfileGuard {
         use windows::core::Interface;
         // SAFETY: STA COM calls scoped to this helper thread.
         unsafe {
-            let mgr = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+            let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
                 &CLSID_TF_InputProcessorProfiles,
                 None,
                 CLSCTX_INPROC_SERVER,
-            )
-            .ok()?;
-            let profiles = mgr.cast::<ITfInputProcessorProfiles>().ok()?;
-            let mut candidates = Vec::with_capacity(8);
+            ) else {
+                return Vec::new();
+            };
+            let Ok(profiles) = mgr.cast::<ITfInputProcessorProfiles>() else {
+                return Vec::new();
+            };
+            if thread_lang != 0 && !candidates.contains(&thread_lang) {
+                candidates.insert(0, thread_lang);
+            }
             if let Ok(cur) = profiles.GetCurrentLanguage()
                 && cur != 0
+                && !candidates.contains(&cur)
             {
                 candidates.push(cur);
             }
-            if thread_lang != 0 && !candidates.contains(&thread_lang) {
-                candidates.push(thread_lang);
-            }
-            if !candidates.contains(&0x0409) {
+            if candidates.is_empty() {
                 candidates.push(0x0409);
             }
-            let mut ptr = std::ptr::null_mut();
-            let mut count = 0u32;
-            if profiles.GetLanguageList(&mut ptr, &mut count).is_ok() && !ptr.is_null() {
-                if count <= 1024 {
-                    for &lang in std::slice::from_raw_parts(ptr, count as usize) {
-                        if lang != 0 && !candidates.contains(&lang) {
-                            candidates.push(lang);
-                        }
-                    }
-                }
-                CoTaskMemFree(Some(ptr.cast()));
-            }
-            let mut registered = Vec::with_capacity(candidates.len());
-            for lang in candidates {
+            let mut enabled_by_us = Vec::new();
+            for lang in candidates.into_iter().take(8) {
                 let mut profile = TF_INPUTPROCESSORPROFILE::default();
                 if mgr
                     .GetProfile(
@@ -1154,43 +1197,36 @@ impl TransientProfileGuard {
                         &mut profile,
                     )
                     .is_ok()
-                {
-                    if profiles
+                    && !profiles
                         .IsEnabledLanguageProfile(&CLSID, lang, &PROFILE)
                         .is_ok_and(|yes| yes.as_bool())
-                    {
-                        // Already enabled (e.g. explicitly enabled by user/test); leave untouched.
-                        return None;
-                    }
-                    registered.push(lang);
-                }
-            }
-            for lang in registered {
-                if profiles
-                    .EnableLanguageProfile(&CLSID, lang, &PROFILE, true)
-                    .is_ok()
+                    && profiles
+                        .EnableLanguageProfile(&CLSID, lang, &PROFILE, true)
+                        .is_ok()
                 {
-                    return Some(lang);
+                    enabled_by_us.push(lang);
                 }
             }
-            None
+            enabled_by_us
         }
     }
 
-    fn try_disable(lang: u16) {
+    fn try_disable_all(langs: Vec<u16>) {
         use crate::service_support::{CLSID, PROFILE};
         use windows::Win32::{
             System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles},
         };
-        // SAFETY: STA COM call disabling only the profile transiently enabled above.
+        // SAFETY: STA COM call disabling only the profiles transiently enabled above.
         unsafe {
             if let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
                 &CLSID_TF_InputProcessorProfiles,
                 None,
                 CLSCTX_INPROC_SERVER,
             ) {
-                let _ = profiles.EnableLanguageProfile(&CLSID, lang, &PROFILE, false);
+                for lang in langs {
+                    let _ = profiles.EnableLanguageProfile(&CLSID, lang, &PROFILE, false);
+                }
             }
         }
     }
@@ -1198,8 +1234,9 @@ impl TransientProfileGuard {
 
 impl Drop for TransientProfileGuard {
     fn drop(&mut self) {
-        if let Some(lang) = self.disable_lang.take() {
-            let _ = Self::run_sta(move || Self::try_disable(lang));
+        let langs = std::mem::take(&mut self.disable_langs);
+        if !langs.is_empty() {
+            let _ = Self::run_sta(move || Self::try_disable_all(langs));
         }
     }
 }
@@ -1397,7 +1434,16 @@ fn run_session(
                     }
                     Operation::Insert { ref text, .. } => {
                         if let Some(next_ctx) = execute_unicode_insert(
-                            &shared, &target, &uia, request, text, *epoch, last_ctx,
+                            UnicodeInsertTarget {
+                                shared: &shared,
+                                target: &target,
+                                uia: &uia,
+                                bridge: None,
+                            },
+                            request,
+                            text,
+                            *epoch,
+                            last_ctx,
                         ) {
                             *last_ctx = next_ctx;
                         }
@@ -1430,9 +1476,12 @@ fn run_session(
                         && !*last_tsf_can_insert
                     {
                         let _ = execute_unicode_insert(
-                            &shared,
-                            &target,
-                            &uia,
+                            UnicodeInsertTarget {
+                                shared: &shared,
+                                target: &target,
+                                uia: &uia,
+                                bridge: bridge.as_ref(),
+                            },
                             request,
                             text,
                             *last_epoch,

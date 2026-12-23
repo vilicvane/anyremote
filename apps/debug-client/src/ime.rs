@@ -6,7 +6,22 @@ use anyremote_session::{
     media::{VideoHeader, ViewMapping},
 };
 use anyremote_text::{Context, Operation, Preedit};
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// Bounded backoff when opening a window-mode text lease hits a transient
+/// pre-open rejection (for example `Busy` during a foreground WinEvent burst or
+/// `FocusLost` right after switching back from the host desktop).
+const OPEN_RETRY_BACKOFF_MS: [u64; 6] = [40, 100, 200, 400, 800, 1500];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenRetry {
+    target: Target,
+    attempts: u8,
+    after: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -93,9 +108,31 @@ pub(crate) struct Ime {
     open_frame: Option<u64>,
     retry_frame: Option<u64>,
     retried_open: bool,
+    open_retry: Option<OpenRetry>,
 }
 
 impl Ime {
+    pub fn deadline(&self) -> Option<Instant> {
+        (!self.blocked && !self.retiring && self.target.is_none() && self.pending.is_none())
+            .then(|| self.open_retry.map(|retry| retry.after))
+            .flatten()
+    }
+
+    fn schedule_open_retry(&mut self, target: Target, now: Instant) -> bool {
+        let attempts = self
+            .open_retry
+            .filter(|retry| retry.target == target)
+            .map_or(0, |retry| retry.attempts);
+        let Some(&delay_ms) = OPEN_RETRY_BACKOFF_MS.get(usize::from(attempts)) else {
+            return false;
+        };
+        self.open_retry = Some(OpenRetry {
+            target,
+            attempts: attempts + 1,
+            after: now + Duration::from_millis(delay_ms),
+        });
+        true
+    }
     /// A read-only OpenDesktop may be explicitly rejected because the source
     /// focused the APP after it rendered the requested picture. Allow one new
     /// Open on a later presentation, never replay a native text operation.
@@ -256,9 +293,11 @@ impl Ime {
 
     fn closed(&mut self) {
         let failed_target = self.blocked.then_some(self.target).flatten();
+        let open_retry = (!self.blocked).then_some(self.open_retry).flatten();
         *self = Self {
             target: failed_target,
             blocked: failed_target.is_some(),
+            open_retry,
             ..Default::default()
         };
     }
@@ -324,13 +363,30 @@ impl Ime {
 
     /// The host revokes text on attachment/keyboard lease loss. Within the
     /// same lease wait for exact-generation Close before targeting another HWND.
+    #[cfg(test)]
     pub fn next(
         &mut self,
         desired: Option<Target>,
         authority: Option<(u64, u64)>,
         mapping: Option<u64>,
     ) -> Option<TextCommand> {
+        self.next_at(desired, authority, mapping, Instant::now())
+    }
+
+    pub fn next_at(
+        &mut self,
+        desired: Option<Target>,
+        authority: Option<(u64, u64)>,
+        mapping: Option<u64>,
+        now: Instant,
+    ) -> Option<TextCommand> {
         self.presented(desired, mapping);
+        if self
+            .open_retry
+            .is_some_and(|retry| Some(retry.target) != desired)
+        {
+            self.open_retry = None;
+        }
         if let Some(old) = self.target
             && self.target != desired
         {
@@ -353,6 +409,12 @@ impl Ime {
         }
         if self.target.is_none() {
             let target = desired?;
+            if let Some(retry) = self.open_retry
+                && retry.target == target
+                && now < retry.after
+            {
+                return None;
+            }
             let command = match target.desktop_revision {
                 Some(input_revision) => TextCommand::OpenDesktop {
                     window_id: target.window,
@@ -394,7 +456,12 @@ impl Ime {
             if self.pending==Some((request_id.get(),Request::Apply)) && !outcome.as_ref().is_ok_and(|reply|reply.accepted))
     }
 
+    #[cfg(test)]
     pub fn server(&mut self, event: &ServerEvent) {
+        self.server_at(event, Instant::now());
+    }
+
+    pub fn server_at(&mut self, event: &ServerEvent, now: Instant) {
         let Some(target) = self.target else { return };
         match event {
             ServerEvent::TextResult {
@@ -417,6 +484,7 @@ impl Ime {
                 }
                 if request == Request::Open && outcome.as_ref().is_ok_and(|r| r.accepted) {
                     self.generation = *generation;
+                    self.open_retry = None;
                 }
                 if request == Request::Open
                     && target.desktop_revision.is_some()
@@ -428,6 +496,30 @@ impl Ime {
                         .is_err_and(|f| f.kind == anyremote_text::FailureKind::StaleContext)
                 {
                     self.retry_frame = self.open_frame;
+                }
+                if request == Request::Open
+                    && target.desktop_revision.is_none()
+                    && generation.is_none()
+                    && cleanup.is_none()
+                    && outcome.as_ref().is_err_and(|failure| {
+                        matches!(
+                            failure.kind,
+                            anyremote_text::FailureKind::Busy
+                                | anyremote_text::FailureKind::FocusLost
+                                | anyremote_text::FailureKind::StaleContext
+                                | anyremote_text::FailureKind::Cancelled
+                        )
+                    })
+                {
+                    // Transient pre-open rejection (zero native mutations):
+                    // never permanently brick IME for this window/epoch; retry
+                    // after bounded backoff unless the budget is exhausted.
+                    if self.schedule_open_retry(target, now) {
+                        self.target = None;
+                    } else {
+                        self.stop_editing();
+                    }
+                    return;
                 }
                 if (request == Request::Apply && self.generation != *generation)
                     || cleanup.is_some()
@@ -484,12 +576,22 @@ impl Ime {
                 cleanup,
             } if *attachment == target.attachment && self.generation == Some(*generation) => {
                 if matches!(cleanup, CleanupResult::Complete) {
-                    // Spontaneous retirement waits for a new keyboard lease. A
-                    // client-requested close may reopen on the newly focused surface.
-                    if !self.retiring {
-                        self.blocked = true;
+                    // A clean spontaneous lease retirement (for example during a
+                    // transient drag or focus handoff) has proven cleanup. Retry
+                    // with bounded backoff instead of permanently bricking IME,
+                    // while still honoring an explicit block after fatal errors.
+                    if !self.retiring && !self.blocked {
+                        if target.desktop_revision.is_none()
+                            && self.schedule_open_retry(target, now)
+                        {
+                            self.closed();
+                        } else {
+                            self.blocked = true;
+                            self.closed();
+                        }
+                    } else {
+                        self.closed();
                     }
-                    self.closed();
                 } else {
                     if !self.retiring {
                         self.stop_editing();
@@ -511,6 +613,8 @@ impl Ime {
         if self.retiring || self.blocked {
             return;
         }
+        let mut next_context = context.clone();
+        let mut next_geometry = geometry.cloned();
         if let Some(previous) = &self.context {
             if (context.epoch, context.revision) < (previous.epoch, previous.revision) {
                 return;
@@ -539,8 +643,18 @@ impl Ime {
             {
                 return; // A request reply has no bound caret.
             }
+            // A TextResult reply intentionally strips `context.caret` and carries
+            // `geometry: None` (the companion `TextContext` follows with the fresh
+            // verified caret). While staying on the same editor epoch, retain the
+            // last verified caret and geometry instead of wiping placement to None
+            // between every composition update or commit.
+            if geometry.is_none() && context.epoch == previous.epoch && self.geometry.is_some() {
+                next_context.caret = previous.caret;
+                next_context.clipped = previous.clipped;
+                next_geometry = self.geometry.clone();
+            }
         }
-        self.context = Some(context.clone());
-        self.geometry = geometry.cloned();
+        self.context = Some(next_context);
+        self.geometry = next_geometry;
     }
 }

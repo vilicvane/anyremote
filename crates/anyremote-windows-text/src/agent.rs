@@ -17,10 +17,14 @@ use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::ClientToScreen,
+        Graphics::Gdi::{ClientToScreen, LOGFONTW},
         System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{
-            HiDpi::GetDpiForWindow,
+            HiDpi::{
+                DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+                GetDpiForWindow, GetThreadDpiAwarenessContext,
+                LogicalToPhysicalPointForPerMonitorDPI,
+            },
             Input::{Ime::*, KeyboardAndMouse::*},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             TextServices::*,
@@ -86,6 +90,8 @@ struct Owner {
     marker: Vec<u16>,
     marker_value: u64,
     state: Option<Rc<State>>,
+    observer_mode: bool,
+    observer_epoch: u64,
     transition: Rc<Cell<bool>>,
     profile_touched: bool,
     cleanup: Option<Rc<DetachWork>>,
@@ -246,6 +252,16 @@ unsafe extern "system" fn owner_subclass(
             // transfers and refocusing inside the same top-level window (e.g.,
             // Notepad tabs, WebView2 frames, or Find bar) refresh promptly.
             notify();
+        } else if msg == WM_IME_NOTIFY
+            && matches!(
+                wp.0 as u32,
+                IMN_SETCOMPOSITIONWINDOW | IMN_SETCANDIDATEPOS | IMN_SETCOMPOSITIONFONT
+            )
+        {
+            // IMM32 / Qt5 / custom editors update caret placement via
+            // ImmSetCompositionWindow/ImmSetCandidateWindow without moving HWND
+            // focus or raising TSF layout sinks. Wake the host immediately.
+            notify();
         } else if msg == owner_message() {
             let dead = OWNER.with(|o| {
                 o.borrow().as_ref().is_some_and(|o| {
@@ -351,6 +367,27 @@ fn active() -> WinResult<Rc<State>> {
 fn owner_valid(lease: [u64; 2], editing: bool) -> bool {
     owner_matches(lease, editing, false)
 }
+unsafe fn root_owns_focus(root: HWND) -> bool {
+    // SAFETY: read-only focus/ancestor queries on live Win32 handles.
+    unsafe {
+        let local = GetFocus();
+        if !local.0.is_null() {
+            return local == root
+                || IsChild(root, local).as_bool()
+                || GetAncestor(local, GA_ROOT) == root;
+        }
+        // Multi-thread windows (e.g. Win11 Notepad RichEditD2DPT / XAML chrome
+        // or WinUI3 InputSite) can hold focus on a child thread inside `root`.
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(0, &mut gui).is_ok()
+            && !gui.hwndFocus.0.is_null()
+            && (gui.hwndFocus == root || GetAncestor(gui.hwndFocus, GA_ROOT) == root)
+    }
+}
+
 fn owner_matches(lease: [u64; 2], editing: bool, transitioning: bool) -> bool {
     OWNER.with(|owner| {
         owner.borrow().as_ref().is_some_and(|owner| {
@@ -375,7 +412,7 @@ fn owner_matches(lease: [u64; 2], editing: bool, transitioning: bool) -> bool {
                     && WaitForSingleObject(owner.gone, 0) == WAIT_TIMEOUT
                     && GetPropW(owner.root, PCWSTR(owner.marker.as_ptr())).0 as u64
                         == owner.marker_value
-                    && (GetFocus() == owner.root || IsChild(owner.root, GetFocus()).as_bool())
+                    && root_owns_focus(owner.root)
                     && GetAncestor(GetForegroundWindow(), GA_ROOT) == owner.root
             }
         })
@@ -899,23 +936,37 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
             )?;
             let mut rect = RECT::default();
             let mut clipped = windows::core::BOOL(0);
-            if view
+            let physical_root = owner_root.and_then(physical_window_rect);
+            let tsf_caret = if view
                 .GetTextExt(cookie, &caret, &mut rect, &mut clipped)
                 .is_ok()
                 && rect.bottom > rect.top
                 && (rect.left != 0 || rect.top != 0 || rect.right != 0 || rect.bottom != 0)
                 && !clipped.as_bool()
             {
-                c.caret = Some([rect.left, rect.top, rect.right, rect.bottom]);
+                let phys = to_physical_screen_rect(
+                    if !focus.0.is_null() { focus } else { hwnd },
+                    [rect.left, rect.top, rect.right, rect.bottom],
+                );
+                match physical_root {
+                    Some(root_rect) => validate_caret_in_root(phys, root_rect),
+                    None => Some(phys),
+                }
+            } else {
+                None
+            };
+            if let Some(valid) = tsf_caret {
+                c.caret = Some(valid);
                 c.clipped = false;
             } else if let Some(native) = owner_root
                 .and_then(|root| native_caret_rect(if !focus.0.is_null() { focus } else { hwnd }, root))
             {
                 // CUAS / IMM32 apps (Qt5, WeChat, custom editors) and transitory
-                // contexts frequently return TF_E_NOLAYOUT or clipped/zero rects
-                // from GetTextExt before composition begins. Fall back directly
-                // to standard IMM32 (IMR_QUERYCHARPOSITION / ImmGetCompositionWindow)
-                // and Win32 caret coordinates on the same UI thread.
+                // contexts frequently return TF_E_NOLAYOUT, whole-window, or
+                // clipped/zero rects from GetTextExt before composition begins.
+                // Fall back directly to standard IMM32 (IMR_QUERYCHARPOSITION /
+                // ImmGetCompositionWindow / ImmGetCandidateWindow) and Win32
+                // caret coordinates on the same UI thread.
                 c.caret = Some(native);
                 c.clipped = false;
             } else {
@@ -1661,6 +1712,31 @@ fn request(mapping: Mapping, op: Option<Operation>) -> anyhow::Result<()> {
             "text profile transition in progress"
         )
     );
+    let observer = OWNER.with(|owner| {
+        owner
+            .borrow()
+            .as_ref()
+            .filter(|owner| owner.observer_mode)
+            .map(|owner| owner.observer_epoch)
+    });
+    if let Some(epoch) = observer {
+        let context = observer_context(
+            epoch,
+            "in-process IMM32/caret observation active; committed Unicode input",
+        );
+        if matches!(op, Some(Operation::Snapshot)) {
+            mapping.write(&Reply::accepted(context))?;
+        } else {
+            mapping.write(&Reply::rejected(
+                Failure::new(
+                    FailureKind::Unavailable,
+                    "TSF native composition unavailable in observer mode",
+                ),
+                context,
+            ))?;
+        }
+        return Ok(());
+    }
     if active().is_err() && matches!(op, Some(Operation::Snapshot)) {
         // Windows may deactivate a thread's TIP when focus or the session's
         // input profile changes. Reacquire only while this connection owns
@@ -2011,10 +2087,136 @@ fn validate_caret_in_root(rect: [i32; 4], root_rect: RECT) -> Option<[i32; 4]> {
     Some([left, top, right, bottom])
 }
 
+fn observer_context(epoch: u64, fallback_detail: &str) -> Context {
+    let mut result = Context {
+        epoch,
+        ..Context::default()
+    };
+    // SAFETY: called only on the target UI thread, querying its current focus.
+    let (focus, control) = unsafe {
+        let focus = GetFocus();
+        (focus, native_control(focus))
+    };
+    let owner_info = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| (owner.lease, owner.root)));
+    let root = owner_info.map(|(_, root)| root).unwrap_or(focus);
+    let query_hwnd = if !focus.0.is_null() { focus } else { root };
+    result.hwnd = query_hwnd.0 as u64;
+    result.read_only = control.read_only;
+    result.sensitive = control.sensitive;
+    result.can_insert = false;
+    result.supported = false;
+    if !control.sensitive && !query_hwnd.0.is_null() {
+        result.caret = native_caret_rect(query_hwnd, root);
+        result.clipped = result.caret.is_none();
+    } else {
+        result.clipped = true;
+    }
+    result.detail = if control.sensitive {
+        "protected input"
+    } else if control.read_only {
+        "read-only control"
+    } else {
+        fallback_detail
+    }
+    .into();
+    result
+}
+
+/// Convert a screen-space rectangle produced by the current target thread into
+/// physical screen pixels matching the host's PMv2 `WindowSnapshot`.
+/// Zero-cost identity for Per-Monitor-Aware applications.
+fn to_physical_screen_rect(hwnd: HWND, rect: [i32; 4]) -> [i32; 4] {
+    // SAFETY: read-only thread DPI awareness and coordinate mapping queries.
+    unsafe {
+        if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
+            == DPI_AWARENESS_PER_MONITOR_AWARE
+            || hwnd.0.is_null()
+        {
+            return rect;
+        }
+        let mut tl = POINT {
+            x: rect[0],
+            y: rect[1],
+        };
+        let mut br = POINT {
+            x: rect[2],
+            y: rect[3],
+        };
+        if LogicalToPhysicalPointForPerMonitorDPI(Some(hwnd), &mut tl).as_bool()
+            && LogicalToPhysicalPointForPerMonitorDPI(Some(hwnd), &mut br).as_bool()
+            && br.y > tl.y
+            && br.x >= tl.x
+        {
+            [tl.x, tl.y, br.x, br.y]
+        } else {
+            rect
+        }
+    }
+}
+
+fn physical_window_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: read-only window bounds query on live HWND.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let [left, top, right, bottom] =
+        to_physical_screen_rect(hwnd, [rect.left, rect.top, rect.right, rect.bottom]);
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn valid_imm_client_point(hwnd: HWND, root: HWND, pt: POINT) -> bool {
+    // Single-window custom canvases (e.g. Qt5/Skia where focus == root) often
+    // leave IMM32 forms initialized at (0, 0) before any text box is active.
+    // Dedicated child edit controls (hwnd != root) can validly place a caret at (0, 0).
+    if hwnd == root && pt.x == 0 && pt.y == 0 {
+        return false;
+    }
+    pt.x >= -4 && pt.y >= -4
+}
+
+fn combine_imm_comp_and_cand(
+    comp_screen: Option<POINT>,
+    cand_screen: Option<POINT>,
+    font_h: i32,
+) -> Option<[i32; 4]> {
+    match (comp_screen, cand_screen) {
+        (Some(comp), Some(cand))
+            if cand.y > comp.y
+                && (cand.y - comp.y) >= 4
+                && (cand.y - comp.y) <= 240
+                && (cand.x - comp.x).abs() <= 64 =>
+        {
+            Some([comp.x, comp.y, comp.x.saturating_add(2), cand.y])
+        }
+        (_, Some(cand)) => Some([
+            cand.x,
+            cand.y.saturating_sub(font_h),
+            cand.x.saturating_add(2),
+            cand.y,
+        ]),
+        (Some(comp), None) => Some([
+            comp.x,
+            comp.y,
+            comp.x.saturating_add(2),
+            comp.y.saturating_add(font_h),
+        ]),
+        (None, None) => None,
+    }
+}
+
 /// Precision in-process caret lookup on the target UI thread when TSF
 /// `GetTextExt` is unavailable or clipped:
-/// 1. `WM_IME_REQUEST(IMR_QUERYCHARPOSITION)` (Qt5, WeChat, RichEdit, Scintilla)
-/// 2. `ImmGetCandidateWindow` / `ImmGetCompositionWindow` (IMM32 / Win32 EDIT / Qt5)
+/// 1. `WM_IME_REQUEST(IMR_QUERYCHARPOSITION)` (RichEdit, Scintilla, custom IMM32)
+/// 2. `ImmGetCandidateWindow` + `ImmGetCompositionWindow` + `ImmGetCompositionFontW` (Qt5, IMM32, Win32 EDIT)
 /// 3. `GetGUIThreadInfo::rcCaret` (classic Win32 `CreateCaret`)
 ///
 /// Never fabricates a caret from the entire window rectangle so out-of-process
@@ -2025,10 +2227,8 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
     }
     // SAFETY: read-only caret/IME queries executed synchronously on the focused UI thread.
     unsafe {
-        let mut root_rect = RECT::default();
-        if GetWindowRect(if !root.0.is_null() { root } else { focus }, &mut root_rect).is_err() {
-            return None;
-        }
+        let root_hwnd = if !root.0.is_null() { root } else { focus };
+        let root_rect = physical_window_rect(root_hwnd)?;
         let dpi = GetDpiForWindow(focus).max(96) as i32;
         let default_line_h = ((dpi * 20) / 96).max(16);
 
@@ -2054,23 +2254,50 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
             && qcp.cLineHeight <= (root_rect.bottom - root_rect.top).max(1) as u32
         {
             let h = qcp.cLineHeight as i32;
-            if let Some(rect) = validate_caret_in_root(
-                [qcp.pt.x, qcp.pt.y, qcp.pt.x.saturating_add(2), qcp.pt.y.saturating_add(h)],
-                root_rect,
-            ) {
+            let phys = to_physical_screen_rect(
+                focus,
+                [
+                    qcp.pt.x,
+                    qcp.pt.y,
+                    qcp.pt.x.saturating_add(2),
+                    qcp.pt.y.saturating_add(h),
+                ],
+            );
+            if let Some(rect) = validate_caret_in_root(phys, root_rect) {
                 return Some(rect);
             }
         }
 
         // 2. IMM32 HIMC candidate/composition window coordinates pushed by the app.
-        let himc = ImmGetContext(focus);
-        if !himc.0.is_null() {
+        let targets = if focus != root_hwnd {
+            [Some(focus), Some(root_hwnd)]
+        } else {
+            [Some(focus), None]
+        };
+        for target_hwnd in targets.into_iter().flatten() {
+            let himc = ImmGetContext(target_hwnd);
+            if himc.0.is_null() {
+                continue;
+            }
+            let mut logfont = LOGFONTW::default();
+            let font_h = if ImmGetCompositionFontW(himc, &mut logfont).as_bool()
+                && logfont.lfHeight != 0
+            {
+                logfont.lfHeight.unsigned_abs().clamp(10, 200) as i32
+            } else {
+                default_line_h
+            };
+
             let mut imm_rect = None;
+            let mut cand_screen = None;
             let mut cand = CANDIDATEFORM::default();
             if ImmGetCandidateWindow(himc, 0, &mut cand).as_bool() {
                 if cand.dwStyle == CFS_EXCLUDE
                     && cand.rcArea.bottom > cand.rcArea.top
                     && cand.rcArea.right >= cand.rcArea.left
+                    && (target_hwnd != root_hwnd
+                        || cand.rcArea.left != 0
+                        || cand.rcArea.top != 0)
                 {
                     let mut tl = POINT {
                         x: cand.rcArea.left,
@@ -2080,48 +2307,40 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
                         x: cand.rcArea.right.max(cand.rcArea.left + 2),
                         y: cand.rcArea.bottom,
                     };
-                    if ClientToScreen(focus, &mut tl).as_bool()
-                        && ClientToScreen(focus, &mut br).as_bool()
+                    if ClientToScreen(target_hwnd, &mut tl).as_bool()
+                        && ClientToScreen(target_hwnd, &mut br).as_bool()
                     {
-                        imm_rect = validate_caret_in_root([tl.x, tl.y, br.x, br.y], root_rect);
+                        let phys = to_physical_screen_rect(target_hwnd, [tl.x, tl.y, br.x, br.y]);
+                        imm_rect = validate_caret_in_root(phys, root_rect);
                     }
                 } else if (cand.dwStyle == CFS_CANDIDATEPOS || cand.dwStyle == CFS_EXCLUDE)
-                    && (cand.ptCurrentPos.x != 0 || cand.ptCurrentPos.y != 0)
+                    && valid_imm_client_point(target_hwnd, root_hwnd, cand.ptCurrentPos)
                 {
                     let mut pt = cand.ptCurrentPos;
-                    if ClientToScreen(focus, &mut pt).as_bool() {
-                        imm_rect = validate_caret_in_root(
-                            [
-                                pt.x,
-                                pt.y.saturating_sub(default_line_h),
-                                pt.x.saturating_add(2),
-                                pt.y,
-                            ],
-                            root_rect,
-                        );
+                    if ClientToScreen(target_hwnd, &mut pt).as_bool() {
+                        cand_screen = Some(pt);
                     }
                 }
             }
+
             if imm_rect.is_none() {
+                let mut comp_screen = None;
                 let mut comp = COMPOSITIONFORM::default();
                 if ImmGetCompositionWindow(himc, &mut comp).as_bool()
                     && (comp.dwStyle & (CFS_POINT | CFS_FORCE_POSITION | CFS_RECT)) != 0
+                    && valid_imm_client_point(target_hwnd, root_hwnd, comp.ptCurrentPos)
                 {
                     let mut pt = comp.ptCurrentPos;
-                    if ClientToScreen(focus, &mut pt).as_bool() {
-                        imm_rect = validate_caret_in_root(
-                            [
-                                pt.x,
-                                pt.y,
-                                pt.x.saturating_add(2),
-                                pt.y.saturating_add(default_line_h),
-                            ],
-                            root_rect,
-                        );
+                    if ClientToScreen(target_hwnd, &mut pt).as_bool() {
+                        comp_screen = Some(pt);
                     }
                 }
+                if let Some(raw) = combine_imm_comp_and_cand(comp_screen, cand_screen, font_h) {
+                    let phys = to_physical_screen_rect(target_hwnd, raw);
+                    imm_rect = validate_caret_in_root(phys, root_rect);
+                }
             }
-            let _ = ImmReleaseContext(focus, himc);
+            let _ = ImmReleaseContext(target_hwnd, himc);
             if imm_rect.is_some() {
                 return imm_rect;
             }
@@ -2149,7 +2368,8 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
             if ClientToScreen(info.hwndCaret, &mut tl).as_bool()
                 && ClientToScreen(info.hwndCaret, &mut br).as_bool()
             {
-                return validate_caret_in_root([tl.x, tl.y, br.x, br.y], root_rect);
+                let phys = to_physical_screen_rect(info.hwndCaret, [tl.x, tl.y, br.x, br.y]);
+                return validate_caret_in_root(phys, root_rect);
             }
         }
     }
@@ -2276,6 +2496,8 @@ fn attach(
                 marker_value,
                 previous,
                 state: None,
+                observer_mode: false,
+                observer_epoch: 0,
                 transition: Rc::default(),
                 profile_touched: false,
                 cleanup: None,
@@ -2315,24 +2537,60 @@ fn attach(
             let old = OWNER.with(|o| o.replace(Some(lease)));
             debug_assert!(old.is_none(), "attach transition must prevent replacement");
             drop(old);
-            activate_owned_proxy()?;
-            let s = active()?;
-            // A selected TIP can outlive its connection. The next connection
-            // has its own transaction IDs; retire the old context and counters
-            // even when Windows reuses this service object without Activate.
-            s.epoch.set(next_epoch());
-            s.revision.set(0);
-            *s.transaction.borrow_mut() = Transactions::default();
-            s.poisoned.set(false);
-            let old = OWNER.with(|owner| {
-                owner
-                    .borrow_mut()
-                    .as_mut()
-                    .and_then(|owner| owner.state.replace(s.clone()))
-            });
-            drop(old);
-            RETIRED.with(|retired| retired.borrow_mut().take());
-            Ok(s.base())
+            match activate_owned_proxy() {
+                Ok(()) => {
+                    let s = active()?;
+                    // A selected TIP can outlive its connection. The next connection
+                    // has its own transaction IDs; retire the old context and counters
+                    // even when Windows reuses this service object without Activate.
+                    s.epoch.set(next_epoch());
+                    s.revision.set(0);
+                    *s.transaction.borrow_mut() = Transactions::default();
+                    s.poisoned.set(false);
+                    let old = OWNER.with(|owner| {
+                        owner
+                            .borrow_mut()
+                            .as_mut()
+                            .and_then(|owner| owner.state.replace(s.clone()))
+                    });
+                    drop(old);
+                    RETIRED.with(|retired| retired.borrow_mut().take());
+                    Ok(s.base())
+                }
+                Err(error)
+                    if matches!(
+                        classify(&error).kind,
+                        FailureKind::Unavailable | FailureKind::Native { .. }
+                    ) =>
+                {
+                    // When COM TSF activation cannot complete (for example a
+                    // long-running app retains a cached pre-upgrade TIP DLL
+                    // instance), immediately restore the user's original input
+                    // profile and stay attached in non-mutating observer mode
+                    // so in-process IMM32 caret queries and WM_IME_NOTIFY
+                    // wakeups remain accurate without any TSF profile change.
+                    rollback_touched_profile(lease_id)?;
+                    let epoch = next_epoch();
+                    OWNER.with(|owner| {
+                        if let Some(owner) = owner
+                            .borrow_mut()
+                            .as_mut()
+                            .filter(|owner| owner.lease == lease_id)
+                        {
+                            owner.observer_mode = true;
+                            owner.observer_epoch = epoch;
+                        }
+                    });
+                    RETIRED.with(|retired| retired.borrow_mut().take());
+                    Ok(observer_context(
+                        epoch,
+                        &format!(
+                            "in-process IMM32/caret observation active (TSF unavailable: {error})"
+                        ),
+                    ))
+                }
+                Err(error) => Err(error.into()),
+            }
         })();
         if result.is_err() {
             if OWNER.with(|o| o.borrow().is_some()) {
@@ -2350,17 +2608,50 @@ fn attach(
         result
     }
 }
+fn rollback_touched_profile(lease: [u64; 2]) -> WinResult<()> {
+    let info = OWNER.with(|owner| {
+        owner
+            .borrow()
+            .as_ref()
+            .filter(|owner| owner.lease == lease && owner.profile_touched)
+            .map(|owner| (owner.previous, owner.transition.clone()))
+    });
+    let Some((previous, transition)) = info else {
+        return Ok(());
+    };
+    let _transition = Transition::enter(transition)?;
+    // SAFETY: restore the thread's original keyboard profile on this UI apartment.
+    unsafe {
+        let profiles: ITfInputProcessorProfileMgr =
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
+        let languages: ITfInputProcessorProfiles = profiles.cast()?;
+        languages.ChangeCurrentLanguage(previous.langid)?;
+        activate_profile(&profiles, &previous)?;
+        confirm_profile(&previous, &active_profile(&profiles)?)?;
+    }
+    OWNER.with(|owner| {
+        if let Some(owner) = owner
+            .borrow_mut()
+            .as_mut()
+            .filter(|owner| owner.lease == lease)
+        {
+            owner.profile_touched = false;
+        }
+    });
+    Ok(())
+}
+
 fn select_enabled_profile_language(
     enabled: &ITfInputProcessorProfiles,
-    preferred: u16,
     current: u16,
+    preferred: u16,
 ) -> Option<u16> {
     let mut candidates = Vec::with_capacity(8);
-    if preferred != 0 {
-        candidates.push(preferred);
-    }
-    if current != 0 && current != preferred {
+    if current != 0 {
         candidates.push(current);
+    }
+    if preferred != 0 && preferred != current {
+        candidates.push(preferred);
     }
     // SAFETY: TSF allocates the language list; always freed before returning.
     unsafe {
@@ -2413,7 +2704,7 @@ fn activate_owned_proxy() -> WinResult<()> {
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
         let enabled: ITfInputProcessorProfiles = profiles.cast()?;
         let current_lang = enabled.GetCurrentLanguage().unwrap_or(previous_lang);
-        let Some(language) = select_enabled_profile_language(&enabled, previous_lang, current_lang)
+        let Some(language) = select_enabled_profile_language(&enabled, current_lang, previous_lang)
         else {
             return Err(domain(
                 FailureKind::Unavailable,
@@ -2437,11 +2728,9 @@ fn activate_owned_proxy() -> WinResult<()> {
                 owner.profile_touched = true;
             }
         });
-        let flags = if language == current_lang {
-            0
-        } else {
-            TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE
-        };
+        if language != current_lang {
+            enabled.ChangeCurrentLanguage(language)?;
+        }
         activate_profile_with_flags(
             &profiles,
             &TF_INPUTPROCESSORPROFILE {
@@ -2451,7 +2740,7 @@ fn activate_owned_proxy() -> WinResult<()> {
                 guidProfile: PROFILE,
                 ..Default::default()
             },
-            flags,
+            0,
         )?;
         if !owner_matches(lease, true, true) {
             return Err(domain(
@@ -2463,8 +2752,7 @@ fn activate_owned_proxy() -> WinResult<()> {
             // COM activated our CLSID in another already-loaded copy of the TIP
             // DLL inside this process (for example after reinstalling/upgrading
             // the DLL while this application stayed running). Return Unavailable
-            // so attach() rolls back the profile cleanly and falls back to
-            // out-of-process Unicode + accessibility caret tracking.
+            // so attach() rolls back the profile cleanly and enters observer mode.
             return Err(domain(
                 FailureKind::Unavailable,
                 "target process retains another cached TIP DLL instance",
@@ -2881,5 +3169,28 @@ mod tests {
         assert_eq!(validate_caret_in_root([200, 100, 1200, 900], root), None);
         assert_eq!(validate_caret_in_root([350, 420, 352, 420], root), None);
         assert_eq!(validate_caret_in_root([10, 420, 12, 444], root), None);
+    }
+
+    #[test]
+    fn combine_imm_forms_derives_exact_line_height_and_rejects_root_origin() {
+        let comp = POINT { x: 400, y: 600 };
+        let cand = POINT { x: 400, y: 636 };
+        assert_eq!(
+            combine_imm_comp_and_cand(Some(comp), Some(cand), 24),
+            Some([400, 600, 402, 636])
+        );
+        assert_eq!(
+            combine_imm_comp_and_cand(None, Some(cand), 28),
+            Some([400, 608, 402, 636])
+        );
+        assert_eq!(
+            combine_imm_comp_and_cand(Some(comp), None, 28),
+            Some([400, 600, 402, 628])
+        );
+        let root = HWND(0x1000 as *mut _);
+        let child = HWND(0x2000 as *mut _);
+        assert!(!valid_imm_client_point(root, root, POINT { x: 0, y: 0 }));
+        assert!(valid_imm_client_point(child, root, POINT { x: 0, y: 0 }));
+        assert!(valid_imm_client_point(root, root, POINT { x: 120, y: 800 }));
     }
 }

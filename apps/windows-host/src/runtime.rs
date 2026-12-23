@@ -2014,6 +2014,31 @@ impl Runtime {
         {
             self.publish_released_translation(connection);
         }
+        // After a left-click release or key-up reaches the window owning the
+        // live text lease, schedule a coalesced caret/editability refresh so
+        // IMM32/Qt5/UIA/custom-canvas editors update immediately even when the
+        // top-level HWND and TSF document manager did not change.
+        if result.is_ok()
+            && self.text.owner().is_some_and(|owner| {
+                owner.connection_id == connection && owner.id == request.attachment
+            })
+            && match &request.command {
+                InputCommand::Button {
+                    button: anyremote_session::Button::Left,
+                    down: false,
+                    ..
+                } => true,
+                InputCommand::Keyboard { events, .. } => events.iter().any(|event| {
+                    matches!(
+                        event,
+                        anyremote_session::KeyboardEvent::KeyEvent { down: false, .. }
+                    )
+                }),
+                _ => false,
+            }
+        {
+            self.text.refresh();
+        }
         let user_activity = match &request.command {
             InputCommand::Keyboard { events, .. } => events
                 .iter()

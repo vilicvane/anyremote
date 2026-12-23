@@ -217,6 +217,12 @@ impl Remotes {
         Ok(true)
     }
 
+    pub fn set_mapped_tray_icons(&mut self, id: &str, icons: Vec<String>) {
+        if let Ok(entry) = self.entry_mut(id) {
+            entry.config.mapped_tray_icons = icons;
+        }
+    }
+
     pub fn set_desired_online(&mut self, id: &str, desired: bool) -> Result<(), String> {
         let entry = self.entry_mut(id)?;
         entry.desired_online = desired;

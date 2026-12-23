@@ -193,7 +193,7 @@ fn query_char_position_answers_composition_start_and_cursor_without_feed_rtt() {
         });
     });
 
-    for (pos, expected) in [(0, 1), (2, 1), (4, 1), (5, 0)] {
+    for (pos, expected) in [(0, 1), (2, 1), (4, 1), (5, 1), (MAX_TEXT as u32 + 1, 0)] {
         let mut query = IMECHARPOSITION {
             dwSize: size_of::<IMECHARPOSITION>() as u32,
             dwCharPos: pos,

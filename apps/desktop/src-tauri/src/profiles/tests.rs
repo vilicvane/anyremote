@@ -218,3 +218,49 @@ fn failed_replace_keeps_previous_file_and_cleans_up_temporary_file() {
     drop(lock);
     store.remove(&profile.id).unwrap();
 }
+
+#[test]
+fn mapped_tray_icons_persist_across_reloads_and_profile_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let identity = temp.path().join("client.json");
+    fs::write(&identity, "{}").unwrap();
+    let store = ProfileStore::new(temp.path().into());
+    let profile = store
+        .save(None, draft(&identity, "127.0.0.1:47990"), |_| Ok(()))
+        .unwrap();
+    assert!(profile.mapped_tray_icons.is_empty());
+
+    assert!(
+        store
+            .set_mapped_tray_icons(
+                &profile.id,
+                vec!["tray-b".into(), "tray-a".into(), "tray-a".into(), " ".into()],
+            )
+            .unwrap()
+    );
+    let reloaded = store.list().unwrap();
+    assert_eq!(reloaded[0].mapped_tray_icons, vec!["tray-a", "tray-b"]);
+
+    // Editing connection metadata preserves persisted tray mappings.
+    let updated = store
+        .save(
+            Some(&profile.id),
+            ProfileDraft {
+                name: "Renamed".into(),
+                ..draft(&identity, "127.0.0.1:47990")
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(updated.mapped_tray_icons, vec!["tray-a", "tray-b"]);
+    assert_eq!(
+        store.list().unwrap()[0].mapped_tray_icons,
+        vec!["tray-a", "tray-b"]
+    );
+    // Unknown profile ID (e.g. temporary env connection) is a clean no-op.
+    assert!(
+        !store
+            .set_mapped_tray_icons("missing-profile", vec!["tray-a".into()])
+            .unwrap()
+    );
+}

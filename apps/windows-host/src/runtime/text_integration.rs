@@ -4,6 +4,23 @@ use anyremote_session::TextCommand;
 use anyremote_text::{Failure as TextFailure, FailureKind};
 
 impl Runtime {
+    fn refresh_observation_for_text(&mut self, max_attempts: usize) -> Result<(), TextFailure> {
+        for _ in 0..max_attempts {
+            match self.require_observed() {
+                Ok(()) => return Ok(()),
+                Err(_) if self.window_revision_advanced() => {
+                    // Focus handoffs and foreground transitions post WinEvents
+                    // right as the client sends TextCommand::Open. Refresh the
+                    // catalog cleanly rather than rejecting IME admission.
+                    self.observe();
+                }
+                Err(error) => return Err(crate::text::platform_failure(error)),
+            }
+        }
+        self.require_observed()
+            .map_err(crate::text::platform_failure)
+    }
+
     pub(super) fn text_input(
         &mut self,
         connection: u64,
@@ -27,8 +44,12 @@ impl Runtime {
                         "Windows session authority was revoked",
                     ));
                 }
-                self.require_observed()
-                    .map_err(crate::text::platform_failure)?;
+                let attempts = if matches!(command, TextCommand::Open { .. }) {
+                    2
+                } else {
+                    1
+                };
+                self.refresh_observation_for_text(attempts)?;
             }
             let active = self
                 .active

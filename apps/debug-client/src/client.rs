@@ -265,9 +265,9 @@ impl Client {
         if self.core.is_desktop() && placement.is_none() {
             self.ime.lost_placement();
         }
-        if let Some(command) = self
-            .ime
-            .next(target, authority, frame.map(|h| h.mapping_id))
+        if let Some(command) =
+            self.ime
+                .next_at(target, authority, frame.map(|h| h.mapping_id), Instant::now())
         {
             match self.core.text_request(0, command.clone(), Instant::now()) {
                 Ok(wire) => self.ime.sent(wire, &command),
@@ -1952,7 +1952,7 @@ impl Client {
                         self.ime_unavailable = true;
                         self.refresh_mapping_title()?;
                     }
-                    self.ime.server(&event);
+                    self.ime.server_at(&event, Instant::now());
                 }
                 if let Fault {
                     attachment: Some(id),
@@ -2639,6 +2639,7 @@ impl ViewerPump {
             client.microphone.deadline(),
             client.view.video.deadline(),
             client.core.input.deadline(),
+            client.ime.deadline(),
             client.pointer_route.deadline(),
             client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
