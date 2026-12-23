@@ -43,7 +43,11 @@ mod process;
 mod tests;
 mod worker;
 
-const MAX_SIZE: [u32; 2] = [192, 108];
+const MAX_SIZE: [u32; 2] = [
+    anyremote_session::MAX_THUMBNAIL_WIDTH,
+    anyremote_session::MAX_THUMBNAIL_HEIGHT,
+];
+const MAX_PNG_BYTES: usize = anyremote_session::MAX_THUMBNAIL_PNG_BYTES;
 const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_REQUEST: usize = 4096;
 const MAX_REPLY: usize = 512 * 1024;
@@ -83,8 +87,29 @@ impl Cancellation {
 pub(crate) struct Thumbnail {
     pub width: u32,
     pub height: u32,
-    /// Top-down straight RGBA8, tightly packed. No encoded path or native HWND.
-    pub rgba: Vec<u8>,
+    /// Lossless PNG payload encoded from straight RGBA/RGB pixels.
+    /// Base64-encoded in child IPC JSON so full HiDPI thumbnails stay bounded.
+    #[serde(with = "png_ipc")]
+    pub png: Vec<u8>,
+}
+
+mod png_ipc {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    const MAX_ENCODED_LEN: usize = super::MAX_PNG_BYTES.div_ceil(3) * 4;
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(d)?;
+        if encoded.len() > MAX_ENCODED_LEN {
+            return Err(D::Error::custom("thumbnail PNG exceeds IPC byte limit"));
+        }
+        STANDARD.decode(encoded).map_err(D::Error::custom)
+    }
 }
 
 /// Expected absence of catalog pixels, distinct from a crashed/stalled worker.
@@ -393,8 +418,18 @@ fn validate_image(image: &Thumbnail) -> Result<()> {
         "invalid thumbnail output dimensions"
     );
     ensure!(
-        image.rgba.len() == image.width as usize * image.height as usize * 4,
-        "invalid thumbnail pixel length"
+        image.png.len() >= 24 && image.png.len() <= MAX_PNG_BYTES,
+        "invalid thumbnail PNG payload length"
+    );
+    ensure!(
+        &image.png[..8] == b"\x89PNG\r\n\x1a\n" && &image.png[8..16] == b"\x00\x00\x00\x0dIHDR",
+        "invalid thumbnail PNG header"
+    );
+    let ihdr_width = u32::from_be_bytes(image.png[16..20].try_into().unwrap());
+    let ihdr_height = u32::from_be_bytes(image.png[20..24].try_into().unwrap());
+    ensure!(
+        ihdr_width == image.width && ihdr_height == image.height,
+        "thumbnail PNG header dimensions mismatch"
     );
     Ok(())
 }

@@ -617,3 +617,40 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
     parent.destroy();
     assert!(tabs.registered.borrow().is_empty());
 }
+
+#[test]
+fn launcher_artwork_decodes_rgb_and_rgba_png_thumbnails_and_rejects_mismatched_dimensions() {
+    let encode = |color: png::ColorType, data: &[u8]| {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 2, 1);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(data).unwrap();
+        writer.finish().unwrap();
+        out
+    };
+    let rgb = anyremote_session::WindowPng {
+        width: 2,
+        height: 1,
+        png: encode(png::ColorType::Rgb, &[10, 20, 30, 40, 50, 60]),
+    };
+    let decoded_rgb = artwork::decode_thumbnail_png(&rgb).unwrap();
+    assert_eq!((decoded_rgb.width(), decoded_rgb.height()), (2, 1));
+    assert_eq!(decoded_rgb.rgba(), &[10, 20, 30, 255, 40, 50, 60, 255]);
+
+    let rgba = anyremote_session::WindowPng {
+        width: 2,
+        height: 1,
+        png: encode(png::ColorType::Rgba, &[1, 2, 3, 128, 0, 0, 0, 0]),
+    };
+    let decoded_rgba = artwork::decode_thumbnail_png(&rgba).unwrap();
+    assert_eq!(decoded_rgba.rgba(), &[1, 2, 3, 128, 0, 0, 0, 0]);
+
+    let mismatch = anyremote_session::WindowPng {
+        width: 3,
+        height: 1,
+        png: rgb.png,
+    };
+    assert!(artwork::decode_thumbnail_png(&mismatch).is_err());
+}

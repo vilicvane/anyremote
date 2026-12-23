@@ -244,7 +244,7 @@ pub(crate) enum Artwork {
 impl Artwork {
     pub(crate) fn from_asset(asset: WindowAsset) -> Result<Self, String> {
         match asset {
-            WindowAsset::Icon(bitmap) | WindowAsset::Thumbnail(bitmap) => {
+            WindowAsset::Icon(bitmap) => {
                 let width = NonZeroU32::new(bitmap.width).ok_or("无效的图像宽度。")?;
                 let height = NonZeroU32::new(bitmap.height).ok_or("无效的图像高度。")?;
                 let mut encoded = Vec::new();
@@ -259,6 +259,18 @@ impl Artwork {
                 writer.finish().map_err(|e| e.to_string())?;
                 Ok(Self::Image(WindowThumbnail {
                     url: format!("data:image/png;base64,{}", STANDARD.encode(encoded)),
+                    width,
+                    height,
+                }))
+            }
+            WindowAsset::Thumbnail(image) => {
+                let width = NonZeroU32::new(image.width).ok_or("无效的图像宽度。")?;
+                let height = NonZeroU32::new(image.height).ok_or("无效的图像高度。")?;
+                if !image.png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    return Err("无效的缩略图格式。".into());
+                }
+                Ok(Self::Image(WindowThumbnail {
+                    url: format!("data:image/png;base64,{}", STANDARD.encode(&image.png)),
                     width,
                     height,
                 }))

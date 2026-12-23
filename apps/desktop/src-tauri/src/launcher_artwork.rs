@@ -183,15 +183,17 @@ impl RemoteArtwork {
         }
         state.set(Demand::Known);
         match asset {
-            WindowAsset::Thumbnail(bitmap) => {
-                let image = Image::new_owned(bitmap.rgba, bitmap.width, bitmap.height);
+            WindowAsset::Thumbnail(encoded) => {
+                let Ok(image) = decode_thumbnail_png(&encoded) else {
+                    state.set(Demand::Idle);
+                    return;
+                };
                 let Ok(native) = Bitmap::from_thumbnail(&image, image.width(), image.height())
                 else {
                     state.set(Demand::Idle);
                     return;
                 };
-                // Most DWM requests exceed the small catalog capture. Prepare
-                // its reusable native DIB before inviting another Shell callback.
+                // Prepare a reusable native DIB before inviting another Shell callback.
                 self.thumbnail.replace(Some(Rc::new(Thumbnail {
                     image,
                     native: Rc::new(native),
@@ -225,6 +227,46 @@ impl RemoteArtwork {
             diagnostic!("Cannot refresh taskbar thumbnail: {error}");
         }
     }
+}
+
+pub(super) fn decode_thumbnail_png(
+    encoded: &anyremote_session::WindowPng,
+) -> std::result::Result<Image<'static>, ()> {
+    if !(1..=anyremote_session::MAX_THUMBNAIL_WIDTH).contains(&encoded.width)
+        || !(1..=anyremote_session::MAX_THUMBNAIL_HEIGHT).contains(&encoded.height)
+    {
+        return Err(());
+    }
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(&encoded.png),
+        png::Limits {
+            bytes: 4 * 1024 * 1024,
+        },
+    );
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|_| ())?;
+    let output_len = reader.output_buffer_size().ok_or(())?;
+    if output_len > 4 * 1024 * 1024 {
+        return Err(());
+    }
+    let mut buf = vec![0u8; output_len];
+    let info = reader.next_frame(&mut buf).map_err(|_| ())?;
+    if info.width != encoded.width || info.height != encoded.height {
+        return Err(());
+    }
+    let pixels = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+            for rgb in pixels.chunks_exact(3) {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            out
+        }
+        _ => return Err(()),
+    };
+    Ok(Image::new_owned(rgba, info.width, info.height))
 }
 
 fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {

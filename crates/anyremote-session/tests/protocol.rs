@@ -79,14 +79,22 @@ fn view_selection_is_correlated_but_failed_selection_is_an_authoritative_push() 
 
 #[test]
 fn full_catalog_thumbnail_fits_one_control_message_without_logging_pixels() {
-    use anyremote_session::{WindowAsset, WindowBitmap, transport::MAX_MESSAGE_BYTES};
+    use anyremote_session::{
+        MAX_THUMBNAIL_HEIGHT, MAX_THUMBNAIL_PNG_BYTES, MAX_THUMBNAIL_WIDTH, WindowAsset, WindowPng,
+        transport::MAX_MESSAGE_BYTES,
+    };
+    let mut png = vec![0xab; MAX_THUMBNAIL_PNG_BYTES];
+    png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png[8..16].copy_from_slice(b"\x00\x00\x00\x0dIHDR");
+    png[16..20].copy_from_slice(&MAX_THUMBNAIL_WIDTH.to_be_bytes());
+    png[20..24].copy_from_slice(&MAX_THUMBNAIL_HEIGHT.to_be_bytes());
     let event = ServerEvent::WindowAsset {
         request_id: request(),
         window_id: 7,
-        asset: WindowAsset::Thumbnail(WindowBitmap {
-            width: 192,
-            height: 108,
-            rgba: vec![0xab; 192 * 108 * 4],
+        asset: WindowAsset::Thumbnail(WindowPng {
+            width: MAX_THUMBNAIL_WIDTH,
+            height: MAX_THUMBNAIL_HEIGHT,
+            png,
         }),
     };
     event.validate().unwrap();
@@ -95,16 +103,30 @@ fn full_catalog_thumbnail_fits_one_control_message_without_logging_pixels() {
     let decoded: ServerEvent = serde_json::from_slice(&wire).unwrap();
     assert_eq!(decoded, event);
     assert!(event.diagnostic().to_string().len() < 220);
-    let mut bad = serde_json::to_value(event).unwrap();
-    bad["WindowAsset"]["asset"]["Thumbnail"]["width"] = serde_json::json!(193);
+    assert!(!format!("{event:?}").contains("png"));
+    let mut bad = serde_json::to_value(&event).unwrap();
+    bad["WindowAsset"]["asset"]["Thumbnail"]["width"] = serde_json::json!(MAX_THUMBNAIL_WIDTH + 1);
     assert!(
-        serde_json::from_value::<ServerEvent>(bad.clone())
+        serde_json::from_value::<ServerEvent>(bad)
             .unwrap()
             .validate()
             .is_err()
     );
-    bad["WindowAsset"]["asset"]["Thumbnail"]["rgba"] = serde_json::json!("abcd-!");
-    assert!(serde_json::from_value::<ServerEvent>(bad).is_err());
+    let mut mismatch = serde_json::to_value(&event).unwrap();
+    mismatch["WindowAsset"]["asset"]["Thumbnail"]["width"] = serde_json::json!(320);
+    assert!(
+        serde_json::from_value::<ServerEvent>(mismatch)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    let mut bad_b64 = serde_json::to_value(&event).unwrap();
+    bad_b64["WindowAsset"]["asset"]["Thumbnail"]["png"] = serde_json::json!("abcd-!");
+    assert!(serde_json::from_value::<ServerEvent>(bad_b64).is_err());
+    let mut oversized = serde_json::to_value(event).unwrap();
+    oversized["WindowAsset"]["asset"]["Thumbnail"]["png"] =
+        serde_json::json!("A".repeat(MAX_THUMBNAIL_PNG_BYTES.div_ceil(3) * 4 + 4));
+    assert!(serde_json::from_value::<ServerEvent>(oversized).is_err());
 }
 
 #[test]

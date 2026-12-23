@@ -8,7 +8,7 @@
 //! tests.
 use super::native_test_desktop::location_marker;
 use super::*;
-use anyremote_session::{WindowAsset, WindowAssetKind, WindowBitmap};
+use anyremote_session::{WindowAsset, WindowAssetKind, WindowBitmap, WindowPng};
 use std::sync::{Arc, mpsc as channel};
 use windows::{
     Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject},
@@ -182,14 +182,26 @@ fn started(received: &channel::Receiver<Started>) -> Started {
     received.recv_timeout(BUDGET).unwrap()
 }
 fn value(kind: WindowAssetKind, byte: u8) -> WindowAsset {
-    let image = WindowBitmap {
-        width: 1,
-        height: 1,
-        rgba: vec![byte, 0, 0, 255],
-    };
     match kind {
-        WindowAssetKind::Icon => WindowAsset::Icon(image),
-        WindowAssetKind::Thumbnail => WindowAsset::Thumbnail(image),
+        WindowAssetKind::Icon => WindowAsset::Icon(WindowBitmap {
+            width: 1,
+            height: 1,
+            rgba: vec![byte, 0, 0, 255],
+        }),
+        WindowAssetKind::Thumbnail => {
+            let mut png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[byte, 0, 0, 255]).unwrap();
+            writer.finish().unwrap();
+            WindowAsset::Thumbnail(WindowPng {
+                width: 1,
+                height: 1,
+                png,
+            })
+        }
         WindowAssetKind::TaskbarProgress => WindowAsset::Unavailable(kind),
     }
 }

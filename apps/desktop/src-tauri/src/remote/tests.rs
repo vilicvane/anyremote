@@ -472,3 +472,43 @@ fn attached_window_stays_opening_until_first_frame_presents() {
         assert!(!latest.windows[0].opening);
     }
 }
+
+#[test]
+fn png_thumbnail_artwork_passes_through_without_reencoding() {
+    use super::assets::Artwork;
+    use anyremote_session::{WindowAsset, WindowPng};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 640, 360);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![42u8; 640 * 360 * 3]).unwrap();
+        writer.finish().unwrap();
+    }
+    let expected_url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+    let artwork = Artwork::from_asset(WindowAsset::Thumbnail(WindowPng {
+        width: 640,
+        height: 360,
+        png,
+    }))
+    .unwrap();
+    match artwork {
+        Artwork::Image(thumb) => {
+            assert_eq!(thumb.width.get(), 640);
+            assert_eq!(thumb.height.get(), 360);
+            assert_eq!(thumb.url, expected_url);
+        }
+        _ => panic!("expected image artwork"),
+    }
+    assert!(
+        Artwork::from_asset(WindowAsset::Thumbnail(WindowPng {
+            width: 640,
+            height: 360,
+            png: vec![0; 24],
+        }))
+        .is_err()
+    );
+}

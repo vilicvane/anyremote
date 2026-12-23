@@ -257,11 +257,7 @@ mod tests {
         let health = AtomicBool::new(false);
         let result = Mutex::new(Some(Ok(Reply::Pixels {
             marker: "stale".into(),
-            image: Thumbnail {
-                width: 1,
-                height: 1,
-                rgba: vec![1; 4],
-            },
+            image: worker::shrink([1, 1], &[1, 1, 1, 255]).unwrap(),
         })));
         let outcome = wait(
             &mut owned,

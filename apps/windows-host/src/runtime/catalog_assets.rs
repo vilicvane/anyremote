@@ -4,6 +4,7 @@ use super::*;
 use crate::{applications::Launcher, window_icon, window_progress, window_thumbnail};
 use anyremote_session::{
     TaskbarProgress, TaskbarState, TaskbarValue, WindowAsset, WindowAssetKind, WindowBitmap,
+    WindowPng,
 };
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -259,10 +260,10 @@ fn read(
         }),
         WindowAssetKind::Thumbnail => match window_thumbnail::read(target, cancel, software) {
             Ok(image) => image.map(|image| {
-                WindowAsset::Thumbnail(WindowBitmap {
+                WindowAsset::Thumbnail(WindowPng {
                     width: image.width,
                     height: image.height,
-                    rgba: image.rgba,
+                    png: image.png,
                 })
             }),
             Err(error) if error.is::<window_thumbnail::Unavailable>() => None,

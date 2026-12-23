@@ -228,7 +228,7 @@ fn bounded_base64_fits_control_messages_and_diagnostics_omit_pixels() {
         false
     );
     assert!(!format!("{event:?}").contains("rgba"));
-    for invalid in ["not-base64!".into(), "A".repeat(192 * 108 * 4 / 3 * 4 + 4)] {
+    for invalid in ["not-base64!".into(), "A".repeat(48 * 48 * 4 / 3 * 4 + 4)] {
         let mut wire = to_value(&event).unwrap();
         wire["LauncherIcon"]["image"]["rgba"] = json!(invalid);
         assert!(from_value::<ServerEvent>(wire).is_err());

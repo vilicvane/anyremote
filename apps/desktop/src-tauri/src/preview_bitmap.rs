@@ -17,15 +17,15 @@ pub struct Bitmap(HBITMAP);
 
 impl Bitmap {
     /// Keep the remote aspect ratio, including portrait and ultrawide sources.
-    /// Never enlarge the small catalog capture into a large intermediary DIB.
+    /// Never enlarge the catalog capture into a larger intermediary DIB.
     pub fn from_thumbnail(
         image: &tauri::image::Image<'_>,
         max_width: u32,
         max_height: u32,
     ) -> Result<Self> {
         let (sw, sh) = (image.width(), image.height());
-        if !(1..=192).contains(&sw)
-            || !(1..=108).contains(&sh)
+        if !(1..=anyremote_session::MAX_THUMBNAIL_WIDTH).contains(&sw)
+            || !(1..=anyremote_session::MAX_THUMBNAIL_HEIGHT).contains(&sh)
             || image.rgba().len() != (sw * sh * 4) as usize
             || max_width == 0
             || max_height == 0
@@ -40,12 +40,66 @@ impl Bitmap {
         let (bitmap, bits) = Self::allocate(width, height)?;
         // SAFETY: allocate returns a top-down 32-bit DIB with width*height pixels.
         let output = unsafe { std::slice::from_raw_parts_mut(bits, (width * height * 4) as usize) };
-        for (index, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x =
-                (f64::from(index as u32 % width) + 0.5) * f64::from(sw) / f64::from(width) - 0.5;
-            let y =
-                (f64::from(index as u32 / width) + 0.5) * f64::from(sh) / f64::from(height) - 0.5;
-            *pixel = sample_icon(image, x, y);
+        if width == sw && height == sh {
+            for (dst, src) in output
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(image.rgba().chunks_exact(4))
+            {
+                let a = f64::from(src[3]) / 255.0;
+                let rgb: [u8; 3] = std::array::from_fn(|channel| {
+                    (f64::from(src[channel]) * a + f64::from(BACKGROUND[channel]) * (1.0 - a))
+                        .round() as u8
+                });
+                *dst = [rgb[2], rgb[1], rgb[0], 255];
+            }
+            return Ok(bitmap);
+        }
+        let x_scale = f64::from(sw) / f64::from(width);
+        let y_scale = f64::from(sh) / f64::from(height);
+        for y in 0..height {
+            let sy0 = f64::from(y) * y_scale;
+            let sy1 = f64::from(y + 1) * y_scale;
+            let iy0 = (sy0.floor() as u32).min(sh - 1);
+            let iy1 = (sy1.ceil() as u32).min(sh);
+            for x in 0..width {
+                let sx0 = f64::from(x) * x_scale;
+                let sx1 = f64::from(x + 1) * x_scale;
+                let ix0 = (sx0.floor() as u32).min(sw - 1);
+                let ix1 = (sx1.ceil() as u32).min(sw);
+                let mut color = [0.0; 3];
+                let mut alpha = 0.0;
+                let mut weight_sum = 0.0;
+                for sy in iy0..iy1 {
+                    let wy = (f64::from(sy + 1).min(sy1) - f64::from(sy).max(sy0)).max(0.0);
+                    for sx in ix0..ix1 {
+                        let wx = (f64::from(sx + 1).min(sx1) - f64::from(sx).max(sx0)).max(0.0);
+                        let w = wx * wy;
+                        let offset = (sy as usize * sw as usize + sx as usize) * 4;
+                        let rgba = &image.rgba()[offset..offset + 4];
+                        let weighted_alpha = f64::from(rgba[3]) / 255.0 * w;
+                        alpha += weighted_alpha;
+                        for channel in 0..3 {
+                            color[channel] += f64::from(rgba[channel]) * weighted_alpha;
+                        }
+                        weight_sum += w;
+                    }
+                }
+                let inv = if weight_sum > 0.0 {
+                    1.0 / weight_sum
+                } else {
+                    1.0
+                };
+                let avg_alpha = (alpha * inv).clamp(0.0, 1.0);
+                let rgb: [u8; 3] = std::array::from_fn(|channel| {
+                    (color[channel] * inv + f64::from(BACKGROUND[channel]) * (1.0 - avg_alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                });
+                let dst_offset = (y as usize * width as usize + x as usize) * 4;
+                output[dst_offset..dst_offset + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            }
         }
         Ok(bitmap)
     }
@@ -251,6 +305,24 @@ mod tests {
             }
         }
         assert!(Bitmap::from_thumbnail(&image, 0, 10).is_err());
+
+        let hidpi = tauri::image::Image::new_owned([40, 80, 120, 255].repeat(640 * 360), 640, 360);
+        let scaled = Bitmap::from_thumbnail(&hidpi, 200, 150).unwrap();
+        let mut dib = DIBSECTION::default();
+        // SAFETY: scaled owns its DIB for the metadata and pixel check below.
+        unsafe {
+            assert_eq!(
+                GetObjectW(
+                    scaled.handle().into(),
+                    size_of::<DIBSECTION>() as i32,
+                    Some((&mut dib as *mut DIBSECTION).cast())
+                ),
+                size_of::<DIBSECTION>() as i32
+            );
+            assert_eq!((dib.dsBm.bmWidth, dib.dsBm.bmHeight), (200, 113));
+            let pixels = std::slice::from_raw_parts(dib.dsBm.bmBits.cast::<u8>(), 200 * 113 * 4);
+            assert_eq!(&pixels[..4], &[120, 80, 40, 255]);
+        }
     }
 
     #[test]

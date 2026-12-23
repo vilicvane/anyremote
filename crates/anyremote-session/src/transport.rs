@@ -24,7 +24,7 @@ const ABANDONED: u32 = 1;
 const UNAUTHORIZED: u32 = 2;
 const VIDEO_STREAMS: usize = 8;
 const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
-pub const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();

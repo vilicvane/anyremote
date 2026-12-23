@@ -19,7 +19,7 @@ export function WindowThumbnail({ entry, decoded }: ThumbnailProps) {
 }
 
 const PREVIEW_MAX_WIDTH = 320;
-const PREVIEW_MAX_HEIGHT = 220;
+const PREVIEW_MAX_HEIGHT = 240;
 
 function previewDimensions(
   width: number,

@@ -233,6 +233,7 @@ dependencies = [
  "anyremote-windows-text",
  "anyremote-windows-video",
  "base64",
+ "png",
  "serde",
  "serde_json",
  "sha2",

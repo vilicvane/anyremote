@@ -10,59 +10,116 @@ use windows::{
     core::w,
 };
 
+fn decode_rgba(image: &Thumbnail) -> Vec<u8> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(&image.png));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!([info.width, info.height], [image.width, image.height]);
+    match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .chunks_exact(3)
+            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+            .collect(),
+        other => panic!("unexpected thumbnail PNG color type: {other:?}"),
+    }
+}
+
 #[test]
 fn aspect_bound_never_upscales_or_exceeds_the_private_budget() {
     for (source, expected) in [
-        ([640, 480], [144, 108]),
-        ([1920, 1080], [192, 108]),
+        ([640, 480], [640, 480]),
+        ([1200, 900], [640, 480]),
+        ([1920, 1080], [640, 360]),
+        ([800, 1200], [320, 480]),
         ([8, 4], [8, 4]),
-        ([1, 8192], [1, 108]),
-        ([8192, 1], [192, 1]),
+        ([1, 8192], [1, 480]),
+        ([8192, 1], [640, 1]),
     ] {
         let bytes = vec![255; source[0] as usize * source[1] as usize * 4];
         let result = worker::shrink(source, &bytes).unwrap();
         assert_eq!([result.width, result.height], expected);
-        assert_eq!(
-            result.rgba.len(),
-            expected[0] as usize * expected[1] as usize * 4
-        );
+        assert!(result.png.len() <= MAX_PNG_BYTES);
+        let rgba = decode_rgba(&result);
+        assert_eq!(rgba.len(), expected[0] as usize * expected[1] as usize * 4);
+        assert!(rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
     }
 }
 
 #[test]
 fn pixels_are_straight_rgba_and_transparent_rgb_is_zero() {
     let result = worker::shrink([2, 1], &[16, 32, 64, 128, 0, 0, 0, 0]).unwrap();
-    assert_eq!(result.rgba, [128, 64, 32, 128, 0, 0, 0, 0]);
+    assert_eq!(decode_rgba(&result), [128, 64, 32, 128, 0, 0, 0, 0]);
     assert!(worker::shrink([0, 1], &[]).is_err());
     assert!(worker::shrink([1, 1], &[0; 3]).is_err());
     assert!(worker::shrink([8192, 8192], &[]).is_err());
 }
 
 #[test]
-fn box_filter_reads_every_edge_without_crossing_the_source() {
-    let mut bytes = vec![0; 384 * 108 * 4];
+fn lanczos_filter_reads_every_edge_preserves_solids_and_crops_invisible_border() {
+    let mut bytes = vec![0; 1280 * 720 * 4];
     for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&[0, 0, 255, 255]);
     }
-    for y in 0..108 {
-        bytes[(y * 384 + 383) * 4..(y * 384 + 384) * 4].copy_from_slice(&[255, 0, 0, 255]);
+    for y in 0..720 {
+        bytes[(y * 1280 + 1279) * 4..(y * 1280 + 1280) * 4].copy_from_slice(&[255, 0, 0, 255]);
     }
-    let result = worker::shrink([384, 108], &bytes).unwrap();
-    assert_eq!([result.width, result.height], [192, 54]);
-    assert_eq!(&result.rgba[result.rgba.len() - 4..], &[128, 0, 128, 255]);
+    let result = worker::shrink([1280, 720], &bytes).unwrap();
+    assert_eq!([result.width, result.height], [640, 360]);
+    let rgba = decode_rgba(&result);
+    assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+    let edge = &rgba[rgba.len() - 4..];
+    assert!(
+        edge[2] > 80 && edge[0] > 80 && edge[3] == 255,
+        "rightmost source column must contribute cleanly to rightmost output pixel: {edge:?}"
+    );
+
+    // Visible crop strips invisible DWM border margins when WGC captures the outer window rect.
+    assert_eq!(
+        worker::crop_rect([100, 200], [1000, 600], [107, 200, 1093, 793]),
+        [7, 0, 986, 593]
+    );
+    let mut bordered = vec![0; 10 * 10 * 4];
+    for y in 1..9 {
+        for x in 1..9 {
+            let offset = (y * 10 + x) * 4;
+            bordered[offset..offset + 4].copy_from_slice(&[10, 20, 30, 255]);
+        }
+    }
+    let cropped = worker::shrink_crop([10, 10], [1, 1, 8, 8], &bordered).unwrap();
+    assert_eq!([cropped.width, cropped.height], [8, 8]);
+    assert!(
+        decode_rgba(&cropped)
+            .chunks_exact(4)
+            .all(|px| px == [30, 20, 10, 255])
+    );
+}
+
+#[test]
+fn high_entropy_source_still_fits_png_wire_budget() {
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let mut bytes = vec![0u8; 640 * 480 * 4];
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        pixel[0] = (state >> 56) as u8;
+        pixel[1] = (state >> 48) as u8;
+        pixel[2] = (state >> 40) as u8;
+        pixel[3] = 255;
+    }
+    let result = worker::shrink([640, 480], &bytes).unwrap();
+    assert!(result.png.len() <= MAX_PNG_BYTES);
+    assert!(result.width > 0 && result.height > 0);
+    let _ = decode_rgba(&result);
 }
 
 #[test]
 fn packet_bounds_reject_truncation_extra_data_and_allocation_bombs() {
-    let image = Thumbnail {
-        width: 1,
-        height: 1,
-        rgba: vec![1, 2, 3, 4],
-    };
+    let image = worker::shrink([1, 1], &[3, 2, 1, 4]).unwrap();
     let mut bytes = Vec::new();
     write_packet(&mut bytes, &image, MAX_REPLY).unwrap();
     let decoded: Thumbnail = read_packet(&mut bytes.as_slice(), MAX_REPLY).unwrap();
-    assert_eq!(decoded.rgba, image.rgba);
+    assert_eq!(decoded.png, image.png);
     let mut extra = bytes.clone();
     extra.push(1);
     assert!(read_packet::<Thumbnail>(&mut extra.as_slice(), MAX_REPLY).is_err());
@@ -70,9 +127,9 @@ fn packet_bounds_reject_truncation_extra_data_and_allocation_bombs() {
     assert!(read_packet::<Thumbnail>(&mut u32::MAX.to_le_bytes().as_slice(), MAX_REPLY).is_err());
     assert!(
         validate_image(&Thumbnail {
-            width: 193,
+            width: MAX_SIZE[0] + 1,
             height: 1,
-            rgba: vec![0; 772]
+            png: image.png.clone(),
         })
         .is_err()
     );
@@ -80,7 +137,15 @@ fn packet_bounds_reject_truncation_extra_data_and_allocation_bombs() {
         validate_image(&Thumbnail {
             width: 1,
             height: 1,
-            rgba: vec![0; 3]
+            png: vec![0; 24],
+        })
+        .is_err()
+    );
+    assert!(
+        validate_image(&Thumbnail {
+            width: 2,
+            height: 1,
+            png: image.png,
         })
         .is_err()
     );
@@ -268,11 +333,12 @@ fn owned_visible_root_produces_native_thumbnail_without_activation() {
     let result = read(&target, &cancel, true)
         .unwrap()
         .expect("native pixels required");
-    assert_eq!([result.width, result.height], [192, 108]);
-    for y in [4, 54, 103] {
-        for x in [4, 96, 187] {
+    assert_eq!([result.width, result.height], [320, 180]);
+    let rgba = decode_rgba(&result);
+    for y in [4, 90, 175] {
+        for x in [4, 160, 315] {
             let offset = (y * result.width as usize + x) * 4;
-            assert_eq!(&result.rgba[offset..offset + 4], &[0xcc, 0x66, 0x33, 255]);
+            assert_eq!(&rgba[offset..offset + 4], &[0xcc, 0x66, 0x33, 255]);
         }
     }
     assert_eq!(

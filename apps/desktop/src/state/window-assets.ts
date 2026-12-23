@@ -18,9 +18,9 @@ interface Request {
   decoded?: HTMLImageElement;
 }
 
-// Each remote preview is at most 192 × 108 and each icon is 48 × 48. Keep a
-// bounded working set across scrolling, search, and hiding the launcher, even
-// with multiple connected hosts.
+// Each remote preview is at most 640 × 480 (PNG-encoded) and each icon is
+// 48 × 48. Keep a bounded working set across scrolling, search, and hiding
+// the launcher, even with multiple connected hosts.
 const previewLimit = 32;
 const iconLimit = 256;
 const maxTransientRetries = 4;
