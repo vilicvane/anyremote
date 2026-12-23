@@ -166,6 +166,21 @@ pub(crate) fn resolve_dispatch_target(root: HWND, pid: u32, root_tid: u32) -> (H
     }
 }
 
+fn normalize_dll_path(path: &Path) -> Result<String> {
+    let canonical = path.canonicalize()?;
+    let raw = canonical.to_string_lossy();
+    let clean = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    Ok(clean)
+}
+
 impl Bridge {
     pub(crate) fn dispatch_thread(&self) -> u32 {
         self.tid
@@ -210,8 +225,9 @@ impl Bridge {
             let target_thread = OpenThread(THREAD_SYNCHRONIZE, false, dispatch_tid)
                 .ok()
                 .map(|h| OwnedHandle::from_raw_handle(h.0));
+            let dll_path = normalize_dll_path(dll)?;
             let module = LoadLibraryExW(
-                PCWSTR(wide(&dll.canonicalize()?.to_string_lossy()).as_ptr()),
+                PCWSTR(wide(&dll_path).as_ptr()),
                 None,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
             )?;

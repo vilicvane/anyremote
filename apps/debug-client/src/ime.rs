@@ -172,6 +172,11 @@ impl Ime {
             _ => return None,
         };
         let caret = context.caret?;
+        let bounds_envelope = if editor.target.desktop_revision.is_none() {
+            g.window
+        } else {
+            g.client
+        };
         if frame.attachment != editor.target.attachment
             || context.clipped
             || g.position_revision != observed.position_revision
@@ -180,10 +185,10 @@ impl Ime {
                 && g.input_revision != observed.input_revision)
             || g.window != observed.window
             || g.client != observed.client
-            || caret[0] < g.client[0]
-            || caret[1] < g.client[1]
-            || caret[2] > g.client[2]
-            || caret[3] > g.client[3]
+            || caret[0] < bounds_envelope[0].saturating_sub(4)
+            || caret[1] < bounds_envelope[1].saturating_sub(4)
+            || caret[2] > bounds_envelope[2].saturating_add(4)
+            || caret[3] > bounds_envelope[3].saturating_add(4)
             || caret[3] <= caret[1]
             || caret[2] < caret[0]
         {
@@ -200,15 +205,16 @@ impl Ime {
                 .saturating_sub([x, y][i % 2])
                 .clamp(0, extent[i % 2])
         });
-        Some(ImePlacement {
-            caret: [
-                caret[0].checked_sub(x)?,
-                caret[1].checked_sub(y)?,
-                caret[2].checked_sub(x)?,
-                caret[3].checked_sub(y)?,
-            ],
-            document,
-        })
+        let caret = [
+            caret[0].checked_sub(x)?.clamp(0, extent[0]),
+            caret[1].checked_sub(y)?.clamp(0, extent[1]),
+            caret[2].checked_sub(x)?.clamp(0, extent[0]),
+            caret[3].checked_sub(y)?.clamp(0, extent[1]),
+        ];
+        if caret[3] <= caret[1] {
+            return None;
+        }
+        Some(ImePlacement { caret, document })
     }
 
     pub fn enqueue(&mut self, editor: Editor, edit: Edit) {
@@ -414,15 +420,41 @@ impl Ime {
                 {
                     self.retry_frame = self.open_frame;
                 }
-                if request == Request::Apply && self.generation != *generation
-                    || !outcome.as_ref().is_ok_and(|reply| reply.accepted)
+                if (request == Request::Apply && self.generation != *generation)
                     || cleanup.is_some()
                 {
                     self.stop_editing();
                     return;
                 }
-                if let Ok(reply) = outcome {
-                    self.observe(&reply.context, None);
+                match outcome {
+                    Ok(reply) if reply.accepted => {
+                        self.observe(&reply.context, None);
+                    }
+                    Ok(reply) if request == Request::Apply => {
+                        let fatal = reply.failure.as_ref().is_some_and(|failure| {
+                            matches!(
+                                failure.kind,
+                                anyremote_text::FailureKind::OutcomeUnknown
+                                    | anyremote_text::FailureKind::CleanupPending
+                            )
+                        });
+                        if fatal {
+                            self.stop_editing();
+                        } else {
+                            // Deterministic pre-mutation rejection (for example
+                            // StaleContext, FocusLost, ReadOnly, or Sensitive):
+                            // abort only the stale local edits and adopt the
+                            // fresh remote context so IME keeps working without
+                            // requiring the user to leave and refocus the window.
+                            self.edits.clear();
+                            self.composition = None;
+                            self.input_lifetime = self.input_lifetime.saturating_add(1);
+                            self.observe(&reply.context, None);
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        self.stop_editing();
+                    }
                 }
             }
             ServerEvent::TextContext {

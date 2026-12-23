@@ -259,12 +259,27 @@ fn languages(api: &ITfInputProcessorProfiles) -> Result<BTreeSet<u16>> {
     Ok(values.into_iter().collect())
 }
 
-fn categories() -> [GUID; 4] {
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+fn categories() -> [GUID; 6] {
     [
         GUID_TFCAT_TIP_KEYBOARD,
         GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
         GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
         GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+        GUID_TFCAT_TIPCAP_COMLESS,
+        GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
     ]
 }
 
@@ -354,7 +369,11 @@ fn cleanup(
     match manager {
         Ok(manager) => {
             for category in registered_categories {
-                // SAFETY: only the owned class's fixed category membership is removed.
+                let item_key = format!("{}\\Category\\Item\\{{{CLSID:?}}}\\{{{category:?}}}", tip_key());
+                if open(HKEY_LOCAL_MACHINE, &item_key)?.is_none() {
+                    continue;
+                }
+                // SAFETY: only the owned class's actually-registered category membership is removed.
                 if let Err(error) = unsafe { manager.UnregisterCategory(&CLSID, category, &CLSID) }
                 {
                     failures.push(format!("remove category {category:?}: {error}"));
@@ -367,12 +386,14 @@ fn cleanup(
         Ok(api) => {
             let mgr = api.cast::<ITfInputProcessorProfileMgr>().ok();
             for language in registered_languages {
-                // SAFETY: the exact class, recorded language and profile are supplied.
                 let result = if let Some(mgr) = &mgr {
-                    unsafe { mgr.UnregisterProfile(&CLSID, *language, &PROFILE, 0) }.or_else(
-                        |_| unsafe { api.RemoveLanguageProfile(&CLSID, *language, &PROFILE) },
-                    )
+                    // SAFETY: the exact class, recorded language and profile are supplied in this STA.
+                    unsafe { mgr.UnregisterProfile(&CLSID, *language, &PROFILE, 0) }.or_else(|_| {
+                        // SAFETY: fallback removal for the same owned class/language/profile.
+                        unsafe { api.RemoveLanguageProfile(&CLSID, *language, &PROFILE) }
+                    })
                 } else {
+                    // SAFETY: the exact class, recorded language and profile are supplied in this STA.
                     unsafe { api.RemoveLanguageProfile(&CLSID, *language, &PROFILE) }
                 };
                 if let Err(error) = result {
@@ -408,7 +429,7 @@ fn cleanup(
 
 fn install(dll: PathBuf, record_path: PathBuf) -> Result<()> {
     ensure!(dll.is_absolute(), "--dll must be an absolute path");
-    let dll = dll.canonicalize().context("resolve TIP DLL")?;
+    let dll = strip_verbatim_prefix(dll.canonicalize().context("resolve TIP DLL")?);
     ensure!(dll.is_file(), "TIP DLL is not a file");
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         ensure!(
@@ -658,5 +679,21 @@ mod tests {
         let mut value = record();
         value.installation.clear();
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn verbatim_prefix_is_stripped_for_standard_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\ProgramData\AnyRemote\tip.dll")),
+            PathBuf::from(r"C:\ProgramData\AnyRemote\tip.dll")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\tip.dll")),
+            PathBuf::from(r"\\server\share\tip.dll")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\ProgramData\AnyRemote\tip.dll")),
+            PathBuf::from(r"C:\ProgramData\AnyRemote\tip.dll")
+        );
     }
 }

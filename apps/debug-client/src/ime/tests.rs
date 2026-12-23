@@ -419,3 +419,82 @@ fn only_an_explicit_stale_desktop_open_can_retry_once_on_a_new_picture() {
     }
     assert!(ime.next(Some(target), AUTH, Some(19)).is_none());
 }
+
+#[test]
+fn deterministic_pre_mutation_rejection_recovers_without_bricking_lease() {
+    let (mut ime, editor) = open(true);
+    ime.enqueue(editor, Edit::Start);
+    let _ = operation(&mut ime, 2);
+
+    // Focus moved to another editor inside the same window before Begin landed.
+    let mut fresh = snapshot(true);
+    fresh.epoch = 4;
+    fresh.revision = 2;
+    let stale_reply = ServerEvent::TextResult {
+        request_id: RequestId::new(2).unwrap(),
+        attachment: 10,
+        generation: Some(9),
+        outcome: Ok(Reply::rejected(
+            Failure::new(FailureKind::StaleContext, "focus changed before begin"),
+            fresh,
+        )),
+        cleanup: None,
+    };
+    ime.server(&stale_reply);
+
+    // Lease stays alive (no Close emitted) and immediately adopts epoch 4.
+    assert!(ime.next(Some(TARGET), AUTH, None).is_none());
+    let recovered = ime.editor().expect("lease stays usable after StaleContext");
+    assert_ne!(recovered, editor);
+    ime.enqueue(recovered, Edit::Start);
+    assert!(matches!(
+        operation(&mut ime, 3),
+        Operation::Begin {
+            context: 4,
+            composition: 2
+        }
+    ));
+}
+
+#[test]
+fn window_mode_accepts_caret_inside_custom_titlebar_within_outer_bounds() {
+    let (mut ime, _) = open(true);
+    let mut frame = crate::test_support::header(21, 2);
+    frame.size = [800, 600];
+    let ViewMapping::Window {
+        geometry, surfaces, ..
+    } = &mut frame.mapping
+    else {
+        panic!()
+    };
+    geometry.capture_origin = [100, 100];
+    let source = &mut surfaces[0].geometry;
+    source.capture_origin = geometry.capture_origin;
+    source.window = [100, 100, 900, 700];
+    source.client = [108, 140, 892, 692];
+    let g = TextGeometry {
+        position_revision: source.position_revision,
+        layout_revision: source.layout_revision,
+        input_revision: source.input_revision,
+        client: source.client,
+        window: source.window,
+        dpi: 192,
+    };
+    // Search box inside DWM-extended titlebar above client.top (140) but inside window.top (100).
+    let mut ctx = snapshot(true);
+    ctx.caret = Some([320, 112, 322, 136]);
+    ime.server(&ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: g,
+        context: ctx,
+    });
+    assert_eq!(
+        ime.placement_in_image(&frame, &[]),
+        Some(ImePlacement {
+            caret: [220, 12, 222, 36],
+            document: [8, 40, 792, 592],
+        })
+    );
+}

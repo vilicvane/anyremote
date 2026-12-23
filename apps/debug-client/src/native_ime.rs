@@ -16,8 +16,9 @@ use std::{
 pub(crate) use tests::check_mapped_keyboard_fallback;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::ClientToScreen,
+    Graphics::Gdi::{CLEARTYPE_QUALITY, ClientToScreen, DEFAULT_CHARSET, FW_NORMAL, LOGFONTW},
     UI::{
+        HiDpi::GetDpiForWindow,
         Input::{Ime::*, KeyboardAndMouse::GetFocus},
         WindowsAndMessaging::*,
     },
@@ -160,10 +161,63 @@ fn preedit(context: HIMC) -> Option<Preedit> {
     Some(edit)
 }
 
-fn set_position(hwnd: HWND, caret: Option<[i32; 4]>, indices: u32) {
+fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
+    s.editor?;
+    if let Some(placement) = s.placement {
+        return Some(placement);
+    }
+    let [x, y] = viewer::surface_context().last_click.get()?;
+    // SAFETY: read-only DPI and client bounds queries on the viewer HWND.
+    let (line_h, doc) = unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let line_h = ((dpi * 20) / 96).max(16);
+        let mut client = RECT::default();
+        let doc = if GetClientRect(hwnd, &mut client).is_ok() {
+            [client.left, client.top, client.right, client.bottom]
+        } else {
+            [0, 0, x.saturating_add(2), y.saturating_add(line_h)]
+        };
+        (line_h, doc)
+    };
+    Some(ImePlacement {
+        caret: [x, y, x.saturating_add(2), y.saturating_add(line_h)],
+        document: doc,
+    })
+}
+
+fn set_composition_font(hwnd: HWND, himc: HIMC, caret: Option<[i32; 4]>) {
+    // SAFETY: read-only DPI query on our viewer HWND.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    let default_h = ((dpi * 18) / 96).max(14);
+    let min_h = ((dpi * 12) / 96).max(12);
+    let max_h = ((dpi * 36) / 96).max(32);
+    let height = caret
+        .map(|[_, top, _, bottom]| bottom.saturating_sub(top))
+        .filter(|&h| h > 0)
+        .map_or(default_h, |h| h.clamp(min_h, max_h));
+    let mut font = LOGFONTW {
+        lfHeight: -height,
+        lfWeight: FW_NORMAL.0 as i32,
+        lfCharSet: DEFAULT_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+    for (slot, unit) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+        *slot = unit;
+    }
+    // SAFETY: `font` is an initialized Win32 LOGFONTW on the owning GUI thread.
+    unsafe {
+        let _ = ImmSetCompositionFontW(himc, &font);
+    }
+}
+
+fn set_position(hwnd: HWND, caret: Option<[i32; 4]>, indices: u32, set_font: bool) {
     let Some(context) = InputContext::get(hwnd) else {
         return;
     };
+    if set_font {
+        set_composition_font(hwnd, context.1, caret);
+    }
     let mut composition = COMPOSITIONFORM::default();
     let mut candidate = CANDIDATEFORM::default();
     if let Some([left, top, right, bottom]) = caret {
@@ -205,21 +259,14 @@ fn cancel(hwnd: HWND) {
 /// Reapply it so the input method updates an already visible candidate popup.
 pub(crate) fn reposition(hwnd: HWND) {
     let _scope = viewer::enter_window(hwnd);
-    let caret = read_local(|s| {
-        s.editor
-            .is_some()
-            .then(|| {
-                s.placement.map(|p| p.caret).or_else(|| {
-                    viewer::surface_context()
-                        .last_click
-                        .get()
-                        .map(|[x, y]| [x, y, x + 2, y + 20])
-                })
-            })
-            .flatten()
+    let (caret, set_font) = read_local(|s| {
+        (
+            effective_placement(hwnd, s).map(|p| p.caret),
+            s.editor.is_some_and(|e| !e.native_composition),
+        )
     });
     if let Some(caret) = caret {
-        set_position(hwnd, Some(caret), 0xf);
+        set_position(hwnd, Some(caret), 0xf, set_font);
     }
 }
 
@@ -246,7 +293,7 @@ fn update_document(
     context: Option<&Context>,
     placement: Option<ImePlacement>,
 ) {
-    let (cancel_old, place, effective_placement, scopes) = write_local(|state| {
+    let (cancel_old, place, scopes) = write_local(|state| {
         let old = state.editor;
         let changed = old != editor;
         let cancel_old = changed && state.composing;
@@ -262,12 +309,12 @@ fn update_document(
         // RichEdit and other TSF editors briefly report clipped/null caret rects
         // while re-laying out an active preedit. Keep the last confirmed placement
         // for the same live editor so the local candidate window does not jump.
-        let effective_placement = match (changed, state.composing, placement) {
+        let resolved_placement = match (changed, state.composing, placement) {
             (false, true, None) => state.placement,
             _ => placement,
         };
-        let place = state.placement != effective_placement || changed;
-        state.placement = effective_placement;
+        let place = state.placement != resolved_placement || changed;
+        state.placement = resolved_placement;
         let revision = context.map(|c| c.revision);
         let mut scope_update = None;
         if changed || state.context_revision != revision {
@@ -279,7 +326,7 @@ fn update_document(
                 scope_update = Some(scopes);
             }
         }
-        (cancel_old, place, effective_placement, scope_update)
+        (cancel_old, place, scope_update)
     });
     if cancel_old {
         // Hide the new editor from cancellation messages belonging to the old one.
@@ -288,17 +335,13 @@ fn update_document(
         write_local(|s| s.editor = editor);
     }
     if place {
-        let fallback_caret = editor.and_then(|_| {
-            viewer::surface_context()
-                .last_click
-                .get()
-                .map(|[x, y]| [x, y, x + 2, y + 20])
+        let (caret, set_font) = read_local(|s| {
+            (
+                effective_placement(hwnd, s).map(|p| p.caret),
+                s.editor.is_some_and(|e| !e.native_composition),
+            )
         });
-        set_position(
-            hwnd,
-            effective_placement.map(|p| p.caret).or(fallback_caret),
-            0xf,
-        );
+        set_position(hwnd, caret, 0xf, set_font);
     }
     if let Some(scopes) = scopes {
         input_scopes::apply(hwnd, &scopes);
@@ -563,8 +606,13 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         }
         WM_SYSCHAR => done,
         WM_IME_NOTIFY if w.0 == IMN_OPENCANDIDATE as usize => {
-            let caret = read_local(|s| s.placement.map(|p| p.caret));
-            set_position(hwnd, caret, l.0 as u32);
+            let (caret, set_font) = read_local(|s| {
+                (
+                    effective_placement(hwnd, s).map(|p| p.caret),
+                    s.editor.is_some_and(|e| !e.native_composition),
+                )
+            });
+            set_position(hwnd, caret, l.0 as u32, set_font);
             None
         }
         WM_IME_REQUEST => {
@@ -625,15 +673,18 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
         let (placement, cursor) = read_local(|s| {
             let confirmed = if !s.composing {
                 Some(0)
-            } else {
-                s.feed.as_ref().and_then(|feed| {
-                    let [start, length] = feed.composition?;
+            } else if let Some(feed) = s.feed.as_ref() {
+                feed.composition.and_then(|[start, length]| {
                     let [selection, selected] = feed.selection;
                     let offset = selection.checked_sub(start)?;
                     (selected == 0 && offset <= length && offset == s.cursor).then_some(offset)
                 })
+            } else if s.editor.is_some_and(|e| !e.native_composition) {
+                Some(s.cursor)
+            } else {
+                None
             };
-            (s.placement, confirmed)
+            (effective_placement(hwnd, s), confirmed)
         });
         if Some(query.dwCharPos) == cursor
             && let Some(ImePlacement {

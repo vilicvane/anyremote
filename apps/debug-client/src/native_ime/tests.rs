@@ -220,7 +220,7 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
             bottom: origin.y + 75
         }
     );
-    set_position(hwnd, Some([5, 4, 6, 15]), 1);
+    set_position(hwnd, Some([5, 4, 6, 15]), 1, false);
     let mut c = CANDIDATEFORM::default();
     // SAFETY: input belongs to this HWND, and the output is a sized Win32 form.
     assert!(unsafe { ImmGetCandidateWindow(input.1, 0, &mut c) }.as_bool());
