@@ -526,7 +526,16 @@ impl Runtime {
         // Bind each presented root where it is; over=B still resolves in B's own frame.
         let outers = match placement {
             Placement::Arrange => {
-                geometry::project(entries, &shapes, anchor_index, area.work, margin)?
+                let work = roots.iter().fold(area.work, |acc, (_, before, _)| {
+                    let fit = crate::native::fit_for_invisible_frame(before, area.work);
+                    anyremote_windows_control::Rect {
+                        left: acc.left.min(fit.left),
+                        top: acc.top.min(fit.top),
+                        right: acc.right.max(fit.right),
+                        bottom: acc.bottom.max(fit.bottom),
+                    }
+                });
+                geometry::project(entries, &shapes, anchor_index, work, margin)?
             }
             Placement::Observe => shapes.into_iter().map(|(outer, _)| outer).collect(),
             Placement::Twin => {

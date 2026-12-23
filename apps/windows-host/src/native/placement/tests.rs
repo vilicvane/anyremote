@@ -67,24 +67,71 @@ fn empty_work_areas_and_nonpositive_extents_are_rejected() {
 #[test]
 fn invisible_dwm_resize_border_expands_fit_without_allowing_client_outside_work_area() {
     let work = rect(0, 0, 3840, 1032);
-    // Win11 File Explorer with 7px invisible DWM resize borders on left/right/bottom.
+    // 96 DPI Win11 custom-frame window (nc=8, inv=7, system resize frame limit=9).
     let window = rect(1450, 196, 2389, 837);
     let client = rect(1458, 196, 2381, 829);
     let extended = rect(1457, 196, 2382, 830);
-    let expanded = expand_fit_with_extended_frame(window, client, extended, work);
-    assert_eq!(expanded, rect(-7, 0, 3847, 1039));
+    let expanded = expand_fit_for_frame(window, client, Some(extended), [9, 9], work);
+    assert_eq!(expanded, rect(-8, 0, 3848, 1040));
     // Snapped 1918x1030 client (1934x1038 outer) fits with zero vertical clamping.
     let fitted = fit_outer_rect([1450, 196], [1934, 1038], expanded).unwrap();
     assert_eq!([fitted.width(), fitted.height()], [1934, 1038]);
-    // Visible extended frame and client both stay strictly inside rcWork.
-    assert!(fitted.top >= work.top && fitted.bottom - 7 <= work.bottom);
+    // Client rectangle stays strictly inside rcWork on every edge.
+    assert!(fitted.top >= work.top && fitted.bottom - 8 <= work.bottom);
     assert!(fitted.left + 8 >= work.left && fitted.right - 8 <= work.right);
 
-    // Invalid extended frame outside outer window falls back unchanged.
+    // Invalid client outside outer window falls back unchanged.
     assert_eq!(
-        expand_fit_with_extended_frame(window, client, rect(1440, 196, 2389, 837), work),
+        expand_fit_for_frame(
+            window,
+            rect(1440, 196, 2381, 829),
+            Some(extended),
+            [9, 9],
+            work
+        ),
         work
     );
+}
+
+#[test]
+fn high_dpi_unrounded_remote_frame_does_not_clamp_snapped_client_height() {
+    let work = rect(0, 0, 3840, 2064);
+    // 192 DPI (200%) remote window with CornerSquareGuard (DWMWCP_DONOTROUND):
+    // DWM shrinks extended-frame inset from 11px to 7px while Win32 NC border
+    // remains 13px (SM_CXSIZEFRAME=5 + SM_CXPADDEDBORDER=8 + SM_CXBORDER=1 = 14).
+    let window = rect(-11, 0, 1931, 2071);
+    let client = rect(2, 0, 1918, 2058);
+    let extended = rect(-4, 0, 1924, 2064);
+    let expanded = expand_fit_for_frame(window, client, Some(extended), [14, 14], work);
+    assert_eq!(expanded, rect(-13, 0, 3853, 2077));
+    // Local snapped viewer (corner=0, inv=11) requests 1916x2062 client
+    // (1942x2075 outer). Must fit without clamping 2075 -> 2071 (-4px bottom gap).
+    let fitted = fit_outer_rect([-11, 0], [1942, 2075], expanded).unwrap();
+    assert_eq!([fitted.width(), fitted.height()], [1942, 2075]);
+    assert!(fitted.left + 13 >= work.left && fitted.right - 13 <= work.right);
+    assert!(fitted.top >= work.top && fitted.bottom - 13 <= work.bottom);
+
+    // Full-work-area snapped window (3836x2062 client, 3862x2075 outer) also fits
+    // without horizontal or vertical clamping.
+    let full = fit_outer_rect([-11, 0], [3862, 2075], expanded).unwrap();
+    assert_eq!([full.width(), full.height()], [3862, 2075]);
+    assert!(full.left + 13 >= work.left && full.right - 13 <= work.right);
+    assert!(full.top >= work.top && full.bottom - 13 <= work.bottom);
+
+    // Standard system-caption window at 192 DPI (nc_top=58, nc_side/bottom=13,
+    // inv=[7,0,7,7]): top title bar stays inside work while bottom expands 13px.
+    let std_window = rect(100, 100, 1100, 900);
+    let std_client = rect(113, 158, 1087, 887);
+    let std_extended = rect(107, 100, 1093, 893);
+    let std_expanded =
+        expand_fit_for_frame(std_window, std_client, Some(std_extended), [14, 14], work);
+    assert_eq!(std_expanded, rect(-13, 0, 3853, 2077));
+
+    // Oversized custom non-client bottom region (e.g. 200px) is capped at the
+    // DPI system resize frame limit rather than letting it spill off-screen.
+    let deep_nc_client = rect(113, 100, 1087, 700);
+    let capped = expand_fit_for_frame(std_window, deep_nc_client, None, [14, 14], work);
+    assert_eq!(capped, rect(-13, 0, 3853, 2078));
 }
 
 #[test]

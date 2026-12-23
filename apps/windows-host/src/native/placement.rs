@@ -12,7 +12,13 @@ use windows::Win32::{
             GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
         },
     },
-    UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos},
+    UI::{
+        HiDpi::GetSystemMetricsForDpi,
+        WindowsAndMessaging::{
+            SM_CXBORDER, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYBORDER, SM_CYSIZEFRAME,
+            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos,
+        },
+    },
 };
 
 /// Native monitor identity plus its usable desktop area. The handle is borrowed,
@@ -99,9 +105,35 @@ impl WorkArea {
     }
 }
 
-/// Expand `fit` by a visible window's invisible DWM resize-border insets so
-/// snapped full-height/edge windows keep their visible frame and client area
-/// inside `fit` without clipping 6-8px of client extent.
+fn resize_frame_border_limit(dpi: u32) -> [i32; 2] {
+    let dpi = dpi.max(96);
+    // SAFETY: read-only system metric queries parameterized by explicit DPI.
+    let (cx_frame, cy_frame, padded, cx_border, cy_border) = unsafe {
+        (
+            GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi).max(0),
+            GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi).max(0),
+            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi).max(0),
+            GetSystemMetricsForDpi(SM_CXBORDER, dpi).max(0),
+            GetSystemMetricsForDpi(SM_CYBORDER, dpi).max(0),
+        )
+    };
+    [
+        cx_frame.saturating_add(padded).saturating_add(cx_border),
+        cy_frame.saturating_add(padded).saturating_add(cy_border),
+    ]
+}
+
+/// Expand `fit` by a visible window's thin non-client resize-border overhang so
+/// snapped full-height/edge windows keep their client area (and any top system
+/// title bar) inside `fit` without clipping client extent.
+///
+/// On Windows 11 at high DPI (>96 DPI), disabling rounded corners on a captured
+/// remote window (`DWMWCP_DONOTROUND`) shrinks `DWMWA_EXTENDED_FRAME_BOUNDS`'s
+/// invisible inset (e.g. from 11px to 7px at 192 DPI) even though the window's
+/// Win32 non-client resize border stays full thickness (13px). Because
+/// AnyRemote streams and interacts strictly with `client`, allowing left, right,
+/// and bottom resize-frame overhang up to the DPI's system frame border keeps
+/// `client` inside `fit` without clamping snapped full-height extents.
 pub(crate) fn fit_for_invisible_frame(before: &WindowSnapshot, fit: Rect) -> Rect {
     if !before.visible || before.minimized || before.maximized {
         return fit;
@@ -109,7 +141,7 @@ pub(crate) fn fit_for_invisible_frame(before: &WindowSnapshot, fit: Rect) -> Rec
     let mut bounds = RECT::default();
     // SAFETY: local output RECT; DWMWA_EXTENDED_FRAME_BOUNDS is a read-only
     // query of the visible frame for this tracked HWND in physical pixels.
-    if unsafe {
+    let extended = unsafe {
         DwmGetWindowAttribute(
             before.hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -117,46 +149,67 @@ pub(crate) fn fit_for_invisible_frame(before: &WindowSnapshot, fit: Rect) -> Rec
             std::mem::size_of::<RECT>() as u32,
         )
     }
-    .is_err()
-    {
-        return fit;
-    }
-    expand_fit_with_extended_frame(before.window, before.client, bounds.into(), fit)
+    .ok()
+    .map(move |()| Rect::from(bounds));
+    expand_fit_for_frame(
+        before.window,
+        before.client,
+        extended,
+        resize_frame_border_limit(before.dpi),
+        fit,
+    )
 }
 
-fn expand_fit_with_extended_frame(window: Rect, client: Rect, extended: Rect, fit: Rect) -> Rect {
-    if extended.width() == 0
-        || extended.height() == 0
-        || extended.left < window.left
-        || extended.top < window.top
-        || extended.right > window.right
-        || extended.bottom > window.bottom
-        || client.left < window.left
+fn expand_fit_for_frame(
+    window: Rect,
+    client: Rect,
+    extended: Option<Rect>,
+    frame_limit: [i32; 2],
+    fit: Rect,
+) -> Rect {
+    if client.left < window.left
         || client.top < window.top
         || client.right > window.right
         || client.bottom > window.bottom
     {
         return fit;
     }
-    // Bound each overhang by the corresponding non-client inset so the client
-    // rectangle is always guaranteed to remain inside `fit`.
-    let inv_left = (extended.left - window.left)
-        .min(client.left - window.left)
-        .max(0);
-    let inv_top = (extended.top - window.top)
-        .min(client.top - window.top)
-        .max(0);
-    let inv_right = (window.right - extended.right)
-        .min(window.right - client.right)
-        .max(0);
-    let inv_bottom = (window.bottom - extended.bottom)
-        .min(window.bottom - client.bottom)
-        .max(0);
+    let nc_left = client.left - window.left;
+    let nc_top = client.top - window.top;
+    let nc_right = window.right - client.right;
+    let nc_bottom = window.bottom - client.bottom;
+    let [inv_left, inv_top, inv_right, inv_bottom] = extended
+        .filter(|ext| {
+            ext.width() > 0
+                && ext.height() > 0
+                && ext.left >= window.left
+                && ext.top >= window.top
+                && ext.right <= window.right
+                && ext.bottom <= window.bottom
+        })
+        .map(|ext| {
+            [
+                (ext.left - window.left).max(0),
+                (ext.top - window.top).max(0),
+                (window.right - ext.right).max(0),
+                (window.bottom - ext.bottom).max(0),
+            ]
+        })
+        .unwrap_or([0; 4]);
+    let max_x = frame_limit[0].max(0);
+    let max_y = frame_limit[1].max(0);
+    // Bound every edge by the actual non-client inset so `client` is always
+    // guaranteed to remain inside `fit`. Keep `top` bounded strictly to the
+    // invisible DWM inset so standard system title bars stay inside `fit`.
+    let expand_left = inv_left.max(nc_left.min(max_x)).min(nc_left);
+    let expand_top = inv_top.min(nc_top);
+    let expand_right = inv_right.max(nc_right.min(max_x)).min(nc_right);
+    let expand_bottom = inv_bottom.max(nc_bottom.min(max_y)).min(nc_bottom);
     Rect {
-        left: fit.left.saturating_sub(inv_left),
-        top: fit.top.saturating_sub(inv_top),
-        right: fit.right.saturating_add(inv_right),
-        bottom: fit.bottom.saturating_add(inv_bottom),
+        left: fit.left.saturating_sub(expand_left),
+        top: fit.top.saturating_sub(expand_top),
+        right: fit.right.saturating_add(expand_right),
+        bottom: fit.bottom.saturating_add(expand_bottom),
     }
 }
 
