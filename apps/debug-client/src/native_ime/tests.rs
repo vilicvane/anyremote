@@ -218,6 +218,69 @@ fn query_char_position_answers_composition_start_and_cursor_without_feed_rtt() {
 }
 
 #[test]
+fn empty_preedit_and_declined_processkey_do_not_swallow_backspace() {
+    let back_scan = 0x000e_0001isize;
+    write_local(|s| {
+        *s = Local::default();
+        s.composing = true;
+        s.preedit_empty = false;
+    });
+    // While preedit has active text, Backspace belongs to the local IME.
+    assert_eq!(
+        key_owner(HWND::default(), WM_KEYDOWN, 0x08, back_scan),
+        KeyOwner::Local
+    );
+    assert_eq!(
+        key_owner(HWND::default(), WM_KEYUP, 0x08, back_scan),
+        KeyOwner::Local
+    );
+
+    // Once preedit becomes empty (even before WM_IME_ENDCOMPOSITION arrives),
+    // Backspace routes remotely instead of being swallowed.
+    write_local(|s| s.preedit_empty = true);
+    assert_eq!(
+        key_owner(HWND::default(), WM_KEYDOWN, 0x08, back_scan),
+        KeyOwner::Remote
+    );
+    assert_eq!(
+        key_owner(HWND::default(), WM_KEYUP, 0x08, back_scan),
+        KeyOwner::Remote
+    );
+
+    // Passthrough control VK filter covers editing/navigation keys and rejects letters/IME keys.
+    for vk in [0x08u16, 0x09, 0x0d, 0x1b, 0x25, 0x26, 0x27, 0x28, 0x2e] {
+        assert!(is_passthrough_control_vk(vk), "vk=0x{vk:02x}");
+    }
+    for vk in [0x10u16, 0x11, 0x41, 0x5a, 0xe5, 0xe7] {
+        assert!(!is_passthrough_control_vk(vk), "vk=0x{vk:02x}");
+    }
+
+    // RemotePassthrough sticks across key repeats and release for the same physical scan code.
+    write_local(|s| {
+        s.held.insert(0x0e, KeyOwner::RemotePassthrough(0x08));
+    });
+    assert_eq!(
+        key_owner(
+            HWND::default(),
+            WM_KEYDOWN,
+            usize::from(VK_PROCESSKEY.0),
+            back_scan | (1 << 30),
+        ),
+        KeyOwner::RemotePassthrough(0x08)
+    );
+    assert_eq!(
+        key_owner(
+            HWND::default(),
+            WM_KEYUP,
+            usize::from(VK_PROCESSKEY.0),
+            back_scan,
+        ),
+        KeyOwner::RemotePassthrough(0x08)
+    );
+    write_local(|s| *s = Local::default());
+}
+
+#[test]
 #[ignore = "requires a Windows interactive session with an IMM context"]
 fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};

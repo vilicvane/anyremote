@@ -678,15 +678,16 @@ impl TextHost {
                 },
             };
             match &event {
-                Event::Ready { context, .. } => {
+                Event::Ready { context, geometry } => {
                     crate::diagnostic!(
-                        "text lease ready: attachment={} supported={} can_insert={} sensitive={} read_only={} caret={} detail={}",
+                        "text lease ready: attachment={} supported={} can_insert={} sensitive={} read_only={} caret={:?} win={:?} detail={}",
                         lease.identity.id,
                         context.supported,
                         context.can_insert,
                         context.sensitive,
                         context.read_only,
-                        context.caret.is_some(),
+                        context.caret,
+                        geometry.as_ref().map(|g| g.window),
                         context.detail
                     );
                 }

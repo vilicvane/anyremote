@@ -19,15 +19,42 @@ use windows::Win32::{
     Graphics::Gdi::{CLEARTYPE_QUALITY, ClientToScreen, DEFAULT_CHARSET, FW_NORMAL, LOGFONTW},
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::{Ime::*, KeyboardAndMouse::GetFocus},
+        Input::{
+            Ime::*,
+            KeyboardAndMouse::{GetFocus, VK_PROCESSKEY},
+        },
         WindowsAndMessaging::*,
     },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyOwner {
+    Local,
+    Remote,
+    /// A `VK_PROCESSKEY` that the local IME declined to consume outside an
+    /// active composition; forward the resolved virtual key (`ImmGetVirtualKey`)
+    /// across initial down, repeats, and up.
+    RemotePassthrough(u16),
+}
+
+impl KeyOwner {
+    fn is_local(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
 
 #[derive(Default)]
 struct Local {
     editor: Option<Editor>,
     composing: bool,
+    /// Set when `WM_IME_COMPOSITION` explicitly empties or commits preedit
+    /// before `WM_IME_ENDCOMPOSITION` arrives, preventing stale `composing`
+    /// from swallowing subsequent control keys such as Backspace.
+    preedit_empty: bool,
+    /// Monotonic counter bumped on any synchronous IME composition/character/UI
+    /// message so `dispatch` can detect whether `TranslateMessage` consumed a
+    /// non-composing `VK_PROCESSKEY`.
+    ime_activity: u64,
     placement: Option<ImePlacement>,
     cursor: u32,
     feed: Option<Surrounding>,
@@ -40,7 +67,7 @@ struct Local {
     surrogate: Option<u16>,
     // Record the owner of each physical down. Its up cannot change sides if
     // TranslateMessage opened/closed the IME or changed VK_PROCESSKEY to a VK.
-    held: std::collections::HashMap<u32, bool>,
+    held: std::collections::HashMap<u32, KeyOwner>,
 }
 #[derive(Default)]
 pub(crate) struct SurfaceState {
@@ -229,7 +256,10 @@ fn set_position(hwnd: HWND, caret: Option<[i32; 4]>, indices: u32, set_font: boo
     let mut composition = COMPOSITIONFORM::default();
     let mut candidate = CANDIDATEFORM::default();
     if let Some([left, top, right, bottom]) = caret {
-        composition.dwStyle = CFS_POINT;
+        // CFS_FORCE_POSITION pins Windows' default fallback composition box
+        // directly at (left, top) instead of letting the IME shift it below
+        // candidate.rcArea (unlike CFS_POINT, which permits IME adjustment).
+        composition.dwStyle = CFS_FORCE_POSITION;
         composition.ptCurrentPos = POINT { x: left, y: top };
         candidate.dwStyle = CFS_EXCLUDE;
         candidate.ptCurrentPos = POINT { x: left, y: bottom };
@@ -337,6 +367,7 @@ fn update_document(
         let cancel_old = changed && state.composing;
         if changed {
             state.composing = false;
+            state.preedit_empty = false;
             state.echo.clear();
             state.char_echo.clear();
             state.local_key = false;
@@ -393,7 +424,73 @@ fn key_tag(vk: usize, flags: isize) -> u32 {
     }
 }
 
-fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
+fn is_passthrough_control_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08 // VK_BACK
+            | 0x09 // VK_TAB
+            | 0x0D // VK_RETURN
+            | 0x1B // VK_ESCAPE
+            | 0x21..=0x28 // VK_PRIOR..=VK_DOWN
+            | 0x2D // VK_INSERT
+            | 0x2E // VK_DELETE
+    )
+}
+
+fn has_live_composition(hwnd: HWND) -> bool {
+    read_local(|s| s.composing && !s.preedit_empty)
+        || InputContext::get(hwnd).is_some_and(|input| {
+            // SAFETY: queries the length of this surface's local preedit.
+            unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
+        })
+}
+
+fn has_queued_ime_output(hwnd: HWND) -> bool {
+    let mut queued = MSG::default();
+    // SAFETY: read-only queue inspection for this GUI thread's surface HWND.
+    unsafe {
+        if PeekMessageW(
+            &mut queued,
+            Some(hwnd),
+            WM_IME_STARTCOMPOSITION,
+            WM_IME_COMPOSITION,
+            PM_NOREMOVE,
+        )
+        .as_bool()
+            || PeekMessageW(&mut queued, Some(hwnd), WM_IME_NOTIFY, WM_IME_NOTIFY, PM_NOREMOVE)
+                .as_bool()
+            || PeekMessageW(&mut queued, Some(hwnd), WM_IME_CHAR, WM_IME_CHAR, PM_NOREMOVE)
+                .as_bool()
+        {
+            return true;
+        }
+        if PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() {
+            let unit = queued.wParam.0;
+            if unit >= 0x20 && unit != 0x7f {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn drain_control_char(hwnd: HWND) {
+    let mut queued = MSG::default();
+    // SAFETY: removes only non-printable control WM_CHAR messages posted by
+    // TranslateMessage for a declined VK_PROCESSKEY on this surface HWND.
+    unsafe {
+        while PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() {
+            let unit = queued.wParam.0;
+            if unit < 0x20 || unit == 0x7f {
+                let _ = PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn key_owner(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> KeyOwner {
     let tag = key_tag(vk, flags);
     let physical = viewer::surface_context()
         .ime
@@ -402,14 +499,15 @@ fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
         .is_some();
     let local = !physical
         && (matches!(vk,0x15..=0x1a|0x1c..=0x1f|0xe5|0xe7|0xf0..=0xf5)
-            || read_local(|s| s.composing)
-            || InputContext::get(hwnd).is_some_and(|input| {
-                // SAFETY: queries the length of this surface's local preedit.
-                unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
-            }));
+            || has_live_composition(hwnd));
+    let fallback = if local {
+        KeyOwner::Local
+    } else {
+        KeyOwner::Remote
+    };
     write_local(|state| {
         if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
-            return state.held.remove(&tag).unwrap_or(local);
+            return state.held.remove(&tag).unwrap_or(fallback);
         }
         if flags as usize & (1 << 30) != 0
             && let Some(existing) = state.held.get(&tag)
@@ -419,9 +517,13 @@ fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
         state.echo.clear();
         state.char_echo.clear();
         state.local_key = local;
-        state.held.insert(tag, local);
-        local
+        state.held.insert(tag, fallback);
+        fallback
     })
+}
+
+fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
+    key_owner(hwnd, msg, vk, flags).is_local()
 }
 
 /// Preserve the routing decision across TranslateMessage's synchronous callbacks.
@@ -439,23 +541,70 @@ pub(crate) fn dispatch(message: &MSG) {
         return;
     }
     let key = is_key(message.message);
-    let local = key
-        && key_route(
+    let was_composing = key && has_live_composition(message.hwnd);
+    let owner = if key {
+        key_owner(
             message.hwnd,
             message.message,
             message.wParam.0,
             message.lParam.0,
-        );
+        )
+    } else {
+        KeyOwner::Remote
+    };
+    let mut local = key && owner.is_local();
+    let mut dispatched = *message;
+    if let KeyOwner::RemotePassthrough(real_vk) = owner
+        && dispatched.wParam.0 == usize::from(VK_PROCESSKEY.0)
+    {
+        dispatched.wParam = WPARAM(usize::from(real_vk));
+    }
+    let probe_vk = if message.message == WM_KEYDOWN
+        && local
+        && !was_composing
+        && message.wParam.0 == usize::from(VK_PROCESSKEY.0)
+    {
+        // SAFETY: read-only IMM query for the original VK behind VK_PROCESSKEY
+        // before TranslateMessage processes it.
+        let vk = unsafe { ImmGetVirtualKey(message.hwnd) } as u16;
+        is_passthrough_control_vk(vk).then_some(vk)
+    } else {
+        None
+    };
+    let activity_before = probe_vk.map(|_| read_local(|s| s.ime_activity));
     // SAFETY: the caller removed this unmodified message from its own GUI queue.
     unsafe {
         if !key || local {
             let _ = TranslateMessage(message);
         }
-        let previous = viewer::surface_context()
-            .ime
-            .dispatch
-            .replace(key.then_some((message.message, message.wParam.0, message.lParam.0, local)));
-        DispatchMessageW(message);
+        if let (Some(real_vk), Some(before)) = (probe_vk, activity_before)
+            && read_local(|s| s.ime_activity == before)
+            && !has_live_composition(message.hwnd)
+            && !has_queued_ime_output(message.hwnd)
+        {
+            // Windows 11 CUAS/Microsoft Pinyin may intercept Backspace (or other
+            // editing/navigation keys) as VK_PROCESSKEY outside composition (e.g.,
+            // checking post-commit reconversion) and decline to consume it.
+            // Forward the resolved virtual key to the remote app instead of
+            // swallowing both VK_PROCESSKEY and its control WM_CHAR.
+            drain_control_char(message.hwnd);
+            let tag = key_tag(message.wParam.0, message.lParam.0);
+            write_local(|state| {
+                state.local_key = false;
+                state.held.insert(tag, KeyOwner::RemotePassthrough(real_vk));
+            });
+            local = false;
+            dispatched.wParam = WPARAM(usize::from(real_vk));
+        }
+        let previous = viewer::surface_context().ime.dispatch.replace(
+            key.then_some((
+                dispatched.message,
+                dispatched.wParam.0,
+                dispatched.lParam.0,
+                local,
+            )),
+        );
+        DispatchMessageW(&dispatched);
         viewer::surface_context().ime.dispatch.set(previous);
     }
 }
@@ -555,6 +704,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             })
         }
         WM_IME_STARTCOMPOSITION => {
+            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
             // SAFETY: GetFocus reads only the current GUI thread's focused HWND.
             let Some(editor) = editor.filter(|_| unsafe { GetFocus() } == hwnd) else {
                 viewer::enqueue(Event::ImeUnavailable);
@@ -563,6 +713,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             };
             let caret = write_local(|s| {
                 s.composing = true;
+                s.preedit_empty = false;
                 s.local_key = true;
                 s.cursor = 0;
                 s.echo.clear();
@@ -573,6 +724,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             editor.native_composition.then_some(LRESULT(0))
         }
         WM_IME_COMPOSITION => {
+            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
             let Some(editor) = editor.filter(|_| read_local(|s| s.composing)) else {
                 return done;
             };
@@ -581,7 +733,10 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             };
             let flags = l.0 as u32;
             let invalid = || {
-                write_local(|s| s.composing = false);
+                write_local(|s| {
+                    s.composing = false;
+                    s.preedit_empty = false;
+                });
                 viewer::enqueue(Event::Ime(editor, Edit::End));
                 cancel(hwnd);
             };
@@ -607,7 +762,11 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                     invalid();
                     return done;
                 };
-                write_local(|s| s.cursor = edit.cursor);
+                let empty_preedit = edit.text.is_empty();
+                write_local(|s| {
+                    s.cursor = edit.cursor;
+                    s.preedit_empty = empty_preedit;
+                });
                 viewer::enqueue(Event::Ime(editor, Edit::Update(edit)));
                 if !editor.native_composition {
                     // SAFETY: EDIT fallback uses local inline UI. Only preedit flags reach
@@ -616,21 +775,37 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                         DefWindowProcW(hwnd, msg, w, LPARAM(preedit_flags as isize))
                     });
                 }
+            } else if flags & GCS_RESULTSTR.0 != 0 {
+                write_local(|s| s.preedit_empty = true);
             }
             if flags == 0 {
                 viewer::enqueue(Event::Ime(editor, Edit::End));
-                write_local(|s| s.composing = false);
+                write_local(|s| {
+                    s.composing = false;
+                    s.preedit_empty = false;
+                });
+                if !editor.native_composition {
+                    // SAFETY: forward composition clear to default IMM UI window.
+                    return Some(unsafe { DefWindowProcW(hwnd, msg, w, l) });
+                }
             }
             done
         }
         WM_IME_ENDCOMPOSITION => {
-            let active = write_local(|s| std::mem::take(&mut s.composing));
+            let active = write_local(|s| {
+                s.ime_activity = s.ime_activity.wrapping_add(1);
+                s.preedit_empty = false;
+                std::mem::take(&mut s.composing)
+            });
             if active && let Some(editor) = editor {
                 viewer::enqueue(Event::Ime(editor, Edit::End));
             }
             None
         }
         WM_IME_CHAR | WM_CHAR => {
+            if msg == WM_IME_CHAR || (w.0 >= 0x20 && w.0 != 0x7f) {
+                write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
+            }
             // SAFETY: only the focused mapped surface accepts local character messages.
             if let Some(editor) = editor.filter(|_| unsafe { GetFocus() } == hwnd)
                 && let Ok(unit) = u16::try_from(w.0)
@@ -643,8 +818,15 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         WM_IME_NOTIFY
             if w.0 == IMN_OPENCANDIDATE as usize || w.0 == IMN_CHANGECANDIDATE as usize =>
         {
+            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
             let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
             set_position(hwnd, caret, l.0 as u32, caret.is_some());
+            None
+        }
+        WM_IME_NOTIFY
+            if w.0 == IMN_SETOPENSTATUS as usize || w.0 == IMN_SETCONVERSIONMODE as usize =>
+        {
+            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
             None
         }
         WM_IME_REQUEST => {

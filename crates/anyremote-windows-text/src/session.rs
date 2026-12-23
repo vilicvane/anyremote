@@ -560,6 +560,14 @@ fn win32_focus_and_caret(root: HWND) -> (Option<HWND>, Option<[i32; 4]>, bool) {
                 && br.x > tl.x
                 && br.y > tl.y
             {
+                // Frameworks such as Qt 5 create an invisible 2x2 dummy Win32
+                // caret to trigger touch keyboards; expand sub-6px heights to
+                // a DPI-scaled line height so cLineHeight/candidate bounds stay valid.
+                if br.y.saturating_sub(tl.y) < 6 {
+                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(gui.hwndCaret).max(96) as i32;
+                    let line_h = ((dpi * 20) / 96).max(16);
+                    br.y = tl.y.saturating_add(line_h);
+                }
                 Some([tl.x, tl.y, br.x, br.y])
             } else {
                 None
