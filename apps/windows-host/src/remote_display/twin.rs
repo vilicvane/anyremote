@@ -294,8 +294,9 @@ impl TwinDisplays {
         }
 
         let _ = self.adapter.tracker.take_changed();
+        let newly_confirmed = self.confirmed.as_deref() != Some(monitors);
         self.confirmed = Some(monitors.to_vec());
-        Ok(mutated || tracker_changed)
+        Ok(mutated || tracker_changed || newly_confirmed)
     }
 
     fn verify(&mut self, authority: &Authority, expected: &Paths, cleanup: bool) -> Result<Layout> {

@@ -552,6 +552,7 @@ pub(crate) fn run(
             runtime.poll_cleanup(viewport_display_changed || layout_finished);
             if runtime.authority.allowed() {
                 runtime.restore_workspace_displays().ok();
+                runtime.tick_idle_console_twins();
             }
             runtime.confirm_session_cleanup()?;
             runtime.advance_window_attaches();

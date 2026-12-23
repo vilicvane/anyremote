@@ -89,6 +89,7 @@ impl Runtime {
             observed_dpi: Some(dpi),
             deadline,
             hopped: false,
+            topology_extended: false,
             stage: Stage::Resizing(None, dpi),
         });
         Ok(())

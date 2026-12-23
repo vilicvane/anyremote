@@ -718,7 +718,7 @@ impl Runtime {
         self.advance_input_scene("mapped window layout started");
         self.viewport.layout_receipt = None;
         let translated_workspace = if let Some(workspace) = workspace {
-            Some(self.confirm_workspace_displays(connection, workspace)?)
+            Some(self.confirm_workspace_displays(connection, workspace)?.0)
         } else {
             ensure!(
                 self.viewport.twins.is_none(),

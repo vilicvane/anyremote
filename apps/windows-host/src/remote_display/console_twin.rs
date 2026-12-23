@@ -20,7 +20,10 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_session::WorkspaceMonitor;
 use anyremote_windows_control::{DisplayTracker, Rect};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Devices::{
@@ -32,8 +35,8 @@ use windows::{
                 DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
                 DISPLAYCONFIG_SOURCE_MODE, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
                 GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
-                QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_NO_OPTIMIZATION,
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+                QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+                SetDisplayConfig,
             },
         },
         Foundation::{
@@ -71,6 +74,8 @@ const GET_MONITORS: u32 = (0x22 << 16) | (1 << 14) | (0x820 << 2);
 const SET_MONITORS: u32 = (0x22 << 16) | (2 << 14) | (0x821 << 2);
 const HOLD_SESSION: u32 = (0x22 << 16) | (2 << 14) | (0x822 << 2);
 const DEFAULT_REFRESH_HZ: u32 = 120;
+const PNP_AUTO_EXTEND_WAIT: Duration = Duration::from_millis(1200);
+const SDC_SETTLE_COOLDOWN: Duration = Duration::from_secs(2);
 
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
 const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
@@ -232,6 +237,8 @@ pub(crate) struct ConsoleTwinDisplays {
     twin_devices: Vec<[u16; 32]>,
     active_count: u32,
     return_cascade_slot: usize,
+    arrived_at: Option<Instant>,
+    last_sdc: Option<(ConsoleMonitors, [i32; 2], Instant)>,
 }
 
 /// Fast read-only probe for whether `AnyRemote Console Display` is installed
@@ -294,6 +301,42 @@ fn find_console_interface() -> Result<String> {
         return Ok(String::from_utf16(&list[..end])?);
     }
     bail!("console twin display interface changed during discovery")
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+/// If Windows CCD has already auto-extended all twin monitors at exact desired
+/// resolutions with zero overlap against physical monitors and preserving the
+/// exact relative coordinates between all `client` monitors, adopt that offset
+/// directly without invoking `SetDisplayConfig` (avoiding any extra modeset
+/// flash on the workstation's physical monitors).
+pub(crate) fn adopt_existing_twin_offset(
+    physical: &[Rect],
+    client: &[WorkspaceMonitor],
+    active_twin_rects: &[Rect],
+) -> Option<[i32; 2]> {
+    if physical.is_empty() || client.is_empty() || active_twin_rects.len() != client.len() {
+        return None;
+    }
+    let dx = active_twin_rects[0].left.checked_sub(client[0].bounds[0])?;
+    let dy = active_twin_rects[0].top.checked_sub(client[0].bounds[1])?;
+    for (want, actual) in client.iter().zip(active_twin_rects) {
+        let want_w = want.bounds[2].checked_sub(want.bounds[0])?;
+        let want_h = want.bounds[3].checked_sub(want.bounds[1])?;
+        if actual.left != want.bounds[0].checked_add(dx)?
+            || actual.top != want.bounds[1].checked_add(dy)?
+            || actual.right != actual.left.checked_add(want_w)?
+            || actual.bottom != actual.top.checked_add(want_h)?
+        {
+            return None;
+        }
+        if physical.iter().any(|phys| rects_overlap(*actual, *phys)) {
+            return None;
+        }
+    }
+    Some([dx, dy])
 }
 
 /// Compute a 2D translation `[dx, dy]` placing ALL `client` monitors strictly
@@ -446,6 +489,8 @@ impl ConsoleTwinDisplays {
             twin_devices: Vec::new(),
             active_count: 0,
             return_cascade_slot: 0,
+            arrived_at: None,
+            last_sdc: None,
         };
         let state = this.get_monitors()?;
         this.active_count = state.count;
@@ -594,16 +639,13 @@ impl ConsoleTwinDisplays {
         for display in &displays {
             let snap = display.snapshot()?;
             let area = crate::native::WorkArea::for_display(&snap)?;
-            if !current_twin_devices.iter().any(|d| *d == area.device) {
+            if !current_twin_devices.contains(&area.device) {
                 physical_rects.push(snap.bounds);
             }
         }
-        let offset = compute_twin_offset(&physical_rects, client_monitors)?;
-
         // Fast path: nothing changed and confirmed topology still holds.
         if !tracker_changed
             && self.confirmed_client.as_deref() == Some(client_monitors)
-            && self.twin_offset == offset
             && driver_state.count as usize == client_monitors.len()
             && self.twin_devices.len() == client_monitors.len()
         {
@@ -631,12 +673,38 @@ impl ConsoleTwinDisplays {
         if !specs_match {
             self.set_monitors(&desired)?;
             self.confirmed_client = None;
+            self.arrived_at = Some(Instant::now());
+            self.last_sdc = None;
             driver_state = self.get_monitors()?;
             mutated = true;
         }
 
-        // 4. Position & scale twin monitors via CCD without touching physical paths.
+        // 4. Prefer adopting Windows CCD's native auto-extended placement when
+        // it already matches every desired resolution, avoids physical overlap,
+        // and preserves all relative client offsets (zero SetDisplayConfig call,
+        // zero extra flash on physical monitors).
         let count = client_monitors.len();
+        let active_twin_rects = query_active_twin_rects(&driver_state.monitors[..count]);
+        let adopted_offset = active_twin_rects
+            .as_deref()
+            .and_then(|rects| adopt_existing_twin_offset(&physical_rects, client_monitors, rects));
+
+        let offset = if let Some(adopted) = adopted_offset {
+            self.arrived_at = None;
+            adopted
+        } else {
+            // Give Windows PnP/CCD a brief grace window to auto-extend newly
+            // arrived virtual monitor(s) before issuing an explicit SetDisplayConfig.
+            if active_twin_rects.is_none()
+                && self
+                    .arrived_at
+                    .is_some_and(|t| t.elapsed() < PNP_AUTO_EXTEND_WAIT)
+            {
+                bail!(anyremote_windows_control::Error::StateChanged);
+            }
+            compute_twin_offset(&physical_rects, client_monitors)?
+        };
+
         let translated: Vec<WorkspaceMonitor> = client_monitors
             .iter()
             .map(|m| WorkspaceMonitor {
@@ -656,7 +724,15 @@ impl ConsoleTwinDisplays {
             })
             .collect();
 
-        let ccd_changed = position_and_scale_twins(&driver_state.monitors[..count], &translated)?;
+        let allow_sdc = adopted_offset.is_none()
+            && !self.last_sdc.as_ref().is_some_and(|(specs, off, at)| {
+                *specs == desired && *off == offset && at.elapsed() < SDC_SETTLE_COOLDOWN
+            });
+        let (ccd_changed, sdc_called) =
+            position_and_scale_twins(&driver_state.monitors[..count], &translated, allow_sdc)?;
+        if sdc_called {
+            self.last_sdc = Some((desired, offset, Instant::now()));
+        }
         mutated |= ccd_changed;
 
         // 5. Verify native GDI bounds + DPI settled for every twin monitor.
@@ -709,10 +785,11 @@ impl ConsoleTwinDisplays {
         }
 
         let _ = self.tracker.take_changed();
+        let newly_confirmed = self.confirmed_client.as_deref() != Some(client_monitors);
         self.twin_offset = offset;
         self.twin_devices = twin_devices;
         self.confirmed_client = Some(client_monitors.to_vec());
-        Ok(mutated || tracker_changed)
+        Ok(mutated || tracker_changed || newly_confirmed)
     }
 
     /// Safety net executed right before departing twin monitors: evacuate any
@@ -769,7 +846,7 @@ impl ConsoleTwinDisplays {
                 if !GetMonitorInfoW(hmon, &mut info.monitorInfo).as_bool() {
                     return BOOL(1);
                 }
-                if !ctx.twin_devices.iter().any(|d| *d == info.szDevice) {
+                if !ctx.twin_devices.contains(&info.szDevice) {
                     return BOOL(1);
                 }
                 let mut rect = RECT::default();
@@ -821,6 +898,8 @@ impl ConsoleTwinDisplays {
         self.confirmed_client = None;
         self.twin_offset = [0, 0];
         self.twin_devices.clear();
+        self.arrived_at = None;
+        self.last_sdc = None;
         Ok(())
     }
 
@@ -996,7 +1075,7 @@ fn set_monitor_dpi_percent(adapter: LUID, source_id: u32, desired_percent: u32) 
     if rel == get_req.cur_scale_rel {
         return Ok(false);
     }
-    let mut set_req = DisplayConfigSetDpiScale {
+    let set_req = DisplayConfigSetDpiScale {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
             size: size_of::<DisplayConfigSetDpiScale>() as u32,
@@ -1006,7 +1085,7 @@ fn set_monitor_dpi_percent(adapter: LUID, source_id: u32, desired_percent: u32) 
         scale_rel: rel,
     };
     // SAFETY: sets per-source DPI scale exclusively for our twin virtual monitor source.
-    let err = unsafe { DisplayConfigSetDeviceInfo(&mut set_req.header) };
+    let err = unsafe { DisplayConfigSetDeviceInfo(&set_req.header) };
     ensure!(
         err == 0,
         "DisplayConfigSetDeviceInfo(SET_DPI_SCALE) failed: {err}"
@@ -1014,12 +1093,50 @@ fn set_monitor_dpi_percent(adapter: LUID, source_id: u32, desired_percent: u32) 
     Ok(true)
 }
 
+/// Return the active CCD source rectangles for every runtime connector in
+/// `runtimes` if and only if ALL connectors are currently active in CCD.
+fn query_active_twin_rects(runtimes: &[ConsoleMonitorRuntime]) -> Option<Vec<Rect>> {
+    if runtimes.is_empty() {
+        return None;
+    }
+    let (paths, modes) = query_display_config(QDC_ONLY_ACTIVE_PATHS).ok()?;
+    let mut rects = Vec::with_capacity(runtimes.len());
+    for runtime in runtimes {
+        let path = paths.iter().find(|p| {
+            let tgt = &p.targetInfo;
+            tgt.adapterId.LowPart == runtime.adapter_luid_low
+                && tgt.adapterId.HighPart == runtime.adapter_luid_high
+                && tgt.id == runtime.target_id
+        })?;
+        // SAFETY: reading `modeInfoIdx` on an active CCD path.
+        let src_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+        let mode = modes.get(src_idx as usize)?;
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            return None;
+        }
+        // SAFETY: `infoType == SOURCE` guarantees `Anonymous.sourceMode` is active.
+        let sm = unsafe { mode.Anonymous.sourceMode };
+        if sm.width == 0 || sm.height == 0 {
+            return None;
+        }
+        rects.push(Rect {
+            left: sm.position.x,
+            top: sm.position.y,
+            right: sm.position.x.checked_add(sm.width as i32)?,
+            bottom: sm.position.y.checked_add(sm.height as i32)?,
+        });
+    }
+    Some(rects)
+}
+
 /// Position and scale every twin virtual monitor in `runtimes` to `translated`
 /// while leaving all active physical display paths untouched.
+/// Returns `(mutated, sdc_called)`.
 fn position_and_scale_twins(
     runtimes: &[ConsoleMonitorRuntime],
     translated: &[WorkspaceMonitor],
-) -> Result<bool> {
+    allow_sdc: bool,
+) -> Result<(bool, bool)> {
     let (paths, modes) = query_display_config(QDC_ALL_PATHS)?;
     let mut final_paths = Vec::new();
     let mut final_modes = Vec::new();
@@ -1155,27 +1272,31 @@ fn position_and_scale_twins(
     }
 
     let mut mutated = false;
+    let mut sdc_called = false;
     if needs_sdc {
+        if !allow_sdc {
+            bail!(anyremote_windows_control::Error::StateChanged);
+        }
         // SAFETY: applies verified paths + source modes leaving physical monitors intact.
+        // Omit SDC_NO_OPTIMIZATION so Windows preserves unchanged physical monitor
+        // pipelines without forcing a redundant hardware modeset/blank flash.
         let err = unsafe {
             SetDisplayConfig(
                 Some(&final_paths),
                 Some(&final_modes),
-                SDC_APPLY
-                    | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                    | SDC_ALLOW_CHANGES
-                    | SDC_NO_OPTIMIZATION,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
             )
         };
         ensure!(err == 0, "SetDisplayConfig for console twins failed: {err}");
         mutated = true;
+        sdc_called = true;
     }
 
     for (adapter, source_id, percent) in twin_sources {
         mutated |= set_monitor_dpi_percent(adapter, source_id, percent)?;
     }
 
-    Ok(mutated)
+    Ok((mutated, sdc_called))
 }
 
 #[cfg(test)]
@@ -1265,5 +1386,73 @@ mod tests {
             }
             other => panic!("expected Maximized return plan, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn adopt_existing_twin_offset_accepts_non_overlapping_ccd_placement_and_rejects_mismatches() {
+        // Staggered dual-4K physical workstation: DISPLAY1 y=0, DISPLAY2 y=450
+        let physical = [rect(0, 0, 3840, 2160), rect(3840, 450, 7680, 2610)];
+        let surface = [WorkspaceMonitor {
+            bounds: [0, 0, 2880, 1920],
+            work: [0, 0, 2880, 1824],
+            dpi: 192,
+        }];
+
+        // Windows CCD auto-extended Surface monitor at [7680, 0, 10560, 1920]
+        assert_eq!(
+            adopt_existing_twin_offset(&physical, &surface, &[rect(7680, 0, 10560, 1920)]),
+            Some([7680, 0])
+        );
+
+        // Wrong resolution -> must fall back to SetDisplayConfig
+        assert_eq!(
+            adopt_existing_twin_offset(&physical, &surface, &[rect(7680, 0, 9600, 1080)]),
+            None
+        );
+
+        // Overlapping physical DISPLAY2 -> rejected
+        assert_eq!(
+            adopt_existing_twin_offset(&physical, &surface, &[rect(7600, 0, 10480, 1920)]),
+            None
+        );
+
+        // Empty physical slice or mismatched count -> rejected
+        assert_eq!(
+            adopt_existing_twin_offset(&[], &surface, &[rect(7680, 0, 10560, 1920)]),
+            None
+        );
+        assert_eq!(adopt_existing_twin_offset(&physical, &surface, &[]), None);
+
+        // Multi-monitor client preserving exact relative coordinates
+        let dual_client = [
+            WorkspaceMonitor {
+                bounds: [0, 0, 2880, 1920],
+                work: [0, 0, 2880, 1824],
+                dpi: 192,
+            },
+            WorkspaceMonitor {
+                bounds: [-1920, 200, 0, 1280],
+                work: [-1920, 200, 0, 1240],
+                dpi: 96,
+            },
+        ];
+        assert_eq!(
+            adopt_existing_twin_offset(
+                &physical,
+                &dual_client,
+                &[rect(9600, 100, 12480, 2020), rect(7680, 300, 9600, 1380)]
+            ),
+            Some([9600, 100])
+        );
+
+        // Multi-monitor client with broken relative offset -> rejected
+        assert_eq!(
+            adopt_existing_twin_offset(
+                &physical,
+                &dual_client,
+                &[rect(9600, 100, 12480, 2020), rect(7680, 0, 9600, 1080)]
+            ),
+            None
+        );
     }
 }

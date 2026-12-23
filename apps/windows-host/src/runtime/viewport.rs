@@ -19,6 +19,7 @@ mod routing;
 mod test_observation;
 
 pub(super) const CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+const CONSOLE_IDLE_DEPART_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 pub(in crate::runtime) struct ViewportBusy(pub(super) &'static str);
@@ -77,6 +78,7 @@ struct Request {
     deadline: Instant,
     observed_dpi: Option<u32>,
     hopped: bool,
+    topology_extended: bool,
     stage: Stage,
 }
 
@@ -137,6 +139,7 @@ pub(super) struct Viewports {
     /// `requested_workspace` in exclusive RDS mode).
     active_workspace: Option<anyremote_session::ViewerWorkspace>,
     retry: Option<(Instant, u64)>,
+    console_idle_deadline: Option<Instant>,
 }
 
 impl Viewports {
@@ -162,6 +165,7 @@ impl Viewports {
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
             hopped: false,
+            topology_extended: false,
             stage: Stage::Frame {
                 target_dpi: None,
                 floor: 1,
@@ -195,6 +199,7 @@ impl Viewports {
             .chain(self.parked.restore_deadline())
             .chain(self.layout.as_ref().and_then(|layout| layout.deadline))
             .chain(self.pending_layout.as_ref().map(|pending| pending.deadline))
+            .chain(self.console_idle_deadline)
             .min()
     }
 
@@ -375,6 +380,7 @@ impl Runtime {
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
             hopped: false,
+            topology_extended: false,
             stage: Stage::Admission,
         });
         self.advance_viewport();
@@ -485,12 +491,13 @@ impl Runtime {
         &mut self,
         connection: u64,
         workspace: &anyremote_session::ViewerWorkspace,
-    ) -> Result<anyremote_session::ViewerWorkspace> {
+    ) -> Result<(anyremote_session::ViewerWorkspace, bool)> {
         ensure!(
             self.has_workspace_displays() && self.ordinary_desktop_ready(),
             "display workspace unavailable"
         );
         workspace.validate()?;
+        self.viewport.console_idle_deadline = None;
         let mut opened = false;
         if self.viewport.twins.is_none() {
             let has_remote_grant = self
@@ -523,23 +530,52 @@ impl Runtime {
             .expect("opened display workspace");
         let mutated = twins.apply(&self.authority, &workspace.monitors)?;
         let offset = twins.offset();
-        if opened || mutated {
+        let changed = opened || mutated;
+        if changed {
             self.advance_input_scene("twin display configuration applied");
         }
-        workspace.translated(offset)
+        Ok((workspace.translated(offset)?, changed))
+    }
+
+    fn console_twins_idle(&self) -> bool {
+        self.active.is_none()
+            && self.parallel.parked.is_empty()
+            && self.viewport.source.is_none()
+            && self.viewport.parked.sources.is_empty()
+            && self.workspace_launch.is_none()
+            && self.launch_handoffs.is_empty()
+            && self.viewport.request.is_none()
     }
 
     pub(in crate::runtime) fn maybe_depart_idle_console_twins(&mut self) {
-        if self.active.is_some()
-            || !self.parallel.parked.is_empty()
-            || self.viewport.source.is_some()
-            || !self.viewport.parked.sources.is_empty()
-            || self.workspace_launch.is_some()
-            || !self.launch_handoffs.is_empty()
-            || self.viewport.request.is_some()
-        {
+        if !self.console_twins_idle() {
+            self.viewport.console_idle_deadline = None;
             return;
         }
+        if let Some(WorkspaceTwins::Console(console)) = self.viewport.twins.as_ref()
+            && console.active_monitor_count() > 0
+            && self.viewport.console_idle_deadline.is_none()
+        {
+            // All mapped windows have already been returned to physical monitors.
+            // Keep the virtual monitor(s) warm briefly so switching windows or
+            // retrying a mapping doesn't bounce the display topology; disconnect
+            // still departs immediately in `restore_workspace_displays`.
+            self.viewport.console_idle_deadline = Some(Instant::now() + CONSOLE_IDLE_DEPART_GRACE);
+        }
+    }
+
+    pub(in crate::runtime) fn tick_idle_console_twins(&mut self) {
+        if !self.console_twins_idle() {
+            self.viewport.console_idle_deadline = None;
+            return;
+        }
+        let Some(deadline) = self.viewport.console_idle_deadline else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.viewport.console_idle_deadline = None;
         if let Some(WorkspaceTwins::Console(console)) = self.viewport.twins.as_mut()
             && console.active_monitor_count() > 0
         {
@@ -565,6 +601,7 @@ impl Runtime {
         if self.viewport.source.is_some() || !self.viewport.parked.sources.is_empty() {
             return Ok(());
         }
+        self.viewport.console_idle_deadline = None;
         match twins.restore(&self.authority) {
             Ok(()) => {}
             Err(error) if error.is::<EpochEnded>() => {}
@@ -588,7 +625,11 @@ impl Runtime {
         }
         self.viewport.retry = None;
         if let Err(error) = self.apply_viewport(request) {
-            if transient_observation(&error) && Instant::now() < request.deadline {
+            let deadline = self
+                .viewport
+                .request
+                .map_or(request.deadline, |current| current.deadline);
+            if transient_observation(&error) && Instant::now() < deadline {
                 // WinEvents normally wake the actor. Cover a concurrent
                 // snapshot invalidation whose notification was already consumed.
                 self.viewport.retry = Some((
@@ -829,15 +870,25 @@ impl Runtime {
         self.require_observed()?;
         self.require_selected(request.connection, request.attachment)?;
         let twin = self.viewport.requested_workspace.clone();
-        let active_workspace = if let Some(w) = &twin {
-            Some(self.confirm_workspace_displays(request.connection, w)?)
+        let (active_workspace, topology_changed) = if let Some(w) = &twin {
+            let (translated, changed) = self.confirm_workspace_displays(request.connection, w)?;
+            (Some(translated), changed)
         } else {
             ensure!(
                 self.viewport.twins.is_none(),
                 "this session owns a mirrored display topology"
             );
-            None
+            (None, false)
         };
+        if topology_changed
+            && let Some(pending) = self.viewport.request.as_mut()
+            && !pending.topology_extended
+        {
+            // Fresh virtual monitor arrival/CCD settlement gets its own bounded
+            // window-migration budget instead of starving Stage::Display.
+            pending.topology_extended = true;
+            pending.deadline = Instant::now() + CHANGE_TIMEOUT;
+        }
         self.viewport.active_workspace = active_workspace.clone();
         let is_console_twin = self
             .viewport
@@ -930,14 +981,16 @@ impl Runtime {
             } else {
                 (None, false)
             };
-        self.viewport
+        let pending = self
+            .viewport
             .request
             .as_mut()
-            .context("viewport retired during display configuration")?
-            .stage = Stage::Display {
+            .context("viewport retired during display configuration")?;
+        pending.stage = Stage::Display {
             target_dpi,
             preserve_natural,
         };
+        let request = *pending;
         self.size_viewport(request, target_dpi, preserve_natural)
     }
 
@@ -1488,13 +1541,10 @@ impl Source {
             ));
         }
         if self.modes.pending() {
-            match self.modes.poll_for_console_cleanup(&self.target) {
-                Ok(false) => {
-                    return Ok(RestoreStatus::Pending(
-                        viewport_placement::PendingReason::NativeWrite,
-                    ));
-                }
-                Ok(true) | Err(_) => {}
+            if let Ok(false) = self.modes.poll_for_console_cleanup(&self.target) {
+                return Ok(RestoreStatus::Pending(
+                    viewport_placement::PendingReason::NativeWrite,
+                ));
             }
         }
         if !authority.check_placement_cleanup()? {
