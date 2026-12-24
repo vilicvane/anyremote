@@ -138,6 +138,7 @@ impl MonitorMedia {
                 mapping: self.spec.mapping()?,
                 captured: bound.captured,
             },
+            false,
         )
     }
 

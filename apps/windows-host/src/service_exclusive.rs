@@ -921,6 +921,7 @@ pub(crate) struct ExclusiveRun {
     host: Process,
     events: AgentEvents,
     _display_server: DisplayPipeServer,
+    _power_guard: Option<crate::power::ActiveSessionPowerGuard>,
 }
 
 impl ExclusiveRun {
@@ -1207,6 +1208,10 @@ impl ExclusiveRun {
             bail!("等待虚拟屏独占会话宿主机就绪超时（15 秒）。");
         }
 
+        let power_guard =
+            crate::power::ActiveSessionPowerGuard::acquire("AnyRemote exclusive remote session")
+                .ok();
+
         Ok(Self {
             run_id,
             config_snapshot: config.clone(),
@@ -1219,6 +1224,7 @@ impl ExclusiveRun {
             host,
             events,
             _display_server: display_server,
+            _power_guard: power_guard,
         })
     }
 

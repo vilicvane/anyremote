@@ -114,12 +114,14 @@ impl<S> MediaDelivery<S> {
         worker: &EncoderWorker,
         image: Image,
         picture: Picture<S>,
+        preserve_alpha: bool,
     ) -> Result<()> {
         if worker.submit(Job {
             attachment: self.attachment,
             image,
             captured: picture.captured,
             keyframe: self.state.force_keyframe,
+            preserve_alpha,
             cancellation: self.cancellation.clone(),
         })? {
             self.pending = Some(picture);

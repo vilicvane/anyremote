@@ -1152,6 +1152,9 @@ pub enum ServerEvent {
         /// Supports `Command::SetCursorWatch` and `ServerEvent::CursorChanged`.
         #[serde(default, skip_serializing_if = "is_false")]
         cursor_shape: bool,
+        /// Supports automatic bidirectional lazy clipboard sync (`ARC1` streams).
+        #[serde(default, skip_serializing_if = "is_false")]
+        clipboard_sync: bool,
     },
     /// Remote mouse cursor shape update. `request_id` is present in reply to
     /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.

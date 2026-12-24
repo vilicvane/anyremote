@@ -131,10 +131,16 @@ impl Views {
         }
     }
 
-    fn create(&self, attachment: &Attachment, picture: presentation::Picture) -> Result<ViewSlot> {
-        let (viewer, configured) = Viewer::for_mapping(
+    fn create(
+        &self,
+        attachment: &Attachment,
+        picture: presentation::Picture,
+        transient_popup: bool,
+    ) -> Result<ViewSlot> {
+        let (viewer, configured) = Viewer::for_mapping_with_popup(
             self.resume.placement(attachment.target),
             attachment.target.window_id().map(|_| attachment.id),
+            transient_popup,
         )?;
         if let Some(shape) = &self.remote_cursor {
             viewer.set_remote_cursor(shape);
@@ -712,7 +718,13 @@ impl Client {
             {
                 picture.display(display, None, false);
             }
-            let mut view = self.views.create(attachment, picture)?;
+            let is_transient_popup = self
+                .core
+                .windows
+                .iter()
+                .find(|w| Some(w.window_id) == attachment.target.window_id())
+                .is_some_and(|w| w.transient_popup);
+            let mut view = self.views.create(attachment, picture, is_transient_popup)?;
             let reopening = self.views.resume.is_reopening(attachment.target)
                 || attachment
                     .target

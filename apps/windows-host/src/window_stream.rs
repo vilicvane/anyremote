@@ -148,7 +148,7 @@ pub(crate) struct WindowStream {
     mappings: VecDeque<Mapping>,
     media: Rc<RefCell<MediaProcess>>,
     diagnostics: bool,
-    _corner_guard: CornerSquareGuard,
+    _corner_guard: Option<CornerSquareGuard>,
 }
 
 impl Drop for WindowStream {
@@ -183,6 +183,7 @@ impl WindowStream {
         diagnostics: bool,
         allow_translation: bool,
     ) -> Result<Self> {
+        let preserve_alpha = members.iter().any(|m| m.transient_popup);
         let scene = SceneSpec {
             identity: identity.clone(),
             revision: 1,
@@ -190,13 +191,14 @@ impl WindowStream {
             source: SceneSource::WindowFamily {
                 drag_visual: None,
                 allow_translation,
+                preserve_alpha,
                 surfaces: members
                     .iter()
                     .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
                     .collect(),
             },
         };
-        let corner_guard = CornerSquareGuard::acquire(root.hwnd());
+        let corner_guard = (!preserve_alpha).then(|| CornerSquareGuard::acquire(root.hwnd()));
         media.borrow_mut().set_scene(Some(scene.clone()))?;
         Ok(Self {
             identity,

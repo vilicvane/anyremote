@@ -129,6 +129,8 @@ pub(crate) struct Bridge {
     pub(crate) targets: Vec<serde_json::Value>,
     pub(crate) webauthn_pipe: Option<crate::passkey_bridge::PipeEndpoint>,
     pub(crate) uac_target: tokio::sync::watch::Receiver<Option<u64>>,
+    pub(crate) clipboard_sync_enabled: bool,
+    pub(crate) clipboard_sync_allowed: tokio::sync::watch::Receiver<bool>,
 }
 impl Bridge {
     pub(crate) async fn stopped(&self) {
@@ -238,6 +240,7 @@ struct Runtime {
     desktop_ready_revision: Option<u64>,
     last_ordinary_owner: Option<u64>,
     uac_target: tokio::sync::watch::Sender<Option<u64>>,
+    clipboard_sync_allowed: tokio::sync::watch::Sender<bool>,
     tray: crate::tray::TrayHost,
     pending_tray_popup: Option<PendingTrayPopup>,
     cursor: crate::cursor::Watcher,
@@ -368,6 +371,12 @@ pub(crate) fn run(
             WAKE,
         )?));
         let (uac_tx, uac_rx) = tokio::sync::watch::channel(None);
+        let clipboard_sync_enabled = settings.clipboard_exchange && !settings.fixture;
+        let initial_clipboard_sync_allowed = clipboard_sync_enabled
+            && authority.allowed()
+            && input_desktop.current().state == anyremote_session::InputDesktopState::DefaultActive;
+        let (clipboard_sync_tx, clipboard_sync_rx) =
+            tokio::sync::watch::channel(initial_clipboard_sync_allowed);
         let tray = crate::tray::TrayHost::new(settings.desktop && authority.allowed())?;
         let mut runtime = Runtime {
             tracker,
@@ -420,6 +429,7 @@ pub(crate) fn run(
             desktop_ready_revision: None,
             last_ordinary_owner: None,
             uac_target: uac_tx,
+            clipboard_sync_allowed: clipboard_sync_tx,
             tray,
             pending_tray_popup: None,
             cursor: crate::cursor::Watcher::default(),
@@ -474,6 +484,8 @@ pub(crate) fn run(
                 targets: ready_targets,
                 webauthn_pipe,
                 uac_target: uac_rx,
+                clipboard_sync_enabled,
+                clipboard_sync_allowed: clipboard_sync_rx,
             },
         ))
     })();
@@ -734,11 +746,11 @@ impl Runtime {
                     }
                     permit.send();
                 }
-                Err(_) => {
+                Err(err) => {
                     let _ = client.cancellation.cancel();
                     if !self.failed_clients.contains(&connection) {
                         crate::diagnostic!(
-                            "client outbox full or closed; retiring connection={connection}"
+                            "client outbox {err:?}; retiring connection={connection}"
                         );
                         self.failed_clients.push(connection);
                     }
@@ -883,6 +895,7 @@ impl Runtime {
                             hover_pointer: self.authority.allowed(),
                             cursor_shape: self.authority.allowed(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
+                            clipboard_sync: self.clipboard_exchange.enabled && !self.diagnostics,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),

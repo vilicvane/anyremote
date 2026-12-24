@@ -286,6 +286,7 @@ impl Drop for Stream {
 pub enum ServerStream {
     Passkey(crate::passkey::Stream),
     Uac(Stream),
+    ClipboardSync(crate::clipboard_sync::Stream),
 }
 
 impl ServerStream {
@@ -300,6 +301,9 @@ impl ServerStream {
                 send, recv,
             )?)),
             MAGIC => Ok(Self::Uac(Stream::from_accepted(send, recv)?)),
+            crate::clipboard_sync::MAGIC => Ok(Self::ClipboardSync(
+                crate::clipboard_sync::Stream::from_accepted(send, recv)?,
+            )),
             _ => bail!("unrecognized server stream magic"),
         }
     }

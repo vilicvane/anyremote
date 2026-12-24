@@ -110,6 +110,7 @@ impl Runtime {
         self.cancel_microphone_all();
         self.cancel_audio_all();
         self.clipboard_exchange.cancel();
+        self.sync_clipboard_sync_authority();
         self.assets.cancel(None, None);
         self.clear_asset_changes();
         self.clear_attention();

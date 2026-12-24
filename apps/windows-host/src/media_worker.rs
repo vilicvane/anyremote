@@ -3,7 +3,7 @@ use crate::{
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
     media_ipc::{self, Command, Event, SceneSource, SceneSpec, SurfaceSpec},
-    media_stream::{MediaStream, VisualWorker},
+    media_stream::{MediaStream, MediaStreamOptions, VisualWorker},
     monitor_media::{MonitorMedia, observe_capture_displays},
     native,
 };
@@ -298,6 +298,7 @@ impl Worker {
             SceneSource::WindowFamily {
                 drag_visual,
                 allow_translation,
+                preserve_alpha,
                 ..
             } => {
                 let members = configured.members(&self.tracker)?;
@@ -322,8 +323,11 @@ impl Worker {
                         &members,
                         device.clone(),
                         (self.thread, WAKE),
-                        self.diagnostics,
-                        allow_translation,
+                        MediaStreamOptions {
+                            diagnostics: self.diagnostics,
+                            allow_translation,
+                            preserve_alpha,
+                        },
                     )?));
                 }
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {

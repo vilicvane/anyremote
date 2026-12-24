@@ -202,10 +202,13 @@ dependencies = [
  "anyhow",
  "anyremote-session",
  "png",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

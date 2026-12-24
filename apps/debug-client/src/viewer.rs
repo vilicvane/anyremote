@@ -13,11 +13,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{
-                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_EXTENDED_FRAME_BOUNDS,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmGetWindowAttribute,
-                DwmSetWindowAttribute,
-            },
+            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::*,
         },
         System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
@@ -1304,16 +1300,18 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(no_activate: bool, mapped_only: bool) -> Result<Self> {
-        Self::create(no_activate, mapped_only, None)
+        Self::create(no_activate, mapped_only, None, false)
     }
 
     fn create(
         no_activate: bool,
         mapped_only: bool,
         position: Option<crate::desktop_resume::WindowPosition>,
+        transient_popup: bool,
     ) -> Result<Self> {
         let dpi = state::Dpi::acquire()?;
         let state = NativeState::new(mapped_only);
+        state.transient_popup.set(transient_popup);
         let _scope = state.enter();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -1337,28 +1335,41 @@ impl Viewer {
             ..Default::default()
         };
         let classes = state::Classes::acquire(&class, &surface_class)?;
-        let [left, top, width, height] =
+        let [left, top, width, height] = if transient_popup {
+            [0, 0, 1, 1]
+        } else {
             position.map_or([CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820], |p| {
                 let [left, top, right, bottom] = p.bounds;
                 [left, top, right - left, bottom - top]
-            });
-        let mut style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-        if let Some(saved) = position.and_then(|p| p.frame) {
-            state.frame.set(Some(saved));
-            style = frame::style_for(style, saved);
+            })
+        };
+        let mut style = if transient_popup {
+            WS_POPUP | WS_CLIPCHILDREN
+        } else {
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+        };
+        if !transient_popup {
+            if let Some(saved) = position.and_then(|p| p.frame) {
+                state.frame.set(Some(saved));
+                style = frame::style_for(style, saved);
+            }
+            if position.is_some_and(|p| p.maximized) {
+                style |= WS_MAXIMIZE;
+            }
         }
-        if position.is_some_and(|p| p.maximized) {
-            style |= WS_MAXIMIZE;
+        let mut ex_style = if no_activate {
+            WS_EX_NOACTIVATE
+        } else {
+            WINDOW_EX_STYLE::default()
+        };
+        if transient_popup {
+            ex_style |= WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         }
 
         // SAFETY: create one owned window; no raw user data or callbacks escape the thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                if no_activate {
-                    WS_EX_NOACTIVATE
-                } else {
-                    WINDOW_EX_STYLE::default()
-                },
+                ex_style,
                 class.lpszClassName,
                 w!("AnyRemote protocol debug viewer"),
                 style,
@@ -1381,7 +1392,7 @@ impl Viewer {
             _classes: classes,
             _dpi: dpi,
         };
-        if position.is_none() {
+        if position.is_none() && !transient_popup {
             let work = work_area(hwnd)?;
             // SAFETY: the native window now has its actual monitor DPI, before being shown.
             let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -1419,12 +1430,14 @@ impl Viewer {
         };
         viewer.state.primary.set(viewer.surface);
         if mapped_only {
-            // SAFETY: this newly-created mapped window owns its system menu.
-            unsafe {
-                let menu = GetSystemMenu(hwnd, false);
-                if !menu.is_invalid() {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                    AppendMenuW(menu, MF_STRING, UNMAP_COMMAND, w!("取消映射"))?;
+            if !transient_popup {
+                // SAFETY: this newly-created mapped window owns its system menu.
+                unsafe {
+                    let menu = GetSystemMenu(hwnd, false);
+                    if !menu.is_invalid() {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                        AppendMenuW(menu, MF_STRING, UNMAP_COMMAND, w!("取消映射"))?;
+                    }
                 }
             }
             // A parked or newly created mapping has no remote text lease yet.
@@ -1518,6 +1531,53 @@ impl Viewer {
 
     pub fn sync_remote_driven_frame(&self, header: &VideoHeader, crop: Crop) {
         let _scope = self.state.enter();
+        if self.state.transient_popup.get() && !crop.size.contains(&0) {
+            if let Ok(live) = client_extent(self.hwnd)
+                && live != crop.size
+            {
+                // Keep frameless DirectComposition transient popups sized 1:1
+                // to the arriving remote pixels so neither shadow margins nor
+                // expanded sub-menus get clipped or padded.
+                // SAFETY: updates only this GUI thread's owned transient popup HWND.
+                unsafe {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(self.hwnd, &mut rect).is_ok() {
+                        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                        let mut info = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let bounds = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                            [
+                                info.rcMonitor.left,
+                                info.rcMonitor.top,
+                                info.rcMonitor.right,
+                                info.rcMonitor.bottom,
+                            ]
+                        } else {
+                            [rect.left, rect.top, rect.right, rect.bottom]
+                        };
+                        let w = i32::try_from(crop.size[0]).unwrap_or(1).max(1);
+                        let h = i32::try_from(crop.size[1]).unwrap_or(1).max(1);
+                        let x = rect.left.clamp(bounds[0], (bounds[2] - w).max(bounds[0]));
+                        let y = rect.top.clamp(bounds[1], (bounds[3] - h).max(bounds[1]));
+                        let previous = self.state.exact_video_resize.replace(true);
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            x,
+                            y,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        self.state.exact_video_resize.set(previous);
+                        let _ = MoveWindow(self.surface, 0, 0, w, h, false);
+                    }
+                }
+            }
+            return;
+        }
         if self.state.mapped_only.get()
             && !self.state.desktop.get().is_fullscreen()
             && header.mapping.window().is_some()
@@ -1693,13 +1753,6 @@ impl Viewer {
             let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
             let next_ex = (cur_ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_ex as i32);
-            let corner = DWMWCP_ROUNDSMALL;
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            );
             let monitor = MonitorFromPoint(
                 POINT {
                     x: anchor[0],
@@ -1969,12 +2022,25 @@ impl Viewer {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_mapping(
         saved: Option<crate::desktop_resume::WindowPosition>,
         app: Option<u64>,
     ) -> Result<(Self, bool)> {
-        let saved = saved.and_then(mode::restore_position);
-        let viewer = Self::create(false, true, saved)?;
+        Self::for_mapping_with_popup(saved, app, false)
+    }
+
+    pub(crate) fn for_mapping_with_popup(
+        saved: Option<crate::desktop_resume::WindowPosition>,
+        app: Option<u64>,
+        transient_popup: bool,
+    ) -> Result<(Self, bool)> {
+        let saved = if transient_popup {
+            None
+        } else {
+            saved.and_then(mode::restore_position)
+        };
+        let viewer = Self::create(false, true, saved, transient_popup)?;
         if app.is_none() {
             viewer.state.desktop.set(fullscreen::DesktopMode::Windowed);
         }

@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
-use anyremote_session::exchange::{
-    FileItem, MAX_BYTES, MAX_FILES, MAX_PATH_DEPTH, Manifest, valid_name, valid_relative_path,
+use anyremote_session::{
+    clipboard_sync::{MAX_VIRTUAL_FILE_BYTES, MAX_VIRTUAL_FILES, VirtualFileEntry},
+    exchange::{
+        FileItem, MAX_BYTES, MAX_FILES, MAX_PATH_DEPTH, Manifest, valid_name, valid_relative_path,
+    },
 };
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
+    io::{Seek, SeekFrom},
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -328,4 +332,191 @@ pub(crate) fn sources(paths: Vec<PathBuf>) -> Result<SourceBatch> {
 
 pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().collect()
+}
+
+const SAFE_VIRTUAL_ATTRS: u32 = FILE_ATTRIBUTE_READONLY.0
+    | FILE_ATTRIBUTE_HIDDEN.0
+    | FILE_ATTRIBUTE_DIRECTORY.0
+    | FILE_ATTRIBUTE_ARCHIVE.0
+    | FILE_ATTRIBUTE_NORMAL.0;
+
+fn collect_virtual_directory(
+    dir_path: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    entries: &mut Vec<VirtualFileEntry>,
+    paths: &mut Vec<Option<PathBuf>>,
+    seen_case: &mut HashSet<String>,
+) -> Result<()> {
+    ensure!(depth <= MAX_PATH_DEPTH, "directory nesting exceeds limit");
+    ensure!(
+        entries.len() < MAX_VIRTUAL_FILES,
+        "clipboard virtual file count exceeds limit"
+    );
+    ensure!(
+        rel_prefix.encode_utf16().count() < 260,
+        "virtual directory path exceeds Win32 descriptor limit"
+    );
+    let _dir_guard = open_ordinary_dir(dir_path)?;
+    let dir_meta = fs::symlink_metadata(dir_path)?;
+    ensure!(
+        seen_case.insert(rel_prefix.to_uppercase()),
+        "duplicate virtual directory path"
+    );
+    entries.push(VirtualFileEntry {
+        rel_path: rel_prefix.to_owned(),
+        is_dir: true,
+        size: 0,
+        modified_filetime: dir_meta.last_write_time(),
+        attributes: (dir_meta.file_attributes() & SAFE_VIRTUAL_ATTRS) | FILE_ATTRIBUTE_DIRECTORY.0,
+    });
+    paths.push(None);
+
+    let mut children = Vec::new();
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 file name"))?;
+        ensure!(valid_name(&name), "invalid clipboard entry name");
+        children.push((name, entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (child_name, child_path) in children {
+        let sym = fs::symlink_metadata(&child_path)?;
+        ensure!(
+            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "reparse path is not an ordinary file or directory"
+        );
+        let child_rel = format!("{rel_prefix}/{child_name}");
+        ensure!(
+            child_rel.encode_utf16().count() < 260,
+            "virtual path exceeds Win32 descriptor limit"
+        );
+        if sym.is_dir() {
+            collect_virtual_directory(
+                &child_path,
+                &child_rel,
+                depth + 1,
+                entries,
+                paths,
+                seen_case,
+            )?;
+        } else if sym.is_file() {
+            ensure!(depth < MAX_PATH_DEPTH, "directory nesting exceeds limit");
+            ensure!(
+                entries.len() < MAX_VIRTUAL_FILES,
+                "clipboard virtual file count exceeds limit"
+            );
+            let size = sym.len();
+            ensure!(
+                size <= MAX_VIRTUAL_FILE_BYTES,
+                "virtual file size exceeds limit"
+            );
+            ensure!(
+                seen_case.insert(child_rel.to_uppercase()),
+                "duplicate virtual file path"
+            );
+            entries.push(VirtualFileEntry {
+                rel_path: child_rel,
+                is_dir: false,
+                size,
+                modified_filetime: sym.last_write_time(),
+                attributes: (sym.file_attributes() & SAFE_VIRTUAL_ATTRS)
+                    & !FILE_ATTRIBUTE_DIRECTORY.0,
+            });
+            paths.push(Some(child_path));
+        } else {
+            bail!("ordinary file or directory required");
+        }
+    }
+
+    Ok(())
+}
+
+/// Inspects local clipboard `CF_HDROP` paths and collects metadata-only virtual
+/// file descriptors without reading any file contents.
+pub(crate) fn describe_virtual_sources(
+    source_paths: &[PathBuf],
+) -> Result<(Vec<VirtualFileEntry>, Vec<Option<PathBuf>>)> {
+    ensure!(
+        (1..=MAX_VIRTUAL_FILES).contains(&source_paths.len()),
+        "invalid clipboard virtual file count"
+    );
+    let mut entries = Vec::new();
+    let mut paths = Vec::new();
+    let mut seen_case = HashSet::new();
+
+    for path in source_paths {
+        checked_local_path(path)?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid file name")?
+            .to_owned();
+        ensure!(valid_name(&name), "invalid clipboard file name");
+        let sym = fs::symlink_metadata(path)?;
+        ensure!(
+            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "reparse path is not an ordinary file path"
+        );
+        if sym.is_dir() {
+            collect_virtual_directory(path, &name, 1, &mut entries, &mut paths, &mut seen_case)?;
+        } else if sym.is_file() {
+            ensure!(
+                entries.len() < MAX_VIRTUAL_FILES,
+                "clipboard virtual file count exceeds limit"
+            );
+            let size = sym.len();
+            ensure!(
+                size <= MAX_VIRTUAL_FILE_BYTES,
+                "virtual file size exceeds limit"
+            );
+            ensure!(
+                seen_case.insert(name.to_uppercase()),
+                "duplicate virtual file name"
+            );
+            entries.push(VirtualFileEntry {
+                rel_path: name,
+                is_dir: false,
+                size,
+                modified_filetime: sym.last_write_time(),
+                attributes: (sym.file_attributes() & SAFE_VIRTUAL_ATTRS)
+                    & !FILE_ATTRIBUTE_DIRECTORY.0,
+            });
+            paths.push(Some(path.clone()));
+        } else {
+            bail!("ordinary file or directory required");
+        }
+    }
+
+    Ok((entries, paths))
+}
+
+/// Opens a previously offered local file on demand for streaming from `offset`,
+/// re-verifying local disk ownership and rejecting reparse points.
+pub(crate) fn open_verified_virtual_file(path: &Path, offset: u64) -> Result<(File, u64)> {
+    checked_local_path(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_SEQUENTIAL_SCAN.0)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        "ordinary file required"
+    );
+    check_handle(&file, path)?;
+    let size = metadata.len();
+    ensure!(
+        size <= MAX_VIRTUAL_FILE_BYTES && offset <= size,
+        "virtual file offset out of range"
+    );
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    Ok((file, size - offset))
 }

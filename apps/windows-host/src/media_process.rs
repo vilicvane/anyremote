@@ -1129,6 +1129,7 @@ pub(crate) mod tests {
                 surfaces: Vec::new(),
                 drag_visual: None,
                 allow_translation: false,
+                preserve_alpha: false,
             },
         }
     }

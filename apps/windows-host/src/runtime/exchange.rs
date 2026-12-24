@@ -86,7 +86,23 @@ impl Runtime {
         let screen_y = snapshot.client.top.checked_add(cy)?;
         Some((target.hwnd().0 as isize, [screen_x, screen_y]))
     }
+    pub(super) fn sync_clipboard_sync_authority(&self) {
+        let allowed = self.clipboard_exchange.enabled
+            && !self.diagnostics
+            && self.authority.allowed()
+            && self.input_desktop.current().state
+                == anyremote_session::InputDesktopState::DefaultActive;
+        self.clipboard_sync_allowed.send_if_modified(|current| {
+            if *current != allowed {
+                *current = allowed;
+                true
+            } else {
+                false
+            }
+        });
+    }
     pub(super) fn reconcile_exchange(&mut self) {
+        self.sync_clipboard_sync_authority();
         if self
             .clipboard_exchange
             .active

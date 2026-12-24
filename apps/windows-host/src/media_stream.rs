@@ -220,6 +220,7 @@ pub(crate) struct MediaStream {
     delivery: MediaDelivery<Scene>,
     diagnostics: bool,
     allow_translation: bool,
+    preserve_alpha: bool,
     device: Arc<Device>,
     compositor: Compositor,
     drag_visual: Option<drag_visual::DragVisual>,
@@ -235,6 +236,13 @@ impl Drop for MediaStream {
         self.trace("capture_drop_end");
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) struct MediaStreamOptions {
+    pub diagnostics: bool,
+    pub allow_translation: bool,
+    pub preserve_alpha: bool,
+}
+
 impl MediaStream {
     pub fn new(
         identity: Attachment,
@@ -243,8 +251,7 @@ impl MediaStream {
         members: &[Member],
         device: Arc<Device>,
         wake: (u32, u32),
-        diagnostics: bool,
-        allow_translation: bool,
+        options: MediaStreamOptions,
     ) -> Result<Self> {
         let mut stream = Self {
             identity: identity.clone(),
@@ -253,8 +260,9 @@ impl MediaStream {
             surfaces: HashMap::new(),
             order: Vec::new(),
             delivery: MediaDelivery::new(identity.id)?,
-            diagnostics,
-            allow_translation,
+            diagnostics: options.diagnostics,
+            allow_translation: options.allow_translation,
+            preserve_alpha: options.preserve_alpha,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
             device,
@@ -454,6 +462,7 @@ impl MediaStream {
                 mapping,
                 captured,
             },
+            self.preserve_alpha,
         )
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {

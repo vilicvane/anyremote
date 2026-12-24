@@ -41,11 +41,12 @@ fn bitrate_for_size(size: [u32; 2]) -> (u32, u32) {
     (mean, peak)
 }
 
-fn options_for_size(base: &EncoderOptions, size: [u32; 2]) -> EncoderOptions {
+fn options_for_size(base: &EncoderOptions, size: [u32; 2], alpha: AlphaMode) -> EncoderOptions {
     let (bitrate, peak) = bitrate_for_size(size);
     EncoderOptions {
         bitrate,
         peak_bitrate: Some(peak),
+        alpha,
         ..base.clone()
     }
 }
@@ -55,6 +56,7 @@ pub(crate) struct Job {
     pub image: Image,
     pub captured: i64,
     pub keyframe: bool,
+    pub preserve_alpha: bool,
     pub cancellation: Cancellation,
 }
 
@@ -97,7 +99,7 @@ impl EncoderWorker {
                 }
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
                 let _apartment = native::Apartment::new()?;
-                let mut current: Option<(u64, Encoder, i64)> = None;
+                let mut current: Option<(u64, Encoder, i64, AlphaMode)> = None;
                 let mut options = EncoderOptions {
                     backend: if software {
                         EncoderBackend::Software
@@ -128,10 +130,15 @@ impl EncoderWorker {
                                 "attachment retired before encode"
                             );
                             let size = job.image.size();
-                            let sized_options = options_for_size(&options, size);
+                            let desired_alpha = if job.preserve_alpha {
+                                AlphaMode::Preserve
+                            } else {
+                                AlphaMode::Opaque
+                            };
+                            let sized_options = options_for_size(&options, size, desired_alpha);
                             if current
                                 .as_ref()
-                                .is_none_or(|(id, _, _)| *id != job.attachment)
+                                .is_none_or(|(id, _, _, _)| *id != job.attachment)
                             {
                                 let desc = StreamDescription {
                                     stream_id: job.attachment,
@@ -149,31 +156,34 @@ impl EncoderWorker {
                                             "hardware H.264 encoder unavailable ({hw_err}); falling back to software encoder"
                                         );
                                         options.backend = EncoderBackend::Software;
-                                        let fallback = options_for_size(&options, size);
+                                        let fallback =
+                                            options_for_size(&options, size, desired_alpha);
                                         Encoder::new(device.clone(), desc, fallback)?
                                     }
                                     Err(err) => return Err(err.into()),
                                 };
                                 crate::diagnostic!(
-                                    "H.264 encoder initialized: attachment={} backend={} size={}x{} bitrate={}..={}bps",
+                                    "H.264 encoder initialized: attachment={} backend={} size={}x{} alpha={:?} bitrate={}..={}bps",
                                     job.attachment,
                                     next.backend_name(),
                                     size[0],
                                     size[1],
+                                    desired_alpha,
                                     sized_options.bitrate,
                                     sized_options.peak_bitrate.unwrap_or(sized_options.bitrate),
                                 );
-                                current = Some((job.attachment, next, 0));
+                                current = Some((job.attachment, next, 0, desired_alpha));
                             }
-                            let (_, encoder, last_time) =
+                            let (_, encoder, last_time, current_alpha) =
                                 current.as_mut().expect("encoder initialized");
-                            if encoder.description().size != size {
+                            if encoder.description().size != size || *current_alpha != desired_alpha
+                            {
                                 let generation = encoder
                                     .description()
                                     .generation
                                     .checked_add(1)
                                     .context("video generation exhausted")?;
-                                let reconfigured = options_for_size(&options, size);
+                                let reconfigured = options_for_size(&options, size, desired_alpha);
                                 encoder.reconfigure(
                                     StreamDescription {
                                         stream_id: job.attachment,
@@ -182,6 +192,7 @@ impl EncoderWorker {
                                     },
                                     reconfigured,
                                 )?;
+                                *current_alpha = desired_alpha;
                             }
                             if job.keyframe {
                                 encoder.request_keyframe();
@@ -362,7 +373,7 @@ mod tests {
             (REFERENCE_MEAN_BITRATE as u32, REFERENCE_PEAK_BITRATE as u32)
         );
         let (surface_mean, surface_peak) = bitrate_for_size([2880, 1824]);
-        assert!(surface_mean >= 36_000_000 && surface_mean <= MAX_MEAN_BITRATE);
+        assert!((36_000_000..=MAX_MEAN_BITRATE).contains(&surface_mean));
         assert!(surface_peak >= surface_mean && surface_peak <= MAX_PEAK_BITRATE);
         assert_eq!(
             bitrate_for_size([3840, 2160]),

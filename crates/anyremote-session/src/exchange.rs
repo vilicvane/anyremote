@@ -61,10 +61,20 @@ impl Stream {
         stream.send.set_priority(-10)?;
         Ok(stream)
     }
-    pub async fn request(&mut self) -> Result<Request> {
-        let mut magic = [0; 4];
-        self.recv.read_exact(&mut magic).await?;
-        ensure!(&magic == MAGIC, "unrecognized exchange stream");
+    pub(crate) fn from_accepted_after_magic(
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    ) -> Result<Self> {
+        let stream = Self {
+            send,
+            recv,
+            complete: false,
+        };
+        stream.send.set_priority(-10)?;
+        Ok(stream)
+    }
+
+    pub async fn read_request_body(&mut self) -> Result<Request> {
         let request: Request = crate::read_message(&mut self.recv).await?;
         ensure!(
             request.attachment != 0 && request.operation != 0,
@@ -79,6 +89,13 @@ impl Stream {
             );
         }
         Ok(request)
+    }
+
+    pub async fn request(&mut self) -> Result<Request> {
+        let mut magic = [0; 4];
+        self.recv.read_exact(&mut magic).await?;
+        ensure!(&magic == MAGIC, "unrecognized exchange stream");
+        self.read_request_body().await
     }
     pub async fn end(&mut self) -> Result<()> {
         ensure!(

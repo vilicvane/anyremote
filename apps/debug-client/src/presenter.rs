@@ -8,6 +8,10 @@ use windows::{
         Foundation::HWND,
         Graphics::{
             Direct3D11::{D3D11_BOX, ID3D11Texture2D},
+            DirectComposition::{
+                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+                IDCompositionVisual,
+            },
             Dxgi::{Common::*, *},
         },
     },
@@ -26,32 +30,55 @@ impl Presenters {
         viewer.sync_remote_driven_frame(header, root);
         let popup = viewer.popup_window(header, root)?;
         if let Some((hwnd, layout)) = &popup {
-            Presenter::draw(&mut self.popup, *hwnd, image, layout.crop)?;
+            Presenter::draw(&mut self.popup, *hwnd, image, layout.crop, false)?;
         }
-        Presenter::draw(&mut self.root, viewer.surface_hwnd(), image, root)?;
+        let alpha_composed = viewer.is_transient_popup();
+        let root_hwnd = if alpha_composed {
+            viewer.hwnd()
+        } else {
+            viewer.surface_hwnd()
+        };
+        Presenter::draw(&mut self.root, root_hwnd, image, root, alpha_composed)?;
         viewer.set_picture(header, root, popup.map(|(_, layout)| layout))
     }
+}
+
+struct CompositionTarget {
+    device: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
 }
 
 /// A view of one decoded BGRA image on its original device.
 struct Presenter {
     device: Arc<Device>,
     swap: IDXGISwapChain1,
+    composition: Option<CompositionTarget>,
     size: [u32; 2],
 }
 
 impl Presenter {
-    fn draw(slot: &mut Option<Self>, hwnd: HWND, image: &Image, crop: Crop) -> Result<()> {
+    fn draw(
+        slot: &mut Option<Self>,
+        hwnd: HWND,
+        image: &Image,
+        crop: Crop,
+        alpha_composed: bool,
+    ) -> Result<()> {
         let output = match slot {
-            Some(existing) => existing,
-            None => slot.insert(Self::new(image.device().clone(), hwnd, crop.size)?),
+            Some(existing) if existing.composition.is_some() == alpha_composed => existing,
+            _ => slot.insert(if alpha_composed {
+                Self::new_composition(image.device().clone(), hwnd, crop.size)?
+            } else {
+                Self::new_hwnd(image.device().clone(), hwnd, crop.size)?
+            }),
         };
         output.present(image, crop)
     }
 
-    fn new(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
+    fn new_hwnd(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
         let dxgi: IDXGIDevice = device.raw().cast()?;
-        // SAFETY: the device and live demo HWND outlive this swapchain.
+        // SAFETY: the device and live viewer HWND outlive this swapchain.
         let swap = unsafe {
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let swap = factory.CreateSwapChainForHwnd(
@@ -78,7 +105,63 @@ impl Presenter {
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             swap
         };
-        Ok(Self { device, swap, size })
+        Ok(Self {
+            device,
+            swap,
+            composition: None,
+            size,
+        })
+    }
+
+    /// Presents premultiplied BGRA8 frames with per-pixel alpha transparency
+    /// directly through DirectComposition onto a `WS_EX_NOREDIRECTIONBITMAP`
+    /// transient popup HWND so layered menus keep their own rounded corners and
+    /// smooth drop shadows without a solid black bounding box.
+    fn new_composition(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
+        let dxgi: IDXGIDevice = device.raw().cast()?;
+        // SAFETY: device and live popup HWND outlive the composition target and swapchain.
+        let (swap, composition) = unsafe {
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let swap = factory.CreateSwapChainForComposition(
+                device.raw(),
+                &DXGI_SWAP_CHAIN_DESC1 {
+                    Width: size[0],
+                    Height: size[1],
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+            (
+                swap,
+                CompositionTarget {
+                    device: dcomp,
+                    _target: target,
+                    _visual: visual,
+                },
+            )
+        };
+        Ok(Self {
+            device,
+            swap,
+            composition: Some(composition),
+            size,
+        })
     }
 
     fn present(&mut self, image: &Image, crop: Crop) -> Result<()> {
@@ -88,7 +171,8 @@ impl Presenter {
         );
         // SAFETY: no buffer reference escapes this method; resize occurs before GetBuffer.
         unsafe {
-            if self.size != crop.size {
+            let resized = self.size != crop.size;
+            if resized {
                 self.swap.ResizeBuffers(
                     0,
                     crop.size[0],
@@ -124,7 +208,71 @@ impl Presenter {
                 )
             });
             self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            if resized && let Some(comp) = &self.composition {
+                comp.device.Commit()?;
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_windows_graphics::DevicePolicy;
+
+    #[test]
+    fn direct_composition_presenter_handles_premultiplied_alpha_and_resize() {
+        let (viewer, configured) = Viewer::for_mapping_with_popup(None, Some(99), true).unwrap();
+        assert!(!configured);
+        assert!(viewer.is_transient_popup());
+
+        let device = Device::new(DevicePolicy::Hardware)
+            .or_else(|_| Device::new(DevicePolicy::Warp))
+            .unwrap();
+        let mut pixels = vec![0u8; 64 * 48 * 4];
+        for y in 8..40 {
+            for x in 8..56 {
+                let idx = (y * 64 + x) * 4;
+                pixels[idx..idx + 4].copy_from_slice(&[200, 100, 50, 200]);
+            }
+        }
+        let img1 = device
+            .upload(PixelFormat::Bgra8, [64, 48], &pixels, 64 * 4)
+            .unwrap();
+        let mut slot = None;
+        Presenter::draw(
+            &mut slot,
+            viewer.hwnd(),
+            &img1,
+            Crop {
+                origin: [0, 0],
+                size: [64, 48],
+            },
+            true,
+        )
+        .unwrap();
+        assert!(slot.as_ref().unwrap().composition.is_some());
+
+        let img2 = device
+            .upload(
+                PixelFormat::Bgra8,
+                [80, 60],
+                &vec![0u8; 80 * 60 * 4],
+                80 * 4,
+            )
+            .unwrap();
+        Presenter::draw(
+            &mut slot,
+            viewer.hwnd(),
+            &img2,
+            Crop {
+                origin: [0, 0],
+                size: [80, 60],
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(slot.as_ref().unwrap().size, [80, 60]);
     }
 }

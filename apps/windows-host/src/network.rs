@@ -79,10 +79,22 @@ pub(crate) async fn serve(
     };
     tokio::pin!(quit);
     let mut clients = JoinSet::new();
+    let mut session_power_guard: Option<crate::power::ActiveSessionPowerGuard> = None;
     // Accept includes TLS and channel negotiation. Keep that future alive when an
     // unrelated client finishes; dropping it would close the pending connection.
     let mut accepting = Box::pin(server.accept());
     loop {
+        if !clients.is_empty() && session_power_guard.is_none() {
+            match crate::power::ActiveSessionPowerGuard::acquire("AnyRemote active client session")
+            {
+                Ok(guard) => session_power_guard = Some(guard),
+                Err(error) => {
+                    crate::diagnostic!("active session power request unavailable: {error:#}");
+                }
+            }
+        } else if clients.is_empty() && session_power_guard.is_some() {
+            session_power_guard = None;
+        }
         tokio::select! {
             _=bridge.stopped()=>break,
             _=tokio::signal::ctrl_c()=>break,
@@ -118,6 +130,7 @@ pub(crate) async fn serve(
             },
         }
     }
+    drop(session_power_guard);
     clients.abort_all();
     while clients.join_next().await.is_some() {}
     if let Some(tracker) = &status_tracker {
@@ -204,6 +217,32 @@ async fn client(
         id,
         tracker: status_tracker,
         connections: live_connections,
+    };
+    let clipboard_sync = if bridge.clipboard_sync_enabled {
+        match anyremote_windows_exchange::ClipboardSyncSession::start_host(
+            connection.clone(),
+            *bridge.clipboard_sync_allowed.borrow(),
+            "--clipboard-sync-worker",
+        ) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                crate::diagnostic!("clipboard sync unavailable on host: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut clipboard_sync_rx = bridge.clipboard_sync_allowed.clone();
+    let clipboard_sync_for_auth = clipboard_sync.clone();
+    let clipboard_sync_auth_watcher = async move {
+        let Some(sync) = clipboard_sync_for_auth else {
+            return std::future::pending::<Result<()>>().await;
+        };
+        while clipboard_sync_rx.changed().await.is_ok() {
+            sync.set_allowed(*clipboard_sync_rx.borrow_and_update());
+        }
+        Ok::<(), anyhow::Error>(())
     };
     let control_send = link.control.send;
     let mut control_receive = link.control.recv;
@@ -305,111 +344,134 @@ async fn client(
         }
         Ok::<(), anyhow::Error>(())
     };
-    let exchanges = async {
-        use anyremote_session::exchange::{Status, Stream};
-        loop {
-            let mut stream = Stream::accept(&connection).await?;
-            let request = match tokio::time::timeout(Duration::from_secs(5), stream.request()).await
-            {
-                Ok(Ok(request)) => request,
-                Ok(Err(error)) => {
-                    crate::diagnostic!("clipboard exchange request failed: {error:#}");
-                    continue;
-                }
-                Err(_) => {
-                    crate::diagnostic!("clipboard exchange request timed out");
-                    continue;
-                }
-            };
-            let (reply, result) = oneshot::channel();
-            bridge
-                .send(Message::BeginExchange {
-                    connection: id,
-                    request,
-                    reply,
-                })
-                .await?;
-            let Some(permit) = result.await? else {
-                if write_message(&mut stream.send, &Status::Refused)
-                    .await
-                    .is_ok()
-                    && stream.send.finish().is_ok()
-                {
-                    stream.complete();
-                }
-                continue;
-            };
-            let verify = async || -> Result<()> {
+    let clipboard_sync_for_streams = clipboard_sync.clone();
+    let exchanges =
+        async {
+            use anyremote_session::{clipboard_sync::ClientStream, exchange::Status};
+            let mut sync_tasks = JoinSet::new();
+            loop {
+                let accepted = tokio::select! {
+                    Some(_) = sync_tasks.join_next(), if !sync_tasks.is_empty() => continue,
+                    accepted = ClientStream::accept(&connection) => accepted?,
+                };
+                let mut stream = match accepted {
+                    ClientStream::Exchange(stream) => stream,
+                    ClientStream::ClipboardSync(sync_stream) => {
+                        if let Some(sync) = clipboard_sync_for_streams.clone()
+                            && sync_tasks.len() < 16
+                        {
+                            sync_tasks.spawn(async move {
+                                if let Err(error) = sync.handle_incoming_stream(sync_stream).await {
+                                    crate::diagnostic!("clipboard sync stream ended: {error:#}");
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                };
+                let request =
+                    match tokio::time::timeout(Duration::from_secs(5), stream.read_request_body())
+                        .await
+                    {
+                        Ok(Ok(request)) => request,
+                        Ok(Err(error)) => {
+                            crate::diagnostic!("clipboard exchange request failed: {error:#}");
+                            continue;
+                        }
+                        Err(_) => {
+                            crate::diagnostic!("clipboard exchange request timed out");
+                            continue;
+                        }
+                    };
                 let (reply, result) = oneshot::channel();
                 bridge
-                    .send(Message::CheckExchange {
+                    .send(Message::BeginExchange {
                         connection: id,
                         request,
                         reply,
                     })
                     .await?;
-                anyhow::ensure!(
-                    result.await?,
-                    "attachment no longer permits clipboard exchange"
-                );
-                Ok(())
-            };
-            let on_files_published = async |paths: Vec<PathBuf>| {
-                if request.drop_client_point.is_none() {
-                    return;
+                let Some(permit) = result.await? else {
+                    if write_message(&mut stream.send, &Status::Refused)
+                        .await
+                        .is_ok()
+                        && stream.send.finish().is_ok()
+                    {
+                        stream.complete();
+                    }
+                    continue;
+                };
+                let verify = async || -> Result<()> {
+                    let (reply, result) = oneshot::channel();
+                    bridge
+                        .send(Message::CheckExchange {
+                            connection: id,
+                            request,
+                            reply,
+                        })
+                        .await?;
+                    anyhow::ensure!(
+                        result.await?,
+                        "attachment no longer permits clipboard exchange"
+                    );
+                    Ok(())
+                };
+                let on_files_published = async |paths: Vec<PathBuf>| {
+                    if request.drop_client_point.is_none() {
+                        return;
+                    }
+                    let (reply, resolved) = oneshot::channel();
+                    if bridge
+                        .send(Message::ResolveDropTarget {
+                            connection: id,
+                            request,
+                            reply,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(Some((hwnd_raw, screen_point))) = resolved.await else {
+                        return;
+                    };
+                    let delivery = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::task::spawn_blocking(move || {
+                            crate::direct_drop::deliver_to_shell_window(
+                                windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                                screen_point,
+                                &paths,
+                            )
+                        }),
+                    )
+                    .await;
+                    if let Ok(Ok(Err(error))) = delivery {
+                        crate::diagnostic!("direct file drop fallback to clipboard: {error:#}");
+                    }
+                };
+                if let Err(error) = anyremote_windows_exchange::server_with_drop(
+                    stream,
+                    request.direction,
+                    permit.native,
+                    permit.scope,
+                    verify,
+                    on_files_published,
+                )
+                .await
+                {
+                    crate::diagnostic!("clipboard exchange failed: {error:#}");
                 }
-                let (reply, resolved) = oneshot::channel();
-                if bridge
-                    .send(Message::ResolveDropTarget {
+                bridge
+                    .send(Message::EndExchange {
                         connection: id,
                         request,
-                        reply,
                     })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let Ok(Some((hwnd_raw, screen_point))) = resolved.await else {
-                    return;
-                };
-                let delivery = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tokio::task::spawn_blocking(move || {
-                        crate::direct_drop::deliver_to_shell_window(
-                            windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
-                            screen_point,
-                            &paths,
-                        )
-                    }),
-                )
-                .await;
-                if let Ok(Ok(Err(error))) = delivery {
-                    crate::diagnostic!("direct file drop fallback to clipboard: {error:#}");
-                }
-            };
-            if let Err(error) = anyremote_windows_exchange::server_with_drop(
-                stream,
-                request.direction,
-                permit.native,
-                permit.scope,
-                verify,
-                on_files_published,
-            )
-            .await
-            {
-                crate::diagnostic!("clipboard exchange failed: {error:#}");
+                    .await?;
             }
-            bridge
-                .send(Message::EndExchange {
-                    connection: id,
-                    request,
-                })
-                .await?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
     let microphone_reader = async {
         loop {
             let mut stream = connection.accept_uni().await?;
@@ -444,14 +506,19 @@ async fn client(
         result=microphone_reader=>result,
         result=send_audio(audio_sender, audio_receiver)=>result,
         result=exchanges=>result,
+        result=clipboard_sync_auth_watcher=>result,
         result=control_reader=>result,
         result=input_reader=>result,
         result=control_writer=>result,
         result=input_writer=>result,
         result=video_writer=>result,
         result=feedback_writer=>result,
-        _=connection.closed()=>Ok(()),
+        reason=connection.closed()=>{
+            crate::diagnostic!("client connection={id} closed: {reason}");
+            Ok(())
+        },
     };
+    drop(clipboard_sync);
     let _ = cancellation.cancel();
     connection.close(0_u32.into(), b"session closed");
     bridge.send(Message::Disconnect { connection: id }).await?;

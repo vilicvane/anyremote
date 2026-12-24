@@ -244,14 +244,22 @@ async fn connected(
     let passkey_grant: Arc<std::sync::Mutex<Option<crate::passkey::NativeGrant>>> =
         Arc::new(std::sync::Mutex::new(None));
     let uac_authorized = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clipboard_sync: Arc<
+        std::sync::Mutex<Option<anyremote_windows_exchange::ClipboardSyncSession>>,
+    > = Arc::new(std::sync::Mutex::new(None));
     let control_passkey_grant = Arc::clone(&passkey_grant);
     let stream_passkey_grant = Arc::clone(&passkey_grant);
     let control_uac_authorized = Arc::clone(&uac_authorized);
     let stream_uac_authorized = Arc::clone(&uac_authorized);
+    let control_clipboard_sync = Arc::clone(&clipboard_sync);
+    let stream_clipboard_sync = Arc::clone(&clipboard_sync);
+    let control_sync_connection = connection.clone();
     let next_passkey_op = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let mut readers = JoinSet::<Result<()>>::new();
     let control_events = events.clone();
     readers.spawn(async move {
+        let mut session_allowed = true;
+        let mut default_desktop = true;
         loop {
             let event = read_message::<_, ServerEvent>(&mut link.control.recv).await?;
             event.validate()?;
@@ -259,10 +267,13 @@ async fn connected(
                 ServerEvent::Welcome {
                     session_id,
                     connection_id,
+                    clipboard_sync: sync_supported,
                     ..
                 } => {
                     received_epoch.store(*connection_id, std::sync::atomic::Ordering::Release);
                     control_uac_authorized.store(true, std::sync::atomic::Ordering::Release);
+                    session_allowed = true;
+                    default_desktop = true;
                     let grant = crate::passkey::NativeGrant::new(
                         *session_id,
                         *connection_id,
@@ -275,17 +286,46 @@ async fn connected(
                     *control_passkey_grant
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = grant;
+                    if *sync_supported
+                        && let Ok(session) =
+                            anyremote_windows_exchange::ClipboardSyncSession::start_client(
+                                control_sync_connection.clone(),
+                                true,
+                            )
+                    {
+                        *control_clipboard_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(session);
+                    }
                 }
                 ServerEvent::WindowsSessionChanged { status }
                 | ServerEvent::WindowsSessionStatus { status, .. } => {
                     let allowed =
                         status.state == anyremote_session::WindowsSessionState::RemoteAllowed;
+                    session_allowed = allowed;
                     control_uac_authorized.store(allowed, std::sync::atomic::Ordering::Release);
+                    if let Some(sync) = control_clipboard_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        sync.set_allowed(session_allowed && default_desktop);
+                    }
                     if !allowed {
                         control_passkey_grant
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .take();
+                    }
+                }
+                ServerEvent::InputDesktopChanged { state, .. } => {
+                    default_desktop = *state == anyremote_session::InputDesktopState::DefaultActive;
+                    if let Some(sync) = control_clipboard_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        sync.set_allowed(session_allowed && default_desktop);
                     }
                 }
                 _ => {}
@@ -298,11 +338,13 @@ async fn connected(
     let server_stream_connection = connection.clone();
     let passkey_acceptor = tokio::spawn(async move {
         let mut channels = JoinSet::new();
+        let mut sync_channels = JoinSet::new();
         let mut uac_active = false;
         let (uac_done_tx, mut uac_done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         loop {
             tokio::select! {
                 Some(_) = channels.join_next(), if !channels.is_empty() => {}
+                Some(_) = sync_channels.join_next(), if !sync_channels.is_empty() => {}
                 Some(()) = uac_done_rx.recv() => {
                     uac_active = false;
                 }
@@ -325,6 +367,17 @@ async fn connected(
                                 channels.spawn(async move {
                                     let _ = crate::uac_view::handle_uac_stream(stream, auth).await;
                                     let _ = done.send(());
+                                });
+                            }
+                        }
+                        Ok(anyremote_session::uac::ServerStream::ClipboardSync(stream)) => {
+                            let sync = stream_clipboard_sync
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(sync) = sync && sync_channels.len() < 16 {
+                                sync_channels.spawn(async move {
+                                    let _ = sync.handle_incoming_stream(stream).await;
                                 });
                             }
                         }
@@ -416,6 +469,10 @@ async fn connected(
             }
         }
     };
+    clipboard_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     passkey_grant
         .lock()
         .unwrap_or_else(|e| e.into_inner())

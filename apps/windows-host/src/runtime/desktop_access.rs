@@ -45,6 +45,7 @@ impl Runtime {
         });
         self.assets.cancel(None, None);
         self.clipboard_exchange.cancel();
+        self.sync_clipboard_sync_authority();
         self.cancel_audio_all();
         self.cancel_microphone_all();
         self.clear_asset_changes();

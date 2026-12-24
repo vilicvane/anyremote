@@ -74,6 +74,8 @@ mod network;
 #[cfg(windows)]
 mod passkey_bridge;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod remote_display;
 #[cfg(windows)]
 mod runtime;
@@ -156,6 +158,13 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             "clipboard worker accepts no arguments"
         );
         return anyremote_windows_exchange::run_clipboard_worker();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--clipboard-sync-worker") {
+        ensure!(
+            std::env::args().len() == 2,
+            "clipboard sync worker accepts no arguments"
+        );
+        return anyremote_windows_exchange::run_clipboard_sync_worker();
     }
     if std::env::args().nth(1).as_deref() == Some("--app-fixture") {
         ensure!(

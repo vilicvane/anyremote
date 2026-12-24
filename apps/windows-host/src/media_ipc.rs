@@ -115,6 +115,8 @@ pub(crate) enum SceneSource {
         drag_visual: Option<DragVisualSpec>,
         #[serde(default)]
         allow_translation: bool,
+        #[serde(default)]
+        preserve_alpha: bool,
     },
     Monitor {
         spec: MonitorSpec,

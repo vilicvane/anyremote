@@ -138,13 +138,25 @@ fn failed_or_abandoned_reservations_return_capacity_and_closed_lanes_fail() {
             .try_send(Outbound::Control(opened(id as u64)))
             .unwrap();
     }
-    assert!(sender.try_send(Outbound::Control(opened(1))).is_err());
+    assert_eq!(
+        sender.try_send(Outbound::Control(opened(1))),
+        Err(ReserveError::Full("catalog"))
+    );
     drop(control);
-    assert!(sender.try_send(Outbound::Control(opened(1))).is_err());
-    assert!(sender.try_send(Outbound::Control(image())).is_err());
+    assert_eq!(
+        sender.try_send(Outbound::Control(opened(1))),
+        Err(ReserveError::Closed("catalog"))
+    );
+    assert_eq!(
+        sender.try_send(Outbound::Control(image())),
+        Err(ReserveError::Closed("ordinary"))
+    );
     sender.try_send(Outbound::Input(input_reply())).unwrap();
     drop(input);
-    assert!(sender.try_send(Outbound::Input(input_reply())).is_err());
+    assert_eq!(
+        sender.try_send(Outbound::Input(input_reply())),
+        Err(ReserveError::Closed("input"))
+    );
 }
 
 #[test]
