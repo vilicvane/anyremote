@@ -16,8 +16,8 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,12 +152,45 @@ impl ProfileStore {
     fn write(&self, profiles: Vec<Profile>) -> Result<(), String> {
         fn persist(dir: &Path, profiles: Vec<Profile>) -> io::Result<()> {
             fs::create_dir_all(dir)?;
-            let mut temp = NamedTempFile::new_in(dir)?;
-            serde_json::to_writer_pretty(temp.as_file_mut(), &SavedProfiles { profiles })?;
-            temp.write_all(b"\n")?;
-            temp.as_file().sync_all()?;
-            temp.persist(dir.join("profiles.json"))?;
-            Ok(())
+            let target = dir.join("profiles.json");
+            let temp = dir.join(format!(".profiles-{}.tmp", Uuid::new_v4()));
+            let written = (|| -> io::Result<()> {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)?;
+                serde_json::to_writer_pretty(&mut file, &SavedProfiles { profiles })?;
+                file.write_all(b"\n")?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(error) = written {
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+            let mut last_error = None;
+            for attempt in 0..16u32 {
+                match fs::rename(&temp, &target) {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(error.raw_os_error(), Some(5 | 32)) =>
+                    {
+                        last_error = Some(error);
+                        if attempt < 15 {
+                            std::thread::sleep(Duration::from_millis(
+                                10 + u64::from(attempt).min(4) * 5,
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&temp);
+                        return Err(error);
+                    }
+                }
+            }
+            let _ = fs::remove_file(&temp);
+            Err(last_error.unwrap_or_else(|| io::Error::other("rename failed")))
         }
         persist(&self.config_dir, profiles).map_err(|error| format!("无法保存连接配置：{error}"))
     }

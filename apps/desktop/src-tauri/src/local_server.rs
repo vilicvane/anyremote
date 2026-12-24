@@ -19,11 +19,13 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tempfile::NamedTempFile;
 use windows::{
     Win32::{
         Foundation::{
@@ -394,19 +396,67 @@ fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     out
 }
 
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_transient_replace_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+fn rename_with_retry<F>(mut rename: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut last_error = None;
+    for attempt in 0..16u32 {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(error) if is_transient_replace_error(&error) => {
+                last_error = Some(error);
+                if attempt < 15 {
+                    std::thread::sleep(Duration::from_millis(10 + u64::from(attempt).min(4) * 5));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path.parent().ok_or("无效的配置文件路径。")?;
     fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(|e| format!("无法写入临时文件：{e}"))?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), value)
-        .map_err(|e| format!("序列化配置失败：{e}"))?;
-    temp.write_all(b"\n")
-        .map_err(|e| format!("写入配置失败：{e}"))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|e| format!("同步配置失败：{e}"))?;
-    temp.persist(path)
-        .map_err(|e| format!("保存配置失败：{e}"))?;
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{}-{}-{}-{seq}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("json"),
+        std::process::id(),
+        unix_now_ms()
+    ));
+    let written = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("无法写入临时文件：{e}"))?;
+        serde_json::to_writer_pretty(&mut file, value)
+            .map_err(|e| format!("序列化配置失败：{e}"))?;
+        file.write_all(b"\n")
+            .map_err(|e| format!("写入配置失败：{e}"))?;
+        file.sync_all().map_err(|e| format!("同步配置失败：{e}"))?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    // Close the temp file before renaming and retry across transient Windows
+    // ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32) collisions with
+    // DirectoryWatch readers in AnyRemoteServer.
+    if let Err(error) = rename_with_retry(|| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("保存配置失败：{error}"));
+    }
     Ok(())
 }
 
@@ -2152,5 +2202,28 @@ mod tests {
         assert!(verify_exclusive_credential_blocking(Some("u"), Some("d"), "").is_err());
         let long = "a".repeat(255);
         assert!(verify_exclusive_credential_blocking(Some("u"), Some("d"), &long).is_err());
+    }
+
+    #[test]
+    fn write_json_atomic_retries_transient_access_denied_and_overwrites_cleanly() {
+        let mut attempts = 0u32;
+        rename_with_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(5))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("transient ERROR_ACCESS_DENIED should retry and succeed");
+        assert_eq!(attempts, 3);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("server-config.json");
+        write_json_atomic(&path, &serde_json::json!({ "v": 1 })).expect("first write");
+        write_json_atomic(&path, &serde_json::json!({ "v": 2 })).expect("overwrite");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+        assert_eq!(parsed["v"], 2);
     }
 }
