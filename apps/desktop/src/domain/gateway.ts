@@ -13,6 +13,8 @@ import type {
   RemoteSearchResults,
   ServerConfigDraft,
   SetupServiceDraft,
+  VerifiedCredentialView,
+  VerifyCredentialDraft,
 } from './model';
 
 export interface RemoteProfiles {
@@ -40,6 +42,9 @@ export interface LocalServerGateway {
   controlSession(
     action: LocalServerSessionAction,
   ): Promise<LocalServerSnapshot>;
+  verifyCredential?(
+    draft: VerifyCredentialDraft,
+  ): Promise<VerifiedCredentialView>;
   setupService(draft: SetupServiceDraft): Promise<LocalServerSnapshot>;
   subscribeOpen?(listener: () => void): Promise<() => void>;
   subscribeChanged?(listener: () => void): Promise<() => void>;

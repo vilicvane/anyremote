@@ -503,7 +503,7 @@ export function ServerPanel({
                           id={`${id}-exc-domain`}
                           value={exclusiveDomain}
                           onChange={(e) => setExclusiveDomain(e.target.value)}
-                          placeholder="."
+                          placeholder="当前主机名或域名"
                           autoComplete="off"
                         />
                       </div>
@@ -517,12 +517,57 @@ export function ServerPanel({
                           placeholder={
                             snapshot.exclusiveReadiness.credentialConfigured
                               ? '已配置（留空则保持现有凭据）'
-                              : '输入该 Windows 账户登录密码'
+                              : '输入该 Windows 账户登录密码（非 PIN）'
                           }
                           autoComplete="current-password"
                         />
                       </div>
                       <div className="server-service-actions">
+                        {localServer.verifyCredential && (
+                          <button
+                            type="button"
+                            className="launcher-footer-button"
+                            disabled={working}
+                            onClick={() => {
+                              if (!password) {
+                                setError('请输入要验证的 Windows 登录密码。');
+                                return;
+                              }
+                              const verify = localServer.verifyCredential;
+                              if (!verify || busyRef.current) return;
+                              busyRef.current = true;
+                              setWorking(true);
+                              setError('');
+                              setNotice('');
+                              void (async () => {
+                                try {
+                                  const verified = await verify({
+                                    password,
+                                    exclusiveUser:
+                                      exclusiveUser.trim() || undefined,
+                                    exclusiveDomain:
+                                      exclusiveDomain.trim() || undefined,
+                                  });
+                                  if (!liveRef.current) return;
+                                  setExclusiveUser(verified.user);
+                                  setExclusiveDomain(verified.domain);
+                                  setNotice(
+                                    `凭据验证通过（${verified.domain}\\${verified.user}），可用于虚拟屏独占会话`,
+                                  );
+                                } catch (cause: unknown) {
+                                  if (liveRef.current) {
+                                    setError(errorMessage(cause));
+                                  }
+                                } finally {
+                                  busyRef.current = false;
+                                  if (liveRef.current) setWorking(false);
+                                }
+                              })();
+                            }}
+                          >
+                            验证凭据
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={

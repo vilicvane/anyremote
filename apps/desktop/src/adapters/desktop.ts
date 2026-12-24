@@ -16,6 +16,7 @@ import {
   localServerSnapshotSchema,
   remoteProfileSchema,
   remoteSearchResultsSchema,
+  verifiedCredentialSchema,
   type RemoteLaunchTarget,
   type DirectorySnapshot,
   type MediaAction,
@@ -70,6 +71,10 @@ export class DesktopGateway implements ClientGateway {
     controlSession: async (action) =>
       localServerSnapshotSchema.parse(
         await invoke('control_local_server_session', { action }),
+      ),
+    verifyCredential: async (draft) =>
+      verifiedCredentialSchema.parse(
+        await invoke('verify_local_server_credential', { draft }),
       ),
     setupService: async (draft) =>
       localServerSnapshotSchema.parse(

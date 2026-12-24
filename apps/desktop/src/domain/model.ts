@@ -154,6 +154,18 @@ export interface SetupServiceDraft {
   exclusiveDomain?: string;
   enableRds: boolean;
 }
+
+export interface VerifyCredentialDraft {
+  password: string;
+  exclusiveUser?: string;
+  exclusiveDomain?: string;
+}
+
+export const verifiedCredentialSchema = z.object({
+  user: z.string(),
+  domain: z.string(),
+});
+export type VerifiedCredentialView = z.infer<typeof verifiedCredentialSchema>;
 export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),
   value: z.number().int().min(0).max(100),

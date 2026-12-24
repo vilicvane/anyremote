@@ -36,7 +36,8 @@ use windows::{
                 CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN,
                 CryptProtectData,
             },
-            GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            GetTokenInformation, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::{
             FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
@@ -47,6 +48,10 @@ use windows::{
                 HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
                 REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
                 RegSetValueExW,
+            },
+            RemoteDesktop::{
+                WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOW, WTSQuerySessionInformationW,
+                WTSSessionInfo,
             },
             Services::{
                 CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -117,13 +122,28 @@ impl Default for ServerConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Windows 主机".to_owned());
-        let exclusive_user = std::env::var("USERNAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let exclusive_domain = std::env::var("USERDOMAIN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some(".".to_owned()));
+        let session_account = current_session_account();
+        let exclusive_user = session_account
+            .as_ref()
+            .map(|(user, _)| user.clone())
+            .or_else(|| {
+                std::env::var("USERNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let exclusive_domain = session_account
+            .as_ref()
+            .map(|(_, domain)| domain.clone())
+            .or_else(|| {
+                std::env::var("USERDOMAIN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("COMPUTERNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         Self {
             enabled: false,
             mode: ServerMode::DirectDesktop,
@@ -273,6 +293,23 @@ pub struct SetupServiceDraft {
     pub enable_rds: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyCredentialDraft {
+    pub password: String,
+    #[serde(default)]
+    pub exclusive_user: Option<String>,
+    #[serde(default)]
+    pub exclusive_domain: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedCredentialView {
+    pub user: String,
+    pub domain: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -378,21 +415,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     Ok(())
 }
 
-fn current_user_sid() -> Result<String, String> {
-    let mut token = HANDLE::default();
-    // SAFETY: open current process token with read-only TOKEN_QUERY access.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-        .map_err(|e| format!("无法读取当前用户令牌：{e}"))?;
-    struct TokenGuard(HANDLE);
-    impl Drop for TokenGuard {
-        fn drop(&mut self) {
-            // SAFETY: close owned token handle.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-    let _guard = TokenGuard(token);
+fn token_user_sid(token: HANDLE) -> Result<String, String> {
     let mut buf = [0usize; 64];
     let mut returned = 0u32;
     // SAFETY: query TokenUser into aligned local buffer large enough for maximum SID.
@@ -420,6 +443,192 @@ fn current_user_sid() -> Result<String, String> {
         text?
     };
     Ok(sid)
+}
+
+fn current_user_sid() -> Result<String, String> {
+    let mut token = HANDLE::default();
+    // SAFETY: open current process token with read-only TOKEN_QUERY access.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(|e| format!("无法读取当前用户令牌：{e}"))?;
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            // SAFETY: close owned token handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = TokenGuard(token);
+    token_user_sid(token)
+}
+
+/// Returns the `(UserName, Domain)` recorded on the current Windows WTS session
+/// — the exact pair validated by `windows-session-provider` during ExclusiveVirtual logon.
+fn current_session_account() -> Option<(String, String)> {
+    let mut buffer = PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: Windows allocates the output WTSINFOW buffer; freed below via WTSFreeMemory.
+    unsafe {
+        WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfo,
+            &mut buffer,
+            &mut bytes,
+        )
+        .ok()?;
+    }
+    struct WtsAlloc(PWSTR);
+    impl Drop for WtsAlloc {
+        fn drop(&mut self) {
+            // SAFETY: pointer was returned by WTSQuerySessionInformationW.
+            unsafe {
+                WTSFreeMemory(self.0.0.cast());
+            }
+        }
+    }
+    let buffer = WtsAlloc(buffer);
+    if buffer.0.is_null() || (bytes as usize) < size_of::<WTSINFOW>() {
+        return None;
+    }
+    // SAFETY: WTSQuerySessionInformationW returned at least one full WTSINFOW struct.
+    let info = unsafe { &*buffer.0.0.cast::<WTSINFOW>() };
+    let decode = |slice: &[u16]| {
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..len]).trim().to_owned()
+    };
+    let user = decode(&info.UserName);
+    let domain = decode(&info.Domain);
+    if user.is_empty() || domain.is_empty() {
+        return None;
+    }
+    Some((user, domain))
+}
+
+fn resolve_and_check_session_account(
+    user: Option<&str>,
+    domain: Option<&str>,
+    session_account: Option<&(String, String)>,
+) -> Result<(String, String), String> {
+    let resolved_user = user
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| session_account.map(|(u, _)| u.clone()))
+        .ok_or_else(|| "请填写当前 Windows 会话的用户名。".to_owned())?;
+    let resolved_domain = domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_owned)
+        .or_else(|| session_account.map(|(_, d)| d.clone()))
+        .ok_or_else(|| "请填写当前 Windows 会话的域或主机名。".to_owned())?;
+
+    for (label, value) in [("Windows 账户", &resolved_user), ("域 / 主机", &resolved_domain)] {
+        if value.contains('\0') || value.encode_utf16().count() >= 256 {
+            return Err(format!("{label}格式无效或长度超限。"));
+        }
+    }
+
+    if let Some((session_user, session_domain)) = session_account
+        && (!resolved_user.eq_ignore_ascii_case(session_user)
+            || !resolved_domain.eq_ignore_ascii_case(session_domain))
+    {
+        return Err(format!(
+            "独占会话只能绑定当前登录账户（{session_domain}\\{session_user}），当前填写的是 {resolved_domain}\\{resolved_user}。"
+        ));
+    }
+
+    Ok((resolved_user, resolved_domain))
+}
+
+fn format_logon_error(code: u32, raw_message: &str) -> String {
+    match code {
+        1326 => "Windows 用户名或密码不正确（注意：Windows Hello PIN 不能用于独占会话登录，请使用该账户的 Windows / Microsoft 账户密码）。".to_owned(),
+        1327 => "该账户受策略限制，无法进行网络登录验证（例如空密码账户需先设置非空 Windows 密码）。".to_owned(),
+        1330 | 1907 => "该 Windows 账户密码已过期或要求下次登录修改密码。".to_owned(),
+        1331 => "该 Windows 账户已被禁用。".to_owned(),
+        1385 => "该账户未被授予网络登录权限（LOGON32_LOGON_NETWORK）。".to_owned(),
+        1909 => "该 Windows 账户当前已被锁定，请稍后再试。".to_owned(),
+        _ => format!("Windows 凭据验证失败（错误码 {code}）：{raw_message}"),
+    }
+}
+
+struct ZeroizeWide(Vec<u16>);
+
+impl Drop for ZeroizeWide {
+    fn drop(&mut self) {
+        for unit in &mut self.0 {
+            // SAFETY: volatile zeroization of owned password UTF-16 buffer.
+            unsafe {
+                std::ptr::write_volatile(unit, 0);
+            }
+        }
+    }
+}
+
+/// Validates credentials with the exact same `LogonUserW(LOGON32_LOGON_NETWORK)` +
+/// SID + session `(UserName, Domain)` checks that `windows-session-provider` enforces.
+fn verify_exclusive_credential_blocking(
+    user: Option<&str>,
+    domain: Option<&str>,
+    password: &str,
+) -> Result<VerifiedCredentialView, String> {
+    let mut pw_units: Vec<u16> = password.encode_utf16().collect();
+    let pw_len = pw_units.len();
+    let has_nul = pw_units.contains(&0);
+    pw_units.push(0);
+    let pw_buf = ZeroizeWide(pw_units);
+    if pw_len == 0 || pw_len >= 255 || has_nul {
+        return Err("Windows 登录密码不能为空且长度不能超过 254 个字符。".into());
+    }
+
+    let session_account = current_session_account();
+    let (resolved_user, resolved_domain) =
+        resolve_and_check_session_account(user, domain, session_account.as_ref())?;
+    let expected_sid = current_user_sid()?;
+
+    let user_w = wide(&resolved_user);
+    let domain_w = wide(&resolved_domain);
+    let mut token = HANDLE::default();
+    // SAFETY: NUL-terminated UTF-16 credentials remain live during LogonUserW;
+    // password buffer is volatile-zeroed on drop and token handle is closed via TokenGuard.
+    let logon_res = unsafe {
+        LogonUserW(
+            PCWSTR(user_w.as_ptr()),
+            PCWSTR(domain_w.as_ptr()),
+            PCWSTR(pw_buf.0.as_ptr()),
+            LOGON32_LOGON_NETWORK,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut token,
+        )
+    };
+    if let Err(err) = logon_res {
+        let code = (err.code().0 as u32) & 0xFFFF;
+        return Err(format_logon_error(code, &err.message()));
+    }
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            // SAFETY: close token handle returned by LogonUserW.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _token_guard = TokenGuard(token);
+    let logon_sid = token_user_sid(token)?;
+    if !logon_sid.eq_ignore_ascii_case(&expected_sid) {
+        return Err(format!(
+            "该密码验证通过，但对应账户与当前登录会话用户不一致（{resolved_domain}\\{resolved_user}）。"
+        ));
+    }
+
+    Ok(VerifiedCredentialView {
+        user: resolved_user,
+        domain: resolved_domain,
+    })
 }
 
 fn query_windows_service() -> (bool, bool) {
@@ -820,17 +1029,6 @@ fn candidate_endpoints(listen: &str) -> Vec<String> {
 }
 
 fn dpapi_encrypt_machine_password(password: &str) -> Result<Vec<u8>, String> {
-    struct ZeroizeWide(Vec<u16>);
-    impl Drop for ZeroizeWide {
-        fn drop(&mut self) {
-            for unit in &mut self.0 {
-                // SAFETY: volatile zeroization of owned password UTF-16 buffer.
-                unsafe {
-                    std::ptr::write_volatile(unit, 0);
-                }
-            }
-        }
-    }
     let utf16 = ZeroizeWide(password.encode_utf16().collect());
     if utf16.0.is_empty() || utf16.0.len() >= 255 || utf16.0.contains(&0) {
         return Err("Windows 登录密码不能为空且长度不能超过 254 个字符。".into());
@@ -1644,6 +1842,29 @@ impl LocalServer {
         self.snapshot()
     }
 
+    pub(crate) async fn verify_credential(
+        &self,
+        draft: VerifyCredentialDraft,
+    ) -> Result<VerifiedCredentialView, String> {
+        let cfg = self.load_config();
+        let user = draft
+            .exclusive_user
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or(cfg.exclusive_user);
+        let domain = draft
+            .exclusive_domain
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or(cfg.exclusive_domain);
+        let password = draft.password;
+        tokio::task::spawn_blocking(move || {
+            verify_exclusive_credential_blocking(user.as_deref(), domain.as_deref(), &password)
+        })
+        .await
+        .map_err(|e| format!("等待 Windows 凭据验证失败：{e}"))?
+    }
+
     pub(crate) async fn setup_service(
         &self,
         draft: SetupServiceDraft,
@@ -1660,12 +1881,43 @@ impl LocalServer {
         if let Some(d) = draft.exclusive_domain.filter(|s| !s.trim().is_empty()) {
             cfg.exclusive_domain = Some(d.trim().to_owned());
         }
+
+        // Verify password against Windows LogonUserW + current session identity
+        // BEFORE stopping the active direct host or prompting UAC.
+        let verified_password = if let Some(password) = draft.password.filter(|s| !s.is_empty()) {
+            let check_user = cfg.exclusive_user.clone();
+            let check_domain = cfg.exclusive_domain.clone();
+            let check_password = password.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                verify_exclusive_credential_blocking(
+                    check_user.as_deref(),
+                    check_domain.as_deref(),
+                    &check_password,
+                )
+            })
+            .await
+            .map_err(|e| format!("等待 Windows 凭据验证失败：{e}"))??;
+            cfg.exclusive_user = Some(verified.user);
+            cfg.exclusive_domain = Some(verified.domain);
+            Some(password)
+        } else {
+            if cfg
+                .exclusive_domain
+                .as_deref()
+                .is_none_or(|d| d.trim().is_empty() || d.trim() == ".")
+                && let Some((_, session_domain)) = current_session_account()
+            {
+                cfg.exclusive_domain = Some(session_domain);
+            }
+            None
+        };
+
         cfg.owner_sid = Some(owner_sid.clone());
         let (_, current_state_dir) = self.active_paths();
         let _ = self.open_trust(&cfg.server_name)?;
         write_json_atomic(&current_state_dir.join(SERVER_CONFIG_FILE), &cfg)?;
 
-        let cred_temp_path = if let Some(password) = draft.password.filter(|s| !s.is_empty()) {
+        let cred_temp_path = if let Some(password) = verified_password {
             let encrypted = dpapi_encrypt_machine_password(&password)?;
             fs::create_dir_all(&self.user_root).map_err(|e| e.to_string())?;
             let path = self
@@ -1830,6 +2082,16 @@ pub(crate) async fn control_local_server_session(
 }
 
 #[tauri::command]
+pub(crate) async fn verify_local_server_credential(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+    draft: VerifyCredentialDraft,
+) -> Result<VerifiedCredentialView, String> {
+    authorize(&view, None)?;
+    server.verify_credential(draft).await
+}
+
+#[tauri::command]
 pub(crate) async fn setup_local_server_service(
     view: WebviewWindow,
     server: State<'_, LocalServer>,
@@ -1935,5 +2197,41 @@ mod tests {
             direct_restart_delay(ok, Duration::from_millis(500), &mut rapid),
             Duration::from_millis(*DIRECT_ERROR_BACKOFF_MS.last().unwrap())
         );
+    }
+
+    #[test]
+    fn resolve_session_account_normalizes_dot_domain_and_rejects_mismatch() {
+        let session = ("vilicvane".to_owned(), "WSH-STATION".to_owned());
+        assert_eq!(
+            resolve_and_check_session_account(Some("vilicvane"), Some("."), Some(&session)),
+            Ok(("vilicvane".to_owned(), "WSH-STATION".to_owned()))
+        );
+        assert_eq!(
+            resolve_and_check_session_account(None, None, Some(&session)),
+            Ok(("vilicvane".to_owned(), "WSH-STATION".to_owned()))
+        );
+        let wrong_user =
+            resolve_and_check_session_account(Some("other"), Some("WSH-STATION"), Some(&session))
+                .expect_err("wrong user must be rejected");
+        assert!(wrong_user.contains("WSH-STATION\\vilicvane"));
+        let wrong_domain =
+            resolve_and_check_session_account(Some("vilicvane"), Some("OTHER-PC"), Some(&session))
+                .expect_err("wrong domain must be rejected");
+        assert!(wrong_domain.contains("WSH-STATION\\vilicvane"));
+    }
+
+    #[test]
+    fn format_logon_error_covers_common_windows_auth_failures() {
+        assert!(format_logon_error(1326, "bad").contains("Windows Hello PIN"));
+        assert!(format_logon_error(1327, "restricted").contains("策略限制"));
+        assert!(format_logon_error(1909, "locked").contains("锁定"));
+        assert!(format_logon_error(9999, "boom").contains("9999"));
+    }
+
+    #[test]
+    fn verify_exclusive_credential_rejects_empty_and_overlong_password() {
+        assert!(verify_exclusive_credential_blocking(Some("u"), Some("d"), "").is_err());
+        let long = "a".repeat(255);
+        assert!(verify_exclusive_credential_blocking(Some("u"), Some("d"), &long).is_err());
     }
 }

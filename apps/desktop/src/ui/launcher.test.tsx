@@ -1935,6 +1935,10 @@ describe('online pairing and unified local server panel', () => {
         };
         return serverState;
       }),
+      verifyCredential: vi.fn(async () => ({
+        user: 'vilicvane',
+        domain: 'WSH-STATION',
+      })),
       setupService: vi.fn(async () => serverState),
       subscribeOpen: vi.fn(async (listener: () => void) => {
         openServerFromTray = listener;
@@ -1991,6 +1995,21 @@ describe('online pairing and unified local server panel', () => {
     expect(localServer.controlSession).toHaveBeenCalledExactlyOnceWith(
       'rearmExclusive',
     );
+
+    // Verify Windows credentials before installing/updating the service.
+    await user.type(screen.getByLabelText('Windows 密码'), 'demo-secret');
+    await user.click(screen.getByRole('button', { name: '验证凭据' }));
+    expect(localServer.verifyCredential).toHaveBeenCalledExactlyOnceWith({
+      password: 'demo-secret',
+      exclusiveUser: 'vilicvane',
+      exclusiveDomain: '.',
+    });
+    expect(
+      await screen.findByText(
+        '凭据验证通过（WSH-STATION\\vilicvane），可用于虚拟屏独占会话',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('域 / 主机')).toHaveValue('WSH-STATION');
 
     // Switch tab to remote connections and Escape back to search.
     await user.click(screen.getByRole('tab', { name: '远端连接' }));
