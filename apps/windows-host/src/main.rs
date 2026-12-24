@@ -249,6 +249,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             pwsh_path: None,
             enable_rds: false,
         };
+        let mut error_file: Option<PathBuf> = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--config-root" => {
@@ -284,11 +285,22 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                         args.next().context("--pwsh-path needs pwsh.exe path")?,
                     ));
                 }
+                "--error-file" => {
+                    error_file = Some(PathBuf::from(
+                        args.next().context("--error-file needs a file path")?,
+                    ));
+                }
                 "--enable-rds" => opts.enable_rds = true,
                 _ => anyhow::bail!("unknown --setup-service argument: {arg}"),
             }
         }
-        return service::setup_service(opts);
+        let result = service::setup_service(opts);
+        if let Err(ref error) = result
+            && let Some(path) = &error_file
+        {
+            let _ = std::fs::write(path, format!("{error:#}"));
+        }
+        return result;
     }
     if std::env::args().nth(1).as_deref() == Some("--uninstall-service") {
         ensure!(

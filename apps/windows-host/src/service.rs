@@ -180,6 +180,52 @@ pub struct SetupOptions {
     pub enable_rds: bool,
 }
 
+fn wait_for_service_stopped(service: SC_HANDLE, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: query status of an open valid SCM service handle.
+        let queried = unsafe { QueryServiceStatus(service, &mut status) }.is_ok();
+        if !queried || status.dwCurrentState == SERVICE_STOPPED {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn stop_existing_windows_service() {
+    // SAFETY: connect to local SCM with connect/service-stop permissions if installed.
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+        return;
+    };
+    let name_w = wide(SERVICE_NAME);
+    // SAFETY: open existing AnyRemoteServer service if present to stop it before replacing staged binaries.
+    if let Ok(service) = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+    } {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: query current status and send stop if not already stopped.
+        if unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
+            && status.dwCurrentState != SERVICE_STOPPED
+        {
+            // SAFETY: request graceful stop on running service before overwriting executables.
+            let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+            wait_for_service_stopped(service, Duration::from_secs(25));
+        }
+        // SAFETY: close owned service handle.
+        let _ = unsafe { CloseServiceHandle(service) };
+    }
+    // SAFETY: close owned SCM handle.
+    let _ = unsafe { CloseServiceHandle(scm) };
+}
+
 /// Elevated one-shot installation/update of `C:\ProgramData\AnyRemote\Server`
 /// and the `AnyRemoteServer` auto-start Windows Service.
 pub fn setup_service(opts: SetupOptions) -> Result<()> {
@@ -188,6 +234,10 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         "invalid owner SID: {}",
         opts.owner_sid
     );
+    // Stop any running AnyRemoteServer instance BEFORE replacing staged binaries
+    // under `protected\bin\` (otherwise Windows rejects overwriting the running exe).
+    stop_existing_windows_service();
+
     let root = &opts.config_root;
     let protected_dir = root.join("protected");
     let bin_dir = protected_dir.join("bin");
@@ -485,9 +535,14 @@ fn install_and_start_windows_service(staged_host: &Path, config_root: &Path) -> 
     let service = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) } {
         Ok(existing) => {
             let mut status = SERVICE_STATUS::default();
-            // SAFETY: request stop before updating binary/config if currently running.
-            let _ = unsafe { ControlService(existing, SERVICE_CONTROL_STOP, &mut status) };
-            std::thread::sleep(Duration::from_millis(400));
+            // SAFETY: ensure service is fully stopped before updating its config and restarting.
+            if unsafe { QueryServiceStatus(existing, &mut status) }.is_ok()
+                && status.dwCurrentState != SERVICE_STOPPED
+            {
+                // SAFETY: request graceful stop on running service handle before updating configuration.
+                let _ = unsafe { ControlService(existing, SERVICE_CONTROL_STOP, &mut status) };
+                wait_for_service_stopped(existing, Duration::from_secs(25));
+            }
             // SAFETY: update existing service start type and command line.
             unsafe {
                 ChangeServiceConfigW(
@@ -1077,6 +1132,126 @@ fn start_direct_host(
     Ok(session.launch(&launch)?)
 }
 
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn summarize_coordinator_control_failure(run_dir: &Path) -> Option<String> {
+    let control_dir = PathBuf::from(format!("{}.control", run_dir.display()));
+    let mut parts = Vec::new();
+    if let Ok(stderr_raw) = fs::read_to_string(control_dir.join("stderr.log")) {
+        let cleaned = strip_ansi_escapes(&stderr_raw);
+        let lines: Vec<&str> = cleaned
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            let tail = if lines.len() > 6 {
+                &lines[lines.len() - 6..]
+            } else {
+                &lines[..]
+            };
+            parts.push(tail.join(" | "));
+        }
+    }
+    if let Ok(journal_bytes) = fs::read(run_dir.join("journal.json"))
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&journal_bytes)
+        && let Some(failure) = val
+            .get("failure")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && parts.iter().all(|p| !p.contains(failure))
+    {
+        parts.push(format!("journal: {failure}"));
+    }
+    if parts.is_empty()
+        && let Ok(exit_bytes) = fs::read(control_dir.join("exit.json"))
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&exit_bytes)
+    {
+        let code = val.get("exit_code").and_then(serde_json::Value::as_i64);
+        let phase = val.get("phase").and_then(serde_json::Value::as_str);
+        if code.is_some() || phase.is_some() {
+            parts.push(format!(
+                "coordinator exit_code={:?}, phase={:?}",
+                code, phase
+            ));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
+}
+
+fn format_exclusive_start_failure(run_dir: &Path, stderr: &str, stdout: &str) -> String {
+    let raw = if !stderr.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    let cleaned = strip_ansi_escapes(raw);
+    let summary_line = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('|') && !l.starts_with("Line |") && !l.chars().all(|c| c == '~' || c == '|' || c == ' '))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut detail = if let Some(coord) = summarize_coordinator_control_failure(run_dir) {
+        coord
+    } else if !summary_line.is_empty() {
+        summary_line
+    } else {
+        cleaned.trim().to_owned()
+    };
+    const MAX_LEN: usize = 600;
+    if detail.chars().count() > MAX_LEN {
+        detail = detail.chars().take(MAX_LEN).collect::<String>() + "…";
+    }
+    format!("启动虚拟屏独占会话失败：{detail}")
+}
+
+fn prune_old_exclusive_runs(runs_dir: &Path) {
+    const KEEP_RECENT: usize = 10;
+    let Ok(entries) = fs::read_dir(runs_dir) else {
+        return;
+    };
+    let mut run_names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with("run-") && !name.ends_with(".control")).then_some(name)
+        })
+        .collect();
+    if run_names.len() <= KEEP_RECENT {
+        return;
+    }
+    run_names.sort();
+    let excess = run_names.len() - KEEP_RECENT;
+    for stale in run_names.into_iter().take(excess) {
+        let _ = fs::remove_dir_all(runs_dir.join(&stale));
+        let _ = fs::remove_dir_all(runs_dir.join(format!("{stale}.control")));
+    }
+}
+
 fn start_exclusive_run(
     protected_dir: &Path,
     state_dir: &Path,
@@ -1118,11 +1293,12 @@ fn start_exclusive_run(
 
     retire_provider_registrations(&pwsh, &scripts_dir, None);
 
-    let run_dir = protected_dir
-        .join("runs")
-        .join(format!("run-{}", unix_now_ms()));
+    let runs_dir = protected_dir.join("runs");
+    prune_old_exclusive_runs(&runs_dir);
+    let run_dir = runs_dir.join(format!("run-{}", unix_now_ms()));
 
     let mut cmd = Command::new(pwsh);
+    cmd.env("NO_COLOR", "1");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -1186,10 +1362,12 @@ fn start_exclusive_run(
 
     let output = cmd.output().context("启动虚拟屏独占会话失败")?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        bail!("启动虚拟屏独占会话失败：{detail}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "{}",
+            format_exclusive_start_failure(&run_dir, &stderr, &stdout)
+        );
     }
     let parsed: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| serde_json::json!({}));
@@ -1350,6 +1528,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     let mut active: Option<ActiveChild> = None;
     let mut paused_takeover = false;
     let mut last_error: Option<String> = None;
+    let mut failed_exclusive_config: Option<ServerConfig> = None;
     let mut last_cmd_id = 0u64;
     let mut next_retry_after: Option<Instant> = None;
     let mut status_publisher = ServiceStatusPublisher::new(&state_dir);
@@ -1379,6 +1558,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     ServiceAction::RearmExclusive => {
                         paused_takeover = false;
                         last_error = None;
+                        failed_exclusive_config = None;
                         next_retry_after = None;
                     }
                     ServiceAction::ReturnControl => {
@@ -1398,6 +1578,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     ServiceAction::Restart => {
                         paused_takeover = false;
                         last_error = None;
+                        failed_exclusive_config = None;
                         next_retry_after = None;
                         match active.take() {
                             Some(ActiveChild::Direct { process, .. }) => {
@@ -1491,6 +1672,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         if !config.enabled {
             paused_takeover = false;
             last_error = None;
+            failed_exclusive_config = None;
             next_retry_after = None;
             status_publisher.publish(true, ServicePhase::Stopped, None, None, None);
         } else if active.is_none() {
@@ -1498,6 +1680,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             match config.mode {
                 ServerMode::DirectDesktop => {
                     paused_takeover = false;
+                    failed_exclusive_config = None;
                     if retry_ready {
                         status_publisher.publish(
                             true,
@@ -1523,6 +1706,13 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     }
                 }
                 ServerMode::ExclusiveVirtual => {
+                    if failed_exclusive_config
+                        .as_ref()
+                        .is_some_and(|failed| *failed != config)
+                    {
+                        failed_exclusive_config = None;
+                        last_error = None;
+                    }
                     if paused_takeover {
                         status_publisher.publish(
                             true,
@@ -1531,6 +1721,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             None,
                             None,
                         );
+                    } else if failed_exclusive_config.is_some() {
+                        // Stay latched in Error until config changes or user explicitly retries/re-arms.
                     } else if retry_ready {
                         status_publisher.publish(
                             true,
@@ -1542,6 +1734,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         match start_exclusive_run(&protected_dir, &state_dir, &config) {
                             Ok((control_record, run_dir, run_id)) => {
                                 last_error = None;
+                                failed_exclusive_config = None;
                                 next_retry_after = None;
                                 let run_watch = DirectoryWatch::start(&run_dir).ok();
                                 if let Some(watch) = &run_watch {
@@ -1577,10 +1770,11 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             }
                             Err(error) => {
                                 last_error = Some(error.to_string());
-                                // Do not hammer TermService reloads on a bad password or missing driver;
-                                // pause until the user updates config or clicks re-arm/restart.
+                                // Do not hammer TermService reloads on a bad password, ACL error, or missing driver;
+                                // wait until the user updates config/credentials or clicks retry/re-arm.
                                 paused_takeover = false;
-                                next_retry_after = Some(Instant::now() + Duration::from_secs(30));
+                                failed_exclusive_config = Some(config.clone());
+                                next_retry_after = None;
                             }
                         }
                     }
@@ -1738,6 +1932,35 @@ mod tests {
             classify_exclusive_journal(&pending_failure, false),
             Some(ExclusiveRunEnd::Failed(msg)) if msg.contains("0x80070005")
         ));
+    }
+
+    #[test]
+    fn exclusive_failure_diagnostics_strip_ansi_and_extract_coordinator_stderr() {
+        let stripped = strip_ansi_escapes("\u{1b}[31;1mException: \u{1b}[0mboom");
+        assert_eq!(stripped, "Exception: boom");
+
+        let base = std::env::temp_dir().join(format!(
+            "anyremote-service-diag-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let run_dir = base.join("run-123");
+        let control_dir = base.join("run-123.control");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&control_dir).unwrap();
+        fs::write(
+            control_dir.join("stderr.log"),
+            "Error: configured credentials name a different session user\n",
+        )
+        .unwrap();
+        let msg = format_exclusive_start_failure(
+            &run_dir,
+            "\u{1b}[31mCoordinator exited before agent_starting\u{1b}[0m",
+            "",
+        );
+        assert!(msg.contains("configured credentials name a different session user"));
+        assert!(!msg.contains('\u{1b}'));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

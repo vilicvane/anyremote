@@ -1060,7 +1060,31 @@ fn dpapi_encrypt_machine_password(password: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn run_elevated_and_wait(executable: &Path, arguments: &str) -> Result<(), String> {
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn run_elevated_and_wait(
+    executable: &Path,
+    arguments: &str,
+    error_file: Option<&Path>,
+) -> Result<(), String> {
     let verb = wide("runas");
     let file = wide(executable);
     let params = wide(arguments);
@@ -1090,6 +1114,14 @@ fn run_elevated_and_wait(executable: &Path, arguments: &str) -> Result<(), Strin
         exit_code
     };
     if code != 0 {
+        if let Some(path) = error_file
+            && let Ok(detail) = fs::read_to_string(path)
+        {
+            let trimmed = strip_ansi_escapes(&detail).trim().to_owned();
+            if !trimmed.is_empty() {
+                return Err(format!("系统服务配置失败（代码 {code}）：{trimmed}"));
+            }
+        }
         return Err(format!("系统服务配置返回错误代码 {code}。"));
     }
     Ok(())
@@ -1604,7 +1636,9 @@ impl LocalServer {
                 ServicePhase::Error => (
                     "error",
                     svc.last_error
-                        .clone()
+                        .as_deref()
+                        .map(|raw| strip_ansi_escapes(raw).trim().to_owned())
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "被控服务启动失败".to_owned()),
                 ),
                 ServicePhase::DirectStarting | ServicePhase::ExclusiveStarting => (
@@ -1934,13 +1968,17 @@ impl LocalServer {
 
         let source_bin_dir = host_bin.parent().map(Path::to_path_buf);
         let seed_dir = self.user_root.clone();
+        fs::create_dir_all(&seed_dir).map_err(|e| e.to_string())?;
+        let error_file = seed_dir.join(format!(".setup-error-{}.txt", unix_now_ms()));
+        let error_for_cleanup = error_file.clone();
         let enable_rds = draft.enable_rds;
         let cred_for_cleanup = cred_temp_path.clone();
 
         let outcome = tokio::task::spawn_blocking(move || {
             let mut args = format!(
-                "--setup-service --config-root \"{SERVICE_ROOT}\" --owner-sid \"{owner_sid}\" --seed-state-dir \"{}\"",
-                seed_dir.display()
+                "--setup-service --config-root \"{SERVICE_ROOT}\" --owner-sid \"{owner_sid}\" --seed-state-dir \"{}\" --error-file \"{}\"",
+                seed_dir.display(),
+                error_file.display()
             );
             if let Some(bin_dir) = source_bin_dir {
                 args.push_str(&format!(" --source-bin-dir \"{}\"", bin_dir.display()));
@@ -1954,11 +1992,12 @@ impl LocalServer {
             if enable_rds {
                 args.push_str(" --enable-rds");
             }
-            run_elevated_and_wait(&host_bin, &args)
+            run_elevated_and_wait(&host_bin, &args, Some(&error_file))
         })
         .await
         .map_err(|e| format!("等待系统服务安装失败：{e}"))?;
 
+        let _ = fs::remove_file(error_for_cleanup);
         if let Some(cred) = cred_for_cleanup {
             let _ = fs::remove_file(cred);
         }

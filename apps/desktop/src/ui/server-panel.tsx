@@ -70,6 +70,10 @@ export function ServerPanel({
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [serviceFeedback, setServiceFeedback] = useState<{
+    kind: 'ok' | 'error';
+    text: string;
+  } | null>(null);
 
   function applySnapshot(next: LocalServerSnapshot, syncFields = false) {
     setSnapshot(next);
@@ -297,6 +301,24 @@ export function ServerPanel({
                 </div>
 
                 <div className="server-hero-actions">
+                  {snapshot.status === 'error' &&
+                    snapshot.config.enabled &&
+                    snapshot.config.mode === 'exclusiveVirtual' &&
+                    snapshot.exclusiveReadiness.serviceRunning && (
+                      <button
+                        type="button"
+                        className="launcher-footer-button launcher-primary"
+                        disabled={working}
+                        onClick={() =>
+                          void runOp(
+                            () => localServer.controlSession('restart'),
+                            '已请求重新启动虚拟屏独占会话',
+                          )
+                        }
+                      >
+                        重试启动
+                      </button>
+                    )}
                   {snapshot.status === 'pausedLocalTakeover' && (
                     <button
                       type="button"
@@ -492,7 +514,10 @@ export function ServerPanel({
                         <input
                           id={`${id}-exc-user`}
                           value={exclusiveUser}
-                          onChange={(e) => setExclusiveUser(e.target.value)}
+                          onChange={(e) => {
+                            setExclusiveUser(e.target.value);
+                            setServiceFeedback(null);
+                          }}
                           placeholder="当前登录用户名"
                           autoComplete="off"
                         />
@@ -502,7 +527,10 @@ export function ServerPanel({
                         <input
                           id={`${id}-exc-domain`}
                           value={exclusiveDomain}
-                          onChange={(e) => setExclusiveDomain(e.target.value)}
+                          onChange={(e) => {
+                            setExclusiveDomain(e.target.value);
+                            setServiceFeedback(null);
+                          }}
                           placeholder="当前主机名或域名"
                           autoComplete="off"
                         />
@@ -513,7 +541,10 @@ export function ServerPanel({
                           id={`${id}-exc-pass`}
                           type="password"
                           value={password}
-                          onChange={(e) => setPassword(e.target.value)}
+                          onChange={(e) => {
+                            setPassword(e.target.value);
+                            setServiceFeedback(null);
+                          }}
                           placeholder={
                             snapshot.exclusiveReadiness.credentialConfigured
                               ? '已配置（留空则保持现有凭据）'
@@ -522,6 +553,22 @@ export function ServerPanel({
                           autoComplete="current-password"
                         />
                       </div>
+                      {serviceFeedback && (
+                        <p
+                          role={
+                            serviceFeedback.kind === 'error'
+                              ? 'alert'
+                              : 'status'
+                          }
+                          className={
+                            serviceFeedback.kind === 'error'
+                              ? 'server-inline-feedback server-inline-feedback-error'
+                              : 'server-inline-feedback'
+                          }
+                        >
+                          {serviceFeedback.text}
+                        </p>
+                      )}
                       <div className="server-service-actions">
                         {localServer.verifyCredential && (
                           <button
@@ -530,7 +577,10 @@ export function ServerPanel({
                             disabled={working}
                             onClick={() => {
                               if (!password) {
-                                setError('请输入要验证的 Windows 登录密码。');
+                                setServiceFeedback({
+                                  kind: 'error',
+                                  text: '请输入要验证的 Windows 登录密码。',
+                                });
                                 return;
                               }
                               const verify = localServer.verifyCredential;
@@ -539,6 +589,7 @@ export function ServerPanel({
                               setWorking(true);
                               setError('');
                               setNotice('');
+                              setServiceFeedback(null);
                               void (async () => {
                                 try {
                                   const verified = await verify({
@@ -551,12 +602,16 @@ export function ServerPanel({
                                   if (!liveRef.current) return;
                                   setExclusiveUser(verified.user);
                                   setExclusiveDomain(verified.domain);
-                                  setNotice(
-                                    `凭据验证通过（${verified.domain}\\${verified.user}），可用于虚拟屏独占会话`,
-                                  );
+                                  setServiceFeedback({
+                                    kind: 'ok',
+                                    text: `凭据验证通过（${verified.domain}\\${verified.user}），可用于虚拟屏独占会话`,
+                                  });
                                 } catch (cause: unknown) {
                                   if (liveRef.current) {
-                                    setError(errorMessage(cause));
+                                    setServiceFeedback({
+                                      kind: 'error',
+                                      text: errorMessage(cause),
+                                    });
                                   }
                                 } finally {
                                   busyRef.current = false;
@@ -582,13 +637,20 @@ export function ServerPanel({
                                 .credentialConfigured &&
                               !password
                             ) {
-                              setError(
-                                '首次启用虚拟屏独占会话请输入当前 Windows 登录密码。',
-                              );
+                              setServiceFeedback({
+                                kind: 'error',
+                                text: '首次启用虚拟屏独占会话请输入当前 Windows 登录密码。',
+                              });
                               return;
                             }
-                            void runOp(
-                              async () => {
+                            if (busyRef.current) return;
+                            busyRef.current = true;
+                            setWorking(true);
+                            setError('');
+                            setNotice('');
+                            setServiceFeedback(null);
+                            void (async () => {
+                              try {
                                 const next = await localServer.setupService({
                                   password: password || undefined,
                                   exclusiveUser:
@@ -597,12 +659,25 @@ export function ServerPanel({
                                     exclusiveDomain.trim() || undefined,
                                   enableRds: true,
                                 });
+                                if (!liveRef.current) return;
                                 setPassword('');
-                                return next;
-                              },
-                              '已完成系统服务与独占会话凭据配置',
-                              true,
-                            );
+                                applySnapshot(next, true);
+                                setServiceFeedback({
+                                  kind: 'ok',
+                                  text: '已完成系统服务与独占会话凭据配置',
+                                });
+                              } catch (cause: unknown) {
+                                if (liveRef.current) {
+                                  setServiceFeedback({
+                                    kind: 'error',
+                                    text: errorMessage(cause),
+                                  });
+                                }
+                              } finally {
+                                busyRef.current = false;
+                                if (liveRef.current) setWorking(false);
+                              }
+                            })();
                           }}
                         >
                           {snapshot.exclusiveReadiness.serviceRunning &&
