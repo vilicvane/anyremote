@@ -241,6 +241,7 @@ impl Drop for SessionGuard {
         for task in tasks {
             task.abort();
         }
+        self.backend.shutdown();
     }
 }
 
@@ -249,9 +250,12 @@ impl ClipboardSyncSession {
     /// `Offers` stream to the host.
     pub fn start_client(connection: Connection, initial_allowed: bool) -> Result<Self> {
         let session = Self::start_inner(connection.clone(), initial_allowed, None)?;
-        let shared = Arc::clone(&session.shared);
+        let shared = Arc::downgrade(&session.shared);
         let offer_task = tokio::spawn(async move {
             let Ok(stream) = Stream::open(&connection, &StreamOpen::Offers).await else {
+                return;
+            };
+            let Some(shared) = shared.upgrade() else {
                 return;
             };
             run_offers_channel(shared, stream).await;
@@ -289,7 +293,7 @@ impl ClipboardSyncSession {
             runtime: runtime.clone(),
             allowed: Arc::clone(&allowed_flag),
         });
-        let (ev_tx, ev_rx) = std_mpsc::channel::<LocalClipboardEvent>();
+        let (ev_tx, mut ev_rx) = mpsc::channel::<LocalClipboardEvent>(32);
         let backend = Arc::new(ClipboardSyncBackend::start(
             medium_worker_flag,
             fetcher,
@@ -304,29 +308,30 @@ impl ClipboardSyncSession {
             outbound_offers: Mutex::new(None),
         });
 
-        let bridge_shared = Arc::clone(&shared);
-        let bridge_task = tokio::task::spawn_blocking(move || {
-            while let Ok(event) = ev_rx.recv() {
+        // Use a regular async task holding a `Weak<Shared>` rather than a
+        // blocking thread holding `Arc<Shared>`, so dropping the session never
+        // deadlocks `ClipboardSyncBackend` or `tokio::runtime::Runtime::drop`.
+        let bridge_shared = Arc::downgrade(&shared);
+        let bridge_task = tokio::spawn(async move {
+            while let Some(event) = ev_rx.recv().await {
+                let Some(shared) = bridge_shared.upgrade() else {
+                    break;
+                };
                 match event {
                     LocalClipboardEvent::Offer { offer, file_paths } => {
-                        *bridge_shared
-                            .local_files
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(LocalOfferTable {
-                            generation: offer.generation,
-                            file_paths,
-                        });
-                        if bridge_shared.is_allowed() {
-                            bridge_shared.send_offer_message(OfferMessage::Offer(offer));
+                        *shared.local_files.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(LocalOfferTable {
+                                generation: offer.generation,
+                                file_paths,
+                            });
+                        if shared.is_allowed() {
+                            shared.send_offer_message(OfferMessage::Offer(offer));
                         }
                     }
                     LocalClipboardEvent::Cleared => {
-                        *bridge_shared
-                            .local_files
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        if bridge_shared.is_allowed() {
-                            bridge_shared.send_offer_message(OfferMessage::Clear);
+                        *shared.local_files.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        if shared.is_allowed() {
+                            shared.send_offer_message(OfferMessage::Clear);
                         }
                     }
                 }
@@ -570,5 +575,41 @@ mod tests {
         let mut tail = Vec::new();
         std::io::Read::read_to_end(&mut f, &mut tail).unwrap();
         assert_eq!(tail, big[70_000..]);
+    }
+
+    #[test]
+    fn dropping_session_shuts_down_backend_and_runtime_without_deadlock() {
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_ev_tx, mut ev_rx) = mpsc::channel::<LocalClipboardEvent>(8);
+        rt.block_on(async {
+            let backend = Arc::new(ClipboardSyncBackend::Noop(Arc::clone(&shut_down)));
+            let weak = Arc::downgrade(&backend);
+            // Keep `_ev_tx` alive externally to simulate a backend thread holding
+            // the sender until `shutdown()` runs; `SessionGuard::drop` must still
+            // abort the async bridge task and shut down the backend immediately.
+            let bridge = tokio::spawn(async move {
+                while let Some(_ev) = ev_rx.recv().await {
+                    if weak.upgrade().is_none() {
+                        break;
+                    }
+                }
+            });
+            let guard = SessionGuard {
+                backend,
+                tasks: Mutex::new(vec![bridge]),
+            };
+            drop(guard);
+        });
+        assert!(shut_down.load(Ordering::Acquire));
+        let started = std::time::Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "runtime shutdown stalled after dropping clipboard sync session"
+        );
     }
 }

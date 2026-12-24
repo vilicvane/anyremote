@@ -19,6 +19,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use tokio::sync::mpsc as tokio_mpsc;
 use windows::{
     Win32::{
         Foundation::*,
@@ -74,13 +75,13 @@ struct SharedQueue {
 pub(crate) struct NativeClipboardSync {
     hwnd: isize,
     queue: Arc<SharedQueue>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl NativeClipboardSync {
     pub(crate) fn start(
         fetcher: Arc<dyn RemoteFetcher>,
-        events: mpsc::Sender<LocalClipboardEvent>,
+        events: tokio_mpsc::Sender<LocalClipboardEvent>,
     ) -> Result<Self> {
         let queue = Arc::new(SharedQueue {
             commands: Mutex::new(VecDeque::new()),
@@ -97,7 +98,7 @@ impl NativeClipboardSync {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd,
                 queue,
-                thread: Some(thread),
+                thread: Mutex::new(Some(thread)),
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
@@ -108,6 +109,14 @@ impl NativeClipboardSync {
                 bail!("clipboard sync STA thread exited before initialization")
             }
         }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        self.post(StaCommand::Shutdown);
+        let _ = thread.join();
     }
 
     pub(crate) fn apply_remote_offer(&self, offer: ClipboardOffer) {
@@ -156,10 +165,7 @@ impl NativeClipboardSync {
 
 impl Drop for NativeClipboardSync {
     fn drop(&mut self) {
-        self.post(StaCommand::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -208,7 +214,7 @@ struct StaState {
     atoms: FormatAtoms,
     queue: Arc<SharedQueue>,
     fetcher: Arc<dyn RemoteFetcher>,
-    events: mpsc::Sender<LocalClipboardEvent>,
+    events: tokio_mpsc::Sender<LocalClipboardEvent>,
     local_generation: u64,
     our_seq: Option<u32>,
     active_remote_offer: Option<ClipboardOffer>,
@@ -226,7 +232,7 @@ thread_local! {
 fn run_sta_loop(
     queue: Arc<SharedQueue>,
     fetcher: Arc<dyn RemoteFetcher>,
-    events: mpsc::Sender<LocalClipboardEvent>,
+    events: tokio_mpsc::Sender<LocalClipboardEvent>,
     ready_tx: mpsc::SyncSender<Result<isize>>,
 ) {
     #[cfg(test)]
@@ -775,7 +781,7 @@ impl StaState {
         // Respect password manager & Windows Clipboard History privacy markers.
         if is_excluded_clipboard(&available, &self.atoms) {
             drop(_open);
-            let _ = self.events.send(LocalClipboardEvent::Cleared);
+            let _ = self.events.try_send(LocalClipboardEvent::Cleared);
             return;
         }
 
@@ -796,11 +802,11 @@ impl StaState {
                 if offer.validate().is_ok() {
                     let _ = self
                         .events
-                        .send(LocalClipboardEvent::Offer { offer, file_paths });
+                        .try_send(LocalClipboardEvent::Offer { offer, file_paths });
                     return;
                 }
             }
-            let _ = self.events.send(LocalClipboardEvent::Cleared);
+            let _ = self.events.try_send(LocalClipboardEvent::Cleared);
             return;
         }
 
@@ -824,7 +830,7 @@ impl StaState {
         }
 
         if formats.is_empty() {
-            let _ = self.events.send(LocalClipboardEvent::Cleared);
+            let _ = self.events.try_send(LocalClipboardEvent::Cleared);
             return;
         }
 
@@ -834,7 +840,7 @@ impl StaState {
             formats,
             files: Vec::new(),
         };
-        let _ = self.events.send(LocalClipboardEvent::Offer {
+        let _ = self.events.try_send(LocalClipboardEvent::Offer {
             offer,
             file_paths: Vec::new(),
         });

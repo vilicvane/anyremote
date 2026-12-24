@@ -25,7 +25,7 @@ use windows::Win32::{
 };
 
 pub(crate) mod native;
-const MAX_CAPTURES: usize = 4;
+const MAX_CAPTURES: usize = 8;
 const QUEUED_PACKETS: usize = 5;
 pub(crate) const PACKET_AGE: Duration = Duration::from_millis(120);
 
@@ -144,7 +144,7 @@ impl Audio {
             .collect()
     }
 
-    pub(crate) fn check_start(&self, connection: u64) -> Result<()> {
+    pub(crate) fn check_start(&self, connection: u64, attachment: u64) -> Result<()> {
         ensure!(
             self.slots.len() < MAX_CAPTURES,
             "APP audio capture limit reached"
@@ -153,8 +153,8 @@ impl Audio {
             !self
                 .slots
                 .values()
-                .any(|s| s.scope.connection == connection),
-            "previous APP audio has not stopped"
+                .any(|s| s.scope.connection == connection && s.scope.attachment == attachment),
+            "previous APP audio for this attachment has not stopped"
         );
         Ok(())
     }
@@ -167,7 +167,7 @@ impl Audio {
         target: TrackedWindow,
         profile: AudioProfile,
     ) -> Result<u64> {
-        self.check_start(connection)?;
+        self.check_start(connection, attachment)?;
         target.validate()?;
         let generation = self.next;
         self.next = self

@@ -1,16 +1,22 @@
-//! The network decodes the negotiated profile for one authorized native output. The
-//! viewer thread owns control requests. WASAPI open, reset and teardown never
-//! run on either of those threads.
+//! Concurrent multi-APP remote audio playback.
+//!
+//! The network thread decodes negotiated packets into each active stream's
+//! WASAPI shared-mode playback ring. The viewer thread reconciles desired
+//! mapped-window streams (deduplicated per remote process tree so multiple
+//! windows of the same browser never double-play audio). Each active stream
+//! runs WASAPI open/render/teardown on its own lightweight background worker
+//! so neither the viewer UI thread nor the network thread ever blocks on COM.
 use crate::core::ClientCore;
 use anyhow::Result;
 use anyremote_session::{
-    Command, ServerEvent,
+    Command, ServerEvent, ViewTarget, WindowRole,
     audio::{AudioPacket, AudioProfile},
 };
 use anyremote_windows_audio_render::{AppDecoder, Endpoint, Playback};
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Write,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     thread,
     time::Instant,
 };
@@ -31,14 +37,8 @@ struct Stream {
 }
 
 #[derive(Default)]
-struct NativeState {
-    active: Option<Arc<Stream>>,
-    exit: bool,
-}
-#[derive(Default)]
 struct Shared {
-    state: Mutex<NativeState>,
-    changed: Condvar,
+    streams: Mutex<HashMap<u64, Arc<Stream>>>,
 }
 
 #[derive(Clone, Default)]
@@ -46,11 +46,15 @@ pub(crate) struct Receiver(Arc<Shared>);
 
 impl Receiver {
     pub(crate) fn packet(&self, frame: AudioPacket) {
-        let stream = self.0.state.lock().unwrap().active.clone();
-        let Some(stream) = stream.filter(|s| {
-            s.binding.attachment == frame.header().attachment
-                && s.binding.generation == frame.header().generation
-        }) else {
+        let header = frame.header();
+        let stream = {
+            let streams = self.0.streams.lock().unwrap_or_else(|e| e.into_inner());
+            streams
+                .get(&header.attachment)
+                .filter(|s| s.binding.generation == header.generation)
+                .cloned()
+        };
+        let Some(stream) = stream else {
             return;
         };
         match stream.decoder.lock().unwrap().decode(frame) {
@@ -69,238 +73,346 @@ impl Receiver {
             }
         }
     }
+
     pub(crate) fn clear(&self) {
-        self.replace(None);
+        let old: Vec<Arc<Stream>> = self
+            .0
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for stream in old {
+            let _ = stream.output.stop();
+        }
     }
-    fn replace(&self, next: Option<Arc<Stream>>) {
-        let mut state = self.0.state.lock().unwrap();
-        if let Some(previous) = state.active.take() {
+
+    fn insert(&self, stream: Arc<Stream>) {
+        let previous = self
+            .0
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(stream.binding.attachment, stream);
+        if let Some(previous) = previous {
             let _ = previous.output.stop();
         }
-        state.active = next;
-        drop(state);
-        self.0.changed.notify_one();
     }
-    fn worker(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        let mut previous: Option<Arc<Stream>> = None;
-        loop {
-            let state = self.0.state.lock().unwrap();
-            let state = self
-                .0
-                .changed
-                .wait_while(state, |s| {
-                    !s.exit
-                        && s.active.as_ref().is_none_or(|next| {
-                            previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, next))
-                        })
-                })
-                .unwrap();
-            if state.exit {
-                break;
-            }
-            let stream = state
-                .active
-                .as_ref()
-                .expect("worker woke for a new stream")
-                .clone();
-            drop(state);
-            if let Err(error) = stream.output.run(Endpoint::DefaultSpeaker, || {}) {
-                stream.error.lock().unwrap().replace(format!("{error:#}"));
-                wake();
-            }
-            previous = Some(stream);
+
+    fn remove(&self, attachment: u64) {
+        let previous = self
+            .0
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&attachment);
+        if let Some(previous) = previous {
+            let _ = previous.output.stop();
         }
     }
 }
 
-/// The Host owns one native capture per connection. Its terminal event is the
-/// release barrier, including when the selected attachment changed during Start.
+/// Per-attachment audio route. Its terminal `AppAudioStopped` event is the
+/// release barrier before that attachment can start a new capture generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Idle,
-    Starting {
-        attachment: u64,
-        request: u64,
-        profile: AudioProfile,
-    },
+    Starting { request: u64, profile: AudioProfile },
     Active(Binding),
-    Stopping {
-        binding: Binding,
-        request: u64,
-    },
+    Stopping { binding: Binding, request: u64 },
+}
+
+#[derive(Debug)]
+struct RouteEntry {
+    route: Route,
+    /// True while this attachment remains in the desired mapped audio set and
+    /// has already issued one Start; leaving the desired set clears it.
+    requested: bool,
+    render_error: Option<String>,
+}
+
+impl Default for RouteEntry {
+    fn default() -> Self {
+        Self {
+            route: Route::Idle,
+            requested: false,
+            render_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AudioGroupKey {
+    Process(u32, Option<u64>),
+    App(u64),
 }
 
 pub(crate) struct Output {
     receiver: Receiver,
-    worker: Option<thread::JoinHandle<()>>,
+    workers: Vec<thread::JoinHandle<()>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     connection: Option<u64>,
-    target: Option<u64>,
-    /// One Start per uninterrupted selection. Only sending Start sets this;
-    /// leaving the selection clears it even if the same attachment returns.
-    requested_for_selection: bool,
-    route: Route,
-    render_error: Option<String>,
+    routes: BTreeMap<u64, RouteEntry>,
 }
 
 impl Output {
     pub(crate) fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             receiver: Receiver::default(),
-            worker: None,
+            workers: Vec::new(),
             wake,
             connection: None,
-            target: None,
-            requested_for_selection: false,
-            route: Route::Idle,
-            render_error: None,
+            routes: BTreeMap::new(),
         }
     }
+
     pub(crate) fn receiver(&self) -> Receiver {
         self.receiver.clone()
     }
+
     pub(crate) fn diagnostic(&self) -> serde_json::Value {
-        let state = self.receiver.0.state.lock().unwrap();
-        let Some(stream) = &state.active else {
+        let streams = self
+            .receiver
+            .0
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if streams.is_empty() {
             return serde_json::Value::Null;
-        };
+        }
+        let mut entries: Vec<_> = streams.values().collect();
+        entries.sort_by_key(|s| s.binding.attachment);
+        if entries.len() == 1 {
+            let stream = entries[0];
+            return serde_json::json!({
+                "attachment": stream.binding.attachment,
+                "generation": stream.binding.generation,
+                "profile": stream.profile,
+                "last_sequence": stream.decoder.lock().unwrap().sequence(),
+                "rendered_frames": stream.output.rendered_frames(),
+            });
+        }
         serde_json::json!({
-            "attachment":stream.binding.attachment, "generation":stream.binding.generation,
-            "profile": stream.profile, "last_sequence":stream.decoder.lock().unwrap().sequence(), "rendered_frames":stream.output.rendered_frames()
+            "streams": entries.into_iter().map(|stream| serde_json::json!({
+                "attachment": stream.binding.attachment,
+                "generation": stream.binding.generation,
+                "profile": stream.profile,
+                "last_sequence": stream.decoder.lock().unwrap().sequence(),
+                "rendered_frames": stream.output.rendered_frames(),
+            })).collect::<Vec<_>>()
         })
     }
 
+    fn reap_finished_workers(&mut self) {
+        let mut alive = Vec::with_capacity(self.workers.len());
+        for handle in self.workers.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                alive.push(handle);
+            }
+        }
+        self.workers = alive;
+    }
+
+    fn desired_attachments(&self, core: &ClientCore, connection: u64) -> BTreeSet<u64> {
+        if !core.app_audio || !core.remote_allowed() {
+            return BTreeSet::new();
+        }
+        let selected_id = core.attachment.as_ref().map(|a| a.id);
+        // Group all mapped independent APP attachments by remote process tree so
+        // two mapped windows of the same browser share one ProcessTree capture.
+        let mut grouped: BTreeMap<AudioGroupKey, Vec<u64>> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let candidates = core.retained.values().chain(core.attachment.iter());
+        for att in candidates {
+            if att.connection_id != connection || !seen.insert(att.id) {
+                continue;
+            }
+            let ViewTarget::Window { app_id, window_id } = att.target else {
+                continue;
+            };
+            let win_info = core.windows.iter().find(|w| w.window_id == window_id);
+            if let Some(info) = win_info
+                && (info.role != WindowRole::Independent || info.transient_popup)
+            {
+                continue;
+            }
+            let key = match win_info {
+                Some(info) if info.process_id != 0 => {
+                    AudioGroupKey::Process(info.process_id, info.process_start_time)
+                }
+                _ => AudioGroupKey::App(app_id),
+            };
+            grouped.entry(key).or_default().push(att.id);
+        }
+
+        let mut desired = BTreeSet::new();
+        for mut ids in grouped.into_values() {
+            ids.sort_unstable();
+            // Keep an already-active/starting attachment stable to avoid audio
+            // glitches when another window of the same app opens or gains focus.
+            let chosen = ids
+                .iter()
+                .copied()
+                .find(|id| {
+                    self.routes.get(id).is_some_and(|entry| {
+                        entry.requested
+                            && matches!(entry.route, Route::Active(_) | Route::Starting { .. })
+                    })
+                })
+                .or_else(|| selected_id.filter(|sel| ids.contains(sel)))
+                .unwrap_or(ids[0]);
+            desired.insert(chosen);
+        }
+        desired
+    }
+
     pub(crate) fn sync(&mut self, core: &mut ClientCore) -> Result<()> {
+        self.reap_finished_workers();
         let connection = core.connection_id.filter(|_| core.connected());
         if self.connection != connection {
             self.receiver.clear();
             self.connection = connection;
-            self.target = None;
-            self.requested_for_selection = false;
-            self.route = Route::Idle;
-            self.render_error = None;
+            self.routes.clear();
         }
         let Some(connection) = connection else {
             return Ok(());
         };
-        let target = core
-            .attachment
-            .as_ref()
-            .filter(|a| {
-                a.connection_id == connection
-                    && core.app_audio
-                    && core.remote_allowed()
-                    && !core.switching.busy()
-                    && !core.input_view_changing()
-                    && a.target.window_id().is_some()
-            })
-            .map(|a| a.id);
-        if self.target != target {
-            // Local playback stops immediately, even if the source is still
-            // opening or the next selection changes again before it stops.
-            self.receiver.clear();
-            self.target = target;
-            self.requested_for_selection = false;
+
+        let desired = self.desired_attachments(core, connection);
+
+        // Mark routes that left the desired set as undesired and silence local
+        // playback immediately without waiting for the host Stop round-trip.
+        let tracked_ids: Vec<u64> = self.routes.keys().copied().collect();
+        for attachment in tracked_ids {
+            if !desired.contains(&attachment) {
+                self.receiver.remove(attachment);
+                if let Some(entry) = self.routes.get_mut(&attachment) {
+                    entry.requested = false;
+                }
+            }
+        }
+        for &attachment in &desired {
+            self.routes.entry(attachment).or_default();
         }
 
-        match self.route {
-            Route::Idle if !self.requested_for_selection => {
-                if let Some(attachment) = self.target {
-                    let profile = if core.app_audio_opus10 {
-                        AudioProfile::Opus10
-                    } else {
-                        AudioProfile::Pcm
-                    };
-                    let request = core.control(
-                        0,
-                        Command::StartAppAudio {
-                            attachment,
-                            profile,
-                        },
-                        Instant::now(),
-                    )?;
-                    self.route = Route::Starting {
-                        attachment,
-                        request,
-                        profile,
-                    };
-                    self.requested_for_selection = true;
-                }
-            }
-            Route::Active(binding) => {
-                let error = self.render_error.take().or_else(|| {
-                    self.receiver
-                        .0
-                        .state
-                        .lock()
-                        .unwrap()
-                        .active
-                        .as_ref()
-                        .and_then(|stream| stream.error.lock().unwrap().take())
-                });
-                if !self.requested_for_selection || error.is_some() {
-                    self.receiver.clear();
-                    if let Some(error) = error {
-                        let _ = writeln!(std::io::stderr().lock(), "Remote audio stopped: {error}");
+        let profile = if core.app_audio_opus10 {
+            AudioProfile::Opus10
+        } else {
+            AudioProfile::Pcm
+        };
+
+        let mut to_prune = Vec::new();
+        for (&attachment, entry) in &mut self.routes {
+            let is_desired = desired.contains(&attachment);
+            match entry.route {
+                Route::Idle => {
+                    if is_desired && !entry.requested {
+                        let request = core.control(
+                            0,
+                            Command::StartAppAudio {
+                                attachment,
+                                profile,
+                            },
+                            Instant::now(),
+                        )?;
+                        entry.route = Route::Starting { request, profile };
+                        entry.requested = true;
+                    } else if !is_desired {
+                        to_prune.push(attachment);
                     }
-                    let request = core.control(
-                        0,
-                        Command::StopAppAudio {
-                            attachment: binding.attachment,
-                            generation: binding.generation,
-                        },
-                        Instant::now(),
-                    )?;
-                    self.route = Route::Stopping { binding, request };
                 }
+                Route::Active(binding) => {
+                    let error = entry.render_error.take().or_else(|| {
+                        self.receiver
+                            .0
+                            .streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&attachment)
+                            .and_then(|stream| stream.error.lock().unwrap().take())
+                    });
+                    if !entry.requested || error.is_some() {
+                        self.receiver.remove(attachment);
+                        if let Some(error) = error {
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "Remote audio stopped (attachment={attachment}): {error}"
+                            );
+                        }
+                        let request = core.control(
+                            0,
+                            Command::StopAppAudio {
+                                attachment: binding.attachment,
+                                generation: binding.generation,
+                            },
+                            Instant::now(),
+                        )?;
+                        entry.route = Route::Stopping { binding, request };
+                    }
+                }
+                Route::Starting { .. } | Route::Stopping { .. } => {}
             }
-            _ => {}
+        }
+        for attachment in to_prune {
+            self.routes.remove(&attachment);
         }
         Ok(())
     }
+
     pub(crate) fn server(&mut self, event: &ServerEvent) {
-        match (self.route, event) {
-            (
-                Route::Starting {
-                    attachment: original,
+        match event {
+            ServerEvent::AppAudioStarted {
+                request_id,
+                attachment,
+                generation,
+                profile,
+            } => {
+                let Some(entry) = self.routes.get_mut(attachment) else {
+                    return;
+                };
+                let Route::Starting {
                     request,
                     profile: requested,
-                },
-                ServerEvent::AppAudioStarted {
-                    request_id,
-                    attachment,
-                    generation,
-                    profile,
-                },
-            ) if request == request_id.get() && original == *attachment => {
+                } = entry.route
+                else {
+                    return;
+                };
+                if request != request_id.get() {
+                    return;
+                }
                 let binding = Binding {
                     attachment: *attachment,
                     generation: *generation,
                 };
-                self.route = Route::Active(binding);
-                if self.requested_for_selection {
+                entry.route = Route::Active(binding);
+                if entry.requested {
                     if requested != *profile {
-                        self.render_error =
+                        entry.render_error =
                             Some("Host confirmed a different APP audio profile".into());
-                    } else if let Err(error) = self.start(binding, *profile) {
-                        self.render_error = Some(error.to_string());
+                    } else if let Err(error) = self.start_stream(binding, *profile)
+                        && let Some(entry) = self.routes.get_mut(attachment)
+                    {
+                        entry.render_error = Some(error.to_string());
                     }
                 }
             }
-            (
-                route,
-                ServerEvent::AppAudioStopped {
-                    request_id,
-                    attachment,
-                    generation,
-                    reason,
-                },
-            ) => {
+            ServerEvent::AppAudioStopped {
+                request_id,
+                attachment,
+                generation,
+                reason,
+            } => {
+                let Some(entry) = self.routes.get_mut(attachment) else {
+                    return;
+                };
                 let binding = Binding {
                     attachment: *attachment,
                     generation: *generation,
                 };
-                let released = match route {
+                let released = match entry.route {
                     Route::Active(active) => active == binding && request_id.is_none(),
                     Route::Stopping {
                         binding: active,
@@ -309,87 +421,89 @@ impl Output {
                     _ => false,
                 };
                 if released {
-                    self.receiver.clear();
-                    self.render_error = None;
-                    self.route = Route::Idle;
+                    self.receiver.remove(*attachment);
+                    entry.render_error = None;
+                    entry.route = Route::Idle;
                     if let Some(reason) = reason {
                         let _ = writeln!(
                             std::io::stderr().lock(),
-                            "Remote audio stopped: {}",
+                            "Remote audio stopped (attachment={attachment}): {}",
                             reason.message
                         );
                     }
                 }
             }
-            (
-                Route::Starting {
-                    attachment: original,
-                    request,
-                    ..
-                },
-                ServerEvent::Error {
-                    request_id,
-                    attachment,
-                    error,
-                },
-            ) if request == request_id.get() && attachment.is_none_or(|a| a == original) => {
-                self.route = Route::Idle;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "Remote audio start failed: {}",
-                    error.message
-                );
-            }
-            (
-                Route::Stopping { binding, request },
-                ServerEvent::Error {
-                    request_id,
-                    attachment,
-                    error,
-                },
-            ) if request == request_id.get()
-                && attachment.is_none_or(|a| a == binding.attachment) =>
-            {
-                // An error cannot confirm that native capture has exited. A
-                // subsequent unsolicited terminal event for this binding can.
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "Remote audio stop unconfirmed: {}",
-                    error.message
-                );
+            ServerEvent::Error {
+                request_id,
+                attachment,
+                error,
+            } => {
+                let Some(att) = attachment else {
+                    return;
+                };
+                let Some(entry) = self.routes.get_mut(att) else {
+                    return;
+                };
+                match entry.route {
+                    Route::Starting { request, .. } if request == request_id.get() => {
+                        entry.route = Route::Idle;
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "Remote audio start failed (attachment={att}): {}",
+                            error.message
+                        );
+                    }
+                    Route::Stopping { request, .. } if request == request_id.get() => {
+                        // An error cannot confirm that native capture has exited. A
+                        // subsequent unsolicited terminal event for this binding can.
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "Remote audio stop unconfirmed (attachment={att}): {}",
+                            error.message
+                        );
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
     }
-    fn start(&mut self, binding: Binding, profile: AudioProfile) -> Result<()> {
+
+    fn start_stream(&mut self, binding: Binding, profile: AudioProfile) -> Result<()> {
         let decoder = AppDecoder::new(binding.attachment, binding.generation, profile)?;
         let output = Playback::new()?;
-        if self.worker.is_none() {
-            let sink = self.receiver.clone();
-            let wake = self.wake.clone();
-            self.worker = Some(
-                thread::Builder::new()
-                    .name("remote-audio-output".into())
-                    .spawn(move || sink.worker(wake))?,
-            );
-        }
-        self.receiver.replace(Some(Arc::new(Stream {
+        let stream = Arc::new(Stream {
             binding,
             output,
             profile,
             decoder: Mutex::new(decoder),
             wake: self.wake.clone(),
             error: Default::default(),
-        })));
+        });
+        let worker_stream = Arc::clone(&stream);
+        let wake = self.wake.clone();
+        let worker = thread::Builder::new()
+            .name(format!("remote-audio-{}", binding.attachment))
+            .spawn(move || {
+                if let Err(error) = worker_stream.output.run(Endpoint::DefaultSpeaker, || {}) {
+                    worker_stream
+                        .error
+                        .lock()
+                        .unwrap()
+                        .replace(format!("{error:#}"));
+                    wake();
+                }
+            })?;
+        self.receiver.insert(stream);
+        self.workers.push(worker);
         Ok(())
     }
 }
+
 impl Drop for Output {
     fn drop(&mut self) {
         self.receiver.clear();
-        self.receiver.0.state.lock().unwrap().exit = true;
-        self.receiver.0.changed.notify_one();
-        if let Some(worker) = self.worker.take() {
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }

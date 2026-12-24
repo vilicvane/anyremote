@@ -418,7 +418,6 @@ impl Runtime {
             "viewport cleanup or configuration is pending"
         );
         ensure!(self.activation.is_none(), "native activation is pending");
-        self.cancel_leaving_audio_start(connection, attachment);
         self.supersede_view_selection();
         let cleanup = self.request_input_release();
         if self.defer_view_selection(connection, request, attachment, &cleanup) {

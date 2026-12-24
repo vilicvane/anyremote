@@ -1,11 +1,11 @@
 use super::{
     DisconnectReason,
     protocol::{
-        DisplayMonitorSpec, ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, PROTOCOL_HYBRID, ServerFrame,
-        build_client_info_pdu, build_display_layout_dvc, build_dvc_data_packets,
+        DisplayMonitorSpec, ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, PROTOCOL_HYBRID, RdpSndSink,
+        ServerFrame, build_client_info_pdu, build_display_layout_dvc, build_dvc_data_packets,
         build_mcs_connect_initial, build_rdpgfx_caps_advertise, build_x224_connection_request,
-        parse_dvc_first_len, parse_dvc_id, parse_x224_connection_confirm, read_u16_le, read_u32_le,
-        try_parse_server_frame, wrap_tpkt,
+        parse_dvc_first_len, parse_dvc_id, parse_x224_connection_confirm, push_u16_le, push_u32_le,
+        read_u16_le, read_u32_le, try_parse_server_frame, wrap_static_vc, wrap_tpkt,
     },
 };
 
@@ -27,26 +27,101 @@ fn x224_request_and_confirm_round_trip_hybrid_protocol() {
 }
 
 #[test]
-fn mcs_connect_initial_advertises_dynvc_gfx_and_monitor_layout() {
+fn mcs_connect_initial_advertises_dynvc_gfx_rdpsnd_and_monitor_layout() {
     let pdu = build_mcs_connect_initial(1920, 1080, 150, PROTOCOL_HYBRID);
     assert!(pdu.windows(8).any(|w| w == b"drdynvc\0"));
+    assert!(pdu.windows(8).any(|w| w == b"rdpsnd\0\0"));
     // CS_CORE earlyCapabilityFlags = 0x0567 includes DYNVC_GFX (0x0100) and MONITOR_LAYOUT (0x0040).
     let expected = 0x0567u16.to_le_bytes();
     assert!(pdu.windows(2).any(|w| w == expected));
 }
 
 #[test]
-fn client_info_pdu_sets_autologon_with_empty_wire_credentials() {
+fn client_info_pdu_sets_autologon_and_enables_rdpsnd_redirection() {
     let pdu = build_client_info_pdu();
     // SEC_INFO_PKT = 0x0040
     assert_eq!(read_u16_le(&pdu, 0), 0x0040);
     // INFO_AUTOLOGON = 0x00000008 must be set.
     let flags = read_u32_le(&pdu, 8);
     assert_ne!(flags & 0x0000_0008, 0);
+    // Neither INFO_NOAUDIOPLAYBACK (0x80000) nor INFO_REMOTECONSOLEAUDIO (0x2000) is set.
+    assert_eq!(flags & 0x0008_0000, 0);
+    assert_eq!(flags & 0x0000_2000, 0);
     // cbDomain, cbUserName, cbPassword must all be 0 (delegated by CredSSP).
     assert_eq!(read_u16_le(&pdu, 12), 0);
     assert_eq!(read_u16_le(&pdu, 14), 0);
     assert_eq!(read_u16_le(&pdu, 16), 0);
+}
+
+#[test]
+fn rdpsnd_sink_negotiates_48k_pcm_and_confirms_fragmented_wave2() {
+    let mut sink = RdpSndSink::default();
+
+    // Build SERVER_AUDIO_VERSION_AND_FORMATS with 2 formats: 44.1kHz PCM + 48kHz PCM.
+    let mut server_formats = Vec::new();
+    server_formats.extend_from_slice(&[0x07, 0x00]); // SNDC_FORMATS
+    push_u16_le(&mut server_formats, 20 + 36); // bodySize
+    push_u32_le(&mut server_formats, 0); // dwFlags
+    push_u32_le(&mut server_formats, 0); // dwVolume
+    push_u32_le(&mut server_formats, 0); // dwPitch
+    push_u16_le(&mut server_formats, 0); // wDGramPort
+    push_u16_le(&mut server_formats, 2); // wNumberOfFormats
+    server_formats.push(0); // cLastBlockConfirmed
+    push_u16_le(&mut server_formats, 6); // wVersion = 6
+    server_formats.push(0); // bPad
+    // Format 0: 44100 Hz, 2ch, 16-bit PCM
+    push_u16_le(&mut server_formats, 1);
+    push_u16_le(&mut server_formats, 2);
+    push_u32_le(&mut server_formats, 44_100);
+    push_u32_le(&mut server_formats, 44_100 * 4);
+    push_u16_le(&mut server_formats, 4);
+    push_u16_le(&mut server_formats, 16);
+    push_u16_le(&mut server_formats, 0);
+    // Format 1: 48000 Hz, 2ch, 16-bit PCM
+    push_u16_le(&mut server_formats, 1);
+    push_u16_le(&mut server_formats, 2);
+    push_u32_le(&mut server_formats, 48_000);
+    push_u32_le(&mut server_formats, 48_000 * 4);
+    push_u16_le(&mut server_formats, 4);
+    push_u16_le(&mut server_formats, 16);
+    push_u16_le(&mut server_formats, 0);
+
+    let replies = sink.handle_static_vc(&wrap_static_vc(&server_formats));
+    assert_eq!(replies.len(), 2);
+    let client_formats = &replies[0][8..];
+    assert_eq!(client_formats[0], 0x07); // SNDC_FORMATS
+    assert_eq!(read_u16_le(client_formats, 18), 1); // selected single 48kHz PCM format
+    assert_eq!(read_u16_le(client_formats, 21), 6); // wVersion = 6
+    assert_eq!(read_u32_le(client_formats, 24 + 4), 48_000); // 48kHz
+    let quality = &replies[1][8..];
+    assert_eq!(quality[0], 0x0C); // SNDC_QUALITYMODE
+    assert_eq!(read_u16_le(quality, 4), 2); // HIGH_QUALITY
+
+    // Training PDU echoes timestamp and pack size.
+    let training = [0x06, 0x00, 0x04, 0x00, 0x34, 0x12, 0x00, 0x04];
+    let tr_replies = sink.handle_static_vc(&wrap_static_vc(&training));
+    assert_eq!(tr_replies.len(), 1);
+    assert_eq!(&tr_replies[0][8..], &training);
+
+    // Fragmented SNDC_WAVE2 only sends SNDC_WAVECONFIRM after CHANNEL_FLAG_LAST.
+    let mut first_vc = Vec::new();
+    push_u32_le(&mut first_vc, 32);
+    push_u32_le(&mut first_vc, 0x0000_0001); // FIRST only
+    first_vc.extend_from_slice(&[
+        0x0D, 0x00, 28, 0x00, 0x78, 0x56, 0x00, 0x00, 42, 0, 0, 0, 1, 2, 3, 4,
+    ]);
+    assert!(sink.handle_static_vc(&first_vc).is_empty());
+
+    let mut last_vc = Vec::new();
+    push_u32_le(&mut last_vc, 32);
+    push_u32_le(&mut last_vc, 0x0000_0002); // LAST only
+    last_vc.extend_from_slice(&[0u8; 16]);
+    let wave_replies = sink.handle_static_vc(&last_vc);
+    assert_eq!(wave_replies.len(), 1);
+    let confirm = &wave_replies[0][8..];
+    assert_eq!(confirm[0], 0x05); // SNDC_WAVECONFIRM
+    assert_eq!(read_u16_le(confirm, 4), 0x5678);
+    assert_eq!(confirm[6], 42);
 }
 
 #[test]

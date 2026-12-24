@@ -320,6 +320,7 @@ impl RemoteConfig {
                             id: attempt
                                 .bind(format_args!("tray-{session}-{connection}-{}", icon.icon_id)),
                             backend_id: self.backend_id.clone(),
+                            source_id: icon.icon_id.clone(),
                             title: icon.title.clone(),
                             app_name: icon.app_name.clone(),
                             icon_url: icon

@@ -797,7 +797,9 @@ fn publish_service_status(
 
 fn stop_direct_child(state_dir: &Path, child: Process) {
     let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
-    let _ = child.wait(Duration::from_secs(5));
+    if !matches!(child.wait(Duration::from_secs(5)), Ok(Some(_))) {
+        let _ = child.lifetime().terminate(1, Duration::from_secs(2));
+    }
     let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
 }
 

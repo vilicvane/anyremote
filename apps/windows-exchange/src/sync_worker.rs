@@ -35,6 +35,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use tokio::sync::mpsc as tokio_mpsc;
 use windows::Win32::{
     Foundation::HANDLE,
     System::{
@@ -142,13 +143,15 @@ fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<Op
 pub(crate) enum ClipboardSyncBackend {
     InProcess(NativeClipboardSync),
     MediumWorker(MediumWorkerProxy),
+    #[cfg(test)]
+    Noop(Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl ClipboardSyncBackend {
     pub(crate) fn start(
         medium_worker_flag: Option<&'static str>,
         fetcher: Arc<dyn RemoteFetcher>,
-        events: mpsc::Sender<LocalClipboardEvent>,
+        events: tokio_mpsc::Sender<LocalClipboardEvent>,
     ) -> Result<Self> {
         if let Some(flag) = medium_worker_flag
             && current_process_has_ui_access()
@@ -167,6 +170,8 @@ impl ClipboardSyncBackend {
         match self {
             Self::InProcess(native) => native.apply_remote_offer(offer),
             Self::MediumWorker(proxy) => proxy.apply_remote_offer(offer),
+            #[cfg(test)]
+            Self::Noop(_) => {}
         }
     }
 
@@ -174,6 +179,8 @@ impl ClipboardSyncBackend {
         match self {
             Self::InProcess(native) => native.clear_remote(),
             Self::MediumWorker(proxy) => proxy.clear_remote(),
+            #[cfg(test)]
+            Self::Noop(_) => {}
         }
     }
 
@@ -185,6 +192,17 @@ impl ClipboardSyncBackend {
         match self {
             Self::InProcess(native) => native.read_local_format(generation, format),
             Self::MediumWorker(proxy) => proxy.read_local_format(generation, format),
+            #[cfg(test)]
+            Self::Noop(_) => bail!("noop backend"),
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        match self {
+            Self::InProcess(native) => native.shutdown(),
+            Self::MediumWorker(proxy) => proxy.shutdown(),
+            #[cfg(test)]
+            Self::Noop(flag) => flag.store(true, Ordering::Release),
         }
     }
 }
@@ -192,22 +210,26 @@ impl ClipboardSyncBackend {
 type PendingPayloadMap = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Option<Vec<u8>>>>>>;
 type StreamChannelMap = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Result<Option<Vec<u8>>>>>>>;
 
+struct MediumWorkerRuntime {
+    child: Child,
+    _job: OwnedHandle,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
 /// Parent-side proxy managing the persistent medium-integrity worker process.
 pub(crate) struct MediumWorkerProxy {
     stdin: Arc<Mutex<BufWriter<ChildStdin>>>,
     next_req: AtomicU64,
     pending_reads: PendingPayloadMap,
     active_streams: Arc<Mutex<HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>>,
-    child: Child,
-    _job: OwnedHandle,
-    reader_thread: Option<JoinHandle<()>>,
+    runtime: Mutex<Option<MediumWorkerRuntime>>,
 }
 
 impl MediumWorkerProxy {
     fn start(
         flag: &str,
         fetcher: Arc<dyn RemoteFetcher>,
-        events: mpsc::Sender<LocalClipboardEvent>,
+        events: tokio_mpsc::Sender<LocalClipboardEvent>,
     ) -> Result<Self> {
         let exe = std::env::current_exe().context("locate clipboard sync worker executable")?;
         // SAFETY: creates a private kill-on-close JobObject owned by `_job`.
@@ -277,10 +299,11 @@ impl MediumWorkerProxy {
                 while let Ok(Some(msg)) = read_frame::<WorkerToHost>(&mut reader) {
                     match msg {
                         WorkerToHost::LocalOffer { offer, file_paths } => {
-                            let _ = events.send(LocalClipboardEvent::Offer { offer, file_paths });
+                            let _ =
+                                events.try_send(LocalClipboardEvent::Offer { offer, file_paths });
                         }
                         WorkerToHost::LocalCleared => {
-                            let _ = events.send(LocalClipboardEvent::Cleared);
+                            let _ = events.try_send(LocalClipboardEvent::Cleared);
                         }
                         WorkerToHost::ReadLocalFormatReply { req_id, payload } => {
                             if let Some(tx) = reader_pending
@@ -431,10 +454,45 @@ impl MediumWorkerProxy {
             next_req: AtomicU64::new(1),
             pending_reads,
             active_streams,
-            child,
-            _job: job,
-            reader_thread: Some(reader_thread),
+            runtime: Mutex::new(Some(MediumWorkerRuntime {
+                child,
+                _job: job,
+                reader_thread: Some(reader_thread),
+            })),
         })
+    }
+
+    fn shutdown(&self) {
+        let Some(mut rt) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        for cancel in self
+            .active_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            cancel.store(true, Ordering::Release);
+        }
+        self.send(&HostToWorker::Shutdown);
+        // Give the medium-integrity worker a brief bounded window to clear any
+        // owned remote clipboard placeholder before force-terminating it.
+        // SAFETY: waits at most 300ms on owned child process handle.
+        unsafe {
+            let _ = WaitForSingleObject(HANDLE(rt.child.as_raw_handle()), 300);
+        }
+        if rt.child.try_wait().ok().flatten().is_none() {
+            let _ = rt.child.kill();
+        }
+        let _ = rt.child.wait();
+        if let Some(t) = rt.reader_thread.take() {
+            let _ = t.join();
+        }
     }
 
     fn send(&self, msg: &HostToWorker) {
@@ -477,28 +535,7 @@ impl MediumWorkerProxy {
 
 impl Drop for MediumWorkerProxy {
     fn drop(&mut self) {
-        for cancel in self
-            .active_streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-        {
-            cancel.store(true, Ordering::Release);
-        }
-        self.send(&HostToWorker::Shutdown);
-        // Give the medium-integrity worker a brief bounded window to clear any
-        // owned remote clipboard placeholder before force-terminating it.
-        // SAFETY: waits at most 300ms on owned child process handle.
-        unsafe {
-            let _ = WaitForSingleObject(HANDLE(self.child.as_raw_handle()), 300);
-        }
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
-        if let Some(t) = self.reader_thread.take() {
-            let _ = t.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -672,14 +709,14 @@ pub fn run_clipboard_sync_worker() -> Result<()> {
         stream_channels: Arc::default(),
     });
 
-    let (ev_tx, ev_rx) = mpsc::channel::<LocalClipboardEvent>();
+    let (ev_tx, mut ev_rx) = tokio_mpsc::channel::<LocalClipboardEvent>(32);
     let native = NativeClipboardSync::start(Arc::clone(&fetcher) as Arc<dyn RemoteFetcher>, ev_tx)?;
 
     let ev_stdout = Arc::clone(&stdout);
     let ev_thread = thread::Builder::new()
         .name("clipboard-sync-worker-events".into())
         .spawn(move || {
-            while let Ok(ev) = ev_rx.recv() {
+            while let Some(ev) = ev_rx.blocking_recv() {
                 let msg = match ev {
                     LocalClipboardEvent::Offer { offer, file_paths } => {
                         WorkerToHost::LocalOffer { offer, file_paths }

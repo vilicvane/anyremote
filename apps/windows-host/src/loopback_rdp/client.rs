@@ -3,7 +3,7 @@
 use crate::loopback_rdp::{
     local_computer_name,
     protocol::{
-        self, DISPLAY_CONTROL_CHANNEL_NAME, DisplayMonitorSpec,
+        self, AUDIO_PLAYBACK_DVC_CHANNEL_NAME, DISPLAY_CONTROL_CHANNEL_NAME, DisplayMonitorSpec,
         ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, GRAPHICS_CHANNEL_NAME, PROTOCOL_HYBRID,
         ServerFrame, WEBAUTHN_CHANNEL_NAME,
     },
@@ -403,7 +403,10 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     );
     stream.write_all_encrypted(&ci)?;
     let resp_body = read_tpkt_encrypted_blocking(&mut stream)?;
-    let (global_chan, drdynvc_chan) = protocol::parse_sc_net(&resp_body)?;
+    let mcs_channels = protocol::parse_sc_net(&resp_body)?;
+    let global_chan = mcs_channels.global;
+    let drdynvc_chan = mcs_channels.drdynvc;
+    let rdpsnd_chan = mcs_channels.rdpsnd;
 
     // 4. MCS Erect Domain + Attach User
     stream.write_all_encrypted(&protocol::wrap_x224_data(&[0x04, 0x01, 0x00, 0x01, 0x00]))?;
@@ -418,6 +421,9 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     // 5. MCS Channel Join
     let mut channels = vec![user_id, global_chan];
     if let Some(c) = drdynvc_chan {
+        channels.push(c);
+    }
+    if let Some(c) = rdpsnd_chan {
         channels.push(c);
     }
     for chan in channels {
@@ -452,6 +458,8 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut active = false;
     let mut disp_dvc_id: Option<u32> = None;
     let mut disp_caps_ready = false;
+    let mut audio_dvc_id: Option<u32> = None;
+    let mut rdpsnd_dvc_sink = protocol::RdpSndSink::default();
     let mut pending_monitors: Option<Vec<DisplayMonitorSpec>> = None;
     let mut applied_monitors: Option<Vec<DisplayMonitorSpec>> = None;
     let mut webauthn_pipe_path: Option<String> = None;
@@ -459,6 +467,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut last_error_info: Option<u32> = None;
     let mut ready_signaled = false;
     let mut fontmap_at: Option<Instant> = None;
+    let mut rdpsnd_sink = protocol::RdpSndSink::default();
 
     loop {
         if is_event_set(shared.stop_event.0) {
@@ -653,7 +662,13 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
 
                         let is_disp = name == DISPLAY_CONTROL_CHANNEL_NAME;
                         let is_gfx = name == GRAPHICS_CHANNEL_NAME;
-                        let mut accept = is_disp || is_gfx;
+                        let is_audio_dvc = name == AUDIO_PLAYBACK_DVC_CHANNEL_NAME;
+                        let mut accept = is_disp || is_gfx || is_audio_dvc;
+
+                        if is_audio_dvc {
+                            audio_dvc_id = Some(ch_id);
+                            rdpsnd_dvc_sink = protocol::RdpSndSink::default();
+                        }
 
                         if name == WEBAUTHN_CHANNEL_NAME
                             && let Some(pipe_path) = webauthn_pipe_path.as_deref()
@@ -726,6 +741,16 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                                     }
                                 }
                             }
+                        } else if Some(ch_id) == audio_dvc_id {
+                            for raw in
+                                rdpsnd_dvc_sink.handle_dvc_chunk(cmd == 0x02, first_total_len, data)
+                            {
+                                for pkt in protocol::build_dvc_data_packets(ch_id, &raw) {
+                                    stream.write_all_encrypted(&protocol::encode_mcs_send_data(
+                                        user_id, chan, &pkt,
+                                    ))?;
+                                }
+                            }
                         } else if let Some(relay) = webauthn_relays.get_mut(&ch_id) {
                             if cmd == 0x02 {
                                 relay.pending_buf.clear();
@@ -758,10 +783,20 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                                 disp_dvc_id = None;
                                 disp_caps_ready = false;
                             }
+                            if audio_dvc_id == Some(ch_id) {
+                                audio_dvc_id = None;
+                                rdpsnd_dvc_sink = protocol::RdpSndSink::default();
+                            }
                             webauthn_relays.remove(&ch_id);
                         }
                     }
                     _ => {}
+                }
+            } else if Some(chan) == rdpsnd_chan {
+                for reply in rdpsnd_sink.handle_static_vc(payload) {
+                    stream.write_all_encrypted(&protocol::encode_mcs_send_data(
+                        user_id, chan, &reply,
+                    ))?;
                 }
             }
         }

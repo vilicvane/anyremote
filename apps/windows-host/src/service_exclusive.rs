@@ -1178,7 +1178,9 @@ impl ExclusiveRun {
         if wait != WAIT_OBJECT_0 {
             // SAFETY: signal stop so host shuts down cleanly.
             let _ = unsafe { SetEvent(events.stop.0) };
-            let _ = host.wait(Duration::from_secs(3));
+            if !matches!(host.wait(Duration::from_secs(3)), Ok(Some(_))) {
+                let _ = host.lifetime().terminate(1, Duration::from_secs(2));
+            }
             drop(display_server);
             rollback(&mut rdp, &fresh_session);
 
@@ -1293,7 +1295,9 @@ impl ExclusiveRun {
 
         // SAFETY: signals owned manual-reset Stop event so host exits cleanly.
         let _ = unsafe { SetEvent(self.events.stop.0) };
-        let _ = self.host.wait(HOST_STOP_TIMEOUT);
+        if !matches!(self.host.wait(HOST_STOP_TIMEOUT), Ok(Some(_))) {
+            let _ = self.host.lifetime().terminate(1, Duration::from_secs(2));
+        }
 
         self.rdp.disconnect();
 

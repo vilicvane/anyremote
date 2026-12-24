@@ -31,6 +31,10 @@ pub enum TrayCatalogState {
 pub struct RemoteTrayIcon {
     pub id: String,
     pub backend_id: String,
+    /// Stable host-side tray icon identifier (`NotifyIconSettings` subkey)
+    /// preserved across reconnects and restarts for deterministic local `uID`.
+    #[serde(skip)]
+    pub source_id: String,
     pub title: String,
     #[serde(default)]
     pub app_name: Option<String>,

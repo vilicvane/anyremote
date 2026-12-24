@@ -9,7 +9,6 @@ pub(super) struct PendingStart {
     attachment: u64,
     target: TrackedWindow,
     profile: AudioProfile,
-    was_selected: bool,
     desktop_revision: u64,
     authority_revision: u64,
     deadline: Instant,
@@ -75,15 +74,13 @@ impl Runtime {
                         ErrorCode::Unavailable,
                         "APP process audio was not locally authorized",
                     ))
-                } else if self.pending_audio_starts.contains_key(&connection) {
+                } else if self
+                    .pending_audio_starts
+                    .contains_key(&(connection, attachment))
+                {
                     Some(Self::failure(
                         ErrorCode::Busy,
-                        "an APP audio start is already pending",
-                    ))
-                } else if self.view_selection_from(connection, attachment) {
-                    Some(Self::failure(
-                        ErrorCode::StaleAttachment,
-                        "audio selection is changing",
+                        "an APP audio start is already pending for this attachment",
                     ))
                 } else {
                     None
@@ -98,15 +95,14 @@ impl Runtime {
                         .start(connection, request.id, attachment, target, profile)?;
                     return Ok(true);
                 }
-                self.audio.check_start(connection)?;
+                self.audio.check_start(connection, attachment)?;
                 self.pending_audio_starts.insert(
-                    connection,
+                    (connection, attachment),
                     PendingStart {
                         request: request.id,
                         attachment,
                         target,
                         profile,
-                        was_selected: self.state.snapshot().selected_attachment == Some(attachment),
                         desktop_revision: self.input_desktop.current().revision,
                         authority_revision: self.authority.info().revision,
                         // A continuously changing catalog must also finish the original
@@ -141,31 +137,15 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(super) fn expire_audio_start_for_test(&mut self, connection: u64) {
+    pub(super) fn expire_audio_start_for_test(&mut self, connection: u64, attachment: u64) {
         self.pending_audio_starts
-            .get_mut(&connection)
+            .get_mut(&(connection, attachment))
             .expect("pending audio start")
             .deadline = Instant::now();
     }
 
-    pub(super) fn cancel_leaving_audio_start(&mut self, connection: u64, new_selection: u64) {
-        if self
-            .pending_audio_starts
-            .get(&connection)
-            .is_some_and(|start| start.was_selected && start.attachment != new_selection)
-        {
-            self.reject_audio_start(
-                connection,
-                Self::failure(
-                    ErrorCode::StaleAttachment,
-                    "audio selection changed before capture started",
-                ),
-            );
-        }
-    }
-
-    fn reject_audio_start(&mut self, connection: u64, error: Failure) {
-        if let Some(start) = self.pending_audio_starts.remove(&connection) {
+    fn reject_audio_start(&mut self, connection: u64, attachment: u64, error: Failure) {
+        if let Some(start) = self.pending_audio_starts.remove(&(connection, attachment)) {
             self.audio_start_error(connection, start.request, start.attachment, error);
         }
     }
@@ -208,11 +188,7 @@ impl Runtime {
         let current = self
             .retained_audio_root(connection, start.attachment)
             .map_err(|error| Self::failure(control_error_code(&error), error))?;
-        if current.id() != start.target.id()
-            || (start.was_selected
-                && (self.state.snapshot().selected_attachment != Some(start.attachment)
-                    || self.view_selection_from(connection, start.attachment)))
-        {
+        if current.id() != start.target.id() {
             return Err(Self::failure(
                 ErrorCode::StaleAttachment,
                 "audio target changed before capture started",
@@ -227,21 +203,21 @@ impl Runtime {
         Ok(self.audio_catalog_ready())
     }
 
-    fn advance_audio_start(&mut self, connection: u64) {
-        let Some(pending) = self.pending_audio_starts.get(&connection) else {
+    fn advance_audio_start(&mut self, connection: u64, attachment: u64) {
+        let Some(pending) = self.pending_audio_starts.get(&(connection, attachment)) else {
             return;
         };
         match self.audio_start_ready(connection, pending) {
             Ok(false) => return,
             Err(error) => {
-                self.reject_audio_start(connection, error);
+                self.reject_audio_start(connection, attachment, error);
                 return;
             }
             Ok(true) => {}
         }
         let start = self
             .pending_audio_starts
-            .remove(&connection)
+            .remove(&(connection, attachment))
             .expect("checked pending start");
         if let Err(error) = self.audio.start(
             connection,
@@ -262,11 +238,11 @@ impl Runtime {
     pub(super) fn cancel_audio_attachment(&mut self, connection: u64, attachment: u64) {
         if self
             .pending_audio_starts
-            .get(&connection)
-            .is_some_and(|start| start.attachment == attachment)
+            .contains_key(&(connection, attachment))
         {
             self.reject_audio_start(
                 connection,
+                attachment,
                 Self::failure(
                     ErrorCode::StaleAttachment,
                     "audio view retired before capture started",
@@ -277,11 +253,12 @@ impl Runtime {
             .cancel_matching(Some(connection), Some(attachment));
     }
     pub(super) fn cancel_audio_connection(&mut self, connection: u64) {
-        self.pending_audio_starts.remove(&connection);
+        self.pending_audio_starts
+            .retain(|&(conn, _), _| conn != connection);
         self.audio.cancel_matching(Some(connection), None);
     }
     pub(super) fn cancel_audio_all(&mut self) {
-        for connection in self
+        for (connection, attachment) in self
             .pending_audio_starts
             .keys()
             .copied()
@@ -289,6 +266,7 @@ impl Runtime {
         {
             self.reject_audio_start(
                 connection,
+                attachment,
                 Self::failure(
                     ErrorCode::SessionUnavailable,
                     "audio authority ended before capture started",
@@ -299,13 +277,13 @@ impl Runtime {
     }
 
     pub(super) fn advance_audio(&mut self) {
-        for connection in self
+        for (connection, attachment) in self
             .pending_audio_starts
             .keys()
             .copied()
             .collect::<Vec<_>>()
         {
-            self.advance_audio_start(connection);
+            self.advance_audio_start(connection, attachment);
         }
         for (scope, original) in self.audio.scopes() {
             if !self.app_audio

@@ -1,8 +1,8 @@
 use super::*;
 use crate::core::Effect;
 use anyremote_session::{
-    Attachment, CleanupResult, ControlRequest, ErrorCode, Failure, InputDesktopState, RequestId,
-    ViewTarget, WindowsSessionInfo, WindowsSessionState,
+    Attachment, CleanupResult, ControlRequest, ErrorCode, Failure, Geometry, InputDesktopState,
+    RequestId, ViewTarget, WindowInfo, WindowRole, WindowsSessionInfo, WindowsSessionState,
 };
 
 fn connected(connection: u64) -> ClientCore {
@@ -32,15 +32,54 @@ fn connected(connection: u64) -> ClientCore {
     core
 }
 
-fn select(core: &mut ClientCore, attachment: u64) {
-    core.attachment = Some(Attachment {
+fn make_attachment(core: &ClientCore, attachment: u64, app_id: u64, window_id: u64) -> Attachment {
+    Attachment {
         id: attachment,
         connection_id: core.connection_id.unwrap(),
-        target: ViewTarget::Window {
-            app_id: attachment,
-            window_id: attachment,
+        target: ViewTarget::Window { app_id, window_id },
+    }
+}
+
+fn select(core: &mut ClientCore, attachment: u64) {
+    core.attachment = Some(make_attachment(core, attachment, attachment, attachment));
+}
+
+fn retain(core: &mut ClientCore, attachment: u64, app_id: u64, window_id: u64) {
+    core.retained.insert(
+        attachment,
+        make_attachment(core, attachment, app_id, window_id),
+    );
+}
+
+fn window_info(window_id: u64, app_id: u64, pid: u32, role: WindowRole, popup: bool) -> WindowInfo {
+    WindowInfo {
+        window_id,
+        app_id,
+        parent_window_id: None,
+        role,
+        transient_popup: popup,
+        title: format!("win-{window_id}"),
+        app_name: Some("App".into()),
+        app_group_id: None,
+        process_id: pid,
+        process_start_time: Some(1000),
+        dpi: 96,
+        monitor_dpi: 96,
+        geometry: Geometry {
+            position_revision: 1,
+            layout_revision: 1,
+            input_revision: 1,
+            window: [0, 0, 800, 600],
+            client: [0, 0, 800, 600],
+            capture_origin: [0, 0],
         },
-    });
+        visible: true,
+        minimized: false,
+        foreground: false,
+        enabled: true,
+        frame: None,
+        mode: None,
+    }
 }
 
 fn sync(output: &mut Output, core: &mut ClientCore) -> Vec<ControlRequest> {
@@ -109,7 +148,7 @@ const A: Binding = Binding {
 };
 
 #[test]
-fn switch_silences_the_old_sink_and_waits_for_its_native_end_before_starting_the_latest_app() {
+fn unmapping_silences_old_sink_and_waits_for_its_native_end_before_restarting_same_attachment() {
     let mut core = connected(7);
     let mut output = Output::new(Arc::new(|| {}));
     select(&mut core, A.attachment);
@@ -125,14 +164,18 @@ fn switch_silences_the_old_sink_and_waits_for_its_native_end_before_starting_the
         wake: Arc::new(|| {}),
         error: Default::default(),
     });
-    output.receiver.replace(Some(stream.clone()));
-    output.route = Route::Active(A);
+    output.receiver.insert(stream.clone());
+    output.routes.get_mut(&A.attachment).unwrap().route = Route::Active(A);
     stream.output.push(&[0; 4]).unwrap();
-    select(&mut core, 4);
+
+    // Removing attachment A silences it locally and sends StopAppAudio.
+    core.attachment = None;
     let stopping = only(&mut output, &mut core, stop(A));
     assert!(stream.output.push(&[0; 4]).is_err());
     assert!(output.diagnostic().is_null());
-    select(&mut core, 5);
+
+    // Re-adding attachment A before Stop finishes must wait for exact stop event.
+    select(&mut core, A.attachment);
     for irrelevant in [
         stopped(Some(stopping), Binding { attachment: 4, ..A }),
         stopped(Some(stopping), Binding { generation: 9, ..A }),
@@ -143,9 +186,107 @@ fn switch_silences_the_old_sink_and_waits_for_its_native_end_before_starting_the
         assert!(sync(&mut output, &mut core).is_empty());
     }
     output.server(&stopped(None, A));
-    only(&mut output, &mut core, start(5));
+    only(&mut output, &mut core, start(A.attachment));
     output.server(&stopped(Some(stopping), A));
     assert!(sync(&mut output, &mut core).is_empty());
+}
+
+#[test]
+fn multiple_mapped_apps_stream_audio_concurrently_even_while_switching_focus() {
+    let mut core = connected(1);
+    let mut output = Output::new(Arc::new(|| {}));
+    retain(&mut core, 3, 10, 100);
+    retain(&mut core, 5, 20, 200);
+    core.windows
+        .push(window_info(100, 10, 1000, WindowRole::Independent, false));
+    core.windows
+        .push(window_info(200, 20, 2000, WindowRole::Independent, false));
+    core.attachment = Some(core.retained[&3].clone());
+
+    let cmds = sync(&mut output, &mut core);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].command, start(3));
+    assert_eq!(cmds[1].command, start(5));
+
+    // Mark both active without touching real WASAPI speakers.
+    output.routes.get_mut(&3).unwrap().route = Route::Active(Binding {
+        attachment: 3,
+        generation: 1,
+    });
+    output.routes.get_mut(&5).unwrap().route = Route::Active(Binding {
+        attachment: 5,
+        generation: 2,
+    });
+
+    // Switching focus from browser (3) to chat app (5) must NOT stop browser audio.
+    core.attachment = Some(core.retained[&5].clone());
+    assert!(sync(&mut output, &mut core).is_empty());
+    assert_eq!(
+        output.routes[&3].route,
+        Route::Active(Binding {
+            attachment: 3,
+            generation: 1
+        })
+    );
+    assert_eq!(
+        output.routes[&5].route,
+        Route::Active(Binding {
+            attachment: 5,
+            generation: 2
+        })
+    );
+
+    // Unmapping chat app (5) stops ONLY 5 while browser (3) stays active.
+    core.retained.remove(&5);
+    core.attachment = Some(core.retained[&3].clone());
+    only(
+        &mut output,
+        &mut core,
+        stop(Binding {
+            attachment: 5,
+            generation: 2,
+        }),
+    );
+}
+
+#[test]
+fn same_process_windows_deduplicate_to_one_capture_and_popups_are_ignored() {
+    let mut core = connected(1);
+    let mut output = Output::new(Arc::new(|| {}));
+    // Two independent browser windows sharing PID 44540 + one transient popup menu.
+    retain(&mut core, 6, 101, 600);
+    retain(&mut core, 7, 102, 700);
+    retain(&mut core, 8, 103, 800);
+    core.windows
+        .push(window_info(600, 101, 44540, WindowRole::Independent, false));
+    core.windows
+        .push(window_info(700, 102, 44540, WindowRole::Independent, false));
+    core.windows
+        .push(window_info(800, 103, 99999, WindowRole::Independent, true));
+    core.attachment = Some(core.retained[&6].clone());
+
+    only(&mut output, &mut core, start(6));
+    output.routes.get_mut(&6).unwrap().route = Route::Active(Binding {
+        attachment: 6,
+        generation: 9,
+    });
+
+    // Focusing second browser window (7) keeps active capture on 6 without double-audio.
+    core.attachment = Some(core.retained[&7].clone());
+    assert!(sync(&mut output, &mut core).is_empty());
+
+    // Closing first browser window (6) stops 6 and seamlessly starts 7 for the same browser.
+    core.retained.remove(&6);
+    let cmds = sync(&mut output, &mut core);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(
+        cmds[0].command,
+        stop(Binding {
+            attachment: 6,
+            generation: 9
+        })
+    );
+    assert_eq!(cmds[1].command, start(7));
 }
 
 #[test]
@@ -155,7 +296,7 @@ fn superseded_start_is_held_until_denied_or_its_exact_late_generation_stops() {
         let mut output = Output::new(Arc::new(|| {}));
         select(&mut core, A.attachment);
         let starting = only(&mut output, &mut core, start(A.attachment));
-        select(&mut core, 5);
+        core.attachment = None;
         assert!(sync(&mut output, &mut core).is_empty());
         output.server(&started(
             starting,
@@ -165,45 +306,15 @@ fn superseded_start_is_held_until_denied_or_its_exact_late_generation_stops() {
         assert!(sync(&mut output, &mut core).is_empty());
         if admitted {
             output.server(&started(starting, A, AudioProfile::Pcm));
-            assert!(output.worker.is_none());
+            assert!(output.workers.is_empty());
             let stopping = only(&mut output, &mut core, stop(A));
             assert!(sync(&mut output, &mut core).is_empty());
             output.server(&stopped(Some(stopping), A));
         } else {
             output.server(&failed(starting, A.attachment));
         }
-        only(&mut output, &mut core, start(5));
-    }
-}
-
-#[test]
-fn reselecting_the_same_app_does_not_inherit_its_previous_start_result() {
-    for admitted in [false, true] {
-        let mut core = connected(1);
-        let mut output = Output::new(Arc::new(|| {}));
         select(&mut core, A.attachment);
-        let previous = only(&mut output, &mut core, start(A.attachment));
-        select(&mut core, 5);
-        assert!(sync(&mut output, &mut core).is_empty());
-        select(&mut core, A.attachment);
-        assert!(sync(&mut output, &mut core).is_empty());
-
-        if admitted {
-            output.server(&started(previous, A, AudioProfile::Pcm));
-            assert!(
-                output.worker.is_none(),
-                "superseded audio reached the device"
-            );
-            let stopping = only(&mut output, &mut core, stop(A));
-            output.server(&stopped(Some(stopping), A));
-        } else {
-            output.server(&failed(previous, A.attachment));
-        }
-
-        let current = only(&mut output, &mut core, start(A.attachment));
-        assert_ne!(previous, current);
-        output.server(&failed(current, A.attachment));
-        assert!(sync(&mut output, &mut core).is_empty());
+        only(&mut output, &mut core, start(A.attachment));
     }
 }
 
@@ -217,7 +328,7 @@ fn revoked_failed_and_misnegotiated_routes_are_not_restarted_on_every_sync() {
         match outcome {
             0 => output.server(&failed(opening, A.attachment)),
             1 => {
-                output.route = Route::Active(A);
+                output.routes.get_mut(&A.attachment).unwrap().route = Route::Active(A);
                 output.server(&stopped(None, A));
             }
             _ => {
@@ -226,7 +337,7 @@ fn revoked_failed_and_misnegotiated_routes_are_not_restarted_on_every_sync() {
                 output.server(&stopped(Some(stopping), A));
             }
         }
-        assert!(output.worker.is_none());
+        assert!(output.workers.is_empty());
         assert!(sync(&mut output, &mut core).is_empty());
         select(&mut core, 4);
         only(&mut output, &mut core, start(4));
@@ -239,55 +350,16 @@ fn disconnect_retires_the_barrier_without_sending_a_stop_to_a_new_connection() {
     let mut output = Output::new(Arc::new(|| {}));
     select(&mut core, A.attachment);
     let old = only(&mut output, &mut core, start(A.attachment));
-    output.route = Route::Active(A);
-    select(&mut core, 4);
+    output.routes.get_mut(&A.attachment).unwrap().route = Route::Active(A);
+    core.attachment = None;
     only(&mut output, &mut core, stop(A));
     core.on_disconnected("test").unwrap();
     assert!(sync(&mut output, &mut core).is_empty());
     output.server(&started(old, A, AudioProfile::Pcm));
-    assert!(output.worker.is_none());
+    assert!(output.workers.is_empty());
     core = connected(6);
     select(&mut core, 4);
     only(&mut output, &mut core, start(4));
     output.server(&stopped(None, A));
     assert!(sync(&mut output, &mut core).is_empty());
-}
-
-#[test]
-fn pending_view_selection_stops_old_sound_before_the_host_acknowledges_selection() {
-    use crate::core::ViewAction;
-    let mut core = connected(1);
-    let mut output = Output::new(Arc::new(|| {}));
-    for attachment in [5, A.attachment] {
-        select(&mut core, attachment);
-        core.retained
-            .insert(attachment, core.attachment.clone().unwrap());
-    }
-    only(&mut output, &mut core, start(A.attachment));
-    output.route = Route::Active(A);
-    core.request_native_view(ViewAction::Select(5), Instant::now())
-        .unwrap();
-    let select_request = core
-        .take_effects()
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::Control(c) if c.command == (Command::SelectView { attachment: 5 }) => {
-                Some(c.id)
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(core.attachment.as_ref().unwrap().id, A.attachment);
-    let stopping = only(&mut output, &mut core, stop(A));
-    core.server(
-        ServerEvent::ViewSelected {
-            request_id: select_request,
-            attachment: 5,
-        },
-        Instant::now(),
-    )
-    .unwrap();
-    assert!(sync(&mut output, &mut core).is_empty());
-    output.server(&stopped(Some(stopping), A));
-    only(&mut output, &mut core, start(5));
 }

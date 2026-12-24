@@ -8,9 +8,28 @@ pub(crate) const PROTOCOL_HYBRID: u32 = 0x0000_0002;
 pub(crate) const ERRINFO_DISCONNECTED_BY_OTHERCONNECTION: u32 = 0x0000_0005;
 pub(crate) const DISPLAY_CONTROL_CHANNEL_NAME: &str = "Microsoft::Windows::RDS::DisplayControl";
 pub(crate) const GRAPHICS_CHANNEL_NAME: &str = "Microsoft::Windows::RDS::Graphics";
+pub(crate) const AUDIO_PLAYBACK_DVC_CHANNEL_NAME: &str = "AUDIO_PLAYBACK_DVC";
 pub(crate) const WEBAUTHN_CHANNEL_NAME: &str = "WebAuthN_Channel";
 
 pub(crate) const DYNVC_MAX_DATA_CHUNK: usize = 1580;
+
+const CHANNEL_FLAG_FIRST: u32 = 0x0000_0001;
+const CHANNEL_FLAG_LAST: u32 = 0x0000_0002;
+const RDPSND_MAX_CONTROL_PDU_BYTES: usize = 64 * 1024;
+const SNDC_WAVE: u8 = 0x02;
+const SNDC_WAVECONFIRM: u8 = 0x05;
+const SNDC_TRAINING: u8 = 0x06;
+const SNDC_FORMATS: u8 = 0x07;
+const SNDC_QUALITYMODE: u8 = 0x0C;
+const SNDC_WAVE2: u8 = 0x0D;
+const WAVE_FORMAT_PCM: u16 = 0x0001;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct McsChannels {
+    pub(crate) global: u16,
+    pub(crate) drdynvc: Option<u16>,
+    pub(crate) rdpsnd: Option<u16>,
+}
 
 /// One virtual monitor requested via `MS-RDPEDISP` `DISPLAYCONTROL_MONITOR_LAYOUT_PDU`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,13 +286,15 @@ pub(crate) fn build_mcs_connect_initial(
     push_u32_le(&mut cs_cluster, 0x0000_0001); // REDIRECTION_SUPPORTED
     push_u32_le(&mut cs_cluster, 0);
 
-    // CS_NET (0xC003) - single static virtual channel: "drdynvc"
-    let mut cs_net = Vec::with_capacity(20);
+    // CS_NET (0xC003) - static virtual channels: "drdynvc" + "rdpsnd"
+    let mut cs_net = Vec::with_capacity(32);
     push_u16_le(&mut cs_net, 0xC003);
-    push_u16_le(&mut cs_net, 20);
-    push_u32_le(&mut cs_net, 1);
+    push_u16_le(&mut cs_net, 32);
+    push_u32_le(&mut cs_net, 2);
     cs_net.extend_from_slice(b"drdynvc\0");
     push_u32_le(&mut cs_net, 0x8000_0000); // CHANNEL_OPTION_INITIALIZED
+    cs_net.extend_from_slice(b"rdpsnd\0\0");
+    push_u32_le(&mut cs_net, 0xC000_0000); // CHANNEL_OPTION_INITIALIZED | CHANNEL_OPTION_ENCRYPT_RDP
 
     let mut gcc_blocks = Vec::new();
     gcc_blocks.extend_from_slice(&cs_core);
@@ -309,7 +330,7 @@ pub(crate) fn build_mcs_connect_initial(
     wrap_x224_data(&mcs)
 }
 
-pub(crate) fn parse_sc_net(mcs_resp: &[u8]) -> io::Result<(u16, Option<u16>)> {
+pub(crate) fn parse_sc_net(mcs_resp: &[u8]) -> io::Result<McsChannels> {
     let marker = b"McDn";
     let pos = mcs_resp
         .windows(4)
@@ -325,8 +346,9 @@ pub(crate) fn parse_sc_net(mcs_resp: &[u8]) -> io::Result<(u16, Option<u16>)> {
         off += 1;
     }
 
-    let mut global_chan = 1003u16;
-    let mut drdynvc_chan = None;
+    let mut global = 1003u16;
+    let mut drdynvc = None;
+    let mut rdpsnd = None;
     while off + 4 <= mcs_resp.len() {
         let btype = read_u16_le(mcs_resp, off);
         let blen = read_u16_le(mcs_resp, off + 2) as usize;
@@ -334,15 +356,22 @@ pub(crate) fn parse_sc_net(mcs_resp: &[u8]) -> io::Result<(u16, Option<u16>)> {
             break;
         }
         if btype == 0x0C03 && blen >= 8 {
-            global_chan = read_u16_le(mcs_resp, off + 4);
+            global = read_u16_le(mcs_resp, off + 4);
             let count = read_u16_le(mcs_resp, off + 6) as usize;
-            if count >= 1 && off + 8 + 2 <= mcs_resp.len() {
-                drdynvc_chan = Some(read_u16_le(mcs_resp, off + 8));
+            if count >= 1 && off + 10 <= mcs_resp.len() {
+                drdynvc = Some(read_u16_le(mcs_resp, off + 8));
+            }
+            if count >= 2 && off + 12 <= mcs_resp.len() {
+                rdpsnd = Some(read_u16_le(mcs_resp, off + 10));
             }
         }
         off += blen;
     }
-    Ok((global_chan, drdynvc_chan))
+    Ok(McsChannels {
+        global,
+        drdynvc,
+        rdpsnd,
+    })
 }
 
 pub(crate) fn encode_mcs_send_data(user_id: u16, channel_id: u16, payload: &[u8]) -> Vec<u8> {
@@ -373,8 +402,11 @@ pub(crate) fn build_client_info_pdu() -> Vec<u8> {
     push_u32_le(&mut pkt, 0); // CodePage
     // INFO_MOUSE(0x1) | INFO_DISABLECTRLALTDEL(0x2) | INFO_AUTOLOGON(0x8) | INFO_UNICODE(0x10)
     // | INFO_MAXIMIZESHELL(0x20) | INFO_LOGONNOTIFY(0x40) | INFO_ENABLEWINDOWSKEY(0x100)
-    // | INFO_LOGONERRORS(0x10000) | INFO_NOAUDIOPLAYBACK(0x80000)
-    push_u32_le(&mut pkt, 0x0009_017B);
+    // | INFO_LOGONERRORS(0x10000)
+    // Intentionally omit INFO_NOAUDIOPLAYBACK (0x80000) and INFO_REMOTECONSOLEAUDIO (0x2000)
+    // so Windows exposes an active silent "Remote Audio" endpoint routed to our `rdpsnd` sink
+    // instead of disabling session audio or playing out loud on the workstation speakers.
+    push_u32_le(&mut pkt, 0x0001_017B);
     push_u16_le(&mut pkt, 0); // cbDomain (delegated via CredSSP)
     push_u16_le(&mut pkt, 0); // cbUserName (delegated via CredSSP)
     push_u16_le(&mut pkt, 0); // cbPassword (delegated via CredSSP)
@@ -855,4 +887,261 @@ pub(crate) fn parse_dvc_first_len(hdr: u8, bytes: &[u8]) -> Option<(usize, usize
         2 if bytes.len() >= 4 => Some((4, read_u32_le(bytes, 0) as usize)),
         _ => None,
     }
+}
+
+/// Silent `[MS-RDPEA]` (`rdpsnd`) static virtual-channel state machine.
+///
+/// Gives the headless loopback RDP session an active 48 kHz stereo PCM
+/// "Remote Audio" render endpoint so browsers and desktop apps actually render
+/// audio into the Windows Audio Engine (allowing AnyRemote's WASAPI
+/// ProcessTree loopback to capture and forward mapped-app audio), while
+/// acknowledging and discarding RDP wave chunks without touching physical
+/// workstation speakers.
+#[derive(Default)]
+pub(crate) struct RdpSndSink {
+    control_buf: Vec<u8>,
+    discarding_wave2: Option<(u16, u8)>,
+    expecting_legacy_wave: Option<(u16, u8)>,
+    discarding_unknown: bool,
+    dvc_expected_len: Option<usize>,
+    dvc_received_len: usize,
+}
+
+impl RdpSndSink {
+    /// Process one MCS static-VC payload on `rdpsnd` and return zero or more
+    /// static-VC-wrapped replies ready for `encode_mcs_send_data`.
+    pub(crate) fn handle_static_vc(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+        if payload.len() < 8 {
+            return Vec::new();
+        }
+        let flags = read_u32_le(payload, 4);
+        let chunk = &payload[8..];
+        let is_first = (flags & CHANNEL_FLAG_FIRST) != 0;
+        let is_last = (flags & CHANNEL_FLAG_LAST) != 0;
+        self.handle_fragment(is_first, is_last, chunk)
+            .into_iter()
+            .map(|raw| wrap_static_vc(&raw))
+            .collect()
+    }
+
+    /// Process one `AUDIO_PLAYBACK_DVC` (`drdynvc`) DATA_FIRST/DATA chunk and
+    /// return zero or more raw `[MS-RDPEA]` PDUs to wrap with `build_dvc_data_packets`.
+    pub(crate) fn handle_dvc_chunk(
+        &mut self,
+        is_first_cmd: bool,
+        first_total_len: Option<usize>,
+        chunk: &[u8],
+    ) -> Vec<Vec<u8>> {
+        if is_first_cmd {
+            let total = first_total_len.unwrap_or(chunk.len());
+            self.dvc_expected_len = Some(total);
+            self.dvc_received_len = chunk.len();
+            let is_last = self.dvc_received_len >= total;
+            if is_last {
+                self.dvc_expected_len = None;
+                self.dvc_received_len = 0;
+            }
+            return self.handle_fragment(true, is_last, chunk);
+        }
+        if let Some(total) = self.dvc_expected_len {
+            self.dvc_received_len = self.dvc_received_len.saturating_add(chunk.len());
+            let is_last = self.dvc_received_len >= total;
+            if is_last {
+                self.dvc_expected_len = None;
+                self.dvc_received_len = 0;
+            }
+            self.handle_fragment(false, is_last, chunk)
+        } else {
+            self.handle_fragment(true, true, chunk)
+        }
+    }
+
+    fn handle_fragment(&mut self, is_first: bool, is_last: bool, chunk: &[u8]) -> Vec<Vec<u8>> {
+        if is_first {
+            self.control_buf.clear();
+            self.discarding_wave2 = None;
+            self.discarding_unknown = false;
+
+            if let Some((ts, block_no)) = self.expecting_legacy_wave.take() {
+                // Legacy SNDC_WAVE data PDU follows SNDC_WAVEINFO as raw bytes.
+                self.discarding_wave2 = Some((ts, block_no));
+            } else if let Some(&msg_type) = chunk.first() {
+                match msg_type {
+                    SNDC_WAVE2 => {
+                        if chunk.len() >= 12 {
+                            let ts = read_u16_le(chunk, 4);
+                            let block_no = chunk[8];
+                            self.discarding_wave2 = Some((ts, block_no));
+                        } else {
+                            self.discarding_unknown = true;
+                        }
+                    }
+                    SNDC_WAVE => {
+                        if chunk.len() >= 12 {
+                            let ts = read_u16_le(chunk, 4);
+                            let block_no = chunk[8];
+                            self.expecting_legacy_wave = Some((ts, block_no));
+                        }
+                        self.discarding_unknown = true;
+                    }
+                    SNDC_FORMATS | SNDC_TRAINING if chunk.len() <= RDPSND_MAX_CONTROL_PDU_BYTES => {
+                        self.control_buf.extend_from_slice(chunk);
+                    }
+                    _ => {
+                        self.discarding_unknown = true;
+                    }
+                }
+            }
+        } else if !self.discarding_unknown && self.discarding_wave2.is_none() {
+            if self.control_buf.len().saturating_add(chunk.len()) <= RDPSND_MAX_CONTROL_PDU_BYTES {
+                self.control_buf.extend_from_slice(chunk);
+            } else {
+                self.control_buf.clear();
+                self.discarding_unknown = true;
+            }
+        }
+
+        if !is_last {
+            return Vec::new();
+        }
+
+        if let Some((ts, block_no)) = self.discarding_wave2.take() {
+            return vec![build_rdpsnd_wave_confirm(ts, block_no)];
+        }
+        if self.discarding_unknown {
+            self.discarding_unknown = false;
+            return Vec::new();
+        }
+
+        let pdu = std::mem::take(&mut self.control_buf);
+        self.handle_control_pdu(&pdu)
+    }
+
+    fn handle_control_pdu(&mut self, pdu: &[u8]) -> Vec<Vec<u8>> {
+        if pdu.len() < 4 {
+            return Vec::new();
+        }
+        match pdu[0] {
+            SNDC_FORMATS => build_rdpsnd_formats_replies(pdu),
+            SNDC_TRAINING if pdu.len() >= 8 => {
+                let ts = read_u16_le(pdu, 4);
+                let pack_size = read_u16_le(pdu, 6);
+                vec![build_rdpsnd_training_confirm(ts, pack_size)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn build_rdpsnd_wave_confirm(timestamp: u16, block_no: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(SNDC_WAVECONFIRM);
+    out.push(0);
+    push_u16_le(&mut out, 4);
+    push_u16_le(&mut out, timestamp);
+    out.push(block_no);
+    out.push(0);
+    out
+}
+
+fn build_rdpsnd_training_confirm(timestamp: u16, pack_size: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(SNDC_TRAINING);
+    out.push(0);
+    push_u16_le(&mut out, 4);
+    push_u16_le(&mut out, timestamp);
+    push_u16_le(&mut out, pack_size);
+    out
+}
+
+fn build_rdpsnd_quality_mode(mode: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.push(SNDC_QUALITYMODE);
+    out.push(0);
+    push_u16_le(&mut out, 4);
+    push_u16_le(&mut out, mode);
+    push_u16_le(&mut out, 0);
+    out
+}
+
+fn default_pcm_48k_stereo_format() -> Vec<u8> {
+    let mut fmt = Vec::with_capacity(18);
+    push_u16_le(&mut fmt, WAVE_FORMAT_PCM); // wFormatTag
+    push_u16_le(&mut fmt, 2); // nChannels
+    push_u32_le(&mut fmt, 48_000); // nSamplesPerSec
+    push_u32_le(&mut fmt, 48_000 * 4); // nAvgBytesPerSec
+    push_u16_le(&mut fmt, 4); // nBlockAlign
+    push_u16_le(&mut fmt, 16); // wBitsPerSample
+    push_u16_le(&mut fmt, 0); // cbSize
+    fmt
+}
+
+fn build_rdpsnd_formats_replies(server_pdu: &[u8]) -> Vec<Vec<u8>> {
+    // 4-byte header + 20-byte fixed SERVER_AUDIO_VERSION_AND_FORMATS body.
+    if server_pdu.len() < 24 {
+        return Vec::new();
+    }
+    let num_formats = read_u16_le(server_pdu, 18) as usize;
+    let server_version = read_u16_le(server_pdu, 21);
+
+    let mut off = 24usize;
+    let mut preferred_48k: Option<Vec<u8>> = None;
+    let mut fallback_pcm: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..num_formats {
+        if off + 18 > server_pdu.len() {
+            break;
+        }
+        let tag = read_u16_le(server_pdu, off);
+        let channels = read_u16_le(server_pdu, off + 2);
+        let sample_rate = read_u32_le(server_pdu, off + 4);
+        let bits = read_u16_le(server_pdu, off + 14);
+        let cb_size = read_u16_le(server_pdu, off + 16) as usize;
+        let entry_len = 18usize.saturating_add(cb_size);
+        if off.saturating_add(entry_len) > server_pdu.len() {
+            break;
+        }
+        if tag == WAVE_FORMAT_PCM && cb_size == 0 {
+            let entry = server_pdu[off..off + entry_len].to_vec();
+            if channels == 2 && sample_rate == 48_000 && bits == 16 && preferred_48k.is_none() {
+                preferred_48k = Some(entry);
+            } else if fallback_pcm.len() < 4 {
+                fallback_pcm.push(entry);
+            }
+        }
+        off += entry_len;
+    }
+
+    let selected: Vec<Vec<u8>> = if let Some(exact) = preferred_48k {
+        vec![exact]
+    } else if !fallback_pcm.is_empty() {
+        fallback_pcm
+    } else {
+        vec![default_pcm_48k_stereo_format()]
+    };
+
+    let negotiated_version = server_version.min(6);
+    let formats_bytes: usize = selected.iter().map(Vec::len).sum();
+    let body_size = (20 + formats_bytes) as u16;
+    let mut reply = Vec::with_capacity(4 + body_size as usize);
+    reply.push(SNDC_FORMATS);
+    reply.push(0);
+    push_u16_le(&mut reply, body_size);
+    push_u32_le(&mut reply, 0x0000_0001); // TSSNDCAPS_ALIVE
+    push_u32_le(&mut reply, 0xFFFF_FFFF); // dwVolume (full stereo)
+    push_u32_le(&mut reply, 0); // dwPitch
+    push_u16_le(&mut reply, 0); // wDGramPort
+    push_u16_le(&mut reply, selected.len() as u16);
+    reply.push(0); // cLastBlockConfirmed
+    push_u16_le(&mut reply, negotiated_version);
+    reply.push(0); // bPad
+    for fmt in &selected {
+        reply.extend_from_slice(fmt);
+    }
+
+    let mut out = vec![reply];
+    if negotiated_version >= 6 {
+        // HIGH_QUALITY (0x0002) keeps the negotiated 48 kHz stereo PCM format active.
+        out.push(build_rdpsnd_quality_mode(0x0002));
+    }
+    out
 }

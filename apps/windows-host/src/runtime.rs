@@ -251,7 +251,7 @@ struct Runtime {
     allow_passkey: bool,
     app_audio: bool,
     audio: crate::audio::Audio,
-    pending_audio_starts: HashMap<u64, audio::PendingStart>,
+    pending_audio_starts: HashMap<(u64, u64), audio::PendingStart>,
     microphone: crate::microphone::Microphone,
     microphone_endpoint: Option<String>,
     display_targets: Vec<TrackedDisplay>,

@@ -349,8 +349,8 @@ fn pending_start_is_cancelled_by_scope_loss_before_any_native_worker() {
 }
 
 #[test]
-fn selected_a_to_b_to_a_never_revives_the_original_pending_audio_request() {
-    if isolated("selected_a_to_b_to_a_never_revives_the_original_pending_audio_request") {
+fn switching_selected_view_keeps_background_mapped_audio_pending_and_active() {
+    if isolated("switching_selected_view_keeps_background_mapped_audio_pending_and_active") {
         return;
     }
     let mut fixture = Fixture::new();
@@ -359,23 +359,50 @@ fn selected_a_to_b_to_a_never_revives_the_original_pending_audio_request() {
         .host
         .select_view(fixture.connection, RequestId::new(721).unwrap(), 2)
         .unwrap();
-    assert!(fixture.host.pending_audio_starts.is_empty());
-    fixture
-        .host
-        .select_view(fixture.connection, RequestId::new(722).unwrap(), 1)
-        .unwrap();
+    // Switching focus to attachment 2 must NOT cancel mapped attachment 1's audio.
+    assert_eq!(fixture.host.pending_audio_starts.len(), 1);
+    fixture.start(722, 2);
+    assert_eq!(fixture.host.pending_audio_starts.len(), 2);
     fixture.recovered();
+    let mut captures = vec![
+        fixture.starts.try_recv().unwrap(),
+        fixture.starts.try_recv().unwrap(),
+    ];
+    captures.sort_by_key(|c| c.scope.attachment);
+    assert_eq!(
+        captures
+            .iter()
+            .map(|c| (c.request.get(), c.scope.attachment))
+            .collect::<Vec<_>>(),
+        [(720, 1), (722, 2)]
+    );
+    for capture in &captures {
+        capture.ready();
+    }
+    fixture.host.advance_audio();
     let events = fixture.drain();
-    assert_eq!(errors(&events, 720), [ErrorCode::StaleAttachment]);
-    assert!(starts(&events).is_empty());
-    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
+    let mut started = starts(&events);
+    started.sort_by_key(|s| s.1);
+    assert_eq!(
+        started,
+        [
+            (720, 1, captures[0].scope.generation),
+            (722, 2, captures[1].scope.generation),
+        ]
+    );
+    assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 2);
+    fixture.host.cancel_audio_all();
+    for capture in &captures {
+        capture.finish();
+    }
+    fixture.host.advance_audio();
     fixture.assert_no_worker();
     fixture.assert_hidden();
 }
 
 #[test]
-fn selection_waiting_on_text_already_cancels_pending_audio_without_switching_views() {
-    if isolated("selection_waiting_on_text_already_cancels_pending_audio_without_switching_views") {
+fn selection_waiting_on_text_keeps_background_audio_alive_while_deferring_focus() {
+    if isolated("selection_waiting_on_text_keeps_background_audio_alive_while_deferring_focus") {
         return;
     }
     let mut fixture = Fixture::new();
@@ -393,12 +420,18 @@ fn selection_waiting_on_text_already_cancels_pending_audio_without_switching_vie
         .host
         .select_view(fixture.connection, RequestId::new(731).unwrap(), 2)
         .unwrap();
-    assert!(fixture.host.pending_audio_starts.is_empty());
+    assert_eq!(fixture.host.pending_audio_starts.len(), 1);
     assert!(fixture.host.view_selection_deadline().is_some());
     assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
     fixture.recovered();
-    assert_eq!(errors(&fixture.drain(), 730), [ErrorCode::StaleAttachment]);
-    fixture.assert_no_worker();
+    let capture = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture.request.get(), 730);
+    capture.ready();
+    fixture.host.advance_audio();
+    assert_eq!(
+        starts(&fixture.drain()),
+        [(730, 1, capture.scope.generation)]
+    );
     fixture
         .host
         .text
@@ -409,7 +442,10 @@ fn selection_waiting_on_text_already_cancels_pending_audio_without_switching_vie
     assert!(errors(&completed, 731).is_empty(), "{completed:?}");
     assert_eq!(selections(&completed), [(731, 2)]);
     assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 2);
-    assert!(starts(&completed).is_empty());
+    fixture.host.cancel_audio_all();
+    capture.finish();
+    fixture.host.advance_audio();
+    fixture.assert_no_worker();
     fixture.assert_hidden();
 }
 
@@ -424,14 +460,14 @@ fn pending_deadline_and_duplicates_finish_requests_without_replacing_the_origina
     fixture.start(740, 1);
     let deadline = fixture.host.audio_start_deadline();
     fixture.start(741, 1);
-    fixture.start(742, 2);
     assert_eq!(fixture.host.audio_start_deadline(), deadline);
     assert_eq!(fixture.host.pending_audio_starts.len(), 1);
     let duplicates = fixture.drain();
     assert_eq!(errors(&duplicates, 741), [ErrorCode::Busy]);
-    assert_eq!(errors(&duplicates, 742), [ErrorCode::Busy]);
     assert!(errors(&duplicates, 740).is_empty());
-    fixture.host.expire_audio_start_for_test(fixture.connection);
+    fixture
+        .host
+        .expire_audio_start_for_test(fixture.connection, 1);
     for _ in 0..3 {
         fixture.host.advance_audio();
     }
@@ -443,30 +479,44 @@ fn pending_deadline_and_duplicates_finish_requests_without_replacing_the_origina
 }
 
 #[test]
-fn explicitly_requested_passive_neighbor_keeps_its_own_scope_and_cannot_be_stolen() {
-    if isolated("explicitly_requested_passive_neighbor_keeps_its_own_scope_and_cannot_be_stolen") {
+fn explicitly_requested_passive_neighbor_runs_concurrently_with_active_window_audio() {
+    if isolated("explicitly_requested_passive_neighbor_runs_concurrently_with_active_window_audio")
+    {
         return;
     }
     let mut fixture = Fixture::new();
     fixture.start(750, 2);
     assert_eq!(fixture.host.active.as_ref().unwrap().identity.id, 1);
     fixture.recovered();
-    let capture = fixture.starts.try_recv().unwrap();
-    assert_eq!(capture.scope.attachment, 2);
-    assert_eq!(capture.target.id(), fixture.targets[1].id());
-    assert_ne!(capture.target.id(), fixture.targets[0].id());
+    let capture2 = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture2.scope.attachment, 2);
+    assert_eq!(capture2.target.id(), fixture.targets[1].id());
+    assert_ne!(capture2.target.id(), fixture.targets[0].id());
+    // Starting attachment 1 while attachment 2 is active runs concurrently.
     fixture.start(751, 1);
+    let capture1 = fixture.starts.try_recv().unwrap();
+    assert_eq!(capture1.scope.attachment, 1);
+    assert_eq!(capture1.target.id(), fixture.targets[0].id());
+    // Duplicate start on attachment 2 while already active is rejected.
+    fixture.start(752, 2);
     let duplicate = fixture.drain();
-    assert_eq!(errors(&duplicate, 751).len(), 1);
+    assert_eq!(errors(&duplicate, 752).len(), 1);
     assert!(fixture.starts.try_recv().is_err());
-    capture.ready();
+    capture2.ready();
+    capture1.ready();
     fixture.host.advance_audio();
+    let mut started = starts(&fixture.drain());
+    started.sort_by_key(|s| s.1);
     assert_eq!(
-        starts(&fixture.drain()),
-        [(750, 2, capture.scope.generation)]
+        started,
+        [
+            (751, 1, capture1.scope.generation),
+            (750, 2, capture2.scope.generation),
+        ]
     );
     fixture.host.cancel_audio_connection(fixture.connection);
-    capture.finish();
+    capture2.finish();
+    capture1.finish();
     fixture.host.advance_audio();
     fixture.assert_no_worker();
     fixture.assert_hidden();
@@ -560,10 +610,8 @@ fn duplicate_pending_requests_cannot_replace_the_route_that_eventually_starts() 
     let mut fixture = Fixture::new();
     fixture.start(770, 1);
     fixture.start(771, 1);
-    fixture.start(772, 2);
     let rejected = fixture.drain();
     assert_eq!(errors(&rejected, 771), [ErrorCode::Busy]);
-    assert_eq!(errors(&rejected, 772), [ErrorCode::Busy]);
     assert!(errors(&rejected, 770).is_empty());
     fixture.assert_no_worker();
     fixture.recovered();

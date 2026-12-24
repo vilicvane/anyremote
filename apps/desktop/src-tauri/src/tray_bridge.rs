@@ -1,11 +1,18 @@
-//! Reconciles user-opted-in remote tray icons with local Tauri `TrayIcon`
-//! instances on the Windows notification area.
+//! Reconciles user-opted-in remote tray icons with native Windows notification
+//! area (`Shell_NotifyIconW`) icons using deterministic, stable `uID`s.
 //!
 //! Invariants (`Record 98`):
 //! - Default OFF: never creates a local tray icon unless `icon.mapped == true`
 //!   and its owning `Backend` is `"online"`.
 //! - Immediate cleanup: toggling off, remote `NIM_DELETE`, session restriction,
-//!   or disconnect removes the corresponding local `TrayIcon` immediately.
+//!   or disconnect removes the corresponding local tray icon immediately.
+//! - Stable Win32 identity: Windows 11 persists taskbar pin/promote state
+//!   (`HKCU\Control Panel\NotifyIconSettings`) by `(ExecutablePath, uID)` when
+//!   `NIF_GUID` is unset. Each mirrored icon derives a deterministic `uID` from
+//!   `(backend_id, source_id)` in a reserved range (`0x4000_0000..=0x7FFF_FFFF`)
+//!   that never collides with Tauri/`tray-icon`'s runtime counter, so pinned
+//!   positions survive restarts, in-place binary updates, Explorer restarts,
+//!   and disconnects/reconnects regardless of icon arrival order.
 //! - Left-click (`PrimaryClick`) and right-click (`ContextClick`) forward
 //!   directly to the owning remote session and source tray icon; if a primary
 //!   or context activation causes an unmapped independent window on that remote
@@ -18,38 +25,198 @@ use crate::{
 };
 use anyremote_session::TrayIconAction;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ffi::c_void,
     io::Cursor,
+    mem::size_of,
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+        atomic::{AtomicIsize, AtomicU32, Ordering},
     },
 };
-use tauri::{
-    AppHandle, Manager, WebviewWindow,
-    image::Image,
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+use tauri::{AppHandle, Manager, WebviewWindow, image::Image};
+use windows::{
+    Win32::{
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM},
+        Graphics::Gdi::{
+            BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, CreateBitmap, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteObject,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Shell::{
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
+            WindowsAndMessaging::{
+                CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
+                DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, HICON, ICONINFO,
+                MSGFLT_ALLOW, RegisterClassW, RegisterWindowMessageW, WM_APP, WM_LBUTTONUP,
+                WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            },
+        },
+    },
+    core::w,
 };
+
+const WM_MIRRORED_TRAY: u32 = WM_APP + 77;
+const MIRRORED_UID_BASE: u32 = 0x4000_0000;
+const MIRRORED_UID_MASK: u32 = 0x3FFF_FFFF;
 
 #[derive(Clone, PartialEq, Eq)]
 struct DesiredTray {
+    stable_key: String,
+    uid_seed: u32,
     token: String,
     tooltip: String,
     icon_url: Option<String>,
 }
 
+struct OwnedIcon(isize);
+
+impl OwnedIcon {
+    fn from_image(img: &Image<'_>) -> Option<Self> {
+        let width = img.width();
+        let height = img.height();
+        let rgba = img.rgba();
+        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        if width == 0 || height == 0 || rgba.len() < pixel_count.checked_mul(4)? {
+            return None;
+        }
+
+        let header = BITMAPV5HEADER {
+            bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: width as i32,
+            bV5Height: -(height as i32), // top-down DIB
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5RedMask: 0x00FF_0000,
+            bV5GreenMask: 0x0000_FF00,
+            bV5BlueMask: 0x0000_00FF,
+            bV5AlphaMask: 0xFF00_0000,
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: allocates a 32bpp top-down DIB section and returns a valid pixel buffer pointer.
+        let color_bmp = unsafe {
+            CreateDIBSection(
+                None,
+                (&raw const header).cast::<BITMAPINFO>(),
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .ok()?
+        };
+        if bits.is_null() {
+            // SAFETY: frees newly created GDI bitmap on unexpected null buffer.
+            let _ = unsafe { DeleteObject(color_bmp.into()) };
+            return None;
+        }
+
+        // SAFETY: `bits` points to `pixel_count * 4` writable bytes owned by `color_bmp`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixel_count * 4) };
+        for (src_px, dst_px) in rgba[..pixel_count * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2]; // B
+            dst_px[1] = src_px[1]; // G
+            dst_px[2] = src_px[0]; // R
+            dst_px[3] = src_px[3]; // A
+        }
+
+        // SAFETY: allocates a 1bpp monochrome mask bitmap matching icon dimensions.
+        let mask_bmp = unsafe { CreateBitmap(width as i32, height as i32, 1, 1, None) };
+        if mask_bmp.is_invalid() {
+            // SAFETY: releases `color_bmp` before returning on failure.
+            let _ = unsafe { DeleteObject(color_bmp.into()) };
+            return None;
+        }
+
+        let info = ICONINFO {
+            fIcon: TRUE,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        // SAFETY: `CreateIconIndirect` copies both bitmaps into a new independent `HICON`.
+        let hicon = unsafe { CreateIconIndirect(&info) }.ok();
+        // SAFETY: both temporary GDI bitmaps are owned by this function and no longer needed.
+        unsafe {
+            let _ = DeleteObject(mask_bmp.into());
+            let _ = DeleteObject(color_bmp.into());
+        }
+
+        let hicon = hicon?;
+        if hicon.is_invalid() {
+            return None;
+        }
+        Some(Self(hicon.0 as isize))
+    }
+
+    fn raw(&self) -> HICON {
+        HICON(self.0 as *mut c_void)
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: destroys owned `HICON` created via `CreateIconIndirect` once.
+            let _ = unsafe { DestroyIcon(self.raw()) };
+        }
+    }
+}
+
 struct ActiveTray {
-    local_id: String,
+    uid: u32,
+    icon: OwnedIcon,
     desired: DesiredTray,
 }
 
-static MIRRORED_TRAYS: Mutex<Option<HashMap<String, ActiveTray>>> = Mutex::new(None);
-static NEXT_LOCAL_TRAY_SEQ: AtomicU64 = AtomicU64::new(1);
+#[derive(Default)]
+struct TrayRegistry {
+    by_key: HashMap<String, ActiveTray>,
+    by_uid: HashMap<u32, String>,
+}
 
-fn next_local_tray_id() -> String {
-    let seq = NEXT_LOCAL_TRAY_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("anyremote-remote-tray-{seq}")
+static MIRRORED_TRAYS: Mutex<Option<TrayRegistry>> = Mutex::new(None);
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+/// Deterministic Win32 `NOTIFYICONDATAW.uID` in `0x4000_0000..=0x7FFF_FFFF`
+/// derived from `(backend_id, source_id)` so Windows 11 preserves pinned
+/// taskbar positions across restarts, upgrades, and reconnects.
+pub(crate) fn stable_tray_uid(backend_id: &str, source_id: &str) -> u32 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"anyremote-mirrored-tray-uid-v1:");
+    hasher.update(backend_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(source_id.as_bytes());
+    let digest = hasher.finalize();
+    let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    MIRRORED_UID_BASE | (raw & MIRRORED_UID_MASK)
+}
+
+fn allocate_stable_uid(seed: u32, used: &HashSet<u32>) -> u32 {
+    let mut offset = seed & MIRRORED_UID_MASK;
+    loop {
+        let candidate = MIRRORED_UID_BASE | offset;
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        offset = offset.wrapping_add(1) & MIRRORED_UID_MASK;
+    }
 }
 
 fn format_tooltip(icon: &RemoteTrayIcon, remote_name: &str) -> String {
@@ -59,6 +226,168 @@ fn format_tooltip(icon: &RemoteTrayIcon, remote_name: &str) -> String {
     } else {
         format!("{title}（远端 · {remote_name}）")
     }
+}
+
+fn fill_tip(buf: &mut [u16; 128], tooltip: &str) {
+    buf.fill(0);
+    for (slot, unit) in buf.iter_mut().take(127).zip(tooltip.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+fn make_notify_data(hwnd: HWND, uid: u32) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: uid,
+        ..Default::default()
+    }
+}
+
+fn shell_add_icon(hwnd: HWND, uid: u32, hicon: HICON, tooltip: &str) -> bool {
+    let mut nid = make_notify_data(hwnd, uid);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_MIRRORED_TRAY;
+    nid.hIcon = hicon;
+    fill_tip(&mut nid.szTip, tooltip);
+    // SAFETY: `hwnd` and `hicon` are live owned Win32 handles; `nid.cbSize` is exact.
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+}
+
+fn shell_modify_icon(hwnd: HWND, uid: u32, hicon: Option<HICON>, tooltip: Option<&str>) {
+    let mut nid = make_notify_data(hwnd, uid);
+    if let Some(icon) = hicon {
+        nid.uFlags |= NIF_ICON;
+        nid.hIcon = icon;
+    }
+    if let Some(tip) = tooltip {
+        nid.uFlags |= NIF_TIP;
+        fill_tip(&mut nid.szTip, tip);
+    }
+    if nid.uFlags.0 != 0 {
+        // SAFETY: `hwnd` and optional `hicon` are live owned Win32 handles.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    }
+}
+
+fn shell_delete_icon(hwnd: HWND, uid: u32) {
+    let nid = make_notify_data(hwnd, uid);
+    // SAFETY: removes the previously registered `(hwnd, uid)` notification icon.
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+fn ensure_host_window() -> Option<HWND> {
+    let existing = HOST_HWND.load(Ordering::Acquire);
+    if existing != 0 {
+        return Some(HWND(existing as *mut c_void));
+    }
+
+    // SAFETY: registers a private hidden tool window on the Tauri main UI thread
+    // to own mirrored `Shell_NotifyIconW` icons and receive click & `TaskbarCreated` messages.
+    unsafe {
+        let hmod = GetModuleHandleW(None).ok()?;
+        let hinstance = HINSTANCE(hmod.0);
+        let class_name = w!("AnyRemoteMirroredTrayHost");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(mirrored_tray_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class_name,
+            w!(""),
+            WS_OVERLAPPED,
+            CW_USEDEFAULT,
+            0,
+            CW_USEDEFAULT,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()?;
+        if hwnd.is_invalid() {
+            return None;
+        }
+
+        let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if taskbar_msg != 0 {
+            TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Release);
+            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None);
+        }
+        HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
+        Some(hwnd)
+    }
+}
+
+unsafe extern "system" fn mirrored_tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MIRRORED_TRAY {
+        let uid = wparam.0 as u32;
+        let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+        let action = match mouse_msg {
+            WM_LBUTTONUP => Some(TrayIconAction::PrimaryClick),
+            WM_RBUTTONUP => Some(TrayIconAction::ContextClick),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let mut pt = POINT::default();
+            // SAFETY: reads current physical pointer coordinates for click anchor placement.
+            let click_pos = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| [pt.x, pt.y]);
+            let token = {
+                let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|reg| {
+                    let key = reg.by_uid.get(&uid)?;
+                    reg.by_key.get(key).map(|entry| entry.desired.token.clone())
+                })
+            };
+            if let (Some(handle), Some(tok)) = (APP_HANDLE.get().cloned(), token) {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) =
+                        dispatch_tray_activation(handle, tok, action, click_pos).await
+                    {
+                        diagnostic!("Remote tray activation failed: {error}");
+                    }
+                });
+            }
+        }
+        return LRESULT(0);
+    }
+
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        // Snapshot active icons before invoking Shell_NotifyIconW so the mutex is
+        // never held across a Win32 Shell call. All mutations happen on this same
+        // main thread, so every `HICON` handle remains live across this loop.
+        let snapshot: Vec<(u32, isize, String)> = {
+            let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|reg| {
+                    reg.by_key
+                        .values()
+                        .map(|a| (a.uid, a.icon.0, a.desired.tooltip.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for (uid, raw_icon, tooltip) in snapshot {
+            let _ = shell_add_icon(hwnd, uid, HICON(raw_icon as *mut c_void), &tooltip);
+        }
+        return LRESULT(0);
+    }
+
+    // SAFETY: forwards unhandled window messages to the default Win32 procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Decodes the remote tray icon PNG without stamping a corner badge: notification
@@ -139,13 +468,14 @@ fn decode_png_rgba(png_bytes: &[u8]) -> Option<Image<'static>> {
 
 /// Must run on the Tauri main thread (`Host::publish_remote` schedules this there).
 pub(crate) fn reconcile(app: &AppHandle) {
+    let _ = APP_HANDLE.set(app.clone());
     let Ok(snapshot) = app.state::<Host>().snapshot() else {
         return;
     };
-    reconcile_directory(app, &snapshot);
+    reconcile_directory(&snapshot);
 }
 
-fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
+fn reconcile_directory(snapshot: &Directory) {
     let online_names: HashMap<&str, &str> = snapshot
         .backends
         .iter()
@@ -153,7 +483,8 @@ fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
         .map(|b| (b.id.as_str(), b.name.as_str()))
         .collect();
 
-    let mut desired: HashMap<String, DesiredTray> = HashMap::new();
+    let mut desired_list: Vec<DesiredTray> = Vec::new();
+    let mut desired_keys: HashSet<String> = HashSet::new();
     for icon in &snapshot.tray_icons {
         if !icon.mapped {
             continue;
@@ -161,123 +492,183 @@ fn reconcile_directory(app: &AppHandle, snapshot: &Directory) {
         let Some(&remote_name) = online_names.get(icon.backend_id.as_str()) else {
             continue;
         };
-        desired.insert(
-            icon.id.clone(),
-            DesiredTray {
-                token: icon.id.clone(),
-                tooltip: format_tooltip(icon, remote_name),
-                icon_url: icon.icon_url.clone(),
+        let source = if icon.source_id.is_empty() {
+            icon.id.as_str()
+        } else {
+            icon.source_id.as_str()
+        };
+        let stable_key = format!("{}:{source}", icon.backend_id);
+        if !desired_keys.insert(stable_key.clone()) {
+            continue;
+        }
+        desired_list.push(DesiredTray {
+            uid_seed: stable_tray_uid(&icon.backend_id, source),
+            stable_key,
+            token: icon.id.clone(),
+            tooltip: format_tooltip(icon, remote_name),
+            icon_url: icon.icon_url.clone(),
+        });
+    }
+    // Sort deterministically so any theoretical hash-collision probe stays stable.
+    desired_list.sort_by(|a, b| a.stable_key.cmp(&b.stable_key));
+
+    let hwnd = if desired_list.is_empty() {
+        let raw = HOST_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        HWND(raw as *mut c_void)
+    } else {
+        let Some(hwnd) = ensure_host_window() else {
+            diagnostic!("Cannot create hidden host window for mirrored remote tray icons");
+            return;
+        };
+        hwnd
+    };
+
+    // 1. Remove icons no longer desired (delete from Shell outside the mutex).
+    let removed: Vec<ActiveTray> = {
+        let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = guard.get_or_insert_with(TrayRegistry::default);
+        let stale_keys: Vec<String> = reg
+            .by_key
+            .keys()
+            .filter(|key| !desired_keys.contains(*key))
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(stale_keys.len());
+        for key in stale_keys {
+            if let Some(old) = reg.by_key.remove(&key) {
+                reg.by_uid.remove(&old.uid);
+                out.push(old);
+            }
+        }
+        out
+    };
+    for old in removed {
+        shell_delete_icon(hwnd, old.uid);
+        drop(old);
+    }
+
+    // 2. Update existing icons or add newly mapped icons with deterministic `uID`.
+    for meta in desired_list {
+        enum Plan {
+            Skip,
+            Modify {
+                uid: u32,
+                icon_changed: bool,
+                tip_changed: bool,
             },
-        );
-    }
-
-    let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
-    let active = guard.get_or_insert_with(HashMap::new);
-
-    let removed: Vec<String> = active
-        .keys()
-        .filter(|token| !desired.contains_key(*token))
-        .cloned()
-        .collect();
-    for token in removed {
-        if let Some(old) = active.remove(&token)
-            && let Some(tray) = app.remove_tray_by_id(&old.local_id)
-        {
-            let _ = tray.set_visible(false);
-            drop(tray);
-        }
-    }
-
-    for (key, meta) in desired {
-        if let Some(prev) = active.get_mut(&key) {
-            if prev.desired == meta {
-                continue;
-            }
-            if let Some(tray) = app.tray_by_id(&prev.local_id) {
-                if prev.desired.tooltip != meta.tooltip {
-                    let _ = tray.set_tooltip(Some(&meta.tooltip));
-                }
-                if prev.desired.icon_url != meta.icon_url {
-                    let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
-                    let _ = tray.set_icon(Some(img));
-                }
-                prev.desired = meta;
-                continue;
-            }
-            let old_id = prev.local_id.clone();
-            active.remove(&key);
-            if let Some(tray) = app.remove_tray_by_id(&old_id) {
-                let _ = tray.set_visible(false);
-                drop(tray);
-            }
+            Add {
+                uid: u32,
+            },
         }
 
-        let local_id = next_local_tray_id();
-        let token = meta.token.clone();
-        let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
-        let built = TrayIconBuilder::with_id(&local_id)
-            .icon(img)
-            .tooltip(&meta.tooltip)
-            .show_menu_on_left_click(false)
-            .on_tray_icon_event(move |tray, event| {
-                if let TrayIconEvent::Click {
-                    button,
-                    button_state: MouseButtonState::Up,
-                    position,
-                    ..
-                } = event
-                {
-                    let action = match button {
-                        MouseButton::Left => Some(TrayIconAction::PrimaryClick),
-                        MouseButton::Right => Some(TrayIconAction::ContextClick),
-                        MouseButton::Middle => None,
-                    };
-                    if let Some(action) = action {
-                        let click_pos =
-                            Some([position.x.round() as i32, position.y.round() as i32]);
-                        let handle = tray.app_handle().clone();
-                        let tok = token.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(error) =
-                                dispatch_tray_activation(handle, tok, action, click_pos).await
-                            {
-                                diagnostic!("Remote tray activation failed: {error}");
-                            }
-                        });
+        let plan = {
+            let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+            let reg = guard.get_or_insert_with(TrayRegistry::default);
+            if let Some(prev) = reg.by_key.get_mut(&meta.stable_key) {
+                let icon_changed = prev.desired.icon_url != meta.icon_url;
+                let tip_changed = prev.desired.tooltip != meta.tooltip;
+                prev.desired.token = meta.token.clone();
+                if !icon_changed && !tip_changed {
+                    Plan::Skip
+                } else {
+                    Plan::Modify {
+                        uid: prev.uid,
+                        icon_changed,
+                        tip_changed,
                     }
                 }
-            })
-            .build(app);
-        match built {
-            Ok(_) => {
-                active.insert(
-                    key,
+            } else {
+                let used: HashSet<u32> = reg.by_uid.keys().copied().collect();
+                let uid = allocate_stable_uid(meta.uid_seed, &used);
+                Plan::Add { uid }
+            }
+        };
+
+        match plan {
+            Plan::Skip => {}
+            Plan::Modify {
+                uid,
+                icon_changed,
+                tip_changed,
+            } => {
+                let new_icon = if icon_changed {
+                    let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
+                    OwnedIcon::from_image(&img)
+                } else {
+                    None
+                };
+                shell_modify_icon(
+                    hwnd,
+                    uid,
+                    new_icon.as_ref().map(OwnedIcon::raw),
+                    tip_changed.then_some(meta.tooltip.as_str()),
+                );
+                let mut old_icon = None;
+                {
+                    let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(reg) = guard.as_mut()
+                        && let Some(prev) = reg.by_key.get_mut(&meta.stable_key)
+                    {
+                        if let Some(replacement) = new_icon {
+                            old_icon = Some(std::mem::replace(&mut prev.icon, replacement));
+                        }
+                        prev.desired = meta;
+                    }
+                }
+                drop(old_icon);
+            }
+            Plan::Add { uid } => {
+                let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
+                let Some(owned_icon) = OwnedIcon::from_image(&img) else {
+                    diagnostic!(
+                        "Cannot create Win32 HICON for mirrored tray icon {}",
+                        meta.stable_key
+                    );
+                    continue;
+                };
+                if !shell_add_icon(hwnd, uid, owned_icon.raw(), &meta.tooltip) {
+                    // Explorer may be restarting; retain state so `TaskbarCreated` registers it.
+                    diagnostic!(
+                        "Shell_NotifyIconW(NIM_ADD) deferred for mirrored tray icon {} (uid=0x{uid:08x})",
+                        meta.stable_key
+                    );
+                }
+                let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+                let reg = guard.get_or_insert_with(TrayRegistry::default);
+                reg.by_uid.insert(uid, meta.stable_key.clone());
+                reg.by_key.insert(
+                    meta.stable_key.clone(),
                     ActiveTray {
-                        local_id,
+                        uid,
+                        icon: owned_icon,
                         desired: meta,
                     },
                 );
-            }
-            Err(error) => {
-                diagnostic!("Cannot create mirrored local tray icon {local_id}: {error}");
             }
         }
     }
 }
 
-pub(crate) fn remove_all(app: &AppHandle) {
-    let ids: Vec<String> = {
+pub(crate) fn remove_all(_app: &AppHandle) {
+    let raw_hwnd = HOST_HWND.swap(0, Ordering::AcqRel);
+    let removed: Vec<ActiveTray> = {
         let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .take()
-            .map(|m| m.into_values().map(|a| a.local_id).collect())
+            .map(|reg| reg.by_key.into_values().collect())
             .unwrap_or_default()
     };
-    for tray_id in ids {
-        if let Some(tray) = app.remove_tray_by_id(&tray_id) {
-            let _ = tray.set_visible(false);
-            drop(tray);
+    if raw_hwnd != 0 {
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        for old in removed {
+            shell_delete_icon(hwnd, old.uid);
+            drop(old);
         }
+        // SAFETY: destroys the private hidden tray window on shutdown.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }
 
@@ -371,6 +762,7 @@ mod tests {
         let titled = RemoteTrayIcon {
             id: "t1".into(),
             backend_id: "b1".into(),
+            source_id: "5478789133421814442".into(),
             title: "WeChat".into(),
             app_name: Some("WeChat".into()),
             icon_url: None,
@@ -383,5 +775,29 @@ mod tests {
             ..titled
         };
         assert_eq!(format_tooltip(&untitled, "A9457"), "远端托盘图标（A9457）");
+    }
+
+    #[test]
+    fn stable_tray_uid_is_deterministic_in_reserved_range_and_distinguishes_icons() {
+        let wechat_a = stable_tray_uid("profile-station", "5478789133421814442");
+        let wechat_b = stable_tray_uid("profile-station", "5478789133421814442");
+        let other_icon = stable_tray_uid("profile-station", "9999999999999999999");
+        let other_host = stable_tray_uid("profile-office", "5478789133421814442");
+
+        assert_eq!(wechat_a, wechat_b);
+        assert!((MIRRORED_UID_BASE..=0x7FFF_FFFF).contains(&wechat_a));
+        assert_ne!(wechat_a, other_icon);
+        assert_ne!(wechat_a, other_host);
+
+        let mut used = HashSet::new();
+        used.insert(wechat_a);
+        let probed = allocate_stable_uid(wechat_a, &used);
+        assert_ne!(probed, wechat_a);
+        assert!((MIRRORED_UID_BASE..=0x7FFF_FFFF).contains(&probed));
+
+        // Verify HICON construction succeeds cleanly for a 32x32 RGBA image.
+        let img = Image::new_owned([20u8, 140, 240, 255].repeat(32 * 32), 32, 32);
+        let owned = OwnedIcon::from_image(&img).expect("build Win32 HICON from RGBA");
+        drop(owned);
     }
 }

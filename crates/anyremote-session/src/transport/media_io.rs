@@ -97,10 +97,11 @@ impl AudioSender {
         .await?
         .acknowledged())
     }
-    /// Twelve typical 10 ms WASAPI packets cover the longest 120 ms audio
-    /// deadline without coupling the capture cadence to transport ACKs.
-    /// Each packet keeps its original expiry and video has separate credit.
-    pub const CAPACITY: usize = 12;
+    /// Thirty-two typical 10 ms WASAPI packets give concurrent mapped-APP audio
+    /// streams comfortable in-flight headroom without coupling capture cadence
+    /// to transport ACKs. Each packet keeps its original expiry and video has
+    /// separate credit.
+    pub const CAPACITY: usize = 32;
 
     /// Start packets in capture order on the producer task. After the complete
     /// payload is queued, the returned future may await its ACK independently.
