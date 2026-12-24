@@ -129,6 +129,27 @@ fn a_late_takeover_fact_refines_unavailable_without_regranting() {
     assert_eq!(authority.info().reason, Some(Reason::LocalTakeover));
 }
 
+#[test]
+fn coordinated_disconnect_refines_to_local_takeover_or_explicit_return_without_regranting() {
+    let (mut takeover, _control) = coordinated();
+    assert!(takeover.revoke(Reason::Disconnected).unwrap());
+    let rev = takeover.info().revision;
+    assert!(!takeover.revoke(Reason::LocalTakeover).unwrap());
+    assert_eq!(takeover.info().reason, Some(Reason::LocalTakeover));
+    assert!(takeover.info().revision > rev);
+    assert!(!takeover.allowed());
+    assert!(!takeover.revoke(Reason::Disconnected).unwrap());
+    assert_eq!(takeover.info().reason, Some(Reason::LocalTakeover));
+
+    let (mut returned, _control) = coordinated();
+    assert!(returned.revoke(Reason::Disconnected).unwrap());
+    let rev = returned.info().revision;
+    assert!(!returned.revoke(Reason::ExplicitReturn).unwrap());
+    assert_eq!(returned.info().reason, Some(Reason::ExplicitReturn));
+    assert!(returned.info().revision > rev);
+    assert!(!returned.allowed());
+}
+
 fn event() -> Handle {
     // SAFETY: creates a private unnamed auto-reset event owned by this test.
     Handle(unsafe { CreateEventW(None, false, false, PCWSTR::null()).unwrap() })

@@ -291,15 +291,16 @@ fn invalid_source_time_stays_invalid_and_bad_packet_never_becomes_pcm() {
 fn backlog_drops_oldest_and_marks_first_surviving_packet_not_an_unrelated_later_one() {
     let mut mailbox = Mailbox::default();
     let now = Instant::now();
-    for seq in 1..=6 {
+    for seq in 1..=(QUEUED_PACKETS as u64 + 1) {
         mailbox.push(AudioPacket::Pcm(frame(seq)), now);
     }
-    assert_eq!(mailbox.frames.len(), 5);
+    assert_eq!(mailbox.frames.len(), QUEUED_PACKETS);
     assert_eq!(mailbox.frames[0].frame.header().sequence, 2);
     assert!(mailbox.frames[0].frame.header().discontinuity);
-    mailbox.push(AudioPacket::Pcm(frame(7)), now + PACKET_AGE);
+    let expired_seq = QUEUED_PACKETS as u64 + 2;
+    mailbox.push(AudioPacket::Pcm(frame(expired_seq)), now + PACKET_AGE);
     assert_eq!(mailbox.frames.len(), 1);
-    assert_eq!(mailbox.frames[0].frame.header().sequence, 7);
+    assert_eq!(mailbox.frames[0].frame.header().sequence, expired_seq);
     assert!(mailbox.frames[0].frame.header().discontinuity);
 }
 

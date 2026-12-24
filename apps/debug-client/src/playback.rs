@@ -27,11 +27,75 @@ struct Binding {
     generation: u64,
 }
 
+/// Maximum out-of-order packets held while waiting for an earlier QUIC
+/// unidirectional audio stream (~60 ms at 10 ms/packet). Bounds jitter recovery
+/// without causing unbounded head-of-line delay on genuine packet loss.
+const MAX_REORDER_PACKETS: usize = 6;
+
+#[derive(Default)]
+struct AudioReorder {
+    next_expected: Option<u64>,
+    buffered: BTreeMap<u64, AudioPacket>,
+}
+
+impl AudioReorder {
+    /// Insert a received packet and return all ready packets in strict sequence order.
+    fn push(&mut self, packet: AudioPacket) -> Vec<AudioPacket> {
+        let seq = packet.header().sequence;
+        let expected = match self.next_expected {
+            Some(expected) => expected,
+            None => {
+                self.next_expected = seq.checked_add(1);
+                return vec![packet];
+            }
+        };
+        if seq < expected {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        if seq == expected {
+            ready.push(packet);
+            self.next_expected = seq.checked_add(1);
+        } else {
+            self.buffered.insert(seq, packet);
+            // If the gap exceeded our bounded reorder window, skip the missing
+            // sequence(s) cleanly and advance to the oldest buffered packet.
+            while self.buffered.len() > MAX_REORDER_PACKETS
+                || self.buffered.keys().next_back().is_some_and(|&max_seq| {
+                    max_seq.saturating_sub(expected) >= MAX_REORDER_PACKETS as u64
+                })
+            {
+                let Some((&first_seq, _)) = self.buffered.first_key_value() else {
+                    break;
+                };
+                if let Some(pkt) = self.buffered.remove(&first_seq) {
+                    ready.push(pkt);
+                    self.next_expected = first_seq.checked_add(1);
+                }
+                if self.buffered.keys().next_back().is_none_or(|&max_seq| {
+                    self.next_expected.is_some_and(|next| {
+                        max_seq.saturating_sub(next) < MAX_REORDER_PACKETS as u64
+                    })
+                }) {
+                    break;
+                }
+            }
+        }
+        while let Some(next) = self.next_expected
+            && let Some(pkt) = self.buffered.remove(&next)
+        {
+            ready.push(pkt);
+            self.next_expected = next.checked_add(1);
+        }
+        ready
+    }
+}
+
 struct Stream {
     binding: Binding,
     output: Playback,
     profile: AudioProfile,
-    decoder: Mutex<AppDecoder>,
+    decoder: Mutex<(AudioReorder, AppDecoder)>,
     wake: Arc<dyn Fn() + Send + Sync>,
     error: Mutex<Option<String>>,
 }
@@ -57,18 +121,25 @@ impl Receiver {
         let Some(stream) = stream else {
             return;
         };
-        match stream.decoder.lock().unwrap().decode(frame) {
-            Ok(Some(pcm)) => {
-                let _ = stream.output.push(&pcm);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = stream.output.stop();
-                let mut failure = stream.error.lock().unwrap();
-                if failure.is_none() {
-                    *failure = Some(error.to_string());
-                    drop(failure);
-                    (stream.wake)();
+        let mut state = stream.decoder.lock().unwrap();
+        let (reorder, decoder) = &mut *state;
+        let ordered = reorder.push(frame);
+        for packet in ordered {
+            match decoder.decode(packet) {
+                Ok(Some(pcm)) => {
+                    let _ = stream.output.push(&pcm);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    drop(state);
+                    let _ = stream.output.stop();
+                    let mut failure = stream.error.lock().unwrap();
+                    if failure.is_none() {
+                        *failure = Some(error.to_string());
+                        drop(failure);
+                        (stream.wake)();
+                    }
+                    return;
                 }
             }
         }
@@ -189,7 +260,7 @@ impl Output {
                 "attachment": stream.binding.attachment,
                 "generation": stream.binding.generation,
                 "profile": stream.profile,
-                "last_sequence": stream.decoder.lock().unwrap().sequence(),
+                "last_sequence": stream.decoder.lock().unwrap().1.sequence(),
                 "rendered_frames": stream.output.rendered_frames(),
             });
         }
@@ -198,7 +269,7 @@ impl Output {
                 "attachment": stream.binding.attachment,
                 "generation": stream.binding.generation,
                 "profile": stream.profile,
-                "last_sequence": stream.decoder.lock().unwrap().sequence(),
+                "last_sequence": stream.decoder.lock().unwrap().1.sequence(),
                 "rendered_frames": stream.output.rendered_frames(),
             })).collect::<Vec<_>>()
         })
@@ -298,11 +369,11 @@ impl Output {
             self.routes.entry(attachment).or_default();
         }
 
-        let profile = if core.app_audio_opus10 {
-            AudioProfile::Opus10
-        } else {
-            AudioProfile::Pcm
-        };
+        // Default to lossless 48 kHz 16-bit stereo PCM (~1.5 Mbps, ~3% of video
+        // bandwidth) so audio is never degraded by unnecessary lossy compression.
+        // Opus10 remains supported in the protocol for future low-bandwidth modes.
+        let _ = core.app_audio_opus10;
+        let profile = AudioProfile::Pcm;
 
         let mut to_prune = Vec::new();
         for (&attachment, entry) in &mut self.routes {
@@ -476,7 +547,7 @@ impl Output {
             binding,
             output,
             profile,
-            decoder: Mutex::new(decoder),
+            decoder: Mutex::new((AudioReorder::default(), decoder)),
             wake: self.wake.clone(),
             error: Default::default(),
         });

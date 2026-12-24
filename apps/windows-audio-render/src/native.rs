@@ -6,15 +6,27 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::*,
         System::{Com::*, Threading::*},
     },
     core::{Interface, PCWSTR},
 };
+
+/// 100 ms shared-mode WASAPI render buffer (in 100 ns units).
+const RENDER_BUFFER_100NS: i64 = 1_000_000;
+/// Jitter pre-roll accumulated before starting WASAPI from idle (~30 ms at 48 kHz).
+const PREBUFFER_FRAMES: usize = 48 * 30;
+/// Cap how far ahead we fill WASAPI's own hardware padding (~50 ms at 48 kHz)
+/// so playback stays low-latency while absorbing ±30 ms network jitter.
+const TARGET_PADDING_FRAMES: u32 = 48 * 50;
+/// Keep WASAPI running briefly across transient network jitter instead of
+/// Stop/Reset thrashing on every 10 ms underrun; stop only after sustained idle.
+const IDLE_STOP_DELAY: Duration = Duration::from_millis(500);
 
 mod watch;
 
@@ -177,6 +189,7 @@ impl Playback {
         ensure!(capacity > 0, "empty WASAPI render buffer");
         let stream = Stream(client);
         let mut started = false;
+        let mut idle_since: Option<Instant> = None;
         let mut scratch = Vec::new();
         let events = [
             self.cancelled.handle(),
@@ -187,6 +200,8 @@ impl Playback {
         if !self.stopped.load(Ordering::Acquire) {
             ready();
         }
+        let target_padding = capacity.clamp(1, TARGET_PADDING_FRAMES);
+        let prebuffer_frames = PREBUFFER_FRAMES.min(capacity as usize).max(1);
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Ok(());
@@ -196,44 +211,75 @@ impl Playback {
             let free = capacity
                 .checked_sub(padding)
                 .context("invalid WASAPI render padding")?;
-            let submitted = self.submit(free, &mut scratch, |data| {
-                let frames = (data.len() / FRAME_BYTES) as u32;
-                // SAFETY: GetBuffer grants the requested whole, interleaved stereo
-                // frames. No other worker uses this stream. Release before Start.
-                unsafe {
-                    let pixels = sink.GetBuffer(frames)?;
-                    let output =
-                        std::slice::from_raw_parts_mut(pixels, frames as usize * FRAME_BYTES);
-                    if self.stopped.load(Ordering::Acquire) {
-                        sink.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-                        return Ok(());
-                    }
-                    output.copy_from_slice(data);
-                    sink.ReleaseBuffer(frames, 0)?;
-                    self.rendered
-                        .fetch_add(u64::from(frames), Ordering::Relaxed);
-                    if !started && !self.stopped.load(Ordering::Acquire) {
-                        stream.0.Start()?;
-                        started = true;
-                    }
+            let desired_fill = if started {
+                target_padding.saturating_sub(padding).min(free)
+            } else {
+                let queued = self.queue.lock().unwrap().frames();
+                if queued >= prebuffer_frames {
+                    target_padding.saturating_sub(padding).min(free)
+                } else {
+                    0
                 }
-                Ok(())
-            })?;
-            if !submitted && started && padding == 0 {
-                // SAFETY: nothing remains to be played; avoid waking the idle
-                // endpoint every engine period during a silent source interval.
-                unsafe {
-                    stream.0.Stop()?;
-                    stream.0.Reset()?;
+            };
+            let submitted = if desired_fill > 0 {
+                self.submit(desired_fill, &mut scratch, |data| {
+                    let frames = (data.len() / FRAME_BYTES) as u32;
+                    // SAFETY: GetBuffer grants the requested whole, interleaved stereo
+                    // frames. No other worker uses this stream. Release before Start.
+                    unsafe {
+                        let pixels = sink.GetBuffer(frames)?;
+                        let output =
+                            std::slice::from_raw_parts_mut(pixels, frames as usize * FRAME_BYTES);
+                        if self.stopped.load(Ordering::Acquire) {
+                            sink.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                            return Ok(());
+                        }
+                        output.copy_from_slice(data);
+                        sink.ReleaseBuffer(frames, 0)?;
+                        self.rendered
+                            .fetch_add(u64::from(frames), Ordering::Relaxed);
+                        if !started && !self.stopped.load(Ordering::Acquire) {
+                            stream.0.Start()?;
+                            started = true;
+                        }
+                    }
+                    Ok(())
+                })?
+            } else {
+                false
+            };
+            let wait_timeout = if submitted {
+                idle_since = None;
+                INFINITE
+            } else if started && padding == 0 {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                let elapsed = since.elapsed();
+                if elapsed >= IDLE_STOP_DELAY {
+                    // SAFETY: sustained silence with empty queue; stop and reset idle endpoint.
+                    unsafe {
+                        stream.0.Stop()?;
+                        stream.0.Reset()?;
+                    }
+                    started = false;
+                    idle_since = None;
+                    INFINITE
+                } else {
+                    IDLE_STOP_DELAY
+                        .saturating_sub(elapsed)
+                        .as_millis()
+                        .clamp(1, u128::from(u32::MAX - 1)) as u32
                 }
-                started = false;
-            }
+            } else {
+                idle_since = None;
+                INFINITE
+            };
             // SAFETY: every handle is owned for this wait; cancellation has priority.
-            let index = unsafe { WaitForMultipleObjects(&events, false, INFINITE) }.0;
-            match index {
-                x if x == WAIT_OBJECT_0.0 => return Ok(()),
-                x if x == WAIT_OBJECT_0.0 + 1 => anyhow::bail!("render endpoint changed"),
-                x if x == WAIT_OBJECT_0.0 + 2 || x == WAIT_OBJECT_0.0 + 3 => {}
+            let wait = unsafe { WaitForMultipleObjects(&events, false, wait_timeout) };
+            match wait {
+                x if x == WAIT_OBJECT_0 => return Ok(()),
+                x if x.0 == WAIT_OBJECT_0.0 + 1 => anyhow::bail!("render endpoint changed"),
+                x if x.0 == WAIT_OBJECT_0.0 + 2 || x.0 == WAIT_OBJECT_0.0 + 3 => {}
+                x if x == WAIT_TIMEOUT => {}
                 _ => anyhow::bail!("render wait failed"),
             }
         }
@@ -272,7 +318,7 @@ fn open(device: &IMMDevice, raw: bool) -> windows::core::Result<IAudioClient> {
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            0,
+            RENDER_BUFFER_100NS,
             0,
             &format,
             None,

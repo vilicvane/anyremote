@@ -703,6 +703,7 @@ enum ActiveChild {
         started_at: Instant,
         seen_client: bool,
         idle_since: Option<Instant>,
+        operator_disconnected: bool,
     },
 }
 
@@ -1040,6 +1041,13 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         }
                     }
                     ServiceAction::DisconnectClients => {
+                        if let Some(ActiveChild::Exclusive {
+                            operator_disconnected,
+                            ..
+                        }) = &mut active
+                        {
+                            *operator_disconnected = true;
+                        }
                         let _ = fs::write(state_dir.join(DISCONNECT_CLIENTS_SIGNAL), b"disconnect");
                     }
                     ServiceAction::Restart => {
@@ -1107,6 +1115,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 started_at,
                 seen_client,
                 idle_since,
+                ..
             }) => {
                 let needs_restart = !config.enabled
                     || config.mode != ServerMode::ExclusiveVirtual
@@ -1161,14 +1170,20 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     let wake_expired =
                         !*seen_client && started_at.elapsed() >= EXCLUSIVE_WAKE_ARRIVAL_TIMEOUT;
                     if idle_expired || wake_expired {
-                        let ActiveChild::Exclusive { run, .. } = active.take().unwrap() else {
+                        let ActiveChild::Exclusive {
+                            run,
+                            operator_disconnected,
+                            ..
+                        } = active.take().unwrap()
+                        else {
                             unreachable!()
                         };
                         // Exit loopback RDP & host cleanly; keep Windows session locked
                         // so the physical user unlocks locally when they return.
                         stop_exclusive_run(&state_dir, run, false);
                         last_error = None;
-                        wake_allowed_at = None;
+                        wake_allowed_at = operator_disconnected
+                            .then(|| Instant::now() + LOCAL_TAKEOVER_WAKE_COOLDOWN);
                     }
                 }
             }
@@ -1245,6 +1260,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                                     started_at: Instant::now(),
                                     seen_client: false,
                                     idle_since: None,
+                                    operator_disconnected: false,
                                 });
                             }
                             Err(error) if error.is::<StartupLocalTakeover>() => {
@@ -1358,6 +1374,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 started_at,
                 seen_client,
                 idle_since,
+                ..
             }) => {
                 wait_handles.extend(run.wait_handles());
                 let exclusive_deadline = if *seen_client {

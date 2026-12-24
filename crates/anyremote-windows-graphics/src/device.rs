@@ -138,6 +138,18 @@ impl Device {
         f(&self.context)
     }
 
+    /// Submit all queued D3D11 immediate-context commands to the GPU scheduler.
+    ///
+    /// Required before handing a freshly rendered texture to a separate GPU
+    /// hardware engine (e.g. NVENC via Media Foundation) or before releasing a
+    /// DXVA decoder output surface after copying from it.
+    pub fn flush(&self) {
+        self.with_context(|c| {
+            // SAFETY: immediate context is live and protected by `with_context`.
+            unsafe { c.Flush() };
+        });
+    }
+
     pub(crate) fn lock(&self) -> Guard<'_> {
         // SAFETY: this interface remains live for the guard's borrowed lifetime.
         unsafe { self.multithread.Enter() };

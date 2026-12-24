@@ -131,6 +131,7 @@ pub(crate) struct Bridge {
     pub(crate) uac_target: tokio::sync::watch::Receiver<Option<u64>>,
     pub(crate) clipboard_sync_enabled: bool,
     pub(crate) clipboard_sync_allowed: tokio::sync::watch::Receiver<bool>,
+    pub(crate) shutdown_reason: std::sync::Arc<std::sync::Mutex<&'static [u8]>>,
 }
 impl Bridge {
     pub(crate) async fn stopped(&self) {
@@ -241,6 +242,7 @@ struct Runtime {
     last_ordinary_owner: Option<u64>,
     uac_target: tokio::sync::watch::Sender<Option<u64>>,
     clipboard_sync_allowed: tokio::sync::watch::Sender<bool>,
+    shutdown_reason: std::sync::Arc<std::sync::Mutex<&'static [u8]>>,
     tray: crate::tray::TrayHost,
     pending_tray_popup: Option<PendingTrayPopup>,
     cursor: crate::cursor::Watcher,
@@ -377,6 +379,8 @@ pub(crate) fn run(
             && input_desktop.current().state == anyremote_session::InputDesktopState::DefaultActive;
         let (clipboard_sync_tx, clipboard_sync_rx) =
             tokio::sync::watch::channel(initial_clipboard_sync_allowed);
+        let shutdown_reason: std::sync::Arc<std::sync::Mutex<&'static [u8]>> =
+            std::sync::Arc::new(std::sync::Mutex::new(b"session closed"));
         let tray = crate::tray::TrayHost::new(settings.desktop && authority.allowed())?;
         let mut runtime = Runtime {
             tracker,
@@ -430,6 +434,7 @@ pub(crate) fn run(
             last_ordinary_owner: None,
             uac_target: uac_tx,
             clipboard_sync_allowed: clipboard_sync_tx,
+            shutdown_reason: std::sync::Arc::clone(&shutdown_reason),
             tray,
             pending_tray_popup: None,
             cursor: crate::cursor::Watcher::default(),
@@ -486,6 +491,7 @@ pub(crate) fn run(
                 uac_target: uac_rx,
                 clipboard_sync_enabled,
                 clipboard_sync_allowed: clipboard_sync_rx,
+                shutdown_reason,
             },
         ))
     })();

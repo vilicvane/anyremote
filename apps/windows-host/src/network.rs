@@ -131,12 +131,34 @@ pub(crate) async fn serve(
         }
     }
     drop(session_power_guard);
+    let close_reason = shutdown_close_reason(&bridge);
+    let open_connections: Vec<_> = live_connections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for conn in &open_connections {
+        conn.close(0_u32.into(), close_reason);
+    }
+    if !open_connections.is_empty() {
+        // Brief pause so QUIC flushes CONNECTION_CLOSE frames with the
+        // terminal reason before aborting client tasks and closing the socket.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
     clients.abort_all();
     while clients.join_next().await.is_some() {}
     if let Some(tracker) = &status_tracker {
         tracker.clear_on_exit();
     }
     Ok(())
+}
+
+fn shutdown_close_reason(bridge: &Bridge) -> &'static [u8] {
+    *bridge
+        .shutdown_reason
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 async fn client(
@@ -520,7 +542,7 @@ async fn client(
     };
     drop(clipboard_sync);
     let _ = cancellation.cancel();
-    connection.close(0_u32.into(), b"session closed");
+    connection.close(0_u32.into(), shutdown_close_reason(&bridge));
     bridge.send(Message::Disconnect { connection: id }).await?;
     outcome
 }

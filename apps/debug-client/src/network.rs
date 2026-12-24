@@ -435,6 +435,9 @@ async fn connected(
             Some(_) = microphones.join_next(), if !microphones.is_empty() => {}
             Some(done) = exchanges.join_next(), if !exchanges.is_empty() => events.send(done?).await?,
             result = readers.join_next() => {
+                if let Some(reason) = link.connection.close_reason() {
+                    break Err(anyhow::anyhow!("{reason}"));
+                }
                 break Err(anyhow::anyhow!("connection reader stopped: {result:?}"));
             }
             command = commands.recv() => match command {

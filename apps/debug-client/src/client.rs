@@ -842,7 +842,7 @@ impl Client {
                 self.refresh_mapping_title()?;
             }
         }
-        if update.keyframe
+        if let Some(revision) = update.keyframe
             && !self.core.switching.busy()
             && let Some(attachment) = &self.core.attachment
         {
@@ -853,6 +853,7 @@ impl Client {
                 },
                 Instant::now(),
             )?;
+            self.view.video.mark_keyframe_requested(revision);
         }
         Ok(())
     }
@@ -2670,6 +2671,7 @@ impl ViewerPump {
             client.viewport.deadline(),
             client.microphone.deadline(),
             client.view.video.deadline(),
+            client.views.video_deadline(),
             client.core.input.deadline(),
             client.ime.deadline(),
             client.pointer_route.deadline(),

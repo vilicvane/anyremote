@@ -158,9 +158,10 @@ fn unmapping_silences_old_sink_and_waits_for_its_native_end_before_restarting_sa
         binding: A,
         output: Playback::new().unwrap(),
         profile: AudioProfile::Pcm,
-        decoder: Mutex::new(
+        decoder: Mutex::new((
+            AudioReorder::default(),
             AppDecoder::new(A.attachment, A.generation, AudioProfile::Pcm).unwrap(),
-        ),
+        )),
         wake: Arc::new(|| {}),
         error: Default::default(),
     });
@@ -362,4 +363,53 @@ fn disconnect_retires_the_barrier_without_sending_a_stop_to_a_new_connection() {
     only(&mut output, &mut core, start(4));
     output.server(&stopped(None, A));
     assert!(sync(&mut output, &mut core).is_empty());
+}
+
+#[test]
+fn defaults_to_lossless_pcm_even_when_host_advertises_opus10() {
+    let mut core = connected(9);
+    core.app_audio_opus10 = true;
+    let mut output = Output::new(Arc::new(|| {}));
+    select(&mut core, A.attachment);
+    only(&mut output, &mut core, start(A.attachment));
+}
+
+#[test]
+fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_loss() {
+    use anyremote_session::audio::{PcmFrame, PcmHeader};
+    let pkt = |seq: u64| {
+        AudioPacket::Pcm(PcmFrame {
+            header: PcmHeader {
+                attachment: 1,
+                generation: 1,
+                sequence: seq,
+                frames: 1,
+                device_position: 0,
+                qpc_100ns: seq * 100_000,
+                timestamp_valid: true,
+                discontinuity: false,
+                silent: false,
+            },
+            pcm: vec![seq as u8, 0, seq as u8, 0],
+        })
+    };
+    let seqs =
+        |v: Vec<AudioPacket>| -> Vec<u64> { v.into_iter().map(|p| p.header().sequence).collect() };
+
+    let mut reorder = AudioReorder::default();
+    assert_eq!(seqs(reorder.push(pkt(1))), vec![1]);
+    // Packet 3 overtakes packet 2 on separate QUIC uni streams.
+    assert!(reorder.push(pkt(3)).is_empty());
+    assert!(reorder.push(pkt(4)).is_empty());
+    // Packet 2 arrives slightly later -> emits 2, 3, 4 in exact order with zero drops.
+    assert_eq!(seqs(reorder.push(pkt(2))), vec![2, 3, 4]);
+    // Late duplicate is ignored.
+    assert!(reorder.push(pkt(2)).is_empty());
+    // Genuine loss of packet 5: once packet 11 exceeds the 6-packet window, advance cleanly.
+    for s in 6..=10 {
+        assert!(reorder.push(pkt(s)).is_empty());
+    }
+    assert_eq!(seqs(reorder.push(pkt(11))), vec![6, 7, 8, 9, 10, 11]);
+    // Stale packet 5 arriving afterward is ignored.
+    assert!(reorder.push(pkt(5)).is_empty());
 }

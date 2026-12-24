@@ -17,10 +17,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Re-request a recovery IDR if `FrameQueue` is still waiting for a keyframe
+/// after a previous request went unanswered (for example when an IDR stream was
+/// lost or the window remained static after a focus switch).
+const KEYFRAME_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
+
 #[derive(Default)]
 pub(crate) struct VideoUpdate {
     pub events: Vec<Value>,
-    pub keyframe: bool,
+    pub keyframe: Option<u64>,
     pub presented: bool,
     pub decode_failed: bool,
 }
@@ -40,7 +45,7 @@ pub(crate) struct VideoView {
     sample: Option<Sample>,
     device: Arc<Device>,
     frames: Arc<Mutex<FrameQueue>>,
-    recovery_requested: Option<u64>,
+    recovery_requested: Option<(u64, Instant)>,
     rendered: u64,
     update: VideoUpdate,
 }
@@ -75,7 +80,20 @@ impl VideoView {
         self.sample.as_ref().map(|s| s.id)
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.sample.as_ref().map(|s| s.deadline)
+        let retry = self.recovery_requested.and_then(|(_, requested_at)| {
+            self.frames
+                .lock()
+                .expect("frame queue poisoned")
+                .waiting_keyframe()
+                .then_some(requested_at + KEYFRAME_RETRY_INTERVAL)
+        });
+        match (self.sample.as_ref().map(|s| s.deadline), retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    pub fn mark_keyframe_requested(&mut self, revision: u64) {
+        self.recovery_requested = Some((revision, Instant::now()));
     }
     pub fn can_submit(&self) -> bool {
         self.sample.is_none() && self.decoder.available()
@@ -134,21 +152,25 @@ impl VideoView {
         Ok(self.take_update())
     }
     fn recover(&mut self) -> Result<()> {
-        self.frames.lock().expect("frame queue poisoned").recover();
-        let revision = self
-            .frames
-            .lock()
-            .expect("frame queue poisoned")
-            .recovery_revision();
-        self.request_recovery(revision)
+        let revision = {
+            let mut queue = self.frames.lock().expect("frame queue poisoned");
+            queue.recover();
+            queue.recovery_revision()
+        };
+        self.request_recovery(revision);
+        Ok(())
     }
 
-    fn request_recovery(&mut self, revision: u64) -> Result<()> {
-        if self.recovery_requested != Some(revision) {
-            self.recovery_requested = Some(revision);
-            self.update.keyframe = true;
+    fn request_recovery(&mut self, revision: u64) {
+        let should_request = match self.recovery_requested {
+            None => true,
+            Some((requested, requested_at)) => {
+                requested != revision || requested_at.elapsed() >= KEYFRAME_RETRY_INTERVAL
+            }
+        };
+        if should_request {
+            self.update.keyframe = Some(revision);
         }
-        Ok(())
     }
 
     fn frame(
@@ -162,14 +184,21 @@ impl VideoView {
         if self.sample.is_some() {
             return Ok(());
         }
-        let notice = self.frames.lock().expect("frame queue poisoned").notice();
-        if let Some((dropped, waiting, revision)) = notice {
+        let (notice, waiting_now, revision_now) = {
+            let mut queue = self.frames.lock().expect("frame queue poisoned");
+            (
+                queue.notice(),
+                queue.waiting_keyframe(),
+                queue.recovery_revision(),
+            )
+        };
+        if let Some((dropped, waiting, _revision)) = notice {
             self.record(
                 json!({"event":"queue","dropped":dropped,"waiting_keyframe":waiting,"capacity":5}),
             )?;
-            if waiting {
-                self.request_recovery(revision)?;
-            }
+        }
+        if waiting_now {
+            self.request_recovery(revision_now);
         }
         if let Some(result) = self.decoder.take()? {
             match result {

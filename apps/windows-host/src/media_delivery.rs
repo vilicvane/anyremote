@@ -15,6 +15,10 @@ struct Delivery {
     force_keyframe: bool,
     encoding: bool,
     sending: u8,
+    /// While an IDR is in flight on the wire, wait for it to finish before
+    /// starting a smaller P-frame on a competing QUIC uni stream so the IDR
+    /// receives full pacing bandwidth and cannot be overtaken by `IDR+1`.
+    keyframe_in_flight: bool,
 }
 
 impl Delivery {
@@ -24,7 +28,12 @@ impl Delivery {
     }
 
     fn ready(&self) -> bool {
-        self.dirty && !self.encoding && self.sending < MAX_IN_FLIGHT
+        let limit = if self.keyframe_in_flight {
+            0
+        } else {
+            MAX_IN_FLIGHT
+        };
+        self.dirty && !self.encoding && self.sending < limit
     }
 
     fn submitted(&mut self) {
@@ -33,10 +42,13 @@ impl Delivery {
         self.encoding = true;
     }
 
-    fn encoded(&mut self, usable: bool) {
+    fn encoded(&mut self, usable: bool, keyframe: bool) {
         self.encoding = false;
         if usable {
             self.sending = self.sending.saturating_add(1);
+            if keyframe {
+                self.keyframe_in_flight = true;
+            }
         } else {
             self.request_keyframe();
         }
@@ -44,7 +56,7 @@ impl Delivery {
 
     fn complete_revision(&mut self, submitted: u64, current: u64) -> bool {
         if submitted != current {
-            self.encoded(false);
+            self.encoded(false, false);
             false
         } else {
             true
@@ -56,6 +68,9 @@ impl Delivery {
             return;
         }
         self.sending -= 1;
+        if self.sending == 0 {
+            self.keyframe_in_flight = false;
+        }
         if !delivered {
             self.request_keyframe();
         }
@@ -132,7 +147,7 @@ impl<S> MediaDelivery<S> {
 
     pub fn discard_completion(&mut self, completion: Completion) {
         if completion.attachment == self.attachment && self.pending.take().is_some() {
-            self.state.encoded(false);
+            self.state.encoded(false, false);
         }
     }
 
@@ -158,7 +173,7 @@ impl<S> MediaDelivery<S> {
         match current(&picture.snapshot) {
             Ok(true) => {}
             result => {
-                self.state.encoded(false);
+                self.state.encoded(false, false);
                 // Preserve typed topology/source errors for scene invalidation.
                 // Returning credit also permits a surviving window scene to be
                 // reconfigured after its parent supplies a newer revision.
@@ -192,7 +207,7 @@ impl<S> MediaDelivery<S> {
             },
         };
         frame.validate()?;
-        self.state.encoded(true);
+        self.state.encoded(true, frame.header.keyframe);
         Ok(Some((picture.revision, frame)))
     }
 }
@@ -214,22 +229,37 @@ mod tests {
             ..Default::default()
         };
         delivery.submitted();
-        delivery.encoded(false);
+        delivery.encoded(false, false);
         assert!(delivery.ready() && delivery.force_keyframe);
         delivery.submitted();
-        delivery.encoded(true);
+        delivery.encoded(true, false);
         assert_eq!(delivery.sending, 1);
-        // Pipelining allows a second frame while the first is on the wire, then blocks.
+        // Pipelining allows a second delta frame while the first is on the wire, then blocks.
         delivery.dirty = true;
         assert!(delivery.ready());
         delivery.submitted();
-        delivery.encoded(true);
+        delivery.encoded(true, false);
         assert_eq!(delivery.sending, 2);
         delivery.dirty = true;
         assert!(!delivery.ready());
         delivery.sent(false);
         assert_eq!(delivery.sending, 1);
         assert!(delivery.ready() && delivery.force_keyframe);
+    }
+
+    #[test]
+    fn in_flight_keyframe_blocks_pipelined_deltas_until_acknowledged() {
+        let mut delivery = Delivery {
+            dirty: true,
+            force_keyframe: true,
+            ..Default::default()
+        };
+        delivery.submitted();
+        delivery.encoded(true, true);
+        delivery.dirty = true;
+        assert!(!delivery.ready(), "delta must wait for in-flight IDR");
+        delivery.sent(true);
+        assert!(delivery.ready() && !delivery.force_keyframe);
     }
 
     #[test]
@@ -243,14 +273,16 @@ mod tests {
         assert!(delivery.ready() && delivery.force_keyframe);
         delivery.submitted();
         assert!(delivery.complete_revision(4, 4));
-        delivery.encoded(true);
+        delivery.encoded(true, false);
         delivery.request_keyframe();
         // Second pipeline slot can still submit; once both slots are busy, wait for sent().
         assert!(delivery.ready());
         delivery.submitted();
-        delivery.encoded(true);
+        delivery.encoded(true, true);
         delivery.request_keyframe();
         assert!(!delivery.ready());
+        delivery.sent(true);
+        assert!(!delivery.ready(), "still waiting for the IDR to drain");
         delivery.sent(true);
         assert!(delivery.ready() && delivery.force_keyframe);
     }
@@ -265,12 +297,12 @@ mod tests {
         delivery.request_keyframe();
         delivery.sent(false);
         assert!(delivery.encoding && !delivery.ready());
-        delivery.encoded(true);
+        delivery.encoded(true, false);
         // First in-flight slot used; a second dirty keyframe can start immediately,
         // and once two are in flight further encodes wait for transport ACKs.
         assert!(delivery.ready() && delivery.force_keyframe);
         delivery.submitted();
-        delivery.encoded(true);
+        delivery.encoded(true, false);
         delivery.request_keyframe();
         assert!(!delivery.ready());
         delivery.sent(true);

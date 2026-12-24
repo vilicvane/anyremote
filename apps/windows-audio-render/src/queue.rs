@@ -2,9 +2,9 @@ use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
 pub(super) const FRAME_BYTES: usize = 4;
-// Sixty milliseconds of stereo PCM. Losing the oldest unrendered frames
-// keeps a stalled endpoint from adding ever more interactive latency.
-const CAPACITY: usize = 48 * 60 * FRAME_BYTES;
+// 160 ms of stereo PCM absorbs Wi-Fi/Tailscale jitter bursts without
+// letting a stalled endpoint accumulate unbounded interactive latency.
+const CAPACITY: usize = 48 * 160 * FRAME_BYTES;
 
 #[derive(Default)]
 pub(super) struct Queue {

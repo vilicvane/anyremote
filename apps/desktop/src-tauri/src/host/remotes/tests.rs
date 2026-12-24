@@ -298,3 +298,52 @@ fn returning_control_to_local_halts_auto_reconnect_and_allows_manual_reconnect_l
         vec!["first".to_owned()]
     );
 }
+
+#[test]
+fn host_local_takeover_return_and_operator_disconnect_close_reasons_halt_auto_reconnect() {
+    let cases = [
+        (
+            "Windows Remote 连接已断开：application closed: local session active (code 0)",
+            "远端电脑正在本地使用此会话。",
+        ),
+        (
+            "Windows Remote 连接已断开：application closed: control returned to host (code 0)",
+            "已将会话控制权交还给远端电脑。",
+        ),
+        (
+            "Windows Remote 连接已断开：application closed: disconnected by local operator (code 0)",
+            "远端电脑已主动断开连接。",
+        ),
+    ];
+
+    for (raw_reason, expected_description) in cases {
+        let mut remotes = Remotes::default();
+        let a = config("first", 4001);
+        let attempt = register(&mut remotes, &a);
+        remotes.set_desired_online("first", true).unwrap();
+        assert!(
+            remotes
+                .observe("first", attempt, snapshot(&a, attempt))
+                .changed
+        );
+
+        let outcome = remotes.observe("first", attempt, a.directory("offline", raw_reason));
+        assert!(outcome.changed);
+        assert!(
+            outcome.reconnect.is_none(),
+            "must not schedule reconnect for {raw_reason}"
+        );
+        assert!(remotes.take_immediate_reconnects().is_empty());
+        assert_eq!(
+            remotes.entry("first").unwrap().directory.backends[0].description,
+            expected_description
+        );
+
+        // User can explicitly reconnect again later.
+        remotes.set_desired_online("first", true).unwrap();
+        assert_eq!(
+            remotes.take_immediate_reconnects(),
+            vec!["first".to_owned()]
+        );
+    }
+}

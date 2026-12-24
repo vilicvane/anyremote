@@ -44,10 +44,24 @@ impl Entry {
     }
 }
 
-fn permanent_disconnect_reason(description: &str) -> bool {
-    description.contains("client authorization revoked")
+/// Returns `Some(friendly_message)` when the disconnect reason represents a
+/// terminal host/local decision that must halt background auto-reconnect
+/// (empty string keeps the raw description).
+fn permanent_disconnect_message(description: &str) -> Option<&'static str> {
+    if description.contains("local session active") {
+        Some("远端电脑正在本地使用此会话。")
+    } else if description.contains("control returned to host") {
+        Some("已将会话控制权交还给远端电脑。")
+    } else if description.contains("disconnected by local operator") {
+        Some("远端电脑已主动断开连接。")
+    } else if description.contains("client authorization revoked")
         || description.contains("(code 3)")
         || description.contains("请检查客户端身份文件和图形设备后重试")
+    {
+        Some("")
+    } else {
+        None
+    }
 }
 
 fn is_local_return_status(status: &str, description: &str) -> bool {
@@ -405,10 +419,13 @@ impl Remotes {
                 entry.reconnect_failures = 0;
                 entry.cancel_reconnect_timer();
                 entry.directory.backends[0].description = "已将会话控制权交还给远端电脑。".into();
-            } else if permanent_disconnect_reason(&description) {
+            } else if let Some(friendly) = permanent_disconnect_message(&description) {
                 entry.desired_online = false;
                 entry.reconnect_failures = 0;
                 entry.cancel_reconnect_timer();
+                if !friendly.is_empty() {
+                    entry.directory.backends[0].description = friendly.into();
+                }
             } else if entry.desired_online && !closed {
                 entry.cancel_reconnect_timer();
                 let index = (entry.reconnect_failures as usize).min(RECONNECT_BACKOFF_MS.len() - 1);

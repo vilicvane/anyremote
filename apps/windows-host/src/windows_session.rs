@@ -342,10 +342,16 @@ impl Authority {
     }
     pub fn revoke(&mut self, reason: Reason) -> Result<bool> {
         if !self.allowed() {
-            // A fresh native observation may explain an earlier cache
-            // invalidation. Refine its reason without renewing authority or
-            // replacing an explicit return with our own console transition.
-            if self.status.reason == Some(Reason::Unavailable) && reason != Reason::Unavailable {
+            // A fresh native observation or coordinator revoke may explain an
+            // earlier cache invalidation or transient remote disconnect during
+            // physical local takeover. Refine its reason without renewing
+            // authority or replacing an explicit return with a console edge.
+            let refine_unavailable =
+                self.status.reason == Some(Reason::Unavailable) && reason != Reason::Unavailable;
+            let refine_coordinated_disconnect = self.control.is_some()
+                && self.status.reason == Some(Reason::Disconnected)
+                && matches!(reason, Reason::LocalTakeover | Reason::ExplicitReturn);
+            if refine_unavailable || refine_coordinated_disconnect {
                 self.status.reason = Some(reason);
                 self.revise()?;
             }
@@ -430,7 +436,10 @@ impl Authority {
         if let Some(observer) = &mut self.observer {
             match observer.try_recv() {
                 Ok(Some(change)) => {
-                    if let Some(observed_reason) = self.apply_observation(&change) {
+                    if let Some(observed_reason) = self.apply_observation(&change)
+                        && (reason != Some(Reason::ExplicitReturn)
+                            || observed_reason == Reason::LocalTakeover)
+                    {
                         reason = Some(observed_reason);
                     }
                 }

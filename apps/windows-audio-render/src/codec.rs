@@ -81,18 +81,22 @@ impl AppEncoder {
         let mut discontinuity = packet.discontinuity
             || opus
                 .next_position
-                .is_some_and(|p| p != packet.device_position);
+                .is_some_and(|p| packet.device_position != 0 && p != packet.device_position);
         if discontinuity {
             opus.samples.clear();
             opus.first = None;
             opus.codec.reset_state()?;
         }
-        opus.next_position = Some(
-            packet
-                .device_position
-                .checked_add(u64::from(packet.frames))
-                .context("audio position overflow")?,
-        );
+        opus.next_position = if packet.device_position != 0 {
+            Some(
+                packet
+                    .device_position
+                    .checked_add(u64::from(packet.frames))
+                    .context("audio position overflow")?,
+            )
+        } else {
+            None
+        };
         let mut offset = 0usize;
         let mut out = Vec::new();
         while offset < packet.frames as usize {
@@ -333,5 +337,38 @@ mod tests {
         assert_eq!(latest, vec![0; OPUS_FRAMES as usize * 4]);
         assert!(dec.decode(current).unwrap().is_none());
         assert_eq!(dec.sequence(), 2);
+    }
+
+    #[test]
+    fn opus10_with_zero_device_position_keeps_continuous_codec_state() {
+        // Windows VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK reports device_position=0
+        // on every packet; consecutive packets must never trigger encoder/decoder resets.
+        let mut enc = AppEncoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let mut dec = AppDecoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let now = Instant::now();
+        let mut result = Vec::new();
+        for idx in 0..10u64 {
+            let mut pkt = packet(idx * 480, 480);
+            pkt.device_position = 0;
+            let frames = enc.encode(&pkt, now).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert!(
+                !frames[0].1.header().discontinuity,
+                "packet {idx} must not be marked discontinuous"
+            );
+            result.extend(dec.decode(frames[0].1.clone()).unwrap().unwrap());
+        }
+        assert_eq!(dec.sequence(), 10);
+        let (mut wanted, mut error) = (0., 0.);
+        for i in 480..4400 {
+            let ideal = f64::from(sample(i));
+            let index = (i as usize + 120) * 4;
+            let actual = f64::from(i16::from_le_bytes(
+                result[index..index + 2].try_into().unwrap(),
+            ));
+            wanted += ideal * ideal;
+            error += (actual - ideal).powi(2);
+        }
+        assert!(10. * (wanted / error).log10() > 20.);
     }
 }

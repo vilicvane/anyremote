@@ -99,6 +99,7 @@ impl Runtime {
         if was_allowed && !self.authority.allowed() {
             self.retire_session();
         } else if revision != self.authority.info().revision {
+            self.sync_shutdown_reason();
             self.broadcast(ServerEvent::WindowsSessionChanged {
                 status: self.authority.info(),
             });
@@ -106,7 +107,20 @@ impl Runtime {
         observed.map(|_| ())
     }
 
+    fn sync_shutdown_reason(&self) {
+        let reason: &'static [u8] = match self.authority.info().reason {
+            Some(WindowsSessionReason::LocalTakeover) => b"local session active",
+            Some(WindowsSessionReason::ExplicitReturn) => b"control returned to host",
+            _ => b"session closed",
+        };
+        *self
+            .shutdown_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reason;
+    }
+
     fn retire_session(&mut self) {
+        self.sync_shutdown_reason();
         self.cancel_microphone_all();
         self.cancel_audio_all();
         self.clipboard_exchange.cancel();
@@ -149,6 +163,7 @@ impl Runtime {
         if was_allowed && !self.authority.allowed() {
             self.retire_session();
         }
+        self.sync_shutdown_reason();
         revoked.map(|_| ())
     }
 

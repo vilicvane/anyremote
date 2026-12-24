@@ -16,7 +16,8 @@ use std::{
 };
 use windows::{
     Win32::{
-        Graphics::Direct3D11::ID3D11Texture2D,
+        Foundation::HANDLE,
+        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::*,
         System::{Com::*, Variant::VARIANT},
     },
@@ -112,6 +113,7 @@ struct SharedDxgiManager {
 // SAFETY: `IMFDXGIDeviceManager` is Media Foundation's thread-safe cross-apartment
 // D3D11 synchronization manager (`LockDevice` / `OpenDeviceHandle`).
 unsafe impl Send for SharedDxgiManager {}
+// SAFETY: `IMFDXGIDeviceManager` is thread-safe for concurrent shared references.
 unsafe impl Sync for SharedDxgiManager {}
 
 static DXGI_MANAGERS: Mutex<Option<HashMap<usize, Weak<SharedDxgiManager>>>> = Mutex::new(None);
@@ -145,6 +147,56 @@ impl SharedDxgiManager {
         });
         registry.insert(device_key, Arc::downgrade(&shared));
         Ok(shared)
+    }
+
+    /// Serialize D3D11 context work on DXVA/MFT-managed surfaces with Media
+    /// Foundation's own `IMFDXGIDeviceManager::LockDevice` critical section.
+    /// Always acquires `LockDevice` BEFORE any `ID3D10Multithread` context lock
+    /// to match Media Foundation's internal lock order and prevent deadlock.
+    fn with_device_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.manager` is live and associated with `_device`.
+        let handle = unsafe { self.manager.OpenDeviceHandle() }
+            .context("open DXGI device manager handle")?;
+        struct HandleGuard<'a> {
+            manager: &'a IMFDXGIDeviceManager,
+            handle: HANDLE,
+            locked: bool,
+        }
+        impl Drop for HandleGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: balances LockDevice and OpenDeviceHandle on the live manager.
+                unsafe {
+                    if self.locked {
+                        let _ = self.manager.UnlockDevice(self.handle, false);
+                    }
+                    let _ = self.manager.CloseDeviceHandle(self.handle);
+                }
+            }
+        }
+        let mut guard = HandleGuard {
+            manager: &self.manager,
+            handle,
+            locked: false,
+        };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: blocking LockDevice returns an owned ID3D11Device reference in `raw`.
+        unsafe {
+            self.manager
+                .LockDevice(handle, &ID3D11Device::IID, &mut raw, true)
+                .context("lock DXGI device manager")?;
+        }
+        guard.locked = true;
+        let _locked_device = if !raw.is_null() {
+            // SAFETY: `LockDevice` transferred one refcount in `raw`; drop it before UnlockDevice.
+            let device = unsafe { ID3D11Device::from_raw(raw) };
+            Some(device)
+        } else {
+            None
+        };
+        let outcome = f();
+        drop(_locked_device);
+        drop(guard);
+        outcome
     }
 }
 
@@ -555,6 +607,10 @@ impl Encoder {
                         && image.format() == PixelFormat::Nv12,
                     Failure::Protocol("GPU encoder input device, size, origin or format mismatch")
                 );
+                // Flush pending 3D NV12 conversion draws on the D3D11 immediate
+                // context before handing the texture to an async hardware MFT /
+                // NVENC queue so the encoder never samples unrendered zeroed VRAM.
+                image.device().flush();
                 // SAFETY: The image and sample retain the same live D3D resource.
                 unsafe {
                     let buffer = MFCreateDXGISurfaceBuffer(
@@ -794,7 +850,19 @@ impl Decoder {
         let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
         // SAFETY: Read-only scalar query on the buffer retained above.
         let subresource = unsafe { dxgi.GetSubresourceIndex()? };
-        let image = Image::copy_from(device, &texture, subresource, self.size)?;
+        // Lock the shared DXGI device manager and flush the GPU copy BEFORE
+        // releasing `sample` back to the DXVA decoder pool so concurrent video
+        // decode engines cannot recycle or overwrite this slice mid-copy.
+        let copy_and_flush = || -> Result<Image> {
+            let image = Image::copy_from(device.clone(), &texture, subresource, self.size)?;
+            device.flush();
+            Ok(image)
+        };
+        let image = if let Some(manager) = &self.core.manager {
+            manager.with_device_lock(copy_and_flush)?
+        } else {
+            copy_and_flush()?
+        };
         ensure!(
             image.format() == PixelFormat::Nv12,
             Failure::Protocol("decoder output texture is not NV12")

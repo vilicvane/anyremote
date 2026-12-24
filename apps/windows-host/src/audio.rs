@@ -26,8 +26,8 @@ use windows::Win32::{
 
 pub(crate) mod native;
 const MAX_CAPTURES: usize = 8;
-const QUEUED_PACKETS: usize = 5;
-pub(crate) const PACKET_AGE: Duration = Duration::from_millis(120);
+const QUEUED_PACKETS: usize = 16;
+pub(crate) const PACKET_AGE: Duration = Duration::from_millis(200);
 
 /// The network must race every in-flight stream against this permanent grant
 /// revocation; checking only while dequeuing leaves bytes writable after Stop.

@@ -1,9 +1,12 @@
 // Linux builds these private state modules for tests without their Windows adapter.
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 use anyremote_session::media::VideoFrame;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 const CAPACITY: usize = 5;
+/// Maximum out-of-order delta frames buffered while waiting for an earlier
+/// pipelined QUIC unidirectional video stream before declaring real frame loss.
+const MAX_REORDER_LAG: usize = 2;
 
 /// Routes media only to locally authorized, live attachments. Control and media
 /// can race at open; a newly bound decoder explicitly requests its first IDR.
@@ -58,8 +61,14 @@ pub struct QueuedFrame {
 }
 
 /// Dropping a compressed picture invalidates the entire prediction chain.
+/// Reorders out-of-order frames that arrive concurrently on separate QUIC
+/// unidirectional streams so pipelined delta frames never trigger spurious IDR
+/// resets.
 pub struct FrameQueue {
     frames: VecDeque<QueuedFrame>,
+    reorder: BTreeMap<u64, VideoFrame>,
+    post_idr_stash: BTreeMap<(u64, u64), VideoFrame>,
+    expected: Option<(u64, u64)>,
     waiting_keyframe: bool,
     dropped: u64,
     notice: bool,
@@ -70,6 +79,9 @@ impl FrameQueue {
     pub fn new() -> Self {
         Self {
             frames: VecDeque::new(),
+            reorder: BTreeMap::new(),
+            post_idr_stash: BTreeMap::new(),
+            expected: None,
             waiting_keyframe: true,
             dropped: 0,
             notice: false,
@@ -78,20 +90,141 @@ impl FrameQueue {
     }
 
     pub fn push(&mut self, frame: VideoFrame) {
-        if self.frames.len() == CAPACITY {
+        if self.frames.len() + self.reorder.len() >= CAPACITY {
             self.recover();
         }
-        if self.waiting_keyframe && !frame.header.keyframe {
-            self.dropped += 1;
-            self.notice = true;
+        let generation = frame.header.generation;
+        let seq = frame.header.sequence;
+        let is_key = frame.header.keyframe;
+
+        if self.waiting_keyframe {
+            if !is_key {
+                // Keep up to MAX_REORDER_LAG recent post-IDR candidates in case
+                // `IDR+1` overtook the recovery `IDR` across QUIC uni streams.
+                self.post_idr_stash.insert((generation, seq), frame);
+                while self.post_idr_stash.len() > MAX_REORDER_LAG {
+                    self.post_idr_stash.pop_first();
+                }
+                self.dropped += 1;
+                self.notice = true;
+                return;
+            }
+            self.waiting_keyframe = false;
+            self.frames.push_back(QueuedFrame {
+                frame,
+                reset_decoder: true,
+            });
+            let mut next_seq = seq.saturating_add(1);
+            while self.frames.len() < CAPACITY
+                && let Some(rescued) = self.post_idr_stash.remove(&(generation, next_seq))
+            {
+                self.dropped = self.dropped.saturating_sub(1);
+                self.frames.push_back(QueuedFrame {
+                    frame: rescued,
+                    reset_decoder: false,
+                });
+                next_seq = next_seq.saturating_add(1);
+            }
+            self.post_idr_stash.clear();
+            self.expected = Some((generation, next_seq));
             return;
         }
-        let reset_decoder = self.waiting_keyframe;
-        self.waiting_keyframe = false;
-        self.frames.push_back(QueuedFrame {
-            frame,
-            reset_decoder,
-        });
+
+        let Some((cur_gen, mut next_seq)) = self.expected else {
+            self.recover();
+            self.push(frame);
+            return;
+        };
+
+        if generation < cur_gen {
+            self.dropped += 1;
+            return;
+        }
+        if generation > cur_gen {
+            if is_key {
+                self.dropped += self.reorder.len() as u64;
+                self.reorder.clear();
+                self.frames.push_back(QueuedFrame {
+                    frame,
+                    reset_decoder: false,
+                });
+                let mut next = seq.saturating_add(1);
+                while self.frames.len() < CAPACITY
+                    && let Some(rescued) = self.post_idr_stash.remove(&(generation, next))
+                {
+                    self.frames.push_back(QueuedFrame {
+                        frame: rescued,
+                        reset_decoder: false,
+                    });
+                    next = next.saturating_add(1);
+                }
+                self.post_idr_stash.clear();
+                self.expected = Some((generation, next));
+            } else {
+                // A newer generation's `seq=2` may briefly overtake its `seq=1` IDR.
+                self.post_idr_stash.insert((generation, seq), frame);
+                while self.post_idr_stash.len() > MAX_REORDER_LAG {
+                    self.post_idr_stash.pop_first();
+                    self.dropped += 1;
+                }
+                if self.post_idr_stash.len() >= MAX_REORDER_LAG {
+                    self.recover();
+                }
+            }
+            return;
+        }
+
+        // Same generation.
+        if seq < next_seq {
+            self.dropped += 1;
+            return;
+        }
+        if seq == next_seq {
+            self.frames.push_back(QueuedFrame {
+                frame,
+                reset_decoder: false,
+            });
+            next_seq = next_seq.saturating_add(1);
+            while let Some(queued) = self.reorder.remove(&next_seq) {
+                self.frames.push_back(QueuedFrame {
+                    frame: queued,
+                    reset_decoder: false,
+                });
+                next_seq = next_seq.saturating_add(1);
+            }
+            self.expected = Some((cur_gen, next_seq));
+        } else if is_key {
+            // A fresh IDR supersedes any missing earlier delta in the same generation.
+            let stale: Vec<u64> = self.reorder.keys().copied().filter(|&k| k <= seq).collect();
+            self.dropped += stale.len() as u64;
+            for k in stale {
+                self.reorder.remove(&k);
+            }
+            self.frames.push_back(QueuedFrame {
+                frame,
+                reset_decoder: true,
+            });
+            next_seq = seq.saturating_add(1);
+            while let Some(queued) = self.reorder.remove(&next_seq) {
+                self.frames.push_back(QueuedFrame {
+                    frame: queued,
+                    reset_decoder: false,
+                });
+                next_seq = next_seq.saturating_add(1);
+            }
+            self.expected = Some((cur_gen, next_seq));
+        } else {
+            self.reorder.insert(seq, frame);
+            if self.reorder.len() > MAX_REORDER_LAG
+                || self
+                    .reorder
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&max| max.saturating_sub(next_seq) > MAX_REORDER_LAG as u64)
+            {
+                self.recover();
+            }
+        }
     }
 
     pub fn pop(&mut self) -> Option<QueuedFrame> {
@@ -102,16 +235,26 @@ impl FrameQueue {
         if !self.waiting_keyframe {
             self.recovery_revision = self.recovery_revision.saturating_add(1);
         }
-        self.dropped += self.frames.len() as u64;
+        self.dropped += (self.frames.len() + self.reorder.len()) as u64;
         self.frames.clear();
+        self.reorder.clear();
+        self.post_idr_stash.clear();
+        self.expected = None;
         self.waiting_keyframe = true;
         self.notice = true;
     }
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.reorder.clear();
+        self.post_idr_stash.clear();
+        self.expected = None;
         self.waiting_keyframe = true;
         self.notice = false;
+    }
+
+    pub fn waiting_keyframe(&self) -> bool {
+        self.waiting_keyframe
     }
 
     pub fn notice(&mut self) -> Option<(u64, bool, u64)> {
@@ -254,5 +397,50 @@ mod tests {
         assert!(!routes.push(for_view(1, 6, true)));
         assert!(routes.push(for_view(2, 2, false)));
         assert!(!second.lock().unwrap().pop().unwrap().reset_decoder);
+    }
+
+    #[test]
+    fn out_of_order_pipelined_frames_reorder_without_breaking_prediction_chain() {
+        let mut queue = FrameQueue::new();
+        queue.push(frame(1, true));
+        assert!(queue.pop().unwrap().reset_decoder);
+
+        // Delta frame 3 arrives before delta frame 2 across concurrent QUIC uni streams.
+        queue.push(frame(3, false));
+        assert!(queue.pop().is_none());
+        assert!(queue.notice().is_none());
+
+        // Frame 2 arrives next -> both 2 and 3 become ready in exact order, no decoder reset.
+        queue.push(frame(2, false));
+        let f2 = queue.pop().unwrap();
+        let f3 = queue.pop().unwrap();
+        assert_eq!((f2.frame.header.sequence, f2.reset_decoder), (2, false));
+        assert_eq!((f3.frame.header.sequence, f3.reset_decoder), (3, false));
+        assert!(queue.notice().is_none());
+
+        // Genuine loss of frame 4: once frame 7 exceeds MAX_REORDER_LAG, recover cleanly.
+        queue.push(frame(5, false));
+        queue.push(frame(6, false));
+        assert!(queue.notice().is_none());
+        queue.push(frame(7, false));
+        assert_eq!(queue.notice(), Some((3, true, 2)));
+        assert!(queue.waiting_keyframe());
+    }
+
+    #[test]
+    fn delta_overtaking_recovery_idr_is_rescued_once_idr_arrives() {
+        let mut queue = FrameQueue::new();
+        // Delta seq=11 arrives 2 ms ahead of recovery IDR seq=10.
+        queue.push(frame(11, false));
+        assert_eq!(queue.notice(), Some((1, true, 1)));
+        queue.push(frame(10, true));
+        let idr = queue.pop().unwrap();
+        let delta = queue.pop().unwrap();
+        assert_eq!((idr.frame.header.sequence, idr.reset_decoder), (10, true));
+        assert_eq!(
+            (delta.frame.header.sequence, delta.reset_decoder),
+            (11, false)
+        );
+        assert_eq!(queue.dropped(), 0);
     }
 }

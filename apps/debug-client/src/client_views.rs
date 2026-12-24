@@ -111,6 +111,13 @@ impl Views {
             .any(|view| view.viewer.surface_hwnd() == hwnd)
     }
 
+    pub fn video_deadline(&self) -> Option<Instant> {
+        self.parked
+            .values()
+            .filter_map(|view| view.video.deadline())
+            .min()
+    }
+
     pub fn parked_viewport_reply(&mut self, event: &ServerEvent) {
         for view in self.parked.values_mut() {
             view.parked_presentation.parked_reply(event);
@@ -1239,8 +1246,9 @@ impl Client {
                     }
                 }
             }
-            if update.keyframe {
+            if let Some(revision) = update.keyframe {
                 self.core.request_view_keyframe(*id, Instant::now())?;
+                view.video.mark_keyframe_requested(revision);
             }
             ready |= view.video.can_submit()
                 && view.frames.lock().expect("frame queue poisoned").len() != 0;
