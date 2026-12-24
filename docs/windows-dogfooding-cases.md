@@ -185,3 +185,8 @@
     1. 远端窗口 `ShowWindow(SW_HIDE)` 后，宿主机立即退役对应视图并广播 `WindowClosed`（`RetirementReason::SourceClosed`），客户端立刻关闭映射窗、不残留定格画面；随后点击托盘图标恢复显示时可再次正常映射；
     2. 右键镜像托盘图标后，远端菜单在宿主机原地保留不被移动或缩放，客户端在点击坐标上方弹出无边框、无任务栏图标的置顶菜单（不污染启动器窗口列表）；鼠标悬停与左键点击直达生效，失焦点击外部即同时收起客户端与远端菜单，通过菜单打开的新独立应用窗口自动映射前置；
     3. 无论隐藏期间或打开期间经历何种跨显示器/跨 DPI 切换，启动器均严格保持 `800×508` 逻辑尺寸按目标屏 `GetDpiForMonitor` 等比缩放且在工作区内完整居中显示，无变窄裁切。
+- **用例 29（`ExclusiveVirtual` 虚拟屏独占会话在 RDP 协议锁定会话上的可操作诊断与残留清理）**：
+  - **背景与实机盲区**：此前虚拟屏独占会话验收均在从未被普通 RDP 连接过的干净控制台会话上执行；实体机 `WSH-STATION` 的 `Session 1` 此前已通过普通 Windows 远程桌面（RDP）连接过，Windows `lsm.dll` 会将该登录会话永久标记为 RDP 协议 GUID 直至注销/重启（见 `research/docs/rdp-session-handoff-investigation.md`），导致 Enhanced Fast Reconnect 将 `Session 1` 过滤出候选列表、跳过 `Arbitrate` 并尝试新建 `Session 8`（被 provider 严格绑定拦截），旧版仅向用户展示晦涩的 `Error: provider startup rejected: ProviderDone` 且在失败后残留 `WinStations\AnyRemoteSession` 注册表键。
+  - **验证要点**：
+    1. `apps/windows-session-provider/src/connection.rs` 在拒绝非目标会话的 `NotifySessionId`/`ConnectNotify`/`LogonNotify` 及凭据验证失败前写入显式事件日志（不削弱任何会话与凭据授权检查）；
+    2. `apps/windows-host/src/service.rs` 解析 `provider-events-*.jsonl` 与 `connection.json`，在遇到“凭据通过但目标会话被系统过滤未进入 `Arbitrate`、转而新建新会话”时明确提示该会话可能已被普通 RDP 锁定，引导用户注销重新本机登录（或重启）或临时改用「当前桌面直连」，并在启动失败后立即调用 `retire_provider_registrations` 清理 `WinStations\AnyRemoteSession` 与 CLSID 注册，避免残留并锁死重试循环。

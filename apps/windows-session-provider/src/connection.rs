@@ -438,7 +438,18 @@ pub unsafe fn start(listener: *mut std::ffi::c_void, id: u64) {
                         // retirement, revoke or the exact S lifetime ends this wait.
                         wait_for_connect(&waiting, INFINITE)?;
                         control.validate_session(control.config.target_session_id)?;
-                        let credential = Some(Arc::new(credentials(control)?));
+                        let credential = match credentials(control) {
+                            Ok(cred) => Some(Arc::new(cred)),
+                            Err(error) => {
+                                log_event(
+                                    "Controller.CredentialsFailed",
+                                    id,
+                                    Some(control.config.target_session_id),
+                                    Some(error.code().0 as i64),
+                                );
+                                return Err(error);
+                            }
+                        };
                         let closed =
                             // SAFETY: The MTA callback reference and owned kernel handles remain live; ABI buffers are initialized for the selected settings level.
                             Arc::new(Event(unsafe { CreateEventW(None, true, false, None) }?));
@@ -747,7 +758,15 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         }
         // SAFETY: Windows supplies a complete WTS_SESSION_ID and the pointer is non-null.
         let session = unsafe { (*p).SessionId };
-        self.control.require_callback_session(session)?;
+        if let Err(err) = self.control.require_callback_session(session) {
+            log_event(
+                "Connection.NotifySessionId.Rejected",
+                self.id,
+                Some(session),
+                Some(err.code().0 as i64),
+            );
+            return Err(err);
+        }
         log_event("Connection.NotifySessionId", self.id, Some(session), None);
         Ok(())
     }
@@ -779,7 +798,15 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         Ok(HANDLE_PTR(0))
     }
     fn ConnectNotify(&self, s: u32) -> Result<()> {
-        self.control.require_callback_session(s)?;
+        if let Err(err) = self.control.require_callback_session(s) {
+            log_event(
+                "Connection.ConnectNotify.Rejected",
+                self.id,
+                Some(s),
+                Some(err.code().0 as i64),
+            );
+            return Err(err);
+        }
         log_event("Connection.ConnectNotify", self.id, Some(s), None);
         Ok(())
     }
@@ -844,7 +871,15 @@ impl IWRdsProtocolConnection_Impl for Connection_Impl {
         }
         // SAFETY: Windows supplies valid COM ABI pointers; null and size checks precede access and local resources remain live.
         let session = unsafe { (*p).SessionId };
-        self.control.require_callback_session(session)?;
+        if let Err(err) = self.control.require_callback_session(session) {
+            log_event(
+                "Connection.LogonNotify.Rejected",
+                self.id,
+                Some(session),
+                Some(err.code().0 as i64),
+            );
+            return Err(err);
+        }
         if token.0 == 0 {
             self.event("Connection.LogonToken.Absent");
             return Err(E_ACCESSDENIED.into());

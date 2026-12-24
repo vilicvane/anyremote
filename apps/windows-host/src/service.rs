@@ -1152,7 +1152,113 @@ fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
+fn diagnose_provider_events(run_dir: &Path) -> Option<String> {
+    let target_session = fs::read(run_dir.join("connection.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("target_session_id")?.as_u64())
+        .map(|id| id as u32);
+
+    let logs_dir = run_dir.join("logs");
+    let entries = fs::read_dir(&logs_dir).ok()?;
+    let mut events = Vec::<serde_json::Value>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("provider-events-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(entry.path()) {
+            for line in content.lines() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                    events.push(val);
+                }
+            }
+        }
+    }
+    if events.is_empty() {
+        return None;
+    }
+
+    let mut load_failed: Option<i64> = None;
+    let mut creds_failed: Option<i64> = None;
+    let mut enhanced_enabled = false;
+    let mut user_sid_queried = false;
+    let mut arbitrated = false;
+    let mut selected = false;
+    let mut logon_notified = false;
+    let mut offered_other_session: Option<u32> = None;
+
+    for ev in &events {
+        let cb = ev.get("callback").and_then(serde_json::Value::as_str).unwrap_or("");
+        let sid = ev
+            .get("session_id")
+            .and_then(serde_json::Value::as_u64)
+            .map(|id| id as u32);
+        let val = ev.get("value").and_then(serde_json::Value::as_i64);
+        match cb {
+            "Controller.LoadFailed" => load_failed = val,
+            "Controller.CredentialsFailed" => creds_failed = val,
+            "Connection.EnhancedReconnect.Enabled" => enhanced_enabled = true,
+            "Connection.EnhancedReconnect.UserSid" => user_sid_queried = true,
+            "Connection.EnhancedReconnect.Arbitrate" => arbitrated = true,
+            "Connection.EnhancedReconnect.Selected" => selected = true,
+            "Connection.LogonNotify" => logon_notified = true,
+            "Connection.NotifySessionId.Rejected"
+            | "Connection.ConnectNotify.Rejected"
+            | "Connection.LogonNotify.Rejected" => {
+                if let Some(s) = sid {
+                    offered_other_session = Some(s);
+                }
+            }
+            "Manager.NotifySessionStateChange" if val == Some(0) => {
+                if let Some(s) = sid
+                    && target_session.is_none_or(|t| s != t)
+                {
+                    offered_other_session.get_or_insert(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(hr) = creds_failed {
+        return Some(format!(
+            "虚拟屏会话凭据认证失败（0x{:08X}）。请重新核对 Windows 用户名、域与密码后重试。",
+            hr as u32
+        ));
+    }
+    if let Some(hr) = load_failed {
+        return Some(format!(
+            "系统会话扩展未能加载运行配置（0x{:08X}）。",
+            hr as u32
+        ));
+    }
+    if enhanced_enabled && user_sid_queried && !arbitrated && !logon_notified {
+        let target_label = target_session
+            .map(|s| format!("Session {s}"))
+            .unwrap_or_else(|| "当前会话".to_owned());
+        let offered_hint = offered_other_session
+            .map(|s| format!("（系统转而尝试新建 Session {s}）"))
+            .unwrap_or_default();
+        return Some(format!(
+            "当前 Windows 登录会话（{target_label}）无法被虚拟屏独占协议接管{offered_hint}。常见原因：该登录会话此前曾通过普通 Windows 远程桌面（RDP）连接过，Windows 会锁定其会话协议直到注销或重启。请注销并在本机重新登录（或重启电脑）后再试，或临时改用「当前桌面直连」。"
+        ));
+    }
+    if arbitrated && !selected && !logon_notified {
+        let target_label = target_session
+            .map(|s| format!("Session {s}"))
+            .unwrap_or_else(|| "当前会话".to_owned());
+        return Some(format!(
+            "目标登录会话（{target_label}）未出现在系统返回的可接管会话列表中，请注销并重新登录本机后再试，或改用「当前桌面直连」。"
+        ));
+    }
+    None
+}
+
 fn summarize_coordinator_control_failure(run_dir: &Path) -> Option<String> {
+    if let Some(provider_diagnosis) = diagnose_provider_events(run_dir) {
+        return Some(provider_diagnosis);
+    }
     let control_dir = PathBuf::from(format!("{}.control", run_dir.display()));
     let mut parts = Vec::new();
     if let Ok(stderr_raw) = fs::read_to_string(control_dir.join("stderr.log")) {
@@ -1297,7 +1403,7 @@ fn start_exclusive_run(
     prune_old_exclusive_runs(&runs_dir);
     let run_dir = runs_dir.join(format!("run-{}", unix_now_ms()));
 
-    let mut cmd = Command::new(pwsh);
+    let mut cmd = Command::new(&pwsh);
     cmd.env("NO_COLOR", "1");
     cmd.args([
         "-NoProfile",
@@ -1364,10 +1470,10 @@ fn start_exclusive_run(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!(
-            "{}",
-            format_exclusive_start_failure(&run_dir, &stderr, &stdout)
-        );
+        let message = format_exclusive_start_failure(&run_dir, &stderr, &stdout);
+        let provider_record = run_dir.join("provider-install.json");
+        retire_provider_registrations(&pwsh, &scripts_dir, Some(&provider_record));
+        bail!("{message}");
     }
     let parsed: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| serde_json::json!({}));
@@ -1960,6 +2066,70 @@ mod tests {
         );
         assert!(msg.contains("configured credentials name a different session user"));
         assert!(!msg.contains('\u{1b}'));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exclusive_failure_diagnostics_identify_rdp_protocol_tainted_session() {
+        let base = std::env::temp_dir().join(format!(
+            "anyremote-service-rdp-taint-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let run_dir = base.join("run-456");
+        let logs_dir = run_dir.join("logs");
+        let control_dir = base.join("run-456.control");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&control_dir).unwrap();
+        fs::write(
+            run_dir.join("connection.json"),
+            r#"{"target_session_id":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            control_dir.join("stderr.log"),
+            "Error: provider startup rejected: ProviderDone\n",
+        )
+        .unwrap();
+        fs::write(
+            logs_dir.join("provider-events-99768.jsonl"),
+            concat!(
+                r#"{"callback":"Connection.EnhancedReconnect.Enabled","object_id":3,"pid":99768,"unix_ms":1,"session_id":null,"value":null}"#, "\n",
+                r#"{"callback":"Connection.EnhancedReconnect.UserSid","object_id":3,"pid":99768,"unix_ms":2,"session_id":null,"value":null}"#, "\n",
+                r#"{"callback":"Manager.NotifySessionStateChange","object_id":2,"pid":99768,"unix_ms":3,"session_id":8,"value":0}"#, "\n",
+                r#"{"callback":"Connection.NotifySessionId.Rejected","object_id":3,"pid":99768,"unix_ms":4,"session_id":8,"value":-2147024891}"#, "\n",
+                r#"{"callback":"Connection.Close","object_id":3,"pid":99768,"unix_ms":5,"session_id":null,"value":null}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let msg = format_exclusive_start_failure(&run_dir, "", "");
+        assert!(msg.contains("Session 1"));
+        assert!(msg.contains("Session 8"));
+        assert!(msg.contains("RDP"));
+        assert!(msg.contains("当前桌面直连"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exclusive_failure_diagnostics_identify_provider_credential_error() {
+        let base = std::env::temp_dir().join(format!(
+            "anyremote-service-cred-err-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let run_dir = base.join("run-789");
+        let logs_dir = run_dir.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(
+            logs_dir.join("provider-events-1234.jsonl"),
+            r#"{"callback":"Controller.CredentialsFailed","object_id":3,"pid":1234,"unix_ms":1,"session_id":1,"value":-2147023570}"#,
+        )
+        .unwrap();
+
+        let msg = format_exclusive_start_failure(&run_dir, "", "");
+        assert!(msg.contains("凭据认证失败"));
+        assert!(msg.contains("0x8007052E"));
         let _ = fs::remove_dir_all(&base);
     }
 
