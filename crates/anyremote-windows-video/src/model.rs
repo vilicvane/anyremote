@@ -214,8 +214,13 @@ pub enum AlphaMode {
 pub struct EncoderOptions {
     /// Required encoder implementation.
     pub backend: EncoderBackend,
-    /// Target bits per second in CBR mode (when `qp` is absent).
+    /// Target bits per second in CBR or Peak-Constrained VBR mode (when `qp` is absent).
     pub bitrate: u32,
+    /// Optional peak bits per second (`>= bitrate`). When set and `qp` is absent,
+    /// the encoder requests Peak-Constrained VBR (falling back to CBR if the MFT
+    /// declines) so desktop IDRs and rapid scrolls stay sharp without fixed-CBR
+    /// quantization spikes.
+    pub peak_bitrate: Option<u32>,
     /// Nominal frame rate numerator/denominator, independent of actual timestamps.
     pub frame_rate: [u32; 2],
     /// Optional H.264 quality quantizer, in 0..=51. A selected native encoder
@@ -235,6 +240,7 @@ impl Default for EncoderOptions {
         Self {
             backend: EncoderBackend::Hardware,
             bitrate: 8_000_000,
+            peak_bitrate: None,
             frame_rate: [60, 1],
             qp: None,
             gop_frames: 120,

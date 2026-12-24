@@ -165,7 +165,7 @@ impl VideoView {
         let notice = self.frames.lock().expect("frame queue poisoned").notice();
         if let Some((dropped, waiting, revision)) = notice {
             self.record(
-                json!({"event":"queue","dropped":dropped,"waiting_keyframe":waiting,"capacity":3}),
+                json!({"event":"queue","dropped":dropped,"waiting_keyframe":waiting,"capacity":5}),
             )?;
             if waiting {
                 self.request_recovery(revision)?;

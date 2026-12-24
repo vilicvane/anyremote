@@ -205,9 +205,15 @@ fn make_encoder(
         options.max_frame_bytes,
         options.max_packet_bytes,
     )?;
-    if options.bitrate == 0 || options.gop_frames == 0 || options.qp.is_some_and(|q| q > 51) {
+    if options.bitrate == 0
+        || options.gop_frames == 0
+        || options.qp.is_some_and(|q| q > 51)
+        || options
+            .peak_bitrate
+            .is_some_and(|peak| peak < options.bitrate)
+    {
         return Err(Error::invalid(
-            "bitrate and GOP must be positive; optional QP must be in 0..=51",
+            "bitrate and GOP must be positive; optional QP must be in 0..=51; peak bitrate must be >= bitrate",
         ));
     }
     let (selection, gpu) = match options.backend {
@@ -219,6 +225,7 @@ fn make_encoder(
             coded_size: description.coded_size()?,
             frame_rate: options.frame_rate,
             bitrate: options.bitrate,
+            peak_bitrate: options.peak_bitrate,
             qp: options.qp,
             gop: options.gop_frames,
             max_sample_bytes: options.max_frame_bytes,

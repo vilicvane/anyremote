@@ -189,6 +189,9 @@ impl Routes {
     pub(super) fn take(&mut self) -> Vec<(Option<u64>, Result<Output>)> {
         let mut output = Vec::new();
         for slot in self.slots.iter_mut().filter(|slot| !slot.failed) {
+            if slot.pending.is_some() {
+                continue;
+            }
             match slot.worker.borrow_mut().take() {
                 Ok(Some(value)) => output.push((slot.attachment, Ok(value))),
                 Ok(None) => {}

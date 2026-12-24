@@ -16,6 +16,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+const FRAME_RATE: [u32; 2] = [60, 1];
+const FRAME_DURATION_100NS: i64 = 166_667;
+const GOP_FRAMES: u32 = 600;
+const REFERENCE_PIXELS: u64 = 1920 * 1080;
+const REFERENCE_MEAN_BITRATE: u64 = 16_000_000;
+const REFERENCE_PEAK_BITRATE: u64 = 28_000_000;
+const MIN_MEAN_BITRATE: u32 = 6_000_000;
+const MAX_MEAN_BITRATE: u32 = 48_000_000;
+const MIN_PEAK_BITRATE: u32 = 12_000_000;
+const MAX_PEAK_BITRATE: u32 = 64_000_000;
+
+fn bitrate_for_size(size: [u32; 2]) -> (u32, u32) {
+    let pixels = u64::from(size[0]).saturating_mul(u64::from(size[1]));
+    let mean = pixels
+        .saturating_mul(REFERENCE_MEAN_BITRATE)
+        .div_ceil(REFERENCE_PIXELS)
+        .clamp(u64::from(MIN_MEAN_BITRATE), u64::from(MAX_MEAN_BITRATE)) as u32;
+    let peak = pixels
+        .saturating_mul(REFERENCE_PEAK_BITRATE)
+        .div_ceil(REFERENCE_PIXELS)
+        .clamp(u64::from(MIN_PEAK_BITRATE), u64::from(MAX_PEAK_BITRATE))
+        .max(u64::from(mean)) as u32;
+    (mean, peak)
+}
+
+fn options_for_size(base: &EncoderOptions, size: [u32; 2]) -> EncoderOptions {
+    let (bitrate, peak) = bitrate_for_size(size);
+    EncoderOptions {
+        bitrate,
+        peak_bitrate: Some(peak),
+        ..base.clone()
+    }
+}
+
 pub(crate) struct Job {
     pub attachment: u64,
     pub image: Image,
@@ -70,8 +104,10 @@ impl EncoderWorker {
                     } else {
                         EncoderBackend::Hardware
                     },
-                    frame_rate: [30, 1],
-                    bitrate: 8_000_000,
+                    frame_rate: FRAME_RATE,
+                    bitrate: MIN_MEAN_BITRATE,
+                    peak_bitrate: Some(MIN_PEAK_BITRATE),
+                    gop_frames: GOP_FRAMES,
                     alpha: AlphaMode::Opaque,
                     ..Default::default()
                 };
@@ -92,6 +128,7 @@ impl EncoderWorker {
                                 "attachment retired before encode"
                             );
                             let size = job.image.size();
+                            let sized_options = options_for_size(&options, size);
                             if current
                                 .as_ref()
                                 .is_none_or(|(id, _, _)| *id != job.attachment)
@@ -104,7 +141,7 @@ impl EncoderWorker {
                                 let next = match Encoder::new(
                                     device.clone(),
                                     desc,
-                                    options.clone(),
+                                    sized_options.clone(),
                                 ) {
                                     Ok(enc) => enc,
                                     Err(hw_err) if options.backend == EncoderBackend::Hardware => {
@@ -112,10 +149,20 @@ impl EncoderWorker {
                                             "hardware H.264 encoder unavailable ({hw_err}); falling back to software encoder"
                                         );
                                         options.backend = EncoderBackend::Software;
-                                        Encoder::new(device.clone(), desc, options.clone())?
+                                        let fallback = options_for_size(&options, size);
+                                        Encoder::new(device.clone(), desc, fallback)?
                                     }
                                     Err(err) => return Err(err.into()),
                                 };
+                                crate::diagnostic!(
+                                    "H.264 encoder initialized: attachment={} backend={} size={}x{} bitrate={}..={}bps",
+                                    job.attachment,
+                                    next.backend_name(),
+                                    size[0],
+                                    size[1],
+                                    sized_options.bitrate,
+                                    sized_options.peak_bitrate.unwrap_or(sized_options.bitrate),
+                                );
                                 current = Some((job.attachment, next, 0));
                             }
                             let (_, encoder, last_time) =
@@ -126,13 +173,14 @@ impl EncoderWorker {
                                     .generation
                                     .checked_add(1)
                                     .context("video generation exhausted")?;
+                                let reconfigured = options_for_size(&options, size);
                                 encoder.reconfigure(
                                     StreamDescription {
                                         stream_id: job.attachment,
                                         generation,
                                         size,
                                     },
-                                    options.clone(),
+                                    reconfigured,
                                 )?;
                             }
                             if job.keyframe {
@@ -145,7 +193,7 @@ impl EncoderWorker {
                                 &job.image,
                                 FrameTiming {
                                     timestamp_100ns: timestamp,
-                                    duration_100ns: 333_334,
+                                    duration_100ns: FRAME_DURATION_100NS,
                                 },
                                 Wait {
                                     deadline: Instant::now() + Duration::from_secs(3),
@@ -301,5 +349,24 @@ mod tests {
         });
         assert_eq!(take_completion(&slot, Some(11)).unwrap().attachment, 11);
         assert!(take_completion(&slot, Some(11)).is_none());
+    }
+
+    #[test]
+    fn bitrate_scales_with_window_area_within_bounds() {
+        assert_eq!(
+            bitrate_for_size([400, 300]),
+            (MIN_MEAN_BITRATE, MIN_PEAK_BITRATE)
+        );
+        assert_eq!(
+            bitrate_for_size([1920, 1080]),
+            (REFERENCE_MEAN_BITRATE as u32, REFERENCE_PEAK_BITRATE as u32)
+        );
+        let (surface_mean, surface_peak) = bitrate_for_size([2880, 1824]);
+        assert!(surface_mean >= 36_000_000 && surface_mean <= MAX_MEAN_BITRATE);
+        assert!(surface_peak >= surface_mean && surface_peak <= MAX_PEAK_BITRATE);
+        assert_eq!(
+            bitrate_for_size([3840, 2160]),
+            (MAX_MEAN_BITRATE, MAX_PEAK_BITRATE)
+        );
     }
 }

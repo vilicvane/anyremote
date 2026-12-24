@@ -50,18 +50,28 @@ impl MediaSender {
         .acknowledged()
         .await
     }
-    /// Wait for transport acknowledgement. The Host supplies at most one
-    /// outstanding frame per attachment. All video senders share four slots.
-    pub async fn send(&mut self, frame: &VideoFrame, deadline: Instant) -> Result<()> {
-        start(
+    /// Queue a complete video frame onto its own unidirectional QUIC stream and
+    /// return the future awaiting transport acknowledgement. Dropping the
+    /// returned future resets the stream; its credit and deadline remain in force
+    /// until acknowledgement or cancellation.
+    pub async fn start(
+        &mut self,
+        frame: &VideoFrame,
+        deadline: Instant,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
+        let transfer = start(
             &self.connection,
             &self.credit,
             Payload::Video(frame),
             deadline,
         )
-        .await?
-        .acknowledged()
-        .await
+        .await?;
+        Ok(transfer.acknowledged())
+    }
+
+    /// Wait for transport acknowledgement for a single video frame.
+    pub async fn send(&mut self, frame: &VideoFrame, deadline: Instant) -> Result<()> {
+        self.start(frame, deadline).await?.await
     }
 }
 

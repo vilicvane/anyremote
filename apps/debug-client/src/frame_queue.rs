@@ -3,7 +3,7 @@
 use anyremote_session::media::VideoFrame;
 use std::collections::VecDeque;
 
-const CAPACITY: usize = 3;
+const CAPACITY: usize = 5;
 
 /// Routes media only to locally authorized, live attachments. Control and media
 /// can race at open; a newly bound decoder explicitly requests its first IDR.
@@ -189,15 +189,15 @@ mod tests {
         let mut queue = FrameQueue::new();
         queue.push(frame(1, true));
         assert!(queue.pop().unwrap().reset_decoder);
-        for seq in 2..=6 {
+        for seq in 2..=8 {
             queue.push(frame(seq, false));
         }
         assert!(queue.pop().is_none());
-        assert_eq!(queue.notice(), Some((5, true, 2)));
-        queue.push(frame(7, true));
-        queue.push(frame(8, false));
+        assert_eq!(queue.notice(), Some((7, true, 2)));
+        queue.push(frame(9, true));
+        queue.push(frame(10, false));
         let recovered = queue.pop().unwrap();
-        assert_eq!(recovered.frame.header.sequence, 7);
+        assert_eq!(recovered.frame.header.sequence, 9);
         assert!(recovered.reset_decoder);
         assert!(!queue.pop().unwrap().reset_decoder);
     }
@@ -208,12 +208,12 @@ mod tests {
         queue.push(frame(1, false));
         assert_eq!(queue.notice(), Some((1, true, 1)));
         queue.push(frame(2, true));
-        for sequence in 3..=5 {
+        for sequence in 3..=7 {
             queue.push(frame(sequence, false));
         }
-        assert_eq!(queue.notice(), Some((5, true, 2)));
-        queue.push(frame(6, false));
-        assert_eq!(queue.notice(), Some((6, true, 2)));
+        assert_eq!(queue.notice(), Some((7, true, 2)));
+        queue.push(frame(8, false));
+        assert_eq!(queue.notice(), Some((8, true, 2)));
     }
 
     #[test]
@@ -235,7 +235,7 @@ mod tests {
         };
         assert!(routes.push(for_view(1, 1, true)));
         assert!(routes.push(for_view(2, 1, true)));
-        for seq in 2..6 {
+        for seq in 2..8 {
             routes.push(for_view(1, seq, false));
         }
         assert!(first.lock().unwrap().pop().is_none());

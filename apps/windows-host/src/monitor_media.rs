@@ -47,7 +47,7 @@ impl MonitorMedia {
             Target::Monitor(target.monitor),
             Options {
                 cursor: true,
-                max_fps: 30,
+                max_fps: 60,
                 ..Default::default()
             },
             move || native::wake_thread(wake.0, wake.1),
@@ -75,7 +75,7 @@ impl MonitorMedia {
         }
         if self.revision != revision {
             self.revision = revision;
-            self.delivery.request_keyframe();
+            self.delivery.dirty(true);
         }
         Ok(())
     }

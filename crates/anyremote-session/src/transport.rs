@@ -27,6 +27,11 @@ const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    // 256 KiB initial window delivers a high-DPI desktop IDR in ~1 RTT on LAN
+    // without slow-start stalls, while BBR avoids Cubic's cwnd collapse on
+    // transient Wi-Fi/Tailscale single-packet losses.
+    bbr.initial_window(256 * 1024);
     let mut config = TransportConfig::default();
     config
         // Control and input remain open, plus concurrent server-initiated
@@ -36,12 +41,14 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
         .send_window(16 * 1024 * 1024)
         .stream_receive_window((8u32 * 1024 * 1024).into())
         .receive_window((16u32 * 1024 * 1024).into())
+        .initial_rtt(Duration::from_millis(30))
+        .congestion_controller_factory(Arc::new(bbr))
         .datagram_receive_buffer_size(None)
         // Peer liveness only; these timers never batch input or media.
         .max_idle_timeout(Some(
             Duration::from_secs(30).try_into().expect("valid timeout"),
         ))
-        .keep_alive_interval(Some(Duration::from_secs(10)));
+        .keep_alive_interval(Some(Duration::from_secs(5)));
     Arc::new(config)
 }
 

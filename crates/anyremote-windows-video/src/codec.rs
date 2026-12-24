@@ -58,6 +58,7 @@ pub(crate) struct Config {
     pub coded_size: [u32; 2],
     pub frame_rate: [u32; 2],
     pub bitrate: u32,
+    pub peak_bitrate: Option<u32>,
     pub qp: Option<u8>,
     pub gop: u32,
     pub max_sample_bytes: usize,
@@ -300,8 +301,12 @@ impl Encoder {
             config.max_packet_bytes,
         )?;
         ensure!(
-            config.bitrate > 0 && config.qp.is_none_or(|qp| qp <= 51),
-            Failure::Protocol("invalid bitrate or H.264 QP")
+            config.bitrate > 0
+                && config.qp.is_none_or(|qp| qp <= 51)
+                && config
+                    .peak_bitrate
+                    .is_none_or(|peak| peak >= config.bitrate),
+            Failure::Protocol("invalid bitrate, peak bitrate, or H.264 QP")
         );
         ensure!(
             selection == Selection::Hardware || device.is_none(),
@@ -352,47 +357,112 @@ impl Encoder {
         let transform = &core.transform;
         set(transform, &CODECAPI_AVLowLatencyMode, VARIANT::from(true))
             .context("enable low latency")?;
-        set(
-            transform,
-            &CODECAPI_AVEncCommonRateControlMode,
-            VARIANT::from(if config.qp.is_some() {
-                eAVEncCommonRateControlMode_Quality.0
-            } else {
-                eAVEncCommonRateControlMode_CBR.0
-            } as u32),
-        )?;
-        set(
-            transform,
-            &CODECAPI_AVEncCommonMeanBitRate,
-            VARIANT::from(config.bitrate),
-        )?;
         if let Some(qp) = config.qp {
+            set(
+                transform,
+                &CODECAPI_AVEncCommonRateControlMode,
+                VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
+            )?;
+            set(
+                transform,
+                &CODECAPI_AVEncCommonMeanBitRate,
+                VARIANT::from(config.bitrate),
+            )?;
             set(
                 transform,
                 &CODECAPI_AVEncVideoEncodeQP,
                 VARIANT::from(u64::from(qp)),
             )?;
+        } else {
+            let vbr_configured = config.peak_bitrate.is_some_and(|peak| {
+                set(
+                    transform,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                )
+                .is_ok()
+                    && set(
+                        transform,
+                        &CODECAPI_AVEncCommonMeanBitRate,
+                        VARIANT::from(config.bitrate),
+                    )
+                    .is_ok()
+                    && set(
+                        transform,
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        VARIANT::from(peak),
+                    )
+                    .is_ok()
+            });
+            if !vbr_configured {
+                set(
+                    transform,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                )?;
+                set(
+                    transform,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    VARIANT::from(config.bitrate),
+                )?;
+            }
+            // Give sparse desktop IDRs and scrolls generous VBV headroom (~0.5s
+            // of peak/mean budget in bytes) and cap worst-case QP so crisp text
+            // never collapses into blocky mush. Both properties are optional.
+            let buffer_bytes = config
+                .peak_bitrate
+                .unwrap_or(config.bitrate)
+                .saturating_div(16)
+                .max(256 * 1024);
+            let _ = set(
+                transform,
+                &CODECAPI_AVEncCommonBufferSize,
+                VARIANT::from(buffer_bytes),
+            );
+            let _ = set(transform, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(32u32));
         }
         set(
             transform,
             &CODECAPI_AVEncMPVGOPSize,
             VARIANT::from(config.gop),
         )?;
-        // Baseline profile forbids B pictures even if this optional property is absent.
+        // Explicit zero B-frames keeps low-latency 1-in/1-out ordering even on Main/High profiles.
         let _ = set(
             transform,
             &CODECAPI_AVEncMPVDefaultBPictureCount,
             VARIANT::from(0u32),
         );
-        let output = media_type(&MFVideoFormat_H264, config.coded_size, config.frame_rate)?;
         let input = media_type(&MFVideoFormat_NV12, config.coded_size, config.frame_rate)?;
-        // SAFETY: Media types and all attributes stay alive until configuration returns.
+        // Prefer High (CABAC + 8x8 transforms) then Main, falling back to Base
+        // if an MFT rejects higher profiles. B-frames remain disabled above.
+        let mut last_output_error = None;
+        for profile in [
+            eAVEncH264VProfile_High,
+            eAVEncH264VProfile_Main,
+            eAVEncH264VProfile_Base,
+        ] {
+            let output = media_type(&MFVideoFormat_H264, config.coded_size, config.frame_rate)?;
+            // SAFETY: Media types and all attributes stay alive until SetOutputType returns.
+            let attempt = unsafe {
+                output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+                transform.SetOutputType(core.output, &output, 0)
+            };
+            match attempt {
+                Ok(()) => {
+                    last_output_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_output_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = last_output_error {
+            return Err(error).context("set H.264 output type");
+        }
+        // SAFETY: Input media type and attributes stay alive until SetInputType returns.
         unsafe {
-            output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
-            transform
-                .SetOutputType(core.output, &output, 0)
-                .context("set H.264 output type")?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, config.coded_size[0])?;
             input.SetUINT32(&MF_MT_SAMPLE_SIZE, nv12_len(config.coded_size)? as u32)?;
             transform

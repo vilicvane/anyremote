@@ -45,7 +45,7 @@ const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_CAPACITY: usize = 8;
 const NOTICE_CAPACITY: usize = 32;
-const FRAME_CAPACITY: usize = 2;
+const FRAME_CAPACITY: usize = 4;
 const MAX_LOG_LINE: usize = 64 * 1024;
 
 pub(crate) enum Output {

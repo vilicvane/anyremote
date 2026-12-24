@@ -9,6 +9,7 @@ fn config() -> Config {
         coded_size: [64, 64],
         frame_rate: [60, 1],
         bitrate: 500_000,
+        peak_bitrate: None,
         qp: None,
         gop: 3,
         max_sample_bytes: 1024 * 1024,
@@ -327,6 +328,78 @@ fn d3d11_decoders_on_same_device_share_one_dxgi_manager_and_release_on_drop() {
             let mgr1 = d1.core.manager.as_ref().unwrap();
             let mgr2 = d2.core.manager.as_ref().unwrap();
             assert!(Arc::ptr_eq(mgr1, mgr2));
+        }
+    }
+}
+
+#[test]
+fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
+    let invalid = Config {
+        peak_bitrate: Some(400_000),
+        ..config()
+    };
+    assert!(Encoder::new(invalid, Selection::Software, None).is_err());
+
+    let vbr = Config {
+        coded_size: [128, 128],
+        frame_rate: [60, 1],
+        bitrate: 4_000_000,
+        peak_bitrate: Some(8_000_000),
+        qp: None,
+        gop: 60,
+        max_sample_bytes: 2 * 1024 * 1024,
+        max_packet_bytes: 1024 * 1024,
+    };
+    let cancellation = Cancellation::new().unwrap();
+    let mut encoder = Encoder::new(vbr.clone(), Selection::Software, None).unwrap();
+    let mut dec = decoder(vbr.coded_size);
+    let mut input = vec![180u8; 128 * 128];
+    input.resize(128 * 128 * 3 / 2, 128);
+    let packet = encoder
+        .encode_nv12(&input, 0, 166_667, false, &wait(&cancellation))
+        .unwrap();
+    let decoded = dec
+        .decode_nv12(&packet, 0, 166_667, &wait(&cancellation))
+        .unwrap();
+    assert_eq!(decoded.len(), input.len());
+
+    if let Ok(hw) = Device::new(anyremote_windows_graphics::DevicePolicy::Hardware) {
+        let mut hw_enc = crate::Encoder::new(
+            hw.clone(),
+            crate::StreamDescription {
+                stream_id: 99,
+                generation: 1,
+                size: [1920, 1080],
+            },
+            crate::EncoderOptions {
+                backend: crate::EncoderBackend::Hardware,
+                bitrate: 16_000_000,
+                peak_bitrate: Some(28_000_000),
+                frame_rate: [60, 1],
+                gop_frames: 600,
+                alpha: crate::AlphaMode::Opaque,
+                ..Default::default()
+            },
+        );
+        if let Ok(ref mut enc) = hw_enc {
+            let pixels = vec![96u8; 1920 * 1080 * 4];
+            let image = hw
+                .upload(PixelFormat::Bgra8, [1920, 1080], &pixels, 1920 * 4)
+                .unwrap();
+            let frame = enc
+                .encode(
+                    &image,
+                    crate::FrameTiming {
+                        timestamp_100ns: 0,
+                        duration_100ns: 166_667,
+                    },
+                    crate::Wait {
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        cancellation: &cancellation,
+                    },
+                )
+                .unwrap();
+            assert!(frame.is_keyframe());
         }
     }
 }

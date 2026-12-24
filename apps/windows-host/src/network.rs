@@ -148,7 +148,7 @@ async fn client(
     let (events, control_output, input_output) = outbox::channel();
     let mut feedback = events.feedback();
     let feedback_sender = media_sender.clone();
-    let (media, mut media_receiver) = mpsc::channel::<anyremote_session::media::VideoFrame>(1);
+    let (media, mut media_receiver) = mpsc::channel::<anyremote_session::media::VideoFrame>(4);
     let (reply, response) = oneshot::channel();
     bridge
         .send(Message::Connect {
@@ -251,19 +251,56 @@ async fn client(
         Ok::<(), anyhow::Error>(())
     };
     let video_writer = async {
-        while let Some(frame) = media_receiver.recv().await {
-            let result = media_sender
-                .send(&frame, Instant::now() + Duration::from_secs(2))
-                .await;
-            bridge
-                .send(Message::MediaSent {
-                    connection: id,
-                    attachment: frame.header.attachment,
-                    delivered: result.is_ok(),
-                })
-                .await?;
-            if let Err(error) = result {
-                crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
+        // Pipeline video frame transmission across QUIC uni streams (bounded by
+        // MediaSender's semaphore and per-attachment delivery credit) so capture
+        // and encoding overlap with transport RTT instead of stop-and-wait lockstep.
+        let mut in_flight: JoinSet<(u64, Result<()>)> = JoinSet::new();
+        let mut closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    let (attachment, result) = done.context("video ack task panicked")?;
+                    bridge
+                        .send(Message::MediaSent {
+                            connection: id,
+                            attachment,
+                            delivered: result.is_ok(),
+                        })
+                        .await?;
+                    if let Err(error) = result {
+                        crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
+                    }
+                }
+                maybe_frame = media_receiver.recv(), if !closed => {
+                    let Some(frame) = maybe_frame else {
+                        closed = true;
+                        if in_flight.is_empty() {
+                            break;
+                        }
+                        continue;
+                    };
+                    let attachment = frame.header.attachment;
+                    match media_sender
+                        .start(&frame, Instant::now() + Duration::from_secs(2))
+                        .await
+                    {
+                        Ok(ack) => {
+                            in_flight.spawn(async move { (attachment, ack.await) });
+                        }
+                        Err(error) => {
+                            bridge
+                                .send(Message::MediaSent {
+                                    connection: id,
+                                    attachment,
+                                    delivered: false,
+                                })
+                                .await?;
+                            crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
+                        }
+                    }
+                }
+                else => break,
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -428,7 +465,7 @@ async fn write_events<W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     while let Some(delivery) = events.recv().await {
         tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             write_message(&mut writer, &delivery.event),
         )
         .await

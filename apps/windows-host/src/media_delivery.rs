@@ -5,12 +5,16 @@ use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
 
+/// Pipeline up to two encoded frames in flight per attachment so capture/encode
+/// overlaps with one Wi-Fi/Tailscale RTT without building a multi-frame queue.
+const MAX_IN_FLIGHT: u8 = 2;
+
 #[derive(Default)]
 struct Delivery {
     dirty: bool,
     force_keyframe: bool,
     encoding: bool,
-    sending: bool,
+    sending: u8,
 }
 
 impl Delivery {
@@ -20,7 +24,7 @@ impl Delivery {
     }
 
     fn ready(&self) -> bool {
-        self.dirty && !self.encoding && !self.sending
+        self.dirty && !self.encoding && self.sending < MAX_IN_FLIGHT
     }
 
     fn submitted(&mut self) {
@@ -31,8 +35,9 @@ impl Delivery {
 
     fn encoded(&mut self, usable: bool) {
         self.encoding = false;
-        self.sending = usable;
-        if !usable {
+        if usable {
+            self.sending = self.sending.saturating_add(1);
+        } else {
             self.request_keyframe();
         }
     }
@@ -47,10 +52,10 @@ impl Delivery {
     }
 
     fn sent(&mut self, delivered: bool) {
-        if !self.sending {
+        if self.sending == 0 {
             return;
         }
-        self.sending = false;
+        self.sending -= 1;
         if !delivered {
             self.request_keyframe();
         }
@@ -211,8 +216,17 @@ mod tests {
         assert!(delivery.ready() && delivery.force_keyframe);
         delivery.submitted();
         delivery.encoded(true);
+        assert_eq!(delivery.sending, 1);
+        // Pipelining allows a second frame while the first is on the wire, then blocks.
+        delivery.dirty = true;
+        assert!(delivery.ready());
+        delivery.submitted();
+        delivery.encoded(true);
+        assert_eq!(delivery.sending, 2);
+        delivery.dirty = true;
         assert!(!delivery.ready());
         delivery.sent(false);
+        assert_eq!(delivery.sending, 1);
         assert!(delivery.ready() && delivery.force_keyframe);
     }
 
@@ -227,6 +241,11 @@ mod tests {
         assert!(delivery.ready() && delivery.force_keyframe);
         delivery.submitted();
         assert!(delivery.complete_revision(4, 4));
+        delivery.encoded(true);
+        delivery.request_keyframe();
+        // Second pipeline slot can still submit; once both slots are busy, wait for sent().
+        assert!(delivery.ready());
+        delivery.submitted();
         delivery.encoded(true);
         delivery.request_keyframe();
         assert!(!delivery.ready());
@@ -245,6 +264,12 @@ mod tests {
         delivery.sent(false);
         assert!(delivery.encoding && !delivery.ready());
         delivery.encoded(true);
+        // First in-flight slot used; a second dirty keyframe can start immediately,
+        // and once two are in flight further encodes wait for transport ACKs.
+        assert!(delivery.ready() && delivery.force_keyframe);
+        delivery.submitted();
+        delivery.encoded(true);
+        delivery.request_keyframe();
         assert!(!delivery.ready());
         delivery.sent(true);
         assert!(delivery.ready() && delivery.force_keyframe);

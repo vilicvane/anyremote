@@ -39,7 +39,7 @@ fn start_surface_capture(
         device,
         Target::Window(hwnd),
         Options {
-            max_fps: 30,
+            max_fps: 60,
             ..Default::default()
         },
         move || native::wake_thread(thread, wake),
@@ -279,7 +279,10 @@ impl MediaStream {
     pub fn observe(&mut self, revision: u64, members: &[Member]) -> Result<()> {
         if self.revision != revision {
             self.revision = revision;
-            self.delivery.request_keyframe();
+            // Any frame discarded due to stale revision already triggers an IDR
+            // via complete_revision / sent(false); an uninterrupted reference
+            // chain only needs a fresh delta frame for the updated scene.
+            self.delivery.dirty(true);
         }
         let root_visible = members.iter().any(|m| {
             m.target.id().value() == self.root.id().value()
