@@ -126,7 +126,9 @@ pub fn start(
 ) -> Result<(mpsc::Sender<Outgoing>, std::thread::JoinHandle<()>)> {
     // Parse once on startup. Do not log this file's contents or private key.
     let identity = Identity::load(&identity_path)?;
-    let (sender, mut receiver) = mpsc::channel(128);
+    // Bounded above ClientCore's 256 in-flight request ceiling so a burst of
+    // input/control effects never trips try_send(Full) on the viewer thread.
+    let (sender, mut receiver) = mpsc::channel(512);
     let thread = std::thread::Builder::new()
         .name("debug-client-network".into())
         .spawn(move || {
@@ -401,10 +403,10 @@ async fn connected(
                     }
                 }
                 Some(Outgoing::Control(request)) => {
-                    if let Err(error) = tokio::time::timeout(Duration::from_secs(5), write_message(&mut link.control.send, &request)).await.context("control write deadline").and_then(|r|r) { break Err(error); }
+                    if let Err(error) = tokio::time::timeout(Duration::from_secs(15), write_message(&mut link.control.send, &request)).await.context("control write deadline").and_then(|r|r) { break Err(error); }
                 }
                 Some(Outgoing::Input(request)) => {
-                    if let Err(error) = tokio::time::timeout(Duration::from_secs(5), write_message(&mut link.input.send, &request)).await.context("input write deadline").and_then(|r|r) { break Err(error); }
+                    if let Err(error) = tokio::time::timeout(Duration::from_secs(15), write_message(&mut link.input.send, &request)).await.context("input write deadline").and_then(|r|r) { break Err(error); }
                 }
                 Some(Outgoing::Disconnect(id)) => break Ok((false,id)),
                 Some(Outgoing::Connect(id)) => {
@@ -422,8 +424,18 @@ async fn connected(
     let _ = passkey_acceptor.await;
     audio.clear();
     microphones.shutdown().await;
-    link.connection
-        .close(0_u32.into(), b"debug client disconnected");
+    let close_reason = match &outcome {
+        Ok((true, _)) => "debug client quit".to_owned(),
+        Ok((false, _)) => "debug client disconnected".to_owned(),
+        Err(error) => {
+            let mut reason = format!("debug client error: {error:#}");
+            while reason.len() > 160 {
+                reason.pop();
+            }
+            reason
+        }
+    };
+    link.connection.close(0_u32.into(), close_reason.as_bytes());
     readers.abort_all();
     while readers.join_next().await.is_some() {}
     outcome

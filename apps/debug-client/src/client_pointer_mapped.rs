@@ -157,6 +157,33 @@ impl Client {
     }
 
     fn queue_mapped_step(&mut self, step: Step) -> Result<()> {
+        // Coalesce consecutive in-flight moves (same contact & landing surface)
+        // and same-axis wheels while draining backpressure so high-rate
+        // touchpads never overflow the bounded gesture queue during Wi-Fi jitter.
+        match (&step, self.mapped_input.steps.back_mut()) {
+            (Step::Move(next), Some(Step::Move(prev)))
+                if prev.contact == next.contact
+                    && prev.landing.map(|l| (l.attachment, l.mapping_id))
+                        == next.landing.map(|l| (l.attachment, l.mapping_id)) =>
+            {
+                *prev = *next;
+                return self.drain_mapped_input();
+            }
+            (
+                Step::Wheel(next_p, next_delta, next_h),
+                Some(Step::Wheel(prev_p, prev_delta, prev_h)),
+            ) if *prev_h == *next_h
+                && prev_p.contact == next_p.contact
+                && prev_p.landing == next_p.landing =>
+            {
+                if let Some(sum) = prev_delta.checked_add(*next_delta) {
+                    *prev_p = *next_p;
+                    *prev_delta = sum;
+                    return self.drain_mapped_input();
+                }
+            }
+            _ => {}
+        }
         if self.mapped_input.steps.len() >= 256 {
             return self.abort_mapped_input("pointer input queue exceeded");
         }

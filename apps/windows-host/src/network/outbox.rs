@@ -5,8 +5,11 @@ use anyremote_session::ServerEvent;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-const ORDINARY_CAPACITY: usize = 128;
-const INPUT_CAPACITY: usize = 128;
+const ORDINARY_CAPACITY: usize = 256;
+// Keep host input reply capacity strictly above the client's 256 in-flight
+// pending-request bound so a burst of touchpad/mouse input can never overflow
+// the host's input reply lane before replies drain.
+const INPUT_CAPACITY: usize = 512;
 // An initial catalogue plus a complete replacement without any intervening
 // network progress: Open N, Close N, AppClosed <= N, replacement Open N.
 const CATALOG_CAPACITY: usize = 4 * crate::family::MAX_MEMBERS;

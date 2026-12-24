@@ -736,7 +736,12 @@ impl Runtime {
                 }
                 Err(_) => {
                     let _ = client.cancellation.cancel();
-                    self.failed_clients.push(connection);
+                    if !self.failed_clients.contains(&connection) {
+                        crate::diagnostic!(
+                            "client outbox full or closed; retiring connection={connection}"
+                        );
+                        self.failed_clients.push(connection);
+                    }
                 }
             }
         }
@@ -1607,6 +1612,31 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        let had_client = self.clients.remove(&connection).map(|client| {
+            let _ = client.cancellation.cancel();
+        });
+        let had_active = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.identity.connection_id == connection);
+        let had_parallel = self
+            .parallel
+            .parked
+            .values()
+            .any(|view| view.identity.connection_id == connection);
+        if had_client.is_none()
+            && !had_active
+            && !had_parallel
+            && self.last_ordinary_owner != Some(connection)
+            && !self
+                .workspace_launch
+                .as_ref()
+                .is_some_and(|p| p.connection == connection)
+        {
+            // Ignore duplicate disconnect notices after this connection was
+            // already retired (e.g. concurrent failed_clients + Message::Disconnect).
+            return;
+        }
         if self.last_ordinary_owner == Some(connection) {
             self.last_ordinary_owner = None;
         }
@@ -1630,9 +1660,6 @@ impl Runtime {
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);
         self.cancel_broker_bind(connection);
-        if let Some(client) = self.clients.remove(&connection) {
-            let _ = client.cancellation.cancel();
-        }
         self.retire_parallel(
             Some(connection),
             RetirementReason::Failure(Self::failure(

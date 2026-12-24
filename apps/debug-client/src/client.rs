@@ -150,6 +150,8 @@ struct Client {
     ime_unavailable: bool,
     pending_hover: Option<(u64, u64, [i32; 2])>,
     hover_in_flight: Option<u64>,
+    pending_focused_move: Option<[i32; 2]>,
+    focused_move_in_flight: Option<u64>,
     transient_popup_focused: bool,
 }
 
@@ -266,10 +268,12 @@ impl Client {
         if self.core.is_desktop() && placement.is_none() {
             self.ime.lost_placement();
         }
-        if let Some(command) =
-            self.ime
-                .next_at(target, authority, frame.map(|h| h.mapping_id), Instant::now())
-        {
+        if let Some(command) = self.ime.next_at(
+            target,
+            authority,
+            frame.map(|h| h.mapping_id),
+            Instant::now(),
+        ) {
             match self.core.text_request(0, command.clone(), Instant::now()) {
                 Ok(wire) => self.ime.sent(wire, &command),
                 Err(error) => {
@@ -1896,6 +1900,8 @@ impl Client {
                 self.views.reset_remote_cursor();
                 self.pending_hover = None;
                 self.hover_in_flight = None;
+                self.pending_focused_move = None;
+                self.focused_move_in_flight = None;
                 self.transient_popup_focused = false;
                 self.caption_menu = None;
                 self.reject_deferred_api_view(reason.clone());
@@ -1945,6 +1951,12 @@ impl Client {
                     .is_some_and(|id| self.hover_in_flight == Some(id.get()))
                 {
                     self.hover_in_flight = None;
+                }
+                if event
+                    .request_id()
+                    .is_some_and(|id| self.focused_move_in_flight == Some(id.get()))
+                {
+                    self.focused_move_in_flight = None;
                 }
                 if embedded {
                     self.restore_reply(&event);
@@ -2442,6 +2454,8 @@ fn run_viewer(
         ime_unavailable: false,
         pending_hover: None,
         hover_in_flight: None,
+        pending_focused_move: None,
+        focused_move_in_flight: None,
         transient_popup_focused: false,
         directory_dirty: true,
         last_directory: None,
@@ -2597,6 +2611,7 @@ impl ViewerPump {
         client.flush_selection_press()?;
         client.expire_caption_menu()?;
         client.flush_pointer()?;
+        client.flush_focused_move()?;
         client.flush_hover()?;
         // Poll may have armed keyboard input on a static frame. Deliver keys
         // waiting on that transition even when no more native events arrive.

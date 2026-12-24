@@ -349,6 +349,47 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn flush_focused_move(&mut self) -> Result<()> {
+        if self.focused_move_in_flight.is_some() {
+            if !self.core.remote_allowed()
+                || self.core.connection != crate::core::Connection::Connected
+                || !self.core.input.synchronized()
+                || !self.core.input.focused()
+            {
+                self.focused_move_in_flight = None;
+                self.pending_focused_move = None;
+            }
+            return Ok(());
+        }
+        let Some(point) = self.pending_focused_move.take() else {
+            return Ok(());
+        };
+        if !self.input_geometry_ready()
+            || !self.core.remote_allowed()
+            || !self.core.input.focused()
+            || !self.core.input.synchronized()
+            || self.core.input.arming()
+            || (!self.core.is_desktop() && !self.core.foreground())
+            || self.core.switching.busy()
+            || self.drag.held()
+            || self.core.input.has_pressed_buttons()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+        {
+            return Ok(());
+        }
+        let Ok(mapping) = self.pointer_context(point, false) else {
+            return Ok(());
+        };
+        if let Some(wire) =
+            self.core
+                .send_pointer(vec![0], mapping, Pointer::Move(point), Instant::now())?
+        {
+            self.focused_move_in_flight = Some(wire.get());
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_hover(&mut self) -> Result<()> {
         if self.hover_in_flight.is_some() {
             if !self.core.remote_allowed()
@@ -972,6 +1013,8 @@ impl Client {
         self.caption_snap = None;
         self.released_input = None;
         self.recent_client_hit = None;
+        self.pending_focused_move = None;
+        self.focused_move_in_flight = None;
         self.mapped_input.clear();
         self.end_pointer_route();
         self.view.selection_press = None;
@@ -1355,6 +1398,18 @@ impl Client {
             }
             return Ok(());
         }
+        if let Pointer::Move(point) = pointer
+            && !self.drag.held()
+            && !self.core.input.has_pressed_buttons()
+            && matches!(self.pointer_route, PointerRoute::Direct)
+            && self.released_input.is_none()
+        {
+            self.pending_focused_move = Some(point);
+            return self.flush_focused_move();
+        }
+        // Any click or wheel carries its own target coordinate, superseding any
+        // deferred idle hover coordinate.
+        self.pending_focused_move = None;
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
@@ -1741,7 +1796,10 @@ mod tests {
     #[test]
     fn content_clicks_keep_open_text_leases_while_frame_gestures_close_them() {
         let frame = crate::test_support::header(1, 1);
-        assert_eq!(PointerRoute::Direct.text_input_policy(), PointerTextPolicy::Ready);
+        assert_eq!(
+            PointerRoute::Direct.text_input_policy(),
+            PointerTextPolicy::Ready
+        );
 
         let pending_hit = PointerRoute::Hit {
             test: HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()),
@@ -1755,7 +1813,8 @@ mod tests {
         };
         assert_eq!(activating.text_input_policy(), PointerTextPolicy::KeepOpen);
 
-        let native = PointerRoute::Native(HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()));
+        let native =
+            PointerRoute::Native(HitTest::new(5, 20, [18, 24], 10, &frame, Instant::now()));
         assert_eq!(native.text_input_policy(), PointerTextPolicy::Close);
 
         let mut source = viewer::SourceDrag::test_press();

@@ -77,25 +77,17 @@ static TRAY_POPUP_ANCHOR: std::sync::Mutex<Option<([i32; 2], std::time::Instant)
 /// context click so the incoming remote tray context menu anchors right beside
 /// the clicked tray icon.
 pub fn record_tray_popup_anchor(point: [i32; 2]) {
-    let mut guard = TRAY_POPUP_ANCHOR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = TRAY_POPUP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some((point, std::time::Instant::now()));
 }
 
 fn take_tray_popup_anchor() -> Option<[i32; 2]> {
-    let mut guard = TRAY_POPUP_ANCHOR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = TRAY_POPUP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
     let (point, recorded_at) = guard.take()?;
     (recorded_at.elapsed() <= std::time::Duration::from_secs(3)).then_some(point)
 }
 
-fn compute_transient_popup_rect(
-    anchor: [i32; 2],
-    size: [u32; 2],
-    monitor: [i32; 4],
-) -> [i32; 4] {
+fn compute_transient_popup_rect(anchor: [i32; 2], size: [u32; 2], monitor: [i32; 4]) -> [i32; 4] {
     let [ml, mt, mr, mb] = monitor;
     let mw = (mr - ml).max(1);
     let mh = (mb - mt).max(1);
@@ -344,6 +336,19 @@ pub(crate) fn enqueue(event: Event) {
             && previous.can_replace_hover(next)
         {
             events.pop_back();
+        }
+        if let Event::Wheel(next_p, next_delta, next_h) = &event
+            && let Some((id, Event::Wheel(prev_p, prev_delta, prev_h))) = events.back_mut()
+            && *id == owner
+            && *prev_h == *next_h
+            && prev_p.point == next_p.point
+            && prev_p.route == next_p.route
+            && prev_p.contact == next_p.contact
+            && prev_p.landing == next_p.landing
+            && let Some(sum) = prev_delta.checked_add(*next_delta)
+        {
+            *prev_delta = sum;
+            return;
         }
         if events.len() >= MAX_EVENTS {
             // A dropped key-up must release held input on its owning view.
@@ -1686,8 +1691,7 @@ impl Viewer {
             let style = (WS_POPUP | WS_CLIPCHILDREN).0 as i32;
             SetWindowLongW(self.hwnd, GWL_STYLE, style);
             let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            let next_ex =
-                (cur_ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+            let next_ex = (cur_ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_ex as i32);
             let corner = DWMWCP_ROUNDSMALL;
             let _ = DwmSetWindowAttribute(

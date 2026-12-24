@@ -912,6 +912,31 @@ fn set_user_autostart(enabled: bool) -> Result<(), String> {
     res
 }
 
+fn choose_newest_existing_binary(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, Option<std::time::SystemTime>)> = None;
+    for candidate in candidates {
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        let replace = match &best {
+            None => true,
+            Some((_, best_modified)) => match (modified, *best_modified) {
+                (Some(cur), Some(prev)) => cur > prev,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+        if replace {
+            best = Some((candidate, modified));
+        }
+    }
+    best.map(|(path, _)| path)
+}
+
 fn find_host_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("ANYREMOTE_HOST_EXECUTABLE") {
         let path = PathBuf::from(explicit);
@@ -919,24 +944,24 @@ fn find_host_binary() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("anyremote-windows-host.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
+            candidates.push(dir.join("anyremote-windows-host.exe"));
         }
         for ancestor in exe.ancestors().take(7) {
             for profile in ["release", "debug"] {
-                let candidate = ancestor
-                    .join("target")
-                    .join(profile)
-                    .join("anyremote-windows-host.exe");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+                candidates.push(
+                    ancestor
+                        .join("target")
+                        .join(profile)
+                        .join("anyremote-windows-host.exe"),
+                );
             }
         }
+    }
+    if let Some(found) = choose_newest_existing_binary(candidates) {
+        return Some(found);
     }
     let staged = Path::new(SERVICE_ROOT)
         .join("protected")
@@ -2225,5 +2250,25 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
         assert_eq!(parsed["v"], 2);
+    }
+
+    #[test]
+    fn choose_newest_existing_binary_prefers_newer_workspace_build_over_stale_sibling() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let stale = temp.path().join("sibling-host.exe");
+        let fresh = temp.path().join("workspace-host.exe");
+        fs::write(&stale, b"old").expect("write stale");
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&fresh, b"new").expect("write fresh");
+
+        assert_eq!(
+            choose_newest_existing_binary(vec![stale.clone(), fresh.clone()]),
+            Some(fresh.clone())
+        );
+        // When only the packaged sibling exists, it is returned.
+        assert_eq!(
+            choose_newest_existing_binary(vec![stale.clone(), temp.path().join("missing.exe")]),
+            Some(stale)
+        );
     }
 }
