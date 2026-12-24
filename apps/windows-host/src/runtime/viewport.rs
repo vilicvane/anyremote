@@ -77,6 +77,7 @@ struct Request {
     dpi: Option<u32>,
     deadline: Instant,
     observed_dpi: Option<u32>,
+    cleanup_wait: Option<&'static str>,
     hopped: bool,
     topology_extended: bool,
     stage: Stage,
@@ -164,6 +165,7 @@ impl Viewports {
             dpi: None,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
+            cleanup_wait: None,
             hopped: false,
             topology_extended: false,
             stage: Stage::Frame {
@@ -409,6 +411,7 @@ impl Runtime {
             dpi,
             deadline: Instant::now() + CHANGE_TIMEOUT,
             observed_dpi: None,
+            cleanup_wait: None,
             hopped: false,
             topology_extended: false,
             stage: Stage::Admission,
@@ -650,6 +653,12 @@ impl Runtime {
         Ok(())
     }
 
+    fn set_cleanup_wait(&mut self, wait: &'static str) {
+        if let Some(pending) = self.viewport.request.as_mut() {
+            pending.cleanup_wait = Some(wait);
+        }
+    }
+
     pub(super) fn advance_viewport(&mut self) {
         let Some(request) = self.viewport.request else {
             return;
@@ -663,11 +672,8 @@ impl Runtime {
         }
         self.viewport.retry = None;
         if let Err(error) = self.apply_viewport(request) {
-            let deadline = self
-                .viewport
-                .request
-                .map_or(request.deadline, |current| current.deadline);
-            if transient_observation(&error) && Instant::now() < deadline {
+            let current = self.viewport.request.unwrap_or(request);
+            if transient_observation(&error) && Instant::now() < current.deadline {
                 // WinEvents normally wake the actor. Cover a concurrent
                 // snapshot invalidation whose notification was already consumed.
                 self.viewport.retry = Some((
@@ -676,7 +682,18 @@ impl Runtime {
                 ));
             } else {
                 let stage = self.viewport.request.map(|r| r.stage);
-                self.fail_viewport(request, error.context(format!("window viewport {stage:?}")));
+                let failure = if transient_observation(&error) {
+                    anyhow::anyhow!(
+                        "viewport observation timed out at {:?} (requested DPI {:?}, last observed monitor DPI {:?}, waiting on {}): {error}",
+                        current.stage,
+                        current.dpi,
+                        current.observed_dpi,
+                        current.cleanup_wait.unwrap_or("window observation")
+                    )
+                } else {
+                    error.context(format!("window viewport {stage:?}"))
+                };
+                self.fail_viewport(request, failure);
             }
         }
     }
@@ -684,10 +701,11 @@ impl Runtime {
     fn apply_viewport(&mut self, request: Request) -> Result<()> {
         ensure!(
             Instant::now() < request.deadline,
-            "viewport observation timed out at {:?} (requested DPI {:?}, last observed monitor DPI {:?})",
+            "viewport observation timed out at {:?} (requested DPI {:?}, last observed monitor DPI {:?}, waiting on {})",
             request.stage,
             request.dpi,
-            request.observed_dpi
+            request.observed_dpi,
+            request.cleanup_wait.unwrap_or("window observation")
         );
         ensure!(
             self.authority.allowed(),
@@ -700,6 +718,7 @@ impl Runtime {
                 // Discovery can be invalidated by another window's layout
                 // change. Wait within this request's existing deadline before
                 // releasing input or changing either window's placement.
+                self.set_cleanup_wait("catalog observation");
                 self.require_observed()?;
                 self.require_selected(request.connection, request.attachment)?;
                 let initial_fixed = if let Some(fixed) = request.initial_fixed {
@@ -905,9 +924,10 @@ impl Runtime {
         if !matches!(self.poll_cleanup(false), CleanupResult::Complete) {
             return Ok(());
         }
-        self.require_observed()?;
+        self.set_cleanup_wait("active selection");
         self.require_selected(request.connection, request.attachment)?;
         let twin = self.viewport.requested_workspace.clone();
+        self.set_cleanup_wait("display topology");
         let (active_workspace, topology_changed) = if let Some(w) = &twin {
             let (translated, changed) = self.confirm_workspace_displays(request.connection, w)?;
             (Some(translated), changed)
@@ -933,8 +953,6 @@ impl Runtime {
             .twins
             .as_ref()
             .is_some_and(WorkspaceTwins::is_console);
-        let active = self.active.as_ref().context("attachment retired")?;
-        let target = &active.view.window()?.target;
         if let Some(workspace) = &active_workspace {
             // Confirm that the target window's monitor (if already on a twin
             // monitor, or always in exclusive RDS mode) matches the applied
@@ -943,6 +961,8 @@ impl Runtime {
             // window starting on a physical monitor is captured first (saving
             // its exact original physical placement) and then migrated onto the
             // matching twin monitor in `size_viewport`.
+            let active = self.active.as_ref().context("attachment retired")?;
+            let target = &active.view.window()?.target;
             let area = native::WorkArea::for_window(target)?;
             let on_physical = matches!(
                 self.viewport.twins.as_ref(),
@@ -950,17 +970,31 @@ impl Runtime {
             );
             if !on_physical {
                 let monitor_dpi = native::monitor_dpi(target)?;
+                if let Some(pending) = self.viewport.request.as_mut() {
+                    pending.observed_dpi = Some(monitor_dpi);
+                }
                 let b = area.bounds;
                 let matched = workspace.monitors.iter().any(|m| {
                     m.bounds == [b.left, b.top, b.right, b.bottom]
                         && crate::remote_display::twin_effective_dpi(m.dpi) == monitor_dpi
                 });
                 let snapshot = target.snapshot()?;
-                if !matched || !window_layout_ready(target, &snapshot, monitor_dpi)? {
+                if !matched {
+                    self.set_cleanup_wait("window monitor match");
+                    return Err(anyremote_windows_control::Error::StateChanged.into());
+                }
+                if !window_layout_ready(target, &snapshot, monitor_dpi)? {
+                    self.set_cleanup_wait("window DPI readiness");
                     return Err(anyremote_windows_control::Error::StateChanged.into());
                 }
             }
         }
+        self.set_cleanup_wait("catalog observation");
+        self.require_observed()?;
+        self.require_selected(request.connection, request.attachment)?;
+        self.set_cleanup_wait("placement capture");
+        let active = self.active.as_ref().context("attachment retired")?;
+        let target = &active.view.window()?.target;
         if self.viewport.source.is_none() {
             let origin = if is_console_twin {
                 self.console_origin_for(target)?
@@ -1024,6 +1058,7 @@ impl Runtime {
             .request
             .as_mut()
             .context("viewport retired during display configuration")?;
+        pending.cleanup_wait = None;
         pending.stage = Stage::Display {
             target_dpi,
             preserve_natural,
@@ -1861,6 +1896,20 @@ mod tests {
             ..workspace
         };
         assert_eq!(twin_monitor_for_origin(&primary).unwrap().dpi, 192);
+    }
+
+    #[test]
+    fn transient_observation_recognizes_bail_and_ensure_state_changed() {
+        let via_bail: Result<()> =
+            (|| anyhow::bail!(anyremote_windows_control::Error::StateChanged))();
+        let via_ensure: Result<()> = (|| {
+            ensure!(false, anyremote_windows_control::Error::StateChanged);
+            Ok(())
+        })();
+        let via_into: anyhow::Error = anyremote_windows_control::Error::StateChanged.into();
+        assert!(transient_observation(&via_bail.unwrap_err()));
+        assert!(transient_observation(&via_ensure.unwrap_err()));
+        assert!(transient_observation(&via_into));
     }
 }
 

@@ -265,6 +265,43 @@ const INITIAL_WIDTH: u16 = 1920;
 const INITIAL_HEIGHT: u16 = 1080;
 const INITIAL_SCALE_PERCENT: u32 = 100;
 
+/// Primary monitor geometry/scale cached from the most recent client workspace
+/// so repeat on-demand `ExclusiveVirtual` wakeups connect directly at the
+/// client's native resolution and DPI without a `192 -> 96 -> 192` thrash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InitialDisplaySpec {
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) scale_percent: u32,
+}
+
+impl Default for InitialDisplaySpec {
+    fn default() -> Self {
+        Self {
+            width: INITIAL_WIDTH,
+            height: INITIAL_HEIGHT,
+            scale_percent: INITIAL_SCALE_PERCENT,
+        }
+    }
+}
+
+impl InitialDisplaySpec {
+    fn from_monitors(monitors: &[crate::loopback_rdp::DisplayMonitorSpec]) -> Option<Self> {
+        let primary = monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first())?;
+        let width = (primary.width.clamp(640, 8192) & !1) as u16;
+        let height = primary.height.clamp(480, 8192) as u16;
+        let scale_percent = primary.scale_percent.clamp(100, 500);
+        Some(Self {
+            width,
+            height,
+            scale_percent,
+        })
+    }
+}
+
 fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     let mut buf: Vec<u16> = text.as_ref().encode_wide().collect();
     buf.push(0);
@@ -567,7 +604,12 @@ struct DisplayPipeServer {
 }
 
 impl DisplayPipeServer {
-    fn start(pipe_name: String, user_sid: String, rdp: LoopbackRdpHandle) -> Result<Self> {
+    fn start(
+        pipe_name: String,
+        user_sid: String,
+        rdp: LoopbackRdpHandle,
+        preferred_initial: Arc<Mutex<Option<InitialDisplaySpec>>>,
+    ) -> Result<Self> {
         // SAFETY: private manual-reset stop event for clean overlapped pipe shutdown.
         let stop_event = Arc::new(OwnedHandle(unsafe {
             CreateEventW(None, true, false, None)?
@@ -579,7 +621,14 @@ impl DisplayPipeServer {
         let thread = thread::Builder::new()
             .name("anyremote-rdp-disp-pipe".into())
             .spawn(move || {
-                run_display_pipe_loop(&pipe_name, &user_sid, rdp, worker_stop, worker_allowed)
+                run_display_pipe_loop(
+                    &pipe_name,
+                    &user_sid,
+                    rdp,
+                    worker_stop,
+                    worker_allowed,
+                    preferred_initial,
+                )
             })
             .context("spawn display control named-pipe server")?;
 
@@ -611,6 +660,7 @@ fn run_display_pipe_loop(
     rdp: LoopbackRdpHandle,
     stop_event: Arc<OwnedHandle>,
     allowed_host: Arc<Mutex<Option<(u32, u64)>>>,
+    preferred_initial: Arc<Mutex<Option<InitialDisplaySpec>>>,
 ) {
     let sddl = format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})");
     let Ok(sd) = OwnedSd::from_sddl(&sddl) else {
@@ -681,18 +731,19 @@ fn run_display_pipe_loop(
             continue;
         }
 
-        let reply = match handle_display_pipe_request(pipe.0, &rdp, &allowed_host) {
-            Ok(()) => DisplayPipeReply {
-                ok: true,
-                error: None,
-                epoch_ended: false,
-            },
-            Err(err) => DisplayPipeReply {
-                ok: false,
-                error: Some(err.to_string()),
-                epoch_ended: rdp.is_disconnected(),
-            },
-        };
+        let reply =
+            match handle_display_pipe_request(pipe.0, &rdp, &allowed_host, &preferred_initial) {
+                Ok(()) => DisplayPipeReply {
+                    ok: true,
+                    error: None,
+                    epoch_ended: false,
+                },
+                Err(err) => DisplayPipeReply {
+                    ok: false,
+                    error: Some(err.to_string()),
+                    epoch_ended: rdp.is_disconnected(),
+                },
+            };
 
         if let Ok(bytes) = serde_json::to_vec(&reply) {
             let len = (bytes.len() as u32).to_le_bytes();
@@ -706,6 +757,7 @@ fn handle_display_pipe_request(
     pipe: HANDLE,
     rdp: &LoopbackRdpHandle,
     allowed_host: &Arc<Mutex<Option<(u32, u64)>>>,
+    preferred_initial: &Arc<Mutex<Option<InitialDisplaySpec>>>,
 ) -> Result<()> {
     let mut client_pid = 0u32;
     // SAFETY: kernel-authenticated PID of connected named-pipe client.
@@ -744,6 +796,11 @@ fn handle_display_pipe_request(
     read_exact_overlapped(pipe, &mut body, io_ev.0)?;
     let req: DisplayPipeRequest =
         serde_json::from_slice(&body).context("parse display pipe request")?;
+    if !req.cleanup
+        && let Some(spec) = InitialDisplaySpec::from_monitors(&req.monitors)
+    {
+        *preferred_initial.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+    }
     rdp.apply_monitors(&req.monitors)
 }
 
@@ -874,6 +931,7 @@ impl ExclusiveRun {
         state_dir: &Path,
         config: &ServerConfig,
         stop_event: HANDLE,
+        preferred_initial: Arc<Mutex<Option<InitialDisplaySpec>>>,
     ) -> Result<Self> {
         enable_session_privileges();
 
@@ -919,15 +977,20 @@ impl ExclusiveRun {
             .context("解密虚拟屏独占会话 Windows 登录凭据失败")?;
         let port = read_rdp_listen_port();
 
+        let initial_display = preferred_initial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_default();
+
         let mut rdp = LoopbackRdpSession::connect(
             LoopbackRdpConfig {
                 port,
                 domain: domain.to_owned(),
                 user: user.to_owned(),
                 password,
-                initial_width: INITIAL_WIDTH,
-                initial_height: INITIAL_HEIGHT,
-                initial_scale_percent: INITIAL_SCALE_PERCENT,
+                initial_width: initial_display.width,
+                initial_height: initial_display.height,
+                initial_scale_percent: initial_display.scale_percent,
             },
             Some(stop_event),
         )?;
@@ -1018,14 +1081,18 @@ impl ExclusiveRun {
             }
         };
 
-        let display_server =
-            match DisplayPipeServer::start(display_pipe, user_sid.clone(), rdp.handle()) {
-                Ok(srv) => srv,
-                Err(err) => {
-                    rollback(&mut rdp, &fresh_session);
-                    return Err(err);
-                }
-            };
+        let display_server = match DisplayPipeServer::start(
+            display_pipe,
+            user_sid.clone(),
+            rdp.handle(),
+            preferred_initial,
+        ) {
+            Ok(srv) => srv,
+            Err(err) => {
+                rollback(&mut rdp, &fresh_session);
+                return Err(err);
+            }
+        };
 
         let agent_path = run_dir.join("agent.json");
         let stderr_log = logs_dir.join("host.stderr.log");
@@ -1236,5 +1303,42 @@ impl ExclusiveRun {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loopback_rdp::DisplayMonitorSpec;
+
+    #[test]
+    fn initial_display_spec_selects_primary_and_clamps_to_even_rdp_bounds() {
+        let monitors = vec![
+            DisplayMonitorSpec {
+                left: 2880,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+                primary: false,
+            },
+            DisplayMonitorSpec {
+                left: 0,
+                top: 0,
+                width: 2881,
+                height: 1920,
+                scale_percent: 200,
+                primary: true,
+            },
+        ];
+        assert_eq!(
+            InitialDisplaySpec::from_monitors(&monitors),
+            Some(InitialDisplaySpec {
+                width: 2880,
+                height: 1920,
+                scale_percent: 200,
+            })
+        );
+        assert_eq!(InitialDisplaySpec::from_monitors(&[]), None);
     }
 }

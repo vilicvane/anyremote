@@ -675,10 +675,7 @@ impl Runtime {
             .chain(self.pending_tray_popup.as_ref().map(|p| p.deadline))
             .min()
             .map_or(INFINITE, |deadline| {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(u128::from(u32::MAX - 1)) as u32
+                timeout_ms_until(deadline, Instant::now())
             })
     }
     fn require_observed(&mut self) -> Result<()> {
@@ -3159,7 +3156,12 @@ fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
             && info.hwndMenuOwner != hwnd
             && IsWindow(Some(info.hwndMenuOwner)).as_bool()
         {
-            let _ = PostMessageW(Some(info.hwndMenuOwner), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(info.hwndMenuOwner),
+                WM_CANCELMODE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
         let esc = WPARAM(usize::from(VK_ESCAPE.0));
         let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, esc, LPARAM(0x0001_0001));
@@ -3194,5 +3196,34 @@ fn control_error_code(error: &anyhow::Error) -> ErrorCode {
         Some(_) => ErrorCode::Platform,
         None if error.downcast_ref::<windows::core::Error>().is_some() => ErrorCode::Platform,
         None => ErrorCode::InvalidRequest,
+    }
+}
+
+/// Round sub-millisecond remaining waits up to 1 ms so `MsgWaitForMultipleObjectsEx`
+/// does not spin with a 0 ms timeout right before a protocol deadline expires.
+fn timeout_ms_until(deadline: Instant, now: Instant) -> u32 {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return 0;
+    }
+    remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_ms_until_rounds_sub_millisecond_up_and_preserves_zero() {
+        let now = Instant::now();
+        assert_eq!(timeout_ms_until(now, now), 0);
+        assert_eq!(timeout_ms_until(now - Duration::from_millis(5), now), 0);
+        assert_eq!(timeout_ms_until(now + Duration::from_micros(1), now), 1);
+        assert_eq!(timeout_ms_until(now + Duration::from_micros(999), now), 1);
+        assert_eq!(timeout_ms_until(now + Duration::from_millis(1), now), 1);
+        assert_eq!(timeout_ms_until(now + Duration::from_micros(1_001), now), 2);
     }
 }

@@ -24,11 +24,17 @@ use windows::{
     core::PCWSTR,
 };
 
+use std::time::{Duration, Instant};
+
+const LAYOUT_RESUBMIT_AFTER: Duration = Duration::from_secs(2);
+
 pub(crate) const MAX_DISPLAY_PIPE_PACKET_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DisplayPipeRequest {
     pub(crate) monitors: Vec<DisplayMonitorSpec>,
+    #[serde(default)]
+    pub(crate) cleanup: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +75,8 @@ pub(crate) struct RdpTwinDisplays {
     tracker: DisplayTracker,
     original: Vec<DisplayMonitorSpec>,
     last: Vec<DisplayMonitorSpec>,
+    last_submitted_at: Option<Instant>,
+    resubmitted: bool,
     confirmed: Option<Vec<WorkspaceMonitor>>,
     work: Vec<SavedWorkArea>,
 }
@@ -189,6 +197,7 @@ fn submit_display_layout(
 
     let payload = serde_json::to_vec(&DisplayPipeRequest {
         monitors: monitors.to_vec(),
+        cleanup,
     })?;
     ensure!(
         payload.len() <= MAX_DISPLAY_PIPE_PACKET_BYTES,
@@ -266,6 +275,8 @@ impl RdpTwinDisplays {
             display_pipe,
             tracker,
             last: original.clone(),
+            last_submitted_at: None,
+            resubmitted: false,
             original,
             confirmed: None,
             work: Vec::new(),
@@ -295,7 +306,23 @@ impl RdpTwinDisplays {
             authority.verify_display_grant(&self.grant, false)?;
             submit_display_layout(&self.display_pipe, &wanted, false)?;
             self.last = wanted.clone();
+            self.last_submitted_at = Some(Instant::now());
+            self.resubmitted = false;
             self.confirmed = None;
+            mutated = true;
+        } else if !self.resubmitted
+            && self.confirmed.as_deref() != Some(monitors)
+            && self
+                .last_submitted_at
+                .is_some_and(|at| at.elapsed() >= LAYOUT_RESUBMIT_AFTER)
+        {
+            // TermService can drop an initial MS-RDPEDISP PDU if it arrives
+            // right during session logon/reactivation stabilization. Re-issue
+            // once after a bounded delay rather than starving until timeout.
+            authority.verify_display_grant(&self.grant, false)?;
+            submit_display_layout(&self.display_pipe, &wanted, false)?;
+            self.last_submitted_at = Some(Instant::now());
+            self.resubmitted = true;
             mutated = true;
         }
 
@@ -339,10 +366,10 @@ impl RdpTwinDisplays {
                     original,
                     applied: desired,
                 });
-                ensure!(
-                    monitor_work(snapshot)?.1 == desired,
-                    "assigned RDP monitor did not apply requested work area"
-                );
+                if monitor_work(snapshot).ok().map(|w| w.1) != Some(desired) {
+                    authority.verify_display_grant(&self.grant, false)?;
+                    bail!(anyremote_windows_control::Error::StateChanged);
+                }
                 mutated = true;
             }
         }
@@ -350,6 +377,8 @@ impl RdpTwinDisplays {
         let _ = self.tracker.take_changed();
         let newly_confirmed = self.confirmed.as_deref() != Some(monitors);
         self.confirmed = Some(monitors.to_vec());
+        self.last_submitted_at = None;
+        self.resubmitted = false;
         Ok(mutated || tracker_changed || newly_confirmed)
     }
 

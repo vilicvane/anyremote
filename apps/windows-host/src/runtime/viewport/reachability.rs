@@ -87,6 +87,7 @@ impl Runtime {
             initial_fixed: Some(false),
             dpi: None,
             observed_dpi: Some(dpi),
+            cleanup_wait: None,
             deadline,
             hopped: false,
             topology_extended: false,

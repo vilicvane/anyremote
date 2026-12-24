@@ -453,6 +453,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut disp_dvc_id: Option<u32> = None;
     let mut disp_caps_ready = false;
     let mut pending_monitors: Option<Vec<DisplayMonitorSpec>> = None;
+    let mut applied_monitors: Option<Vec<DisplayMonitorSpec>> = None;
     let mut webauthn_pipe_path: Option<String> = None;
     let mut webauthn_relays: HashMap<u32, WebAuthnRelay> = HashMap::new();
     let mut last_error_info: Option<u32> = None;
@@ -478,6 +479,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
             };
             match cmd {
                 Command::ApplyMonitors(monitors) => {
+                    applied_monitors = Some(monitors.clone());
                     if disp_caps_ready
                         && let (Some(drdynvc), Some(did)) = (drdynvc_chan, disp_dvc_id)
                     {
@@ -665,6 +667,11 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                         if is_disp {
                             disp_dvc_id = Some(ch_id);
                             disp_caps_ready = false;
+                            if pending_monitors.is_none()
+                                && let Some(last) = &applied_monitors
+                            {
+                                pending_monitors = Some(last.clone());
+                            }
                         }
 
                         let status: u32 = if accept { 0 } else { 0xC000_0001 };
@@ -747,6 +754,10 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                     0x04 => {
                         // DYNVC_CLOSE
                         if let Some((_, ch_id)) = protocol::parse_dvc_id(dvc) {
+                            if disp_dvc_id == Some(ch_id) {
+                                disp_dvc_id = None;
+                                disp_caps_ready = false;
+                            }
                             webauthn_relays.remove(&ch_id);
                         }
                     }

@@ -265,7 +265,8 @@
   text-align: left;
 }
 
-.launcher-action:hover {
+.launcher-action:hover,
+.launcher-row:not([aria-selected='true']):hover {
   background: var(--launcher-hover);
 }
 

@@ -1699,6 +1699,83 @@ describe('Carbon launcher', () => {
     expect(dismiss).not.toHaveBeenCalled();
   });
 
+  it('keeps the left list interactive for scrolling and switching selection while actions or remote menu are open', async () => {
+    const { user, gateway, execute } = await setup([
+      'music-main',
+      'music-main-2',
+    ]);
+    await user.type(query(), '媒体播放器');
+    await user.keyboard('{Control>}k{/Control}');
+
+    const mainList = document.querySelector('.launcher-main');
+    const searchbar = document.querySelector('.launcher-searchbar');
+    expect(mainList).not.toHaveAttribute('inert');
+    expect(searchbar).not.toHaveAttribute('inert');
+
+    const options = screen.getAllByRole('option');
+    expect(options.length).toBeGreaterThanOrEqual(2);
+    const firstOption = options[0]!;
+    const secondOption =
+      options.find(
+        (option, index) => index > 0 && option.textContent?.includes('已映射'),
+      ) ?? options[1]!;
+    const secondTitle =
+      secondOption.querySelector('.launcher-title')?.textContent ?? '';
+    expect(secondTitle).not.toBe('');
+
+    // Hovering across another row while actions are open must not hijack the locked action target.
+    fireEvent.pointerMove(secondOption, {
+      pointerType: 'mouse',
+      clientX: 40,
+      clientY: 120,
+    });
+    expect(
+      screen.getByRole('dialog', { name: '窗口操作' }),
+    ).toBeInTheDocument();
+    expect(secondOption).toHaveAttribute('aria-selected', 'false');
+
+    // Right-clicking another mapped window switches actions directly to it.
+    fireEvent.contextMenu(secondOption);
+    expect(
+      within(screen.getByRole('dialog', { name: '窗口操作' })).getByText(
+        secondTitle,
+      ),
+    ).toBeInTheDocument();
+
+    // Left-clicking the first window closes actions and switches selection without launching.
+    await user.click(firstOption);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(firstOption).toHaveAttribute('aria-selected', 'true');
+    expect(query()).toHaveFocus();
+    expect(execute).not.toHaveBeenCalled();
+
+    // Re-open actions and focus the search input to dismiss actions and type directly.
+    await user.keyboard('{Control>}k{/Control}');
+    expect(
+      screen.getByRole('dialog', { name: '窗口操作' }),
+    ).toBeInTheDocument();
+    await user.click(query());
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Open remote menu, verify the left list stays non-inert, and click a window to switch back.
+    const menuTrigger = screen.getByRole('button', { name: /的远端菜单$/ });
+    await user.click(menuTrigger);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(mainList).not.toHaveAttribute('inert');
+
+    // Clicking the same remote menu button toggles it closed.
+    await user.click(menuTrigger);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Re-open remote menu and select a window row; focus must stay on search, not jump back to trigger.
+    await user.click(menuTrigger);
+    await user.click(secondOption);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(secondOption).toHaveAttribute('aria-selected', 'true');
+    expect(query()).toHaveFocus();
+    expect((await gateway.snapshot()).mappings).toHaveLength(2);
+  });
+
   it('closes a mapping and returns to preview without dismissing the launcher', async () => {
     const { user, gateway, dismiss } = await setup();
     await act(async () => gateway.openWindow('code-main'));

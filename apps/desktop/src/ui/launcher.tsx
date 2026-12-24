@@ -505,6 +505,12 @@ export function Launcher({
     (trigger ?? queryRef.current)?.focus({ preventScroll: true });
   }, [menuId]);
 
+  function dismissPanel(clearMenuReturn = true) {
+    if (clearMenuReturn) returnToMenuButton.current = null;
+    setTargetId(null);
+    setMenuId(null);
+  }
+
   function openActions(entry = selected) {
     if (!entry || !hasWindowActions(entry)) return;
     interaction.current++;
@@ -522,6 +528,7 @@ export function Launcher({
 
   function navigateRemotePage(page: typeof remotePage) {
     const activation = currentActivation.current;
+    if (page) dismissPanel();
     run('launcher-page', async () => {
       interaction.current++;
       // Apply the native focus and stacking behavior before displaying the page.
@@ -684,11 +691,17 @@ export function Launcher({
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (
-      (menu && !target) ||
       composingRef.current ||
       event.nativeEvent.isComposing ||
       event.keyCode === 229
     ) {
+      return;
+    }
+    if (menu && !target) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        dismissRemoteMenu();
+      }
       return;
     }
     const command = event.ctrlKey || event.metaKey;
@@ -842,15 +855,36 @@ export function Launcher({
         aria-selected={selected?.id === entry.id}
         aria-label={`${entry.title}，${entry.subtitle}，${entry.mapped ? '已映射，' : ''}${primaryLabel(entry)}`}
         aria-disabled={pending.has(entry.id)}
-        onFocus={() => selectResult(entry.id)}
-        onPointerMove={(event) =>
-          pointerSelect(event, () => selectResult(entry.id, false))
-        }
+        onFocus={() => {
+          if (!panelOpen) selectResult(entry.id);
+        }}
+        onPointerMove={(event) => {
+          if (!panelOpen)
+            pointerSelect(event, () => selectResult(entry.id, false));
+        }}
         onContextMenu={(event) => {
           event.preventDefault();
-          openActions(entry);
+          if (hasWindowActions(entry)) {
+            returnToMenuButton.current = null;
+            setMenuId(null);
+            openActions(entry);
+          } else if (panelOpen) {
+            interaction.current++;
+            dismissPanel();
+            selectResult(entry.id);
+            queryRef.current?.focus({ preventScroll: true });
+          }
         }}
-        onClick={() => execute(entry)}
+        onClick={() => {
+          if (panelOpen) {
+            interaction.current++;
+            dismissPanel();
+            selectResult(entry.id);
+            queryRef.current?.focus({ preventScroll: true });
+            return;
+          }
+          execute(entry);
+        }}
       >
         <ItemIcon item={entry} assets={assets} />
         <span className="launcher-copy">
@@ -937,11 +971,7 @@ export function Launcher({
         setComposing(false);
       }}
     >
-      <div
-        className="launcher-searchbar"
-        data-tauri-drag-region
-        inert={panelOpen}
-      >
+      <div className="launcher-searchbar" data-tauri-drag-region>
         <Search aria-hidden="true" />
         <input
           ref={queryRef}
@@ -965,13 +995,23 @@ export function Launcher({
           }
           autoComplete="off"
           spellCheck={false}
-          onChange={(event) => editQuery(event.target.value)}
+          onFocus={() => {
+            if (panelOpen) {
+              interaction.current++;
+              dismissPanel();
+            }
+          }}
+          onChange={(event) => {
+            if (panelOpen) dismissPanel();
+            editQuery(event.target.value);
+          }}
         />
         {query && (
           <button
             className="launcher-clear"
             aria-label="清除搜索"
             onClick={() => {
+              dismissPanel();
               editQuery('');
               queryRef.current?.focus();
             }}
@@ -1003,7 +1043,7 @@ export function Launcher({
         data-actions-open={panelOpen}
         data-list-only={!panelOpen && !showPreview}
       >
-        <div ref={resultsRef} className="launcher-main" inert={panelOpen}>
+        <div ref={resultsRef} className="launcher-main">
           <div className="launcher-results">
             {pathQuery ? (
               <>
@@ -1059,7 +1099,14 @@ export function Launcher({
                       aria-controls={
                         menuId === backend.id ? `${id}-remote-menu` : undefined
                       }
-                      onClick={() => openRemoteMenu(backend.id)}
+                      onClick={() => {
+                        if (menuId === backend.id && !targetId) {
+                          dismissRemoteMenu();
+                        } else {
+                          setTargetId(null);
+                          openRemoteMenu(backend.id);
+                        }
+                      }}
                       onFocus={() => {
                         interaction.current++;
                       }}

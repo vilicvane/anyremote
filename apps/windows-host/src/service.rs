@@ -17,7 +17,9 @@ use crate::{
         STOP_HOST_SIGNAL, ServerConfig, ServerMode, ServiceAction, ServiceCommand, ServicePhase,
         ServiceStatus, write_json_atomic,
     },
-    service_exclusive::{ExclusiveEnd, ExclusiveRun, StandbyGate, StartupLocalTakeover},
+    service_exclusive::{
+        ExclusiveEnd, ExclusiveRun, InitialDisplaySpec, StandbyGate, StartupLocalTakeover,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{Identity, pairing::unix_now_ms};
@@ -27,7 +29,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use windows::{
@@ -993,6 +995,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     let mut active: Option<ActiveChild> = None;
     let mut exclusive_wake_pending = false;
     let mut wake_allowed_at: Option<Instant> = None;
+    let preferred_exclusive_display: Arc<Mutex<Option<InitialDisplaySpec>>> =
+        Arc::new(Mutex::new(None));
     let mut last_error: Option<String> = None;
     let mut failed_exclusive_config: Option<ServerConfig> = None;
     let mut last_cmd_id = 0u64;
@@ -1223,7 +1227,13 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             None,
                             None,
                         );
-                        match ExclusiveRun::start(&protected_dir, &state_dir, &config, stop_event) {
+                        match ExclusiveRun::start(
+                            &protected_dir,
+                            &state_dir,
+                            &config,
+                            stop_event,
+                            Arc::clone(&preferred_exclusive_display),
+                        ) {
                             Ok(run) => {
                                 last_error = None;
                                 failed_exclusive_config = None;
