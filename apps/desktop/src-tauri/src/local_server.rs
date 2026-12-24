@@ -209,6 +209,7 @@ enum ServicePhase {
     Stopped,
     DirectStarting,
     DirectRunning,
+    ExclusiveStandby,
     ExclusiveStarting,
     ExclusiveReady,
     PausedLocalTakeover,
@@ -518,7 +519,10 @@ fn resolve_and_check_session_account(
         .or_else(|| session_account.map(|(_, d)| d.clone()))
         .ok_or_else(|| "请填写当前 Windows 会话的域或主机名。".to_owned())?;
 
-    for (label, value) in [("Windows 账户", &resolved_user), ("域 / 主机", &resolved_domain)] {
+    for (label, value) in [
+        ("Windows 账户", &resolved_user),
+        ("域 / 主机", &resolved_domain),
+    ] {
         if value.contains('\0') || value.encode_utf16().count() >= 256 {
             return Err(format!("{label}格式无效或长度超限。"));
         }
@@ -659,15 +663,15 @@ fn query_rds_service_available() -> bool {
     };
     let name_w = wide("TermService");
     // SAFETY: check whether Windows Remote Desktop Services (TermService) is installed.
-    let available = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) }
-    {
-        Ok(svc) => {
-            // SAFETY: close owned service handle.
-            let _ = unsafe { CloseServiceHandle(svc) };
-            true
-        }
-        Err(_) => false,
-    };
+    let available =
+        match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) } {
+            Ok(svc) => {
+                // SAFETY: close owned service handle.
+                let _ = unsafe { CloseServiceHandle(svc) };
+                true
+            }
+            Err(_) => false,
+        };
     // SAFETY: close owned SCM handle.
     let _ = unsafe { CloseServiceHandle(scm) };
     available
@@ -742,7 +746,8 @@ fn prepare_direct_log_dir(state_dir: &Path) -> Option<PathBuf> {
 }
 
 fn resolve_registered_tip_dll() -> Option<PathBuf> {
-    let key_path = wide(r"SOFTWARE\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32");
+    let key_path =
+        wide(r"SOFTWARE\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32");
     let mut key = HKEY::default();
     // SAFETY: read-only HKLM COM InprocServer32 lookup for AnyRemote's registered TIP DLL.
     if unsafe {
@@ -1166,8 +1171,7 @@ impl LocalServer {
                 let mut child_handle = app
                     .try_state::<LocalServer>()
                     .and_then(|server| server.duplicate_direct_child_handle());
-                if child_handle.is_none()
-                    && next_restart_at.is_some_and(|at| Instant::now() >= at)
+                if child_handle.is_none() && next_restart_at.is_some_and(|at| Instant::now() >= at)
                 {
                     if let Some(server) = app.try_state::<LocalServer>() {
                         match server.reconcile_direct_child_if_needed() {
@@ -1195,7 +1199,8 @@ impl LocalServer {
                         next_restart_at = None;
                     }
                 }
-                let mut handles = Vec::with_capacity(2 + watches.len() + usize::from(child_handle.is_some()));
+                let mut handles =
+                    Vec::with_capacity(2 + watches.len() + usize::from(child_handle.is_some()));
                 handles.push(HANDLE(stop_raw as *mut core::ffi::c_void));
                 handles.push(HANDLE(wake_raw as *mut core::ffi::c_void));
                 handles.extend(watches.iter().copied());
@@ -1519,10 +1524,14 @@ impl LocalServer {
                 ServicePhase::DirectStarting | ServicePhase::ExclusiveStarting => (
                     "starting",
                     if config.mode == ServerMode::ExclusiveVirtual {
-                        "正在准备虚拟屏独占会话…".to_owned()
+                        "正在按需启动虚拟屏独占会话…".to_owned()
                     } else {
                         "正在启动当前桌面直连服务…".to_owned()
                     },
+                ),
+                ServicePhase::ExclusiveStandby => (
+                    "running",
+                    "虚拟屏独占待命中（有远端接入时按需接管，本机正常可用）".to_owned(),
                 ),
                 ServicePhase::DirectRunning | ServicePhase::ExclusiveReady => {
                     if !active_clients_raw.is_empty() {
@@ -1531,7 +1540,7 @@ impl LocalServer {
                             format!("已连接 {} 台远端控制设备", active_clients_raw.len()),
                         )
                     } else if config.mode == ServerMode::ExclusiveVirtual {
-                        ("running", "虚拟屏独占会话待命中".to_owned())
+                        ("running", "虚拟屏独占会话运行中".to_owned())
                     } else {
                         ("running", "当前桌面直连运行中".to_owned())
                     }

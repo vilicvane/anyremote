@@ -335,8 +335,7 @@ export function ServerPanel({
                   )}
                   {snapshot.config.enabled &&
                     snapshot.config.mode === 'exclusiveVirtual' &&
-                    (snapshot.status === 'running' ||
-                      snapshot.status === 'connected') &&
+                    snapshot.status === 'connected' &&
                     snapshot.exclusiveReadiness.serviceRunning && (
                       <button
                         type="button"
@@ -406,7 +405,7 @@ export function ServerPanel({
                       {
                         mode: 'exclusiveVirtual' as ServerMode,
                         title: '虚拟屏独占会话',
-                        desc: '接管独立虚拟显示器会话并自动匹配客户端 DPI；本机解锁时自动收回控制权。',
+                        desc: '无人连接时不锁屏；远端接入时按需切换独立虚拟屏并匹配 DPI，断开后自动退出回环并保持锁屏。',
                       },
                     ] as const
                   ).map((item) => {

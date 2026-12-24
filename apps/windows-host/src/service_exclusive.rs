@@ -20,12 +20,14 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use anyremote_session::pairing::unix_now_ms;
+use anyremote_session::{Identity, Server, ServerTrust, pairing::unix_now_ms};
 use anyremote_windows_session::{
     ConnectionState, LaunchOptions, LockState, Process, Session, TokenPolicy,
 };
 use std::{
+    fmt,
     mem::size_of,
+    net::SocketAddr,
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{Arc, Mutex},
@@ -72,7 +74,192 @@ use windows::{
 const HOST_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const HOST_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_TAKEOVER_FLUSH_DELAY: Duration = Duration::from_millis(250);
 const UNLOCK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Typed error marker returned when the physical console reclaims the session
+/// mid-startup (e.g. Windows Hello face-scan while starting exclusive mode).
+#[derive(Debug)]
+pub(crate) struct StartupLocalTakeover;
+
+impl fmt::Display for StartupLocalTakeover {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("启动期间本机控制台已接管会话。")
+    }
+}
+
+impl std::error::Error for StartupLocalTakeover {}
+
+/// Lightweight Session 0 QUIC listener that holds the configured UDP port while
+/// `ExclusiveVirtual` is idle — keeping physical displays completely untouched
+/// until an authenticated (`ServerTrust` mTLS) client actually connects.
+///
+/// Online pairing (`anyremote-pair-v1`) continues to work natively while in
+/// standby without locking or disturbing the local console.
+pub(crate) struct StandbyGate {
+    pub(crate) listen_address: String,
+    pub(crate) server_name: String,
+    woken_event: Arc<OwnedHandle>,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StandbyGate {
+    /// Verify exclusive prerequisites (encrypted credential + loopback RDS enabled)
+    /// and bind the Session 0 QUIC standby gate on `config.listen_address`.
+    pub(crate) fn start(
+        protected_dir: &Path,
+        state_dir: &Path,
+        config: &ServerConfig,
+        wake_allowed_at: Option<Instant>,
+    ) -> Result<Self> {
+        let cred_path = protected_dir.join("credential.dpapi");
+        ensure!(
+            cred_path.is_file(),
+            "尚未配置 Windows 登录凭据，请先在「本机被控」中保存登录密码。"
+        );
+        ensure!(
+            query_rds_enabled(),
+            "尚未启用本机远程桌面服务（fDenyTSConnections），请先在「本机被控」中点击「配置并启用系统服务」。"
+        );
+        let listen: SocketAddr = config
+            .listen_address
+            .parse()
+            .with_context(|| format!("无效的监听地址：{}", config.listen_address))?;
+        let identity = Identity::load(&protected_dir.join("server.json"))
+            .context("读取受保护的 server.json 身份文件失败")?;
+        let trust = ServerTrust::open_directory(
+            identity,
+            config.server_name.clone(),
+            state_dir.to_path_buf(),
+        )
+        .context("打开服务器信任目录失败")?;
+
+        // SAFETY: manual-reset Win32 event signaled once an authorized client wakes exclusive mode.
+        let woken_event = Arc::new(OwnedHandle(unsafe {
+            CreateEventW(None, true, false, None)?
+        }));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let woken_for_thread = Arc::clone(&woken_event);
+
+        let thread = thread::Builder::new()
+            .name("anyremote-exclusive-standby".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.into()));
+                        return;
+                    }
+                };
+                let woke = rt.block_on(async move {
+                    let server = match Server::bind_with_trust(listen, trust) {
+                        Ok(srv) => {
+                            let _ = ready_tx.send(Ok(()));
+                            srv
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return false;
+                        }
+                    };
+                    let mut stop = stop_rx;
+                    let mut woke_exclusive = false;
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop => {
+                                break;
+                            }
+                            accepted = server.accept() => {
+                                match accepted {
+                                    Ok(link) => {
+                                        if wake_allowed_at.is_some_and(|at| Instant::now() < at) {
+                                            link.connection
+                                                .close(0u32.into(), b"local session active");
+                                            continue;
+                                        }
+                                        link.connection
+                                            .close(0u32.into(), b"waking exclusive session");
+                                        woke_exclusive = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                    server.close();
+                    // Brief pause for QUIC CONNECTION_CLOSE flush before dropping socket.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    drop(server);
+                    woke_exclusive
+                });
+                // Ensure the Tokio runtime and its UDP socket driver are completely dropped
+                // BEFORE signaling woken_event so the OS releases the UDP listen port first.
+                rt.shutdown_timeout(Duration::from_millis(250));
+                if woke {
+                    // SAFETY: signals owned manual-reset event to wake supervisor thread.
+                    let _ = unsafe { SetEvent(woken_for_thread.0) };
+                }
+            })
+            .context("spawn exclusive standby thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                listen_address: config.listen_address.clone(),
+                server_name: config.server_name.clone(),
+                woken_event,
+                stop_tx: Some(stop_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+                    .with_context(|| format!("在 {} 启动独占待命监听失败", config.listen_address))
+            }
+            Err(_) => {
+                let _ = thread.join();
+                bail!("独占待命监听线程启动失败");
+            }
+        }
+    }
+
+    /// Win32 event handle signaled once an authorized client requests wake.
+    pub(crate) fn woken_event(&self) -> HANDLE {
+        self.woken_event.0
+    }
+
+    /// Non-blocking check whether an authorized client has triggered wake.
+    pub(crate) fn is_woken(&self) -> bool {
+        // SAFETY: zero-timeout query on owned manual-reset event handle.
+        unsafe { WaitForSingleObject(self.woken_event.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// Stop the standby listener and wait for the OS UDP socket to be released.
+    pub(crate) fn stop(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for StandbyGate {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 const INITIAL_WIDTH: u16 = 1920;
 const INITIAL_HEIGHT: u16 = 1080;
@@ -761,7 +948,14 @@ impl ExclusiveRun {
         if let Err(err) =
             wait_for_remote_session_unlocked(&session, rdp.disconnected_event(), stop_event)
         {
+            let local_takeover = matches!(
+                rdp.disconnect_reason(),
+                Some(DisconnectReason::LocalTakeover)
+            );
             rollback(&mut rdp, &session);
+            if local_takeover {
+                return Err(StartupLocalTakeover.into());
+            }
             return Err(err);
         }
 
@@ -936,7 +1130,7 @@ impl ExclusiveRun {
                     rdp.disconnect_reason(),
                     Some(DisconnectReason::LocalTakeover)
                 ) {
-                    bail!("启动期间本机控制台已接管会话。");
+                    return Err(StartupLocalTakeover.into());
                 }
                 bail!("等待宿主机就绪期间回环 RDP 连接中断。");
             }
@@ -1017,18 +1211,29 @@ impl ExclusiveRun {
             )
         };
 
+        // When physical local takeover just happened, give the host a brief moment
+        // after signaling Cleaned so its QUIC task flushes WindowsSessionChanged(LocalTakeover)
+        // to remote clients (stopping their auto-reconnect) before closing the socket.
+        if already_local {
+            thread::sleep(LOCAL_TAKEOVER_FLUSH_DELAY);
+        }
+
         // SAFETY: signals owned manual-reset Stop event so host exits cleanly.
         let _ = unsafe { SetEvent(self.events.stop.0) };
         let _ = self.host.wait(HOST_STOP_TIMEOUT);
 
         self.rdp.disconnect();
 
-        if restore_console && !already_local {
+        if !already_local {
             enable_session_privileges();
             if let Ok(live) = self.session.read()
                 && !live.is_console()
             {
-                let _ = self.session.connect_console();
+                if restore_console {
+                    let _ = self.session.connect_console();
+                } else {
+                    let _ = self.session.disconnect();
+                }
             }
         }
     }

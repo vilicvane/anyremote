@@ -120,6 +120,7 @@ pub enum ServicePhase {
     Stopped,
     DirectStarting,
     DirectRunning,
+    ExclusiveStandby,
     ExclusiveStarting,
     ExclusiveReady,
     PausedLocalTakeover,

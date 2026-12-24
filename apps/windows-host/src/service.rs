@@ -12,11 +12,12 @@
 
 use crate::{
     server_state::{
-        DEFAULT_SERVICE_ROOT, DISCONNECT_CLIENTS_SIGNAL, DirectoryWatch, SERVER_CONFIG_FILE,
-        SERVICE_COMMAND_FILE, SERVICE_STATUS_FILE, STOP_HOST_SIGNAL, ServerConfig, ServerMode,
-        ServiceAction, ServiceCommand, ServicePhase, ServiceStatus, write_json_atomic,
+        DEFAULT_SERVICE_ROOT, DISCONNECT_CLIENTS_SIGNAL, DirectoryWatch, HOST_STATUS_FILE,
+        HostStatus, SERVER_CONFIG_FILE, SERVICE_COMMAND_FILE, SERVICE_STATUS_FILE,
+        STOP_HOST_SIGNAL, ServerConfig, ServerMode, ServiceAction, ServiceCommand, ServicePhase,
+        ServiceStatus, write_json_atomic,
     },
-    service_exclusive::{ExclusiveEnd, ExclusiveRun},
+    service_exclusive::{ExclusiveEnd, ExclusiveRun, StandbyGate, StartupLocalTakeover},
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{Identity, pairing::unix_now_ms};
@@ -679,12 +680,39 @@ pub fn run_service_dispatcher(config_root: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Grace window after the last remote client disconnects before exiting the
+/// loopback RDP session & host (leaving the Windows session locked for local unlock).
+const EXCLUSIVE_IDLE_DISCONNECT_GRACE: Duration = Duration::from_secs(3);
+/// Maximum time to wait for the waking remote client to establish a session
+/// after StandbyGate triggered exclusive startup.
+const EXCLUSIVE_WAKE_ARRIVAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cooldown after physical local takeover or explicit return so stale in-flight
+/// reconnects cannot immediately re-lock the user's local console.
+const LOCAL_TAKEOVER_WAKE_COOLDOWN: Duration = Duration::from_secs(5);
+
 enum ActiveChild {
     Direct {
         process: Process,
         config_snapshot: Box<ServerConfig>,
     },
-    Exclusive(Box<ExclusiveRun>),
+    ExclusiveStandby(StandbyGate),
+    Exclusive {
+        run: Box<ExclusiveRun>,
+        started_at: Instant,
+        seen_client: bool,
+        idle_since: Option<Instant>,
+    },
+}
+
+fn stop_exclusive_run(state_dir: &Path, run: Box<ExclusiveRun>, restore_console: bool) {
+    run.stop(restore_console);
+    let _ = fs::remove_file(state_dir.join(HOST_STATUS_FILE));
+}
+
+fn read_active_client_count(state_dir: &Path, expected_pid: u32) -> Option<usize> {
+    let bytes = fs::read(state_dir.join(HOST_STATUS_FILE)).ok()?;
+    let status: HostStatus = serde_json::from_slice(&bytes).ok()?;
+    (status.pid == expected_pid).then_some(status.active_clients.len())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -963,7 +991,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     .ok();
 
     let mut active: Option<ActiveChild> = None;
-    let mut paused_takeover = false;
+    let mut exclusive_wake_pending = false;
+    let mut wake_allowed_at: Option<Instant> = None;
     let mut last_error: Option<String> = None;
     let mut failed_exclusive_config: Option<ServerConfig> = None;
     let mut last_cmd_id = 0u64;
@@ -993,33 +1022,35 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 last_cmd_id = cmd.id;
                 match cmd.action {
                     ServiceAction::RearmExclusive => {
-                        paused_takeover = false;
                         last_error = None;
                         failed_exclusive_config = None;
                         next_retry_after = None;
+                        wake_allowed_at = None;
                     }
                     ServiceAction::ReturnControl => {
-                        if let Some(ActiveChild::Exclusive(run)) = active.take() {
-                            run.stop(true);
-                            paused_takeover = true;
+                        if let Some(ActiveChild::Exclusive { run, .. }) = active.take() {
+                            stop_exclusive_run(&state_dir, run, true);
+                            wake_allowed_at = Some(Instant::now() + LOCAL_TAKEOVER_WAKE_COOLDOWN);
                         }
                     }
                     ServiceAction::DisconnectClients => {
                         let _ = fs::write(state_dir.join(DISCONNECT_CLIENTS_SIGNAL), b"disconnect");
                     }
                     ServiceAction::Restart => {
-                        paused_takeover = false;
                         last_error = None;
                         failed_exclusive_config = None;
                         next_retry_after = None;
+                        wake_allowed_at = None;
+                        exclusive_wake_pending = false;
                         match active.take() {
                             Some(ActiveChild::Direct { process, .. }) => {
                                 stop_direct_child(&state_dir, process);
                             }
-                            Some(ActiveChild::Exclusive(run)) => {
-                                run.stop(
-                                    !config.enabled || config.mode != ServerMode::ExclusiveVirtual,
-                                );
+                            Some(ActiveChild::ExclusiveStandby(gate)) => {
+                                gate.stop();
+                            }
+                            Some(ActiveChild::Exclusive { run, .. }) => {
+                                stop_exclusive_run(&state_dir, run, false);
                             }
                             None => {}
                         }
@@ -1047,7 +1078,30 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     next_retry_after = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
-            Some(ActiveChild::Exclusive(run)) => {
+            Some(ActiveChild::ExclusiveStandby(gate)) => {
+                if !config.enabled
+                    || config.mode != ServerMode::ExclusiveVirtual
+                    || gate.listen_address != config.listen_address
+                    || gate.server_name != config.server_name
+                {
+                    let ActiveChild::ExclusiveStandby(gate) = active.take().unwrap() else {
+                        unreachable!()
+                    };
+                    gate.stop();
+                } else if gate.is_woken() {
+                    let ActiveChild::ExclusiveStandby(gate) = active.take().unwrap() else {
+                        unreachable!()
+                    };
+                    gate.stop();
+                    exclusive_wake_pending = true;
+                }
+            }
+            Some(ActiveChild::Exclusive {
+                run,
+                started_at,
+                seen_client,
+                idle_since,
+            }) => {
                 let needs_restart = !config.enabled
                     || config.mode != ServerMode::ExclusiveVirtual
                     || run.config_snapshot.listen_address != config.listen_address
@@ -1059,37 +1113,56 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         != config.allow_clipboard_exchange
                     || run.config_snapshot.allow_passkey != config.allow_passkey;
                 if needs_restart {
-                    let ActiveChild::Exclusive(run) = active.take().unwrap() else {
+                    let ActiveChild::Exclusive { run, .. } = active.take().unwrap() else {
                         unreachable!()
                     };
-                    let restore_console =
-                        !config.enabled || config.mode != ServerMode::ExclusiveVirtual;
-                    run.stop(restore_console);
+                    // Never silently unlock a locked session on config change/stop.
+                    stop_exclusive_run(&state_dir, run, false);
                 } else if let Some(end) = run.poll_end() {
-                    let ActiveChild::Exclusive(run) = active.take().unwrap() else {
+                    let ActiveChild::Exclusive { run, .. } = active.take().unwrap() else {
                         unreachable!()
                     };
                     match end {
                         ExclusiveEnd::LocalTakeover => {
-                            run.stop(false);
+                            stop_exclusive_run(&state_dir, run, false);
                             last_error = None;
-                            if !config.auto_rearm_exclusive {
-                                paused_takeover = true;
-                            } else {
-                                next_retry_after = Some(Instant::now() + Duration::from_secs(5));
-                            }
+                            wake_allowed_at = Some(Instant::now() + LOCAL_TAKEOVER_WAKE_COOLDOWN);
                         }
                         ExclusiveEnd::ExplicitReturn => {
-                            run.stop(true);
+                            stop_exclusive_run(&state_dir, run, true);
                             last_error = None;
-                            paused_takeover = true;
+                            wake_allowed_at = Some(Instant::now() + LOCAL_TAKEOVER_WAKE_COOLDOWN);
                         }
                         ExclusiveEnd::Failed(reason) => {
-                            run.stop(true);
+                            stop_exclusive_run(&state_dir, run, false);
                             last_error = Some(reason);
-                            paused_takeover = false;
-                            next_retry_after = Some(Instant::now() + Duration::from_secs(10));
+                            failed_exclusive_config = Some(config.clone());
                         }
+                    }
+                } else {
+                    if let Some(client_count) = read_active_client_count(&state_dir, run.host_pid) {
+                        if client_count > 0 {
+                            *seen_client = true;
+                            *idle_since = None;
+                        } else if *seen_client {
+                            idle_since.get_or_insert_with(Instant::now);
+                        }
+                    }
+                    let idle_expired = *seen_client
+                        && idle_since.is_some_and(|since| {
+                            since.elapsed() >= EXCLUSIVE_IDLE_DISCONNECT_GRACE
+                        });
+                    let wake_expired =
+                        !*seen_client && started_at.elapsed() >= EXCLUSIVE_WAKE_ARRIVAL_TIMEOUT;
+                    if idle_expired || wake_expired {
+                        let ActiveChild::Exclusive { run, .. } = active.take().unwrap() else {
+                            unreachable!()
+                        };
+                        // Exit loopback RDP & host cleanly; keep Windows session locked
+                        // so the physical user unlocks locally when they return.
+                        stop_exclusive_run(&state_dir, run, false);
+                        last_error = None;
+                        wake_allowed_at = None;
                     }
                 }
             }
@@ -1097,7 +1170,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         }
 
         if !config.enabled {
-            paused_takeover = false;
+            exclusive_wake_pending = false;
+            wake_allowed_at = None;
             last_error = None;
             failed_exclusive_config = None;
             next_retry_after = None;
@@ -1106,7 +1180,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             let retry_ready = next_retry_after.is_none_or(|at| Instant::now() >= at);
             match config.mode {
                 ServerMode::DirectDesktop => {
-                    paused_takeover = false;
+                    exclusive_wake_pending = false;
                     failed_exclusive_config = None;
                     if retry_ready {
                         status_publisher.publish(
@@ -1140,17 +1214,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         failed_exclusive_config = None;
                         last_error = None;
                     }
-                    if paused_takeover {
-                        status_publisher.publish(
-                            true,
-                            ServicePhase::PausedLocalTakeover,
-                            Some(ServerMode::ExclusiveVirtual),
-                            None,
-                            None,
-                        );
-                    } else if failed_exclusive_config.is_some() {
-                        // Stay latched in Error until config changes or user explicitly retries/re-arms.
-                    } else if retry_ready {
+                    if exclusive_wake_pending {
+                        exclusive_wake_pending = false;
                         status_publisher.publish(
                             true,
                             ServicePhase::ExclusiveStarting,
@@ -1163,11 +1228,41 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                                 last_error = None;
                                 failed_exclusive_config = None;
                                 next_retry_after = None;
-                                active = Some(ActiveChild::Exclusive(Box::new(run)));
+                                active = Some(ActiveChild::Exclusive {
+                                    run: Box::new(run),
+                                    started_at: Instant::now(),
+                                    seen_client: false,
+                                    idle_since: None,
+                                });
+                            }
+                            Err(error) if error.is::<StartupLocalTakeover>() => {
+                                last_error = None;
+                                failed_exclusive_config = None;
+                                next_retry_after = None;
+                                wake_allowed_at =
+                                    Some(Instant::now() + LOCAL_TAKEOVER_WAKE_COOLDOWN);
                             }
                             Err(error) => {
                                 last_error = Some(format!("启动虚拟屏独占会话失败：{error}"));
-                                paused_takeover = false;
+                                failed_exclusive_config = Some(config.clone());
+                                next_retry_after = None;
+                            }
+                        }
+                    }
+                    if active.is_none() && failed_exclusive_config.is_none() && retry_ready {
+                        match StandbyGate::start(
+                            &protected_dir,
+                            &state_dir,
+                            &config,
+                            wake_allowed_at,
+                        ) {
+                            Ok(gate) => {
+                                last_error = None;
+                                next_retry_after = None;
+                                active = Some(ActiveChild::ExclusiveStandby(gate));
+                            }
+                            Err(error) => {
+                                last_error = Some(format!("虚拟屏独占待命未就绪：{error}"));
                                 failed_exclusive_config = Some(config.clone());
                                 next_retry_after = None;
                             }
@@ -1188,13 +1283,15 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         user_sid: id.session.user_sid.clone(),
                     })
                 }
-                Some(ActiveChild::Exclusive(run)) => Some(crate::uac_bridge::SupervisedHost {
-                    pid: run.host_pid,
-                    created_100ns: run.host_created_100ns,
-                    session_id: run.session_id,
-                    user_sid: run.user_sid.clone(),
-                }),
-                None => None,
+                Some(ActiveChild::Exclusive { run, .. }) => {
+                    Some(crate::uac_bridge::SupervisedHost {
+                        pid: run.host_pid,
+                        created_100ns: run.host_created_100ns,
+                        session_id: run.session_id,
+                        user_sid: run.user_sid.clone(),
+                    })
+                }
+                Some(ActiveChild::ExclusiveStandby(_)) | None => None,
             };
             uac.set_scope(scope);
         }
@@ -1209,7 +1306,16 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     None,
                 );
             }
-            Some(ActiveChild::Exclusive(run)) => {
+            Some(ActiveChild::ExclusiveStandby(_)) => {
+                status_publisher.publish(
+                    true,
+                    ServicePhase::ExclusiveStandby,
+                    Some(ServerMode::ExclusiveVirtual),
+                    None,
+                    None,
+                );
+            }
+            Some(ActiveChild::Exclusive { run, .. }) => {
                 status_publisher.publish(
                     true,
                     ServicePhase::ExclusiveReady,
@@ -1218,7 +1324,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     None,
                 );
             }
-            None if config.enabled && !paused_takeover => {
+            None if config.enabled => {
                 status_publisher.publish(
                     true,
                     ServicePhase::Error,
@@ -1227,23 +1333,43 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     last_error.clone(),
                 );
             }
-            _ => {}
+            None => {}
         }
 
         let mut wait_handles = vec![stop_event, wake_event];
+        let mut next_deadline = next_retry_after;
         match &active {
             Some(ActiveChild::Direct { process, .. }) => wait_handles.push(process.handle()),
-            Some(ActiveChild::Exclusive(run)) => wait_handles.extend(run.wait_handles()),
+            Some(ActiveChild::ExclusiveStandby(gate)) => wait_handles.push(gate.woken_event()),
+            Some(ActiveChild::Exclusive {
+                run,
+                started_at,
+                seen_client,
+                idle_since,
+            }) => {
+                wait_handles.extend(run.wait_handles());
+                let exclusive_deadline = if *seen_client {
+                    idle_since.map(|since| since + EXCLUSIVE_IDLE_DISCONNECT_GRACE)
+                } else {
+                    Some(*started_at + EXCLUSIVE_WAKE_ARRIVAL_TIMEOUT)
+                };
+                if let Some(dl) = exclusive_deadline {
+                    next_deadline = Some(match next_deadline {
+                        Some(existing) => existing.min(dl),
+                        None => dl,
+                    });
+                }
+            }
             None => {}
         }
-        let timeout_ms = if let Some(at) = next_retry_after {
+        let timeout_ms = if let Some(at) = next_deadline {
             at.saturating_duration_since(Instant::now())
                 .as_millis()
-                .clamp(100, 30_000) as u32
+                .clamp(50, 30_000) as u32
         } else {
             INFINITE
         };
-        // SAFETY: wait on owned stop/wake events and active child/RDP handles.
+        // SAFETY: wait on owned stop/wake events and active child/standby/RDP handles.
         let _ = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
     }
 
@@ -1252,7 +1378,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     }
     match active.take() {
         Some(ActiveChild::Direct { process, .. }) => stop_direct_child(&state_dir, process),
-        Some(ActiveChild::Exclusive(run)) => run.stop(true),
+        Some(ActiveChild::ExclusiveStandby(gate)) => gate.stop(),
+        Some(ActiveChild::Exclusive { run, .. }) => stop_exclusive_run(&state_dir, run, false),
         None => {}
     }
     publish_service_status(&state_dir, false, ServicePhase::Stopped, None, None, None);
