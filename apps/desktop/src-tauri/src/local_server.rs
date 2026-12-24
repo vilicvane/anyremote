@@ -2,7 +2,7 @@
 //!
 //! Supports zero-elevation user-session `DirectDesktop` hosting out of the box,
 //! as well as seamless delegation to the `AnyRemoteServer` Windows System Service
-//! for boot persistence and `ExclusiveVirtual` (IDD twin-screen) session hosting.
+//! for boot persistence and `ExclusiveVirtual` (native loopback RDP) session hosting.
 
 use crate::{host::authorize, profiles::save_pairing_bundle_file};
 use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
@@ -112,8 +112,6 @@ pub struct ServerConfig {
     pub exclusive_domain: Option<String>,
     #[serde(default)]
     pub owner_sid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pwsh_path: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -159,7 +157,6 @@ impl Default for ServerConfig {
             exclusive_user,
             exclusive_domain,
             owner_sid: current_user_sid().ok(),
-            pwsh_path: None,
         }
     }
 }
@@ -256,12 +253,9 @@ pub struct AuthorizedClientView {
 pub struct ExclusiveReadiness {
     pub service_installed: bool,
     pub service_running: bool,
-    pub idd_installed: bool,
-    pub session_host_present: bool,
-    pub provider_present: bool,
     pub credential_configured: bool,
+    pub rds_service_available: bool,
     pub rds_allowed: bool,
-    pub pwsh_available: bool,
     pub ready: bool,
 }
 
@@ -464,7 +458,7 @@ fn current_user_sid() -> Result<String, String> {
 }
 
 /// Returns the `(UserName, Domain)` recorded on the current Windows WTS session
-/// — the exact pair validated by `windows-session-provider` during ExclusiveVirtual logon.
+/// — the account authenticated by `AnyRemoteServer` during native loopback RDP logon.
 fn current_session_account() -> Option<(String, String)> {
     let mut buffer = PWSTR::null();
     let mut bytes = 0u32;
@@ -567,8 +561,9 @@ impl Drop for ZeroizeWide {
     }
 }
 
-/// Validates credentials with the exact same `LogonUserW(LOGON32_LOGON_NETWORK)` +
-/// SID + session `(UserName, Domain)` checks that `windows-session-provider` enforces.
+/// Validates credentials with `LogonUserW(LOGON32_LOGON_NETWORK)` + SID +
+/// current session `(UserName, Domain)` matching before storing them for
+/// `AnyRemoteServer`'s loopback RDP `ExclusiveVirtual` session.
 fn verify_exclusive_credential_blocking(
     user: Option<&str>,
     domain: Option<&str>,
@@ -655,6 +650,27 @@ fn query_windows_service() -> (bool, bool) {
     // SAFETY: close owned SCM handle.
     let _ = unsafe { CloseServiceHandle(scm) };
     result
+}
+
+fn query_rds_service_available() -> bool {
+    // SAFETY: read-only connection to local Service Control Manager.
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
+        return false;
+    };
+    let name_w = wide("TermService");
+    // SAFETY: check whether Windows Remote Desktop Services (TermService) is installed.
+    let available = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) }
+    {
+        Ok(svc) => {
+            // SAFETY: close owned service handle.
+            let _ = unsafe { CloseServiceHandle(svc) };
+            true
+        }
+        Err(_) => false,
+    };
+    // SAFETY: close owned SCM handle.
+    let _ = unsafe { CloseServiceHandle(scm) };
+    available
 }
 
 fn query_rds_allowed() -> bool {
@@ -777,94 +793,6 @@ fn resolve_registered_tip_dll() -> Option<PathBuf> {
     None
 }
 
-fn query_idd_installed() -> bool {
-    let subkey =
-        wide(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
-    let mut key = HKEY::default();
-    // SAFETY: read-only open of display adapter class registry key.
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    }
-    .is_err()
-    {
-        return false;
-    }
-    let desc_name = wide("DriverDesc");
-    let mut found = false;
-    for index in 0..32 {
-        let child = wide(format!("{index:04}"));
-        let mut child_key = HKEY::default();
-        // SAFETY: read-only open of numbered display adapter subkey.
-        if unsafe {
-            RegOpenKeyExW(
-                key,
-                PCWSTR(child.as_ptr()),
-                Some(0),
-                KEY_QUERY_VALUE,
-                &mut child_key,
-            )
-        }
-        .is_ok()
-        {
-            let mut buf = [0u8; 256];
-            let mut len = buf.len() as u32;
-            // SAFETY: query DriverDesc UTF-16 bytes into bounded stack buffer.
-            if unsafe {
-                RegQueryValueExW(
-                    child_key,
-                    PCWSTR(desc_name.as_ptr()),
-                    None,
-                    None,
-                    Some(buf.as_mut_ptr()),
-                    Some(&mut len),
-                )
-            }
-            .is_ok()
-                && len >= 2
-            {
-                let units: Vec<u16> = buf[..(len as usize & !1)]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u16::from_le_bytes)
-                    .collect();
-                let text = String::from_utf16_lossy(&units).to_ascii_lowercase();
-                if text.contains("anyremote remote display") {
-                    found = true;
-                }
-            }
-            // SAFETY: close child display registry key.
-            let _ = unsafe { RegCloseKey(child_key) };
-            if found {
-                break;
-            }
-        }
-    }
-    // SAFETY: close display class registry key.
-    let _ = unsafe { RegCloseKey(key) };
-    if found {
-        return true;
-    }
-    fs::read_dir(r"C:\Windows\System32\DriverStore\FileRepository")
-        .ok()
-        .is_some_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with("anyremoteremotedisplay.inf_")
-            })
-        })
-}
-
 fn query_user_autostart() -> bool {
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let name = wide("AnyRemote");
@@ -929,46 +857,28 @@ fn set_user_autostart(enabled: bool) -> Result<(), String> {
     res
 }
 
-fn find_host_binary_and_repo() -> (Option<PathBuf>, Option<PathBuf>) {
+fn find_host_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("ANYREMOTE_HOST_EXECUTABLE") {
         let path = PathBuf::from(explicit);
         if path.is_file() {
-            return (Some(path), None);
+            return Some(path);
         }
     }
-    let mut repo_root = None;
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("anyremote-windows-host.exe");
             if sibling.is_file() {
-                for ancestor in dir.ancestors().take(6) {
-                    if ancestor
-                        .join("scripts")
-                        .join("Start-WindowsSession.ps1")
-                        .is_file()
-                    {
-                        repo_root = Some(ancestor.to_path_buf());
-                        break;
-                    }
-                }
-                return (Some(sibling), repo_root);
+                return Some(sibling);
             }
         }
         for ancestor in exe.ancestors().take(7) {
-            if ancestor
-                .join("scripts")
-                .join("Start-WindowsSession.ps1")
-                .is_file()
-            {
-                repo_root = Some(ancestor.to_path_buf());
-            }
             for profile in ["release", "debug"] {
                 let candidate = ancestor
                     .join("target")
                     .join(profile)
                     .join("anyremote-windows-host.exe");
                 if candidate.is_file() {
-                    return (Some(candidate), repo_root);
+                    return Some(candidate);
                 }
             }
         }
@@ -977,10 +887,7 @@ fn find_host_binary_and_repo() -> (Option<PathBuf>, Option<PathBuf>) {
         .join("protected")
         .join("bin")
         .join("anyremote-windows-host.exe");
-    if staged.is_file() {
-        return (Some(staged), repo_root);
-    }
-    (None, repo_root)
+    staged.is_file().then_some(staged)
 }
 
 fn candidate_endpoints(listen: &str) -> Vec<String> {
@@ -1473,8 +1380,8 @@ impl LocalServer {
         if !config.enabled || config.mode != ServerMode::DirectDesktop {
             return Ok(());
         }
-        let (host_bin, _) = find_host_binary_and_repo();
-        let host_bin = host_bin.ok_or("未找到 anyremote-windows-host.exe，请先完成构建或安装。")?;
+        let host_bin =
+            find_host_binary().ok_or("未找到 anyremote-windows-host.exe，请先完成构建或安装。")?;
         let (identity_path, state_dir) = self.active_paths();
         let _ = self.open_trust(&config.server_name)?;
         let launchers_path = state_dir.join("launchers.json");
@@ -1534,36 +1441,10 @@ impl LocalServer {
         Ok(())
     }
 
-    fn readiness(&self, config: &ServerConfig) -> ExclusiveReadiness {
+    fn readiness(&self) -> ExclusiveReadiness {
         let (service_installed, service_running) = query_windows_service();
-        let idd_installed = query_idd_installed();
+        let rds_service_available = query_rds_service_available();
         let rds_allowed = query_rds_allowed();
-        let bundled_pwsh = Path::new(SERVICE_ROOT)
-            .join("protected")
-            .join("pwsh")
-            .join("pwsh.exe");
-        let pwsh_available = config.pwsh_path.as_ref().is_some_and(|p| p.is_file())
-            || bundled_pwsh.is_file()
-            || Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe").is_file()
-            || Path::new(r"C:\Program Files\PowerShell\7-preview\pwsh.exe").is_file()
-            || Command::new("pwsh.exe")
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .arg("-Version")
-                .output()
-                .is_ok_and(|o| o.status.success());
-
-        let (host_bin, _) = find_host_binary_and_repo();
-        let source_dir = host_bin.as_ref().and_then(|p| p.parent());
-        let protected_bin = Path::new(SERVICE_ROOT).join("protected").join("bin");
-        let session_host_present = protected_bin
-            .join("anyremote-windows-session-host.exe")
-            .is_file()
-            || source_dir.is_some_and(|d| d.join("anyremote-windows-session-host.exe").is_file());
-        let provider_present = protected_bin
-            .join("anyremote_windows_session_provider.dll")
-            .is_file()
-            || source_dir
-                .is_some_and(|d| d.join("anyremote_windows_session_provider.dll").is_file());
         let credential_configured = Path::new(SERVICE_ROOT)
             .join("protected")
             .join("credential.dpapi")
@@ -1571,22 +1452,16 @@ impl LocalServer {
 
         let ready = service_installed
             && service_running
-            && idd_installed
-            && session_host_present
-            && provider_present
             && credential_configured
-            && rds_allowed
-            && pwsh_available;
+            && rds_service_available
+            && rds_allowed;
 
         ExclusiveReadiness {
             service_installed,
             service_running,
-            idd_installed,
-            session_host_present,
-            provider_present,
             credential_configured,
+            rds_service_available,
             rds_allowed,
-            pwsh_available,
             ready,
         }
     }
@@ -1595,7 +1470,7 @@ impl LocalServer {
         let config = self.load_config();
         let trust = self.open_trust(&config.server_name)?;
         let (_, state_dir) = self.active_paths();
-        let readiness = self.readiness(&config);
+        let readiness = self.readiness();
 
         // Check if our user-mode child is still alive.
         let mut user_child_alive = false;
@@ -1798,7 +1673,6 @@ impl LocalServer {
                 .filter(|s| !s.is_empty())
                 .or(previous.exclusive_domain),
             owner_sid: previous.owner_sid.or_else(|| current_user_sid().ok()),
-            pwsh_path: previous.pwsh_path,
         };
 
         let (_, state_dir) = self.active_paths();
@@ -1903,8 +1777,8 @@ impl LocalServer {
         &self,
         draft: SetupServiceDraft,
     ) -> Result<LocalServerSnapshot, String> {
-        let (host_bin, repo_root) = find_host_binary_and_repo();
-        let host_bin = host_bin.ok_or("未找到 anyremote-windows-host.exe，无法安装系统服务。")?;
+        let host_bin =
+            find_host_binary().ok_or("未找到 anyremote-windows-host.exe，无法安装系统服务。")?;
         let owner_sid = current_user_sid()?;
 
         // Persist user/domain choice before migrating/configuring service.
@@ -1982,9 +1856,6 @@ impl LocalServer {
             );
             if let Some(bin_dir) = source_bin_dir {
                 args.push_str(&format!(" --source-bin-dir \"{}\"", bin_dir.display()));
-            }
-            if let Some(repo) = repo_root {
-                args.push_str(&format!(" --repo-root \"{}\"", repo.display()));
             }
             if let Some(cred) = cred_temp_path {
                 args.push_str(&format!(" --dpapi-credential-file \"{}\"", cred.display()));

@@ -11,20 +11,26 @@ use std::{
     rc::{Rc, Weak},
 };
 mod console_twin;
+mod rdp_twin;
 mod topology;
 mod twin;
 pub(crate) use console_twin::{
     ConsoleTwinDisplays, PhysicalReturnPlan, apply_physical_return_async,
     is_available as console_twin_available, plan_physical_return,
 };
+pub(crate) use rdp_twin::{
+    DisplayPipeReply, DisplayPipeRequest, MAX_DISPLAY_PIPE_PACKET_BYTES, RdpTwinDisplays,
+};
 use topology::Layout;
 pub(crate) use topology::{DisplayPool, Path, PathLease};
 pub(crate) use twin::{TwinDisplays, twin_effective_dpi};
 
-/// Unified session twin-display handle covering both exclusive RDS sessions
-/// (`Remote`) and coexisting interactive Console sessions (`Console`).
+/// Unified session twin-display handle covering exclusive IDD sessions (`Remote`),
+/// native loopback RDP sessions (`Rdp`), and coexisting interactive Console
+/// sessions (`Console`).
 pub(crate) enum WorkspaceTwins {
-    Remote(TwinDisplays),
+    Remote(Box<TwinDisplays>),
+    Rdp(RdpTwinDisplays),
     Console(ConsoleTwinDisplays),
 }
 
@@ -32,6 +38,7 @@ impl WorkspaceTwins {
     pub(crate) fn connection(&self) -> u64 {
         match self {
             Self::Remote(t) => t.connection,
+            Self::Rdp(r) => r.connection,
             Self::Console(c) => c.connection,
         }
     }
@@ -39,6 +46,7 @@ impl WorkspaceTwins {
     pub(crate) fn set_connection(&mut self, connection: u64) {
         match self {
             Self::Remote(t) => t.connection = connection,
+            Self::Rdp(r) => r.connection = connection,
             Self::Console(c) => c.connection = connection,
         }
     }
@@ -49,7 +57,7 @@ impl WorkspaceTwins {
 
     pub(crate) fn offset(&self) -> [i32; 2] {
         match self {
-            Self::Remote(_) => [0, 0],
+            Self::Remote(_) | Self::Rdp(_) => [0, 0],
             Self::Console(c) => c.offset(),
         }
     }
@@ -61,6 +69,7 @@ impl WorkspaceTwins {
     ) -> Result<bool> {
         match self {
             Self::Remote(t) => t.apply(authority, monitors),
+            Self::Rdp(r) => r.apply(authority, monitors),
             Self::Console(c) => c.apply(monitors),
         }
     }
@@ -68,6 +77,7 @@ impl WorkspaceTwins {
     pub(crate) fn restore(&mut self, authority: &Authority) -> Result<()> {
         match self {
             Self::Remote(t) => t.restore(authority),
+            Self::Rdp(r) => r.restore(authority),
             Self::Console(c) => c.restore(),
         }
     }

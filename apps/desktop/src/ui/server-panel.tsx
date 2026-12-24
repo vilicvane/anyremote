@@ -188,8 +188,7 @@ export function ServerPanel({
   const needsExclusiveSetup =
     !!snapshot &&
     snapshot.config.mode === 'exclusiveVirtual' &&
-    (!snapshot.exclusiveReadiness.serviceRunning ||
-      !snapshot.exclusiveReadiness.credentialConfigured);
+    !snapshot.exclusiveReadiness.ready;
 
   return (
     <main
@@ -481,29 +480,18 @@ export function ServerPanel({
                         </span>
                       </div>
                       <div className="server-readiness-item">
-                        <span>虚拟显示驱动 (IDD)</span>
-                        <span
-                          data-ready={snapshot.exclusiveReadiness.iddInstalled}
-                        >
-                          {snapshot.exclusiveReadiness.iddInstalled
-                            ? '已就绪'
-                            : '配置服务时自动安装'}
-                        </span>
-                      </div>
-                      <div className="server-readiness-item">
-                        <span>会话组件与 PowerShell 7</span>
+                        <span>系统远程桌面服务（本机回环）</span>
                         <span
                           data-ready={
-                            snapshot.exclusiveReadiness.sessionHostPresent &&
-                            snapshot.exclusiveReadiness.providerPresent &&
-                            snapshot.exclusiveReadiness.pwshAvailable
+                            snapshot.exclusiveReadiness.rdsServiceAvailable &&
+                            snapshot.exclusiveReadiness.rdsAllowed
                           }
                         >
-                          {snapshot.exclusiveReadiness.sessionHostPresent &&
-                          snapshot.exclusiveReadiness.providerPresent &&
-                          snapshot.exclusiveReadiness.pwshAvailable
-                            ? '已就绪'
-                            : '缺少组件'}
+                          {!snapshot.exclusiveReadiness.rdsServiceAvailable
+                            ? '当前系统版本不支持'
+                            : snapshot.exclusiveReadiness.rdsAllowed
+                              ? '已就绪'
+                              : '配置服务时自动开启'}
                         </span>
                       </div>
                     </div>
@@ -680,8 +668,7 @@ export function ServerPanel({
                             })();
                           }}
                         >
-                          {snapshot.exclusiveReadiness.serviceRunning &&
-                          snapshot.exclusiveReadiness.credentialConfigured
+                          {snapshot.exclusiveReadiness.ready
                             ? '更新服务与登录凭据'
                             : '配置并启用系统服务'}
                         </button>

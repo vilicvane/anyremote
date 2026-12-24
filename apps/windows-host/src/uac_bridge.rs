@@ -122,16 +122,11 @@ const CONSENT_WAIT_BUDGET: Duration = Duration::from_millis(4_500);
 const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Debug)]
-pub(crate) enum SupervisedHost {
-    Direct {
-        pid: u32,
-        created_100ns: u64,
-        session_id: u32,
-        user_sid: String,
-    },
-    Exclusive {
-        run_dir: PathBuf,
-    },
+pub(crate) struct SupervisedHost {
+    pub(crate) pid: u32,
+    pub(crate) created_100ns: u64,
+    pub(crate) session_id: u32,
+    pub(crate) user_sid: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,45 +250,16 @@ fn authorize_and_spawn_helper(
         .clone()
         .context("no supervised host active")?;
 
-    let (session_id, user_sid) = match current_scope {
-        SupervisedHost::Direct {
-            pid,
-            created_100ns,
-            session_id,
-            user_sid,
-        } => {
-            ensure!(
-                client_pid == pid && process_created_100ns(client_raw)? == created_100ns,
-                "UAC request did not come from supervised DirectDesktop host"
-            );
-            (session_id, user_sid)
-        }
-        SupervisedHost::Exclusive { run_dir } => {
-            let expected_exe = run_dir.join("anyremote-windows-host.exe");
-            let actual_exe = process_image_win32(client_raw)?;
-            ensure!(
-                actual_exe.eq_ignore_ascii_case(&expected_exe.to_string_lossy()),
-                "UAC request did not come from supervised ExclusiveVirtual host"
-            );
-            let agent_bytes = std::fs::read(run_dir.join("agent.json"))
-                .context("read supervised ExclusiveVirtual agent.json")?;
-            let agent_val: serde_json::Value = serde_json::from_slice(&agent_bytes)?;
-            let sid = agent_val
-                .pointer("/session/session_id")
-                .and_then(serde_json::Value::as_u64)
-                .context("missing session_id in agent.json")? as u32;
-            let usid = agent_val
-                .pointer("/session/user_sid")
-                .and_then(serde_json::Value::as_str)
-                .context("missing user_sid in agent.json")?
-                .to_owned();
-            let mut actual_sid = 0u32;
-            // SAFETY: read-only session query for retained client PID.
-            unsafe { ProcessIdToSessionId(client_pid, &mut actual_sid)? };
-            ensure!(actual_sid == sid, "host session mismatch");
-            (sid, usid)
-        }
-    };
+    let SupervisedHost {
+        pid,
+        created_100ns,
+        session_id,
+        user_sid,
+    } = current_scope;
+    ensure!(
+        client_pid == pid && process_created_100ns(client_raw)? == created_100ns,
+        "UAC request did not come from supervised host"
+    );
 
     ensure!(session_id > 0, "invalid target session 0");
     let session = Session::open(session_id).context("open target WTS session")?;

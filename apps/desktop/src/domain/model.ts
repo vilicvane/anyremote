@@ -114,12 +114,9 @@ export type AuthorizedClientView = z.infer<typeof authorizedClientViewSchema>;
 export const exclusiveReadinessSchema = z.object({
   serviceInstalled: z.boolean(),
   serviceRunning: z.boolean(),
-  iddInstalled: z.boolean(),
-  sessionHostPresent: z.boolean(),
-  providerPresent: z.boolean(),
   credentialConfigured: z.boolean(),
+  rdsServiceAvailable: z.boolean(),
   rdsAllowed: z.boolean(),
-  pwshAvailable: z.boolean(),
   ready: z.boolean(),
 });
 export type ExclusiveReadiness = z.infer<typeof exclusiveReadinessSchema>;

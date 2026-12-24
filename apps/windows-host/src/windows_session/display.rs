@@ -3,11 +3,18 @@ use super::*;
 use anyremote_windows_session::SessionSnapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDisplayBackend {
+    Idd,
+    LoopbackRdp { display_pipe: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayGrant {
     pub(super) run_id: String,
     pub(super) generation: u64,
     pub(crate) session: SessionIdentity,
     pub(super) connect_time_100ns: i64,
+    pub(crate) backend: RemoteDisplayBackend,
 }
 
 #[derive(Clone)]
@@ -276,6 +283,7 @@ mod tests {
                 logon_time_100ns: 8,
             },
             connect_time_100ns: 10,
+            backend: RemoteDisplayBackend::Idd,
         };
         let baseline = SessionSnapshot {
             session_id: 2,

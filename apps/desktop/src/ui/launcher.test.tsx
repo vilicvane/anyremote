@@ -1877,12 +1877,9 @@ describe('online pairing and unified local server panel', () => {
       exclusiveReadiness: {
         serviceInstalled: true,
         serviceRunning: true,
-        iddInstalled: true,
-        sessionHostPresent: true,
-        providerPresent: true,
         credentialConfigured: true,
+        rdsServiceAvailable: true,
         rdsAllowed: true,
-        pwshAvailable: true,
         ready: true,
       },
     };

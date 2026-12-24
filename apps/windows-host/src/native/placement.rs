@@ -97,9 +97,11 @@ impl WorkArea {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        let current = Self::read(HMONITOR(self.monitor as *mut _))
+            .map_err(|_| anyremote_windows_control::Error::StateChanged)?;
         ensure!(
-            Self::read(HMONITOR(self.monitor as *mut _))? == *self,
-            "monitor work area changed before placement"
+            current == *self,
+            anyremote_windows_control::Error::StateChanged
         );
         Ok(())
     }
@@ -517,7 +519,7 @@ pub(crate) fn apply_resize_plan(target: &TrackedWindow, plan: &ResizePlan) -> Re
         let monitor = unsafe { MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST) };
         ensure!(
             monitor.0 as usize == plan.area.monitor,
-            "window left its assigned monitor before placement"
+            anyremote_windows_control::Error::StateChanged
         );
         ensure!(
             plan.matches_before(&target.snapshot()?),

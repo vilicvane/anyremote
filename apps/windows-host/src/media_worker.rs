@@ -230,11 +230,19 @@ impl Worker {
 
     fn initialize_media(&mut self) -> Result<()> {
         if self.device.is_none() {
-            let device = Device::new(if self.software {
-                DevicePolicy::Warp
+            let device = if self.software {
+                Device::new(DevicePolicy::Warp)?
             } else {
-                DevicePolicy::Hardware
-            })?;
+                match Device::new(DevicePolicy::Hardware) {
+                    Ok(device) => device,
+                    Err(hw_err) => {
+                        crate::diagnostic!(
+                            "hardware D3D11 device unavailable ({hw_err}); falling back to WARP"
+                        );
+                        Device::new(DevicePolicy::Warp)?
+                    }
+                }
+            };
             let output = self.output.clone();
             self.encoder = Some(EncoderWorker::new_supervised(
                 device.clone(),

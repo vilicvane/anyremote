@@ -22,10 +22,13 @@ pub struct AgentConfig {
     pub remote_display: Option<RemoteDisplayAssignment>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteDisplayAssignment {
     /// The coordinator allocates its sole remote IDD monitor to this host.
     SingleMonitor,
+    /// Native headless loopback RDP session controlled via `MS-RDPEDISP` over a
+    /// run-scoped service named pipe.
+    LoopbackRdp { display_pipe: String },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -483,6 +483,10 @@
   font-size: 12px;
 }
 
+.server-readiness-item:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 .server-readiness-item span[data-ready='true'] {
   color: var(--launcher-accent);
   font-weight: 600;

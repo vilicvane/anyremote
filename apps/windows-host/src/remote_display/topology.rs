@@ -286,6 +286,12 @@ impl DisplayPool {
         let Some(grant) = authority.remote_display_grant()? else {
             return Ok(None);
         };
+        if matches!(
+            grant.backend,
+            crate::windows_session::RemoteDisplayBackend::LoopbackRdp { .. }
+        ) {
+            return Ok(None);
+        }
         let domain = if let Some(existing) = self.0.upgrade() {
             ensure!(
                 existing.borrow().adapter.grant == grant,

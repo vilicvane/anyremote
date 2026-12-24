@@ -1,0 +1,858 @@
+//! Pure wire encoders and parsers for `[MS-RDPBCGR]`, `[MS-RDPEDYC]`,
+//! `[MS-RDPEGFX]`, and `[MS-RDPEDISP]`.
+
+use serde::{Deserialize, Serialize};
+use std::io;
+
+pub(crate) const PROTOCOL_HYBRID: u32 = 0x0000_0002;
+pub(crate) const ERRINFO_DISCONNECTED_BY_OTHERCONNECTION: u32 = 0x0000_0005;
+pub(crate) const DISPLAY_CONTROL_CHANNEL_NAME: &str = "Microsoft::Windows::RDS::DisplayControl";
+pub(crate) const GRAPHICS_CHANNEL_NAME: &str = "Microsoft::Windows::RDS::Graphics";
+pub(crate) const WEBAUTHN_CHANNEL_NAME: &str = "WebAuthN_Channel";
+
+pub(crate) const DYNVC_MAX_DATA_CHUNK: usize = 1580;
+
+/// One virtual monitor requested via `MS-RDPEDISP` `DISPLAYCONTROL_MONITOR_LAYOUT_PDU`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DisplayMonitorSpec {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) scale_percent: u32,
+    pub(crate) primary: bool,
+}
+
+impl DisplayMonitorSpec {
+    /// Normalize coordinates, even width, bounds, and primary monitor flag per `[MS-RDPEDISP]`.
+    pub(crate) fn normalize_layout(monitors: &[Self]) -> io::Result<Vec<Self>> {
+        if monitors.is_empty() || monitors.len() > 16 {
+            return Err(io::Error::other(format!(
+                "invalid MS-RDPEDISP monitor count: {}",
+                monitors.len()
+            )));
+        }
+
+        let primary_idx = monitors
+            .iter()
+            .position(|m| m.primary)
+            .or_else(|| monitors.iter().position(|m| m.left == 0 && m.top == 0))
+            .unwrap_or(0);
+
+        let origin_x = monitors[primary_idx].left;
+        let origin_y = monitors[primary_idx].top;
+
+        let mut out = Vec::with_capacity(monitors.len());
+        for (idx, m) in monitors.iter().enumerate() {
+            let width = (m.width.clamp(200, 8192)) & !1;
+            let height = m.height.clamp(200, 8192);
+            let scale_percent = m.scale_percent.clamp(100, 500);
+            out.push(Self {
+                left: m.left.saturating_sub(origin_x),
+                top: m.top.saturating_sub(origin_y),
+                width,
+                height,
+                scale_percent,
+                primary: idx == primary_idx,
+            });
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn push_u16_le(v: &mut Vec<u8>, x: u16) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+pub(crate) fn push_u32_le(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+pub(crate) fn push_i32_le(v: &mut Vec<u8>, x: i32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+pub(crate) fn push_u16_be(v: &mut Vec<u8>, x: u16) {
+    v.extend_from_slice(&x.to_be_bytes());
+}
+
+pub(crate) fn read_u16_le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+pub(crate) fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+pub(crate) fn read_u16_be(b: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([b[off], b[off + 1]])
+}
+
+fn push_ber_len(v: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        v.push(len as u8);
+    } else if len <= 0xFF {
+        v.push(0x81);
+        v.push(len as u8);
+    } else {
+        v.push(0x82);
+        push_u16_be(v, len as u16);
+    }
+}
+
+fn push_ber_int(v: &mut Vec<u8>, val: u32) {
+    v.push(0x02);
+    if val <= 0x7F {
+        v.push(1);
+        v.push(val as u8);
+    } else if val <= 0x7FFF {
+        v.push(2);
+        push_u16_be(v, val as u16);
+    } else {
+        v.push(3);
+        v.push(((val >> 16) & 0xFF) as u8);
+        v.push(((val >> 8) & 0xFF) as u8);
+        v.push((val & 0xFF) as u8);
+    }
+}
+
+fn encode_domain_params(
+    max_channels: u32,
+    max_users: u32,
+    max_tokens: u32,
+    max_pdu: u32,
+) -> Vec<u8> {
+    let mut inner = Vec::new();
+    push_ber_int(&mut inner, max_channels);
+    push_ber_int(&mut inner, max_users);
+    push_ber_int(&mut inner, max_tokens);
+    push_ber_int(&mut inner, 1); // numPriorities
+    push_ber_int(&mut inner, 0); // minThroughput
+    push_ber_int(&mut inner, 1); // maxHeight
+    push_ber_int(&mut inner, max_pdu);
+    push_ber_int(&mut inner, 2); // protocolVersion
+    let mut seq = vec![0x30];
+    push_ber_len(&mut seq, inner.len());
+    seq.extend_from_slice(&inner);
+    seq
+}
+
+fn push_per_len(v: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        v.push(len as u8);
+    } else {
+        v.push(0x80 | ((len >> 8) as u8));
+        v.push((len & 0xFF) as u8);
+    }
+}
+
+pub(crate) fn wrap_tpkt(payload: &[u8]) -> Vec<u8> {
+    let total = 4 + payload.len();
+    let mut out = Vec::with_capacity(total);
+    out.push(0x03);
+    out.push(0x00);
+    push_u16_be(&mut out, total as u16);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub(crate) fn wrap_x224_data(payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(3 + payload.len());
+    body.extend_from_slice(&[0x02, 0xF0, 0x80]);
+    body.extend_from_slice(payload);
+    wrap_tpkt(&body)
+}
+
+pub(crate) fn build_x224_connection_request(requested_protocols: u32) -> Vec<u8> {
+    let cookie = b"Cookie: mstshash=anyremote\r\n";
+    let mut neg = Vec::with_capacity(8);
+    neg.push(0x01); // TYPE_RDP_NEG_REQ
+    neg.push(0x00);
+    push_u16_le(&mut neg, 8);
+    push_u32_le(&mut neg, requested_protocols);
+
+    let x224_len = 6 + cookie.len() + neg.len();
+    let mut x224 = Vec::with_capacity(1 + x224_len);
+    x224.push(x224_len as u8);
+    x224.push(0xE0); // CR
+    x224.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+    x224.extend_from_slice(cookie);
+    x224.extend_from_slice(&neg);
+    wrap_tpkt(&x224)
+}
+
+/// Parse an X.224 Connection Confirm body and return the negotiated protocol bitmask.
+pub(crate) fn parse_x224_connection_confirm(cc: &[u8]) -> io::Result<u32> {
+    if cc.len() < 7 || cc[1] != 0xD0 {
+        return Err(io::Error::other(format!(
+            "unexpected X.224 CC response ({} bytes)",
+            cc.len()
+        )));
+    }
+    if cc.len() >= 15 {
+        let neg_type = cc[7];
+        if neg_type == 0x02 {
+            return Ok(read_u32_le(cc, 11));
+        }
+        if neg_type == 0x03 {
+            let code = read_u32_le(cc, 11);
+            return Err(io::Error::other(format!(
+                "RDP 协议协商失败（RDP_NEG_FAILURE=0x{code:08X}）"
+            )));
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) fn build_mcs_connect_initial(
+    width: u16,
+    height: u16,
+    scale_percent: u32,
+    selected_protocol: u32,
+) -> Vec<u8> {
+    // CS_CORE (0xC001)
+    let mut cs_core = Vec::with_capacity(234);
+    push_u16_le(&mut cs_core, 0xC001);
+    push_u16_le(&mut cs_core, 0); // patched below
+    push_u32_le(&mut cs_core, 0x0008_0004); // RDP 5.0-8.1+
+    push_u16_le(&mut cs_core, width & !1);
+    push_u16_le(&mut cs_core, height);
+    push_u16_le(&mut cs_core, 0xCA01); // colorDepth
+    push_u16_le(&mut cs_core, 0xAA03); // SASSequence
+    push_u32_le(&mut cs_core, 0x0000_0409); // keyboardLayout
+    push_u32_le(&mut cs_core, 26100); // clientBuild
+
+    let mut name_buf = [0u8; 32];
+    for (i, u) in "ANYREMOTE-LOOP".encode_utf16().take(15).enumerate() {
+        let b = u.to_le_bytes();
+        name_buf[i * 2] = b[0];
+        name_buf[i * 2 + 1] = b[1];
+    }
+    cs_core.extend_from_slice(&name_buf);
+    push_u32_le(&mut cs_core, 4); // keyboardType
+    push_u32_le(&mut cs_core, 0); // keyboardSubType
+    push_u32_le(&mut cs_core, 12); // keyboardFunctionKey
+    cs_core.extend_from_slice(&[0u8; 64]); // imeFileName
+    push_u16_le(&mut cs_core, 0xCA01); // postBeta2ColorDepth
+    push_u16_le(&mut cs_core, 1); // clientProductId
+    push_u32_le(&mut cs_core, 0); // serialNumber
+    push_u16_le(&mut cs_core, 24); // highColorDepth
+    push_u16_le(&mut cs_core, 0x000F); // supportedColorDepths
+    // ERRINFO(0x1) | WANT_32BPP(0x2) | STATUSINFO(0x4) | VALID_CONN_TYPE(0x20)
+    // | MONITOR_LAYOUT(0x40) | DYNVC_GFX(0x100) | HEARTBEAT(0x400)
+    push_u16_le(&mut cs_core, 0x0567);
+    cs_core.extend_from_slice(&[0u8; 64]); // clientDigProductId
+    cs_core.push(0x06); // CONNECTION_TYPE_LAN
+    cs_core.push(0x00); // pad1octet
+    push_u32_le(&mut cs_core, selected_protocol);
+    push_u32_le(&mut cs_core, 0); // desktopPhysicalWidth
+    push_u32_le(&mut cs_core, 0); // desktopPhysicalHeight
+    push_u16_le(&mut cs_core, 0); // desktopOrientation
+    push_u32_le(&mut cs_core, scale_percent.clamp(100, 500)); // desktopScaleFactor
+    push_u32_le(&mut cs_core, 100); // deviceScaleFactor
+    let core_len = cs_core.len() as u16;
+    cs_core[2..4].copy_from_slice(&core_len.to_le_bytes());
+
+    // CS_SECURITY (0xC002)
+    let mut cs_sec = Vec::with_capacity(12);
+    push_u16_le(&mut cs_sec, 0xC002);
+    push_u16_le(&mut cs_sec, 12);
+    push_u32_le(&mut cs_sec, 0);
+    push_u32_le(&mut cs_sec, 0);
+
+    // CS_CLUSTER (0xC004)
+    let mut cs_cluster = Vec::with_capacity(12);
+    push_u16_le(&mut cs_cluster, 0xC004);
+    push_u16_le(&mut cs_cluster, 12);
+    push_u32_le(&mut cs_cluster, 0x0000_0001); // REDIRECTION_SUPPORTED
+    push_u32_le(&mut cs_cluster, 0);
+
+    // CS_NET (0xC003) - single static virtual channel: "drdynvc"
+    let mut cs_net = Vec::with_capacity(20);
+    push_u16_le(&mut cs_net, 0xC003);
+    push_u16_le(&mut cs_net, 20);
+    push_u32_le(&mut cs_net, 1);
+    cs_net.extend_from_slice(b"drdynvc\0");
+    push_u32_le(&mut cs_net, 0x8000_0000); // CHANNEL_OPTION_INITIALIZED
+
+    let mut gcc_blocks = Vec::new();
+    gcc_blocks.extend_from_slice(&cs_core);
+    gcc_blocks.extend_from_slice(&cs_sec);
+    gcc_blocks.extend_from_slice(&cs_cluster);
+    gcc_blocks.extend_from_slice(&cs_net);
+
+    let mut gcc_body = Vec::new();
+    gcc_body.extend_from_slice(&[
+        0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xC0, 0x00, 0x44, 0x75, 0x63, 0x61,
+    ]);
+    push_per_len(&mut gcc_body, gcc_blocks.len());
+    gcc_body.extend_from_slice(&gcc_blocks);
+
+    let mut t124 = vec![0x00, 0x05, 0x00, 0x14, 0x7C, 0x00, 0x01];
+    push_per_len(&mut t124, gcc_body.len());
+    t124.extend_from_slice(&gcc_body);
+
+    let mut mcs_inner = Vec::new();
+    mcs_inner.extend_from_slice(&[0x04, 0x01, 0x01]);
+    mcs_inner.extend_from_slice(&[0x04, 0x01, 0x01]);
+    mcs_inner.extend_from_slice(&[0x01, 0x01, 0xFF]);
+    mcs_inner.extend_from_slice(&encode_domain_params(34, 2, 0, 65535));
+    mcs_inner.extend_from_slice(&encode_domain_params(1, 1, 1, 1056));
+    mcs_inner.extend_from_slice(&encode_domain_params(65535, 64535, 65535, 65535));
+    mcs_inner.push(0x04); // OCTET STRING userData
+    push_ber_len(&mut mcs_inner, t124.len());
+    mcs_inner.extend_from_slice(&t124);
+
+    let mut mcs = vec![0x7F, 0x65]; // APPLICATION 101
+    push_ber_len(&mut mcs, mcs_inner.len());
+    mcs.extend_from_slice(&mcs_inner);
+    wrap_x224_data(&mcs)
+}
+
+pub(crate) fn parse_sc_net(mcs_resp: &[u8]) -> io::Result<(u16, Option<u16>)> {
+    let marker = b"McDn";
+    let pos = mcs_resp
+        .windows(4)
+        .position(|w| w == marker)
+        .ok_or_else(|| io::Error::other("McDn marker not found in MCS Connect-Response"))?;
+    let mut off = pos + 4;
+    if off >= mcs_resp.len() {
+        return Err(io::Error::other("truncated McDn block"));
+    }
+    if mcs_resp[off] & 0x80 != 0 {
+        off += 2;
+    } else {
+        off += 1;
+    }
+
+    let mut global_chan = 1003u16;
+    let mut drdynvc_chan = None;
+    while off + 4 <= mcs_resp.len() {
+        let btype = read_u16_le(mcs_resp, off);
+        let blen = read_u16_le(mcs_resp, off + 2) as usize;
+        if blen < 4 || off + blen > mcs_resp.len() {
+            break;
+        }
+        if btype == 0x0C03 && blen >= 8 {
+            global_chan = read_u16_le(mcs_resp, off + 4);
+            let count = read_u16_le(mcs_resp, off + 6) as usize;
+            if count >= 1 && off + 8 + 2 <= mcs_resp.len() {
+                drdynvc_chan = Some(read_u16_le(mcs_resp, off + 8));
+            }
+        }
+        off += blen;
+    }
+    Ok((global_chan, drdynvc_chan))
+}
+
+pub(crate) fn encode_mcs_send_data(user_id: u16, channel_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut mcs = Vec::with_capacity(8 + payload.len());
+    mcs.push(0x64); // SendDataRequest
+    push_u16_be(&mut mcs, user_id - 1001);
+    push_u16_be(&mut mcs, channel_id);
+    mcs.push(0x70); // priority=1, begin|end
+    push_per_len(&mut mcs, payload.len());
+    mcs.extend_from_slice(payload);
+    wrap_x224_data(&mcs)
+}
+
+/// Build an NLA `TS_INFO_PACKET` with `INFO_AUTOLOGON` and empty credential
+/// strings (authentication and delegation already completed inside CredSSP).
+pub(crate) fn build_client_info_pdu() -> Vec<u8> {
+    let mut addr_b = Vec::with_capacity(18);
+    for u in "127.0.0.1".encode_utf16() {
+        addr_b.extend_from_slice(&u.to_le_bytes());
+    }
+
+    let mut pkt = Vec::with_capacity(280);
+    // Basic security header (SEC_INFO_PKT = 0x0040)
+    push_u16_le(&mut pkt, 0x0040);
+    push_u16_le(&mut pkt, 0x0000);
+
+    // TS_INFO_PACKET
+    push_u32_le(&mut pkt, 0); // CodePage
+    // INFO_MOUSE(0x1) | INFO_DISABLECTRLALTDEL(0x2) | INFO_AUTOLOGON(0x8) | INFO_UNICODE(0x10)
+    // | INFO_MAXIMIZESHELL(0x20) | INFO_LOGONNOTIFY(0x40) | INFO_ENABLEWINDOWSKEY(0x100)
+    // | INFO_LOGONERRORS(0x10000) | INFO_NOAUDIOPLAYBACK(0x80000)
+    push_u32_le(&mut pkt, 0x0009_017B);
+    push_u16_le(&mut pkt, 0); // cbDomain (delegated via CredSSP)
+    push_u16_le(&mut pkt, 0); // cbUserName (delegated via CredSSP)
+    push_u16_le(&mut pkt, 0); // cbPassword (delegated via CredSSP)
+    push_u16_le(&mut pkt, 0); // cbAlternateShell
+    push_u16_le(&mut pkt, 0); // cbWorkingDir
+
+    pkt.extend_from_slice(&[0, 0]); // domain NUL
+    pkt.extend_from_slice(&[0, 0]); // user NUL
+    pkt.extend_from_slice(&[0, 0]); // password NUL
+    pkt.extend_from_slice(&[0, 0]); // shell NUL
+    pkt.extend_from_slice(&[0, 0]); // workdir NUL
+
+    // TS_EXTENDED_INFO_PACKET
+    push_u16_le(&mut pkt, 0x0002); // AF_INET
+    push_u16_le(&mut pkt, (addr_b.len() + 2) as u16);
+    pkt.extend_from_slice(&addr_b);
+    pkt.extend_from_slice(&[0, 0]);
+    push_u16_le(&mut pkt, 2); // cbClientDir (NUL only)
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&[0u8; 172]); // clientTimeZone
+    push_u32_le(&mut pkt, 0); // clientSessionId
+    push_u32_le(&mut pkt, 0x0000_0080); // PERF_ENABLE_FONT_SMOOTHING
+    pkt
+}
+
+fn push_cap(caps: &mut Vec<u8>, cap_type: u16, body: &[u8]) {
+    push_u16_le(caps, cap_type);
+    push_u16_le(caps, (4 + body.len()) as u16);
+    caps.extend_from_slice(body);
+}
+
+pub(crate) fn build_confirm_active_pdu(
+    user_id: u16,
+    share_id: u32,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    let mut caps = Vec::new();
+    let mut cap_count = 0u16;
+
+    // 1. CAPSTYPE_GENERAL (1)
+    {
+        let mut b = Vec::new();
+        push_u16_le(&mut b, 1); // OSMAJOR_WINDOWS
+        push_u16_le(&mut b, 3); // OSMINOR_WINDOWS_NT
+        push_u16_le(&mut b, 0x0200);
+        push_u16_le(&mut b, 0);
+        push_u16_le(&mut b, 0);
+        // FASTPATH_OUTPUT(0x1) | LONG_CRED(0x4) | AUTORECONNECT(0x8) | NO_BITMAP_COMP_HDR(0x400)
+        push_u16_le(&mut b, 0x040D);
+        push_u16_le(&mut b, 0);
+        push_u16_le(&mut b, 0);
+        push_u16_le(&mut b, 0);
+        b.push(1); // refreshRectSupport
+        b.push(1); // suppressOutputSupport
+        push_cap(&mut caps, 1, &b);
+        cap_count += 1;
+    }
+
+    // 2. CAPSTYPE_BITMAP (2)
+    {
+        let mut b = Vec::new();
+        push_u16_le(&mut b, 32);
+        push_u16_le(&mut b, 1);
+        push_u16_le(&mut b, 1);
+        push_u16_le(&mut b, 1);
+        push_u16_le(&mut b, width & !1);
+        push_u16_le(&mut b, height);
+        push_u16_le(&mut b, 0);
+        push_u16_le(&mut b, 1); // desktopResizeFlag
+        push_u16_le(&mut b, 1); // bitmapCompressionFlag
+        b.push(0);
+        b.push(0x0E);
+        push_u16_le(&mut b, 1); // multipleRectangleSupport
+        push_u16_le(&mut b, 0);
+        push_cap(&mut caps, 2, &b);
+        cap_count += 1;
+    }
+
+    // 3. CAPSTYPE_ORDER (3)
+    {
+        let mut b = vec![0u8; 84];
+        b[20..22].copy_from_slice(&1u16.to_le_bytes());
+        b[22..24].copy_from_slice(&20u16.to_le_bytes());
+        b[26..28].copy_from_slice(&1u16.to_le_bytes());
+        b[30..32].copy_from_slice(&0x000Au16.to_le_bytes());
+        b[68..72].copy_from_slice(&230_400u32.to_le_bytes());
+        push_cap(&mut caps, 3, &b);
+        cap_count += 1;
+    }
+
+    // 4. CAPSTYPE_BITMAPCACHE (4)
+    push_cap(&mut caps, 4, &[0u8; 36]);
+    cap_count += 1;
+
+    // 5. CAPSTYPE_CONTROL (5)
+    {
+        let mut b = Vec::new();
+        push_u16_le(&mut b, 0);
+        push_u16_le(&mut b, 0);
+        push_u16_le(&mut b, 2);
+        push_u16_le(&mut b, 2);
+        push_cap(&mut caps, 5, &b);
+        cap_count += 1;
+    }
+
+    // 6. CAPSTYPE_ACTIVATION (7)
+    push_cap(&mut caps, 7, &[0u8; 8]);
+    cap_count += 1;
+
+    // 7. CAPSTYPE_POINTER (8)
+    {
+        let mut b = Vec::new();
+        push_u16_le(&mut b, 1);
+        push_u16_le(&mut b, 20);
+        push_u16_le(&mut b, 20);
+        push_cap(&mut caps, 8, &b);
+        cap_count += 1;
+    }
+
+    // 8. CAPSTYPE_SHARE (9)
+    push_cap(&mut caps, 9, &[0u8; 4]);
+    cap_count += 1;
+
+    // 9. CAPSTYPE_COLORCACHE (10)
+    {
+        let mut b = Vec::new();
+        push_u16_le(&mut b, 6);
+        push_u16_le(&mut b, 0);
+        push_cap(&mut caps, 10, &b);
+        cap_count += 1;
+    }
+
+    // 10. CAPSTYPE_SOUND (12)
+    push_cap(&mut caps, 12, &[0u8; 4]);
+    cap_count += 1;
+
+    // 11. CAPSTYPE_INPUT (13)
+    {
+        let mut b = vec![0u8; 84];
+        b[0..2].copy_from_slice(&0x0035u16.to_le_bytes());
+        b[4..8].copy_from_slice(&0x0000_0409u32.to_le_bytes());
+        b[8..12].copy_from_slice(&4u32.to_le_bytes());
+        b[16..20].copy_from_slice(&12u32.to_le_bytes());
+        push_cap(&mut caps, 13, &b);
+        cap_count += 1;
+    }
+
+    // 12. CAPSTYPE_FONT (14)
+    {
+        let mut b = Vec::new();
+        push_u16_le(&mut b, 1);
+        push_u16_le(&mut b, 0);
+        push_cap(&mut caps, 14, &b);
+        cap_count += 1;
+    }
+
+    // 13. CAPSTYPE_VIRTUALCHANNEL (20)
+    {
+        let mut b = Vec::new();
+        push_u32_le(&mut b, 0);
+        push_u32_le(&mut b, 1600);
+        push_cap(&mut caps, 20, &b);
+        cap_count += 1;
+    }
+
+    // 14. CAPSTYPE_MULTIFRAGMENTUPDATE (26)
+    {
+        let mut b = Vec::new();
+        push_u32_le(&mut b, 38_055);
+        push_cap(&mut caps, 26, &b);
+        cap_count += 1;
+    }
+
+    // 15. CAPSTYPE_SURFACE_COMMANDS (28)
+    push_cap(&mut caps, 28, &[0u8; 8]);
+    cap_count += 1;
+
+    // 16. CAPSTYPE_BITMAP_CODECS (29)
+    push_cap(&mut caps, 29, &[0u8]);
+    cap_count += 1;
+
+    let source_desc = b"MSTSC\0";
+    let combined_len = (4 + caps.len()) as u16;
+
+    let mut pdu = Vec::new();
+    push_u16_le(&mut pdu, 0); // patched below
+    push_u16_le(&mut pdu, 0x0013); // PDUTYPE_CONFIRMACTIVEPDU | v1
+    push_u16_le(&mut pdu, user_id);
+    push_u32_le(&mut pdu, share_id);
+    push_u16_le(&mut pdu, 0x03EA); // originatorId
+    push_u16_le(&mut pdu, source_desc.len() as u16);
+    push_u16_le(&mut pdu, combined_len);
+    pdu.extend_from_slice(source_desc);
+    push_u16_le(&mut pdu, cap_count);
+    push_u16_le(&mut pdu, 0);
+    pdu.extend_from_slice(&caps);
+
+    let total = pdu.len() as u16;
+    pdu[0..2].copy_from_slice(&total.to_le_bytes());
+    pdu
+}
+
+fn build_share_data_pdu(user_id: u16, share_id: u32, pdu_type2: u8, body: &[u8]) -> Vec<u8> {
+    let total = 6 + 12 + body.len();
+    let mut pdu = Vec::with_capacity(total);
+    push_u16_le(&mut pdu, total as u16);
+    push_u16_le(&mut pdu, 0x0017); // PDUTYPE_DATAPDU | v1
+    push_u16_le(&mut pdu, user_id);
+    push_u32_le(&mut pdu, share_id);
+    pdu.push(0); // pad1
+    pdu.push(1); // STREAM_LOW
+    push_u16_le(&mut pdu, (4 + body.len()) as u16);
+    pdu.push(pdu_type2);
+    pdu.push(0);
+    push_u16_le(&mut pdu, 0);
+    pdu.extend_from_slice(body);
+    pdu
+}
+
+pub(crate) fn build_sync_pdu(user_id: u16, share_id: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_u16_le(&mut b, 1); // SYNCMSGTYPE_SYNC
+    push_u16_le(&mut b, user_id);
+    build_share_data_pdu(user_id, share_id, 31, &b)
+}
+
+pub(crate) fn build_control_pdu(user_id: u16, share_id: u32, action: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_u16_le(&mut b, action);
+    push_u16_le(&mut b, 0);
+    push_u32_le(&mut b, 0);
+    build_share_data_pdu(user_id, share_id, 20, &b)
+}
+
+pub(crate) fn build_font_list_pdu(user_id: u16, share_id: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_u16_le(&mut b, 0);
+    push_u16_le(&mut b, 0);
+    push_u16_le(&mut b, 0x0003); // FONTLIST_FIRST | FONTLIST_LAST
+    push_u16_le(&mut b, 0x0032);
+    build_share_data_pdu(user_id, share_id, 39, &b)
+}
+
+pub(crate) fn wrap_static_vc(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    push_u32_le(&mut out, payload.len() as u32);
+    push_u32_le(&mut out, 0x0000_0003); // CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST
+    out.extend_from_slice(payload);
+    out
+}
+
+fn encode_dvc_id(out: &mut Vec<u8>, id: u32) -> u8 {
+    if id <= 0xFF {
+        out.push(id as u8);
+        0
+    } else if id <= 0xFFFF {
+        push_u16_le(out, id as u16);
+        1
+    } else {
+        push_u32_le(out, id);
+        2
+    }
+}
+
+fn encode_dvc_len(out: &mut Vec<u8>, len: usize) -> u8 {
+    if len <= 0xFF {
+        out.push(len as u8);
+        0
+    } else if len <= 0xFFFF {
+        push_u16_le(out, len as u16);
+        1
+    } else {
+        push_u32_le(out, len as u32);
+        2
+    }
+}
+
+/// Encode one or more static-channel `drdynvc` DATA/DATA_FIRST packets for `payload`.
+pub(crate) fn build_dvc_data_packets(dvc_channel_id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut id_bytes = Vec::new();
+    let cb_id = encode_dvc_id(&mut id_bytes, dvc_channel_id);
+
+    if payload.len() <= DYNVC_MAX_DATA_CHUNK {
+        let mut dvc = Vec::with_capacity(1 + id_bytes.len() + payload.len());
+        dvc.push((0x03 << 4) | cb_id); // DYNVC_DATA
+        dvc.extend_from_slice(&id_bytes);
+        dvc.extend_from_slice(payload);
+        return vec![wrap_static_vc(&dvc)];
+    }
+
+    let mut packets = Vec::new();
+    for (idx, chunk) in payload.chunks(DYNVC_MAX_DATA_CHUNK).enumerate() {
+        let mut dvc = Vec::with_capacity(6 + id_bytes.len() + chunk.len());
+        if idx == 0 {
+            let mut len_bytes = Vec::new();
+            let sp = encode_dvc_len(&mut len_bytes, payload.len());
+            dvc.push((0x02 << 4) | (sp << 2) | cb_id); // DYNVC_DATA_FIRST
+            dvc.extend_from_slice(&id_bytes);
+            dvc.extend_from_slice(&len_bytes);
+        } else {
+            dvc.push((0x03 << 4) | cb_id); // DYNVC_DATA
+            dvc.extend_from_slice(&id_bytes);
+        }
+        dvc.extend_from_slice(chunk);
+        packets.push(wrap_static_vc(&dvc));
+    }
+    packets
+}
+
+pub(crate) fn build_dvc_close(dvc_channel_id: u32) -> Vec<u8> {
+    let mut id_bytes = Vec::new();
+    let cb_id = encode_dvc_id(&mut id_bytes, dvc_channel_id);
+    let mut dvc = Vec::with_capacity(1 + id_bytes.len());
+    dvc.push((0x04 << 4) | cb_id); // DYNVC_CLOSE
+    dvc.extend_from_slice(&id_bytes);
+    wrap_static_vc(&dvc)
+}
+
+/// Build `RDPGFX_CAPS_ADVERTISE_PDU` for `Microsoft::Windows::RDS::Graphics`.
+///
+/// Advertising `VERSION10` + `VERSION8` with `SMALL_CACHE | AVC_DISABLED` and
+/// then withholding `RDPGFX_FRAME_ACKNOWLEDGE_PDU` activates Windows 11's
+/// modern WDDM RDPGFX pipeline while backpressuring server encoding to `0 B/s`.
+pub(crate) fn build_rdpgfx_caps_advertise(dvc_channel_id: u32) -> Vec<u8> {
+    let mut pdu = Vec::with_capacity(34);
+    let total_len: u32 = 8 + 2 + 12 * 2;
+    push_u16_le(&mut pdu, 0x0012); // RDPGFX_CMDID_CAPSADVERTISE
+    push_u16_le(&mut pdu, 0);
+    push_u32_le(&mut pdu, total_len);
+    push_u16_le(&mut pdu, 2); // capsSetCount
+
+    // RDPGFX_CAPSET_VERSION10 (0x000A0002), capsDataLength = 4, SMALL_CACHE(0x2) | AVC_DISABLED(0x20)
+    push_u32_le(&mut pdu, 0x000A_0002);
+    push_u32_le(&mut pdu, 4);
+    push_u32_le(&mut pdu, 0x0000_0022);
+
+    // RDPGFX_CAPSET_VERSION8 (0x00080004), capsDataLength = 4, SMALL_CACHE(0x2)
+    push_u32_le(&mut pdu, 0x0008_0004);
+    push_u32_le(&mut pdu, 4);
+    push_u32_le(&mut pdu, 0x0000_0002);
+
+    build_dvc_data_packets(dvc_channel_id, &pdu)
+        .into_iter()
+        .next()
+        .expect("single caps packet")
+}
+
+/// Build `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` packets wrapped in `drdynvc`.
+pub(crate) fn build_display_layout_dvc(
+    dvc_channel_id: u32,
+    monitors: &[DisplayMonitorSpec],
+) -> io::Result<Vec<Vec<u8>>> {
+    let normalized = DisplayMonitorSpec::normalize_layout(monitors)?;
+    let mut disp = Vec::with_capacity(16 + 40 * normalized.len());
+    let total_len = 8 + 8 + 40 * normalized.len();
+    push_u32_le(&mut disp, 2); // DISPLAYCONTROL_PDU_TYPE_MONITORLAYOUT
+    push_u32_le(&mut disp, total_len as u32);
+    push_u32_le(&mut disp, 40); // MonitorLayoutSize
+    push_u32_le(&mut disp, normalized.len() as u32);
+
+    for m in &normalized {
+        push_u32_le(&mut disp, if m.primary { 1 } else { 0 });
+        push_i32_le(&mut disp, m.left);
+        push_i32_le(&mut disp, m.top);
+        push_u32_le(&mut disp, m.width);
+        push_u32_le(&mut disp, m.height);
+        push_u32_le(&mut disp, 0); // PhysicalWidth
+        push_u32_le(&mut disp, 0); // PhysicalHeight
+        push_u32_le(&mut disp, 0); // Orientation (landscape)
+        push_u32_le(&mut disp, m.scale_percent);
+        push_u32_le(&mut disp, 100); // DeviceScaleFactor (100/140/180)
+    }
+
+    Ok(build_dvc_data_packets(dvc_channel_id, &disp))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ServerFrame {
+    Tpkt(Vec<u8>),
+    FastPath(usize),
+}
+
+/// Incrementally parse one TPKT or FastPath frame from the front of `buf`.
+/// Returns `Ok(None)` if `buf` does not yet hold a complete frame.
+pub(crate) fn try_parse_server_frame(buf: &[u8]) -> io::Result<Option<(ServerFrame, usize)>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let b0 = buf[0];
+    if b0 == 0x03 {
+        if buf.len() < 4 {
+            return Ok(None);
+        }
+        let total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        if total < 4 {
+            return Err(io::Error::other(format!("invalid TPKT length {total}")));
+        }
+        if buf.len() < total {
+            return Ok(None);
+        }
+        Ok(Some((ServerFrame::Tpkt(buf[4..total].to_vec()), total)))
+    } else if (b0 & 0x03) == 0x00 {
+        if buf.len() < 2 {
+            return Ok(None);
+        }
+        let (total, hdr_len) = if buf[1] & 0x80 != 0 {
+            if buf.len() < 3 {
+                return Ok(None);
+            }
+            (
+                (((buf[1] & 0x7F) as usize) << 8) | (buf[2] as usize),
+                3usize,
+            )
+        } else {
+            (buf[1] as usize, 2usize)
+        };
+        if total < hdr_len {
+            return Err(io::Error::other(format!("invalid FastPath length {total}")));
+        }
+        if buf.len() < total {
+            return Ok(None);
+        }
+        Ok(Some((ServerFrame::FastPath(total), total)))
+    } else {
+        Err(io::Error::other(format!(
+            "unexpected RDP frame lead byte 0x{b0:02X}"
+        )))
+    }
+}
+
+pub(crate) fn parse_mcs_indication(tpkt_body: &[u8]) -> Option<(u16, &[u8])> {
+    if tpkt_body.len() < 11 || tpkt_body[0] != 0x02 || tpkt_body[1] != 0xF0 {
+        return None;
+    }
+    let mcs = &tpkt_body[3..];
+    if mcs[0] != 0x68 {
+        return None;
+    }
+    let channel_id = read_u16_be(mcs, 3);
+    let mut off = 6;
+    if off >= mcs.len() {
+        return None;
+    }
+    let plen = if mcs[off] & 0x80 != 0 {
+        if off + 1 >= mcs.len() {
+            return None;
+        }
+        let n = (((mcs[off] & 0x7F) as usize) << 8) | (mcs[off + 1] as usize);
+        off += 2;
+        n
+    } else {
+        let n = mcs[off] as usize;
+        off += 1;
+        n
+    };
+    let end = (off + plen).min(mcs.len());
+    Some((channel_id, &mcs[off..end]))
+}
+
+/// Decode a `drdynvc` channel ID starting at `dvc[1..]` per `cb_id = dvc[0] & 0x03`.
+pub(crate) fn parse_dvc_id(dvc: &[u8]) -> Option<(usize, u32)> {
+    let cb_id = dvc.first()? & 0x03;
+    match cb_id {
+        0 if dvc.len() >= 2 => Some((1, u32::from(dvc[1]))),
+        1 if dvc.len() >= 3 => Some((2, u32::from(read_u16_le(dvc, 1)))),
+        2 if dvc.len() >= 5 => Some((4, read_u32_le(dvc, 1))),
+        _ => None,
+    }
+}
+
+/// Decode the total-length prefix of a `DYNVC_DATA_FIRST` header (`cmd == 0x02`).
+pub(crate) fn parse_dvc_first_len(hdr: u8, bytes: &[u8]) -> Option<(usize, usize)> {
+    let sp = (hdr >> 2) & 0x03;
+    match sp {
+        0 if !bytes.is_empty() => Some((1, bytes[0] as usize)),
+        1 if bytes.len() >= 2 => Some((2, read_u16_le(bytes, 0) as usize)),
+        2 if bytes.len() >= 4 => Some((4, read_u32_le(bytes, 0) as usize)),
+        _ => None,
+    }
+}

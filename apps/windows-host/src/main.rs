@@ -48,6 +48,8 @@ mod local_executable;
 #[cfg(windows)]
 mod logging;
 #[cfg(windows)]
+mod loopback_rdp;
+#[cfg(windows)]
 mod microphone;
 #[cfg(windows)]
 pub(crate) use logging::diagnostic;
@@ -79,6 +81,8 @@ mod runtime;
 mod server_state;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod service_exclusive;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
@@ -243,10 +247,8 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
             config_root: service::default_service_root(),
             owner_sid: String::new(),
             source_bin_dir: None,
-            repo_root: None,
             seed_state_dir: None,
             dpapi_credential_file: None,
-            pwsh_path: None,
             enable_rds: false,
         };
         let mut error_file: Option<PathBuf> = None;
@@ -264,11 +266,6 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                         args.next().context("--source-bin-dir needs a directory")?,
                     ));
                 }
-                "--repo-root" => {
-                    opts.repo_root = Some(PathBuf::from(
-                        args.next().context("--repo-root needs a directory")?,
-                    ));
-                }
                 "--seed-state-dir" => {
                     opts.seed_state_dir = Some(PathBuf::from(
                         args.next().context("--seed-state-dir needs a directory")?,
@@ -278,11 +275,6 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                     opts.dpapi_credential_file = Some(PathBuf::from(
                         args.next()
                             .context("--dpapi-credential-file needs a file path")?,
-                    ));
-                }
-                "--pwsh-path" => {
-                    opts.pwsh_path = Some(PathBuf::from(
-                        args.next().context("--pwsh-path needs pwsh.exe path")?,
                     ));
                 }
                 "--error-file" => {

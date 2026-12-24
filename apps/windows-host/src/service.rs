@@ -4,17 +4,21 @@
 //! - `DirectDesktop`: launches `anyremote-windows-host.exe` into the configured
 //!   owner's active interactive console session without disconnecting physical
 //!   displays or requiring a Windows logon password.
-//! - `ExclusiveVirtual`: coordinates `anyremote-windows-session-host` + IDD
-//!   twin displays, rotates protected per-run directories automatically, and
-//!   transitions cleanly to `PausedLocalTakeover` when the physical console is
-//!   reclaimed locally until re-armed from the UI/tray (or auto-rearmed).
+//! - `ExclusiveVirtual`: establishes a Session 0 native loopback RDP session
+//!   (`CredSSP` + `MS-RDPEGFX` Stall + `MS-RDPEDISP`) for the owner's user
+//!   session, launches `anyremote-windows-host.exe` inside it, and transitions
+//!   cleanly to `PausedLocalTakeover` when the physical console is reclaimed
+//!   locally until re-armed from the UI/tray (or auto-rearmed).
 
-use crate::server_state::{
-    DEFAULT_SERVICE_ROOT, DISCONNECT_CLIENTS_SIGNAL, DirectoryWatch, SERVER_CONFIG_FILE,
-    SERVICE_COMMAND_FILE, SERVICE_STATUS_FILE, STOP_HOST_SIGNAL, ServerConfig, ServerMode,
-    ServiceAction, ServiceCommand, ServicePhase, ServiceStatus, write_json_atomic,
+use crate::{
+    server_state::{
+        DEFAULT_SERVICE_ROOT, DISCONNECT_CLIENTS_SIGNAL, DirectoryWatch, SERVER_CONFIG_FILE,
+        SERVICE_COMMAND_FILE, SERVICE_STATUS_FILE, STOP_HOST_SIGNAL, ServerConfig, ServerMode,
+        ServiceAction, ServiceCommand, ServicePhase, ServiceStatus, write_json_atomic,
+    },
+    service_exclusive::{ExclusiveEnd, ExclusiveRun},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use anyremote_session::{Identity, pairing::unix_now_ms};
 use anyremote_windows_session::{LaunchOptions, Process, Session, TokenPolicy};
 use std::{
@@ -27,10 +31,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, FILETIME, HANDLE, HLOCAL, LUID, LocalFree,
-            WAIT_TIMEOUT,
-        },
+        Foundation::{CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, HANDLE, HLOCAL, LUID, LocalFree},
         Security::{
             AdjustTokenPrivileges, Authorization::*, DACL_SECURITY_INFORMATION,
             LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -45,9 +46,8 @@ use windows::{
             },
             Services::*,
             Threading::{
-                CreateEventW, GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
-                OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+                CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
+                WaitForMultipleObjects,
             },
         },
     },
@@ -63,7 +63,7 @@ fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     buf
 }
 
-fn apply_sddl(path: &Path, sddl: &str) -> Result<()> {
+pub(crate) fn apply_sddl(path: &Path, sddl: &str) -> Result<()> {
     enable_security_privileges();
     let sddl_w = wide(sddl);
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -156,12 +156,12 @@ fn enable_security_privileges() {
     let _ = unsafe { CloseHandle(token) };
 }
 
-fn create_protected_dir(path: &Path, sddl: &str) -> Result<()> {
+pub(crate) fn create_protected_dir(path: &Path, sddl: &str) -> Result<()> {
     fs::create_dir_all(path)?;
     apply_sddl(path, sddl)
 }
 
-fn write_protected_file(path: &Path, bytes: &[u8], sddl: &str) -> Result<()> {
+pub(crate) fn write_protected_file(path: &Path, bytes: &[u8], sddl: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -173,10 +173,8 @@ pub struct SetupOptions {
     pub config_root: PathBuf,
     pub owner_sid: String,
     pub source_bin_dir: Option<PathBuf>,
-    pub repo_root: Option<PathBuf>,
     pub seed_state_dir: Option<PathBuf>,
     pub dpapi_credential_file: Option<PathBuf>,
-    pub pwsh_path: Option<PathBuf>,
     pub enable_rds: bool,
 }
 
@@ -241,7 +239,6 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
     let root = &opts.config_root;
     let protected_dir = root.join("protected");
     let bin_dir = protected_dir.join("bin");
-    let scripts_dir = protected_dir.join("scripts");
     let runs_dir = protected_dir.join("runs");
     let state_dir = root.join("state");
 
@@ -269,8 +266,7 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
     }
     create_protected_dir(&protected_dir, &readonly_user_sddl)?;
     create_protected_dir(&bin_dir, &readonly_user_sddl)?;
-    create_protected_dir(&scripts_dir, &readonly_user_sddl)?;
-    create_protected_dir(&runs_dir, "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+    create_protected_dir(&runs_dir, &readonly_user_sddl)?;
     create_protected_dir(&state_dir, &state_sddl)?;
 
     let current_exe = std::env::current_exe()?;
@@ -288,8 +284,6 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
     }
 
     for optional_bin in [
-        "anyremote-windows-session-host.exe",
-        "anyremote_windows_session_provider.dll",
         "anyremote-windows-input-broker.exe",
         "anyremote_windows_text_tip.dll",
         "anyremote-windows-text-service.exe",
@@ -304,7 +298,7 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         }
     }
 
-    // ExclusiveVirtual validates that the registered TIP DLL (e.g.
+    // Ensure the registered TIP DLL (e.g.
     // `C:\ProgramData\AnyRemote\text-service\anyremote_windows_text_tip.dll`)
     // has a protected DACL owned by SYSTEM/Administrators while preserving
     // read/execute for standard users and AppContainers (UWP apps).
@@ -324,28 +318,6 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
             let _ = apply_sddl(tip_dir, TIP_DIR_SDDL);
         }
         let _ = apply_sddl(&tip, TIP_FILE_SDDL);
-    }
-
-    if let Some(repo) = &opts.repo_root {
-        let src_scripts = repo.join("scripts");
-        for script in [
-            "Start-WindowsSession.ps1",
-            "Invoke-WindowsSession.ps1",
-            "WindowsSessionRunner.ps1",
-            "WindowsSessionInstallation.ps1",
-            "Install-WindowsSessionProvider.ps1",
-            "Uninstall-WindowsSessionProvider.ps1",
-            "Install-WindowsRemoteDisplay.ps1",
-            "Install-WindowsInputBroker.ps1",
-        ] {
-            let src = src_scripts.join(script);
-            if src.is_file()
-                && let Ok(bytes) = fs::read(&src)
-            {
-                let _ =
-                    write_protected_file(&scripts_dir.join(script), &bytes, &readonly_leaf_sddl);
-            }
-        }
     }
 
     // Migrate or initialize server.json, launchers.json, authorized-clients.json, server-config.json.
@@ -395,12 +367,6 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         ServerConfig::default()
     };
     config.owner_sid = Some(opts.owner_sid.clone());
-    if let Some(pwsh) = &opts.pwsh_path
-        && pwsh.is_file()
-    {
-        let _ = apply_sddl(pwsh, &readonly_leaf_sddl);
-        config.pwsh_path = Some(pwsh.clone());
-    }
     write_json_atomic(&config_path, &config)?;
 
     if let Some(cred_tmp) = &opts.dpapi_credential_file
@@ -421,6 +387,7 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
 
     if opts.enable_rds {
         enable_terminal_server_connections()?;
+        let _ = crate::loopback_rdp::ensure_dwm_frame_interval();
         ensure_service_running("TermService");
     }
 
@@ -478,7 +445,7 @@ fn enable_terminal_server_connections() -> Result<()> {
     Ok(())
 }
 
-fn ensure_service_running(name: &str) {
+pub(crate) fn ensure_service_running(name: &str) {
     let _ = Command::new("sc.exe").args(["start", name]).output();
 }
 
@@ -712,53 +679,12 @@ pub fn run_service_dispatcher(config_root: PathBuf) -> Result<()> {
     Ok(())
 }
 
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        // SAFETY: closes owned kernel process handle opened with OpenProcess.
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
 enum ActiveChild {
     Direct {
         process: Process,
-        config_snapshot: ServerConfig,
+        config_snapshot: Box<ServerConfig>,
     },
-    Exclusive {
-        control_record: PathBuf,
-        run_dir: PathBuf,
-        run_id: String,
-        config_snapshot: ServerConfig,
-        _run_watch: Option<DirectoryWatch>,
-        controller_handle: Option<OwnedHandle>,
-    },
-}
-
-fn find_pwsh(protected_dir: &Path, configured: Option<&Path>) -> Option<PathBuf> {
-    if let Some(explicit) = configured
-        && explicit.is_file()
-    {
-        return Some(explicit.to_path_buf());
-    }
-    for candidate in [
-        protected_dir.join("pwsh").join("pwsh.exe"),
-        PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-        PathBuf::from(r"C:\Program Files\PowerShell\7-preview\pwsh.exe"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    Command::new("pwsh.exe")
-        .arg("-Version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|_| PathBuf::from("pwsh.exe"))
+    Exclusive(Box<ExclusiveRun>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -845,157 +771,7 @@ fn stop_direct_child(state_dir: &Path, child: Process) {
     let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
 }
 
-fn retire_provider_registrations(pwsh: &Path, scripts_dir: &Path, provider_record: Option<&Path>) {
-    let runner = scripts_dir.join("WindowsSessionRunner.ps1");
-    let uninstaller = scripts_dir.join("Uninstall-WindowsSessionProvider.ps1");
-    if !runner.is_file() {
-        return;
-    }
-    let record_arg = provider_record
-        .filter(|p| p.is_file())
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-. '{}'
-$rec = '{}'
-$keys = @(
-    'SOFTWARE\Classes\CLSID\{{0A735592-0A79-45E3-A0B0-F8CCED661197}}',
-    'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\AnyRemoteSession'
-)
-$reg = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
-try {{
-    if (@(Get-Process anyremote-windows-session-host -ErrorAction SilentlyContinue).Count -eq 0) {{
-        Get-Process anyremote-windows-host -ErrorAction SilentlyContinue |
-            Where-Object {{ $_.SessionId -gt 0 -and $_.Path -like '*\protected\runs\run-*\anyremote-windows-host.exe' }} |
-            Stop-Process -Force -ErrorAction SilentlyContinue
-    }}
-    $hasKeys = $false
-    foreach ($k in $keys) {{
-        $sub = $reg.OpenSubKey($k)
-        if ($sub) {{ $sub.Dispose(); $hasKeys = $true }}
-    }}
-    if (!$hasKeys) {{ exit 0 }}
-    if (!$rec -and @(Get-Process anyremote-windows-session-host -ErrorAction SilentlyContinue).Count -gt 0) {{
-        exit 0
-    }}
-    $svc = Get-Service TermService
-    $deps = @($svc.DependentServices | Where-Object Status -eq Running | ForEach-Object Name)
-    try {{
-        foreach ($d in $deps) {{
-            $dep = Get-Service $d
-            $dep.Stop()
-            $dep.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-        }}
-        if ($svc.Status -ne 'Stopped') {{
-            $null = Stop-SessionRunnerService 'TermService'
-        }}
-        if ($rec -and (Test-Path -LiteralPath $rec)) {{
-            $st = Get-Content -LiteralPath $rec -Raw | ConvertFrom-Json
-            if ($st.phase -ne 'removed') {{
-                & '{}' -Record $rec | Out-Null
-            }}
-        }} else {{
-            foreach ($k in $keys) {{
-                $sub = $reg.OpenSubKey($k)
-                if ($sub) {{
-                    $owned = $null -ne $sub.GetValue('AnyRemoteInstallRun')
-                    $sub.Dispose()
-                    if ($owned) {{ $reg.DeleteSubKeyTree($k, $false) }}
-                }}
-            }}
-        }}
-    }} finally {{
-        Start-SessionRunnerService 'TermService'
-        foreach ($d in $deps) {{ Start-SessionRunnerService $d }}
-    }}
-}} finally {{
-    $reg.Dispose()
-}}
-"#,
-        runner.display().to_string().replace('\'', "''"),
-        record_arg.replace('\'', "''"),
-        uninstaller.display().to_string().replace('\'', "''"),
-    );
-    let _ = Command::new(pwsh)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .output();
-}
-
-fn stop_exclusive_run(
-    protected_dir: &Path,
-    scripts_dir: &Path,
-    control_record: &Path,
-    pwsh_override: Option<&Path>,
-) {
-    let invoke = scripts_dir.join("Invoke-WindowsSession.ps1");
-    let Some(pwsh) = find_pwsh(protected_dir, pwsh_override) else {
-        return;
-    };
-    let mut provider_rec: Option<PathBuf> = None;
-    let mut run_dir: Option<PathBuf> = None;
-    if control_record.is_file() {
-        if let Ok(bytes) = fs::read(control_record)
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        {
-            provider_rec = val
-                .get("provider_record")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from);
-            run_dir = val
-                .get("run_directory")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from);
-        }
-        if invoke.is_file() {
-            let journal_val = run_dir
-                .as_deref()
-                .and_then(|dir| fs::read(dir.join("journal.json")).ok())
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-            let phase = journal_val
-                .as_ref()
-                .and_then(|v| v.get("phase"))
-                .and_then(serde_json::Value::as_str);
-            let controller_alive = journal_val
-                .as_ref()
-                .map(journal_controller_alive)
-                .unwrap_or(true);
-            let needs_recover =
-                phase == Some("Pending") || (phase != Some("Complete") && !controller_alive);
-            let run_invoke = |action: &str| {
-                let _ = Command::new(&pwsh)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                    ])
-                    .arg(&invoke)
-                    .args(["-Action", action, "-ControlRecord"])
-                    .arg(control_record)
-                    .output();
-            };
-            if needs_recover {
-                run_invoke("Recover");
-            } else if phase != Some("Complete") {
-                run_invoke("Return");
-            }
-            run_invoke("Stop");
-        }
-    }
-    retire_provider_registrations(&pwsh, scripts_dir, provider_rec.as_deref());
-}
-
-fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session> {
+pub(crate) fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session> {
     let mut best: Option<(u8, Session)> = None;
     for snap in anyremote_windows_session::enumerate()? {
         if snap.session_id == 0 {
@@ -1025,7 +801,7 @@ fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session> {
         .context("未找到当前登录的本地用户会话")
 }
 
-fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
     let subkey = wide(format!(
         r"Software\Classes\CLSID\{{{:?}}}\InprocServer32",
         anyremote_windows_text::service_support::CLSID
@@ -1132,210 +908,7 @@ fn start_direct_host(
     Ok(session.launch(&launch)?)
 }
 
-fn strip_ansi_escapes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn diagnose_provider_events(run_dir: &Path) -> Option<String> {
-    let target_session = fs::read(run_dir.join("connection.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("target_session_id")?.as_u64())
-        .map(|id| id as u32);
-
-    let logs_dir = run_dir.join("logs");
-    let entries = fs::read_dir(&logs_dir).ok()?;
-    let mut events = Vec::<serde_json::Value>::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("provider-events-") || !name.ends_with(".jsonl") {
-            continue;
-        }
-        if let Ok(content) = fs::read_to_string(entry.path()) {
-            for line in content.lines() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                    events.push(val);
-                }
-            }
-        }
-    }
-    if events.is_empty() {
-        return None;
-    }
-
-    let mut load_failed: Option<i64> = None;
-    let mut creds_failed: Option<i64> = None;
-    let mut enhanced_enabled = false;
-    let mut user_sid_queried = false;
-    let mut arbitrated = false;
-    let mut selected = false;
-    let mut logon_notified = false;
-    let mut offered_other_session: Option<u32> = None;
-
-    for ev in &events {
-        let cb = ev.get("callback").and_then(serde_json::Value::as_str).unwrap_or("");
-        let sid = ev
-            .get("session_id")
-            .and_then(serde_json::Value::as_u64)
-            .map(|id| id as u32);
-        let val = ev.get("value").and_then(serde_json::Value::as_i64);
-        match cb {
-            "Controller.LoadFailed" => load_failed = val,
-            "Controller.CredentialsFailed" => creds_failed = val,
-            "Connection.EnhancedReconnect.Enabled" => enhanced_enabled = true,
-            "Connection.EnhancedReconnect.UserSid" => user_sid_queried = true,
-            "Connection.EnhancedReconnect.Arbitrate" => arbitrated = true,
-            "Connection.EnhancedReconnect.Selected" => selected = true,
-            "Connection.LogonNotify" => logon_notified = true,
-            "Connection.NotifySessionId.Rejected"
-            | "Connection.ConnectNotify.Rejected"
-            | "Connection.LogonNotify.Rejected" => {
-                if let Some(s) = sid {
-                    offered_other_session = Some(s);
-                }
-            }
-            "Manager.NotifySessionStateChange" if val == Some(0) => {
-                if let Some(s) = sid
-                    && target_session.is_none_or(|t| s != t)
-                {
-                    offered_other_session.get_or_insert(s);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(hr) = creds_failed {
-        return Some(format!(
-            "虚拟屏会话凭据认证失败（0x{:08X}）。请重新核对 Windows 用户名、域与密码后重试。",
-            hr as u32
-        ));
-    }
-    if let Some(hr) = load_failed {
-        return Some(format!(
-            "系统会话扩展未能加载运行配置（0x{:08X}）。",
-            hr as u32
-        ));
-    }
-    if enhanced_enabled && user_sid_queried && !arbitrated && !logon_notified {
-        let target_label = target_session
-            .map(|s| format!("Session {s}"))
-            .unwrap_or_else(|| "当前会话".to_owned());
-        let offered_hint = offered_other_session
-            .map(|s| format!("（系统转而尝试新建 Session {s}）"))
-            .unwrap_or_default();
-        return Some(format!(
-            "当前 Windows 登录会话（{target_label}）无法被虚拟屏独占协议接管{offered_hint}。常见原因：该登录会话此前曾通过普通 Windows 远程桌面（RDP）连接过，Windows 会锁定其会话协议直到注销或重启。请注销并在本机重新登录（或重启电脑）后再试，或临时改用「当前桌面直连」。"
-        ));
-    }
-    if arbitrated && !selected && !logon_notified {
-        let target_label = target_session
-            .map(|s| format!("Session {s}"))
-            .unwrap_or_else(|| "当前会话".to_owned());
-        return Some(format!(
-            "目标登录会话（{target_label}）未出现在系统返回的可接管会话列表中，请注销并重新登录本机后再试，或改用「当前桌面直连」。"
-        ));
-    }
-    None
-}
-
-fn summarize_coordinator_control_failure(run_dir: &Path) -> Option<String> {
-    if let Some(provider_diagnosis) = diagnose_provider_events(run_dir) {
-        return Some(provider_diagnosis);
-    }
-    let control_dir = PathBuf::from(format!("{}.control", run_dir.display()));
-    let mut parts = Vec::new();
-    if let Ok(stderr_raw) = fs::read_to_string(control_dir.join("stderr.log")) {
-        let cleaned = strip_ansi_escapes(&stderr_raw);
-        let lines: Vec<&str> = cleaned
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if !lines.is_empty() {
-            let tail = if lines.len() > 6 {
-                &lines[lines.len() - 6..]
-            } else {
-                &lines[..]
-            };
-            parts.push(tail.join(" | "));
-        }
-    }
-    if let Ok(journal_bytes) = fs::read(run_dir.join("journal.json"))
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&journal_bytes)
-        && let Some(failure) = val
-            .get("failure")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && parts.iter().all(|p| !p.contains(failure))
-    {
-        parts.push(format!("journal: {failure}"));
-    }
-    if parts.is_empty()
-        && let Ok(exit_bytes) = fs::read(control_dir.join("exit.json"))
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&exit_bytes)
-    {
-        let code = val.get("exit_code").and_then(serde_json::Value::as_i64);
-        let phase = val.get("phase").and_then(serde_json::Value::as_str);
-        if code.is_some() || phase.is_some() {
-            parts.push(format!(
-                "coordinator exit_code={:?}, phase={:?}",
-                code, phase
-            ));
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("；"))
-    }
-}
-
-fn format_exclusive_start_failure(run_dir: &Path, stderr: &str, stdout: &str) -> String {
-    let raw = if !stderr.trim().is_empty() {
-        stderr
-    } else {
-        stdout
-    };
-    let cleaned = strip_ansi_escapes(raw);
-    let summary_line = cleaned
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('|') && !l.starts_with("Line |") && !l.chars().all(|c| c == '~' || c == '|' || c == ' '))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut detail = if let Some(coord) = summarize_coordinator_control_failure(run_dir) {
-        coord
-    } else if !summary_line.is_empty() {
-        summary_line
-    } else {
-        cleaned.trim().to_owned()
-    };
-    const MAX_LEN: usize = 600;
-    if detail.chars().count() > MAX_LEN {
-        detail = detail.chars().take(MAX_LEN).collect::<String>() + "…";
-    }
-    format!("启动虚拟屏独占会话失败：{detail}")
-}
-
-fn prune_old_exclusive_runs(runs_dir: &Path) {
+pub(crate) fn prune_old_exclusive_runs(runs_dir: &Path) {
     const KEEP_RECENT: usize = 10;
     let Ok(entries) = fs::read_dir(runs_dir) else {
         return;
@@ -1358,250 +931,8 @@ fn prune_old_exclusive_runs(runs_dir: &Path) {
     }
 }
 
-fn start_exclusive_run(
-    protected_dir: &Path,
-    state_dir: &Path,
-    config: &ServerConfig,
-) -> Result<(PathBuf, PathBuf, String)> {
-    let pwsh = find_pwsh(protected_dir, config.pwsh_path.as_deref())
-        .context("虚拟屏独占模式需要 PowerShell 7 (pwsh.exe)")?;
-    let scripts_dir = protected_dir.join("scripts");
-    let start_script = scripts_dir.join("Start-WindowsSession.ps1");
-    ensure!(
-        start_script.is_file(),
-        "缺少 Start-WindowsSession.ps1 会话编排脚本"
-    );
-    let bin_dir = protected_dir.join("bin");
-    let coordinator = bin_dir.join("anyremote-windows-session-host.exe");
-    let provider = bin_dir.join("anyremote_windows_session_provider.dll");
-    let host = bin_dir.join("anyremote-windows-host.exe");
-    let cred = protected_dir.join("credential.dpapi");
-    ensure!(
-        coordinator.is_file() && provider.is_file() && host.is_file(),
-        "缺少虚拟屏独占会话组件（windows-session-host / session-provider）"
-    );
-    ensure!(
-        cred.is_file(),
-        "尚未保存用于虚拟屏独占会话的 Windows 登录凭据"
-    );
-    let user = config
-        .exclusive_user
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .context("尚未配置虚拟屏独占会话的 Windows 用户名")?;
-    let domain = config
-        .exclusive_domain
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(".");
-    let session = find_owner_user_session(config.owner_sid.as_deref())?;
-    let session_id = session.identity().session_id;
-
-    retire_provider_registrations(&pwsh, &scripts_dir, None);
-
-    let runs_dir = protected_dir.join("runs");
-    prune_old_exclusive_runs(&runs_dir);
-    let run_dir = runs_dir.join(format!("run-{}", unix_now_ms()));
-
-    let mut cmd = Command::new(&pwsh);
-    cmd.env("NO_COLOR", "1");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-    ])
-    .arg(&start_script)
-    .arg("-Coordinator")
-    .arg(&coordinator)
-    .args(["-SessionId", &session_id.to_string()])
-    .arg("-RunDirectory")
-    .arg(&run_dir)
-    .arg("-Provider")
-    .arg(&provider)
-    .arg("-HostExecutable")
-    .arg(&host)
-    .arg("-IdentityFile")
-    .arg(protected_dir.join("server.json"))
-    .arg("-Launchers")
-    .arg(protected_dir.join("launchers.json"))
-    .arg("-CredentialFile")
-    .arg(&cred)
-    .args([
-        "-UserName",
-        user,
-        "-Domain",
-        domain,
-        "-Listen",
-        &config.listen_address,
-        "-StateDirectory",
-    ])
-    .arg(state_dir)
-    .args([
-        "-ServerName",
-        &config.server_name,
-        "-AllowTermServiceRestart",
-    ]);
-
-    if config.allow_desktop {
-        cmd.args(["-Desktop", "-WorkspaceDrag"]);
-    }
-    if config.allow_app_search {
-        cmd.arg("-AllowAppSearch");
-    }
-    if config.allow_launch_by_path {
-        cmd.arg("-AllowLaunchByPath");
-    }
-    if config.allow_app_audio {
-        cmd.arg("-AllowAppAudio");
-    }
-    if config.allow_clipboard_exchange {
-        cmd.arg("-AllowClipboardExchange");
-    }
-    if config.allow_passkey {
-        cmd.arg("-AllowPasskey");
-    }
-    if let Some(tip) = resolve_tip_dll(protected_dir) {
-        cmd.arg("-TextService").arg(&tip);
-    }
-
-    let output = cmd.output().context("启动虚拟屏独占会话失败")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let message = format_exclusive_start_failure(&run_dir, &stderr, &stdout);
-        let provider_record = run_dir.join("provider-install.json");
-        retire_provider_registrations(&pwsh, &scripts_dir, Some(&provider_record));
-        bail!("{message}");
-    }
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| serde_json::json!({}));
-    let control_record = parsed
-        .get("control_record")
-        .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{}.control\\control.json", run_dir.display())));
-    let run_id = parsed
-        .pointer("/coordinator/run_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("exclusive")
-        .to_owned();
-    Ok((control_record, run_dir, run_id))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ExclusiveRunEnd {
-    Returned { takeover: bool },
-    Failed(String),
-}
-
-fn open_controller_handle(run_dir: &Path) -> Option<OwnedHandle> {
-    let bytes = fs::read(run_dir.join("journal.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let pid = val.get("controller_pid")?.as_u64()? as u32;
-    let created = val.get("controller_created_100ns")?.as_u64()?;
-    open_checked_process(pid, created)
-}
-
-fn open_checked_process(pid: u32, expected_created_100ns: u64) -> Option<OwnedHandle> {
-    if pid == 0 || expected_created_100ns == 0 {
-        return None;
-    }
-    // SAFETY: query/synchronize access only; identity verified via creation timestamp.
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
-            pid,
-        )
-        .ok()?
-    };
-    let owned = OwnedHandle(handle);
-    let (mut created, mut exit, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    // SAFETY: valid owned process handle and output FILETIME buffers.
-    let ok = unsafe {
-        GetProcessTimes(owned.0, &mut created, &mut exit, &mut kernel, &mut user).is_ok()
-    };
-    if !ok {
-        return None;
-    }
-    let actual = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    (actual == expected_created_100ns).then_some(owned)
-}
-
-fn journal_controller_alive(val: &serde_json::Value) -> bool {
-    let Some(pid) = val
-        .get("controller_pid")
-        .and_then(serde_json::Value::as_u64)
-    else {
-        return true;
-    };
-    let Some(created) = val
-        .get("controller_created_100ns")
-        .and_then(serde_json::Value::as_u64)
-    else {
-        return true;
-    };
-    let Some(handle) = open_checked_process(pid as u32, created) else {
-        return false;
-    };
-    // SAFETY: nonblocking wait on owned process handle.
-    unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
-}
-
-fn classify_exclusive_journal(
-    val: &serde_json::Value,
-    controller_alive: bool,
-) -> Option<ExclusiveRunEnd> {
-    let phase = val.get("phase").and_then(serde_json::Value::as_str)?;
-    let takeover = val
-        .get("local_takeover")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let console_restored = val
-        .get("console_restored")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let failure = val
-        .get("failure")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty());
-
-    if phase == "Complete" {
-        return Some(ExclusiveRunEnd::Returned {
-            takeover: takeover || console_restored,
-        });
-    }
-    if phase == "Pending" || failure.is_some() {
-        let reason = failure
-            .map(|s| format!("虚拟屏独占会话异常中断：{s}"))
-            .unwrap_or_else(|| "虚拟屏独占会话未完成恢复".to_owned());
-        return Some(ExclusiveRunEnd::Failed(reason));
-    }
-    if !controller_alive {
-        return Some(ExclusiveRunEnd::Failed(
-            "虚拟屏独占会话协调进程已意外退出".to_owned(),
-        ));
-    }
-    None
-}
-
-fn inspect_exclusive_run_end(run_dir: &Path) -> Option<ExclusiveRunEnd> {
-    let bytes = fs::read(run_dir.join("journal.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let alive = journal_controller_alive(&val);
-    classify_exclusive_journal(&val, alive)
-}
-
 fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     let protected_dir = config_root.join("protected");
-    let scripts_dir = protected_dir.join("scripts");
     let state_dir = config_root.join("state");
     fs::create_dir_all(&state_dir)?;
 
@@ -1668,13 +999,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         next_retry_after = None;
                     }
                     ServiceAction::ReturnControl => {
-                        if let Some(ActiveChild::Exclusive { control_record, .. }) = active.take() {
-                            stop_exclusive_run(
-                                &protected_dir,
-                                &scripts_dir,
-                                &control_record,
-                                config.pwsh_path.as_deref(),
-                            );
+                        if let Some(ActiveChild::Exclusive(run)) = active.take() {
+                            run.stop(true);
                             paused_takeover = true;
                         }
                     }
@@ -1690,12 +1016,9 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             Some(ActiveChild::Direct { process, .. }) => {
                                 stop_direct_child(&state_dir, process);
                             }
-                            Some(ActiveChild::Exclusive { control_record, .. }) => {
-                                stop_exclusive_run(
-                                    &protected_dir,
-                                    &scripts_dir,
-                                    &control_record,
-                                    config.pwsh_path.as_deref(),
+                            Some(ActiveChild::Exclusive(run)) => {
+                                run.stop(
+                                    !config.enabled || config.mode != ServerMode::ExclusiveVirtual,
                                 );
                             }
                             None => {}
@@ -1713,7 +1036,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             }) => {
                 if !config.enabled
                     || config.mode != ServerMode::DirectDesktop
-                    || *config_snapshot != config
+                    || **config_snapshot != config
                 {
                     let ActiveChild::Direct { process, .. } = active.take().unwrap() else {
                         unreachable!()
@@ -1724,47 +1047,45 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     next_retry_after = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
-            Some(ActiveChild::Exclusive {
-                run_dir,
-                config_snapshot,
-                ..
-            }) => {
-                if !config.enabled
+            Some(ActiveChild::Exclusive(run)) => {
+                let needs_restart = !config.enabled
                     || config.mode != ServerMode::ExclusiveVirtual
-                    || config_snapshot.listen_address != config.listen_address
-                    || config_snapshot.allow_desktop != config.allow_desktop
-                {
-                    let ActiveChild::Exclusive { control_record, .. } = active.take().unwrap()
-                    else {
+                    || run.config_snapshot.listen_address != config.listen_address
+                    || run.config_snapshot.allow_desktop != config.allow_desktop
+                    || run.config_snapshot.allow_app_search != config.allow_app_search
+                    || run.config_snapshot.allow_launch_by_path != config.allow_launch_by_path
+                    || run.config_snapshot.allow_app_audio != config.allow_app_audio
+                    || run.config_snapshot.allow_clipboard_exchange
+                        != config.allow_clipboard_exchange
+                    || run.config_snapshot.allow_passkey != config.allow_passkey;
+                if needs_restart {
+                    let ActiveChild::Exclusive(run) = active.take().unwrap() else {
                         unreachable!()
                     };
-                    stop_exclusive_run(
-                        &protected_dir,
-                        &scripts_dir,
-                        &control_record,
-                        config.pwsh_path.as_deref(),
-                    );
-                } else if let Some(end) = inspect_exclusive_run_end(run_dir) {
-                    let ActiveChild::Exclusive { control_record, .. } = active.take().unwrap()
-                    else {
+                    let restore_console =
+                        !config.enabled || config.mode != ServerMode::ExclusiveVirtual;
+                    run.stop(restore_console);
+                } else if let Some(end) = run.poll_end() {
+                    let ActiveChild::Exclusive(run) = active.take().unwrap() else {
                         unreachable!()
                     };
-                    stop_exclusive_run(
-                        &protected_dir,
-                        &scripts_dir,
-                        &control_record,
-                        config.pwsh_path.as_deref(),
-                    );
                     match end {
-                        ExclusiveRunEnd::Returned { takeover } => {
+                        ExclusiveEnd::LocalTakeover => {
+                            run.stop(false);
                             last_error = None;
-                            if takeover && !config.auto_rearm_exclusive {
+                            if !config.auto_rearm_exclusive {
                                 paused_takeover = true;
                             } else {
                                 next_retry_after = Some(Instant::now() + Duration::from_secs(5));
                             }
                         }
-                        ExclusiveRunEnd::Failed(reason) => {
+                        ExclusiveEnd::ExplicitReturn => {
+                            run.stop(true);
+                            last_error = None;
+                            paused_takeover = true;
+                        }
+                        ExclusiveEnd::Failed(reason) => {
+                            run.stop(true);
                             last_error = Some(reason);
                             paused_takeover = false;
                             next_retry_after = Some(Instant::now() + Duration::from_secs(10));
@@ -1801,7 +1122,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                                 next_retry_after = None;
                                 active = Some(ActiveChild::Direct {
                                     process,
-                                    config_snapshot: config.clone(),
+                                    config_snapshot: Box::new(config.clone()),
                                 });
                             }
                             Err(error) => {
@@ -1837,47 +1158,15 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                             None,
                             None,
                         );
-                        match start_exclusive_run(&protected_dir, &state_dir, &config) {
-                            Ok((control_record, run_dir, run_id)) => {
+                        match ExclusiveRun::start(&protected_dir, &state_dir, &config, stop_event) {
+                            Ok(run) => {
                                 last_error = None;
                                 failed_exclusive_config = None;
                                 next_retry_after = None;
-                                let run_watch = DirectoryWatch::start(&run_dir).ok();
-                                if let Some(watch) = &run_watch {
-                                    let mut run_rx = watch.receiver.clone();
-                                    let _ = std::thread::Builder::new()
-                                        .name("anyremote-run-wake".into())
-                                        .spawn(move || {
-                                            if let Ok(rt) =
-                                                tokio::runtime::Builder::new_current_thread()
-                                                    .enable_all()
-                                                    .build()
-                                            {
-                                                rt.block_on(async move {
-                                                    while run_rx.changed().await.is_ok() {
-                                                        // SAFETY: signal owned manual-reset service wake event.
-                                                        let _ = unsafe {
-                                                            SetEvent(HANDLE(wake_raw as *mut _))
-                                                        };
-                                                    }
-                                                });
-                                            }
-                                        });
-                                }
-                                let controller_handle = open_controller_handle(&run_dir);
-                                active = Some(ActiveChild::Exclusive {
-                                    control_record,
-                                    run_dir,
-                                    run_id,
-                                    config_snapshot: config.clone(),
-                                    _run_watch: run_watch,
-                                    controller_handle,
-                                });
+                                active = Some(ActiveChild::Exclusive(Box::new(run)));
                             }
                             Err(error) => {
-                                last_error = Some(error.to_string());
-                                // Do not hammer TermService reloads on a bad password, ACL error, or missing driver;
-                                // wait until the user updates config/credentials or clicks retry/re-arm.
+                                last_error = Some(format!("启动虚拟屏独占会话失败：{error}"));
                                 paused_takeover = false;
                                 failed_exclusive_config = Some(config.clone());
                                 next_retry_after = None;
@@ -1892,18 +1181,19 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             let scope = match &active {
                 Some(ActiveChild::Direct { process, .. }) => {
                     let id = process.identity();
-                    Some(crate::uac_bridge::SupervisedHost::Direct {
+                    Some(crate::uac_bridge::SupervisedHost {
                         pid: id.pid,
                         created_100ns: id.creation_time_100ns,
                         session_id: id.session.session_id,
                         user_sid: id.session.user_sid.clone(),
                     })
                 }
-                Some(ActiveChild::Exclusive { run_dir, .. }) => {
-                    Some(crate::uac_bridge::SupervisedHost::Exclusive {
-                        run_dir: run_dir.clone(),
-                    })
-                }
+                Some(ActiveChild::Exclusive(run)) => Some(crate::uac_bridge::SupervisedHost {
+                    pid: run.host_pid,
+                    created_100ns: run.host_created_100ns,
+                    session_id: run.session_id,
+                    user_sid: run.user_sid.clone(),
+                }),
                 None => None,
             };
             uac.set_scope(scope);
@@ -1919,12 +1209,12 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     None,
                 );
             }
-            Some(ActiveChild::Exclusive { run_id, .. }) => {
+            Some(ActiveChild::Exclusive(run)) => {
                 status_publisher.publish(
                     true,
                     ServicePhase::ExclusiveReady,
                     Some(ServerMode::ExclusiveVirtual),
-                    Some(run_id.clone()),
+                    Some(run.run_id.clone()),
                     None,
                 );
             }
@@ -1943,11 +1233,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         let mut wait_handles = vec![stop_event, wake_event];
         match &active {
             Some(ActiveChild::Direct { process, .. }) => wait_handles.push(process.handle()),
-            Some(ActiveChild::Exclusive {
-                controller_handle: Some(handle),
-                ..
-            }) => wait_handles.push(handle.0),
-            _ => {}
+            Some(ActiveChild::Exclusive(run)) => wait_handles.extend(run.wait_handles()),
+            None => {}
         }
         let timeout_ms = if let Some(at) = next_retry_after {
             at.saturating_duration_since(Instant::now())
@@ -1956,27 +1243,16 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         } else {
             INFINITE
         };
-        // SAFETY: wait on owned stop/wake events and optional child process handle.
+        // SAFETY: wait on owned stop/wake events and active child/RDP handles.
         let _ = unsafe { WaitForMultipleObjects(&wait_handles, false, timeout_ms) };
     }
 
     if let Some(uac) = &uac_supervisor {
         uac.set_scope(None);
     }
-    let final_config: ServerConfig = fs::read(state_dir.join(SERVER_CONFIG_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
     match active.take() {
         Some(ActiveChild::Direct { process, .. }) => stop_direct_child(&state_dir, process),
-        Some(ActiveChild::Exclusive { control_record, .. }) => {
-            stop_exclusive_run(
-                &protected_dir,
-                &scripts_dir,
-                &control_record,
-                final_config.pwsh_path.as_deref(),
-            );
-        }
+        Some(ActiveChild::Exclusive(run)) => run.stop(true),
         None => {}
     }
     publish_service_status(&state_dir, false, ServicePhase::Stopped, None, None, None);
@@ -1993,145 +1269,6 @@ pub fn default_service_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn classify_exclusive_journal_distinguishes_active_complete_pending_and_dead() {
-        let active = serde_json::json!({
-            "phase": "Active",
-            "local_takeover": false,
-            "console_restored": false,
-            "failure": null
-        });
-        assert_eq!(classify_exclusive_journal(&active, true), None);
-        assert!(matches!(
-            classify_exclusive_journal(&active, false),
-            Some(ExclusiveRunEnd::Failed(_))
-        ));
-
-        // Do not interrupt restore while coordinator is still actively restoring console.
-        let restoring = serde_json::json!({
-            "phase": "RestoringConsole",
-            "local_takeover": false,
-            "console_restored": false,
-            "failure": null
-        });
-        assert_eq!(classify_exclusive_journal(&restoring, true), None);
-
-        let complete = serde_json::json!({
-            "phase": "Complete",
-            "local_takeover": false,
-            "console_restored": true,
-            "failure": null
-        });
-        assert_eq!(
-            classify_exclusive_journal(&complete, true),
-            Some(ExclusiveRunEnd::Returned { takeover: true })
-        );
-
-        let pending_failure = serde_json::json!({
-            "phase": "Pending",
-            "local_takeover": false,
-            "console_restored": false,
-            "failure": "Access is denied. (0x80070005)"
-        });
-        assert!(matches!(
-            classify_exclusive_journal(&pending_failure, false),
-            Some(ExclusiveRunEnd::Failed(msg)) if msg.contains("0x80070005")
-        ));
-    }
-
-    #[test]
-    fn exclusive_failure_diagnostics_strip_ansi_and_extract_coordinator_stderr() {
-        let stripped = strip_ansi_escapes("\u{1b}[31;1mException: \u{1b}[0mboom");
-        assert_eq!(stripped, "Exception: boom");
-
-        let base = std::env::temp_dir().join(format!(
-            "anyremote-service-diag-{}-{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        let run_dir = base.join("run-123");
-        let control_dir = base.join("run-123.control");
-        fs::create_dir_all(&run_dir).unwrap();
-        fs::create_dir_all(&control_dir).unwrap();
-        fs::write(
-            control_dir.join("stderr.log"),
-            "Error: configured credentials name a different session user\n",
-        )
-        .unwrap();
-        let msg = format_exclusive_start_failure(
-            &run_dir,
-            "\u{1b}[31mCoordinator exited before agent_starting\u{1b}[0m",
-            "",
-        );
-        assert!(msg.contains("configured credentials name a different session user"));
-        assert!(!msg.contains('\u{1b}'));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn exclusive_failure_diagnostics_identify_rdp_protocol_tainted_session() {
-        let base = std::env::temp_dir().join(format!(
-            "anyremote-service-rdp-taint-{}-{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        let run_dir = base.join("run-456");
-        let logs_dir = run_dir.join("logs");
-        let control_dir = base.join("run-456.control");
-        fs::create_dir_all(&logs_dir).unwrap();
-        fs::create_dir_all(&control_dir).unwrap();
-        fs::write(
-            run_dir.join("connection.json"),
-            r#"{"target_session_id":1}"#,
-        )
-        .unwrap();
-        fs::write(
-            control_dir.join("stderr.log"),
-            "Error: provider startup rejected: ProviderDone\n",
-        )
-        .unwrap();
-        fs::write(
-            logs_dir.join("provider-events-99768.jsonl"),
-            concat!(
-                r#"{"callback":"Connection.EnhancedReconnect.Enabled","object_id":3,"pid":99768,"unix_ms":1,"session_id":null,"value":null}"#, "\n",
-                r#"{"callback":"Connection.EnhancedReconnect.UserSid","object_id":3,"pid":99768,"unix_ms":2,"session_id":null,"value":null}"#, "\n",
-                r#"{"callback":"Manager.NotifySessionStateChange","object_id":2,"pid":99768,"unix_ms":3,"session_id":8,"value":0}"#, "\n",
-                r#"{"callback":"Connection.NotifySessionId.Rejected","object_id":3,"pid":99768,"unix_ms":4,"session_id":8,"value":-2147024891}"#, "\n",
-                r#"{"callback":"Connection.Close","object_id":3,"pid":99768,"unix_ms":5,"session_id":null,"value":null}"#, "\n",
-            ),
-        )
-        .unwrap();
-
-        let msg = format_exclusive_start_failure(&run_dir, "", "");
-        assert!(msg.contains("Session 1"));
-        assert!(msg.contains("Session 8"));
-        assert!(msg.contains("RDP"));
-        assert!(msg.contains("当前桌面直连"));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn exclusive_failure_diagnostics_identify_provider_credential_error() {
-        let base = std::env::temp_dir().join(format!(
-            "anyremote-service-cred-err-{}-{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        let run_dir = base.join("run-789");
-        let logs_dir = run_dir.join("logs");
-        fs::create_dir_all(&logs_dir).unwrap();
-        fs::write(
-            logs_dir.join("provider-events-1234.jsonl"),
-            r#"{"callback":"Controller.CredentialsFailed","object_id":3,"pid":1234,"unix_ms":1,"session_id":1,"value":-2147023570}"#,
-        )
-        .unwrap();
-
-        let msg = format_exclusive_start_failure(&run_dir, "", "");
-        assert!(msg.contains("凭据认证失败"));
-        assert!(msg.contains("0x8007052E"));
-        let _ = fs::remove_dir_all(&base);
-    }
 
     #[test]
     fn service_status_publisher_deduplicates_unchanged_idle_writes() {

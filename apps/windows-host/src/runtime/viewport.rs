@@ -495,20 +495,24 @@ impl Runtime {
             }
         }
         if self.viewport.twins.is_none() {
-            let has_remote_grant = self
-                .authority
-                .remote_display_grant()
-                .ok()
-                .flatten()
-                .is_some();
-            self.viewport.twins = if has_remote_grant {
-                crate::remote_display::TwinDisplays::open(&self.authority, connection)
+            let remote_grant = self.authority.remote_display_grant().ok().flatten();
+            self.viewport.twins = match remote_grant {
+                Some(grant)
+                    if matches!(
+                        grant.backend,
+                        crate::windows_session::RemoteDisplayBackend::LoopbackRdp { .. }
+                    ) =>
+                {
+                    crate::remote_display::RdpTwinDisplays::open(&self.authority, connection)
+                        .ok()
+                        .map(WorkspaceTwins::Rdp)
+                }
+                Some(_) => crate::remote_display::TwinDisplays::open(&self.authority, connection)
                     .ok()
-                    .map(WorkspaceTwins::Remote)
-            } else {
-                ConsoleTwinDisplays::open(connection)
+                    .map(|t| WorkspaceTwins::Remote(Box::new(t))),
+                None => ConsoleTwinDisplays::open(connection)
                     .ok()
-                    .map(WorkspaceTwins::Console)
+                    .map(WorkspaceTwins::Console),
             };
         }
         self.viewport
@@ -530,19 +534,23 @@ impl Runtime {
         self.viewport.console_idle_deadline = None;
         let mut opened = false;
         if self.viewport.twins.is_none() {
-            let has_remote_grant = self
-                .authority
-                .remote_display_grant()
-                .ok()
-                .flatten()
-                .is_some();
-            self.viewport.twins = Some(if has_remote_grant {
-                WorkspaceTwins::Remote(crate::remote_display::TwinDisplays::open(
-                    &self.authority,
-                    connection,
-                )?)
-            } else {
-                WorkspaceTwins::Console(ConsoleTwinDisplays::open(connection)?)
+            let remote_grant = self.authority.remote_display_grant().ok().flatten();
+            self.viewport.twins = Some(match remote_grant {
+                Some(grant)
+                    if matches!(
+                        grant.backend,
+                        crate::windows_session::RemoteDisplayBackend::LoopbackRdp { .. }
+                    ) =>
+                {
+                    WorkspaceTwins::Rdp(crate::remote_display::RdpTwinDisplays::open(
+                        &self.authority,
+                        connection,
+                    )?)
+                }
+                Some(_) => WorkspaceTwins::Remote(Box::new(
+                    crate::remote_display::TwinDisplays::open(&self.authority, connection)?,
+                )),
+                None => WorkspaceTwins::Console(ConsoleTwinDisplays::open(connection)?),
             });
             opened = true;
         }

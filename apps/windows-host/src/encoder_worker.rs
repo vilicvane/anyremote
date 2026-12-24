@@ -64,7 +64,7 @@ impl EncoderWorker {
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
                 let _apartment = native::Apartment::new()?;
                 let mut current: Option<(u64, Encoder, i64)> = None;
-                let options = EncoderOptions {
+                let mut options = EncoderOptions {
                     backend: if software {
                         EncoderBackend::Software
                     } else {
@@ -96,15 +96,26 @@ impl EncoderWorker {
                                 .as_ref()
                                 .is_none_or(|(id, _, _)| *id != job.attachment)
                             {
-                                let next = Encoder::new(
+                                let desc = StreamDescription {
+                                    stream_id: job.attachment,
+                                    generation: 1,
+                                    size,
+                                };
+                                let next = match Encoder::new(
                                     device.clone(),
-                                    StreamDescription {
-                                        stream_id: job.attachment,
-                                        generation: 1,
-                                        size,
-                                    },
+                                    desc,
                                     options.clone(),
-                                )?;
+                                ) {
+                                    Ok(enc) => enc,
+                                    Err(hw_err) if options.backend == EncoderBackend::Hardware => {
+                                        crate::diagnostic!(
+                                            "hardware H.264 encoder unavailable ({hw_err}); falling back to software encoder"
+                                        );
+                                        options.backend = EncoderBackend::Software;
+                                        Encoder::new(device.clone(), desc, options.clone())?
+                                    }
+                                    Err(err) => return Err(err.into()),
+                                };
                                 current = Some((job.attachment, next, 0));
                             }
                             let (_, encoder, last_time) =
