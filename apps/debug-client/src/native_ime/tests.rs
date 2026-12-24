@@ -247,36 +247,51 @@ fn empty_preedit_and_declined_processkey_do_not_swallow_backspace() {
         KeyOwner::Remote
     );
 
-    // Passthrough control VK filter covers editing/navigation keys and rejects letters/IME keys.
-    for vk in [0x08u16, 0x09, 0x0d, 0x1b, 0x25, 0x26, 0x27, 0x28, 0x2e] {
-        assert!(is_passthrough_control_vk(vk), "vk=0x{vk:02x}");
+    // Declined VK_PROCESSKEY probing covers editing/navigation keys, letters/digits
+    // (for shortcuts like Ctrl+A/C/V/Z and Alt+<key>), function keys, and punctuation,
+    // while excluding standalone modifier/lock keys and IME protocol keys.
+    for vk in [
+        0x08u16, 0x09, 0x0d, 0x1b, 0x20, 0x25, 0x26, 0x27, 0x28, 0x2e, 0x30, 0x41, 0x43, 0x56,
+        0x5a, 0x74, 0xba, 0xbe,
+    ] {
+        assert!(can_probe_declined_processkey(vk), "vk=0x{vk:02x}");
     }
-    for vk in [0x10u16, 0x11, 0x41, 0x5a, 0xe5, 0xe7] {
-        assert!(!is_passthrough_control_vk(vk), "vk=0x{vk:02x}");
+    for vk in [
+        0x00u16, 0x10, 0x11, 0x12, 0x14, 0x15, 0x19, 0x5b, 0x5c, 0x90, 0x91, 0xa0, 0xa2, 0xa4,
+        0xe5, 0xe7, 0xf0,
+    ] {
+        assert!(!can_probe_declined_processkey(vk), "vk=0x{vk:02x}");
     }
 
-    // RemotePassthrough sticks across key repeats and release for the same physical scan code.
-    write_local(|s| {
-        s.held.insert(0x0e, KeyOwner::RemotePassthrough(0x08));
-    });
-    assert_eq!(
-        key_owner(
-            HWND::default(),
-            WM_KEYDOWN,
-            usize::from(VK_PROCESSKEY.0),
-            back_scan | (1 << 30),
-        ),
-        KeyOwner::RemotePassthrough(0x08)
-    );
-    assert_eq!(
-        key_owner(
-            HWND::default(),
-            WM_KEYUP,
-            usize::from(VK_PROCESSKEY.0),
-            back_scan,
-        ),
-        KeyOwner::RemotePassthrough(0x08)
-    );
+    // RemotePassthrough sticks across key repeats and release for the same physical scan code
+    // (both Backspace and shortcut keys such as Ctrl+A).
+    for (scan_code, lparam, real_vk) in [
+        (0x0eu32, back_scan, 0x08u16),
+        (0x1eu32, 0x001e_0001isize, 0x41u16),
+    ] {
+        write_local(|s| {
+            s.held
+                .insert(scan_code, KeyOwner::RemotePassthrough(real_vk));
+        });
+        assert_eq!(
+            key_owner(
+                HWND::default(),
+                WM_KEYDOWN,
+                usize::from(VK_PROCESSKEY.0),
+                lparam | (1 << 30),
+            ),
+            KeyOwner::RemotePassthrough(real_vk)
+        );
+        assert_eq!(
+            key_owner(
+                HWND::default(),
+                WM_KEYUP,
+                usize::from(VK_PROCESSKEY.0),
+                lparam,
+            ),
+            KeyOwner::RemotePassthrough(real_vk)
+        );
+    }
     write_local(|s| *s = Local::default());
 }
 

@@ -424,17 +424,24 @@ fn key_tag(vk: usize, flags: isize) -> u32 {
     }
 }
 
-fn is_passthrough_control_vk(vk: u16) -> bool {
-    matches!(
-        vk,
-        0x08 // VK_BACK
-            | 0x09 // VK_TAB
-            | 0x0D // VK_RETURN
-            | 0x1B // VK_ESCAPE
-            | 0x21..=0x28 // VK_PRIOR..=VK_DOWN
-            | 0x2D // VK_INSERT
-            | 0x2E // VK_DELETE
-    )
+fn can_probe_declined_processkey(vk: u16) -> bool {
+    vk != 0
+        && !matches!(
+            vk,
+            // IME protocol / mode keys always belong to the local IME.
+            0x15..=0x1a
+                | 0x1c..=0x1f
+                | 0xe5
+                | 0xe7
+                | 0xf0..=0xf5
+                // Standalone modifier and lock keys (e.g. Shift toggling CN/EN on
+                // key-up in Microsoft Pinyin) must keep TranslateMessage on WM_KEYUP.
+                | 0x10..=0x12
+                | 0x14
+                | 0x5b..=0x5c
+                | 0x90..=0x91
+                | 0xa0..=0xa5
+        )
 }
 
 fn has_live_composition(hwnd: HWND) -> bool {
@@ -457,10 +464,38 @@ fn has_queued_ime_output(hwnd: HWND) -> bool {
             PM_NOREMOVE,
         )
         .as_bool()
-            || PeekMessageW(&mut queued, Some(hwnd), WM_IME_NOTIFY, WM_IME_NOTIFY, PM_NOREMOVE)
-                .as_bool()
-            || PeekMessageW(&mut queued, Some(hwnd), WM_IME_CHAR, WM_IME_CHAR, PM_NOREMOVE)
-                .as_bool()
+            || PeekMessageW(
+                &mut queued,
+                Some(hwnd),
+                WM_IME_NOTIFY,
+                WM_IME_NOTIFY,
+                PM_NOREMOVE,
+            )
+            .as_bool()
+            || PeekMessageW(
+                &mut queued,
+                Some(hwnd),
+                WM_IME_CHAR,
+                WM_IME_CHAR,
+                PM_NOREMOVE,
+            )
+            .as_bool()
+            || PeekMessageW(
+                &mut queued,
+                Some(hwnd),
+                WM_DEADCHAR,
+                WM_DEADCHAR,
+                PM_NOREMOVE,
+            )
+            .as_bool()
+            || PeekMessageW(
+                &mut queued,
+                Some(hwnd),
+                WM_SYSDEADCHAR,
+                WM_SYSDEADCHAR,
+                PM_NOREMOVE,
+            )
+            .as_bool()
         {
             return true;
         }
@@ -474,10 +509,11 @@ fn has_queued_ime_output(hwnd: HWND) -> bool {
     false
 }
 
-fn drain_control_char(hwnd: HWND) {
+fn drain_declined_char(hwnd: HWND, sys_key: bool) {
     let mut queued = MSG::default();
-    // SAFETY: removes only non-printable control WM_CHAR messages posted by
-    // TranslateMessage for a declined VK_PROCESSKEY on this surface HWND.
+    // SAFETY: removes only non-printable control WM_CHAR messages (or WM_SYSCHAR
+    // for declined Alt+<key> shortcuts) posted by TranslateMessage for a declined
+    // VK_PROCESSKEY on this surface HWND.
     unsafe {
         while PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() {
             let unit = queued.wParam.0;
@@ -485,6 +521,11 @@ fn drain_control_char(hwnd: HWND) {
                 let _ = PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE);
             } else {
                 break;
+            }
+        }
+        if sys_key {
+            while PeekMessageW(&mut queued, Some(hwnd), WM_SYSCHAR, WM_SYSCHAR, PM_REMOVE).as_bool()
+            {
             }
         }
     }
@@ -559,7 +600,8 @@ pub(crate) fn dispatch(message: &MSG) {
     {
         dispatched.wParam = WPARAM(usize::from(real_vk));
     }
-    let probe_vk = if message.message == WM_KEYDOWN
+    let sys_key = message.message == WM_SYSKEYDOWN;
+    let probe_vk = if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
         && local
         && !was_composing
         && message.wParam.0 == usize::from(VK_PROCESSKEY.0)
@@ -567,7 +609,7 @@ pub(crate) fn dispatch(message: &MSG) {
         // SAFETY: read-only IMM query for the original VK behind VK_PROCESSKEY
         // before TranslateMessage processes it.
         let vk = unsafe { ImmGetVirtualKey(message.hwnd) } as u16;
-        is_passthrough_control_vk(vk).then_some(vk)
+        can_probe_declined_processkey(vk).then_some(vk)
     } else {
         None
     };
@@ -582,12 +624,12 @@ pub(crate) fn dispatch(message: &MSG) {
             && !has_live_composition(message.hwnd)
             && !has_queued_ime_output(message.hwnd)
         {
-            // Windows 11 CUAS/Microsoft Pinyin may intercept Backspace (or other
-            // editing/navigation keys) as VK_PROCESSKEY outside composition (e.g.,
-            // checking post-commit reconversion) and decline to consume it.
+            // Windows 11 CUAS/Microsoft Pinyin intercepts shortcuts (such as Ctrl+A,
+            // Ctrl+C/V/Z, Alt+<key>, F1..F24) and editing/navigation keys as
+            // VK_PROCESSKEY outside composition and declines to consume them.
             // Forward the resolved virtual key to the remote app instead of
             // swallowing both VK_PROCESSKEY and its control WM_CHAR.
-            drain_control_char(message.hwnd);
+            drain_declined_char(message.hwnd, sys_key);
             let tag = key_tag(message.wParam.0, message.lParam.0);
             write_local(|state| {
                 state.local_key = false;
@@ -596,14 +638,15 @@ pub(crate) fn dispatch(message: &MSG) {
             local = false;
             dispatched.wParam = WPARAM(usize::from(real_vk));
         }
-        let previous = viewer::surface_context().ime.dispatch.replace(
-            key.then_some((
+        let previous = viewer::surface_context()
+            .ime
+            .dispatch
+            .replace(key.then_some((
                 dispatched.message,
                 dispatched.wParam.0,
                 dispatched.lParam.0,
                 local,
-            )),
-        );
+            )));
         DispatchMessageW(&dispatched);
         viewer::surface_context().ime.dispatch.set(previous);
     }
@@ -824,7 +867,9 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             None
         }
         WM_IME_NOTIFY
-            if w.0 == IMN_SETOPENSTATUS as usize || w.0 == IMN_SETCONVERSIONMODE as usize =>
+            if w.0 == IMN_SETOPENSTATUS as usize
+                || w.0 == IMN_SETCONVERSIONMODE as usize
+                || w.0 == IMN_SETSENTENCEMODE as usize =>
         {
             write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
             None
