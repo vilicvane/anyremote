@@ -2144,6 +2144,32 @@ impl Client {
                         | TrayIconsChanged { .. }
                 );
                 let is_desktop_ready = matches!(&*event, InputDesktopReady { .. });
+                if embedded
+                    && let ServerEvent::Error {
+                        attachment: Some(id),
+                        error,
+                        ..
+                    } = &*event
+                    && error.code == anyremote_session::ErrorCode::StaleGeometry
+                    && self.views.native_selection == Some(*id)
+                    && self.views.parked_has_input_focus(*id)
+                    && self.views.native_selection_retries < 2
+                {
+                    self.views.native_selection_retries += 1;
+                    self.views.focus_request = Some(*id);
+                }
+                if embedded
+                    && let ServerEvent::WindowChanged { window, .. } = &*event
+                    && self
+                        .core
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|a| a.target.window_id() == Some(window.window_id))
+                {
+                    let merged_hidden =
+                        !window.visible && !window.minimized && self.is_pointer_drag_active();
+                    self.view.viewer.set_merged_drag_hidden(merged_hidden);
+                }
                 self.core.server(*event, Instant::now())?;
                 if embedded && is_desktop_ready {
                     self.views.related.on_desktop_ready(
@@ -2598,6 +2624,7 @@ fn run_viewer(
             related_foreground_once: false,
             related_born_foreground: false,
             related_dragging: false,
+            focus_after_drag: false,
             modes: Default::default(),
         },
         views,

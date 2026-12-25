@@ -1097,6 +1097,7 @@ impl Client {
             self.end_pointer_route();
         }
         if self.observer.is_some()
+            && !self.view.viewer.is_transient_popup()
             && press != 0
             && let Pointer::Button {
                 point,

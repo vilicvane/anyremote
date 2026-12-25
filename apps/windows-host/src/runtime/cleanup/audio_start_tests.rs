@@ -45,6 +45,7 @@ impl Fixture {
                 input: InputController::new(a.clone()).unwrap(),
                 drag_visual_press: None,
                 pending_thread_drag: None,
+                deferred_close_retirement: None,
                 input_epoch_floor: 0,
                 target: a.clone(),
                 previous,

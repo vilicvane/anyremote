@@ -26,6 +26,7 @@ pub(super) struct ViewSlot {
     pub related_foreground_once: bool,
     pub related_born_foreground: bool,
     pub related_dragging: bool,
+    pub focus_after_drag: bool,
     pub modes: window_mode::Modes,
 }
 
@@ -46,8 +47,9 @@ pub(super) struct Views {
     pub(super) close_requests: std::collections::BTreeSet<u64>,
     pub(super) background_restores: std::collections::BTreeSet<u64>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
-    focus_request: Option<u64>,
-    native_selection: Option<u64>,
+    pub(super) focus_request: Option<u64>,
+    pub(super) native_selection: Option<u64>,
+    pub(super) native_selection_retries: u8,
     follow: ForegroundFollow,
     drop_focus: Option<DropFocus>,
     pub(super) related: crate::related_windows::RelatedWindows,
@@ -60,6 +62,12 @@ pub(super) struct Views {
 }
 
 impl Views {
+    pub(super) fn parked_has_input_focus(&self, id: u64) -> bool {
+        self.parked
+            .get(&id)
+            .is_some_and(|view| view.viewer.has_input_focus())
+    }
+
     pub fn new(
         device: Arc<Device>,
         decoder: DecoderOptions,
@@ -74,6 +82,7 @@ impl Views {
             deferred_api_view: None,
             focus_request: None,
             native_selection: None,
+            native_selection_retries: 0,
             follow: ForegroundFollow::default(),
             drop_focus: None,
             related: Default::default(),
@@ -199,6 +208,7 @@ impl Views {
             related_foreground_once: false,
             related_born_foreground: false,
             related_dragging: false,
+            focus_after_drag: false,
             modes: Default::default(),
         })
     }
@@ -565,9 +575,10 @@ impl Client {
     }
 
     fn finish_related_drags(&mut self) {
-        if self.is_pointer_drag_active() {
+        if self.is_pointer_drag_active() || self.core.view_transition() {
             return;
         }
+        self.view.viewer.set_merged_drag_hidden(false);
         let mut finished = false;
         for (id, view) in &mut self.views.parked {
             if !view.related_dragging {
@@ -595,6 +606,42 @@ impl Client {
                 self.views.follow.settled = Some(local);
             }
             self.views.follow.changed = true;
+        }
+        let local_viewer_foreground = self.view.viewer.is_foreground()
+            || self.views.parked.values().any(|v| v.viewer.is_foreground());
+        if !local_viewer_foreground {
+            return;
+        }
+        let foreground_root = crate::window_catalog::foreground_root(&self.core.windows);
+        let focus_target = self
+            .views
+            .parked
+            .iter()
+            .filter(|(_, view)| {
+                view.focus_after_drag
+                    && view
+                        .video
+                        .header()
+                        .is_some_and(|h| self.core.accepts_view_frame(h))
+            })
+            .max_by_key(|(id, _)| {
+                let is_fg = self
+                    .core
+                    .retained
+                    .get(id)
+                    .and_then(|a| a.target.window_id())
+                    .is_some_and(|wid| foreground_root == Some(wid));
+                (is_fg, **id)
+            })
+            .map(|(id, _)| *id);
+        if let Some(target_id) = focus_target {
+            for view in self.views.parked.values_mut() {
+                view.focus_after_drag = false;
+            }
+            if let Some(view) = self.views.parked.get(&target_id) {
+                self.views.follow.changed = false;
+                view.viewer.show_mapping();
+            }
         }
     }
 
@@ -786,6 +833,7 @@ impl Client {
             view.related_born_foreground = related_born_fg;
             if related_opening && Some(attachment.id) != next && self.is_pointer_drag_active() {
                 view.related_dragging = true;
+                view.focus_after_drag = true;
                 view.viewer.set_drag_passthrough(true);
             }
             if Some(attachment.id) != next
@@ -842,10 +890,17 @@ impl Client {
             None => self.views.idle.take().context("idle viewer is missing")?,
         };
         next_view.related_dragging = false;
+        next_view.focus_after_drag = false;
         next_view.viewer.set_drag_passthrough(false);
+        next_view.viewer.set_merged_drag_hidden(false);
         let previous = std::mem::replace(&mut self.view, next_view);
+        previous.viewer.set_merged_drag_hidden(false);
+        self.views.native_selection_retries = 0;
         match previous.attachment {
             Some(id) if allowed && self.core.retained.contains_key(&id) => {
+                if previous.viewer.is_transient_popup() {
+                    self.views.close_requests.insert(id);
+                }
                 self.views.parked.insert(id, previous);
             }
             Some(_) => {}
@@ -858,8 +913,8 @@ impl Client {
         self.restoration = None;
         self.desktop_picture = None;
         self.caption_menu = None;
-        self.transient_popup_focused = false;
         let focused = self.view.viewer.has_input_focus();
+        self.transient_popup_focused = self.view.viewer.is_transient_popup() && focused;
         self.core.input.focus(focused);
         if focused {
             self.reconcile_keyboard_blockers("view_switch");
@@ -983,9 +1038,18 @@ impl Client {
                 self.views.focus_request = Some(id);
             }
             viewer::Event::Focus(true) if view.viewer.has_input_focus() => {
-                self.views.focus_request = Some(id)
+                self.views.focus_request = Some(id);
+                self.views.native_selection_retries = 0;
+                for slot in self.views.parked.values_mut() {
+                    slot.focus_after_drag = false;
+                }
             }
-            viewer::Event::Focus(false) => view.modes.lost_focus(),
+            viewer::Event::Focus(false) => {
+                view.modes.lost_focus();
+                if view.viewer.is_transient_popup() {
+                    self.views.close_requests.insert(id);
+                }
+            }
             viewer::Event::Unmap => {
                 self.views.close_requests.insert(id);
                 self.views.related.closing(&self.core, id);

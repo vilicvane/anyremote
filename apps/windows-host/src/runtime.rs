@@ -251,6 +251,7 @@ struct Runtime {
     authority: Authority,
     input_desktop: desktop_state::Observer,
     desktop_ready_revision: Option<u64>,
+    desktop_ready_announced: Option<u64>,
     last_ordinary_owner: Option<u64>,
     uac_target: tokio::sync::watch::Sender<Option<u64>>,
     clipboard_sync_allowed: tokio::sync::watch::Sender<bool>,
@@ -448,6 +449,7 @@ pub(crate) fn run(
             authority,
             input_desktop,
             desktop_ready_revision: None,
+            desktop_ready_announced: None,
             last_ordinary_owner: None,
             uac_target: uac_tx,
             clipboard_sync_allowed: clipboard_sync_tx,
@@ -606,6 +608,7 @@ pub(crate) fn run(
             runtime.observe();
             runtime.set_stage(stall_watchdog::Stage::MainHeldMoves, 0);
             runtime.expire_pending_thread_drag();
+            runtime.check_deferred_close_retirement();
             runtime.advance_launch_handoffs();
             runtime.advance_held_moves();
             runtime.announce_attention();
@@ -729,6 +732,7 @@ impl Runtime {
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.held_move_deadline())
             .chain(self.pending_thread_drag_deadline())
+            .chain(self.deferred_close_deadline())
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.workspace_launch.as_ref().map(|launch| launch.next))
@@ -753,7 +757,15 @@ impl Runtime {
             })
     }
     fn require_observed(&mut self) -> Result<()> {
-        self.observe();
+        for attempt in 0..3 {
+            self.observe();
+            if self.check_observed().is_ok() {
+                return Ok(());
+            }
+            if attempt == 2 || !self.window_revision_advanced() {
+                break;
+            }
+        }
         self.check_observed()
     }
 
@@ -974,7 +986,7 @@ impl Runtime {
                         },
                     );
                     self.control_event(connection, self.input_desktop_event());
-                    if let Some(revision) = self.desktop_ready_revision {
+                    if let Some(revision) = self.announced_ready_revision() {
                         self.control_event(connection, ServerEvent::InputDesktopReady { revision });
                     }
                     if let Some(error) = &self.worker_error {
@@ -1223,6 +1235,7 @@ impl Runtime {
                             (window_id, member.target.hwnd(), member.snapshot.thread_id)
                         })
                     });
+                let deferred_close = self.take_deferred_close(attachment);
                 let cleanup = self.retire(connection, attachment)?;
                 if let Some((window_id, hwnd, thread_id)) = popup_to_dismiss {
                     dismiss_transient_popup(hwnd, thread_id);
@@ -1242,6 +1255,9 @@ impl Runtime {
                         cleanup,
                     },
                 );
+                if let Some(deferred) = deferred_close {
+                    self.flush_deferred_close_events(deferred);
+                }
                 if !pending_cleanup {
                     self.lease_changed();
                 }
@@ -1935,12 +1951,20 @@ impl Runtime {
         if self.parallel.parked.is_empty() && matches!(text, CleanupResult::Complete) {
             text = self.advance_parked_placements(true);
         }
+        let deferred_close = self
+            .active
+            .as_mut()
+            .and_then(|active| active.view.window_mut().ok())
+            .and_then(|view| view.deferred_close_retirement.take());
         let result = self
             .active
             .take()
             .expect("attachment checked")
             .retire(&mut self.state, text);
         self.media_routes.retire(attachment);
+        if let Some(deferred) = deferred_close {
+            self.flush_deferred_close_events(deferred);
+        }
         if self.diagnostics {
             native::trace("attachment_drop_end", Some(attachment));
         }
@@ -1952,6 +1976,7 @@ impl Runtime {
             return;
         };
         let (connection, attachment) = (active.identity.connection_id, active.identity.id);
+        let deferred_close = self.take_deferred_close(attachment);
         match self.retire(connection, attachment) {
             Ok(cleanup) => self.control_event(
                 connection,
@@ -1969,6 +1994,9 @@ impl Runtime {
                 },
             ),
         }
+        if let Some(deferred) = deferred_close {
+            self.flush_deferred_close_events(deferred);
+        }
         self.lease_changed();
     }
 
@@ -1980,12 +2008,7 @@ impl Runtime {
         {
             self.log_pipeline_snapshot(connection, "disconnect", true);
         }
-        let had_client = self.clients.remove(&connection).map(|client| {
-            let _ = client.cancellation.cancel();
-        });
-        if self.clients.is_empty() {
-            self.media_routes.set_bitrate_scale(100);
-        }
+        let had_client = self.clients.contains_key(&connection);
         let had_active = self
             .active
             .as_ref()
@@ -1995,7 +2018,7 @@ impl Runtime {
             .parked
             .values()
             .any(|view| view.identity.connection_id == connection);
-        if had_client.is_none()
+        if !had_client
             && !had_active
             && !had_parallel
             && self.last_ordinary_owner != Some(connection)
@@ -2032,6 +2055,12 @@ impl Runtime {
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);
         self.cancel_broker_bind(connection);
+        if let Some(client) = self.clients.remove(&connection) {
+            let _ = client.cancellation.cancel();
+        }
+        if self.clients.is_empty() {
+            self.media_routes.set_bitrate_scale(100);
+        }
         self.retire_parallel(
             Some(connection),
             RetirementReason::Failure(Self::failure(
@@ -2651,6 +2680,7 @@ impl Runtime {
         if !cleanup_reported && previous_lease != self.state.snapshot().lease {
             self.lease_changed();
         }
+        self.check_deferred_close_retirement();
         if button_changed
             && accepted
             && matches!(
@@ -2916,13 +2946,23 @@ impl Runtime {
             t_catalog = after_catalog
                 .saturating_duration_since(after_eligible)
                 .as_millis();
-            let directory = observation.directory()?;
+            let mut directory = observation.directory()?;
             let after_dir = Instant::now();
             t_dir = after_dir
                 .saturating_duration_since(after_catalog)
                 .as_millis();
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
+            }
+            if let Some(deferred) = self
+                .active
+                .as_ref()
+                .and_then(|active| active.view.window().ok())
+                .and_then(|view| view.deferred_close_retirement)
+                && !directory.contains_key(&deferred.window_id)
+                && let Some(hidden) = self.announced.get(&deferred.window_id).cloned()
+            {
+                directory.insert(deferred.window_id, hidden);
             }
             // Finish every native metadata read before replacing either the
             // authority graph or the snapshot served to joining connections.
@@ -2947,7 +2987,7 @@ impl Runtime {
             // not preserve input using the superseded directory.
             published = true;
             let changes = self.catalog.apply(observation);
-            self.announced = directory;
+            let previous_announced = std::mem::replace(&mut self.announced, directory);
             self.observed_desktop_revision = desktop_revision;
             for window_id in changes.closed {
                 let retired: Vec<_> = self
@@ -2961,6 +3001,9 @@ impl Runtime {
                     self.retire_view_unsolicited(id, RetirementReason::SourceClosed);
                 }
                 self.assets.cancel(None, Some(window_id));
+                if self.defer_closed_sibling_drag(window_id, &previous_announced) {
+                    continue;
+                }
                 if let Some(active) = self
                     .active
                     .as_ref()
@@ -2968,9 +3011,7 @@ impl Runtime {
                 {
                     let target = &active.view.window()?.target;
                     let reason = if target.validate().is_err()
-                        || target
-                            .snapshot()
-                            .is_ok_and(|snapshot| !snapshot.visible && !snapshot.minimized)
+                        || target.snapshot().is_ok_and(|snapshot| !snapshot.visible)
                     {
                         RetirementReason::SourceClosed
                     } else {
@@ -2984,6 +3025,14 @@ impl Runtime {
                 self.broadcast(ServerEvent::WindowClosed { window_id });
             }
             for app_id in changes.applications_closed {
+                if let Some(active) = self.active.as_mut()
+                    && active.identity.target.app_id() == Some(app_id)
+                    && let Ok(view) = active.view.window_mut()
+                    && let Some(deferred) = view.deferred_close_retirement.as_mut()
+                {
+                    deferred.app_id = Some(app_id);
+                    continue;
+                }
                 if self.handoff_adopted_apps.remove(&app_id).is_some() {
                     self.broadcast(ServerEvent::AppExited {
                         app_id,
@@ -3153,6 +3202,153 @@ impl Runtime {
             .map(|pending| pending.deadline)
     }
 
+    fn deferred_close_deadline(&self) -> Option<Instant> {
+        self.active
+            .as_ref()?
+            .view
+            .window()
+            .ok()?
+            .deferred_close_retirement
+            .map(|deferred| deferred.deadline)
+    }
+
+    /// Defers `SourceClosed` retirement when a dragged single-tab root closes
+    /// while LMB is still physically held and a live same-thread sibling owns
+    /// foreground/capture (for example, merging a Chrome tab window back into a
+    /// sibling window's tab strip before physical button-up).
+    fn defer_closed_sibling_drag(
+        &mut self,
+        window_id: u64,
+        previous_announced: &HashMap<u64, WindowInfo>,
+    ) -> bool {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        if active.identity.target.window_id() != Some(window_id) {
+            return false;
+        }
+        let Ok(view) = active.view.window() else {
+            return false;
+        };
+        if view.deferred_close_retirement.is_some() {
+            return true;
+        }
+        if !view.input.owns_button(anyremote_input::Button::Left) {
+            return false;
+        }
+        let Some(original) = self
+            .active_drag_original()
+            .filter(|orig| orig.id.value() == window_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let sibling_owns_drag = matches!(
+            crate::runtime::hit_test::thread_drag_owner_retry(&view.input, &original, &original),
+            Ok(Some(
+                anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
+                    | anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
+            ))
+        );
+        if !sibling_owns_drag {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(active) = self.active.as_mut()
+            && let Ok(view) = active.view.window_mut()
+        {
+            view.deferred_close_retirement = Some(crate::attachment::DeferredCloseRetirement {
+                window_id,
+                app_id: None,
+                deadline: now + Duration::from_secs(30),
+            });
+            view.retain_pending_thread_drag(now);
+        }
+        if let Some(mut hidden) = previous_announced.get(&window_id).cloned() {
+            hidden.visible = false;
+            hidden.foreground = false;
+            hidden.minimized = false;
+            self.announced.insert(window_id, hidden.clone());
+            self.broadcast(ServerEvent::WindowChanged {
+                root_translation: None,
+                window: hidden,
+            });
+        }
+        true
+    }
+
+    fn deferred_sibling_drag_alive(&mut self) -> bool {
+        let drag_original = self.active_drag_original().cloned();
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        let Ok(view) = active.view.window_mut() else {
+            return false;
+        };
+        let Some(deferred) = view.deferred_close_retirement else {
+            return false;
+        };
+        let now = Instant::now();
+        if now >= deferred.deadline || !view.input.owns_button(anyremote_input::Button::Left) {
+            return false;
+        }
+        let Some(original) = drag_original.filter(|orig| orig.id.value() == deferred.window_id)
+        else {
+            return false;
+        };
+        match crate::runtime::hit_test::thread_drag_owner_retry(&view.input, &original, &original) {
+            Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_))) => {
+                view.pending_thread_drag = None;
+                true
+            }
+            Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(_))) => {
+                view.retain_pending_thread_drag(now)
+            }
+            _ => false,
+        }
+    }
+
+    fn take_deferred_close(
+        &mut self,
+        attachment: u64,
+    ) -> Option<crate::attachment::DeferredCloseRetirement> {
+        self.active
+            .as_mut()
+            .filter(|active| active.identity.id == attachment)
+            .and_then(|active| active.view.window_mut().ok())
+            .and_then(|view| view.deferred_close_retirement.take())
+    }
+
+    fn flush_deferred_close_events(
+        &mut self,
+        deferred: crate::attachment::DeferredCloseRetirement,
+    ) {
+        self.announced.remove(&deferred.window_id);
+        self.broadcast(ServerEvent::WindowClosed {
+            window_id: deferred.window_id,
+        });
+        if let Some(app_id) = deferred.app_id {
+            if self.handoff_adopted_apps.remove(&app_id).is_some() {
+                self.broadcast(ServerEvent::AppExited {
+                    app_id,
+                    exit_code: Some(0),
+                });
+            }
+            self.broadcast(ServerEvent::AppClosed { app_id });
+        }
+    }
+
+    fn check_deferred_close_retirement(&mut self) {
+        let has_deferred = self
+            .active
+            .as_ref()
+            .and_then(|active| active.view.window().ok())
+            .is_some_and(|view| view.deferred_close_retirement.is_some());
+        if has_deferred && !self.deferred_sibling_drag_alive() {
+            self.retire_unsolicited(RetirementReason::SourceClosed);
+        }
+    }
+
     fn expire_pending_thread_drag(&mut self) {
         let drag_original = self.active_drag_original().cloned();
         let should_release = {
@@ -3257,6 +3453,14 @@ impl Runtime {
             // a window-family grant. Desktop mappings are checked separately.
             return Ok(());
         };
+        if active
+            .view
+            .window()
+            .is_ok_and(|view| view.deferred_close_retirement.is_some())
+        {
+            self.check_deferred_close_retirement();
+            return Ok(());
+        }
         let Some(root) = self
             .catalog
             .members
@@ -3672,18 +3876,23 @@ fn transient_popup_is_foreground(snapshot: &anyremote_windows_control::WindowSna
 }
 
 fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
-    use windows::Win32::{
-        Foundation::{LPARAM, WPARAM},
-        UI::{
-            Input::KeyboardAndMouse::VK_ESCAPE,
-            WindowsAndMessaging::{
-                GUITHREADINFO, GetGUIThreadInfo, IsWindow, IsWindowVisible, WM_CANCELMODE,
-                WM_KEYDOWN, WM_KEYUP,
+    use windows::{
+        Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Input::KeyboardAndMouse::VK_ESCAPE,
+                WindowsAndMessaging::{
+                    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, GUITHREADINFO,
+                    GetForegroundWindow, GetGUIThreadInfo, GetShellWindow,
+                    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow,
+                    WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_KEYDOWN, WM_KEYUP,
+                },
             },
         },
+        core::w,
     };
-    // SAFETY: asynchronous dismissal messages posted to an already-authorized
-    // popup menu HWND being detached by the client.
+    // SAFETY: asynchronous dismissal messages and neutral foreground transfer
+    // for an already-authorized popup menu HWND being detached by the client.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return;
@@ -3693,7 +3902,7 @@ fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        if GetGUIThreadInfo(thread_id, &mut info).is_ok()
+        let menu_owner = if GetGUIThreadInfo(thread_id, &mut info).is_ok()
             && !info.hwndMenuOwner.0.is_null()
             && info.hwndMenuOwner != hwnd
             && IsWindow(Some(info.hwndMenuOwner)).as_bool()
@@ -3704,10 +3913,46 @@ fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
                 WPARAM(0),
                 LPARAM(0),
             );
-        }
+            Some(info.hwndMenuOwner)
+        } else {
+            None
+        };
         let esc = WPARAM(usize::from(VK_ESCAPE.0));
         let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, esc, LPARAM(0x0001_0001));
         let _ = PostMessageW(Some(hwnd), WM_KEYUP, esc, LPARAM(0xC001_0001));
+
+        // Custom-drawn tray context menus (DUI/Qt/Electron/WPF) generally
+        // ignore WM_CANCELMODE and VK_ESCAPE and dismiss only when deactivated
+        // (WM_ACTIVATE(WA_INACTIVE) / WM_ACTIVATEAPP / WM_KILLFOCUS). Transfer
+        // foreground away to a neutral shell window outside `thread_id`.
+        let fg = GetForegroundWindow();
+        let popup_owns_fg = fg == hwnd
+            || menu_owner == Some(fg)
+            || (!fg.0.is_null() && GetWindowThreadProcessId(fg, None) == thread_id);
+        if popup_owns_fg {
+            let mut neutral = GetShellWindow();
+            if neutral.0.is_null()
+                || !IsWindow(Some(neutral)).as_bool()
+                || GetWindowThreadProcessId(neutral, None) == thread_id
+            {
+                neutral = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
+            }
+            if !neutral.0.is_null()
+                && IsWindow(Some(neutral)).as_bool()
+                && GetWindowThreadProcessId(neutral, None) != thread_id
+            {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = SetForegroundWindow(neutral);
+            }
+        }
+        if !popup_owns_fg || GetForegroundWindow() == hwnd {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_ACTIVATE,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -3964,5 +4209,121 @@ mod target_tests {
             None
         );
         assert_eq!(known_folder_aumid_exe_name("AnyRemote.Desktop"), None);
+    }
+
+    #[test]
+    fn dismiss_transient_popup_deactivates_custom_popup_ignoring_cancelmode_and_escape() {
+        crate::runtime::native_test_desktop::run(|| {
+            use std::sync::OnceLock;
+            use windows::{
+                Win32::{
+                    Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
+                    System::Threading::GetCurrentThreadId,
+                    UI::WindowsAndMessaging::{
+                        DefWindowProcW, DispatchMessageW, GetWindowLongPtrW, IsWindowVisible, MSG,
+                        PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SetForegroundWindow,
+                        ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_KEYDOWN,
+                        WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE,
+                    },
+                },
+                core::w,
+            };
+
+            // Models custom DUI/Qt/Electron tray menus (such as TXMenuWindow) that
+            // ignore WM_CANCELMODE and VK_ESCAPE and hide only on WM_ACTIVATE(WA_INACTIVE).
+            unsafe extern "system" fn deactivate_only_popup_proc(
+                hwnd: HWND,
+                message: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                if message == WM_CANCELMODE || message == WM_KEYDOWN {
+                    return LRESULT(0);
+                }
+                if message == WM_ACTIVATE && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    // SAFETY: hides only this test's own popup HWND.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    return LRESULT(0);
+                }
+                // SAFETY: default Win32 handling for all other messages on this test class.
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+
+            static CLASS: OnceLock<()> = OnceLock::new();
+            CLASS.get_or_init(|| {
+                // SAFETY: static test window class in this process only.
+                unsafe {
+                    assert_ne!(
+                        RegisterClassW(&WNDCLASSW {
+                            lpfnWndProc: Some(deactivate_only_popup_proc),
+                            hInstance: HINSTANCE::default(),
+                            lpszClassName: w!("AnyRemote.Test.DeactivateOnlyTrayPopup"),
+                            ..Default::default()
+                        }),
+                        0
+                    );
+                }
+            });
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys only this private-desktop test HWND.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            // SAFETY: opt out only this fresh private UI thread before its first
+            // top-level WM_CREATE so implicit IME helper threads cannot retain
+            // the private test desktop across CloseDesktop.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            // SAFETY: creates a visible foreground popup on the isolated private test desktop.
+            let popup = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    w!("AnyRemote.Test.DeactivateOnlyTrayPopup"),
+                    w!("custom-tray-menu"),
+                    WS_POPUP | WS_VISIBLE,
+                    40,
+                    40,
+                    200,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            // SAFETY: private-desktop thread owns the popup window.
+            let tid = unsafe {
+                let _ = SetForegroundWindow(popup.0);
+                assert!(IsWindowVisible(popup.0).as_bool());
+                let _ = GetWindowLongPtrW(popup.0, GWL_STYLE);
+                GetCurrentThreadId()
+            };
+
+            dismiss_transient_popup(popup.0, tid);
+
+            // SAFETY: pump posted dismissal messages queued for this thread's test popup.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(popup.0), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+                assert!(
+                    !IsWindowVisible(popup.0).as_bool(),
+                    "custom popup ignoring WM_CANCELMODE/VK_ESCAPE must hide on deactivation"
+                );
+            }
+        });
     }
 }

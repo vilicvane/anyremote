@@ -170,7 +170,11 @@ impl Runtime {
         let original_snapshot = press.original.clone();
         let current = {
             let view = self.active.as_ref().context("view ended")?.view.window()?;
-            deferred::prewrite_read(|| view.target.snapshot())?
+            if view.deferred_close_retirement.is_some() {
+                original_snapshot.clone()
+            } else {
+                deferred::prewrite_read(|| view.target.snapshot())?
+            }
         };
         if let Some(handled) = self.try_thread_drag_input(req, &current)? {
             return Ok(handled);

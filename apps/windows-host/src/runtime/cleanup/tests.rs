@@ -377,6 +377,7 @@ fn broker_runtime_with_supervisor(
         authority: crate::windows_session::tests::local_granted(),
         input_desktop: super::super::desktop_state::Observer::test_default(),
         desktop_ready_revision: Some(1),
+        desktop_ready_announced: Some(1),
         last_ordinary_owner: None,
         uac_target: tokio::sync::watch::channel(None).0,
         clipboard_sync_allowed: tokio::sync::watch::channel(false).0,

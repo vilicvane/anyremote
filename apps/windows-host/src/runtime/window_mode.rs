@@ -113,9 +113,9 @@ impl Runtime {
             member.role == WindowRole::Independent && member.target.id() == target.id(),
             "window mode needs an independent root"
         );
-        let current = target.snapshot()?;
+        let current = target.snapshot_settled()?;
         ensure!(
-            (current.visible || current.minimized) && current.enabled,
+            current.visible && current.enabled,
             "source window is hidden or disabled"
         );
         Ok(target.clone())

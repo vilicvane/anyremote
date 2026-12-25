@@ -2075,6 +2075,27 @@ impl Viewer {
         }
     }
 
+    /// Visually hides a single-tab mapped window after it merges into a
+    /// same-thread sibling mid-drag, revealing the sibling's live tab strip
+    /// underneath while preserving local HWND focus and `SetCapture` until UP.
+    pub(crate) fn set_merged_drag_hidden(&self, hidden: bool) {
+        if self.state.merged_drag_hidden.replace(hidden) == hidden {
+            return;
+        }
+        // SAFETY: updates only this GUI thread's owned top-level viewer HWND.
+        // On success SetWindowRgn takes ownership of the GDI region handle.
+        unsafe {
+            if hidden {
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                if !rgn.is_invalid() && SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
+                    let _ = DeleteObject(rgn.into());
+                }
+            } else {
+                let _ = SetWindowRgn(self.hwnd, None, true);
+            }
+        }
+    }
+
     pub(crate) fn reposition_related_client(&self, client: [i32; 4], raise_above: bool) {
         let _scope = self.state.enter();
         // SAFETY: repositions only this thread's own passive viewer HWND without activating it.
@@ -2260,6 +2281,7 @@ impl Viewer {
 
     pub fn hide_mapping(&self) {
         self.end_feedback();
+        self.set_merged_drag_hidden(false);
         let _scope = self.state.enter();
         popup::clear();
         self.state.left_press.set(None);

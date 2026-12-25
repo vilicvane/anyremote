@@ -38,6 +38,7 @@ impl Runtime {
             self.last_ordinary_owner = Some(parked.identity.connection_id);
         }
         self.desktop_ready_revision = None;
+        self.desktop_ready_announced = None;
         self.authority.invalidate_mode_permits();
         self.broadcast(ServerEvent::InputDesktopChanged {
             revision: snapshot.revision,
@@ -113,9 +114,14 @@ impl Runtime {
         }
     }
 
+    pub(super) fn announced_ready_revision(&self) -> Option<u64> {
+        self.desktop_ready_revision
+            .filter(|&revision| self.desktop_ready_announced == Some(revision))
+    }
+
     pub(super) fn confirm_input_desktop(&mut self) {
         let current = self.input_desktop.current();
-        if self.desktop_ready_revision == Some(current.revision)
+        if self.announced_ready_revision() == Some(current.revision)
             || current.state != InputDesktopState::DefaultActive
             || !self.authority.allowed()
             || self.active.is_some()
@@ -139,6 +145,9 @@ impl Runtime {
             // Readiness can change without any HWND event. Publish surviving
             // and newly created roots before InputDesktopReady so client
             // DesktopResume sees the post-interruption catalog immediately.
+            // Keep desktop_ready_revision set across observation_recovery so
+            // subsequent observe() retries preserve the new desktop epoch while
+            // withholding InputDesktopReady until observation seals cleanly.
             self.observe();
             if !self.ordinary_desktop_ready()
                 || self.desktop_ready_revision != Some(current.revision)
@@ -146,10 +155,10 @@ impl Runtime {
                 return;
             }
             if self.observation_recovery.is_some() {
-                self.desktop_ready_revision = None;
                 return;
             }
         }
+        self.desktop_ready_announced = Some(current.revision);
         self.refresh_attention();
         self.broadcast(ServerEvent::InputDesktopReady {
             revision: current.revision,

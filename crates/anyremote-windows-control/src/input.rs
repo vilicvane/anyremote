@@ -924,7 +924,18 @@ impl InputController {
         }
 
         self.desktop.ensure_active()?;
-        origin.validate()?;
+        let origin_live = match origin.validate() {
+            Ok(()) => true,
+            Err(Error::Closed | Error::StaleTarget) => false,
+            Err(error) => return Err(error),
+        };
+        let owns_sibling_window = |hwnd: HWND| {
+            if origin_live {
+                origin.owns_thread_capture(hwnd)
+            } else {
+                origin.owns_cleanup_thread_capture(hwnd)
+            }
+        };
         self.keyboard
             .backend()
             .check_foreign_modifiers(current.thread_id, &keys.pressed)?;
@@ -950,7 +961,7 @@ impl InputController {
                     IsWindowVisible(move_hwnd).as_bool(),
                 )
             };
-            if root == move_hwnd && origin.owns_thread_capture(move_hwnd)? {
+            if root == move_hwnd && owns_sibling_window(move_hwnd)? {
                 if source_gui.hwndCapture == move_hwnd
                     && fg_gui.hwndCapture == move_hwnd
                     && fg_gui.hwndMoveSize == move_hwnd
@@ -971,7 +982,8 @@ impl InputController {
         //    app-driven SetWindowPos + live capture, e.g. 1-tab window drag,
         //    including maximized drag-to-restore while WS_MAXIMIZE is still
         //    clearing or once restored).
-        if current.foreground
+        if origin_live
+            && current.foreground
             && foreground == origin.hwnd()
             && current.visible
             && current.enabled
@@ -1031,7 +1043,8 @@ impl InputController {
             // Brief foreground gap while a same-thread sibling closes/re-docks
             // back into the original root window (GetForegroundWindow() is
             // transiently NULL while our UI thread holds active/capture state).
-            if foreground.0.is_null()
+            if origin_live
+                && foreground.0.is_null()
                 && current.visible
                 && current.enabled
                 && !current.minimized
@@ -1060,10 +1073,10 @@ impl InputController {
                 IsWindowVisible(candidate).as_bool(),
             )
         };
-        if root != candidate || !visible || !origin.owns_thread_capture(candidate)? {
+        if root != candidate || !visible || !owns_sibling_window(candidate)? {
             return Ok(None);
         }
-        if !fg_gui.hwndCapture.0.is_null() && !origin.owns_thread_capture(fg_gui.hwndCapture)? {
+        if !fg_gui.hwndCapture.0.is_null() && !owns_sibling_window(fg_gui.hwndCapture)? {
             return Ok(None);
         }
 
@@ -1112,19 +1125,33 @@ impl InputController {
             // Screen-space thread drags intentionally move the window and update
             // sibling/root animations; validate live identity and active thread-
             // drag ownership rather than demanding static pre-move revisions.
+            // If a single-tab origin HWND closed mid-drag after transferring
+            // capture to a live same-thread sibling (e.g. Chrome tab re-dock),
+            // continue routing screen-space moves solely while SiblingActive holds.
             let sample = self
                 .keyboard
                 .backend()
                 .find(geometry.id)
                 .and_then(|target| target.snapshot());
-            let Some(current) = observed_move_geometry(sample, true)? else {
-                return Ok(None);
+            let (current, origin_closed) = match sample {
+                Err(Error::Closed | Error::StaleTarget) => (original.clone(), true),
+                other => {
+                    let Some(current) = observed_move_geometry(other, true)? else {
+                        return Ok(None);
+                    };
+                    (current, false)
+                }
             };
             if current.id != original.id {
                 return Err(Error::StaleTarget);
             }
             let owner = match self.thread_drag_owner(original, &current) {
-                Ok(Some(owner)) if owner.is_active() => owner,
+                Ok(Some(owner))
+                    if owner.is_active() && (!origin_closed || owner.is_sibling()) =>
+                {
+                    owner
+                }
+                Ok(None) if origin_closed => return Err(Error::Closed),
                 Ok(_) | Err(Error::StateChanged) => return Ok(None),
                 Err(error) => return Err(error),
             };
@@ -1150,6 +1177,7 @@ impl InputController {
             };
             match self.thread_drag_owner(original, &current) {
                 Ok(Some(live)) if live == owner => {}
+                Ok(None) if origin_closed => return Err(Error::Closed),
                 Ok(_) | Err(Error::StateChanged) => return Ok(None),
                 Err(error) => return Err(error),
             }
@@ -1181,18 +1209,24 @@ impl InputController {
                 .backend()
                 .find(geometry.id)
                 .and_then(|target| target.snapshot());
-            let Some(current) = observed_move_geometry(sample, true)? else {
-                return Ok(false);
+            let (current, origin_closed) = match sample {
+                Err(Error::Closed | Error::StaleTarget) => (original.clone(), true),
+                other => {
+                    let Some(current) = observed_move_geometry(other, true)? else {
+                        return Ok(false);
+                    };
+                    (current, false)
+                }
             };
             if current.id != original.id {
                 return Err(Error::StaleTarget);
             }
             match self.thread_drag_owner(original, &current) {
+                Ok(Some(ThreadDragOwner::SiblingActive(_))) => {}
                 Ok(Some(
-                    ThreadDragOwner::SourceMove { .. }
-                    | ThreadDragOwner::SourcePending
-                    | ThreadDragOwner::SiblingActive(_),
-                )) => {}
+                    ThreadDragOwner::SourceMove { .. } | ThreadDragOwner::SourcePending,
+                )) if !origin_closed => {}
+                Ok(None) if origin_closed => return Err(Error::Closed),
                 Ok(_) | Err(Error::StateChanged) => return Ok(false),
                 Err(error) => return Err(error),
             }
@@ -3525,5 +3559,117 @@ mod tests {
             "expected CleanupPending before Escape is processed, got {first:?}"
         );
         second.expect("second cancel_pointer must succeed once sibling processes Escape");
+    }
+
+    #[test]
+    fn dead_origin_retains_same_thread_sibling_ownership_and_rejects_foreign_windows() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+        use windows::core::w;
+
+        // SAFETY: Creates hidden test windows on this test thread; both are cleaned up below.
+        let (origin, sibling) = unsafe {
+            let origin = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("merged tab origin"),
+                WS_POPUP | WS_VISIBLE,
+                10,
+                10,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let sibling = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("merge target sibling"),
+                WS_POPUP | WS_VISIBLE,
+                40,
+                40,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (origin, sibling)
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(origin).unwrap();
+        let original = tracked.snapshot_settled().unwrap();
+        let mut controller = InputController::new(tracked.clone()).unwrap();
+        let scope = ClickReset::new(
+            controller.keyboard.backend().click_reset.clone(),
+            ClickTarget::Window(original.id),
+        );
+        controller
+            .keyboard(1, &[KeyboardEvent::KeyboardReset { epoch: 1 }])
+            .unwrap();
+        drop(scope);
+        controller.pointer_targets.push((
+            Button::Left,
+            PointerTarget::Window(tracked.clone(), WindowMotion::new(&original)),
+        ));
+        struct NoopButtons;
+        impl anyremote_input::ButtonBackend for NoopButtons {
+            type Error = std::convert::Infallible;
+            fn insert(&mut self, _: Button, _: bool) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        controller
+            .buttons
+            .set(Button::Left, true, &mut NoopButtons)
+            .unwrap();
+
+        // SAFETY: Transfer capture to same-thread sibling and destroy origin (tab merge).
+        unsafe {
+            SetCapture(sibling);
+            let _ = DestroyWindow(origin);
+        }
+
+        assert!(
+            matches!(tracked.validate(), Err(Error::Closed | Error::StaleTarget)),
+            "origin HWND must report closed after DestroyWindow"
+        );
+        assert!(
+            tracked.owns_cleanup_thread_capture(sibling).unwrap(),
+            "dead origin must still recognize live same-thread sibling capture"
+        );
+        // SAFETY: read-only desktop handle check against foreign window ownership.
+        let desktop_hwnd = unsafe { GetDesktopWindow() };
+        assert!(
+            !tracked.owns_cleanup_thread_capture(desktop_hwnd).unwrap(),
+            "dead origin must reject foreign windows"
+        );
+
+        // Even after origin destruction, thread_drag_owner must NOT error with
+        // Error::Closed; it either classifies the sibling or returns Ok(None)
+        // if an external window currently holds foreground on the host desktop.
+        let classification = controller.thread_drag_owner(&original, &original);
+
+        // Clear synthetic button state, release capture, and destroy sibling.
+        controller
+            .buttons
+            .set(Button::Left, false, &mut NoopButtons)
+            .unwrap();
+        controller.pointer_targets.clear();
+        // SAFETY: Releases this test thread's capture and destroys its own test HWND.
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(sibling);
+        }
+
+        assert!(
+            classification.is_ok(),
+            "dead-origin thread_drag_owner must not fail with Closed: {classification:?}"
+        );
     }
 }

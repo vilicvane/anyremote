@@ -22,6 +22,17 @@ pub(crate) struct PendingThreadDrag {
     pub deadline: std::time::Instant,
 }
 
+/// Bounded deferment when an active dragged root closes while a live
+/// same-thread sibling window takes foreground and pointer capture (for
+/// example, merging a single-tab browser window back into a sibling tab strip
+/// before the user physically releases LMB).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeferredCloseRetirement {
+    pub window_id: u64,
+    pub app_id: Option<u64>,
+    pub deadline: std::time::Instant,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DragPress {
     pub down: anyremote_session::RequestId,
@@ -34,6 +45,9 @@ pub(crate) struct WindowView {
     pub drag_visual_press: Option<DragPress>,
     /// Bounded transition window for a same-thread drag handoff or capture gap.
     pub pending_thread_drag: Option<PendingThreadDrag>,
+    /// Deferred SourceClosed retirement while a live same-thread sibling holds
+    /// the ongoing LMB drag capture.
+    pub deferred_close_retirement: Option<DeferredCloseRetirement>,
     /// Ended epoch retained when a passive view receives a fresh native owner.
     pub input_epoch_floor: u64,
     pub previous: WindowSnapshot,

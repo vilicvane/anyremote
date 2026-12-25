@@ -335,6 +335,10 @@ pub(crate) struct Catalog {
     /// Standalone transient popups (such as notification-area context menus)
     /// explicitly admitted on the authorized desktop until they hide or close.
     transient_popups: HashSet<u64>,
+    /// Transient popups that were explicitly dismissed on client detach and
+    /// must not be re-absorbed into their parent app's window family while
+    /// they finish hiding asynchronously.
+    dismissed_transient_popups: HashSet<u64>,
     pub members: HashMap<u64, Member>,
     app_names: RefCell<crate::app_identity::AppNameCache>,
     next_app: u64,
@@ -348,6 +352,7 @@ pub(crate) struct Changes {
 pub(crate) struct Observation {
     members: HashMap<u64, Member>,
     desktop_apps: HashMap<u64, u64>,
+    still_visible_dismissed: HashSet<u64>,
     changes: Changes,
 }
 
@@ -362,12 +367,18 @@ impl Observation {
 
 impl Catalog {
     pub(crate) fn admit_transient_popup(&mut self, window_id: u64) {
+        self.dismissed_transient_popups.remove(&window_id);
         self.transient_popups.clear();
         self.transient_popups.insert(window_id);
     }
 
     pub(crate) fn retire_transient_popup(&mut self, window_id: u64) -> bool {
-        self.transient_popups.remove(&window_id)
+        if self.transient_popups.remove(&window_id) {
+            self.dismissed_transient_popups.insert(window_id);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn is_transient_popup(&self, window_id: u64) -> bool {
@@ -546,8 +557,22 @@ impl Catalog {
         desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
         mapped: &HashSet<u64>,
     ) -> Result<Observation> {
+        let still_visible_dismissed: HashSet<u64> = desktop
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let id = window.target.id().value();
+                (self.dismissed_transient_popups.contains(&id)
+                    && window.snapshot.visible
+                    && !window.snapshot.minimized
+                    && window.snapshot.window.width() > 0
+                    && window.snapshot.window.height() > 0)
+                    .then_some(id)
+            })
+            .collect();
         let combined_desktop_roots: Option<HashSet<u64>> = desktop_grant.map(|grant| {
             let mut roots = grant.roots.clone();
+            roots.retain(|id| !self.dismissed_transient_popups.contains(id));
             for window in &desktop.windows {
                 let id = window.target.id().value();
                 if self.transient_popups.contains(&id)
@@ -616,7 +641,13 @@ impl Catalog {
         let mut threads_with_root: HashSet<(u32, u32)> = HashSet::new();
         for window in &desktop.windows {
             let id = window.target.id().value();
-            let hidden = !window.snapshot.visible && !window.snapshot.minimized;
+            if self.dismissed_transient_popups.contains(&id) {
+                continue;
+            }
+            // On Windows, a normal taskbar-minimized window retains WS_VISIBLE.
+            // Clearing WS_VISIBLE (even alongside WS_MINIMIZE, as some apps do
+            // when closing to the notification area) means the window is hidden.
+            let hidden = !window.snapshot.visible;
             let empty = !window.snapshot.minimized
                 && (window.snapshot.window.width() == 0 || window.snapshot.window.height() == 0);
             if hidden || empty {
@@ -646,6 +677,9 @@ impl Catalog {
         let mut facts = Vec::new();
         for window in &desktop.windows {
             let id = window.target.id().value();
+            if self.dismissed_transient_popups.contains(&id) {
+                continue;
+            }
             let explicit = self
                 .applications
                 .values()
@@ -657,8 +691,8 @@ impl Catalog {
                 || self
                     .members
                     .get(&id)
-                    .is_some_and(|m| !m.snapshot.visible && !m.snapshot.minimized);
-            let hidden = !window.snapshot.visible && !window.snapshot.minimized;
+                    .is_some_and(|m| !m.snapshot.visible);
+            let hidden = !window.snapshot.visible;
             let empty = !window.snapshot.minimized
                 && (window.snapshot.window.width() == 0 || window.snapshot.window.height() == 0);
             if !allow_hidden_seed
@@ -848,6 +882,7 @@ impl Catalog {
         Ok(Observation {
             members,
             desktop_apps,
+            still_visible_dismissed,
             changes: Changes {
                 closed,
                 applications_closed,
@@ -863,9 +898,18 @@ impl Catalog {
             self.next_app = self.next_app.max(*latest);
         }
         self.members = observation.members;
+        for app in self.applications.values_mut() {
+            app.hidden_seeds.retain(|id| {
+                self.members
+                    .get(id)
+                    .is_some_and(|member| !member.snapshot.visible)
+            });
+        }
         self.desktop_apps = observation.desktop_apps;
         self.transient_popups
             .retain(|id| self.members.contains_key(id));
+        self.dismissed_transient_popups
+            .retain(|id| observation.still_visible_dismissed.contains(id));
         observation.changes
     }
     pub fn family(&self, root: u64) -> Result<Vec<Member>> {
@@ -1445,6 +1489,39 @@ mod tests {
             assert!(shown_changes.closed.is_empty());
             assert!(catalog.members.contains_key(&target.id().value()));
             assert_eq!(catalog.members[&target.id().value()].app_id, app_id);
+
+            // Simulate minimize-to-tray that BOTH minimizes AND hides (WS_MINIMIZE
+            // with WS_VISIBLE cleared — e.g. SW_MINIMIZE followed by SW_HIDE).
+            // Ordinary taskbar-minimized windows retain WS_VISIBLE; clearing
+            // WS_VISIBLE must retire the window immediately instead of keeping a
+            // zombie minimized entry that later fails SetWindowMode(Restore).
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(win.0, SW_SHOWMINNOACTIVE);
+                let _ = ShowWindow(win.0, SW_HIDE);
+            }
+            let hidden_iconic = catalog
+                .observe(discover(), None, &Default::default())
+                .unwrap();
+            let hidden_iconic_changes = catalog.apply(hidden_iconic);
+            assert!(
+                hidden_iconic_changes.closed.contains(&target.id().value()),
+                "hiding an iconic managed window must retire it as closed"
+            );
+            assert!(!catalog.members.contains_key(&target.id().value()));
+
+            // Restoring the hidden-iconic window re-admits it cleanly.
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(win.0, SW_RESTORE);
+            }
+            let restored = catalog
+                .observe(discover(), None, &Default::default())
+                .unwrap();
+            let restored_changes = catalog.apply(restored);
+            assert!(restored_changes.closed.is_empty());
+            assert!(catalog.members.contains_key(&target.id().value()));
+            assert_eq!(catalog.members[&target.id().value()].app_id, app_id);
         });
     }
 
@@ -1542,6 +1619,137 @@ mod tests {
             let changes = catalog.apply(after);
             assert!(changes.closed.contains(&popup_id));
             assert!(!catalog.is_transient_popup(popup_id));
+        });
+    }
+
+    #[test]
+    fn retired_transient_popup_is_not_reabsorbed_into_same_thread_parent_while_still_visible() {
+        crate::runtime::native_test_desktop::run(|| {
+            use anyremote_windows_control::{Error as ControlError, WindowTracker};
+            use std::time::{Duration, Instant};
+            use windows::{Win32::System::Threading::GetCurrentThreadId, core::w};
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys only private-desktop test HWNDs on this thread.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            // SAFETY: opt out only this fresh private-desktop test thread before creating HWNDs.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            // SAFETY: private-desktop parent + custom tray popup on the exact same thread.
+            let parent = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("music-main"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    40,
+                    40,
+                    640,
+                    480,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            // SAFETY: creates a private-desktop custom tray popup on the same thread as parent.
+            let popup = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    w!("STATIC"),
+                    w!("custom-tray-menu"),
+                    WS_POPUP | WS_VISIBLE,
+                    200,
+                    200,
+                    180,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+
+            let tracker = WindowTracker::new().unwrap();
+            let _parent_target = tracker.track(parent.0).unwrap();
+            let _popup_target = tracker.track(popup.0).unwrap();
+            let parent_id = _parent_target.id().value();
+            let popup_id = _popup_target.id().value();
+
+            let discover = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match tracker.discover() {
+                        Ok(desktop) => break desktop,
+                        Err(ControlError::StateChanged) if Instant::now() < deadline => {
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("private desktop discover failed: {error}"),
+                    }
+                }
+            };
+
+            let mut catalog = Catalog::default();
+            let mut desktop_grant = native::desktop_windows::DesktopEligible::default();
+            desktop_grant.roots.insert(parent_id);
+            desktop_grant.owned.insert(popup_id);
+            catalog.admit_transient_popup(popup_id);
+
+            let obs = catalog
+                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .unwrap();
+            catalog.apply(obs);
+            assert!(catalog.is_transient_popup(popup_id));
+            assert_eq!(catalog.family(parent_id).unwrap().len(), 1);
+
+            // Detach retires the transient popup before the target app finishes hiding it.
+            assert!(catalog.retire_transient_popup(popup_id));
+            let after_retire = catalog
+                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .unwrap();
+            let changes = catalog.apply(after_retire);
+            assert!(changes.closed.contains(&popup_id));
+            assert!(
+                !catalog.members.contains_key(&popup_id),
+                "dismissing tray popup must not leak into parent app family"
+            );
+            assert_eq!(catalog.family(parent_id).unwrap().len(), 1);
+
+            // Once the popup actually hides, the suppression clears and a later
+            // explicit tray-popup re-admission works again.
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(popup.0, SW_HIDE);
+            }
+            let hidden = catalog
+                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .unwrap();
+            catalog.apply(hidden);
+            assert!(catalog.dismissed_transient_popups.is_empty());
+
+            // SAFETY: mutates only this private-desktop test HWND.
+            unsafe {
+                let _ = ShowWindow(popup.0, SW_SHOWNOACTIVATE);
+            }
+            catalog.admit_transient_popup(popup_id);
+            let reopened = catalog
+                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .unwrap();
+            catalog.apply(reopened);
+            assert!(catalog.is_transient_popup(popup_id));
+            assert!(catalog.members.contains_key(&popup_id));
         });
     }
 

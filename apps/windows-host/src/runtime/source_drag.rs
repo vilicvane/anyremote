@@ -1475,7 +1475,17 @@ impl Runtime {
                     && view.input.owns_button(anyremote_input::Button::Left),
                 "source no longer owns the press"
             );
-            deferred::prewrite_read(|| view.target.snapshot())?
+            if view.deferred_close_retirement.is_some() {
+                self.hit_tests
+                    .drag
+                    .active
+                    .as_ref()
+                    .context("root drag has expired")?
+                    .original
+                    .clone()
+            } else {
+                deferred::prewrite_read(|| view.target.snapshot())?
+            }
         };
         if self.try_thread_drag_input(req, &current)?.is_some() {
             return Ok(());
