@@ -145,6 +145,17 @@ impl<S> MediaDelivery<S> {
     pub fn sent(&mut self, delivered: bool) {
         self.state.sent(delivered);
     }
+    pub fn summary(&self) -> String {
+        format!(
+            "dirty={} fk={} enc={} send={}/{} idr_if={}",
+            self.state.dirty,
+            self.state.force_keyframe,
+            self.state.encoding,
+            self.state.sending,
+            self.state.max_in_flight,
+            self.state.keyframe_in_flight,
+        )
+    }
 
     pub fn submit(
         &mut self,

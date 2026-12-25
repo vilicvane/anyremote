@@ -105,6 +105,7 @@ pub(crate) enum Message {
         audio: mpsc::Sender<crate::audio::Delivery>,
         microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
         cancellation: Cancellation,
+        telemetry: Option<std::sync::Arc<crate::network::HostNetTelemetry>>,
         result: oneshot::Sender<u64>,
     },
     Control {
@@ -177,6 +178,7 @@ struct Client {
     audio: mpsc::Sender<crate::audio::Delivery>,
     microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
     cancellation: Cancellation,
+    telemetry: Option<std::sync::Arc<crate::network::HostNetTelemetry>>,
 }
 struct Activation {
     connection: u64,
@@ -271,6 +273,7 @@ struct Runtime {
     broker_queue: high_input::PendingRequests,
     broker_attempt: u64,
     broker_attach_wait: Option<high_input::AttachWait>,
+    last_stall_dump: Option<Instant>,
 }
 
 impl Drop for Runtime {
@@ -470,6 +473,7 @@ pub(crate) fn run(
             broker_queue: high_input::PendingRequests::default(),
             broker_attempt: 1,
             broker_attach_wait: None,
+            last_stall_dump: None,
         };
         let (sender, receiver) = mpsc::channel(64);
         // The startup slot retains C across every fallible native allocation.
@@ -864,6 +868,7 @@ impl Runtime {
                 audio,
                 microphone,
                 cancellation,
+                telemetry,
                 result,
             } => match self.state.connect(peer.clone()) {
                 Ok(connection) => {
@@ -876,6 +881,7 @@ impl Runtime {
                             audio,
                             microphone,
                             cancellation,
+                            telemetry,
                         },
                     );
                     let workspace_displays = self.open_workspace_displays(connection);
@@ -940,6 +946,7 @@ impl Runtime {
                 connection,
                 request,
             } => {
+                self.maybe_log_video_tx_stall(connection);
                 if let Err(error) = self.control(connection, &request) {
                     self.control_event(
                         connection,
@@ -954,7 +961,10 @@ impl Runtime {
             Message::Input {
                 connection,
                 request,
-            } => self.input(connection, &request),
+            } => {
+                self.maybe_log_video_tx_stall(connection);
+                self.input(connection, &request);
+            }
             Message::Disconnect { connection } => self.disconnect(connection),
             Message::MediaSent {
                 connection,
@@ -1169,6 +1179,15 @@ impl Runtime {
                 }
             }
             Command::Activate { attachment } => {
+                if self
+                    .clients
+                    .get(&connection)
+                    .and_then(|c| c.telemetry.as_ref())
+                    .and_then(|t| t.ms_since_video_tx())
+                    .is_some_and(|ms| ms >= 2000)
+                {
+                    self.log_pipeline_snapshot(connection, "activate_stale_video", true);
+                }
                 ensure!(
                     self.viewport.mode_request.is_none(),
                     "window mode change in progress"
@@ -1319,6 +1338,7 @@ impl Runtime {
                     detached_feedback.then_some((connection, attachment, request.id));
             }
             Command::RequestKeyframe { attachment } => {
+                self.log_pipeline_snapshot(connection, "keyframe_req", true);
                 self.state.attachment(connection, attachment)?;
                 self.view_mut(attachment)
                     .context("attachment is no longer active")?
@@ -1636,6 +1656,13 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        if self
+            .clients
+            .get(&connection)
+            .is_some_and(|c| c.telemetry.is_some())
+        {
+            self.log_pipeline_snapshot(connection, "disconnect", true);
+        }
         let had_client = self.clients.remove(&connection).map(|client| {
             let _ = client.cancellation.cancel();
         });
@@ -3028,6 +3055,52 @@ impl Runtime {
 
     fn video(&mut self) {
         self.video_views();
+    }
+
+    fn maybe_log_video_tx_stall(&mut self, connection: u64) {
+        if self.active.is_none() {
+            return;
+        }
+        let stalled = self
+            .clients
+            .get(&connection)
+            .and_then(|c| c.telemetry.as_ref())
+            .and_then(|t| t.ms_since_video_tx())
+            .is_some_and(|ms| ms >= 3000);
+        if stalled {
+            self.log_pipeline_snapshot(connection, "video_tx_stall", false);
+        }
+    }
+
+    fn log_pipeline_snapshot(&mut self, connection: u64, trigger: &str, force: bool) {
+        const COOLDOWN: Duration = Duration::from_secs(5);
+        let now = Instant::now();
+        if !force
+            && self
+                .last_stall_dump
+                .is_some_and(|last| now.duration_since(last) < COOLDOWN)
+        {
+            return;
+        }
+        let Some(telemetry) = self
+            .clients
+            .get(&connection)
+            .and_then(|c| c.telemetry.as_ref())
+            .map(|t| t.summary())
+        else {
+            return;
+        };
+        self.last_stall_dump = Some(now);
+        let active_id = self.active.as_ref().map(|a| a.identity.id);
+        let routes = self.media_routes.summary(active_id);
+        crate::diagnostic!(
+            "host_pipeline_snapshot trigger={trigger} conn={connection} {telemetry} active={active_id:?} parked={} obs_rec={} cat_fault={} vp_busy={} lease={:?} routes=[{routes}]",
+            self.parallel.parked.len(),
+            self.observation_recovery.is_some(),
+            self.catalog_fault.is_some(),
+            self.viewport.busy(),
+            self.state.snapshot().lease,
+        );
     }
 
     fn reconcile_pending_tray_popup(

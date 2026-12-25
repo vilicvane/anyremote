@@ -26,6 +26,28 @@ const VIDEO_STREAMS: usize = 8;
 const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 
+/// Format compact, lock-free QUIC transport statistics for freeze/stall forensics.
+pub fn format_connection_stats(conn: &Connection) -> String {
+    let s = conn.stats();
+    format!(
+        "rtt={}ms cwnd={} mtu={} sent={} lost={} cong={} bh={} udp={}/{} blk=d:{}/s:{}/u:{} rst={}/{}",
+        s.path.rtt.as_millis(),
+        s.path.cwnd,
+        s.path.current_mtu,
+        s.path.sent_packets,
+        s.path.lost_packets,
+        s.path.congestion_events,
+        s.path.black_holes_detected,
+        s.udp_tx.datagrams,
+        s.udp_rx.datagrams,
+        s.frame_tx.data_blocked,
+        s.frame_tx.stream_data_blocked,
+        s.frame_tx.streams_blocked_uni,
+        s.frame_tx.reset_stream,
+        s.frame_rx.reset_stream,
+    )
+}
+
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
     let mut bbr = quinn::congestion::BbrConfig::default();
     // 256 KiB initial window delivers a high-DPI desktop IDR in ~1 RTT on LAN

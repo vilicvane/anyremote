@@ -118,6 +118,27 @@ impl Views {
             .min()
     }
 
+    pub fn max_decode_busy_ms(&self) -> Option<u64> {
+        self.parked
+            .values()
+            .filter_map(|view| view.video.decode_busy_ms())
+            .max()
+    }
+
+    pub fn parked_summaries(&self) -> String {
+        self.parked
+            .iter()
+            .map(|(att, view)| {
+                format!(
+                    "{} pres={}",
+                    view.video.summary(Some(*att)),
+                    view.parked_presentation.label()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     pub fn parked_viewport_reply(&mut self, event: &ServerEvent) {
         for view in self.parked.values_mut() {
             view.parked_presentation.parked_reply(event);

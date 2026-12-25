@@ -20,11 +20,14 @@ struct Bound {
 }
 
 pub(crate) struct MonitorMedia {
+    attachment: u64,
     revision: u64,
     spec: MonitorSpec,
     target: DisplayObservation,
     capture: Capture,
     bound: Option<Bound>,
+    wgc_frames: u64,
+    encoded_frames: u64,
     delivery: MediaDelivery<DisplayObservation>,
     compositor: Compositor,
 }
@@ -59,11 +62,14 @@ impl MonitorMedia {
             )
         })?;
         Ok(Self {
+            attachment: identity.id,
             revision,
             spec: spec.clone(),
             target,
             capture,
             bound: None,
+            wgc_frames: 0,
+            encoded_frames: 0,
             delivery: MediaDelivery::new(identity.id)?,
             compositor: Compositor::new(device)?,
         })
@@ -83,6 +89,17 @@ impl MonitorMedia {
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
     }
+    pub fn diagnostic_summary(&self) -> String {
+        format!(
+            "kind=monitor att={} rev={} bound={} wgc={} enc_ok={} {}",
+            self.attachment,
+            self.revision,
+            self.bound.is_some(),
+            self.wgc_frames,
+            self.encoded_frames,
+            self.delivery.summary(),
+        )
+    }
     pub fn sent(&mut self, delivered: bool) {
         self.delivery.sent(delivered);
     }
@@ -99,6 +116,7 @@ impl MonitorMedia {
             )
         })?;
         if let Some(frame) = frame {
+            self.wgc_frames = self.wgc_frames.saturating_add(1);
             let after = observe_target(&self.target)?;
             // A WGC frame can lag a topology resize; never label it with the
             // new physical desktop coordinates even if capture stays alive.
@@ -145,10 +163,15 @@ impl MonitorMedia {
 
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
         let target = &self.target;
-        self.delivery
+        let result = self
+            .delivery
             .complete(completion, self.revision, |snapshot| {
                 Ok(*snapshot == observe_target(target)?)
-            })
+            })?;
+        if result.is_some() {
+            self.encoded_frames = self.encoded_frames.saturating_add(1);
+        }
+        Ok(result)
     }
 }
 

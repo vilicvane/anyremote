@@ -3,8 +3,95 @@ use anyhow::{Context, Result};
 use anyremote_session::{
     ControlRequest, Identity, InputRequest, ServerEvent, read_message, write_message,
 };
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::{sync::mpsc, task::JoinSet};
+
+/// Lock-free media/transport counters sampled only on freeze/error snapshots.
+pub(crate) struct NetTelemetry {
+    started: Instant,
+    video_rx: AtomicU64,
+    audio_rx: AtomicU64,
+    last_video_rx_ms: AtomicU64,
+    last_audio_rx_ms: AtomicU64,
+    media_errors: AtomicU64,
+    quic_stats: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
+}
+
+impl NetTelemetry {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            video_rx: AtomicU64::new(0),
+            audio_rx: AtomicU64::new(0),
+            last_video_rx_ms: AtomicU64::new(u64::MAX),
+            last_audio_rx_ms: AtomicU64::new(u64::MAX),
+            media_errors: AtomicU64::new(0),
+            quic_stats: Mutex::new(None),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    pub fn bind_connection(&self, stats: Arc<dyn Fn() -> String + Send + Sync>) {
+        self.video_rx.store(0, Ordering::Relaxed);
+        self.audio_rx.store(0, Ordering::Relaxed);
+        self.last_video_rx_ms.store(u64::MAX, Ordering::Relaxed);
+        self.last_audio_rx_ms.store(u64::MAX, Ordering::Relaxed);
+        self.media_errors.store(0, Ordering::Relaxed);
+        *self.quic_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    }
+
+    pub fn on_video(&self) {
+        self.video_rx.fetch_add(1, Ordering::Relaxed);
+        self.last_video_rx_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn on_audio(&self) {
+        self.audio_rx.fetch_add(1, Ordering::Relaxed);
+        self.last_audio_rx_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn on_media_error(&self) {
+        self.media_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn summary(&self) -> String {
+        let now = self.now_ms();
+        let idle = |last: u64| -> String {
+            if last == u64::MAX {
+                "none".to_owned()
+            } else {
+                format!("{}ms", now.saturating_sub(last))
+            }
+        };
+        let quic = self
+            .quic_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |f| f());
+        format!(
+            "net(vrx={} v_idle={} arx={} a_idle={} merr={}) quic({quic})",
+            self.video_rx.load(Ordering::Relaxed),
+            idle(self.last_video_rx_ms.load(Ordering::Relaxed)),
+            self.audio_rx.load(Ordering::Relaxed),
+            idle(self.last_audio_rx_ms.load(Ordering::Relaxed)),
+            self.media_errors.load(Ordering::Relaxed),
+        )
+    }
+}
 
 pub enum Outgoing {
     Microphone(crate::microphone::Uplink),
@@ -132,9 +219,15 @@ pub fn start(
     events: Events,
     frames: FrameRoutes,
     audio: crate::playback::Receiver,
-) -> Result<(mpsc::Sender<Outgoing>, std::thread::JoinHandle<()>)> {
+) -> Result<(
+    mpsc::Sender<Outgoing>,
+    std::thread::JoinHandle<()>,
+    Arc<NetTelemetry>,
+)> {
     // Parse once on startup. Do not log this file's contents or private key.
     let identity = Identity::load(&identity_path)?;
+    let telemetry = Arc::new(NetTelemetry::new());
+    let worker_telemetry = Arc::clone(&telemetry);
     // Bounded above ClientCore's 256 in-flight request ceiling so a burst of
     // input/control effects never trips try_send(Full) on the viewer thread.
     let (sender, mut receiver) = mpsc::channel(512);
@@ -187,7 +280,7 @@ pub fn start(
                                     .await?;
                                 let result = tokio::select! {
                                     _ = events.sender.closed() => break,
-                                    result = connected(link, &mut receiver, &events, &frames, &clipboard, &audio) => result,
+                                    result = connected(link, &mut receiver, &events, &frames, &clipboard, &audio, &worker_telemetry) => result,
                                 };
                                 frames.retain(|_| false);
                                 match result {
@@ -232,7 +325,7 @@ pub fn start(
                 });
             }
         })?;
-    Ok((sender, thread))
+    Ok((sender, thread, telemetry))
 }
 
 async fn connected(
@@ -242,8 +335,13 @@ async fn connected(
     frames: &FrameRoutes,
     clipboard: &anyremote_windows_exchange::Exchange,
     audio: &crate::playback::Receiver,
+    telemetry: &Arc<NetTelemetry>,
 ) -> Result<(bool, u64)> {
     let connection = link.connection.clone();
+    let stats_connection = connection.clone();
+    telemetry.bind_connection(Arc::new(move || {
+        anyremote_session::format_connection_stats(&stats_connection)
+    }));
     let remote_address = connection.remote_address();
     let peer_fingerprint = link.peer_id.clone();
     let mut media = link.media_receiver();
@@ -411,19 +509,25 @@ async fn connected(
     let media_events = events.clone();
     let media_frames = frames.clone();
     let media_audio = audio.clone();
+    let media_telemetry = Arc::clone(telemetry);
     readers.spawn(async move {
         loop {
             match media.recv_packet().await {
                 Ok(anyremote_session::MediaPacket::DragFeedback(packet)) => {
                     media_events.send(Incoming::DragFeedback(packet)).await?
                 }
-                Ok(anyremote_session::MediaPacket::Audio(frame)) => media_audio.packet(frame),
+                Ok(anyremote_session::MediaPacket::Audio(frame)) => {
+                    media_telemetry.on_audio();
+                    media_audio.packet(frame);
+                }
                 Ok(anyremote_session::MediaPacket::Video(frame)) => {
+                    media_telemetry.on_video();
                     if media_frames.push(frame) {
                         (media_events.wake)();
                     }
                 }
                 Err(error) => {
+                    media_telemetry.on_media_error();
                     // A malformed stream may not identify a window. Each decoder
                     // recovers its own prediction chain on the next discontinuity.
                     // Never back-pressure the QUIC media reader on diagnostic notices.

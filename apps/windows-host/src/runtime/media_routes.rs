@@ -186,6 +186,24 @@ impl Routes {
             .min()
     }
 
+    pub(super) fn summary(&self, active: Option<u64>) -> String {
+        self.slots
+            .iter()
+            .filter(|slot| slot.attachment.is_some() || slot.failed)
+            .map(|slot| {
+                format!(
+                    "att={:?}(act={} pend={} fail={} {})",
+                    slot.attachment,
+                    slot.attachment.is_some() && slot.attachment == active,
+                    slot.pending.is_some(),
+                    slot.failed,
+                    slot.worker.borrow().status_summary(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     pub(super) fn take(&mut self) -> Vec<(Option<u64>, Result<Output>)> {
         let mut output = Vec::new();
         for slot in self.slots.iter_mut().filter(|slot| !slot.failed) {

@@ -338,6 +338,7 @@ fn broker_runtime_with_supervisor(
                 audio: mpsc::channel(4).0,
                 microphone: tokio::sync::watch::channel(None).0,
                 cancellation: Cancellation::new().unwrap(),
+                telemetry: None,
             },
         )]),
         state,
@@ -396,6 +397,7 @@ fn broker_runtime_with_supervisor(
         broker_queue: high_input::PendingRequests::default(),
         broker_attempt: 1,
         broker_attach_wait: None,
+        last_stall_dump: None,
     };
     let display = if live {
         let target = runtime

@@ -13,12 +13,12 @@ use anyremote_session::{
 use anyremote_windows_control::{ClientPoint, TrackedWindow, WindowSnapshot};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, POINT},
     Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         DwmGetWindowAttribute, DwmSetWindowAttribute,
     },
-    UI::WindowsAndMessaging::IsWindow,
+    UI::WindowsAndMessaging::{IsChild, IsWindow, WindowFromPoint},
 };
 
 /// Temporarily disables Windows 11 rounded corners on a captured remote window
@@ -590,10 +590,27 @@ impl WindowStream {
         self.mapped_point(mapping_id, point)
     }
 
+    fn owned_receives_pointer(
+        &self,
+        id: anyremote_windows_control::WindowId,
+        screen: [i32; 2],
+    ) -> bool {
+        if id == self.root.id() {
+            return false;
+        }
+        let Some(member) = self.members.iter().find(|member| member.target.id() == id) else {
+            return false;
+        };
+        owned_surface_receives_pointer(member.no_activate, member.click_through, || {
+            window_point_hits_hwnd(member.target.hwnd(), screen)
+        })
+    }
+
     /// A read-only hit can be queried again on a newly presented frame.
-    /// Non-activating owned popups (such as tab hover cards or tooltips)
-    /// appearing or disappearing without covering the hit pixel do not
-    /// invalidate a root hit test.
+    /// Click-through non-activating owned popups (such as tab hover cards or
+    /// tooltips) appearing or disappearing do not invalidate a root hit test,
+    /// whereas interactive popups (such as WinUI `Xaml_WindowedPopupClass`
+    /// dropdowns) receive pointer input and cover the root.
     pub fn hit_point(
         &self,
         mapping_id: u64,
@@ -608,14 +625,6 @@ impl WindowStream {
             i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
             i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
         ];
-        let is_blocking_owned = |id: anyremote_windows_control::WindowId| {
-            id != self.root.id()
-                && self
-                    .members
-                    .iter()
-                    .find(|member| member.target.id() == id)
-                    .is_some_and(|member| !member.no_activate)
-        };
         let mut presented = None;
         for snapshot in &mapping.snapshots {
             if !snapshot.window.contains(screen[0], screen[1]) {
@@ -626,7 +635,7 @@ impl WindowStream {
                 break;
             }
             ensure!(
-                !is_blocking_owned(snapshot.id),
+                !self.owned_receives_pointer(snapshot.id, screen),
                 "an owned surface covers the root"
             );
         }
@@ -637,7 +646,7 @@ impl WindowStream {
         );
         let live = self.root.snapshot()?;
         for member in self.visible() {
-            if member.target.id() == self.root.id() || member.no_activate {
+            if !self.owned_receives_pointer(member.target.id(), screen) {
                 continue;
             }
             match member.target.snapshot() {
@@ -679,11 +688,11 @@ impl WindowStream {
     }
 
     /// For a captured press on its own root, the old foreground/input revision
-    /// is not the authority, and transient or non-activating owned popups (such
-    /// as hover preview cards or tooltips with `WS_EX_NOACTIVATE`) appearing,
-    /// floating under the drag trajectory, or disappearing in the window family
-    /// do not steal capture from the root. Reject only if an activating owned
-    /// surface (`!no_activate`, e.g. a modal dialog or menu) covers the pixel.
+    /// is not the authority, and click-through non-activating owned popups (such
+    /// as hover preview cards or tooltips) appearing, floating under the drag
+    /// trajectory, or disappearing in the window family do not steal capture
+    /// from the root. Reject only if an owned surface that receives pointer
+    /// input covers the pixel.
     pub fn source_landing_point(&self, mapping_id: u64, point: [i32; 2]) -> Result<ClientPoint> {
         let m = self
             .mappings
@@ -694,14 +703,6 @@ impl WindowStream {
             i32::try_from(i64::from(m.origin[0]) + i64::from(point[0]))?,
             i32::try_from(i64::from(m.origin[1]) + i64::from(point[1]))?,
         ];
-        let is_blocking_owned = |id: anyremote_windows_control::WindowId| {
-            id != self.root.id()
-                && self
-                    .members
-                    .iter()
-                    .find(|member| member.target.id() == id)
-                    .is_some_and(|member| !member.no_activate)
-        };
         let mut presented = None;
         for snapshot in &m.snapshots {
             if !snapshot.window.contains(screen[0], screen[1]) {
@@ -712,7 +713,7 @@ impl WindowStream {
                 break;
             }
             ensure!(
-                !is_blocking_owned(snapshot.id),
+                !self.owned_receives_pointer(snapshot.id, screen),
                 "an owned surface covers the root"
             );
         }
@@ -727,7 +728,7 @@ impl WindowStream {
             anyremote_windows_control::Error::StaleGeometry
         );
         for member in self.visible() {
-            if member.target.id() == self.root.id() || member.no_activate {
+            if !self.owned_receives_pointer(member.target.id(), screen) {
                 continue;
             }
             match member.target.snapshot() {
@@ -769,20 +770,12 @@ impl WindowStream {
             i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
             i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
         ];
-        let is_blocking_owned = |id: anyremote_windows_control::WindowId| {
-            id != self.root.id()
-                && self
-                    .members
-                    .iter()
-                    .find(|member| member.target.id() == id)
-                    .is_some_and(|member| !member.no_activate)
-        };
         let snapshot = mapping
             .snapshots
             .iter()
             .find(|s| {
                 s.window.contains(screen[0], screen[1])
-                    && (s.id == self.root.id() || is_blocking_owned(s.id))
+                    && (s.id == self.root.id() || self.owned_receives_pointer(s.id, screen))
             })
             .or_else(|| {
                 mapping
@@ -798,17 +791,17 @@ impl WindowStream {
         match self.mapping_state(&mapping.snapshots)? {
             MappingState::Current => {}
             _ if snapshot.id == self.root.id() => {
-                // Non-activating owned popups (such as tab hover cards or
-                // tooltips) appearing or disappearing elsewhere in the window
-                // family do not invalidate input addressed to an unchanged,
-                // unobstructed root pixel.
+                // Click-through non-activating owned popups (such as tab hover
+                // cards or tooltips) appearing or disappearing elsewhere in the
+                // window family do not invalidate input addressed to an
+                // unchanged, unobstructed root pixel.
                 let live = self.root.snapshot()?;
                 ensure!(
                     MappingState::member(snapshot, &live) == MappingState::Current,
                     "window family changed since the presented mapping"
                 );
                 for member in self.visible() {
-                    if member.target.id() == self.root.id() || member.no_activate {
+                    if !self.owned_receives_pointer(member.target.id(), screen) {
                         continue;
                     }
                     match member.target.snapshot() {
@@ -826,7 +819,45 @@ impl WindowStream {
                     }
                 }
             }
-            _ => bail!("window family changed since the presented mapping"),
+            _ => {
+                // An unchanged interactive owned surface (such as a WinUI
+                // dropdown popup) remains valid even if the owner root or a
+                // sibling tooltip updated behind it, provided the target itself
+                // is unchanged and no higher-z interactive surface covers the
+                // pixel.
+                let visible = self.visible();
+                let Some(position) = visible
+                    .iter()
+                    .position(|member| member.target.id() == snapshot.id)
+                else {
+                    bail!("window family changed since the presented mapping");
+                };
+                let live = visible[position].target.snapshot()?;
+                ensure!(
+                    MappingState::member(snapshot, &live) == MappingState::Current,
+                    "window family changed since the presented mapping"
+                );
+                for member in &visible[..position] {
+                    if member.target.id() != self.root.id()
+                        && !self.owned_receives_pointer(member.target.id(), screen)
+                    {
+                        continue;
+                    }
+                    match member.target.snapshot() {
+                        Ok(higher) => {
+                            ensure!(
+                                !higher.window.contains(screen[0], screen[1]),
+                                "window family changed since the presented mapping"
+                            );
+                        }
+                        Err(
+                            anyremote_windows_control::Error::Closed
+                            | anyremote_windows_control::Error::StaleTarget,
+                        ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
         }
         Ok((
             snapshot.clone(),
@@ -943,6 +974,32 @@ impl WindowStream {
     }
 }
 
+fn owned_surface_receives_pointer(
+    no_activate: bool,
+    click_through: bool,
+    native_hit: impl FnOnce() -> bool,
+) -> bool {
+    if !no_activate {
+        return true;
+    }
+    if click_through {
+        return false;
+    }
+    native_hit()
+}
+
+fn window_point_hits_hwnd(hwnd: HWND, screen: [i32; 2]) -> bool {
+    // SAFETY: read-only hit test and parent-child relation check on a value
+    // coordinate without sending window messages.
+    unsafe {
+        let hit = WindowFromPoint(POINT {
+            x: screen[0],
+            y: screen[1],
+        });
+        !hit.0.is_null() && (hit == hwnd || IsChild(hwnd, hit).as_bool())
+    }
+}
+
 fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
     a.layout_matches(b)
         && a.input_revision == b.input_revision
@@ -999,5 +1056,28 @@ mod tests {
         let point = translate_point([40, 60], [-1912, -480], [-1908, -448]).unwrap();
         assert_eq!((point.x, point.y), (36, 28));
         assert!(translate_point([i32::MAX, 0], [i32::MAX, 0], [i32::MIN, 0]).is_err());
+    }
+
+    #[test]
+    fn owned_pointer_admission_distinguishes_interactive_no_activate_popups_from_tooltips() {
+        // Activating owned surfaces (dialogs, menus) always receive pointer input
+        // without consulting WindowFromPoint.
+        assert!(owned_surface_receives_pointer(false, false, || {
+            panic!("activating surface should not need native hit test")
+        }));
+        assert!(owned_surface_receives_pointer(false, true, || {
+            panic!("activating surface should not need native hit test")
+        }));
+
+        // WS_EX_NOACTIVATE + WS_EX_TRANSPARENT overlays (tooltips, hover cards)
+        // never intercept pointer input.
+        assert!(!owned_surface_receives_pointer(true, true, || {
+            panic!("WS_EX_TRANSPARENT surface should bypass native hit test")
+        }));
+
+        // Interactive WS_EX_NOACTIVATE popups without WS_EX_TRANSPARENT
+        // (e.g. WinUI Xaml_WindowedPopupClass dropdowns) follow native hit test.
+        assert!(owned_surface_receives_pointer(true, false, || true));
+        assert!(!owned_surface_receives_pointer(true, false, || false));
     }
 }

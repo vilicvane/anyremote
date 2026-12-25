@@ -313,6 +313,7 @@ fn native_frame_metadata_only_leaves_the_independent_root_directory() {
         parent: None,
         role: anyremote_session::WindowRole::Independent,
         no_activate: false,
+        click_through: false,
         transient_popup: false,
         z_order: 0,
     };
@@ -348,6 +349,7 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         parent: None,
         role: anyremote_session::WindowRole::Independent,
         no_activate: false,
+        click_through: false,
         transient_popup: false,
         z_order: 2,
     };
@@ -365,6 +367,7 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         parent: Some(root.target.id().value()),
         role: anyremote_session::WindowRole::Owned,
         no_activate: true,
+        click_through: false,
         transient_popup: false,
         z_order: 0,
     };
@@ -400,6 +403,7 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         parent: Some(root.target.id().value()),
         role: anyremote_session::WindowRole::Owned,
         no_activate: false,
+        click_through: false,
         transient_popup: false,
         z_order: 1,
     };

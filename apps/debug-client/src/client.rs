@@ -127,6 +127,9 @@ struct Client {
     wake: Arc<dyn Fn() + Send + Sync>,
     audio_enabled: bool,
     network: mpsc::Sender<Outgoing>,
+    telemetry: Arc<network::NetTelemetry>,
+    last_user_activity: Option<Instant>,
+    last_freeze_dump: Option<Instant>,
     thread_id: u32,
     last_status: String,
     running: bool,
@@ -307,6 +310,42 @@ impl Client {
             ));
         }
         Ok(())
+    }
+
+    fn log_pipeline_snapshot(
+        &mut self,
+        trigger: &str,
+        presentation: Option<viewport_state::Presentation>,
+        force: bool,
+    ) {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+        let now = Instant::now();
+        if !force
+            && self
+                .last_freeze_dump
+                .is_some_and(|last| now.duration_since(last) < COOLDOWN)
+        {
+            return;
+        }
+        self.last_freeze_dump = Some(now);
+        let pres = presentation.map_or("n/a", |p| p.label());
+        let active_summary = self.view.video.summary(self.view.attachment);
+        let parked_summary = self.views.parked_summaries();
+        crate::log_diagnostic(&format!(
+            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} restore={} pres={pres}) active=[{active_summary}] parked=[{parked_summary}]",
+            self.telemetry.summary(),
+            self.core.connected(),
+            self.core.remote_allowed(),
+            self.core.switching.busy(),
+            self.core.attachment.as_ref().map(|a| a.id),
+            self.core.input.arming(),
+            self.core.input.focused(),
+            self.core.input.synchronized(),
+            self.core.foreground(),
+            self.input_geometry_ready(),
+            self.viewport.has_pending_work(),
+            self.restoration.is_some(),
+        ));
     }
 
     fn update_desktop(&mut self, refocus: bool) -> Result<()> {
@@ -1896,6 +1935,9 @@ impl Client {
                 self.emit(json!({"event":"connected","id":id,"peer":peer}))?;
             }
             Incoming::Disconnected { id, reason } => {
+                if self.observer.is_some() {
+                    self.log_pipeline_snapshot("disconnect", None, true);
+                }
                 self.view.viewer.end_feedback();
                 self.view.viewer.reset_remote_cursor();
                 self.views.reset_remote_cursor();
@@ -2036,6 +2078,9 @@ impl Client {
                         )?;
                     } else {
                         self.error(0, "media", error)?;
+                    }
+                    if self.observer.is_some() {
+                        self.log_pipeline_snapshot("media_error", None, true);
                     }
                 } else {
                     self.suppressed_media_errors = self.suppressed_media_errors.saturating_add(1);
@@ -2251,6 +2296,9 @@ impl Client {
                     self.begin_click(0, point, button)?
                 }
                 PointerEffect::Release(reason) => {
+                    if self.observer.is_some() && reason == "activation_timeout" {
+                        self.log_pipeline_snapshot("activation_timeout", None, true);
+                    }
                     self.core.release(Instant::now())?;
                     self.error(0, reason, "input handshake cancelled; held input released")?;
                 }
@@ -2419,7 +2467,7 @@ fn run_viewer(
     let views = Views::new(device.clone(), decoder_options.clone(), events.wake.clone());
     let video = VideoView::new(device, decoder_options, frames.clone(), events.wake.clone())?;
     let audio = crate::playback::Output::new(events.wake.clone());
-    let (network, worker) = network::start(
+    let (network, worker, telemetry) = network::start(
         arguments.address,
         arguments.identity,
         events.clone(),
@@ -2456,6 +2504,9 @@ fn run_viewer(
         wake: events.wake.clone(),
         audio_enabled: arguments.audio,
         network,
+        telemetry,
+        last_user_activity: None,
+        last_freeze_dump: None,
         thread_id,
         last_status: String::new(),
         running: true,
@@ -2595,6 +2646,17 @@ impl ViewerPump {
     fn poll(&mut self) -> Result<u32> {
         let client = &mut self.client;
         for (owner, event) in viewer::drain_routed() {
+            if matches!(
+                event,
+                viewer::Event::Key(_)
+                    | viewer::Event::Move(_)
+                    | viewer::Event::Button(..)
+                    | viewer::Event::Wheel(..)
+                    | viewer::Event::Focus(true)
+                    | viewer::Event::Ime(..)
+            ) {
+                client.last_user_activity = Some(Instant::now());
+            }
             if let Err(error) = client.native_for_view(owner, event) {
                 client.error(0, "native_input", format!("{error:#}"))?;
             }
@@ -2653,6 +2715,31 @@ impl ViewerPump {
         client.finish_caption_snap();
         client.sync_ime()?;
         client.refresh_status();
+        if client.observer.is_some() {
+            let max_dec = client
+                .view
+                .video
+                .decode_busy_ms()
+                .into_iter()
+                .chain(client.views.max_decode_busy_ms())
+                .max();
+            if max_dec.is_some_and(|ms| ms >= 1500) {
+                client.log_pipeline_snapshot("decode_stall", Some(presentation), false);
+            } else if client.core.remote_allowed()
+                && !client.core.switching.busy()
+                && client.view.attachment.is_some()
+                && client
+                    .last_user_activity
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))
+                && client
+                    .view
+                    .video
+                    .ms_since_present()
+                    .is_some_and(|ms| ms >= 3000)
+            {
+                client.log_pipeline_snapshot("video_stall", Some(presentation), false);
+            }
+        }
         if !client.running {
             return Ok(u32::MAX);
         }

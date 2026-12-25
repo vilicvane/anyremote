@@ -70,6 +70,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
+            telemetry: None,
         },
     )]);
     let mut ids = Vec::new();
@@ -130,6 +131,7 @@ fn active_attachment_preempts_parked_attachments_under_backpressure() {
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
+            telemetry: None,
         },
     )]);
     assert!(routes.flush(&clients, Some(3)).is_empty());
@@ -261,6 +263,7 @@ fn verify_barrier(drag: bool) {
                 audio: mpsc::channel(4).0,
                 microphone: tokio::sync::watch::channel(None).0,
                 cancellation: Cancellation::new().unwrap(),
+                telemetry: None,
             },
         )]);
         for id in [1, 2] {

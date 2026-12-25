@@ -525,6 +525,20 @@ impl MediaProcess {
             .min()
     }
 
+    pub(crate) fn status_summary(&self) -> String {
+        format!(
+            "rdy={} cfg={} q={} busy={} enc={:?} wr={} out={} fail={}",
+            self.ready,
+            self.progress.configure.is_some(),
+            self.progress.queued.is_some(),
+            self.progress.busy.is_some(),
+            self.progress.encoding.map(|(a, _)| a),
+            self.writes.len(),
+            self.output.len(),
+            self.failure.is_some(),
+        )
+    }
+
     fn ensure_running(&self) -> Result<()> {
         ensure!(
             !self.shutdown_started && !self.exited,

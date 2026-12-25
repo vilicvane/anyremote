@@ -518,6 +518,7 @@ mod actor {
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
+            telemetry: None,
             result,
         });
         drain(&mut received);

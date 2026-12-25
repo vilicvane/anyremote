@@ -147,6 +147,15 @@ impl Presentation {
         };
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unrestricted => "unres",
+            Self::Wait => "wait",
+            Self::Awaiting(_) => "await",
+            Self::From(_) => "floor",
+        }
+    }
+
     pub fn take_ready<T>(
         self,
         latest: &mut Option<T>,

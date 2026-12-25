@@ -45,6 +45,7 @@ struct State {
     generation: u64,
     cancellation: Cancellation,
     busy: bool,
+    busy_since: Option<Instant>,
     job: Option<QueuedFrame>,
     result: Option<Result<Decoded>>,
     stopped: bool,
@@ -72,6 +73,7 @@ impl DecodeWorker {
                 generation: 1,
                 cancellation: Cancellation::new()?,
                 busy: false,
+                busy_since: None,
                 job: None,
                 result: None,
                 stopped: false,
@@ -209,11 +211,21 @@ impl DecodeWorker {
             .busy
     }
 
+    pub fn busy_ms(&self) -> Option<u64> {
+        self.shared
+            .state
+            .lock()
+            .expect("decoder queue poisoned")
+            .busy_since
+            .map(|since| since.elapsed().as_millis() as u64)
+    }
+
     pub fn submit(&self, job: QueuedFrame) -> Result<()> {
         let mut state = self.shared.state.lock().expect("decoder queue poisoned");
         ensure!(!state.busy && !state.stopped, "video decoder unavailable");
         state.job = Some(job);
         state.busy = true;
+        state.busy_since = Some(Instant::now());
         self.shared.work.notify_one();
         Ok(())
     }
@@ -226,6 +238,7 @@ impl DecodeWorker {
         let result = state.result.take();
         if result.is_some() {
             state.busy = false;
+            state.busy_since = None;
         }
         Ok(result)
     }
@@ -237,6 +250,7 @@ impl DecodeWorker {
         state.generation = state.generation.wrapping_add(1);
         state.cancellation = next;
         state.busy = false;
+        state.busy_since = None;
         state.job = None;
         state.result = None;
         self.shared.work.notify_one();

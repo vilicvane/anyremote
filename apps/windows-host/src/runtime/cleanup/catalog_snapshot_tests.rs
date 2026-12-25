@@ -93,6 +93,7 @@ fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
         audio: mpsc::channel(1).0,
         microphone: tokio::sync::watch::channel(None).0,
         cancellation: Cancellation::new().unwrap(),
+        telemetry: None,
         result,
     });
     (response.try_recv().unwrap(), received)

@@ -47,6 +47,7 @@ pub(crate) struct VideoView {
     frames: Arc<Mutex<FrameQueue>>,
     recovery_requested: Option<(u64, Instant)>,
     rendered: u64,
+    last_present: Option<Instant>,
     update: VideoUpdate,
 }
 impl VideoView {
@@ -67,6 +68,7 @@ impl VideoView {
             frames,
             recovery_requested: None,
             rendered: 0,
+            last_present: None,
             update: VideoUpdate::default(),
         })
     }
@@ -75,6 +77,31 @@ impl VideoView {
     }
     pub fn rendered(&self) -> u64 {
         self.rendered
+    }
+    pub fn ms_since_present(&self) -> Option<u64> {
+        self.last_present
+            .map(|since| since.elapsed().as_millis() as u64)
+    }
+    pub fn decode_busy_ms(&self) -> Option<u64> {
+        self.decoder.busy_ms()
+    }
+    pub fn summary(&self, attachment: Option<u64>) -> String {
+        let (qlen, dropped, wait_idr) = {
+            let queue = self.frames.lock().expect("frame queue poisoned");
+            (queue.len(), queue.dropped(), queue.waiting_keyframe())
+        };
+        let p_idle = self
+            .ms_since_present()
+            .map_or_else(|| "none".to_owned(), |ms| format!("{ms}ms"));
+        let dec = self
+            .decode_busy_ms()
+            .map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+        let map = self.header.as_ref().map_or(0, |h| h.mapping_id);
+        let held = usize::from(self.latest.is_some());
+        format!(
+            "att={attachment:?} ren={} map={map} p_idle={p_idle} q={qlen} held={held} drop={dropped} wait_idr={wait_idr} dec={dec}",
+            self.rendered,
+        )
     }
     pub fn sample_id(&self) -> Option<u64> {
         self.sample.as_ref().map(|s| s.id)
@@ -126,6 +153,7 @@ impl VideoView {
         self.presenters = Presenters::default();
         self.decoder.clear()?;
         self.recovery_requested = None;
+        self.last_present = None;
         if clear_queue {
             self.frames.lock().expect("frame queue poisoned").clear();
         }
@@ -259,6 +287,7 @@ impl VideoView {
         self.image = Some(image);
         self.header = Some(header.clone());
         self.rendered += 1;
+        self.last_present = Some(Instant::now());
         if header.keyframe {
             self.recovery_requested = None;
         }

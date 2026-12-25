@@ -151,6 +151,7 @@ pub(crate) struct Member {
     pub parent: Option<u64>,
     pub role: WindowRole,
     pub no_activate: bool,
+    pub click_through: bool,
     pub transient_popup: bool,
     pub z_order: u32,
 }
@@ -412,9 +413,9 @@ impl Catalog {
             .borrow_mut()
             .resolve_identity(&target, &snapshot);
         // SAFETY: read-only style query on a tracked handle whose identity is validated below.
-        let no_activate = (unsafe { GetWindowLongPtrW(target.hwnd(), GWL_EXSTYLE) } as u32
-            & WS_EX_NOACTIVATE.0)
-            != 0;
+        let ex_style = unsafe { GetWindowLongPtrW(target.hwnd(), GWL_EXSTYLE) } as u32;
+        let no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+        let click_through = (ex_style & WS_EX_TRANSPARENT.0) != 0;
         target.validate()?;
         self.members.insert(
             target.id().value(),
@@ -427,6 +428,7 @@ impl Catalog {
                 parent: None,
                 role: WindowRole::Independent,
                 no_activate,
+                click_through,
                 transient_popup: false,
                 z_order: u32::MAX,
             },
@@ -646,6 +648,7 @@ impl Catalog {
                         parent: relation.parent,
                         role: relation.role,
                         no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0,
+                        click_through: (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0,
                         transient_popup: self.transient_popups.contains(&id),
                         z_order: window.z_order,
                     },

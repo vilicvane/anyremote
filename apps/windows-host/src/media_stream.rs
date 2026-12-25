@@ -108,6 +108,7 @@ struct Surface {
     capture_started_at: Instant,
     last_layout_revision: u64,
     restarts: u8,
+    wgc_frames: u64,
     binding: Binding<Candidate, BoundSurface>,
 }
 impl Surface {
@@ -138,6 +139,7 @@ impl Surface {
             }
         })?;
         if let Some(frame) = frame {
+            self.wgc_frames = self.wgc_frames.saturating_add(1);
             self.binding.candidate = Some(Candidate {
                 frame,
                 before: before.clone(),
@@ -251,6 +253,7 @@ pub(crate) struct MediaStream {
     device: Arc<Device>,
     compositor: Compositor,
     drag_visual: Option<drag_visual::DragVisual>,
+    encoded_frames: u64,
     thread: u32,
     wake: u32,
 }
@@ -300,6 +303,7 @@ impl MediaStream {
             focused: options.focused,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
+            encoded_frames: 0,
             device,
             thread: wake.0,
             wake: wake.1,
@@ -388,6 +392,7 @@ impl MediaStream {
                         capture_started_at: Instant::now(),
                         last_layout_revision: member.snapshot.layout_revision,
                         restarts: 0,
+                        wgc_frames: 0,
                         binding: Binding {
                             candidate: None,
                             bound: None,
@@ -424,6 +429,33 @@ impl MediaStream {
 
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
+    }
+    pub fn diagnostic_summary(&self) -> String {
+        let bound = self
+            .order
+            .iter()
+            .filter(|id| {
+                self.surfaces
+                    .get(id)
+                    .is_some_and(|surface| surface.binding.bound.is_some())
+            })
+            .count();
+        let wgc: u64 = self
+            .surfaces
+            .values()
+            .map(|surface| surface.wgc_frames)
+            .sum();
+        format!(
+            "kind=window att={} rev={} foc={} bound={}/{} wgc={} enc_ok={} {}",
+            self.identity.id,
+            self.revision,
+            self.focused,
+            bound,
+            self.order.len(),
+            wgc,
+            self.encoded_frames,
+            self.delivery.summary(),
+        )
     }
     pub fn sent(&mut self, delivered: bool) {
         self.delivery.sent(delivered);
@@ -528,7 +560,7 @@ impl MediaStream {
         let order = &self.order;
         let visual = &self.drag_visual;
         let allow_translation = self.allow_translation;
-        self.delivery.complete(completion, self.revision, |scene| {
+        let result = self.delivery.complete(completion, self.revision, |scene| {
             if let Some((spec, origin, size)) = scene.feedback
                 && !visual
                     .as_ref()
@@ -542,7 +574,11 @@ impl MediaStream {
                 scene.surfaces.iter().map(|s| &s.snapshot),
                 allow_translation,
             )
-        })
+        })?;
+        if result.is_some() {
+            self.encoded_frames = self.encoded_frames.saturating_add(1);
+        }
+        Ok(result)
     }
 }
 fn current<'a>(

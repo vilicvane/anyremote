@@ -68,8 +68,9 @@ pub(crate) fn init() {
     }
 
     write_line(&format!(
-        "=== AnyRemote desktop started pid={} ===",
-        std::process::id()
+        "=== AnyRemote desktop started pid={} build={} ===",
+        std::process::id(),
+        env!("ANYREMOTE_BUILD_ID")
     ));
 
     #[cfg(windows)]

@@ -10,7 +10,10 @@ use anyremote_windows_video::Cancellation;
 use std::{
     io::BufRead,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -20,6 +23,106 @@ use tokio::{
 };
 
 pub(crate) mod outbox;
+
+/// Lock-free per-connection transport/media counters sampled only on freeze or
+/// recovery diagnostics.
+pub(crate) struct HostNetTelemetry {
+    started: Instant,
+    video_started: AtomicU64,
+    video_acked: AtomicU64,
+    video_failed: AtomicU64,
+    video_in_flight: AtomicU64,
+    last_video_tx_ms: AtomicU64,
+    audio_sent: AtomicU64,
+    audio_dropped: AtomicU64,
+    audio_in_flight: AtomicU64,
+    quic_stats: Arc<dyn Fn() -> String + Send + Sync>,
+}
+
+impl HostNetTelemetry {
+    pub(crate) fn new(connection: anyremote_session::passkey::Connection) -> Self {
+        Self {
+            started: Instant::now(),
+            video_started: AtomicU64::new(0),
+            video_acked: AtomicU64::new(0),
+            video_failed: AtomicU64::new(0),
+            video_in_flight: AtomicU64::new(0),
+            last_video_tx_ms: AtomicU64::new(u64::MAX),
+            audio_sent: AtomicU64::new(0),
+            audio_dropped: AtomicU64::new(0),
+            audio_in_flight: AtomicU64::new(0),
+            quic_stats: Arc::new(move || anyremote_session::format_connection_stats(&connection)),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn on_video_start(&self) {
+        self.video_started.fetch_add(1, Ordering::Relaxed);
+        self.video_in_flight.fetch_add(1, Ordering::Relaxed);
+        self.last_video_tx_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+    }
+
+    fn on_video_finish(&self, delivered: bool) {
+        let _ = self
+            .video_in_flight
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+        if delivered {
+            self.video_acked.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.video_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn on_video_start_failed(&self) {
+        self.video_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_audio_start(&self) {
+        self.audio_sent.fetch_add(1, Ordering::Relaxed);
+        self.audio_in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_audio_finish(&self) {
+        let _ = self
+            .audio_in_flight
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    fn on_audio_drop(&self) {
+        self.audio_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ms_since_video_tx(&self) -> Option<u64> {
+        let last = self.last_video_tx_ms.load(Ordering::Relaxed);
+        (last != u64::MAX).then(|| self.now_ms().saturating_sub(last))
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let v_idle = self
+            .ms_since_video_tx()
+            .map_or_else(|| "none".to_owned(), |ms| format!("{ms}ms"));
+        format!(
+            "net(v_st={} v_ack={} v_fail={} v_if={} v_idle={} a_tx={} a_drop={} a_if={}) quic({})",
+            self.video_started.load(Ordering::Relaxed),
+            self.video_acked.load(Ordering::Relaxed),
+            self.video_failed.load(Ordering::Relaxed),
+            self.video_in_flight.load(Ordering::Relaxed),
+            v_idle,
+            self.audio_sent.load(Ordering::Relaxed),
+            self.audio_dropped.load(Ordering::Relaxed),
+            self.audio_in_flight.load(Ordering::Relaxed),
+            (self.quic_stats)(),
+        )
+    }
+}
 
 pub(crate) async fn serve(
     server: Server,
@@ -184,6 +287,7 @@ async fn client(
     let mut feedback = events.feedback();
     let feedback_sender = media_sender.clone();
     let (media, mut media_receiver) = mpsc::channel::<crate::runtime::VideoDelivery>(4);
+    let telemetry = Arc::new(HostNetTelemetry::new(connection.clone()));
     let (reply, response) = oneshot::channel();
     bridge
         .send(Message::Connect {
@@ -193,6 +297,7 @@ async fn client(
             audio,
             microphone,
             cancellation: cancellation.clone(),
+            telemetry: Some(Arc::clone(&telemetry)),
             result: reply,
         })
         .await?;
@@ -311,6 +416,7 @@ async fn client(
         }
         Ok::<(), anyhow::Error>(())
     };
+    let video_telemetry = Arc::clone(&telemetry);
     let video_writer = async {
         // Pipeline video frame transmission across QUIC uni streams (bounded by
         // MediaSender's semaphore and per-attachment delivery credit) so capture
@@ -322,6 +428,7 @@ async fn client(
                 biased;
                 Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
                     let (attachment, result) = done.context("video ack task panicked")?;
+                    video_telemetry.on_video_finish(result.is_ok());
                     bridge
                         .send(Message::MediaSent {
                             connection: id,
@@ -351,9 +458,11 @@ async fn client(
                         .await
                     {
                         Ok(ack) => {
+                            video_telemetry.on_video_start();
                             in_flight.spawn(async move { (attachment, ack.await) });
                         }
                         Err(error) => {
+                            video_telemetry.on_video_start_failed();
                             bridge
                                 .send(Message::MediaSent {
                                     connection: id,
@@ -528,9 +637,10 @@ async fn client(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+    let audio_telemetry = Arc::clone(&telemetry);
     let outcome = tokio::select! {
         result=microphone_reader=>result,
-        result=send_audio(audio_sender, audio_receiver)=>result,
+        result=send_audio(audio_sender, audio_receiver, audio_telemetry)=>result,
         result=exchanges=>result,
         result=clipboard_sync_auth_watcher=>result,
         result=control_reader=>result,
@@ -571,17 +681,20 @@ async fn write_events<W: AsyncWrite + Unpin>(
 async fn send_audio(
     mut sender: anyremote_session::AudioSender,
     mut receiver: mpsc::Receiver<crate::audio::Delivery>,
+    telemetry: Arc<HostNetTelemetry>,
 ) -> Result<()> {
     let mut writes = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             done = writes.join_next(), if !writes.is_empty() => {
+                telemetry.on_audio_finish();
                 done.context("audio writer ended")?.context("audio writer panicked")?;
             }
             delivery = receiver.recv(), if writes.len() < anyremote_session::AudioSender::CAPACITY => {
                 let Some(mut delivery) = delivery else { return Ok(()) };
                 if Instant::now() >= delivery.expires || !*delivery.allowed.borrow_and_update() {
+                    telemetry.on_audio_drop();
                     continue;
                 }
                 let started = tokio::select! {
@@ -589,7 +702,11 @@ async fn send_audio(
                     _ = delivery.allowed.changed() => continue,
                     result = sender.start_app(&delivery.frame, delivery.expires) => result,
                 };
-                let Ok(acknowledgement) = started else { continue };
+                let Ok(acknowledgement) = started else {
+                    telemetry.on_audio_drop();
+                    continue;
+                };
+                telemetry.on_audio_start();
                 writes.spawn(async move {
                     // Cancellation drops the writer, resetting this packet's
                     // stream. Sequence gaps are visible at the receiver.

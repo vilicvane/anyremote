@@ -448,6 +448,11 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         .as_deref()
         .map(logging::Logs::open)
         .transpose()?;
+    crate::diagnostic!(
+        "=== AnyRemote windows-host started pid={} build={} ===",
+        std::process::id(),
+        env!("ANYREMOTE_BUILD_ID")
+    );
     startup::run(
         settings,
         identity,

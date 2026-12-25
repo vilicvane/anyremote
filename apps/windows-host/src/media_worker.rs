@@ -64,6 +64,12 @@ impl WorkerStream {
             Self::Monitor(s) => s.request_keyframe(),
         }
     }
+    fn diagnostic_summary(&self) -> String {
+        match self {
+            Self::Window(s) => s.diagnostic_summary(),
+            Self::Monitor(s) => s.diagnostic_summary(),
+        }
+    }
     fn discard_completion(&mut self, completion: Completion) {
         match self {
             Self::Window(s) => s.discard_completion(completion),
@@ -153,6 +159,7 @@ impl Configured {
                     parent: None,
                     role: WindowRole::Independent,
                     no_activate: false,
+                    click_through: false,
                     transient_popup: false,
                     z_order: index as u32,
                 })
@@ -507,6 +514,11 @@ impl Worker {
                     && configured.spec.identity.id == attachment
                     && let Some(stream) = &mut configured.stream
                 {
+                    crate::diagnostic!(
+                        "media_worker_keyframe invalidated={} {}",
+                        configured.invalidated,
+                        stream.diagnostic_summary()
+                    );
                     stream.request_keyframe();
                 }
             }
