@@ -410,6 +410,11 @@ impl Runtime {
             self.parallel.parked.contains_key(&attachment),
             "view is retired"
         );
+        if self.active.is_none()
+            && matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
+        {
+            CleanupPending::check(self.poll_cleanup(true))?;
+        }
         ensure!(
             !self.viewport.busy(),
             "viewport cleanup or configuration is pending"

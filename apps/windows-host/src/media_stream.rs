@@ -6,7 +6,7 @@ use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
-    media_delivery::{ACTIVE_MAX_IN_FLIGHT, BACKGROUND_MAX_IN_FLIGHT, MediaDelivery, Picture},
+    media_delivery::{MediaDelivery, Picture, in_flight_limit},
     media_ipc::DragVisualSpec,
     native,
 };
@@ -302,11 +302,7 @@ impl MediaStream {
         options: MediaStreamOptions,
     ) -> Result<Self> {
         let mut delivery = MediaDelivery::new(identity.id)?;
-        delivery.set_max_in_flight(if options.focused {
-            ACTIVE_MAX_IN_FLIGHT
-        } else {
-            BACKGROUND_MAX_IN_FLIGHT
-        });
+        delivery.set_max_in_flight(in_flight_limit(options.focused, 100));
         let mut stream = Self {
             identity: identity.clone(),
             revision,
@@ -342,11 +338,8 @@ impl MediaStream {
             return;
         }
         self.focused = focused;
-        self.delivery.set_max_in_flight(if focused {
-            ACTIVE_MAX_IN_FLIGHT
-        } else {
-            BACKGROUND_MAX_IN_FLIGHT
-        });
+        self.delivery
+            .set_max_in_flight(in_flight_limit(focused, self.rate_scale_pct));
         let max_fps = target_fps(focused);
         for surface in self.surfaces.values_mut() {
             surface.set_max_fps(max_fps);
@@ -455,6 +448,8 @@ impl MediaStream {
 
     pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
         self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        self.delivery
+            .set_max_in_flight(in_flight_limit(self.focused, self.rate_scale_pct));
     }
     pub fn diagnostic_summary(&self) -> String {
         let bound = self

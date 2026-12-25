@@ -84,11 +84,6 @@ fn attributes(
     if style & WS_CHILD.0 != 0 {
         return None;
     }
-    if monitor_dpi != snapshot.dpi {
-        // Bitmap-scaled/system-aware windows and an unfinished DPI transition
-        // cannot mix a 96-DPI caption metric with physical-pixel frame geometry.
-        return None;
-    }
     // SAFETY: GetMenu is read-only and never creates or changes a system menu.
     let menu = unsafe { GetMenu(hwnd) }.0 as usize;
     let mut rectangle = RECT::default();
@@ -129,7 +124,7 @@ fn classify(snapshot: &WindowSnapshot, attributes: Attributes) -> Option<WindowF
     let client = snapshot.client;
     if snapshot.minimized
         || snapshot.dpi == 0
-        || snapshot.dpi != attributes.monitor_dpi
+        || attributes.monitor_dpi == 0
         || attributes.style & WS_CHILD.0 != 0
         || window.width() == 0
         || window.height() == 0
@@ -142,9 +137,19 @@ fn classify(snapshot: &WindowSnapshot, attributes: Attributes) -> Option<WindowF
     {
         return None;
     }
+    let same_dpi = snapshot.dpi == attributes.monitor_dpi;
     let top = i64::from(client.top) - i64::from(window.top);
     let system_caption = if attributes.style & WS_CAPTION.0 != WS_CAPTION.0 {
         false
+    } else if attributes.menu == 0 && top == 0 {
+        // Zero nonclient top inset (client.top == window.top with no menu)
+        // proves a custom WM_NCCALCSIZE title bar at any DPI, including
+        // DPI-unaware / system-aware bitmap-scaled apps on high-DPI monitors.
+        false
+    } else if !same_dpi {
+        // Nonzero nonclient top inset under mismatched window/monitor DPI
+        // stays unknown rather than mixing 96-DPI metrics with physical pixels.
+        return None;
     } else if top == i64::from(attributes.native_top) {
         true
     } else if attributes.menu == 0

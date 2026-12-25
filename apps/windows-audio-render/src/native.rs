@@ -17,13 +17,13 @@ use windows::{
     core::{Interface, PCWSTR},
 };
 
-/// 100 ms shared-mode WASAPI render buffer (in 100 ns units).
-const RENDER_BUFFER_100NS: i64 = 1_000_000;
-/// Jitter pre-roll accumulated before starting WASAPI from idle (~30 ms at 48 kHz).
-const PREBUFFER_FRAMES: usize = 48 * 30;
-/// Cap how far ahead we fill WASAPI's own hardware padding (~50 ms at 48 kHz)
-/// so playback stays low-latency while absorbing ±30 ms network jitter.
-const TARGET_PADDING_FRAMES: u32 = 48 * 50;
+/// 150 ms shared-mode WASAPI render buffer (in 100 ns units).
+const RENDER_BUFFER_100NS: i64 = 1_500_000;
+/// Jitter pre-roll accumulated before starting WASAPI from idle (~50 ms at 48 kHz).
+const PREBUFFER_FRAMES: usize = 48 * 50;
+/// Cap how far ahead we fill WASAPI's own hardware padding (~80 ms at 48 kHz)
+/// so playback stays responsive while absorbing 60–80 ms Wi-Fi/Tailscale jitter bursts.
+const TARGET_PADDING_FRAMES: u32 = 48 * 80;
 /// Keep WASAPI running briefly across transient network jitter instead of
 /// Stop/Reset thrashing on every 10 ms underrun; stop only after sustained idle.
 const IDLE_STOP_DELAY: Duration = Duration::from_millis(500);

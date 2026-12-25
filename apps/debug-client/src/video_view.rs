@@ -258,16 +258,13 @@ impl VideoView {
             self.present(decoded, viewer)?;
         }
         if self.decoder.available() {
-            let queued = self.frames.lock().expect("frame queue poisoned").pop();
-            if let Some(queued) = queued
-                && queued.frame.header.attachment == attachment.id
-                && queued
-                    .frame
-                    .header
-                    .mapping
-                    .matches_target(attachment.target)
-            {
-                self.decoder.submit(queued)?;
+            let batch = self
+                .frames
+                .lock()
+                .expect("frame queue poisoned")
+                .drain_matching(attachment.id, attachment.target);
+            if !batch.is_empty() {
+                self.decoder.submit_batch(batch)?;
             }
         }
         Ok(())

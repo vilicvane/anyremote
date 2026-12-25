@@ -366,12 +366,25 @@ fn disconnect_retires_the_barrier_without_sending_a_stop_to_a_new_connection() {
 }
 
 #[test]
-fn defaults_to_lossless_pcm_even_when_host_advertises_opus10() {
+fn selects_opus10_when_host_advertises_it_and_falls_back_to_pcm_otherwise() {
     let mut core = connected(9);
     core.app_audio_opus10 = true;
     let mut output = Output::new(Arc::new(|| {}));
     select(&mut core, A.attachment);
-    only(&mut output, &mut core, start(A.attachment));
+    only(
+        &mut output,
+        &mut core,
+        Command::StartAppAudio {
+            attachment: A.attachment,
+            profile: AudioProfile::Opus10,
+        },
+    );
+
+    let mut legacy = connected(10);
+    legacy.app_audio_opus10 = false;
+    let mut legacy_output = Output::new(Arc::new(|| {}));
+    select(&mut legacy, A.attachment);
+    only(&mut legacy_output, &mut legacy, start(A.attachment));
 }
 
 #[test]
@@ -405,11 +418,11 @@ fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_los
     assert_eq!(seqs(reorder.push(pkt(2))), vec![2, 3, 4]);
     // Late duplicate is ignored.
     assert!(reorder.push(pkt(2)).is_empty());
-    // Genuine loss of packet 5: once packet 11 exceeds the 6-packet window, advance cleanly.
-    for s in 6..=10 {
+    // Genuine loss of packet 5: once packet 13 exceeds the 8-packet window, advance cleanly.
+    for s in 6..=12 {
         assert!(reorder.push(pkt(s)).is_empty());
     }
-    assert_eq!(seqs(reorder.push(pkt(11))), vec![6, 7, 8, 9, 10, 11]);
+    assert_eq!(seqs(reorder.push(pkt(13))), vec![6, 7, 8, 9, 10, 11, 12, 13]);
     // Stale packet 5 arriving afterward is ignored.
     assert!(reorder.push(pkt(5)).is_empty());
 }

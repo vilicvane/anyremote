@@ -142,11 +142,15 @@ impl FrameQueue {
         }
         if generation > cur_gen {
             if is_key {
-                self.dropped += self.reorder.len() as u64;
+                // A newer-generation IDR supersedes all older queued frames so
+                // the viewer jumps straight to the fresh picture without replaying lag.
+                let discarded = self.frames.len();
+                self.dropped += (discarded + self.reorder.len()) as u64;
+                self.frames.clear();
                 self.reorder.clear();
                 self.frames.push_back(QueuedFrame {
                     frame,
-                    reset_decoder: false,
+                    reset_decoder: discarded > 0,
                 });
                 let mut next = seq.saturating_add(1);
                 while self.frames.len() < CAPACITY
@@ -179,12 +183,22 @@ impl FrameQueue {
             self.dropped += 1;
             return;
         }
-        if seq == next_seq {
+        if is_key {
+            // A fresh IDR supersedes all older un-decoded queued frames and any
+            // missing earlier deltas in the same generation.
+            let discarded = self.frames.len();
+            self.dropped += discarded as u64;
+            self.frames.clear();
+            let stale: Vec<u64> = self.reorder.keys().copied().filter(|&k| k <= seq).collect();
+            self.dropped += stale.len() as u64;
+            for k in stale {
+                self.reorder.remove(&k);
+            }
             self.frames.push_back(QueuedFrame {
                 frame,
-                reset_decoder: false,
+                reset_decoder: discarded > 0 || seq > next_seq,
             });
-            next_seq = next_seq.saturating_add(1);
+            next_seq = seq.saturating_add(1);
             while let Some(queued) = self.reorder.remove(&next_seq) {
                 self.frames.push_back(QueuedFrame {
                     frame: queued,
@@ -193,18 +207,12 @@ impl FrameQueue {
                 next_seq = next_seq.saturating_add(1);
             }
             self.expected = Some((cur_gen, next_seq));
-        } else if is_key {
-            // A fresh IDR supersedes any missing earlier delta in the same generation.
-            let stale: Vec<u64> = self.reorder.keys().copied().filter(|&k| k <= seq).collect();
-            self.dropped += stale.len() as u64;
-            for k in stale {
-                self.reorder.remove(&k);
-            }
+        } else if seq == next_seq {
             self.frames.push_back(QueuedFrame {
                 frame,
-                reset_decoder: true,
+                reset_decoder: false,
             });
-            next_seq = seq.saturating_add(1);
+            next_seq = next_seq.saturating_add(1);
             while let Some(queued) = self.reorder.remove(&next_seq) {
                 self.frames.push_back(QueuedFrame {
                     frame: queued,
@@ -227,8 +235,28 @@ impl FrameQueue {
         }
     }
 
+    #[cfg(test)]
     pub fn pop(&mut self) -> Option<QueuedFrame> {
         self.frames.pop_front()
+    }
+
+    /// Drain all currently ready frames matching `(attachment, target)` in
+    /// exact sequence order so the decoder can decode-ahead through a burst
+    /// and present only the newest frame without queued replay lag.
+    pub fn drain_matching(
+        &mut self,
+        attachment: u64,
+        target: anyremote_session::ViewTarget,
+    ) -> Vec<QueuedFrame> {
+        let mut batch = Vec::new();
+        while let Some(queued) = self.frames.pop_front() {
+            if queued.frame.header.attachment == attachment
+                && queued.frame.header.mapping.matches_target(target)
+            {
+                batch.push(queued);
+            }
+        }
+        batch
     }
 
     pub fn recover(&mut self) {
@@ -443,5 +471,43 @@ mod tests {
             (11, false)
         );
         assert_eq!(queue.dropped(), 0);
+    }
+
+    #[test]
+    fn newer_idr_supersedes_older_queued_frames_and_resets_decoder() {
+        let mut queue = FrameQueue::new();
+        queue.push(frame(1, true));
+        assert!(queue.pop().unwrap().reset_decoder);
+
+        // Backlog of 3 un-decoded P-frames sits in queue.
+        queue.push(frame(2, false));
+        queue.push(frame(3, false));
+        queue.push(frame(4, false));
+        assert_eq!(queue.len(), 3);
+
+        // A fresh same-generation IDR immediately supersedes the stale backlog.
+        queue.push(frame(5, true));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.dropped(), 3);
+        let idr = queue.pop().unwrap();
+        assert_eq!((idr.frame.header.sequence, idr.reset_decoder), (5, true));
+
+        // Newer-generation IDR also drops queued old-generation deltas.
+        queue.push(frame(6, false));
+        queue.push(frame(7, false));
+        let mut next_gen = frame(1, true);
+        next_gen.header.generation = 2;
+        queue.push(next_gen);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.dropped(), 5);
+        let gen2 = queue.pop().unwrap();
+        assert_eq!(
+            (
+                gen2.frame.header.generation,
+                gen2.frame.header.sequence,
+                gen2.reset_decoder
+            ),
+            (2, 1, true)
+        );
     }
 }

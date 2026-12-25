@@ -126,6 +126,8 @@ impl Audio {
                 target: target.clone(),
                 start_request: RequestId::new(71),
                 stop_request: None,
+                admitted: Arc::new(AtomicBool::new(false)),
+                direct_sender: None,
                 cancelled: cancelled.clone(),
                 cancellation,
                 grant,
@@ -446,6 +448,8 @@ fn stop_revokes_queued_delivery_immediately_but_waits_for_original_thread_exit()
             target,
             start_request: RequestId::new(3),
             stop_request: None,
+            admitted: Arc::new(AtomicBool::new(false)),
+            direct_sender: None,
             cancelled,
             cancellation,
             grant,
@@ -489,6 +493,88 @@ fn stop_revokes_queued_delivery_immediately_but_waits_for_original_thread_exit()
 }
 
 #[test]
+fn admit_direct_flushes_pre_admission_frames_in_fifo_order_and_marks_expiry_gap() {
+    // SAFETY: own hidden STATIC window, never shown or activated.
+    let window = Window(unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Direct audio handoff test"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(window.0).unwrap();
+    let mut audio = Audio::new().unwrap();
+    let capture = audio.test_capture(4, 8, target);
+    let generation = capture.scope.generation;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let slot = audio.slots.get_mut(&generation).unwrap();
+    slot.direct_sender = Some(tx);
+
+    // Queue an expired packet followed by two fresh packets before admission.
+    let now = Instant::now();
+    {
+        let mut mb = capture.mailbox.lock().unwrap();
+        let mut p1 = frame(1);
+        p1.header.generation = generation;
+        mb.push(
+            AudioPacket::Pcm(p1),
+            now.checked_sub(PACKET_AGE + Duration::from_millis(50))
+                .unwrap_or(now),
+        );
+        let mut p2 = frame(2);
+        p2.header.generation = generation;
+        mb.push(AudioPacket::Pcm(p2), now);
+        let mut p3 = frame(3);
+        p3.header.generation = generation;
+        mb.push(AudioPacket::Pcm(p3), now);
+    }
+
+    // drain() must announce Started BEFORE flushing frames to direct_sender.
+    let notices = audio.drain();
+    assert!(matches!(&notices[..], [Notice::Started { .. }]));
+    assert!(rx.try_recv().is_err());
+    assert!(!audio.slots[&generation].admitted.load(Ordering::Acquire));
+
+    // admit_direct() flushes surviving frames in FIFO order, marks the expiry
+    // gap on the first surviving packet, and enables lock-free direct sends.
+    audio.admit_direct(generation);
+    assert!(audio.slots[&generation].admitted.load(Ordering::Acquire));
+    let first = rx.try_recv().expect("first surviving packet");
+    let second = rx.try_recv().expect("second surviving packet");
+    assert!(rx.try_recv().is_err());
+    match first.frame {
+        AudioPacket::Pcm(pcm) => {
+            assert_eq!(pcm.header.sequence, 2);
+            assert!(pcm.header.discontinuity);
+        }
+        other => panic!("unexpected packet: {other:?}"),
+    }
+    match second.frame {
+        AudioPacket::Pcm(pcm) => {
+            assert_eq!(pcm.header.sequence, 3);
+            assert!(!pcm.header.discontinuity);
+        }
+        other => panic!("unexpected packet: {other:?}"),
+    }
+
+    audio.cancel_matching(Some(4), Some(8));
+    capture.finish();
+    let _ = audio.drain();
+    assert!(audio.is_empty());
+}
+
+#[test]
 #[ignore = "real WASAPI activation of this test process only; no playback, microphone, user APP or visible window"]
 fn own_process_loopback_stops_only_after_native_capture_and_original_thread_exit() {
     // SAFETY: own hidden STATIC window, never shown or activated.
@@ -514,7 +600,14 @@ fn own_process_loopback_stops_only_after_native_capture_and_original_thread_exit
     assert_eq!(target.snapshot().unwrap().pid, std::process::id());
     let mut audio = Audio::new().unwrap();
     let generation = audio
-        .start(4, RequestId::new(3).unwrap(), 8, target, AudioProfile::Pcm)
+        .start(
+            4,
+            RequestId::new(3).unwrap(),
+            8,
+            target,
+            AudioProfile::Pcm,
+            None,
+        )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut started = false;

@@ -91,8 +91,15 @@ impl Runtime {
                 }
                 let target = self.retained_audio_root(connection, attachment)?;
                 if self.audio_catalog_ready() {
-                    self.audio
-                        .start(connection, request.id, attachment, target, profile)?;
+                    let direct_sender = self.clients.get(&connection).map(|c| c.audio.clone());
+                    self.audio.start(
+                        connection,
+                        request.id,
+                        attachment,
+                        target,
+                        profile,
+                        direct_sender,
+                    )?;
                     return Ok(true);
                 }
                 self.audio.check_start(connection, attachment)?;
@@ -226,12 +233,14 @@ impl Runtime {
             .pending_audio_starts
             .remove(&(connection, attachment))
             .expect("checked pending start");
+        let direct_sender = self.clients.get(&connection).map(|c| c.audio.clone());
         if let Err(error) = self.audio.start(
             connection,
             start.request,
             start.attachment,
             start.target,
             start.profile,
+            direct_sender,
         ) {
             self.audio_start_error(
                 connection,
@@ -304,15 +313,18 @@ impl Runtime {
         }
         for notice in self.audio.drain() {
             match notice {
-                Notice::Started { scope, request } => self.control_event(
-                    scope.connection,
-                    ServerEvent::AppAudioStarted {
-                        request_id: request,
-                        attachment: scope.attachment,
-                        generation: scope.generation,
-                        profile: scope.profile,
-                    },
-                ),
+                Notice::Started { scope, request } => {
+                    self.control_event(
+                        scope.connection,
+                        ServerEvent::AppAudioStarted {
+                            request_id: request,
+                            attachment: scope.attachment,
+                            generation: scope.generation,
+                            profile: scope.profile,
+                        },
+                    );
+                    self.audio.admit_direct(scope.generation);
+                }
                 Notice::Frame { scope, delivery } => {
                     if Instant::now() < delivery.expires
                         && *delivery.allowed.borrow()

@@ -33,7 +33,7 @@ impl AppEncoder {
                 opus::Channels::Stereo,
                 opus::Application::LowDelay,
             )?;
-            codec.set_bitrate(opus::Bitrate::Bits(128_000))?;
+            codec.set_bitrate(opus::Bitrate::Bits(192_000))?;
             codec.set_vbr(false)?;
             Some(OpusEncoder {
                 codec,
@@ -214,8 +214,25 @@ impl AppDecoder {
                         && decoder.get_nb_samples(&payload)? == OPUS_FRAMES as usize,
                     "invalid negotiated Opus packet"
                 );
-                if header.discontinuity || self.last.checked_add(1) != Some(sequence) {
+                let mut pcm = Vec::with_capacity(OPUS_FRAMES as usize * FRAME_BYTES);
+                if header.discontinuity {
                     decoder.reset_state()?;
+                } else if self.last > 0 && self.last.checked_add(1) != Some(sequence) {
+                    let gap = sequence.saturating_sub(self.last).saturating_sub(1);
+                    if (1..=2).contains(&gap) {
+                        // Use Opus PLC for isolated 1-2 packet Wi-Fi losses so
+                        // MDCT overlap-add stays continuous without audible clicks.
+                        let mut plc = [0i16; OPUS_FRAMES as usize * 2];
+                        for _ in 0..gap {
+                            ensure!(
+                                decoder.decode(&[], &mut plc, false)? == OPUS_FRAMES as usize,
+                                "unexpected Opus PLC duration"
+                            );
+                            pcm.extend(plc.into_iter().flat_map(i16::to_le_bytes));
+                        }
+                    } else {
+                        decoder.reset_state()?;
+                    }
                 }
                 let mut samples = [0i16; OPUS_FRAMES as usize * 2];
                 ensure!(
@@ -225,7 +242,8 @@ impl AppDecoder {
                 if header.silent {
                     samples.fill(0);
                 }
-                samples.into_iter().flat_map(i16::to_le_bytes).collect()
+                pcm.extend(samples.into_iter().flat_map(i16::to_le_bytes));
+                pcm
             }
             _ => anyhow::bail!("unexpected APP audio profile"),
         };
@@ -272,7 +290,7 @@ mod tests {
                 let AudioPacket::Opus { header, payload } = &frame else {
                     panic!("expected negotiated Opus")
                 };
-                assert_eq!(payload.len(), 160);
+                assert_eq!(payload.len(), OPUS_BYTES);
                 assert_eq!(header.device_position, result.len() as u64 / 4);
                 assert!(
                     header
@@ -370,5 +388,37 @@ mod tests {
             error += (actual - ideal).powi(2);
         }
         assert!(10. * (wanted / error).log10() > 20.);
+    }
+
+    #[test]
+    fn isolated_opus_packet_loss_uses_plc_without_resetting_decoder() {
+        let mut enc = AppEncoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let mut dec = AppDecoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let now = Instant::now();
+        let mut encoded = Vec::new();
+        for idx in 0..8u64 {
+            let mut pkt = packet(idx * 480, 480);
+            pkt.device_position = 0;
+            encoded.extend(enc.encode(&pkt, now).unwrap().into_iter().map(|(_, p)| p));
+        }
+        // Drop packet index 4 (sequence 5), simulating a single 10 ms Wi-Fi loss.
+        let mut total_bytes = 0usize;
+        for (idx, frame) in encoded.into_iter().enumerate() {
+            if idx == 4 {
+                continue;
+            }
+            let pcm = dec.decode(frame).unwrap().unwrap();
+            if idx == 5 {
+                // Emits 1 concealed PLC frame + arriving frame (2 x 10 ms).
+                assert_eq!(pcm.len(), OPUS_FRAMES as usize * FRAME_BYTES * 2);
+                // Concealed audio should remain non-zero rather than hard-muting to silence.
+                assert!(pcm[..OPUS_FRAMES as usize * FRAME_BYTES].iter().any(|&b| b != 0));
+            } else {
+                assert_eq!(pcm.len(), OPUS_FRAMES as usize * FRAME_BYTES);
+            }
+            total_bytes += pcm.len();
+        }
+        assert_eq!(total_bytes, 8 * OPUS_FRAMES as usize * FRAME_BYTES);
+        assert_eq!(dec.sequence(), 8);
     }
 }

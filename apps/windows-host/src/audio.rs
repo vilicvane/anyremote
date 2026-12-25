@@ -26,8 +26,8 @@ use windows::Win32::{
 
 pub(crate) mod native;
 const MAX_CAPTURES: usize = 8;
-const QUEUED_PACKETS: usize = 16;
-pub(crate) const PACKET_AGE: Duration = Duration::from_millis(200);
+const QUEUED_PACKETS: usize = 24;
+pub(crate) const PACKET_AGE: Duration = Duration::from_millis(300);
 /// Trailing silence kept after sound stops (200 ms at 48 kHz) so the remote
 /// speaker ring drains cleanly to zero without clicks before pausing packet
 /// transmission during prolonged app silence.
@@ -138,6 +138,8 @@ struct Slot {
     target: TrackedWindow,
     start_request: Option<RequestId>,
     stop_request: Option<RequestId>,
+    admitted: Arc<AtomicBool>,
+    direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
     cancelled: Arc<AtomicBool>,
     cancellation: Cancellation,
     grant: tokio::sync::watch::Sender<bool>,
@@ -219,6 +221,7 @@ impl Audio {
         attachment: u64,
         target: TrackedWindow,
         profile: AudioProfile,
+        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
     ) -> Result<u64> {
         self.check_start(connection, attachment)?;
         target.validate()?;
@@ -233,16 +236,25 @@ impl Audio {
             generation,
             profile,
         };
+        let admitted = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancellation = Cancellation::new()?;
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let (grant, _) = tokio::sync::watch::channel(true);
         let worker_target = target.clone();
+        let worker_admitted = admitted.clone();
         let worker_cancelled = cancelled.clone();
         let worker_cancellation = cancellation.clone();
         let worker_mailbox = mailbox.clone();
         let wake = self.wake.clone();
         let worker_grant = grant.clone();
+        #[cfg(test)]
+        let direct_sender = if self.test_starts.is_some() {
+            None
+        } else {
+            direct_sender
+        };
+        let worker_direct_sender = direct_sender.clone();
         let spawn_native = move || {
             std::thread::Builder::new()
                 .name("app-audio".into())
@@ -251,10 +263,13 @@ impl Audio {
                         capture(
                             scope,
                             &worker_target,
+                            &worker_admitted,
                             &worker_cancelled,
                             &worker_cancellation,
+                            &worker_grant,
                             &worker_mailbox,
                             &wake,
+                            worker_direct_sender.as_ref(),
                         )
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("APP audio capture thread panicked")));
@@ -286,6 +301,8 @@ impl Audio {
                 target,
                 start_request: Some(request),
                 stop_request: None,
+                admitted,
+                direct_sender,
                 cancelled,
                 cancellation,
                 grant,
@@ -348,6 +365,52 @@ impl Audio {
         self.slots.is_empty()
     }
 
+    /// Flush pre-admission buffered frames in strict FIFO order and hand off
+    /// subsequent live delivery directly to the capture thread. Called by
+    /// `Runtime` strictly AFTER `ServerEvent::AppAudioStarted` is enqueued on
+    /// the control outbox so audio frames never race ahead of route admission.
+    pub(crate) fn admit_direct(&mut self, generation: u64) {
+        let Some(slot) = self.slots.get_mut(&generation) else {
+            return;
+        };
+        let Some(tx) = &slot.direct_sender else {
+            return;
+        };
+        let stopped = slot.cancelled.load(Ordering::Acquire) || !*slot.grant.borrow();
+        if stopped || slot.start_request.is_some() {
+            return;
+        }
+        if let Ok(mut mailbox) = slot.mailbox.lock() {
+            let now = Instant::now();
+            let mut gap = false;
+            for packet in mailbox.frames.drain(..) {
+                if now.duration_since(packet.at) >= PACKET_AGE {
+                    gap = true;
+                    continue;
+                }
+                let mut frame = packet.frame;
+                if gap {
+                    frame.mark_discontinuity();
+                    gap = false;
+                }
+                if tx
+                    .try_send(Delivery {
+                        frame,
+                        expires: packet.at + PACKET_AGE,
+                        allowed: slot.grant.subscribe(),
+                    })
+                    .is_err()
+                {
+                    gap = true;
+                }
+            }
+            // Release pairs with capture thread's Acquire load: once true,
+            // every pre-admission frame has already been flushed in FIFO order
+            // under `mailbox.lock()` and no further frames enter `mailbox`.
+            slot.admitted.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn drain(&mut self) -> Vec<Notice> {
         let mut notices = Vec::new();
         let mut ended = Vec::new();
@@ -363,20 +426,22 @@ impl Audio {
                         request,
                     });
                 }
-                let now = Instant::now();
-                for packet in mailbox.frames.drain(..) {
-                    if !stopped
-                        && slot.start_request.is_none()
-                        && now.duration_since(packet.at) < PACKET_AGE
-                    {
-                        notices.push(Notice::Frame {
-                            scope: slot.scope,
-                            delivery: Delivery {
-                                frame: packet.frame,
-                                expires: packet.at + PACKET_AGE,
-                                allowed: slot.grant.subscribe(),
-                            },
-                        });
+                if slot.direct_sender.is_none() {
+                    let now = Instant::now();
+                    for packet in mailbox.frames.drain(..) {
+                        if !stopped
+                            && slot.start_request.is_none()
+                            && now.duration_since(packet.at) < PACKET_AGE
+                        {
+                            notices.push(Notice::Frame {
+                                scope: slot.scope,
+                                delivery: Delivery {
+                                    frame: packet.frame,
+                                    expires: packet.at + PACKET_AGE,
+                                    allowed: slot.grant.subscribe(),
+                                },
+                            });
+                        }
                     }
                 }
             }
@@ -417,13 +482,17 @@ fn wake(event: &OwnedHandle) {
     let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture(
     scope: Scope,
     target: &TrackedWindow,
+    admitted: &AtomicBool,
     cancelled: &AtomicBool,
     cancellation: &Cancellation,
+    grant: &tokio::sync::watch::Sender<bool>,
     mailbox: &Mutex<Mailbox>,
     event: &OwnedHandle,
+    direct_sender: Option<&tokio::sync::mpsc::Sender<Delivery>>,
 ) -> Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
@@ -460,6 +529,7 @@ fn capture(
     wake(event);
     let mut packet_error = None;
     let mut silence_gate = SilenceGate::default();
+    let mut direct_gap = false;
     let reason = capture.run(cancellation, |mut packet| {
         let produced = Instant::now();
         if cancelled.load(Ordering::Acquire) {
@@ -474,6 +544,58 @@ fn capture(
                 packet.discontinuity = true;
             }
             let frames = encoder.encode(&packet, produced)?;
+            if frames.is_empty() {
+                return Ok(());
+            }
+            if let Some(tx) = direct_sender {
+                let mut send_direct = admitted.load(Ordering::Acquire);
+                if !send_direct {
+                    let mut mb = mailbox
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
+                    if admitted.load(Ordering::Acquire) {
+                        // `admit_direct` flushed all prior frames under this
+                        // lock before releasing `admitted = true`.
+                        send_direct = true;
+                    } else {
+                        if !cancelled.load(Ordering::Acquire) {
+                            for (captured, frame) in frames {
+                                mb.push(frame, captured);
+                            }
+                        }
+                        drop(mb);
+                        wake(event);
+                        return Ok(());
+                    }
+                }
+                if send_direct {
+                    // Lock-free hot path: bypass the Runtime actor thread so
+                    // catalog observation spikes never delay live audio delivery.
+                    let now = Instant::now();
+                    for (at, mut frame) in frames {
+                        if cancelled.load(Ordering::Acquire) || !*grant.borrow() {
+                            break;
+                        }
+                        if now.duration_since(at) >= PACKET_AGE {
+                            direct_gap = true;
+                            continue;
+                        }
+                        if direct_gap {
+                            frame.mark_discontinuity();
+                            direct_gap = false;
+                        }
+                        let delivery = Delivery {
+                            frame,
+                            expires: at + PACKET_AGE,
+                            allowed: grant.subscribe(),
+                        };
+                        if tx.try_send(delivery).is_err() {
+                            direct_gap = true;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             let mut mailbox = mailbox
                 .lock()
                 .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;

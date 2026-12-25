@@ -27,9 +27,9 @@ struct Binding {
 }
 
 /// Maximum out-of-order packets held while waiting for an earlier QUIC
-/// unidirectional audio stream (~60 ms at 10 ms/packet). Bounds jitter recovery
+/// unidirectional audio stream (~80 ms at 10 ms/packet). Bounds jitter recovery
 /// without causing unbounded head-of-line delay on genuine packet loss.
-const MAX_REORDER_PACKETS: usize = 6;
+const MAX_REORDER_PACKETS: usize = 8;
 
 #[derive(Default)]
 struct AudioReorder {
@@ -415,11 +415,14 @@ impl Output {
             self.routes.entry(attachment).or_default();
         }
 
-        // Default to lossless 48 kHz 16-bit stereo PCM (~1.5 Mbps, ~3% of video
-        // bandwidth) so audio is never degraded by unnecessary lossy compression.
-        // Opus10 remains supported in the protocol for future low-bandwidth modes.
-        let _ = core.app_audio_opus10;
-        let profile = AudioProfile::Pcm;
+        // Prefer Opus10 (48 kHz stereo 192 kbps CBR, 10 ms frames — ~240 B per
+        // single QUIC UDP packet) when advertised by the host, falling back to
+        // raw PCM only for older peers without Opus10 support.
+        let profile = if core.app_audio_opus10 {
+            AudioProfile::Opus10
+        } else {
+            AudioProfile::Pcm
+        };
         let now = Instant::now();
 
         let mut to_prune = Vec::new();

@@ -563,6 +563,7 @@ impl WindowTracker {
             property,
             marked,
             retired: AtomicBool::new(false),
+            escape_cancel_posted: AtomicBool::new(false),
             events: Arc::new(AtomicU64::new(revision)),
             geometry: Mutex::new(None),
         });
@@ -805,17 +806,72 @@ impl TrackedWindow {
         self.owns_thread_window(capture)
     }
 
-    // Cleanup may outlive the observer, but never the original native identity.
+    /// Cleanup-only ownership check that remains valid after the original HWND
+    /// closes so long as its retained OS process handle is still alive (preventing
+    /// PID reuse) and `hwnd` belongs to the exact same live process, UI thread,
+    /// and desktop (for example, a browser tab window destroyed as it merges back
+    /// into a sibling window that retains mouse capture on the same GUI thread).
+    fn owns_cleanup_thread_window(&self, hwnd: HWND) -> Result<bool, Error> {
+        if hwnd.0.is_null() {
+            return Ok(false);
+        }
+
+        self.ensure_marked()?;
+        if !self.0.process_alive() {
+            return Ok(false);
+        }
+
+        if !self.0.original_ended() {
+            return self.owns_thread_window(hwnd);
+        }
+
+        let mut pid = 0;
+        // SAFETY: Read-only thread/process and root ancestor queries; `self.0.process`
+        // is retained alive so `self.0.pid` cannot be recycled by the OS.
+        let (tid, root) = unsafe {
+            (
+                GetWindowThreadProcessId(hwnd, Some(&mut pid)),
+                GetAncestor(hwnd, GA_ROOT),
+            )
+        };
+        if tid != self.0.thread_id || pid != self.0.pid || root.0.is_null() {
+            return Ok(false);
+        }
+
+        let same_desktop = desktop_contains(self.0.shared.desktop.0, root)?;
+        Ok(same_desktop && self.0.process_alive())
+    }
+
+    pub(crate) fn owns_cleanup_thread_capture(&self, capture: HWND) -> Result<bool, Error> {
+        self.owns_cleanup_thread_window(capture)
+    }
+
+    // Cleanup may outlive the observer, and may outlive a closed origin HWND
+    // while the retained original process and UI thread still hold capture on
+    // a sibling window on the same desktop.
     pub(crate) fn capture_for_cleanup(&self) -> Result<Option<HWND>, Error> {
         self.ensure_marked()?;
-        if self.0.original_ended() {
+        if !self.0.process_alive() {
             return Ok(None);
         }
-        self.0.validate_native(true)?;
-        let info = crate::input::raw_gui_info(self.0.thread_id)
-            .map_err(|e| Error::native("read scoped capture for cleanup", e))?;
-        self.0.validate_native(true)?;
-        Ok((!info.hwndCapture.0.is_null()).then_some(info.hwndCapture))
+
+        if !self.0.original_ended() {
+            self.0.validate_native(true)?;
+            let info = crate::input::raw_gui_info(self.0.thread_id)
+                .map_err(|e| Error::native("read scoped capture for cleanup", e))?;
+            self.0.validate_native(true)?;
+            return Ok((!info.hwndCapture.0.is_null()).then_some(info.hwndCapture));
+        }
+
+        let Ok(info) = crate::input::raw_gui_info(self.0.thread_id) else {
+            return Ok(None);
+        };
+        let capture = info.hwndCapture;
+        if !capture.0.is_null() && self.owns_cleanup_thread_window(capture)? {
+            Ok(Some(capture))
+        } else {
+            Ok(None)
+        }
     }
 
     // Short-lived owner-family members use the same strong lifetime registry.
@@ -870,33 +926,62 @@ impl TrackedWindow {
         self.0.shared.check()
     }
 
-    /// Cancel native tracking on the currently captured target/descendant.
-    /// This cleanup deliberately permits a stopped observer, but still requires
-    /// the original process and marker. A synchronous cancellation is not proof
-    /// that an earlier SendInput DOWN has already been consumed by the APP.
+    /// Cancel native tracking on the currently captured target/descendant or
+    /// live same-process, same-thread sibling window.
+    /// This cleanup deliberately permits a stopped observer and a closed origin
+    /// HWND while the retained process handle is alive. A synchronous cancellation
+    /// is not proof that an earlier SendInput DOWN has already been consumed.
     pub(crate) fn cancel_capture(&self) -> Result<(), Error> {
         self.ensure_marked()?;
-        if self.0.original_ended() {
+        if !self.0.process_alive() {
             return Ok(());
         }
-        self.0.validate_native(true)?;
-        let info = crate::input::raw_gui_info(self.0.thread_id)
-            .map_err(|e| Error::native("read capture before cancellation", e))?;
-        let capture = info.hwndCapture;
-        if !capture.0.is_null() && !self.owns_thread_capture(capture)? {
-            return Err(Error::InvalidTarget(
-                "native capture belongs to another window",
-            ));
+
+        let original_live = !self.0.original_ended();
+        if original_live {
+            self.0.validate_native(true)?;
         }
+
+        let info = match crate::input::raw_gui_info(self.0.thread_id) {
+            Ok(info) => info,
+            Err(_) if !original_live => return Ok(()),
+            Err(error) => return Err(Error::native("read capture before cancellation", error)),
+        };
+        let capture = info.hwndCapture;
+
+        if !capture.0.is_null() {
+            let owned = if original_live {
+                self.owns_thread_capture(capture)?
+            } else {
+                self.owns_cleanup_thread_window(capture)?
+            };
+            if !owned {
+                if !original_live {
+                    return Ok(());
+                }
+                return Err(Error::InvalidTarget(
+                    "native capture belongs to another window",
+                ));
+            }
+        } else if !original_live {
+            return Ok(());
+        }
+
         let destination = if capture.0.is_null() {
             self.hwnd()
         } else {
             capture
         };
-        self.0.validate_native(true)?;
+
+        if original_live {
+            self.0.validate_native(true)?;
+        } else if !self.owns_cleanup_thread_window(destination)? {
+            return Ok(());
+        }
+
         // SAFETY: The destination was just verified as the original target or
-        // its capture-owning child. WM_CANCELMODE carries no borrowed payload.
-        // A nonzero API result acknowledges processing; message result zero is valid.
+        // a same-process, same-thread, same-desktop capture-owning window.
+        // WM_CANCELMODE carries no borrowed payload.
         let (sent, failure) = unsafe {
             SetLastError(WIN32_ERROR(0));
             let sent = SendMessageTimeoutW(
@@ -912,20 +997,73 @@ impl TrackedWindow {
                 (sent.0 == 0 && GetLastError().0 != 0).then(windows::core::Error::from_thread);
             (sent, failure)
         };
-        if self.0.original_ended() {
+
+        if !self.0.process_alive() {
             return Ok(());
         }
+
         if sent.0 == 0 {
+            if !original_live
+                && crate::input::raw_gui_info(self.0.thread_id)
+                    .map_or(true, |info| info.hwndCapture.0.is_null())
+            {
+                return Ok(());
+            }
             return Err(failure.map_or(Error::CleanupPending, |error| {
                 Error::native("cancel native mouse capture", error)
             }));
         }
-        self.0.validate_native(true)?;
-        let info = crate::input::raw_gui_info(self.0.thread_id)
-            .map_err(|e| Error::native("confirm native capture cancellation", e))?;
+
+        let still_original = original_live && !self.0.original_ended();
+        if still_original {
+            self.0.validate_native(true)?;
+        }
+
+        let info = match crate::input::raw_gui_info(self.0.thread_id) {
+            Ok(info) => info,
+            Err(_) if !still_original => return Ok(()),
+            Err(error) => {
+                return Err(Error::native(
+                    "confirm native capture cancellation",
+                    error,
+                ));
+            }
+        };
+
         if !info.hwndCapture.0.is_null() {
+            // Some custom drag loops (such as Chromium TabDragController or
+            // modal OLE loops) process WM_CANCELMODE without releasing capture,
+            // exiting only on a queued Escape. Post Escape directly to the
+            // verified capture HWND at most once and keep returning
+            // CleanupPending until capture actually clears.
+            if info.hwndCapture == destination
+                && !self.0.escape_cancel_posted.swap(true, Ordering::AcqRel)
+                && (if still_original {
+                    self.owns_thread_capture(destination)?
+                } else {
+                    self.owns_cleanup_thread_window(destination)?
+                })
+            {
+                // SAFETY: Value-only WM_KEYDOWN/WM_KEYUP Escape posted directly
+                // to the revalidated capture HWND after synchronous WM_CANCELMODE.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(destination),
+                        WM_KEYDOWN,
+                        WPARAM(0x1b),
+                        LPARAM(0x0001_0001_isize),
+                    );
+                    let _ = PostMessageW(
+                        Some(destination),
+                        WM_KEYUP,
+                        WPARAM(0x1b),
+                        LPARAM(0xc001_0001_u32 as isize),
+                    );
+                }
+            }
             return Err(Error::CleanupPending);
         }
+
         Ok(())
     }
 
@@ -1035,6 +1173,7 @@ struct Lease {
     property: Vec<u16>,
     marked: bool,
     retired: AtomicBool,
+    escape_cancel_posted: AtomicBool,
     events: Arc<AtomicU64>,
     geometry: Mutex<Option<WindowSnapshot>>,
 }
@@ -1046,6 +1185,11 @@ unsafe impl Send for Lease {}
 unsafe impl Sync for Lease {}
 
 impl Lease {
+    fn process_alive(&self) -> bool {
+        // SAFETY: Retained process handle remains valid for the lifetime of Lease.
+        unsafe { WaitForSingleObject(self.process.0, 0) == WAIT_TIMEOUT }
+    }
+
     fn original_ended(&self) -> bool {
         // SAFETY: Process handle is retained and querying a stale HWND is supported.
         unsafe {
@@ -1400,6 +1544,7 @@ pub(crate) mod tests {
             property: vec![0],
             marked: true,
             retired: AtomicBool::new(false),
+            escape_cancel_posted: AtomicBool::new(false),
             events: Arc::new(AtomicU64::new(1)),
             geometry: Mutex::new(None),
         }));
@@ -1663,6 +1808,7 @@ pub(crate) mod tests {
             };
             tx.send(other.0 as usize).unwrap();
             done_rx.recv().unwrap();
+            // SAFETY: Destroys the test window created on this worker thread.
             unsafe {
                 let _ = DestroyWindow(other);
             }
@@ -1679,10 +1825,87 @@ pub(crate) mod tests {
         assert_eq!(tracked.capture_for_cleanup().unwrap(), Some(sibling));
         tracked.cancel_capture().unwrap();
         assert_eq!(tracked.capture_for_cleanup().unwrap(), None);
+        // SAFETY: Releases capture and destroys both test windows created on this thread.
         unsafe {
             let _ = ReleaseCapture();
             let _ = DestroyWindow(sibling);
             let _ = DestroyWindow(first);
         }
+    }
+
+    #[test]
+    fn destroyed_origin_still_cancels_live_same_thread_sibling_capture() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+        use windows::core::w;
+
+        // Models a browser tab window (`origin`, e.g. torn-off Chrome window)
+        // being destroyed while dragging back into a same-thread `sibling`
+        // window that immediately takes mouse capture on the still-live process.
+        // SAFETY: Hidden top-level windows created and destroyed on this test thread.
+        let (origin, sibling) = unsafe {
+            let origin = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("torn-off origin"),
+                WS_POPUP,
+                10,
+                10,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let sibling = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("merge target sibling"),
+                WS_POPUP,
+                40,
+                40,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (origin, sibling)
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(origin).unwrap();
+
+        // SAFETY: Destroy origin while same-thread sibling holds capture.
+        unsafe {
+            SetCapture(sibling);
+            let _ = DestroyWindow(origin);
+        }
+
+        let observed = tracked.capture_for_cleanup().unwrap();
+        let cancelled = tracked.cancel_capture();
+        // SAFETY: Pure query of the current thread ID.
+        let current_tid = unsafe { GetCurrentThreadId() };
+        let remaining = crate::input::raw_gui_info(current_tid).unwrap().hwndCapture;
+
+        // SAFETY: Always clean up native state before asserting so a failing test never leaks capture.
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(sibling);
+        }
+
+        assert_eq!(
+            observed,
+            Some(sibling),
+            "destroyed origin must still observe live same-thread sibling capture"
+        );
+        cancelled.expect("destroyed origin must cancel live same-thread sibling capture");
+        assert!(
+            remaining.0.is_null(),
+            "sibling capture must be cleared after WM_CANCELMODE"
+        );
     }
 }

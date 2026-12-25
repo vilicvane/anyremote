@@ -2527,11 +2527,14 @@ fn cancel_pointer(
         if let Some(capture) = target.capture_for_cleanup()? {
             let owner =
                 if let Some(member) = scope.iter().find(|member| belongs(member.hwnd(), capture)) {
+                    // An exited process's old HWND may now name somebody else's capture.
+                    // Require a still-live strong identity before authorizing direct member cancel.
+                    member.validate_cleanup_identity()?;
                     member
                 } else {
                     let mut sibling_owner = None;
                     for member in scope {
-                        if member.owns_thread_capture(capture)? {
+                        if member.owns_cleanup_thread_capture(capture)? {
                             sibling_owner = Some(member);
                             break;
                         }
@@ -2540,10 +2543,6 @@ fn cancel_pointer(
                         "native capture is outside the input scope",
                     ))?
                 };
-            // An exited process's old HWND may now name somebody else's capture.
-            // cancel_capture treats an ended original as already cleaned, which
-            // is not sufficient authorization for this currently observed HWND.
-            owner.validate_cleanup_identity()?;
             owner.cancel_capture()?;
             cancelled.push(owner.id());
         }
@@ -2905,6 +2904,7 @@ fn thread_keyboard_layout(thread: u32) -> HKL {
     // when a ConsoleWindowClass target reports a non-GUI console client thread.
     let layout = unsafe { GetKeyboardLayout(thread) };
     if layout.0.is_null() && thread != 0 {
+        // SAFETY: Read-only fallback query for the foreground queue's keyboard layout.
         unsafe { GetKeyboardLayout(0) }
     } else {
         layout
@@ -2931,7 +2931,9 @@ fn live_os_thread(thread: u32) -> bool {
     }) else {
         return false;
     };
+    // SAFETY: `handle` is a valid thread handle opened with SYNCHRONIZE above.
     let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+    // SAFETY: Closes the thread handle opened in this function exactly once.
     let _ = unsafe { CloseHandle(handle) };
     alive
 }
@@ -2948,7 +2950,14 @@ fn foreground_gui_belongs_to_thread(fg: &GUITHREADINFO, thread: u32) -> bool {
         fg_hwnd,
     ]
     .into_iter()
-    .any(|h| !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == thread)
+    .any(|h| {
+        if h.0.is_null() {
+            return false;
+        }
+        // SAFETY: Read-only Win32 thread query on a non-null candidate HWND.
+        let owner_tid = unsafe { GetWindowThreadProcessId(h, None) };
+        owner_tid == thread
+    })
 }
 
 pub(crate) fn raw_gui_info(thread: u32) -> windows::core::Result<GUITHREADINFO> {
@@ -3381,5 +3390,132 @@ mod tests {
         // SAFETY: keyboard_input always initializes the `ki` union variant.
         let numlock_flags = unsafe { keyboard_input(numlock_ext, true).Anonymous.ki.dwFlags };
         assert!(numlock_flags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
+    }
+
+    #[test]
+    fn cancel_pointer_clears_same_thread_sibling_capture_after_origin_closes() {
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+        use windows::core::w;
+
+        // Custom WndProc that swallows WM_CANCELMODE without releasing capture
+        // and only releases capture on WM_KEYDOWN(VK_ESCAPE) — modelling a
+        // browser tab-drag controller or modal drag loop after origin HWND closes.
+        unsafe extern "system" fn escape_only_proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_CANCELMODE {
+                return LRESULT(0);
+            }
+            if message == WM_KEYDOWN && wparam.0 == 0x1b {
+                // SAFETY: releases capture owned by this test's own window.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
+            // SAFETY: default handling for all other messages on our test class.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            // SAFETY: static test window class in this process only.
+            unsafe {
+                assert_ne!(
+                    RegisterClassW(&WNDCLASSW {
+                        lpfnWndProc: Some(escape_only_proc),
+                        hInstance: HINSTANCE::default(),
+                        lpszClassName: w!("AnyRemote.Test.EscapeOnlySibling"),
+                        ..Default::default()
+                    }),
+                    0
+                );
+            }
+        });
+
+        // SAFETY: Creates hidden top-level test windows on this test thread; both are destroyed below.
+        let (origin, sibling) = unsafe {
+            let origin = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("closed drag origin"),
+                WS_POPUP,
+                10,
+                10,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let sibling = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("AnyRemote.Test.EscapeOnlySibling"),
+                w!("escape-only drag target"),
+                WS_POPUP,
+                40,
+                40,
+                80,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (origin, sibling)
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        let tracked = tracker.track(origin).unwrap();
+
+        // SAFETY: Transfer capture to sibling and destroy origin (tab merge).
+        unsafe {
+            SetCapture(sibling);
+            let _ = DestroyWindow(origin);
+        }
+
+        let origins = [PointerTarget::Window(
+            tracked.clone(),
+            WindowMotion {
+                down: None,
+                translation: None,
+            },
+        )];
+        let scope = [tracked];
+        let mut gesture = DesktopGesture::default();
+
+        // First pass: WM_CANCELMODE swallowed -> Escape posted -> CleanupPending.
+        let first = cancel_pointer(&origins, &scope, &mut gesture, None);
+
+        // SAFETY: Pump posted Escape messages queued for this thread's test sibling window.
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, Some(sibling), 0, 0, PM_REMOVE).as_bool() {
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        // Second pass: capture is now clear -> cancel_pointer succeeds!
+        let second = cancel_pointer(&origins, &scope, &mut gesture, None);
+
+        // SAFETY: Release any leftover capture and destroy the sibling test window.
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(sibling);
+        }
+
+        assert!(
+            matches!(first, Err(Error::CleanupPending)),
+            "expected CleanupPending before Escape is processed, got {first:?}"
+        );
+        second.expect("second cancel_pointer must succeed once sibling processes Escape");
     }
 }

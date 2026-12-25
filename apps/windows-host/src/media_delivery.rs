@@ -12,6 +12,21 @@ use anyremote_windows_video::{AlphaPlane, Cancellation};
 pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 3;
 pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
+/// Bound in-flight video frames dynamically by focus and congestion state so
+/// congested paths skip intermediate WGC captures instead of queuing laggy
+/// frames on the wire.
+pub(crate) fn in_flight_limit(focused: bool, rate_scale_pct: u8) -> u8 {
+    if !focused {
+        BACKGROUND_MAX_IN_FLIGHT
+    } else if rate_scale_pct <= 60 {
+        1
+    } else if rate_scale_pct < 90 {
+        2
+    } else {
+        ACTIVE_MAX_IN_FLIGHT
+    }
+}
+
 struct Delivery {
     dirty: bool,
     force_keyframe: bool,
@@ -512,5 +527,17 @@ mod tests {
         assert!(format!("{error:#}").contains("native display read failed"));
         assert!(delivery.pending.is_none() && !delivery.state.encoding);
         assert!(delivery.ready() && delivery.state.force_keyframe);
+    }
+
+    #[test]
+    fn congestion_tightens_active_in_flight_limit_and_keeps_background_at_one() {
+        assert_eq!(in_flight_limit(true, 100), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(true, 90), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(true, 80), 2);
+        assert_eq!(in_flight_limit(true, 61), 2);
+        assert_eq!(in_flight_limit(true, 60), 1);
+        assert_eq!(in_flight_limit(true, 35), 1);
+        assert_eq!(in_flight_limit(false, 100), BACKGROUND_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(false, 35), BACKGROUND_MAX_IN_FLIGHT);
     }
 }

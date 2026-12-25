@@ -278,7 +278,7 @@ async fn client(
     let audio_sender = link.audio_sender();
     let (microphone, mut microphone_route) =
         tokio::sync::watch::channel::<Option<crate::microphone::Route>>(None);
-    let (audio, audio_receiver) = mpsc::channel(32);
+    let (audio, audio_receiver) = mpsc::channel(48);
     let mut media_sender = link.media_sender();
     let peer = link.peer_id.clone();
     let peer_for_status = peer.clone();

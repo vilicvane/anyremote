@@ -346,8 +346,8 @@ mod tests {
 
     #[test]
     fn mid_scan_anchor_destruction_or_reparenting_maps_to_state_changed() {
-        let h1 = HWND(1usize as *mut _);
-        let h2 = HWND(2usize as *mut _);
+        let h1 = HWND(std::ptr::dangling_mut::<u8>().cast());
+        let h2 = HWND(std::ptr::dangling_mut::<u16>().cast());
 
         // FindWindowExW returning ERROR_INVALID_WINDOW_HANDLE (0x80070578) when `previous` dies mid-call.
         let invalid_hwnd_err =

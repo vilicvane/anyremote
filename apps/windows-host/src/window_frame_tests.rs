@@ -300,6 +300,37 @@ fn partial_caption_menu_and_mixed_dpi_geometry_stay_unknown() {
 }
 
 #[test]
+fn bitmap_scaled_custom_caption_and_captionless_frames_classify_without_system_bar() {
+    let custom = Fixture::new(
+        WS_OVERLAPPEDWINDOW,
+        WINDOW_EX_STYLE(0),
+        Mode::ClientCaption,
+    );
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(custom.hwnd).unwrap();
+    let expected = snapshot(&target);
+    let attrs = attributes(&target, &expected, expected.dpi * 2).unwrap();
+    // DPI-unaware custom-chrome window (e.g. 96 DPI on 192 DPI monitor) with
+    // client.top == window.top must classify as custom chrome (`system_caption: false`).
+    assert_eq!(classify(&expected, attrs), Some(all(false)));
+    assert_eq!(
+        classify(&expected, Attributes { menu: 1, ..attrs }),
+        None,
+        "menu-bearing window with zero top inset remains ambiguous"
+    );
+
+    let popup = Fixture::new(
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        WINDOW_EX_STYLE(0),
+        Mode::System,
+    );
+    let popup_target = tracker.track(popup.hwnd).unwrap();
+    let popup_snap = snapshot(&popup_target);
+    let popup_attrs = attributes(&popup_target, &popup_snap, popup_snap.dpi * 2).unwrap();
+    assert_eq!(classify(&popup_snap, popup_attrs), Some(all(false)));
+}
+
+#[test]
 fn native_frame_metadata_only_leaves_the_independent_root_directory() {
     let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
     let tracker = WindowTracker::new().unwrap();

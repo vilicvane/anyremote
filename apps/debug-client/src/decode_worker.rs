@@ -46,7 +46,7 @@ struct State {
     cancellation: Cancellation,
     busy: bool,
     busy_since: Option<Instant>,
-    job: Option<QueuedFrame>,
+    jobs: Vec<QueuedFrame>,
     result: Option<Result<Decoded>>,
     stopped: bool,
     failure: Option<String>,
@@ -74,7 +74,7 @@ impl DecodeWorker {
                 cancellation: Cancellation::new()?,
                 busy: false,
                 busy_since: None,
-                job: None,
+                jobs: Vec::new(),
                 result: None,
                 stopped: false,
                 failure: None,
@@ -136,14 +136,14 @@ impl DecodeWorker {
             let mut state = shared
                 .work
                 .wait_while(state, |s| {
-                    !s.stopped && s.generation == generation && s.job.is_none()
+                    !s.stopped && s.generation == generation && s.jobs.is_empty()
                 })
                 .expect("decoder queue poisoned");
             if state.stopped {
                 return Ok(());
             }
             let next = state.generation;
-            let job = state.job.take();
+            let jobs = std::mem::take(&mut state.jobs);
             let cancellation = state.cancellation.clone();
             drop(state);
             if next != generation {
@@ -153,12 +153,30 @@ impl DecodeWorker {
                 logged_backend = false;
                 generation = next;
             }
-            let Some(job) = job else {
+            if jobs.is_empty() {
+                continue;
+            }
+            // Decode all frames in the burst sequentially to maintain the H.264
+            // reference chain, returning only the latest picture to the GUI so
+            // DirectComposition never replays stale queued frames.
+            let mut latest_result: Option<(Result<Decoded>, Option<Vec<u8>>, bool)> = None;
+            for job in jobs {
+                if cancellation.is_cancelled() {
+                    latest_result = None;
+                    break;
+                }
+                let keyframe_bytes = job.frame.header.keyframe.then(|| job.frame.h264.clone());
+                let reset_decoder = job.reset_decoder;
+                let res = decode(&mut decoder, job, &cancellation);
+                let is_err = res.is_err();
+                latest_result = Some((res, keyframe_bytes, reset_decoder));
+                if is_err {
+                    break;
+                }
+            }
+            let Some((result, keyframe_bytes, reset_decoder)) = latest_result else {
                 continue;
             };
-            let keyframe_bytes = job.frame.header.keyframe.then(|| job.frame.h264.clone());
-            let reset_decoder = job.reset_decoder;
-            let result = decode(&mut decoder, job, &cancellation);
             if let Ok(decoded) = &result {
                 if !logged_backend {
                     logged_backend = true;
@@ -220,10 +238,16 @@ impl DecodeWorker {
             .map(|since| since.elapsed().as_millis() as u64)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn submit(&self, job: QueuedFrame) -> Result<()> {
+        self.submit_batch(vec![job])
+    }
+
+    pub fn submit_batch(&self, jobs: Vec<QueuedFrame>) -> Result<()> {
+        ensure!(!jobs.is_empty(), "empty video decode batch");
         let mut state = self.shared.state.lock().expect("decoder queue poisoned");
         ensure!(!state.busy && !state.stopped, "video decoder unavailable");
-        state.job = Some(job);
+        state.jobs = jobs;
         state.busy = true;
         state.busy_since = Some(Instant::now());
         self.shared.work.notify_one();
@@ -251,7 +275,7 @@ impl DecodeWorker {
         state.cancellation = next;
         state.busy = false;
         state.busy_since = None;
-        state.job = None;
+        state.jobs.clear();
         state.result = None;
         self.shared.work.notify_one();
         Ok(())
@@ -658,7 +682,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let state = worker.shared.state.lock().unwrap();
-            if state.job.is_none() {
+            if state.jobs.is_empty() {
                 match &state.result {
                     Some(Err(error)) => {
                         anyhow::bail!("decoder failed before retirement: {error:#}")
@@ -874,6 +898,60 @@ mod tests {
         })?;
         retiring.join().expect("decoder thread panicked");
         assert_eq!(completed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        Ok(())
+    }
+
+    #[test]
+    fn submit_batch_decodes_reference_chain_and_returns_only_latest_frame() -> Result<()> {
+        let device = Device::new(DevicePolicy::Warp)?;
+        let source = device.clone();
+        let [idr, delta] = thread::spawn(move || fixture_frames(source))
+            .join()
+            .expect("fixture encoder panicked")?;
+        let (wake, completed) = mpsc::channel();
+        let worker = DecodeWorker::new(
+            device.clone(),
+            DecoderOptions {
+                backend: DecoderBackend::Software,
+                ..Default::default()
+            },
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )?;
+        let to_job = |packet: &EncodedFrame, mapping_id: u64, reset_decoder: bool| {
+            let mut header = crate::test_support::header(mapping_id, 1);
+            header.attachment = 1;
+            header.stream_id = packet.description().stream_id;
+            header.generation = packet.description().generation;
+            header.size = packet.description().size;
+            header.sequence = packet.sequence();
+            header.frame_rate = packet.frame_rate();
+            header.timestamp_100ns = packet.timing().timestamp_100ns;
+            header.duration_100ns = packet.timing().duration_100ns;
+            header.keyframe = packet.is_keyframe();
+            QueuedFrame {
+                reset_decoder,
+                frame: VideoFrame {
+                    header,
+                    h264: packet.data().to_vec(),
+                    alpha: None,
+                },
+            }
+        };
+        worker.submit_batch(vec![to_job(&idr, 1, true), to_job(&delta, 2, false)])?;
+        completed.recv_timeout(Duration::from_secs(10))?;
+        let decoded = worker.take()?.expect("decoder wake without batch result")?;
+        assert!(worker.available());
+        // Only the final frame in the burst is returned for presentation, and
+        // its reference chain decoded cleanly through the preceding IDR.
+        assert_eq!(decoded.header.mapping_id, 2);
+        assert_eq!(decoded.header.sequence, delta.sequence());
+        let pixels = decoded.image.readback()?;
+        for (actual, expected) in pixels[..4].iter().zip([32, 64, 96, 255]) {
+            assert!(actual.abs_diff(expected) <= 6);
+        }
+        assert_eq!(completed.try_recv(), Err(mpsc::TryRecvError::Empty));
         Ok(())
     }
 }

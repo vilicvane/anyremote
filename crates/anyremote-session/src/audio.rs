@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAGIC: [u8; 4] = *b"ARA1";
 pub const OPUS_MAGIC: [u8; 4] = *b"ARO1";
 pub const OPUS_FRAMES: u32 = 480; // 10 ms at 48 kHz.
-pub const OPUS_BYTES: usize = 160; // 128 kbit/s CBR, one packet per stream.
+pub const OPUS_BYTES: usize = 240; // 192 kbit/s CBR, one packet per stream.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 pub const FRAME_BYTES: usize = 4;

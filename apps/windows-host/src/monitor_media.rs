@@ -98,6 +98,11 @@ impl MonitorMedia {
 
     pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
         self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        self.delivery
+            .set_max_in_flight(crate::media_delivery::in_flight_limit(
+                true,
+                self.rate_scale_pct,
+            ));
     }
     pub fn diagnostic_summary(&self) -> String {
         format!(
