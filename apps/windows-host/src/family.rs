@@ -35,9 +35,15 @@ struct Facts {
     id: u64,
     pid: u32,
     hosted_pid: u32,
+    thread_id: u32,
     parent: Option<u64>,
     menu: bool,
     independent: bool,
+    same_thread_popup: bool,
+    visible_non_minimized: bool,
+    foreground: bool,
+    z_order: u32,
+    rect: anyremote_windows_control::Rect,
 }
 struct Grant {
     app_id: u64,
@@ -138,6 +144,104 @@ fn admit_owned(
             );
             pending.push((fact, app_id));
         }
+    }
+}
+
+fn rects_intersect(a: anyremote_windows_control::Rect, b: anyremote_windows_control::Rect) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn rect_distance_sq(
+    a: anyremote_windows_control::Rect,
+    b: anyremote_windows_control::Rect,
+) -> u128 {
+    let dx = if a.right < b.left {
+        i128::from(b.left) - i128::from(a.right)
+    } else if b.right < a.left {
+        i128::from(a.left) - i128::from(b.right)
+    } else {
+        0
+    };
+    let dy = if a.bottom < b.top {
+        i128::from(b.top) - i128::from(a.bottom)
+    } else if b.bottom < a.top {
+        i128::from(a.top) - i128::from(b.bottom)
+    } else {
+        0
+    };
+    (dx * dx + dy * dy) as u128
+}
+
+/// Admits unowned or hidden-helper-owned `WS_EX_TOOLWINDOW` / frameless
+/// `WS_POPUP` surfaces (such as Qt 5 `Qt::Popup` emoji pickers and floating
+/// popovers) into the matching visible independent root on the exact same
+/// `(pid, thread_id)`, then follows any nested explicit `GW_OWNER` children.
+fn admit_same_thread_popups(
+    facts: &[Facts],
+    grants: &[Grant],
+    desktop_owned: Option<&HashSet<u64>>,
+    mapped: &HashSet<u64>,
+    admitted: &mut HashMap<u64, Relation>,
+) {
+    let mut added = false;
+    for fact in facts {
+        if !fact.same_thread_popup
+            || !fact.visible_non_minimized
+            || fact.thread_id == 0
+            || admitted.contains_key(&fact.id)
+        {
+            continue;
+        }
+        let parent = facts
+            .iter()
+            .filter_map(|candidate| {
+                let relation = admitted.get(&candidate.id)?;
+                if relation.role != WindowRole::Independent
+                    || !candidate.visible_non_minimized
+                    || candidate.pid != fact.pid
+                    || candidate.thread_id != fact.thread_id
+                {
+                    return None;
+                }
+                let authorized = desktop_owned.is_some_and(|owned| owned.contains(&fact.id))
+                    || grants.iter().any(|grant| {
+                        grant.app_id == relation.app_id
+                            && (grant.process == Some(fact.pid)
+                                || grant.managed.contains(&fact.pid)
+                                || grant.seeds.contains(&candidate.id))
+                    });
+                if !authorized {
+                    return None;
+                }
+                let intersects = rects_intersect(candidate.rect, fact.rect);
+                let dist = rect_distance_sq(candidate.rect, fact.rect);
+                Some((
+                    (
+                        !intersects,
+                        !candidate.foreground,
+                        !mapped.contains(&candidate.id),
+                        dist,
+                        candidate.z_order,
+                    ),
+                    candidate.id,
+                    relation.app_id,
+                ))
+            })
+            .min_by_key(|(rank, _, _)| *rank);
+        if let Some((_, parent_id, app_id)) = parent {
+            admitted.insert(
+                fact.id,
+                Relation {
+                    app_id,
+                    parent: Some(parent_id),
+                    role: WindowRole::Owned,
+                },
+            );
+            added = true;
+        }
+    }
+    if added {
+        admit_owned(facts, grants, desktop_owned, admitted);
     }
 }
 
@@ -504,6 +608,41 @@ impl Catalog {
             .iter()
             .map(|window| (window.target.hwnd().0 as usize, window))
             .collect();
+        // SAFETY: read-only optional shell and desktop handles for same-thread popup filtering.
+        let (shell_hwnd, desktop_hwnd) = unsafe { (GetShellWindow(), GetDesktopWindow()) };
+        let mut shell_pid = 0u32;
+        // SAFETY: read-only optional shell PID lookup; absent shell retains PID 0.
+        unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid)) };
+        let mut threads_with_root: HashSet<(u32, u32)> = HashSet::new();
+        for window in &desktop.windows {
+            let id = window.target.id().value();
+            let hidden = !window.snapshot.visible && !window.snapshot.minimized;
+            let empty = !window.snapshot.minimized
+                && (window.snapshot.window.width() == 0 || window.snapshot.window.height() == 0);
+            if hidden || empty {
+                continue;
+            }
+            let explicit = self
+                .applications
+                .values()
+                .any(|app| app.seeds.contains(&id));
+            let is_desktop_root = desktop_roots.is_some_and(|roots| roots.contains(&id));
+            let ordinary_candidate = window.class_name != "#32768"
+                && !is_hosted_core_window_class(&window.class_name)
+                && (window.style.0 & WS_CHILD.0) == 0
+                && ((window.extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
+                    || native::desktop_windows::is_interactive_system_dialog(
+                        &window.class_name,
+                        window.extended_style,
+                    ))
+                && !native::desktop_windows::is_unowned_frameless_popup(window);
+            if explicit
+                || is_desktop_root
+                || (ordinary_candidate && window.snapshot.owner.is_none())
+            {
+                threads_with_root.insert((window.snapshot.pid, window.snapshot.thread_id));
+            }
+        }
         let mut facts = Vec::new();
         for window in &desktop.windows {
             let id = window.target.id().value();
@@ -565,10 +704,33 @@ impl Catalog {
                                 .any(|app| app.seeds.contains(&owner_id))
                     },
                 );
+            let is_transient = self.transient_popups.contains(&id);
+            let tool_popup = !menu
+                && !explicit
+                && !is_transient
+                && native::desktop_windows::is_same_thread_tool_popup(
+                    window,
+                    shell_pid,
+                    shell_hwnd,
+                    desktop_hwnd,
+                );
+            let frameless_popup = !menu
+                && !explicit
+                && !is_transient
+                && native::desktop_windows::is_unowned_frameless_popup(window)
+                && threads_with_root.contains(&(window.snapshot.pid, window.snapshot.thread_id));
+            let same_thread_popup = (tool_popup || frameless_popup)
+                && (desktop_owned.is_some_and(|owned| owned.contains(&id))
+                    || !is_window_cloaked(window.target.hwnd()));
+            let visible_non_minimized = window.snapshot.visible
+                && !window.snapshot.minimized
+                && window.snapshot.window.width() > 0
+                && window.snapshot.window.height() > 0;
             facts.push(Facts {
                 id,
                 pid: window.snapshot.pid,
                 hosted_pid,
+                thread_id: window.snapshot.thread_id,
                 parent: if stub_owned_app {
                     None
                 } else {
@@ -578,6 +740,7 @@ impl Catalog {
                 independent: !menu
                     && !hosted_core_surface
                     && !cloaked_uwp_frame
+                    && !frameless_popup
                     && (owner.is_none() || stub_owned_app)
                     && window.style.0 & WS_CHILD.0 == 0
                     && (window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0
@@ -585,6 +748,11 @@ impl Catalog {
                             &window.class_name,
                             window.extended_style,
                         )),
+                same_thread_popup,
+                visible_non_minimized,
+                foreground: window.snapshot.foreground,
+                z_order: window.z_order,
+                rect: window.snapshot.window,
             });
         }
         let mut grants: Vec<_> = self
@@ -619,6 +787,7 @@ impl Catalog {
             &mut next_app,
         )?;
         admit_owned(&facts, &grants, desktop_owned, &mut admitted);
+        admit_same_thread_popups(&facts, &grants, desktop_owned, mapped, &mut admitted);
         // A former desktop root may now belong to another root as a popup.
         desktop_apps.retain(|window, app| admitted.get(window).is_none_or(|r| r.app_id == *app));
         desktop::fit_families(&mut admitted, &desktop_apps, mapped, &old)?;
@@ -845,9 +1014,20 @@ mod tests {
             id,
             pid: 10,
             hosted_pid: 10,
+            thread_id: 100,
             parent,
             menu: false,
             independent: parent.is_none(),
+            same_thread_popup: false,
+            visible_non_minimized: true,
+            foreground: false,
+            z_order: id as u32,
+            rect: anyremote_windows_control::Rect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
         }
     }
     fn grant(app_id: u64, seed: u64, process: bool) -> Grant {
@@ -879,33 +1059,25 @@ mod tests {
             id: 10,
             pid: 50,
             hosted_pid: 50,
-            parent: None,
-            menu: false,
-            independent: true,
+            ..fact(10, None)
         };
         let w2 = Facts {
             id: 11,
             pid: 50,
             hosted_pid: 50,
-            parent: None,
-            menu: false,
-            independent: true,
+            ..fact(11, None)
         };
         let uwp_frame = Facts {
             id: 12,
             pid: 400,       // ApplicationFrameHost.exe
             hosted_pid: 99, // CalculatorApp.exe CoreWindow
-            parent: None,
-            menu: false,
-            independent: true,
+            ..fact(12, None)
         };
         let unrelated_uwp_frame = Facts {
             id: 13,
             pid: 400,
             hosted_pid: 88, // Other UWP app in same ApplicationFrameHost.exe
-            parent: None,
-            menu: false,
-            independent: true,
+            ..fact(13, None)
         };
 
         let admitted = admit(
@@ -1370,6 +1542,157 @@ mod tests {
             let changes = catalog.apply(after);
             assert!(changes.closed.contains(&popup_id));
             assert!(!catalog.is_transient_popup(popup_id));
+        });
+    }
+
+    #[test]
+    fn same_thread_unowned_tool_and_frameless_popups_join_parent_family_without_admitting_transparent_shims()
+     {
+        crate::runtime::native_test_desktop::run(|| {
+            use anyremote_windows_control::{Error as ControlError, WindowTracker};
+            use std::time::{Duration, Instant};
+            use windows::{Win32::System::Threading::GetCurrentThreadId, core::w};
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys only private-desktop test HWNDs on this thread.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            // SAFETY: opt out only this fresh private-desktop test thread before creating HWNDs.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            let create =
+                |ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, rect: [i32; 4], owner: Option<HWND>| {
+                    // SAFETY: visible only on the owned private test desktop.
+                    OwnedWindow(unsafe {
+                        CreateWindowExW(
+                            ex,
+                            w!("STATIC"),
+                            w!("popup-test"),
+                            style,
+                            rect[0],
+                            rect[1],
+                            rect[2],
+                            rect[3],
+                            owner,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                    })
+                };
+
+            let main_win = create(
+                WINDOW_EX_STYLE(0),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                [40, 40, 600, 480],
+                None,
+            );
+            // Hidden helper window on the same thread (like Qt5's tray/message helper).
+            let hidden_helper = create(
+                WINDOW_EX_STYLE(0),
+                WS_OVERLAPPEDWINDOW,
+                [0, 0, 120, 40],
+                None,
+            );
+            // Case 1: unowned Qt5 Qt::Popup / Qt::Tool emoji picker (WS_POPUP | WS_EX_TOOLWINDOW).
+            let unowned_tool_popup = create(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_POPUP | WS_VISIBLE,
+                [100, 140, 320, 260],
+                None,
+            );
+            // Case 2: hidden-helper-owned tool popup.
+            let stub_owned_tool_popup = create(
+                WS_EX_TOOLWINDOW,
+                WS_POPUP | WS_VISIBLE,
+                [140, 180, 260, 200],
+                Some(hidden_helper.0),
+            );
+            // Case 3: unowned frameless WS_POPUP popover without WS_EX_TOOLWINDOW.
+            let frameless_popup = create(
+                WINDOW_EX_STYLE(0),
+                WS_POPUP | WS_VISIBLE,
+                [120, 160, 240, 200],
+                None,
+            );
+            // Negative case: click-through transparent helper shim (like Tao Thread Event Target).
+            let transparent_shim = create(
+                WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                WS_POPUP | WS_VISIBLE,
+                [0, 0, 13, 13],
+                None,
+            );
+
+            let tracker = WindowTracker::new().unwrap();
+            let main_tracked = tracker.track(main_win.0).unwrap();
+            let tool_tracked = tracker.track(unowned_tool_popup.0).unwrap();
+            let stub_tool_tracked = tracker.track(stub_owned_tool_popup.0).unwrap();
+            let frameless_tracked = tracker.track(frameless_popup.0).unwrap();
+            let shim_tracked = tracker.track(transparent_shim.0).unwrap();
+            let main_id = main_tracked.id().value();
+            let tool_id = tool_tracked.id().value();
+            let stub_tool_id = stub_tool_tracked.id().value();
+            let frameless_id = frameless_tracked.id().value();
+            let shim_id = shim_tracked.id().value();
+
+            let discover = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match tracker.discover() {
+                        Ok(desktop) => break desktop,
+                        Err(ControlError::StateChanged) if Instant::now() < deadline => {
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("private desktop discover failed: {error}"),
+                    }
+                }
+            };
+
+            let desktop = discover();
+            let grant = native::desktop_windows::eligible(&tracker, &desktop, |_| false).unwrap();
+            assert_eq!(grant.roots, HashSet::from([main_id]));
+            assert!(grant.owned.contains(&tool_id));
+            assert!(grant.owned.contains(&stub_tool_id));
+            assert!(grant.owned.contains(&frameless_id));
+            assert!(!grant.owned.contains(&shim_id));
+
+            let mut catalog = Catalog::default();
+            let obs = catalog
+                .observe(desktop, Some(&grant), &HashSet::from([main_id]))
+                .unwrap();
+            catalog.apply(obs);
+
+            assert_eq!(catalog.members[&main_id].role, WindowRole::Independent);
+            for popup_id in [tool_id, stub_tool_id, frameless_id] {
+                let member = catalog
+                    .members
+                    .get(&popup_id)
+                    .expect("same-thread popup admitted into parent family");
+                assert_eq!(member.role, WindowRole::Owned);
+                assert_eq!(member.parent, Some(main_id));
+                assert_eq!(member.app_id, catalog.members[&main_id].app_id);
+            }
+            assert!(!catalog.members.contains_key(&shim_id));
+            let family_ids: HashSet<u64> = catalog
+                .family(main_id)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.target.id().value())
+                .collect();
+            assert_eq!(
+                family_ids,
+                HashSet::from([main_id, tool_id, stub_tool_id, frameless_id])
+            );
         });
     }
 }

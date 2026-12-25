@@ -105,9 +105,10 @@ impl Runtime {
                         profile,
                         desktop_revision: self.input_desktop.current().revision,
                         authority_revision: self.authority.info().revision,
-                        // A continuously changing catalog must also finish the original
-                        // request. The ordinary actor observes it on native events.
-                        deadline: Instant::now() + Duration::from_secs(2),
+                        // A continuously changing catalog (for example during an
+                        // initial MS-RDPEDISP display mode switch and viewport
+                        // resize) must still finish the original request.
+                        deadline: Instant::now() + Duration::from_secs(5),
                     },
                 );
             }
@@ -157,6 +158,12 @@ impl Runtime {
         attachment: u64,
         error: Failure,
     ) {
+        crate::diagnostic!(
+            "APP audio start rejected: connection={connection} attachment={attachment} request={} code={:?} error={}",
+            request_id.get(),
+            error.code,
+            error.message,
+        );
         self.control_event(
             connection,
             ServerEvent::Error {

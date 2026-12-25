@@ -59,6 +59,7 @@ pub(crate) use exchange::Permit as ExchangePermit;
 mod recovery_tests;
 mod session_integration;
 mod shell_attention;
+mod stall_watchdog;
 mod text_integration;
 mod viewport;
 mod viewport_placement;
@@ -274,6 +275,7 @@ struct Runtime {
     broker_attempt: u64,
     broker_attach_wait: Option<high_input::AttachWait>,
     last_stall_dump: Option<Instant>,
+    watchdog: Option<stall_watchdog::Watchdog>,
 }
 
 impl Drop for Runtime {
@@ -474,6 +476,7 @@ pub(crate) fn run(
             broker_attempt: 1,
             broker_attach_wait: None,
             last_stall_dump: None,
+            watchdog: Some(stall_watchdog::Watchdog::start()),
         };
         let (sender, receiver) = mpsc::channel(64);
         // The startup slot retains C across every fallible native allocation.
@@ -520,8 +523,11 @@ pub(crate) fn run(
             "host readiness receiver ended before runtime handoff"
         );
         loop {
+            runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
             runtime.observe_authority()?;
+            runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
             runtime.observe_input_desktop(false)?;
+            runtime.set_stage(stall_watchdog::Stage::PollBroker, 0);
             runtime.poll_broker();
             if runtime.authority.stopping() || runtime.authority.should_restart_direct_session() {
                 if runtime.authority.should_restart_direct_session() {
@@ -540,7 +546,9 @@ pub(crate) fn run(
                     stop = true;
                     break;
                 }
+                runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
                 runtime.observe_authority()?;
+                runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
                 runtime.observe_input_desktop(true)?;
                 if matches!(message, Message::Listening) {
                     runtime.authority.mark_ready()?;
@@ -550,6 +558,7 @@ pub(crate) fn run(
             if stop {
                 break;
             }
+            runtime.set_stage(stall_watchdog::Stage::DispatchMessage, 0);
             // SAFETY: dispatch only this thread's messages, including native WGC item lifecycle.
             unsafe {
                 let mut msg = MSG::default();
@@ -569,17 +578,25 @@ pub(crate) fn run(
             if stop {
                 break;
             }
+            runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
             runtime.observe_authority()?;
+            runtime.set_stage(stall_watchdog::Stage::MainObserveApps, 0);
             runtime.observe_apps(false);
+            runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
             runtime.observe_input_desktop(true)?;
+            runtime.set_stage(stall_watchdog::Stage::MainObserveDisplays, 0);
             runtime.observe_displays(false);
             runtime.hit_tests.poll_shield();
+            runtime.set_stage(stall_watchdog::Stage::MainObserve, 0);
             runtime.observe();
+            runtime.set_stage(stall_watchdog::Stage::MainHeldMoves, 0);
             runtime.expire_pending_thread_drag();
             runtime.advance_launch_handoffs();
             runtime.advance_held_moves();
             runtime.announce_attention();
+            runtime.set_stage(stall_watchdog::Stage::MainPollText, 0);
             runtime.poll_text();
+            runtime.set_stage(stall_watchdog::Stage::MainLayoutAndCleanup, 0);
             let viewport_display_changed = runtime.viewport.take_display_change();
             let layout_finished = runtime.advance_window_layout();
             runtime.advance_parked_placements(viewport_display_changed || layout_finished);
@@ -600,18 +617,23 @@ pub(crate) fn run(
             runtime.complete_activation();
             runtime.complete_hit_test();
             runtime.complete_assets();
+            runtime.set_stage(stall_watchdog::Stage::MainAudio, 0);
             runtime.advance_audio();
             runtime.advance_microphone();
             runtime.confirm_input_desktop();
             runtime.advance_elevating_launches();
             runtime.sync_uac_target();
+            runtime.set_stage(stall_watchdog::Stage::MainTrayAndCursor, 0);
             runtime.advance_tray();
             runtime.advance_cursor();
             runtime.announce_asset_changes();
+            runtime.set_stage(stall_watchdog::Stage::MainViewport, 0);
             runtime.advance_window_mode();
             runtime.advance_viewport();
             runtime.advance_workspace_launch();
+            runtime.set_stage(stall_watchdog::Stage::MainVideo, 0);
             runtime.video();
+            runtime.set_stage(stall_watchdog::Stage::MainDisconnectFailed, 0);
             for connection in std::mem::take(&mut runtime.failed_clients) {
                 runtime.disconnect(connection);
             }
@@ -631,6 +653,7 @@ pub(crate) fn run(
                     .as_ref()
                     .map(|broker| broker.borrow().event()),
             );
+            runtime.set_stage(stall_watchdog::Stage::IdleWait, 0);
             // SAFETY: tracker and text session retain these borrowed event handles;
             // this actor cannot drop either while waiting. Messages wake input work.
             let result = unsafe {
@@ -650,6 +673,7 @@ pub(crate) fn run(
     if runtime.diagnostics {
         native::trace("native_loop_stopped", None);
     }
+    runtime.watchdog.take();
     let retirement = runtime.retire_for_shutdown();
     let connections: Vec<_> = runtime.clients.keys().copied().collect();
     for connection in connections {
@@ -674,6 +698,12 @@ pub(crate) fn run(
 }
 
 impl Runtime {
+    fn set_stage(&self, stage: stall_watchdog::Stage, detail: u64) {
+        if let Some(watchdog) = &self.watchdog {
+            watchdog.enter(stage, detail);
+        }
+    }
+
     fn wait_timeout(&self) -> u32 {
         self.activation
             .as_ref()
@@ -814,6 +844,7 @@ impl Runtime {
                 request,
                 reply,
             } => {
+                self.set_stage(stall_watchdog::Stage::MessageOther, connection);
                 let _ = reply.send(self.exchange_current(connection, request));
             }
             Message::ResolveDropTarget {
@@ -821,6 +852,7 @@ impl Runtime {
                 request,
                 reply,
             } => {
+                self.set_stage(stall_watchdog::Stage::MessageOther, connection);
                 let _ = reply.send(self.resolve_exchange_drop_target(connection, request));
             }
             Message::BeginExchange {
@@ -828,13 +860,18 @@ impl Runtime {
                 request,
                 reply,
             } => {
+                self.set_stage(stall_watchdog::Stage::MessageOther, connection);
                 self.begin_exchange(connection, request, reply);
             }
             Message::EndExchange {
                 connection,
                 request,
-            } => self.clipboard_exchange.finish(connection, request),
+            } => {
+                self.set_stage(stall_watchdog::Stage::MessageOther, connection);
+                self.clipboard_exchange.finish(connection, request);
+            }
             Message::AuthorizePasskey { reply } => {
+                self.set_stage(stall_watchdog::Stage::MessageOther, 0);
                 let authorized = if !self.allow_passkey
                     || !self.authority.allowed()
                     || !self.ordinary_desktop_ready()
@@ -946,6 +983,7 @@ impl Runtime {
                 connection,
                 request,
             } => {
+                self.set_stage(stall_watchdog::Stage::MessageControl, request.id.get());
                 self.maybe_log_video_tx_stall(connection);
                 if let Err(error) = self.control(connection, &request) {
                     self.control_event(
@@ -962,10 +1000,14 @@ impl Runtime {
                 connection,
                 request,
             } => {
+                self.set_stage(stall_watchdog::Stage::MessageInputOther, request.attachment);
                 self.maybe_log_video_tx_stall(connection);
                 self.input(connection, &request);
             }
-            Message::Disconnect { connection } => self.disconnect(connection),
+            Message::Disconnect { connection } => {
+                self.set_stage(stall_watchdog::Stage::MessageDisconnect, connection);
+                self.disconnect(connection);
+            }
             Message::MediaSent {
                 connection,
                 attachment,
@@ -1762,10 +1804,12 @@ impl Runtime {
         )>,
     ) -> bool {
         if let InputCommand::Text { epoch, command } = &request.command {
+            self.set_stage(stall_watchdog::Stage::MessageInputText, request.attachment);
             self.text_input(connection, request, *epoch, command);
             return true;
         }
         if let InputCommand::Hover { mapping_id, point } = &request.command {
+            self.set_stage(stall_watchdog::Stage::MessageInputHover, request.attachment);
             self.hover_input(connection, request, *mapping_id, *point, None);
             self.cursor.mark_dirty(Instant::now());
             return true;
@@ -1777,6 +1821,7 @@ impl Runtime {
             horizontal,
         } = &request.command
         {
+            self.set_stage(stall_watchdog::Stage::MessageInputHover, request.attachment);
             self.hover_input(
                 connection,
                 request,
@@ -1860,6 +1905,10 @@ impl Runtime {
                             && self.catalog_fault.is_none()
                             && self.thread_drag_active();
                     if !active_thread_drag {
+                        self.set_stage(
+                            stall_watchdog::Stage::MessageInputObserve,
+                            request.attachment,
+                        );
                         self.observe();
                         if matches!(&request.command, InputCommand::Keyboard { events, .. }
                             if events.iter().all(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })))
@@ -1899,6 +1948,10 @@ impl Runtime {
                 "attachment is not active"
             );
             if matches!(request.command, InputCommand::Release) {
+                self.set_stage(
+                    stall_watchdog::Stage::MessageInputRelease,
+                    request.attachment,
+                );
                 let outcome = self.request_input_release();
                 let complete = matches!(outcome, CleanupResult::Complete);
                 cleanup = Some(outcome);
@@ -1969,6 +2022,10 @@ impl Runtime {
             };
             match &request.command {
                 InputCommand::Keyboard { sequence, events } => {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputKeyboard,
+                        request.attachment,
+                    );
                     let events = events.iter().cloned().map(Into::into).collect::<Vec<_>>();
                     let active = self.active.as_mut().expect("attachment checked");
                     active.view.keyboard(*sequence, &events)?;
@@ -1981,6 +2038,10 @@ impl Runtime {
                     point,
                     button,
                 } => {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputBeginClick,
+                        request.attachment,
+                    );
                     let candidate = self.gesture_candidate(connection, request)?;
                     let active = self.active.as_mut().expect("attachment checked");
                     active.begin_click(*sequence, *epoch, *mapping_id, *point, (*button).into())?;
@@ -2004,6 +2065,10 @@ impl Runtime {
                     mapping_id,
                     point,
                 } => {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputPointerMove,
+                        request.attachment,
+                    );
                     let active = self.active.as_mut().expect("attachment checked");
                     active.move_pointer(*epoch, *mapping_id, *point)?;
                     Ok(None)
@@ -2015,6 +2080,10 @@ impl Runtime {
                     button,
                     down,
                 } => {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputButton,
+                        request.attachment,
+                    );
                     let active = self.active.as_mut().expect("attachment checked");
                     let was_down = active.view.owns_button((*button).into());
                     button_changed = was_down != *down;
@@ -2068,6 +2137,7 @@ impl Runtime {
                     delta,
                     horizontal,
                 } => {
+                    self.set_stage(stall_watchdog::Stage::MessageInputWheel, request.attachment);
                     let active = self.active.as_mut().expect("attachment checked");
                     active.wheel(*epoch, *mapping_id, *point, *delta, *horizontal)?;
                     Ok(None)

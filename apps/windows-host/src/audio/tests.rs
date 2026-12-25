@@ -334,6 +334,49 @@ fn silence_gate_suppresses_idle_audio_keeps_hangover_tail_and_marks_resume_disco
 }
 
 #[test]
+fn silence_gate_suppresses_wasapi_dither_noise_floor_and_admits_quiet_signal() {
+    let packet_with_sample = |sample: i16| {
+        let bytes = sample.to_le_bytes();
+        let mut pcm = Vec::with_capacity(480 * 4);
+        for i in 0..(480 * 2) {
+            let s = if i % 4 == 0 {
+                bytes
+            } else if i % 4 == 1 {
+                sample.saturating_neg().to_le_bytes()
+            } else {
+                [0, 0]
+            };
+            pcm.extend_from_slice(&s);
+        }
+        Packet {
+            pcm,
+            frames: 480,
+            device_position: 0,
+            qpc_100ns: 1,
+            timestamp_valid: true,
+            discontinuity: false,
+            silent: false,
+        }
+    };
+
+    let mut gate = SilenceGate::default();
+    // ±1..±4 LSB TPDF dither from WASAPI AUTOCONVERTPCM stays suppressed.
+    for dither in [0i16, 1, -1, 2, -2, 4, -4] {
+        assert_eq!(gate.admit(&packet_with_sample(dither)), None);
+    }
+
+    // Real audio above the noise floor immediately opens the gate with discontinuity.
+    assert_eq!(gate.admit(&packet_with_sample(5)), Some(true));
+    assert_eq!(gate.admit(&packet_with_sample(i16::MIN)), Some(false));
+
+    // After returning to ±1 LSB dither, drain the 200 ms hangover tail then suppress.
+    for _ in 0..20 {
+        assert_eq!(gate.admit(&packet_with_sample(1)), Some(false));
+    }
+    assert_eq!(gate.admit(&packet_with_sample(-1)), None);
+}
+
+#[test]
 fn backlog_drops_oldest_and_marks_first_surviving_packet_not_an_unrelated_later_one() {
     let mut mailbox = Mailbox::default();
     let now = Instant::now();

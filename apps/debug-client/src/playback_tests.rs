@@ -413,3 +413,90 @@ fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_los
     // Stale packet 5 arriving afterward is ignored.
     assert!(reorder.push(pkt(5)).is_empty());
 }
+
+#[test]
+fn transient_start_errors_schedule_bounded_backoff_retry_and_recover() {
+    let mut core = connected(1);
+    let mut output = Output::new(Arc::new(|| {}));
+    select(&mut core, A.attachment);
+
+    let first = only(&mut output, &mut core, start(A.attachment));
+    output.server(&ServerEvent::Error {
+        request_id: first,
+        attachment: Some(A.attachment),
+        error: Failure {
+            code: ErrorCode::StaleGeometry,
+            message: "window catalog did not settle before the audio start deadline".into(),
+        },
+    });
+
+    // Does not spin immediately before the backoff deadline expires.
+    assert!(output.deadline().is_some());
+    assert!(sync(&mut output, &mut core).is_empty());
+
+    // Once the backoff deadline arrives, sync issues one fresh StartAppAudio.
+    output.routes.get_mut(&A.attachment).unwrap().retry_after =
+        Some(Instant::now() - Duration::from_millis(1));
+    let retry = only(&mut output, &mut core, start(A.attachment));
+    assert_ne!(retry, first);
+    assert!(output.deadline().is_none());
+
+    // Exhausting all bounded retries stops retrying until the attachment changes.
+    let mut current = retry;
+    for _ in 1..RETRY_BACKOFF_MS.len() {
+        output.server(&ServerEvent::Error {
+            request_id: current,
+            attachment: Some(A.attachment),
+            error: Failure {
+                code: ErrorCode::Busy,
+                message: "still settling".into(),
+            },
+        });
+        assert!(output.deadline().is_some());
+        output.routes.get_mut(&A.attachment).unwrap().retry_after =
+            Some(Instant::now() - Duration::from_millis(1));
+        current = only(&mut output, &mut core, start(A.attachment));
+    }
+    output.server(&ServerEvent::Error {
+        request_id: current,
+        attachment: Some(A.attachment),
+        error: Failure {
+            code: ErrorCode::StaleGeometry,
+            message: "still settling".into(),
+        },
+    });
+    assert!(output.deadline().is_none());
+    assert!(sync(&mut output, &mut core).is_empty());
+}
+
+#[test]
+fn local_render_endpoint_error_stops_and_schedules_recovery_after_host_stop() {
+    let mut core = connected(1);
+    let mut output = Output::new(Arc::new(|| {}));
+    select(&mut core, A.attachment);
+    only(&mut output, &mut core, start(A.attachment));
+
+    let stream = Arc::new(Stream {
+        binding: A,
+        output: Playback::new().unwrap(),
+        profile: AudioProfile::Pcm,
+        decoder: Mutex::new((
+            AudioReorder::default(),
+            AppDecoder::new(A.attachment, A.generation, AudioProfile::Pcm).unwrap(),
+        )),
+        wake: Arc::new(|| {}),
+        error: Mutex::new(Some("render endpoint changed".into())),
+    });
+    output.receiver.insert(stream);
+    output.routes.get_mut(&A.attachment).unwrap().route = Route::Active(A);
+
+    let stopping = only(&mut output, &mut core, stop(A));
+    assert!(output.deadline().is_none());
+    output.server(&stopped(Some(stopping), A));
+    assert!(output.deadline().is_some());
+    assert!(sync(&mut output, &mut core).is_empty());
+
+    output.routes.get_mut(&A.attachment).unwrap().retry_after =
+        Some(Instant::now() - Duration::from_millis(1));
+    only(&mut output, &mut core, start(A.attachment));
+}

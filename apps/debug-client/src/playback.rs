@@ -9,16 +9,15 @@
 use crate::core::ClientCore;
 use anyhow::Result;
 use anyremote_session::{
-    Command, ServerEvent, ViewTarget, WindowRole,
+    Command, ErrorCode, ServerEvent, ViewTarget, WindowRole,
     audio::{AudioPacket, AudioProfile},
 };
 use anyremote_windows_audio_render::{AppDecoder, Endpoint, Playback};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::Write,
     sync::{Arc, Mutex},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,13 +193,32 @@ enum Route {
     Stopping { binding: Binding, request: u64 },
 }
 
+/// Bounded backoff schedule for recovering transient APP audio start failures
+/// (such as initial viewport/catalog settling during display mode switches) or
+/// local WASAPI output endpoint transitions (such as speaker/headset changes).
+const RETRY_BACKOFF_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 5_000];
+
+fn is_retryable_start_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::StaleGeometry
+            | ErrorCode::Busy
+            | ErrorCode::SessionUnavailable
+            | ErrorCode::CleanupPending
+    )
+}
+
 #[derive(Debug)]
 struct RouteEntry {
     route: Route,
     /// True while this attachment remains in the desired mapped audio set and
-    /// has already issued one Start; leaving the desired set clears it.
+    /// has already issued a Start; leaving the desired set or hitting a
+    /// scheduled transient retry clears it.
     requested: bool,
     render_error: Option<String>,
+    retry_after: Option<Instant>,
+    retry_attempts: usize,
+    retry_after_stop: bool,
 }
 
 impl Default for RouteEntry {
@@ -209,7 +227,26 @@ impl Default for RouteEntry {
             route: Route::Idle,
             requested: false,
             render_error: None,
+            retry_after: None,
+            retry_attempts: 0,
+            retry_after_stop: false,
         }
+    }
+}
+
+impl RouteEntry {
+    fn schedule_retry(&mut self, now: Instant) -> Option<Duration> {
+        let delay_ms = *RETRY_BACKOFF_MS.get(self.retry_attempts)?;
+        self.retry_attempts += 1;
+        let delay = Duration::from_millis(delay_ms);
+        self.retry_after = Some(now + delay);
+        Some(delay)
+    }
+
+    fn clear_retry(&mut self) {
+        self.retry_after = None;
+        self.retry_attempts = 0;
+        self.retry_after_stop = false;
     }
 }
 
@@ -240,6 +277,14 @@ impl Output {
 
     pub(crate) fn receiver(&self) -> Receiver {
         self.receiver.clone()
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.routes
+            .values()
+            .filter(|entry| entry.route == Route::Idle)
+            .filter_map(|entry| entry.retry_after)
+            .min()
     }
 
     pub(crate) fn diagnostic(&self) -> serde_json::Value {
@@ -362,6 +407,7 @@ impl Output {
                 self.receiver.remove(attachment);
                 if let Some(entry) = self.routes.get_mut(&attachment) {
                     entry.requested = false;
+                    entry.clear_retry();
                 }
             }
         }
@@ -374,12 +420,18 @@ impl Output {
         // Opus10 remains supported in the protocol for future low-bandwidth modes.
         let _ = core.app_audio_opus10;
         let profile = AudioProfile::Pcm;
+        let now = Instant::now();
 
         let mut to_prune = Vec::new();
         for (&attachment, entry) in &mut self.routes {
             let is_desired = desired.contains(&attachment);
             match entry.route {
                 Route::Idle => {
+                    let retry_due = is_desired && entry.retry_after.is_some_and(|at| now >= at);
+                    if retry_due {
+                        entry.retry_after = None;
+                        entry.requested = false;
+                    }
                     if is_desired && !entry.requested {
                         let request = core.control(
                             0,
@@ -387,31 +439,37 @@ impl Output {
                                 attachment,
                                 profile,
                             },
-                            Instant::now(),
+                            now,
                         )?;
                         entry.route = Route::Starting { request, profile };
                         entry.requested = true;
+                        entry.retry_after = None;
+                        entry.retry_after_stop = false;
                     } else if !is_desired {
                         to_prune.push(attachment);
                     }
                 }
                 Route::Active(binding) => {
+                    let local_render_error = self
+                        .receiver
+                        .0
+                        .streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&attachment)
+                        .and_then(|stream| stream.error.lock().unwrap().take());
                     let error = entry.render_error.take().or_else(|| {
-                        self.receiver
-                            .0
-                            .streams
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&attachment)
-                            .and_then(|stream| stream.error.lock().unwrap().take())
+                        if local_render_error.is_some() {
+                            entry.retry_after_stop = true;
+                        }
+                        local_render_error
                     });
                     if !entry.requested || error.is_some() {
                         self.receiver.remove(attachment);
                         if let Some(error) = error {
-                            let _ = writeln!(
-                                std::io::stderr().lock(),
+                            crate::log_diagnostic(&format!(
                                 "Remote audio stopped (attachment={attachment}): {error}"
-                            );
+                            ));
                         }
                         let request = core.control(
                             0,
@@ -419,7 +477,7 @@ impl Output {
                                 attachment: binding.attachment,
                                 generation: binding.generation,
                             },
-                            Instant::now(),
+                            now,
                         )?;
                         entry.route = Route::Stopping { binding, request };
                     }
@@ -459,14 +517,20 @@ impl Output {
                     generation: *generation,
                 };
                 entry.route = Route::Active(binding);
+                entry.clear_retry();
                 if entry.requested {
                     if requested != *profile {
                         entry.render_error =
                             Some("Host confirmed a different APP audio profile".into());
-                    } else if let Err(error) = self.start_stream(binding, *profile)
-                        && let Some(entry) = self.routes.get_mut(attachment)
-                    {
-                        entry.render_error = Some(error.to_string());
+                    } else if let Err(error) = self.start_stream(binding, *profile) {
+                        if let Some(entry) = self.routes.get_mut(attachment) {
+                            entry.render_error = Some(error.to_string());
+                            entry.retry_after_stop = true;
+                        }
+                    } else {
+                        crate::log_diagnostic(&format!(
+                            "Remote audio started (attachment={attachment} generation={generation} profile={profile:?})"
+                        ));
                     }
                 }
             }
@@ -496,11 +560,20 @@ impl Output {
                     entry.render_error = None;
                     entry.route = Route::Idle;
                     if let Some(reason) = reason {
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
+                        crate::log_diagnostic(&format!(
                             "Remote audio stopped (attachment={attachment}): {}",
                             reason.message
-                        );
+                        ));
+                    }
+                    if entry.retry_after_stop && entry.requested {
+                        entry.retry_after_stop = false;
+                        if let Some(delay) = entry.schedule_retry(Instant::now()) {
+                            crate::log_diagnostic(&format!(
+                                "Remote audio scheduling recovery retry (attachment={attachment} in={}ms attempt={})",
+                                delay.as_millis(),
+                                entry.retry_attempts
+                            ));
+                        }
                     }
                 }
             }
@@ -518,20 +591,35 @@ impl Output {
                 match entry.route {
                     Route::Starting { request, .. } if request == request_id.get() => {
                         entry.route = Route::Idle;
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
-                            "Remote audio start failed (attachment={att}): {}",
-                            error.message
-                        );
+                        if entry.requested && is_retryable_start_error(error.code) {
+                            if let Some(delay) = entry.schedule_retry(Instant::now()) {
+                                crate::log_diagnostic(&format!(
+                                    "Remote audio start deferred (attachment={att} code={:?}): {}; retrying in {}ms (attempt {})",
+                                    error.code,
+                                    error.message,
+                                    delay.as_millis(),
+                                    entry.retry_attempts
+                                ));
+                            } else {
+                                crate::log_diagnostic(&format!(
+                                    "Remote audio start failed permanently after {} retries (attachment={att} code={:?}): {}",
+                                    entry.retry_attempts, error.code, error.message
+                                ));
+                            }
+                        } else {
+                            crate::log_diagnostic(&format!(
+                                "Remote audio start failed (attachment={att} code={:?}): {}",
+                                error.code, error.message
+                            ));
+                        }
                     }
                     Route::Stopping { request, .. } if request == request_id.get() => {
                         // An error cannot confirm that native capture has exited. A
                         // subsequent unsolicited terminal event for this binding can.
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
-                            "Remote audio stop unconfirmed (attachment={att}): {}",
-                            error.message
-                        );
+                        crate::log_diagnostic(&format!(
+                            "Remote audio stop unconfirmed (attachment={att} code={:?}): {}",
+                            error.code, error.message
+                        ));
                     }
                     _ => {}
                 }

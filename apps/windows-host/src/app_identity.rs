@@ -12,6 +12,7 @@ use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -40,6 +41,8 @@ use windows::{
 const MAX_APP_NAME_BYTES: usize = 256;
 const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_VERSION_INFO_BYTES: u32 = 2 * 1024 * 1024;
+const WINDOW_AUMID_PRESENT_TTL: Duration = Duration::from_secs(60);
+const WINDOW_AUMID_ABSENT_TTL: Duration = Duration::from_secs(5);
 
 /// If `hwnd` is a Windows `ApplicationFrameWindow` hosting a UWP `CoreWindow`,
 /// returns the hosted UWP application's process ID; otherwise returns `window_pid`.
@@ -409,9 +412,35 @@ pub(crate) struct ResolvedIdentity {
 #[derive(Default)]
 pub(crate) struct AppNameCache {
     entries: HashMap<(u32, u64), CachedProcessIdentity>,
+    /// Cached per-window explicit `PKEY_AppUserModel_ID` keyed by strong
+    /// `(window_id, hwnd)` so repeated `Catalog::observe` calls avoid running
+    /// synchronous Shell COM `SHGetPropertyStoreForWindow` on every desktop
+    /// window on every WinEvent.
+    window_aumids: HashMap<(u64, usize), (Option<String>, Instant)>,
 }
 
 impl AppNameCache {
+    fn resolve_window_aumid(&mut self, target: &TrackedWindow) -> Option<String> {
+        let key = (target.id().value(), target.hwnd().0 as usize);
+        let now = Instant::now();
+        if let Some((cached, at)) = self.window_aumids.get(&key) {
+            let ttl = if cached.is_some() {
+                WINDOW_AUMID_PRESENT_TTL
+            } else {
+                WINDOW_AUMID_ABSENT_TTL
+            };
+            if now.saturating_duration_since(*at) < ttl {
+                return cached.clone();
+            }
+        }
+        let resolved = window_explicit_aumid(target.hwnd());
+        if self.window_aumids.len() >= MAX_CACHE_ENTRIES {
+            self.window_aumids.clear();
+        }
+        self.window_aumids.insert(key, (resolved.clone(), now));
+        resolved
+    }
+
     fn resolve_process(
         &mut self,
         target: &TrackedWindow,
@@ -464,7 +493,7 @@ impl AppNameCache {
         target: &TrackedWindow,
         snapshot: &WindowSnapshot,
     ) -> ResolvedIdentity {
-        let window_aumid = window_explicit_aumid(target.hwnd());
+        let window_aumid = self.resolve_window_aumid(target);
         let process = self.resolve_process(target, snapshot);
         let app_group_id = taskbar_group_id(
             window_aumid.as_deref(),

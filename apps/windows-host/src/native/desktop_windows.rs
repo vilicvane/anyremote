@@ -282,7 +282,9 @@ fn owned_popup(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: 
     snapshot.visible
         && snapshot.window.width() > 0
         && snapshot.window.height() > 0
-        && (snapshot.owner.is_some() || window.class_name == "#32768")
+        && (snapshot.owner.is_some()
+            || window.class_name == "#32768"
+            || is_same_thread_tool_popup(window, shell_pid, shell, desktop))
         && window.root == snapshot.hwnd
         && window.style.0 & WS_CHILD.0 == 0
         && snapshot.hwnd != shell
@@ -303,6 +305,90 @@ fn owned_popup(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: 
             ))
 }
 
+/// True for a visible, non-transparent, non-shell `WS_EX_TOOLWINDOW` popup
+/// (such as Qt 5 `Qt::Popup` / `Qt::Tool` emoji pickers, color pickers, and
+/// floating panels) that has no explicit Win32 `GW_OWNER` or is owned by a
+/// hidden helper window, and should join an admitted root on the exact same
+/// `(pid, thread_id)`. Excludes click-through/tiny helper shims (such as
+/// `Tao Thread Event Target` or `1x1` DWM thumbnail helpers).
+pub(crate) fn is_same_thread_tool_popup(
+    window: &DiscoveredWindow,
+    shell_pid: u32,
+    shell: HWND,
+    desktop: HWND,
+) -> bool {
+    let snapshot = &window.snapshot;
+    if !snapshot.visible
+        || snapshot.minimized
+        || snapshot.window.width() == 0
+        || snapshot.window.height() == 0
+        || window.root != snapshot.hwnd
+        || (window.style.0 & WS_CHILD.0) != 0
+        || snapshot.hwnd == shell
+        || snapshot.hwnd == desktop
+        || (window.extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
+        || (window.extended_style.0 & WS_EX_APPWINDOW.0) != 0
+        || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
+        || is_interactive_system_dialog(&window.class_name, window.extended_style)
+        || matches!(
+            window.class_name.as_str(),
+            "#32768"
+                | "Windows.UI.Core.CoreWindow"
+                | "Windows.UI.Core.CoreComponentInputSource"
+                | "tooltips_class32"
+                | "IME"
+                | "MSCTFIME UI"
+        )
+        || (shell_pid != 0
+            && snapshot.pid == shell_pid
+            && matches!(
+                window.class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "EdgeUiInputTopWndClass"
+            ))
+    {
+        return false;
+    }
+    let no_activate = (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0;
+    let is_popup = (window.style.0 & WS_POPUP.0) != 0;
+    !no_activate || (is_popup && snapshot.window.width() >= 16 && snapshot.window.height() >= 16)
+}
+
+/// True for a visible unowned frameless `WS_POPUP` (no frame/caption/resize
+/// chrome and no `WS_EX_APPWINDOW` or `WS_EX_TRANSPARENT`). When an ordinary
+/// independent root already exists on the exact same `(pid, thread_id)`, this
+/// surface is a popover belonging to that root rather than a standalone app.
+pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
+    const FRAME_STYLES: u32 =
+        WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+    let snapshot = &window.snapshot;
+    snapshot.visible
+        && !snapshot.minimized
+        && snapshot.window.width() > 0
+        && snapshot.window.height() > 0
+        && snapshot.owner.is_none()
+        && window.root == snapshot.hwnd
+        && (window.style.0 & WS_CHILD.0) == 0
+        && (window.style.0 & WS_POPUP.0) != 0
+        && (window.style.0 & FRAME_STYLES) == 0
+        && (window.extended_style.0 & WS_EX_APPWINDOW.0) == 0
+        && (window.extended_style.0 & WS_EX_TRANSPARENT.0) == 0
+        && !matches!(
+            window.class_name.as_str(),
+            "#32768"
+                | "Windows.UI.Core.CoreWindow"
+                | "Windows.UI.Core.CoreComponentInputSource"
+                | "tooltips_class32"
+                | "IME"
+                | "MSCTFIME UI"
+        )
+        && ((window.extended_style.0 & WS_EX_NOACTIVATE.0) == 0
+            || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16))
+}
+
 fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
     // SAFETY: read-only native metadata; zero is valid unless last-error is set.
     unsafe {
@@ -317,7 +403,8 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
 
 fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
     const STYLE_MASK: u32 = WS_CHILD.0;
-    const EXTENDED_MASK: u32 = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0;
+    const EXTENDED_MASK: u32 =
+        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0 | WS_EX_TRANSPARENT.0;
     let target = &window.target;
     target.validate()?;
     let current_style = style(target.hwnd(), GWL_STYLE)? & STYLE_MASK;
@@ -491,12 +578,28 @@ fn eligible_for_login(
         .iter()
         .map(|window| (window.target.hwnd().0 as usize, window))
         .collect();
+    // Threads that already own a non-frameless-popup independent root: any
+    // unowned frameless WS_POPUP on the same (pid, tid) is a popover belonging
+    // to that root rather than a separate launcher window.
+    let mut threads_with_ordinary_root: HashSet<(u32, u32)> = HashSet::new();
+    for window in &desktop.windows {
+        let stub_owned_app = has_hidden_stub_owner_chain(window, desktop, &by_hwnd, &was_published);
+        if ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd)
+            && !is_unowned_frameless_popup(window)
+        {
+            threads_with_ordinary_root.insert((window.snapshot.pid, window.snapshot.thread_id));
+        }
+    }
     let mut result = DesktopEligible::default();
     for window in &desktop.windows {
         let stub_owned_app = has_hidden_stub_owner_chain(window, desktop, &by_hwnd, &was_published);
-        let is_root =
-            ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd);
-        let is_owned = !is_root && owned_popup(window, shell_pid, shell, desktop_hwnd);
+        let frameless_same_thread_popup = is_unowned_frameless_popup(window)
+            && threads_with_ordinary_root
+                .contains(&(window.snapshot.pid, window.snapshot.thread_id));
+        let is_root = !frameless_same_thread_popup
+            && ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd);
+        let is_owned = !is_root
+            && (frameless_same_thread_popup || owned_popup(window, shell_pid, shell, desktop_hwnd));
         if !is_root && !is_owned {
             continue;
         }

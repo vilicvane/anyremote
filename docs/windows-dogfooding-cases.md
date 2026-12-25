@@ -234,3 +234,7 @@
     1. **Windows Terminal 新建标签下拉菜单等 `WS_EX_NOACTIVATE` 交互弹出层正常点击与滚动**：在映射的 Windows Terminal 窗口点击标签栏下拉箭头弹出配置文件列表（`Xaml_WindowedPopupClass`），鼠标悬停高亮、滚轮滚动及左键选择配置新建标签均正常响应（宿主日志零 `pointer position is outside the target`），点击下拉层与标题栏重叠区不误触窗口拖动；同时 Chrome/Edge 标签页悬停预览卡（`WS_EX_NOACTIVATE` 穿透弹窗）仍不阻断标签点击与拖出。
     2. **双端日志构建版本横幅**：宿主机 `host.stderr.log` 与客户端 `client.log` 启动首行均打印 `build=<git-short-hash[-dirty]> <UTC-timestamp>`，升级核对一目了然。
     3. **多窗口同步停帧双端取证快照**：若使用中再次出现映射画面定格 3 秒以上、解码阻塞 1.5 秒以上、`activation_timeout`、媒体流错误或关键帧恢复请求，双端日志自动输出包含 QUIC 传输统计、音视频收发计数、各视图解码/呈现状态及媒体子进程/信用状态的完整管线快照。
+40. **浏览器首连音频自动恢复、静音抖动真抑制、同线程弹出层映射与宿主机主线程阻塞看门狗**：
+    1. **首连视口收敛期间映射浏览器即刻有声**：在 `ExclusiveVirtual` 按需唤醒后第一时间映射浏览器并播放视频（即便叠加首次 `MS-RDPEDISP` 切屏与 `1920→2880` 视口收敛），宿主机 5 秒收敛窗口与客户端有界指数退避重试确保音频自动拉起并在 `client.log` 记录 `Remote audio started`；静音应用（如终端、空载微信）在 WASAPI `±1` LSB TPDF 抖动下保持零音频包洪泛与零 QUIC 流重置。
+    2. **同线程无主/工具弹出层正常呈现与交互（含微信表情面板）**：在映射的微信聊天窗口点击表情按钮，表情选择弹出层立即在客户端显示于正确位置且支持悬停、滚动与点击发表情，不误把 `WS_EX_TRANSPARENT` 辅助垫片窗或独立托盘菜单并入应用窗口族。
+    3. **宿主机热路径减负与主线程阶段看门狗**：每窗口显式 AUMID（`SHGetPropertyStoreForWindow`）按窗口句柄分 TTL 缓存，不再在每次目录观测重复发起全量 Shell COM 调用；如再次发生任何 `>=1s` 主线程阻塞，`host.stderr.log` 在卡顿发生瞬间自动输出 `runtime_stall_watchdog stage=<stage> elapsed=<ms>ms detail=<id>` 精确锁定具体阻塞阶段。

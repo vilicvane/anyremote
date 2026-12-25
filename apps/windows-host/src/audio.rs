@@ -32,6 +32,19 @@ pub(crate) const PACKET_AGE: Duration = Duration::from_millis(200);
 /// speaker ring drains cleanly to zero without clicks before pausing packet
 /// transmission during prolonged app silence.
 const SILENCE_HANGOVER_FRAMES: u32 = 9_600;
+/// Peak sample magnitude (`i16`) treated as silence (~-78 dBFS).
+/// Windows WASAPI `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` injects ±1 LSB TPDF
+/// dither into silent Process Loopback buffers (`AUDCLNT_BUFFERFLAGS_SILENT`
+/// cleared), which would otherwise bypass an exact all-zero check and flood
+/// QUIC with idle audio packets.
+const SILENCE_PEAK_THRESHOLD: u16 = 4;
+
+fn pcm_is_silent(pcm: &[u8]) -> bool {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .all(|&chunk| i16::from_le_bytes(chunk).unsigned_abs() <= SILENCE_PEAK_THRESHOLD)
+}
 
 #[derive(Debug)]
 struct SilenceGate {
@@ -53,7 +66,7 @@ impl SilenceGate {
     /// (`resumed == true` marks a discontinuity after suppressed silence), or
     /// `None` when the app is silent beyond the hangover tail.
     fn admit(&mut self, packet: &anyremote_windows_audio::Packet) -> Option<bool> {
-        let is_silent = packet.silent || packet.pcm.iter().all(|&b| b == 0);
+        let is_silent = packet.silent || pcm_is_silent(&packet.pcm);
         if !is_silent {
             let resumed = self.suppressed;
             self.suppressed = false;

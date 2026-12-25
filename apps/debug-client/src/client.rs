@@ -2781,6 +2781,7 @@ impl ViewerPump {
         let deadline = [
             client.core.deadline(),
             client.viewport.deadline(),
+            client.audio.deadline(),
             client.microphone.deadline(),
             client.view.video.deadline(),
             client.views.video_deadline(),
