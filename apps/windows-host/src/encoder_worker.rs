@@ -33,48 +33,73 @@ const FRAME_RATE: [u32; 2] = [60, 1];
 const FRAME_DURATION_100NS: i64 = 166_667;
 const GOP_FRAMES: u32 = 600;
 const REFERENCE_PIXELS: u64 = 1920 * 1080;
-const ACTIVE_REFERENCE_MEAN_BITRATE: u64 = 12_000_000;
-const ACTIVE_REFERENCE_PEAK_BITRATE: u64 = 20_000_000;
-const ACTIVE_MIN_MEAN_BITRATE: u32 = 6_000_000;
-const ACTIVE_MAX_MEAN_BITRATE: u32 = 28_000_000;
-const ACTIVE_MIN_PEAK_BITRATE: u32 = 10_000_000;
-const ACTIVE_MAX_PEAK_BITRATE: u32 = 42_000_000;
-const BACKGROUND_REFERENCE_MEAN_BITRATE: u64 = 3_000_000;
-const BACKGROUND_REFERENCE_PEAK_BITRATE: u64 = 5_000_000;
-const BACKGROUND_MIN_MEAN_BITRATE: u32 = 2_000_000;
-const BACKGROUND_MAX_MEAN_BITRATE: u32 = 6_000_000;
-const BACKGROUND_MIN_PEAK_BITRATE: u32 = 4_000_000;
-const BACKGROUND_MAX_PEAK_BITRATE: u32 = 10_000_000;
+const ACTIVE_REFERENCE_MEAN_BITRATE: u64 = 10_000_000;
+const ACTIVE_REFERENCE_PEAK_BITRATE: u64 = 15_000_000;
+const ACTIVE_MIN_MEAN_BITRATE: u32 = 4_000_000;
+const ACTIVE_MAX_MEAN_BITRATE: u32 = 16_000_000;
+const ACTIVE_MIN_PEAK_BITRATE: u32 = 7_000_000;
+const ACTIVE_MAX_PEAK_BITRATE: u32 = 24_000_000;
+const ACTIVE_ADAPTIVE_FLOOR_MEAN: u32 = 3_000_000;
+const ACTIVE_ADAPTIVE_FLOOR_PEAK: u32 = 5_000_000;
+const BACKGROUND_REFERENCE_MEAN_BITRATE: u64 = 2_000_000;
+const BACKGROUND_REFERENCE_PEAK_BITRATE: u64 = 3_500_000;
+const BACKGROUND_MIN_MEAN_BITRATE: u32 = 1_500_000;
+const BACKGROUND_MAX_MEAN_BITRATE: u32 = 3_500_000;
+const BACKGROUND_MIN_PEAK_BITRATE: u32 = 3_000_000;
+const BACKGROUND_MAX_PEAK_BITRATE: u32 = 5_500_000;
+const BACKGROUND_ADAPTIVE_FLOOR_MEAN: u32 = 1_000_000;
+const BACKGROUND_ADAPTIVE_FLOOR_PEAK: u32 = 2_000_000;
+
+pub(crate) const MIN_RATE_SCALE_PCT: u8 = 35;
 
 fn bitrate_for_size(size: [u32; 2], focused: bool) -> (u32, u32) {
-    let (ref_mean, ref_peak, min_mean, max_mean, min_peak, max_peak) = if focused {
-        (
-            ACTIVE_REFERENCE_MEAN_BITRATE,
-            ACTIVE_REFERENCE_PEAK_BITRATE,
-            ACTIVE_MIN_MEAN_BITRATE,
-            ACTIVE_MAX_MEAN_BITRATE,
-            ACTIVE_MIN_PEAK_BITRATE,
-            ACTIVE_MAX_PEAK_BITRATE,
-        )
-    } else {
-        (
-            BACKGROUND_REFERENCE_MEAN_BITRATE,
-            BACKGROUND_REFERENCE_PEAK_BITRATE,
-            BACKGROUND_MIN_MEAN_BITRATE,
-            BACKGROUND_MAX_MEAN_BITRATE,
-            BACKGROUND_MIN_PEAK_BITRATE,
-            BACKGROUND_MAX_PEAK_BITRATE,
-        )
-    };
+    bitrate_for_size_scaled(size, focused, 100)
+}
+
+fn bitrate_for_size_scaled(size: [u32; 2], focused: bool, scale_pct: u8) -> (u32, u32) {
+    let (ref_mean, ref_peak, min_mean, max_mean, min_peak, max_peak, floor_mean, floor_peak) =
+        if focused {
+            (
+                ACTIVE_REFERENCE_MEAN_BITRATE,
+                ACTIVE_REFERENCE_PEAK_BITRATE,
+                ACTIVE_MIN_MEAN_BITRATE,
+                ACTIVE_MAX_MEAN_BITRATE,
+                ACTIVE_MIN_PEAK_BITRATE,
+                ACTIVE_MAX_PEAK_BITRATE,
+                ACTIVE_ADAPTIVE_FLOOR_MEAN,
+                ACTIVE_ADAPTIVE_FLOOR_PEAK,
+            )
+        } else {
+            (
+                BACKGROUND_REFERENCE_MEAN_BITRATE,
+                BACKGROUND_REFERENCE_PEAK_BITRATE,
+                BACKGROUND_MIN_MEAN_BITRATE,
+                BACKGROUND_MAX_MEAN_BITRATE,
+                BACKGROUND_MIN_PEAK_BITRATE,
+                BACKGROUND_MAX_PEAK_BITRATE,
+                BACKGROUND_ADAPTIVE_FLOOR_MEAN,
+                BACKGROUND_ADAPTIVE_FLOOR_PEAK,
+            )
+        };
     let pixels = u64::from(size[0]).saturating_mul(u64::from(size[1]));
-    let mean = pixels
+    let base_mean = pixels
         .saturating_mul(ref_mean)
         .div_ceil(REFERENCE_PIXELS)
-        .clamp(u64::from(min_mean), u64::from(max_mean)) as u32;
-    let peak = pixels
+        .clamp(u64::from(min_mean), u64::from(max_mean));
+    let base_peak = pixels
         .saturating_mul(ref_peak)
         .div_ceil(REFERENCE_PIXELS)
         .clamp(u64::from(min_peak), u64::from(max_peak))
+        .max(base_mean);
+    let scale = u64::from(scale_pct.clamp(MIN_RATE_SCALE_PCT, 100));
+    let mean = base_mean
+        .saturating_mul(scale)
+        .div_ceil(100)
+        .max(u64::from(floor_mean)) as u32;
+    let peak = base_peak
+        .saturating_mul(scale)
+        .div_ceil(100)
+        .max(u64::from(floor_peak))
         .max(u64::from(mean)) as u32;
     (mean, peak)
 }
@@ -84,8 +109,9 @@ fn options_for_size(
     size: [u32; 2],
     alpha: AlphaMode,
     focused: bool,
+    rate_scale_pct: u8,
 ) -> EncoderOptions {
-    let (bitrate, peak) = bitrate_for_size(size, focused);
+    let (bitrate, peak) = bitrate_for_size_scaled(size, focused, rate_scale_pct);
     EncoderOptions {
         bitrate,
         peak_bitrate: Some(peak),
@@ -101,6 +127,7 @@ pub(crate) struct Job {
     pub keyframe: bool,
     pub preserve_alpha: bool,
     pub focused: bool,
+    pub rate_scale_pct: u8,
     pub cancellation: Cancellation,
 }
 
@@ -187,8 +214,13 @@ impl EncoderWorker {
                             } else {
                                 AlphaMode::Opaque
                             };
-                            let sized_options =
-                                options_for_size(&options, size, desired_alpha, job.focused);
+                            let sized_options = options_for_size(
+                                &options,
+                                size,
+                                desired_alpha,
+                                job.focused,
+                                job.rate_scale_pct,
+                            );
                             let target_bitrate = (
                                 sized_options.bitrate,
                                 sized_options.peak_bitrate.unwrap_or(sized_options.bitrate),
@@ -218,6 +250,7 @@ impl EncoderWorker {
                                             size,
                                             desired_alpha,
                                             job.focused,
+                                            job.rate_scale_pct,
                                         );
                                         Encoder::new(device.clone(), desc, fallback)?
                                     }
@@ -253,8 +286,13 @@ impl EncoderWorker {
                                     .generation
                                     .checked_add(1)
                                     .context("video generation exhausted")?;
-                                let reconfigured =
-                                    options_for_size(&options, size, desired_alpha, job.focused);
+                                let reconfigured = options_for_size(
+                                    &options,
+                                    size,
+                                    desired_alpha,
+                                    job.focused,
+                                    job.rate_scale_pct,
+                                );
                                 active.encoder.reconfigure(
                                     StreamDescription {
                                         stream_id: job.attachment,
@@ -659,5 +697,16 @@ mod tests {
             (BACKGROUND_MAX_MEAN_BITRATE, BACKGROUND_MAX_PEAK_BITRATE)
         );
         assert!(bg_mean < surface_mean / 4);
+
+        // Adaptive congestion scaling steps down smoothly while respecting floors.
+        let (scaled_mean, scaled_peak) = bitrate_for_size_scaled([2880, 1824], true, 50);
+        assert_eq!(scaled_mean, ACTIVE_MAX_MEAN_BITRATE / 2);
+        assert_eq!(scaled_peak, ACTIVE_MAX_PEAK_BITRATE / 2);
+        let (floor_mean, floor_peak) =
+            bitrate_for_size_scaled([400, 300], true, MIN_RATE_SCALE_PCT);
+        assert_eq!(
+            (floor_mean, floor_peak),
+            (ACTIVE_ADAPTIVE_FLOOR_MEAN, ACTIVE_ADAPTIVE_FLOOR_PEAK)
+        );
     }
 }

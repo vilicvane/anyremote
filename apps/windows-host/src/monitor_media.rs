@@ -28,6 +28,7 @@ pub(crate) struct MonitorMedia {
     bound: Option<Bound>,
     wgc_frames: u64,
     encoded_frames: u64,
+    rate_scale_pct: u8,
     delivery: MediaDelivery<DisplayObservation>,
     compositor: Compositor,
 }
@@ -70,6 +71,7 @@ impl MonitorMedia {
             bound: None,
             wgc_frames: 0,
             encoded_frames: 0,
+            rate_scale_pct: 100,
             delivery: MediaDelivery::new(identity.id)?,
             compositor: Compositor::new(device)?,
         })
@@ -88,6 +90,14 @@ impl MonitorMedia {
 
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
+    }
+
+    pub fn refresh_frame(&mut self) {
+        self.delivery.dirty(true);
+    }
+
+    pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
+        self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
     }
     pub fn diagnostic_summary(&self) -> String {
         format!(
@@ -158,6 +168,7 @@ impl MonitorMedia {
             },
             false,
             true,
+            self.rate_scale_pct,
         )
     }
 

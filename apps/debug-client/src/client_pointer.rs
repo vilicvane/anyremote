@@ -5,6 +5,62 @@ use super::*;
 mod mapped;
 pub(super) use mapped::MappedInput;
 
+/// Two-axis signed wheel accumulator that coalesces high-frequency Precision
+/// Touchpad micro-deltas while a single wheel request is in flight, preserving
+/// exact total scroll distance and emitting the first tick with zero delay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingWheel {
+    pub(super) point: [i32; 2],
+    vertical: i32,
+    horizontal: i32,
+}
+
+impl PendingWheel {
+    fn new(point: [i32; 2], delta: i16, horizontal: bool) -> Self {
+        let mut wheel = Self {
+            point,
+            vertical: 0,
+            horizontal: 0,
+        };
+        wheel.add(point, delta, horizontal);
+        wheel
+    }
+
+    fn add(&mut self, point: [i32; 2], delta: i16, horizontal: bool) {
+        self.point = point;
+        let slot = if horizontal {
+            &mut self.horizontal
+        } else {
+            &mut self.vertical
+        };
+        *slot = slot.saturating_add(i32::from(delta));
+    }
+
+    fn take_chunk(&mut self) -> Option<([i32; 2], i16, bool)> {
+        let (horizontal, slot) = if self.vertical != 0 {
+            (false, &mut self.vertical)
+        } else if self.horizontal != 0 {
+            (true, &mut self.horizontal)
+        } else {
+            return None;
+        };
+        let chunk = (*slot).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        *slot -= i32::from(chunk);
+        Some((self.point, chunk, horizontal))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.vertical == 0 && self.horizontal == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingHoverWheel {
+    attachment: u64,
+    mapping_id: u64,
+    wheel: PendingWheel,
+}
+
 pub(super) struct CaptionSnap {
     attachment: u64,
     press: u64,
@@ -338,14 +394,113 @@ impl Client {
         else {
             return Ok(());
         };
-        let _ = self.core.send_hover_wheel(
-            attachment,
-            header.mapping_id,
+        match &mut self.pending_hover_wheel {
+            Some(pending) if pending.attachment == attachment => {
+                pending.mapping_id = header.mapping_id;
+                pending.wheel.add(point, delta, horizontal);
+            }
+            slot => {
+                *slot = Some(PendingHoverWheel {
+                    attachment,
+                    mapping_id: header.mapping_id,
+                    wheel: PendingWheel::new(point, delta, horizontal),
+                });
+            }
+        }
+        self.flush_hover_wheel()
+    }
+
+    pub(super) fn flush_hover_wheel(&mut self) -> Result<()> {
+        if self.hover_wheel_in_flight.is_some() {
+            if !self.core.remote_allowed()
+                || self.core.connection != crate::core::Connection::Connected
+            {
+                self.hover_wheel_in_flight = None;
+                self.pending_hover_wheel = None;
+            }
+            return Ok(());
+        }
+        let Some(mut pending) = self.pending_hover_wheel.take() else {
+            return Ok(());
+        };
+        if !self.core.hover_pointer
+            || !self.core.remote_allowed()
+            || self.core.switching.busy()
+            || self.core.input.has_pressed_buttons()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+        {
+            return Ok(());
+        }
+        let Some((point, delta, horizontal)) = pending.wheel.take_chunk() else {
+            return Ok(());
+        };
+        if !pending.wheel.is_empty() {
+            self.pending_hover_wheel = Some(pending);
+        }
+        if let Some(wire) = self.core.send_hover_wheel(
+            pending.attachment,
+            pending.mapping_id,
             point,
             delta,
             horizontal,
             Instant::now(),
-        )?;
+        )? {
+            self.hover_wheel_in_flight = Some(wire.get());
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_focused_wheel(&mut self) -> Result<()> {
+        if self.focused_wheel_in_flight.is_some() {
+            if !self.core.remote_allowed()
+                || self.core.connection != crate::core::Connection::Connected
+                || !self.core.input.synchronized()
+                || !self.core.input.focused()
+            {
+                self.focused_wheel_in_flight = None;
+                self.pending_focused_wheel = None;
+            }
+            return Ok(());
+        }
+        let Some(mut pending) = self.pending_focused_wheel.take() else {
+            return Ok(());
+        };
+        if !self.input_geometry_ready()
+            || !self.core.remote_allowed()
+            || !self.core.input.focused()
+            || !self.core.input.synchronized()
+            || self.core.input.arming()
+            || (!self.core.is_desktop() && !self.core.foreground())
+            || self.core.switching.busy()
+            || self.drag.held()
+            || self.core.input.has_pressed_buttons()
+            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.released_input.is_some()
+        {
+            return Ok(());
+        }
+        let Some((point, delta, horizontal)) = pending.take_chunk() else {
+            return Ok(());
+        };
+        if !pending.is_empty() {
+            self.pending_focused_wheel = Some(pending);
+        }
+        let Ok(mapping) = self.pointer_context(point, false) else {
+            return Ok(());
+        };
+        if let Some(wire) = self.core.send_pointer(
+            vec![0],
+            mapping,
+            Pointer::Wheel {
+                point,
+                delta,
+                horizontal,
+            },
+            Instant::now(),
+        )? {
+            self.focused_wheel_in_flight = Some(wire.get());
+        }
         Ok(())
     }
 
@@ -1015,6 +1170,10 @@ impl Client {
         self.recent_client_hit = None;
         self.pending_focused_move = None;
         self.focused_move_in_flight = None;
+        self.pending_focused_wheel = None;
+        self.focused_wheel_in_flight = None;
+        self.pending_hover_wheel = None;
+        self.hover_wheel_in_flight = None;
         self.mapped_input.clear();
         self.end_pointer_route();
         self.view.selection_press = None;
@@ -1407,9 +1566,29 @@ impl Client {
             self.pending_focused_move = Some(point);
             return self.flush_focused_move();
         }
-        // Any click or wheel carries its own target coordinate, superseding any
-        // deferred idle hover coordinate.
+        if let Pointer::Wheel {
+            point,
+            delta,
+            horizontal,
+        } = pointer
+            && !self.drag.held()
+            && !self.core.input.has_pressed_buttons()
+            && matches!(self.pointer_route, PointerRoute::Direct)
+            && self.released_input.is_none()
+        {
+            self.pending_focused_move = None;
+            if delta == 0 {
+                return Ok(());
+            }
+            match &mut self.pending_focused_wheel {
+                Some(pending) => pending.add(point, delta, horizontal),
+                slot => *slot = Some(PendingWheel::new(point, delta, horizontal)),
+            }
+            return self.flush_focused_wheel();
+        }
+        // Any click or button transition supersedes deferred idle motion/wheel.
         self.pending_focused_move = None;
+        self.pending_focused_wheel = None;
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
@@ -1834,5 +2013,26 @@ mod tests {
         assert!(press.move_at(10, [-540, 72], None));
         assert!(press.release(10, Instant::now()));
         assert_eq!(route.text_input_policy(), PointerTextPolicy::Ready);
+    }
+
+    #[test]
+    fn pending_wheel_sums_touchpad_deltas_across_axes_without_overflow_loss() {
+        let mut wheel = PendingWheel::new([10, 20], -12, false);
+        wheel.add([12, 22], -18, false);
+        wheel.add([14, 24], 6, true);
+        wheel.add([16, 26], -10, false);
+
+        assert_eq!(wheel.take_chunk(), Some(([16, 26], -40, false)));
+        assert!(!wheel.is_empty());
+        assert_eq!(wheel.take_chunk(), Some(([16, 26], 6, true)));
+        assert!(wheel.is_empty());
+        assert_eq!(wheel.take_chunk(), None);
+
+        // Large accumulated delta splits cleanly across i16 bounds without loss.
+        let mut big = PendingWheel::new([1, 2], i16::MAX, false);
+        big.add([3, 4], 120, false);
+        assert_eq!(big.take_chunk(), Some(([3, 4], i16::MAX, false)));
+        assert_eq!(big.take_chunk(), Some(([3, 4], 120, false)));
+        assert!(big.is_empty());
     }
 }

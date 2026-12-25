@@ -90,6 +90,12 @@ impl DesktopStream {
         }
     }
 
+    pub fn refresh_frame(&mut self) {
+        if let Err(error) = self.media.borrow_mut().refresh_frame(self.identity.id) {
+            crate::diagnostic!("media frame refresh: {error:#}");
+        }
+    }
+
     pub fn sent(&mut self, delivered: bool) {
         if let Err(error) = self.media.borrow_mut().sent(self.identity.id, delivered) {
             crate::diagnostic!("media credit: {error:#}");

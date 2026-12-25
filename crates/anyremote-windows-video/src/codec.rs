@@ -458,20 +458,21 @@ impl Encoder {
                     VARIANT::from(config.bitrate),
                 )?;
             }
-            // Give sparse desktop IDRs and scrolls generous VBV headroom (~0.5s
-            // of peak/mean budget in bytes) and cap worst-case QP so crisp text
-            // never collapses into blocky mush. Both properties are optional.
+            // Keep VBV bursts bounded (~0.25s of peak/mean budget in bytes) so
+            // full-screen high-DPI scrolls do not dump multi-hundred-kilobyte
+            // UDP bursts onto Wi-Fi/Tailscale, while capping worst-case QP at
+            // 36 so static/slow text converges cleanly to sharp frames.
             let buffer_bytes = config
                 .peak_bitrate
                 .unwrap_or(config.bitrate)
-                .saturating_div(16)
+                .saturating_div(32)
                 .max(256 * 1024);
             let _ = set(
                 transform,
                 &CODECAPI_AVEncCommonBufferSize,
                 VARIANT::from(buffer_bytes),
             );
-            let _ = set(transform, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(32u32));
+            let _ = set(transform, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(36u32));
         }
         set(
             transform,

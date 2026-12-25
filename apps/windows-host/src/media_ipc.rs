@@ -203,6 +203,15 @@ pub(crate) enum Command {
     Keyframe {
         attachment: u64,
     },
+    /// Request one fresh delta frame (without forcing an IDR) so a static
+    /// window advances its `mapping_id` barrier for input synchronization.
+    RefreshFrame {
+        attachment: u64,
+    },
+    /// Transport congestion-adaptive bitrate percentage (`35..=100`).
+    SetBitrateScale {
+        scale_pct: u8,
+    },
     Shutdown {
         operation: u64,
     },

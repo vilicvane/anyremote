@@ -21,7 +21,10 @@ use windows::Win32::{
         HiDpi::GetDpiForWindow,
         Input::{
             Ime::*,
-            KeyboardAndMouse::{GetFocus, VK_PROCESSKEY},
+            KeyboardAndMouse::{
+                GetFocus, GetKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+                VK_CONTROL, VK_MENU, VK_PROCESSKEY, VK_SHIFT,
+            },
         },
         WindowsAndMessaging::*,
     },
@@ -29,18 +32,52 @@ use windows::Win32::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyOwner {
+    /// Key belongs strictly to the local IME (live composition or IME protocol key).
     Local,
-    Remote,
-    /// A `VK_PROCESSKEY` that the local IME declined to consume outside an
-    /// active composition; forward the resolved virtual key (`ImmGetVirtualKey`)
-    /// across initial down, repeats, and up.
-    RemotePassthrough(u16),
+    /// Key belongs to the remote host. Stores the resolved virtual key so repeats
+    /// and key-ups arriving as `VK_PROCESSKEY` still resolve to the same VK and
+    /// never leak `0xE5` into `RawKey`.
+    Remote(u16),
+    /// Modifier or lock key that arrived as `VK_PROCESSKEY` outside composition:
+    /// run `TranslateMessage` locally so solo-modifier IME mode toggles (such as
+    /// Shift CN/EN) keep working, while still forwarding the resolved VK remotely
+    /// so chords like `Shift+Enter`, `Shift+Arrows`, and `Ctrl+A` keep their
+    /// remote modifier state.
+    Both(u16),
 }
 
 impl KeyOwner {
-    fn is_local(self) -> bool {
+    fn is_local_only(self) -> bool {
         matches!(self, Self::Local)
     }
+
+    fn needs_translate(self) -> bool {
+        matches!(self, Self::Local | Self::Both(_))
+    }
+
+    fn remote_vk(self) -> Option<u16> {
+        match self {
+            Self::Local => None,
+            Self::Remote(vk) | Self::Both(vk) => Some(vk),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonComposingRoute {
+    /// Strictly local IME protocol/mode key (`VK_KANA`, `VK_CONVERT`, etc.).
+    LocalIme,
+    /// Non-character editing/navigation/function key or `Ctrl`/`Alt` shortcut
+    /// that cannot start an IME composition outside an active preedit; bypass
+    /// `TranslateMessage` completely and forward the resolved VK remotely.
+    DirectRemote(u16),
+    /// Modifier/lock key wrapped as `VK_PROCESSKEY`: let local IME observe the
+    /// key via `TranslateMessage` AND forward the resolved VK remotely.
+    TranslateAndRemote(u16),
+    /// Printable key or explicit IME toggle chord (`Ctrl+Space`, `Ctrl+.`,
+    /// `Shift+Space`) wrapped as `VK_PROCESSKEY`: run `TranslateMessage` and
+    /// forward remotely if the IME produced no composition/character output.
+    ProbeIme { vk: u16, mode_toggle_chord: bool },
 }
 
 #[derive(Default)]
@@ -49,12 +86,16 @@ struct Local {
     composing: bool,
     /// Set when `WM_IME_COMPOSITION` explicitly empties or commits preedit
     /// before `WM_IME_ENDCOMPOSITION` arrives, preventing stale `composing`
-    /// from swallowing subsequent control keys such as Backspace.
+    /// from swallowing subsequent control keys such as Backspace or Enter.
     preedit_empty: bool,
-    /// Monotonic counter bumped on any synchronous IME composition/character/UI
-    /// message so `dispatch` can detect whether `TranslateMessage` consumed a
-    /// non-composing `VK_PROCESSKEY`.
-    ime_activity: u64,
+    /// Monotonic counter bumped only on genuine synchronous IME output
+    /// (composition start/non-empty update/result, candidate open/change,
+    /// printable character, or dead character).
+    ime_output_seq: u64,
+    /// Monotonic counter bumped on IME open/conversion/sentence mode changes,
+    /// consulted only for explicit IME mode-toggle chords (`Ctrl+Space`,
+    /// `Ctrl+.`, `Shift+Space`).
+    ime_mode_seq: u64,
     placement: Option<ImePlacement>,
     cursor: u32,
     feed: Option<Surrounding>,
@@ -415,44 +456,182 @@ fn update_document(
 fn is_key(message: u32) -> bool {
     matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
 }
-fn key_tag(vk: usize, flags: isize) -> u32 {
+fn key_tag(vk: u16, flags: isize) -> u32 {
     let scan = (flags as u32 >> 16) & 0x1ff;
     if scan == 0 {
-        0x10000 | (vk as u16 as u32)
+        0x10000 | u32::from(vk)
     } else {
         scan
     }
 }
 
-fn can_probe_declined_processkey(vk: u16) -> bool {
-    vk != 0
-        && !matches!(
-            vk,
-            // IME protocol / mode keys always belong to the local IME.
-            0x15..=0x1a
-                | 0x1c..=0x1f
-                | 0xe5
-                | 0xe7
-                | 0xf0..=0xf5
-                // Standalone modifier and lock keys (e.g. Shift toggling CN/EN on
-                // key-up in Microsoft Pinyin) must keep TranslateMessage on WM_KEYUP.
-                | 0x10..=0x12
-                | 0x14
-                | 0x5b..=0x5c
-                | 0x90..=0x91
-                | 0xa0..=0xa5
-        )
+fn is_ime_protocol_vk(vk: u16) -> bool {
+    matches!(vk, 0x15..=0x1a | 0x1c..=0x1f | 0xe5 | 0xe7 | 0xf0..=0xf5)
 }
 
-fn has_live_composition(hwnd: HWND) -> bool {
+fn is_modifier_or_lock_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x10..=0x12 | 0x14 | 0x5b..=0x5c | 0x90..=0x91 | 0xa0..=0xa5
+    )
+}
+
+/// Hardware Set-1 scan codes whose VK is independent of the active keyboard
+/// layout. For these keys, the scan code in `lParam` is strictly more reliable
+/// than `ImmGetVirtualKey`, which Windows 11 CUAS/TSF IMEs (such as WeType and
+/// Microsoft Pinyin) frequently leave as `0`, `0xE5`, or a stale prior key.
+fn is_layout_invariant_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08 // VK_BACK
+            | 0x09 // VK_TAB
+            | 0x0c // VK_CLEAR
+            | 0x0d // VK_RETURN
+            | 0x10..=0x14 // Shift, Ctrl, Alt, Pause, CapsLock
+            | 0x1b // VK_ESCAPE
+            | 0x20 // VK_SPACE
+            | 0x21..=0x28 // PgUp..Down
+            | 0x2c..=0x2e // PrintScreen, Insert, Delete
+            | 0x5b..=0x5d // LWin, RWin, Apps
+            | 0x70..=0x87 // F1..F24
+            | 0x90..=0x91 // NumLock, ScrollLock
+            | 0xa0..=0xb7 // L/R modifiers, browser/media/launch keys
+    )
+}
+
+fn is_strictly_non_ime_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08 // VK_BACK
+            | 0x09 // VK_TAB
+            | 0x0c // VK_CLEAR
+            | 0x0d // VK_RETURN
+            | 0x13 // VK_PAUSE
+            | 0x1b // VK_ESCAPE
+            | 0x21..=0x28 // PgUp, PgDn, End, Home, Left, Up, Right, Down
+            | 0x2c..=0x2e // PrintScreen, Insert, Delete
+            | 0x5d // VK_APPS
+            | 0x70..=0x87 // F1..F24
+            | 0xa6..=0xb7 // Browser, volume, media, launch keys
+    )
+}
+
+fn map_scan_code_to_vk(flags: isize) -> Option<u16> {
+    let scan = ((flags as usize) >> 16) & 0xff;
+    if scan == 0 {
+        return None;
+    }
+    let extended = ((flags as usize) & (1 << 24)) != 0;
+    let vsc = (scan as u32) | if extended { 0xe000 } else { 0 };
+    // SAFETY: read-only layout lookup on the current GUI thread.
+    let vk = unsafe { MapVirtualKeyExW(vsc, MAPVK_VSC_TO_VK_EX, Some(GetKeyboardLayout(0))) };
+    u16::try_from(vk)
+        .ok()
+        .filter(|&code| code != 0 && code <= 0xfe && code != VK_PROCESSKEY.0)
+}
+
+/// Resolve the real virtual key behind a Win32 key message, handling Windows 11
+/// TSF/CUAS IMEs where `wParam == VK_PROCESSKEY` and `ImmGetVirtualKey` may
+/// return `0`, `0xE5`, or a stale key from the previous message.
+fn resolve_real_vk(hwnd: HWND, raw_vk: u16, flags: isize) -> Option<u16> {
+    if raw_vk != VK_PROCESSKEY.0 {
+        return (raw_vk != 0 && raw_vk <= 0xfe).then_some(raw_vk);
+    }
+    let scan_vk = map_scan_code_to_vk(flags);
+    if let Some(vk) = scan_vk
+        && is_layout_invariant_vk(vk)
+    {
+        return Some(vk);
+    }
+    // SAFETY: read-only IMM query on this thread's surface HWND.
+    let imm_vk = unsafe { ImmGetVirtualKey(hwnd) } as u16;
+    let valid_imm = (imm_vk != 0 && imm_vk <= 0xfe && imm_vk != VK_PROCESSKEY.0).then_some(imm_vk);
+    // Reject a stale layout-invariant ImmGetVirtualKey when the hardware scan
+    // code belongs to a different printable/layout key (for example Backspace
+    // cached in IMC.vKey right before a letter key).
+    match (scan_vk, valid_imm) {
+        (Some(_scan), Some(imm)) if !is_layout_invariant_vk(imm) => Some(imm),
+        (Some(scan), _) => Some(scan),
+        (None, Some(imm)) => Some(imm),
+        (None, None) => None,
+    }
+}
+
+fn modifier_state() -> (bool, bool, bool) {
+    // SAFETY: read-only synchronous modifier queries on the current GUI thread.
+    unsafe {
+        let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+        let alt = GetKeyState(i32::from(VK_MENU.0)) < 0;
+        let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+        (ctrl, alt, shift)
+    }
+}
+
+/// Pure routing table for keys arriving when NO local composition is active.
+fn classify_key_outside_composition(
+    raw_vk: u16,
+    resolved_vk: Option<u16>,
+    sys_key: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> NonComposingRoute {
+    let Some(vk) = resolved_vk else {
+        return NonComposingRoute::LocalIme;
+    };
+    if is_ime_protocol_vk(vk) {
+        return NonComposingRoute::LocalIme;
+    }
+    let wrapped = raw_vk == VK_PROCESSKEY.0;
+    if is_modifier_or_lock_vk(vk) {
+        return if wrapped {
+            NonComposingRoute::TranslateAndRemote(vk)
+        } else {
+            NonComposingRoute::DirectRemote(vk)
+        };
+    }
+    if !wrapped {
+        return NonComposingRoute::DirectRemote(vk);
+    }
+    if is_strictly_non_ime_vk(vk) {
+        return NonComposingRoute::DirectRemote(vk);
+    }
+    // Alt-only shortcuts (`Alt+<key>` without Ctrl, preserving international
+    // AltGr = Ctrl+Alt) never start a local IME composition.
+    let alt_only = (sys_key || alt) && !ctrl;
+    if alt_only {
+        return NonComposingRoute::DirectRemote(vk);
+    }
+    // Ctrl-only shortcuts (`Ctrl+A`, `Ctrl+C/V/X/Z`, `Ctrl+0..9`, etc.) never
+    // start composition, except standard CJK IME toggles `Ctrl+Space` and
+    // `Ctrl+.` (CN/EN punctuation toggle), which stay on the probe path.
+    let ctrl_only = ctrl && !alt;
+    if ctrl_only {
+        return if matches!(vk, 0x20 | 0xbe) {
+            NonComposingRoute::ProbeIme {
+                vk,
+                mode_toggle_chord: true,
+            }
+        } else {
+            NonComposingRoute::DirectRemote(vk)
+        };
+    }
+    let mode_toggle_chord = shift && vk == 0x20;
+    NonComposingRoute::ProbeIme {
+        vk,
+        mode_toggle_chord,
+    }
+}
+
+/// Authoritative composition state driven strictly by our IMM message lifecycle.
+/// Never falls back to `ImmGetCompositionStringW(GCS_COMPSTR) > 0`, which TSF/CUAS
+/// IMEs (such as WeType and Microsoft Pinyin) frequently leave non-empty after
+/// committing or ending a composition.
+fn has_live_composition() -> bool {
     read_local(|s| s.composing && !s.preedit_empty)
-        || InputContext::get(hwnd).is_some_and(|input| {
-            // SAFETY: queries the length of this surface's local preedit.
-            unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
-        })
 }
 
-fn has_queued_ime_output(hwnd: HWND) -> bool {
+fn has_queued_ime_output(hwnd: HWND, mode_toggle_chord: bool) -> bool {
     let mut queued = MSG::default();
     // SAFETY: read-only queue inspection for this GUI thread's surface HWND.
     unsafe {
@@ -460,15 +639,15 @@ fn has_queued_ime_output(hwnd: HWND) -> bool {
             &mut queued,
             Some(hwnd),
             WM_IME_STARTCOMPOSITION,
-            WM_IME_COMPOSITION,
+            WM_IME_STARTCOMPOSITION,
             PM_NOREMOVE,
         )
         .as_bool()
             || PeekMessageW(
                 &mut queued,
                 Some(hwnd),
-                WM_IME_NOTIFY,
-                WM_IME_NOTIFY,
+                WM_IME_COMPOSITION,
+                WM_IME_COMPOSITION,
                 PM_NOREMOVE,
             )
             .as_bool()
@@ -499,6 +678,26 @@ fn has_queued_ime_output(hwnd: HWND) -> bool {
         {
             return true;
         }
+        if PeekMessageW(
+            &mut queued,
+            Some(hwnd),
+            WM_IME_NOTIFY,
+            WM_IME_NOTIFY,
+            PM_NOREMOVE,
+        )
+        .as_bool()
+        {
+            let kind = queued.wParam.0 as u32;
+            if matches!(kind, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE)
+                || (mode_toggle_chord
+                    && matches!(
+                        kind,
+                        IMN_SETOPENSTATUS | IMN_SETCONVERSIONMODE | IMN_SETSENTENCEMODE
+                    ))
+            {
+                return true;
+            }
+        }
         if PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() {
             let unit = queued.wParam.0;
             if unit >= 0x20 && unit != 0x7f {
@@ -509,11 +708,12 @@ fn has_queued_ime_output(hwnd: HWND) -> bool {
     false
 }
 
-fn drain_declined_char(hwnd: HWND, sys_key: bool) {
+fn drain_declined_messages(hwnd: HWND, real_vk: u16, flags: isize, sys_key: bool) {
     let mut queued = MSG::default();
-    // SAFETY: removes only non-printable control WM_CHAR messages (or WM_SYSCHAR
-    // for declined Alt+<key> shortcuts) posted by TranslateMessage for a declined
-    // VK_PROCESSKEY on this surface HWND.
+    let expected_scan = (flags as u32 >> 16) & 0x1ff;
+    // SAFETY: removes only non-printable control WM_CHAR messages, WM_SYSCHAR
+    // for declined Alt chords, or a duplicate replacement WM_KEYDOWN posted by
+    // CUAS for the exact same declined key on this surface HWND.
     unsafe {
         while PeekMessageW(&mut queued, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE).as_bool() {
             let unit = queued.wParam.0;
@@ -528,43 +728,121 @@ fn drain_declined_char(hwnd: HWND, sys_key: bool) {
             {
             }
         }
+        let down_msg = if sys_key { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        if PeekMessageW(&mut queued, Some(hwnd), down_msg, down_msg, PM_NOREMOVE).as_bool() {
+            let queued_scan = (queued.lParam.0 as u32 >> 16) & 0x1ff;
+            if queued.wParam.0 == usize::from(real_vk)
+                && (expected_scan == 0 || queued_scan == expected_scan)
+            {
+                let _ = PeekMessageW(&mut queued, Some(hwnd), down_msg, down_msg, PM_REMOVE);
+            }
+        }
     }
 }
 
-fn key_owner(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> KeyOwner {
-    let tag = key_tag(vk, flags);
+fn key_owner_with_modifiers(
+    hwnd: HWND,
+    msg: u32,
+    vk: usize,
+    flags: isize,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> (KeyOwner, Option<(u16, bool)>) {
+    let raw_vk = vk as u16;
+    let resolved_vk = resolve_real_vk(hwnd, raw_vk, flags);
+    let tag = key_tag(resolved_vk.unwrap_or(raw_vk), flags);
     let physical = viewer::surface_context()
         .ime
         .suspended_context
         .get()
         .is_some();
-    let local = !physical
-        && (matches!(vk,0x15..=0x1a|0x1c..=0x1f|0xe5|0xe7|0xf0..=0xf5)
-            || has_live_composition(hwnd));
-    let fallback = if local {
-        KeyOwner::Local
+
+    if physical {
+        let fallback = KeyOwner::Remote(resolved_vk.unwrap_or(raw_vk));
+        let owner = write_local(|state| {
+            if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+                return state.held.remove(&tag).unwrap_or(fallback);
+            }
+            if flags as usize & (1 << 30) != 0
+                && let Some(existing) = state.held.get(&tag)
+            {
+                return *existing;
+            }
+            state.echo.clear();
+            state.char_echo.clear();
+            state.local_key = false;
+            state.held.insert(tag, fallback);
+            fallback
+        });
+        return (owner, None);
+    }
+
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+        let fallback = if has_live_composition() {
+            KeyOwner::Local
+        } else {
+            match classify_key_outside_composition(
+                raw_vk,
+                resolved_vk,
+                msg == WM_SYSKEYUP,
+                ctrl,
+                alt,
+                shift,
+            ) {
+                NonComposingRoute::LocalIme => KeyOwner::Local,
+                NonComposingRoute::DirectRemote(real_vk) => KeyOwner::Remote(real_vk),
+                NonComposingRoute::TranslateAndRemote(real_vk) => KeyOwner::Both(real_vk),
+                NonComposingRoute::ProbeIme { .. } => KeyOwner::Local,
+            }
+        };
+        let owner = write_local(|state| state.held.remove(&tag).unwrap_or(fallback));
+        return (owner, None);
+    }
+
+    if flags as usize & (1 << 30) != 0
+        && let Some(existing) = read_local(|state| state.held.get(&tag).copied())
+    {
+        return (existing, None);
+    }
+
+    let (owner, probe) = if has_live_composition() {
+        (KeyOwner::Local, None)
     } else {
-        KeyOwner::Remote
+        match classify_key_outside_composition(
+            raw_vk,
+            resolved_vk,
+            msg == WM_SYSKEYDOWN,
+            ctrl,
+            alt,
+            shift,
+        ) {
+            NonComposingRoute::LocalIme => (KeyOwner::Local, None),
+            NonComposingRoute::DirectRemote(real_vk) => (KeyOwner::Remote(real_vk), None),
+            NonComposingRoute::TranslateAndRemote(real_vk) => (KeyOwner::Both(real_vk), None),
+            NonComposingRoute::ProbeIme {
+                vk,
+                mode_toggle_chord,
+            } => (KeyOwner::Local, Some((vk, mode_toggle_chord))),
+        }
     };
+
     write_local(|state| {
-        if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
-            return state.held.remove(&tag).unwrap_or(fallback);
-        }
-        if flags as usize & (1 << 30) != 0
-            && let Some(existing) = state.held.get(&tag)
-        {
-            return *existing;
-        }
         state.echo.clear();
         state.char_echo.clear();
-        state.local_key = local;
-        state.held.insert(tag, fallback);
-        fallback
-    })
+        state.local_key = owner.is_local_only();
+        state.held.insert(tag, owner);
+    });
+    (owner, probe)
+}
+
+fn key_owner(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> (KeyOwner, Option<(u16, bool)>) {
+    let (ctrl, alt, shift) = modifier_state();
+    key_owner_with_modifiers(hwnd, msg, vk, flags, ctrl, alt, shift)
 }
 
 fn key_route(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> bool {
-    key_owner(hwnd, msg, vk, flags).is_local()
+    key_owner(hwnd, msg, vk, flags).0.is_local_only()
 }
 
 /// Preserve the routing decision across TranslateMessage's synchronous callbacks.
@@ -576,14 +854,21 @@ pub(crate) fn dispatch(message: &MSG) {
         .get()
         .is_some()
     {
+        let mut dispatched = *message;
+        if is_key(dispatched.message)
+            && dispatched.wParam.0 == usize::from(VK_PROCESSKEY.0)
+            && let Some(real_vk) =
+                resolve_real_vk(dispatched.hwnd, VK_PROCESSKEY.0, dispatched.lParam.0)
+        {
+            dispatched.wParam = WPARAM(usize::from(real_vk));
+        }
         // SAFETY: the caller removed this surface's own message. Remote keys
         // must not be translated into a second, local character stream.
-        unsafe { DispatchMessageW(message) };
+        unsafe { DispatchMessageW(&dispatched) };
         return;
     }
     let key = is_key(message.message);
-    let was_composing = key && has_live_composition(message.hwnd);
-    let owner = if key {
+    let (mut owner, probe) = if key {
         key_owner(
             message.hwnd,
             message.message,
@@ -591,51 +876,41 @@ pub(crate) fn dispatch(message: &MSG) {
             message.lParam.0,
         )
     } else {
-        KeyOwner::Remote
+        (KeyOwner::Remote(0), None)
     };
-    let mut local = key && owner.is_local();
-    let mut dispatched = *message;
-    if let KeyOwner::RemotePassthrough(real_vk) = owner
-        && dispatched.wParam.0 == usize::from(VK_PROCESSKEY.0)
-    {
-        dispatched.wParam = WPARAM(usize::from(real_vk));
-    }
     let sys_key = message.message == WM_SYSKEYDOWN;
-    let probe_vk = if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-        && local
-        && !was_composing
-        && message.wParam.0 == usize::from(VK_PROCESSKEY.0)
-    {
-        // SAFETY: read-only IMM query for the original VK behind VK_PROCESSKEY
-        // before TranslateMessage processes it.
-        let vk = unsafe { ImmGetVirtualKey(message.hwnd) } as u16;
-        can_probe_declined_processkey(vk).then_some(vk)
-    } else {
-        None
-    };
-    let activity_before = probe_vk.map(|_| read_local(|s| s.ime_activity));
+    let seq_before = probe.map(|_| read_local(|s| (s.ime_output_seq, s.ime_mode_seq)));
     // SAFETY: the caller removed this unmodified message from its own GUI queue.
     unsafe {
-        if !key || local {
+        if !key || owner.needs_translate() {
             let _ = TranslateMessage(message);
         }
-        if let (Some(real_vk), Some(before)) = (probe_vk, activity_before)
-            && read_local(|s| s.ime_activity == before)
-            && !has_live_composition(message.hwnd)
-            && !has_queued_ime_output(message.hwnd)
+        if let (Some((real_vk, mode_toggle_chord)), Some((out_before, mode_before))) =
+            (probe, seq_before)
         {
-            // Windows 11 CUAS/Microsoft Pinyin intercepts shortcuts (such as Ctrl+A,
-            // Ctrl+C/V/Z, Alt+<key>, F1..F24) and editing/navigation keys as
-            // VK_PROCESSKEY outside composition and declines to consume them.
-            // Forward the resolved virtual key to the remote app instead of
-            // swallowing both VK_PROCESSKEY and its control WM_CHAR.
-            drain_declined_char(message.hwnd, sys_key);
-            let tag = key_tag(message.wParam.0, message.lParam.0);
-            write_local(|state| {
-                state.local_key = false;
-                state.held.insert(tag, KeyOwner::RemotePassthrough(real_vk));
-            });
-            local = false;
+            let consumed = read_local(|s| {
+                s.ime_output_seq != out_before
+                    || (mode_toggle_chord && s.ime_mode_seq != mode_before)
+            }) || has_live_composition()
+                || has_queued_ime_output(message.hwnd, mode_toggle_chord);
+            if !consumed {
+                // Local IME declined this VK_PROCESSKEY outside composition:
+                // clean up any non-printable control char or duplicate CUAS
+                // keydown and forward the resolved VK remotely.
+                drain_declined_messages(message.hwnd, real_vk, message.lParam.0, sys_key);
+                let tag = key_tag(real_vk, message.lParam.0);
+                owner = KeyOwner::Remote(real_vk);
+                write_local(|state| {
+                    state.local_key = false;
+                    state.held.insert(tag, owner);
+                });
+            }
+        }
+        let local_only = key && owner.is_local_only();
+        let mut dispatched = *message;
+        if let Some(real_vk) = owner.remote_vk()
+            && dispatched.wParam.0 == usize::from(VK_PROCESSKEY.0)
+        {
             dispatched.wParam = WPARAM(usize::from(real_vk));
         }
         let previous = viewer::surface_context()
@@ -645,7 +920,7 @@ pub(crate) fn dispatch(message: &MSG) {
                 dispatched.message,
                 dispatched.wParam.0,
                 dispatched.lParam.0,
-                local,
+                local_only,
             )));
         DispatchMessageW(&dispatched);
         viewer::surface_context().ime.dispatch.set(previous);
@@ -747,7 +1022,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             })
         }
         WM_IME_STARTCOMPOSITION => {
-            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
+            write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));
             // SAFETY: GetFocus reads only the current GUI thread's focused HWND.
             let Some(editor) = editor.filter(|_| unsafe { GetFocus() } == hwnd) else {
                 viewer::enqueue(Event::ImeUnavailable);
@@ -767,7 +1042,6 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             editor.native_composition.then_some(LRESULT(0))
         }
         WM_IME_COMPOSITION => {
-            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
             let Some(editor) = editor.filter(|_| read_local(|s| s.composing)) else {
                 return done;
             };
@@ -788,6 +1062,9 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                     invalid();
                     return done;
                 };
+                if !text.is_empty() {
+                    write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));
+                }
                 write_local(|s| {
                     s.echo = text.iter().copied().collect();
                     s.char_echo = s.echo.clone();
@@ -807,6 +1084,9 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                 };
                 let empty_preedit = edit.text.is_empty();
                 write_local(|s| {
+                    if !empty_preedit {
+                        s.ime_output_seq = s.ime_output_seq.wrapping_add(1);
+                    }
                     s.cursor = edit.cursor;
                     s.preedit_empty = empty_preedit;
                 });
@@ -836,7 +1116,6 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         }
         WM_IME_ENDCOMPOSITION => {
             let active = write_local(|s| {
-                s.ime_activity = s.ime_activity.wrapping_add(1);
                 s.preedit_empty = false;
                 std::mem::take(&mut s.composing)
             });
@@ -845,9 +1124,13 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             }
             None
         }
+        WM_DEADCHAR | WM_SYSDEADCHAR => {
+            write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));
+            done
+        }
         WM_IME_CHAR | WM_CHAR => {
             if msg == WM_IME_CHAR || (w.0 >= 0x20 && w.0 != 0x7f) {
-                write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
+                write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));
             }
             // SAFETY: only the focused mapped surface accepts local character messages.
             if let Some(editor) = editor.filter(|_| unsafe { GetFocus() } == hwnd)
@@ -861,7 +1144,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         WM_IME_NOTIFY
             if w.0 == IMN_OPENCANDIDATE as usize || w.0 == IMN_CHANGECANDIDATE as usize =>
         {
-            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
+            write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));
             let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
             set_position(hwnd, caret, l.0 as u32, caret.is_some());
             None
@@ -871,7 +1154,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                 || w.0 == IMN_SETCONVERSIONMODE as usize
                 || w.0 == IMN_SETSENTENCEMODE as usize =>
         {
-            write_local(|s| s.ime_activity = s.ime_activity.wrapping_add(1));
+            write_local(|s| s.ime_mode_seq = s.ime_mode_seq.wrapping_add(1));
             None
         }
         WM_IME_REQUEST => {

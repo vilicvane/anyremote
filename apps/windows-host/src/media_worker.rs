@@ -64,6 +64,18 @@ impl WorkerStream {
             Self::Monitor(s) => s.request_keyframe(),
         }
     }
+    fn refresh_frame(&mut self) {
+        match self {
+            Self::Window(s) => s.refresh_frame(),
+            Self::Monitor(s) => s.refresh_frame(),
+        }
+    }
+    fn set_bitrate_scale(&mut self, scale_pct: u8) {
+        match self {
+            Self::Window(s) => s.set_bitrate_scale(scale_pct),
+            Self::Monitor(s) => s.set_bitrate_scale(scale_pct),
+        }
+    }
     fn diagnostic_summary(&self) -> String {
         match self {
             Self::Window(s) => s.diagnostic_summary(),
@@ -224,6 +236,7 @@ struct Worker {
     output: Output,
     software: bool,
     diagnostics: bool,
+    rate_scale_pct: u8,
     thread: u32,
 }
 impl Worker {
@@ -325,7 +338,7 @@ impl Worker {
                         app_id,
                         window_id: target.id().value(),
                     };
-                    configured.stream = Some(WorkerStream::Window(MediaStream::new(
+                    let mut stream = MediaStream::new(
                         identity,
                         configured.spec.revision,
                         target,
@@ -338,7 +351,9 @@ impl Worker {
                             preserve_alpha,
                             focused,
                         },
-                    )?));
+                    )?;
+                    stream.set_bitrate_scale(self.rate_scale_pct);
+                    configured.stream = Some(WorkerStream::Window(stream));
                 }
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
                     if drag_visual.is_some() && self.drag_visual.is_none() {
@@ -373,14 +388,16 @@ impl Worker {
                         return Err(anyremote_windows_control::Error::StateChanged.into());
                     }
                     let target = matched.pop().expect("one monitor matched");
-                    configured.stream = Some(WorkerStream::Monitor(MonitorMedia::new(
+                    let mut stream = MonitorMedia::new(
                         &configured.spec.identity,
                         configured.spec.revision,
                         &spec,
                         target,
                         device,
                         (self.thread, WAKE),
-                    )?));
+                    )?;
+                    stream.set_bitrate_scale(self.rate_scale_pct);
+                    configured.stream = Some(WorkerStream::Monitor(stream));
                 }
             }
         }
@@ -522,6 +539,23 @@ impl Worker {
                     stream.request_keyframe();
                 }
             }
+            Command::RefreshFrame { attachment } => {
+                if let Some(configured) = &mut self.configured
+                    && configured.spec.identity.id == attachment
+                    && let Some(stream) = &mut configured.stream
+                {
+                    stream.refresh_frame();
+                }
+            }
+            Command::SetBitrateScale { scale_pct } => {
+                self.rate_scale_pct =
+                    scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+                if let Some(configured) = &mut self.configured
+                    && let Some(stream) = &mut configured.stream
+                {
+                    stream.set_bitrate_scale(self.rate_scale_pct);
+                }
+            }
             Command::Shutdown { operation } => {
                 self.shutdown()?;
                 self.output.event(Event::Applied { operation })?;
@@ -607,6 +641,7 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
         output: output.clone(),
         software,
         diagnostics,
+        rate_scale_pct: 100,
         thread,
     };
     // Pre-warm D3D11 and the supervised H.264 encoder while idle so the user's

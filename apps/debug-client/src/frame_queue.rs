@@ -3,10 +3,10 @@
 use anyremote_session::media::VideoFrame;
 use std::collections::{BTreeMap, VecDeque};
 
-const CAPACITY: usize = 8;
+const CAPACITY: usize = 12;
 /// Maximum out-of-order delta frames buffered while waiting for an earlier
 /// pipelined QUIC unidirectional video stream before declaring real frame loss.
-const MAX_REORDER_LAG: usize = 2;
+const MAX_REORDER_LAG: usize = 3;
 
 /// Routes media only to locally authorized, live attachments. Control and media
 /// can race at open; a newly bound decoder explicitly requests its first IDR.
@@ -332,15 +332,15 @@ mod tests {
         let mut queue = FrameQueue::new();
         queue.push(frame(1, true));
         assert!(queue.pop().unwrap().reset_decoder);
-        for seq in 2..=10 {
+        for seq in 2..=14 {
             queue.push(frame(seq, false));
         }
         assert!(queue.pop().is_none());
-        assert_eq!(queue.notice(), Some((9, true, 2)));
-        queue.push(frame(11, true));
-        queue.push(frame(12, false));
+        assert_eq!(queue.notice(), Some((13, true, 2)));
+        queue.push(frame(15, true));
+        queue.push(frame(16, false));
         let recovered = queue.pop().unwrap();
-        assert_eq!(recovered.frame.header.sequence, 11);
+        assert_eq!(recovered.frame.header.sequence, 15);
         assert!(recovered.reset_decoder);
         assert!(!queue.pop().unwrap().reset_decoder);
     }
@@ -351,12 +351,12 @@ mod tests {
         queue.push(frame(1, false));
         assert_eq!(queue.notice(), Some((1, true, 1)));
         queue.push(frame(2, true));
-        for sequence in 3..=10 {
+        for sequence in 3..=14 {
             queue.push(frame(sequence, false));
         }
-        assert_eq!(queue.notice(), Some((10, true, 2)));
-        queue.push(frame(11, false));
-        assert_eq!(queue.notice(), Some((11, true, 2)));
+        assert_eq!(queue.notice(), Some((14, true, 2)));
+        queue.push(frame(15, false));
+        assert_eq!(queue.notice(), Some((15, true, 2)));
     }
 
     #[test]
@@ -378,7 +378,7 @@ mod tests {
         };
         assert!(routes.push(for_view(1, 1, true)));
         assert!(routes.push(for_view(2, 1, true)));
-        for seq in 2..=9 {
+        for seq in 2..=13 {
             routes.push(for_view(1, seq, false));
         }
         assert!(first.lock().unwrap().pop().is_none());
@@ -418,12 +418,13 @@ mod tests {
         assert_eq!((f3.frame.header.sequence, f3.reset_decoder), (3, false));
         assert!(queue.notice().is_none());
 
-        // Genuine loss of frame 4: once frame 7 exceeds MAX_REORDER_LAG, recover cleanly.
+        // Genuine loss of frame 4: once frame 8 exceeds MAX_REORDER_LAG (3), recover cleanly.
         queue.push(frame(5, false));
         queue.push(frame(6, false));
-        assert!(queue.notice().is_none());
         queue.push(frame(7, false));
-        assert_eq!(queue.notice(), Some((3, true, 2)));
+        assert!(queue.notice().is_none());
+        queue.push(frame(8, false));
+        assert_eq!(queue.notice(), Some((4, true, 2)));
         assert!(queue.waiting_keyframe());
     }
 

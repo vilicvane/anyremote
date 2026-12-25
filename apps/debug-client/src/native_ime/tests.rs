@@ -218,80 +218,355 @@ fn query_char_position_answers_composition_start_and_cursor_without_feed_rtt() {
 }
 
 #[test]
-fn empty_preedit_and_declined_processkey_do_not_swallow_backspace() {
+fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly() {
     let back_scan = 0x000e_0001isize;
+    let enter_scan = 0x001c_0001isize;
+    let num_enter_scan = 0x011c_0001isize;
+    let del_scan = 0x0153_0001isize;
+    let shift_scan = 0x002a_0001isize;
+    let a_scan = 0x001e_0001isize;
+    let space_scan = 0x0039_0001isize;
+    let period_scan = 0x0034_0001isize;
+    let pkey = usize::from(VK_PROCESSKEY.0);
+
+    // 1. Active composition owns Backspace and Enter locally (editing/committing preedit).
     write_local(|s| {
         *s = Local::default();
         s.composing = true;
         s.preedit_empty = false;
     });
-    // While preedit has active text, Backspace belongs to the local IME.
     assert_eq!(
-        key_owner(HWND::default(), WM_KEYDOWN, 0x08, back_scan),
-        KeyOwner::Local
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            back_scan,
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Local, None)
     );
     assert_eq!(
-        key_owner(HWND::default(), WM_KEYUP, 0x08, back_scan),
-        KeyOwner::Local
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            0x08,
+            back_scan,
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Local, None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            enter_scan,
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Local, None)
+    );
+    // Even if Enter commits and ends composition, its matching WM_KEYUP stays Local.
+    write_local(|s| s.composing = false);
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            0x0d,
+            enter_scan,
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Local, None)
     );
 
-    // Once preedit becomes empty (even before WM_IME_ENDCOMPOSITION arrives),
-    // Backspace routes remotely instead of being swallowed.
-    write_local(|s| s.preedit_empty = true);
-    assert_eq!(
-        key_owner(HWND::default(), WM_KEYDOWN, 0x08, back_scan),
-        KeyOwner::Remote
-    );
-    assert_eq!(
-        key_owner(HWND::default(), WM_KEYUP, 0x08, back_scan),
-        KeyOwner::Remote
-    );
-
-    // Declined VK_PROCESSKEY probing covers editing/navigation keys, letters/digits
-    // (for shortcuts like Ctrl+A/C/V/Z and Alt+<key>), function keys, and punctuation,
-    // while excluding standalone modifier/lock keys and IME protocol keys.
-    for vk in [
-        0x08u16, 0x09, 0x0d, 0x1b, 0x20, 0x25, 0x26, 0x27, 0x28, 0x2e, 0x30, 0x41, 0x43, 0x56,
-        0x5a, 0x74, 0xba, 0xbe,
-    ] {
-        assert!(can_probe_declined_processkey(vk), "vk=0x{vk:02x}");
-    }
-    for vk in [
-        0x00u16, 0x10, 0x11, 0x12, 0x14, 0x15, 0x19, 0x5b, 0x5c, 0x90, 0x91, 0xa0, 0xa2, 0xa4,
-        0xe5, 0xe7, 0xf0,
-    ] {
-        assert!(!can_probe_declined_processkey(vk), "vk=0x{vk:02x}");
-    }
-
-    // RemotePassthrough sticks across key repeats and release for the same physical scan code
-    // (both Backspace and shortcut keys such as Ctrl+A).
-    for (scan_code, lparam, real_vk) in [
-        (0x0eu32, back_scan, 0x08u16),
-        (0x1eu32, 0x001e_0001isize, 0x41u16),
-    ] {
+    // 2. Outside composition (or after preedit becomes empty before WM_IME_ENDCOMPOSITION),
+    // Backspace, Enter, Numpad Enter, and Delete wrapped as VK_PROCESSKEY resolve strictly
+    // from their hardware scan codes and route directly to remote without TranslateMessage.
+    for &(composing, preedit_empty) in &[(false, false), (true, true)] {
         write_local(|s| {
-            s.held
-                .insert(scan_code, KeyOwner::RemotePassthrough(real_vk));
+            *s = Local::default();
+            s.composing = composing;
+            s.preedit_empty = preedit_empty;
         });
+        for &(flags, expected_vk) in &[
+            (back_scan, 0x08u16),
+            (enter_scan, 0x0du16),
+            (num_enter_scan, 0x0du16),
+            (del_scan, 0x2eu16),
+        ] {
+            assert_eq!(
+                key_owner_with_modifiers(
+                    HWND::default(),
+                    WM_KEYDOWN,
+                    pkey,
+                    flags,
+                    false,
+                    false,
+                    false
+                ),
+                (KeyOwner::Remote(expected_vk), None),
+                "down flags={flags:#x} composing={composing} preedit_empty={preedit_empty}"
+            );
+            assert_eq!(
+                key_owner_with_modifiers(
+                    HWND::default(),
+                    WM_KEYDOWN,
+                    pkey,
+                    flags | (1 << 30),
+                    false,
+                    false,
+                    false
+                ),
+                (KeyOwner::Remote(expected_vk), None),
+                "repeat flags={flags:#x}"
+            );
+            assert_eq!(
+                key_owner_with_modifiers(
+                    HWND::default(),
+                    WM_KEYUP,
+                    pkey,
+                    flags,
+                    false,
+                    false,
+                    false
+                ),
+                (KeyOwner::Remote(expected_vk), None),
+                "up flags={flags:#x}"
+            );
+        }
+    }
+
+    // 3. Modifiers wrapped as VK_PROCESSKEY (e.g. Shift for CN/EN tap toggle) translate
+    // locally AND forward remotely so Shift+Enter / Shift+Arrows / Ctrl+A work.
+    write_local(|s| *s = Local::default());
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            shift_scan,
+            false,
+            false,
+            true
+        ),
+        (KeyOwner::Both(0xa0), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            enter_scan,
+            false,
+            false,
+            true
+        ),
+        (KeyOwner::Remote(0x0d), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            pkey,
+            enter_scan,
+            false,
+            false,
+            true
+        ),
+        (KeyOwner::Remote(0x0d), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            pkey,
+            shift_scan,
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Both(0xa0), None)
+    );
+
+    // 4. Ctrl-only shortcuts (Ctrl+A) and Alt-only shortcuts bypass local IME directly,
+    // while AltGr (Ctrl+Alt), plain letters, and IME toggles (Ctrl+Space, Ctrl+., Shift+Space)
+    // probe the local IME cleanly.
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            a_scan,
+            true,
+            false,
+            false
+        ),
+        (KeyOwner::Remote(0x41), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(HWND::default(), WM_KEYUP, pkey, a_scan, true, false, false),
+        (KeyOwner::Remote(0x41), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_SYSKEYDOWN,
+            pkey,
+            a_scan,
+            false,
+            true,
+            false
+        ),
+        (KeyOwner::Remote(0x41), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_SYSKEYUP,
+            pkey,
+            a_scan,
+            false,
+            true,
+            false
+        ),
+        (KeyOwner::Remote(0x41), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(HWND::default(), WM_KEYDOWN, pkey, a_scan, true, true, false),
+        (KeyOwner::Local, Some((0x41, false)))
+    );
+    assert_eq!(
+        key_owner_with_modifiers(HWND::default(), WM_KEYUP, 0x41, a_scan, true, true, false),
+        (KeyOwner::Local, None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            space_scan,
+            true,
+            false,
+            false
+        ),
+        (KeyOwner::Local, Some((0x20, true)))
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            0x20,
+            space_scan,
+            true,
+            false,
+            false
+        ),
+        (KeyOwner::Local, None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            period_scan,
+            true,
+            false,
+            false
+        ),
+        (KeyOwner::Local, Some((0xbe, true)))
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            0xbe,
+            period_scan,
+            true,
+            false,
+            false
+        ),
+        (KeyOwner::Local, None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            space_scan,
+            false,
+            false,
+            true
+        ),
+        (KeyOwner::Local, Some((0x20, true)))
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYUP,
+            0x20,
+            space_scan,
+            false,
+            false,
+            true
+        ),
+        (KeyOwner::Local, None)
+    );
+
+    // 5. Real-VK DOWN followed by VK_PROCESSKEY repeat/UP never leaks 0xE5.
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            0x41,
+            a_scan,
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Remote(0x41), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(
+            HWND::default(),
+            WM_KEYDOWN,
+            pkey,
+            a_scan | (1 << 30),
+            false,
+            false,
+            false
+        ),
+        (KeyOwner::Remote(0x41), None)
+    );
+    assert_eq!(
+        key_owner_with_modifiers(HWND::default(), WM_KEYUP, pkey, a_scan, false, false, false),
+        (KeyOwner::Remote(0x41), None)
+    );
+
+    // 6. Pure classification checks for IME protocol keys vs non-IME keys.
+    for vk in [0x15u16, 0x19, 0x1c, 0x1f, 0xe5, 0xe7, 0xf0] {
         assert_eq!(
-            key_owner(
-                HWND::default(),
-                WM_KEYDOWN,
-                usize::from(VK_PROCESSKEY.0),
-                lparam | (1 << 30),
-            ),
-            KeyOwner::RemotePassthrough(real_vk)
-        );
-        assert_eq!(
-            key_owner(
-                HWND::default(),
-                WM_KEYUP,
-                usize::from(VK_PROCESSKEY.0),
-                lparam,
-            ),
-            KeyOwner::RemotePassthrough(real_vk)
+            classify_key_outside_composition(VK_PROCESSKEY.0, Some(vk), false, false, false, false),
+            NonComposingRoute::LocalIme,
+            "vk=0x{vk:02x}"
         );
     }
+    for vk in [
+        0x08u16, 0x09, 0x0d, 0x1b, 0x21, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x70, 0x74, 0x7b,
+    ] {
+        assert_eq!(
+            classify_key_outside_composition(VK_PROCESSKEY.0, Some(vk), false, false, false, false),
+            NonComposingRoute::DirectRemote(vk),
+            "vk=0x{vk:02x}"
+        );
+    }
+
     write_local(|s| *s = Local::default());
 }
 
@@ -381,28 +656,33 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
         [c.rcArea.left, c.rcArea.top, c.rcArea.right, c.rcArea.bottom],
         [5, 4, 6, 15]
     );
-    let flags = 0x1c0001;
-    assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
-    assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // VK changed after selection.
-    assert!(!key_route(hwnd, WM_KEYDOWN, 0x1b, flags)); // Escape outside composition.
+    let enter_flags = 0x1c0001;
+    let letter_flags = 0x1e0001;
+    // Outside composition, Enter wrapped as VK_PROCESSKEY bypasses the local IME.
+    assert!(!key_route(hwnd, WM_KEYDOWN, 0xe5, enter_flags));
+    assert!(!key_route(hwnd, WM_KEYUP, 0x0d, enter_flags));
+    // Printable letters wrapped as VK_PROCESSKEY enter the local IME probe.
+    assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, letter_flags));
+    assert!(key_route(hwnd, WM_KEYUP, 0x41, letter_flags)); // VK changed after IME.
+    assert!(!key_route(hwnd, WM_KEYDOWN, 0x1b, 0x010001)); // Escape outside composition.
     write_local(|s| s.composing = true);
-    assert!(!key_route(hwnd, WM_KEYUP, 0x1b, flags)); // Remote Escape still receives UP.
-    assert!(key_route(hwnd, WM_KEYDOWN, 0x0d, flags));
+    assert!(!key_route(hwnd, WM_KEYUP, 0x1b, 0x010001)); // Remote Escape still receives UP.
+    assert!(key_route(hwnd, WM_KEYDOWN, 0x0d, enter_flags));
     write_local(|s| s.composing = false);
-    assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags)); // Candidate Enter stays local.
+    assert!(key_route(hwnd, WM_KEYUP, 0x0d, enter_flags)); // Candidate Enter stays local.
     let original = input.1;
     drop(input);
     // The physical key's UP keeps its original owner across either transition.
-    assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
+    assert!(key_route(hwnd, WM_KEYDOWN, 0xe5, letter_flags));
     sync(hwnd, None, None, None);
     assert!(InputContext::get(hwnd).is_none());
-    assert!(key_route(hwnd, WM_KEYUP, 0x0d, flags));
+    assert!(key_route(hwnd, WM_KEYUP, 0x41, letter_flags));
     let q_scan = 0x100001;
     assert!(!key_route(hwnd, WM_KEYDOWN, b'Q' as usize, q_scan));
     assert!(!key_route(hwnd, WM_KEYUP, b'Q' as usize, q_scan));
-    assert!(!key_route(hwnd, WM_KEYDOWN, 0xe5, flags));
+    assert!(!key_route(hwnd, WM_KEYDOWN, 0xe5, enter_flags));
     sync(hwnd, None, None, None);
     physical_only(hwnd, false);
-    assert!(!key_route(hwnd, WM_KEYUP, 0xe5, flags));
+    assert!(!key_route(hwnd, WM_KEYUP, 0xe5, enter_flags));
     assert_eq!(InputContext::get(hwnd).unwrap().1, original);
 }

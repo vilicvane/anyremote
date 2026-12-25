@@ -345,6 +345,12 @@ impl WindowStream {
         }
     }
 
+    pub fn refresh_frame(&mut self) {
+        if let Err(error) = self.media.borrow_mut().refresh_frame(self.identity.id) {
+            crate::diagnostic!("media frame refresh: {error:#}");
+        }
+    }
+
     pub fn last_mapping_id(&self) -> u64 {
         self.next_mapping - 1
     }
@@ -369,12 +375,12 @@ impl WindowStream {
         Ok(self.next_mapping)
     }
 
-    /// Retires old pointer mappings and requests a fresh keyframe without
-    /// reopening WGC when geometry, monitor, and DPI did not change.
+    /// Retires old pointer mappings and requests a fresh delta frame without
+    /// reopening WGC or forcing an IDR when geometry, monitor, and DPI did not change.
     pub fn frame_barrier(&mut self) -> Result<u64> {
         self.mappings.clear();
         self.refresh()?;
-        self.request_keyframe();
+        self.refresh_frame();
         Ok(self.next_mapping)
     }
 
@@ -596,7 +602,19 @@ impl WindowStream {
         mapping_id: u64,
         point: [i32; 2],
     ) -> Result<(WindowSnapshot, ClientPoint)> {
-        self.mapped_point(mapping_id, point)
+        self.mapped_point(mapping_id, point, false)
+    }
+
+    /// Resolves a wheel target pixel against the presented mapping, tolerating
+    /// non-geometric `input_revision` updates (such as title/tooltip/scrollbar
+    /// WinEvents during scrolling) while strictly verifying live geometry,
+    /// visibility, layout, and interactive surface occlusion.
+    pub fn wheel_pointer(
+        &self,
+        mapping_id: u64,
+        point: [i32; 2],
+    ) -> Result<(WindowSnapshot, ClientPoint)> {
+        self.mapped_point(mapping_id, point, true)
     }
 
     fn owned_receives_pointer(
@@ -769,6 +787,7 @@ impl WindowStream {
         &self,
         mapping_id: u64,
         point: [i32; 2],
+        allow_input_revision_drift: bool,
     ) -> Result<(WindowSnapshot, ClientPoint)> {
         let mapping = self
             .mappings
@@ -797,6 +816,13 @@ impl WindowStream {
             snapshot.enabled && snapshot.client.contains(screen[0], screen[1]),
             "topmost surface is disabled or pointer is in its nonclient area"
         );
+        let member_current = |old: &WindowSnapshot, live: &WindowSnapshot| {
+            if allow_input_revision_drift {
+                same_landing(old, live)
+            } else {
+                MappingState::member(old, live) == MappingState::Current
+            }
+        };
         match self.mapping_state(&mapping.snapshots)? {
             MappingState::Current => {}
             _ if snapshot.id == self.root.id() => {
@@ -806,7 +832,7 @@ impl WindowStream {
                 // unchanged, unobstructed root pixel.
                 let live = self.root.snapshot()?;
                 ensure!(
-                    MappingState::member(snapshot, &live) == MappingState::Current,
+                    member_current(snapshot, &live),
                     "window family changed since the presented mapping"
                 );
                 for member in self.visible() {
@@ -843,7 +869,7 @@ impl WindowStream {
                 };
                 let live = visible[position].target.snapshot()?;
                 ensure!(
-                    MappingState::member(snapshot, &live) == MappingState::Current,
+                    member_current(snapshot, &live),
                     "window family changed since the presented mapping"
                 );
                 for member in &visible[..position] {

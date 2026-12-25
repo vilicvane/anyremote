@@ -417,11 +417,13 @@ async fn client(
         Ok::<(), anyhow::Error>(())
     };
     let video_telemetry = Arc::clone(&telemetry);
+    let video_conn = connection.clone();
     let video_writer = async {
         // Pipeline video frame transmission across QUIC uni streams (bounded by
         // MediaSender's semaphore and per-attachment delivery credit) so capture
         // and encoding overlap with transport RTT instead of stop-and-wait lockstep.
         let mut in_flight: JoinSet<(u64, Result<()>)> = JoinSet::new();
+        let mut rate = AdaptiveRateController::new(Instant::now());
         let mut closed = false;
         loop {
             tokio::select! {
@@ -429,6 +431,21 @@ async fn client(
                 Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
                     let (attachment, result) = done.context("video ack task panicked")?;
                     video_telemetry.on_video_finish(result.is_ok());
+                    let stats = video_conn.stats();
+                    if let Some(scale_pct) = rate.sample(
+                        Instant::now(),
+                        stats.path.rtt.as_millis() as u64,
+                        stats.path.sent_packets,
+                        stats.path.lost_packets,
+                        stats.path.congestion_events,
+                    ) {
+                        let _ = bridge
+                            .send(Message::BitrateScale {
+                                connection: id,
+                                scale_pct,
+                            })
+                            .await;
+                    }
                     bridge
                         .send(Message::MediaSent {
                             connection: id,
@@ -718,5 +735,131 @@ async fn send_audio(
                 });
             }
         }
+    }
+}
+
+/// Lightweight AIMD bitrate scaler driven by QUIC path telemetry (`rtt`, packet
+/// loss ratio, and congestion events). Keeps scrolling responsive over Wi-Fi /
+/// Tailscale instead of driving `cwnd` into bufferbloat collapse.
+struct AdaptiveRateController {
+    scale_pct: u8,
+    last_sample: Instant,
+    last_change: Instant,
+    prev_sent: u64,
+    prev_lost: u64,
+    prev_cong: u64,
+    initialized: bool,
+}
+
+impl AdaptiveRateController {
+    const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+    const INCREASE_COOLDOWN: Duration = Duration::from_millis(500);
+    const HIGH_RTT_MS: u64 = 90;
+    const CLEAN_RTT_MS: u64 = 45;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            scale_pct: 100,
+            last_sample: now,
+            last_change: now,
+            prev_sent: 0,
+            prev_lost: 0,
+            prev_cong: 0,
+            initialized: false,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        now: Instant,
+        rtt_ms: u64,
+        sent_packets: u64,
+        lost_packets: u64,
+        congestion_events: u64,
+    ) -> Option<u8> {
+        if !self.initialized {
+            self.initialized = true;
+            self.last_sample = now;
+            self.last_change = now;
+            self.prev_sent = sent_packets;
+            self.prev_lost = lost_packets;
+            self.prev_cong = congestion_events;
+            return None;
+        }
+        if now.saturating_duration_since(self.last_sample) < Self::SAMPLE_INTERVAL {
+            return None;
+        }
+        let delta_sent = sent_packets.saturating_sub(self.prev_sent);
+        let delta_lost = lost_packets.saturating_sub(self.prev_lost);
+        let delta_cong = congestion_events.saturating_sub(self.prev_cong);
+        self.last_sample = now;
+        self.prev_sent = sent_packets;
+        self.prev_lost = lost_packets;
+        self.prev_cong = congestion_events;
+
+        let high_loss = delta_sent >= 20 && delta_lost.saturating_mul(100) >= delta_sent * 2;
+        let congested = delta_cong > 0 || high_loss || rtt_ms >= Self::HIGH_RTT_MS;
+        let next = if congested {
+            ((u32::from(self.scale_pct) * 3) / 4)
+                .max(u32::from(crate::encoder_worker::MIN_RATE_SCALE_PCT)) as u8
+        } else if delta_lost == 0
+            && rtt_ms <= Self::CLEAN_RTT_MS
+            && now.saturating_duration_since(self.last_change) >= Self::INCREASE_COOLDOWN
+        {
+            self.scale_pct.saturating_add(10).min(100)
+        } else {
+            self.scale_pct
+        };
+        if next != self.scale_pct {
+            self.scale_pct = next;
+            self.last_change = now;
+            Some(next)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_rate_controller_backs_off_on_congestion_and_recovers_cleanly() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        assert_eq!(rate.sample(t0, 15, 100, 0, 0), None);
+
+        // Congestion event triggers immediate multiplicative decrease (100 -> 75 -> 56 -> 42 -> 35).
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(250), 30, 300, 5, 1),
+            Some(75)
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(500), 120, 500, 5, 1),
+            Some(56)
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(750), 30, 700, 15, 1),
+            Some(42)
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_000), 30, 900, 25, 2),
+            Some(crate::encoder_worker::MIN_RATE_SCALE_PCT)
+        );
+
+        // Clean path holds briefly during cooldown, then steps up +10% every 500 ms.
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_250), 15, 1_100, 25, 2),
+            None
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_500), 15, 1_300, 25, 2),
+            Some(45)
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(2_000), 15, 1_500, 25, 2),
+            Some(55)
+        );
     }
 }

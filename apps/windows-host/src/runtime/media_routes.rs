@@ -25,6 +25,7 @@ pub(super) struct Routes {
     cursor: usize,
     software: bool,
     diagnostics: bool,
+    rate_scale_pct: u8,
     thread_id: u32,
 }
 
@@ -56,7 +57,20 @@ impl Routes {
             cursor: 0,
             software,
             diagnostics,
+            rate_scale_pct: 100,
             thread_id,
+        }
+    }
+
+    pub(super) fn set_bitrate_scale(&mut self, scale_pct: u8) {
+        let clamped = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        self.rate_scale_pct = clamped;
+        for slot in &self.slots {
+            if !slot.failed
+                && let Err(error) = slot.worker.borrow_mut().set_bitrate_scale(clamped)
+            {
+                crate::diagnostic!("media bitrate scale: {error:#}");
+            }
         }
     }
 
@@ -78,6 +92,9 @@ impl Routes {
             self.thread_id,
             WAKE,
         )?));
+        if self.rate_scale_pct != 100 {
+            let _ = worker.borrow_mut().set_bitrate_scale(self.rate_scale_pct);
+        }
         self.slots.push(Slot {
             worker: worker.clone(),
             attachment: None,

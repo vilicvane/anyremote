@@ -1779,21 +1779,39 @@ impl InputController {
         horizontal: bool,
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
-        let result = (|| {
-            let current = self.pointer_geometry(geometry)?;
-            let motion = self.absolute_mouse(&current, point)?;
-            inject_mouse(MOUSEINPUT {
-                mouseData: i32::from(delta) as u32,
-                dwFlags: motion.dwFlags
-                    | if horizontal {
-                        MOUSEEVENTF_HWHEEL
-                    } else {
-                        MOUSEEVENTF_WHEEL
-                    },
-                ..motion
-            })
+        let idle = self.buttons.is_empty();
+        let motion = (|| {
+            let current = if idle {
+                self.wheel_geometry(geometry)?
+            } else {
+                self.pointer_geometry(geometry)?
+            };
+            self.absolute_mouse(&current, point)
         })();
-        result.map_err(|error| self.fail(error))
+        let motion = match motion {
+            Ok(motion) => motion,
+            Err(error) if idle => {
+                // Pre-injection validation failed with no buttons held and zero
+                // native input submitted; preserve keyboard ownership so normal
+                // scrolling cannot trigger full input-epoch revocation.
+                return Err(ControlError {
+                    cause: ControlFailure::Native(error),
+                    cleanup: None,
+                });
+            }
+            Err(error) => return Err(self.fail(error)),
+        };
+        inject_mouse(MOUSEINPUT {
+            mouseData: i32::from(delta) as u32,
+            dwFlags: motion.dwFlags
+                | if horizontal {
+                    MOUSEEVENTF_HWHEEL
+                } else {
+                    MOUSEEVENTF_WHEEL
+                },
+            ..motion
+        })
+        .map_err(|error| self.fail(error))
     }
 
     /// Invalidates synchronization and attempts accepted key/button UPs.
@@ -1970,6 +1988,35 @@ impl InputController {
             .backend()
             .eligible_target(&current, &self.keyboard.state().pressed)?;
         check_geometry(geometry, &current)?;
+        Ok(current)
+    }
+
+    /// Validates live geometric/layout/foreground identity for idle wheel input
+    /// without rejecting on non-geometric WinEvents (such as window title,
+    /// scrollbar, or tooltip state updates) that advance `input_revision`.
+    fn wheel_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
+        self.keyboard
+            .backend()
+            .ensure_target(&self.keyboard.state().pressed)?;
+        for button in Button::ALL {
+            if !self.buttons.contains(button)
+                // SAFETY: Fixed physical button VK; cleanup never enters this guard.
+                && unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0
+            {
+                return Err(Error::ForeignInput(button.virtual_key()));
+            }
+        }
+        let current = self.keyboard.backend().find(geometry.id)?.snapshot()?;
+        self.keyboard
+            .backend()
+            .eligible_target(&current, &self.keyboard.state().pressed)?;
+        if geometry.id != current.id
+            || geometry.position_revision != current.position_revision
+            || !geometry.layout_matches(&current)
+            || geometry.client != current.client
+        {
+            return Err(Error::StaleGeometry);
+        }
         Ok(current)
     }
 
@@ -2626,7 +2673,8 @@ impl NativeKeyboard {
             let same_thread_hidden_owner = unsafe {
                 GetWindowThreadProcessId(foreground, None) == snapshot.thread_id
                     && !IsWindowVisible(foreground).as_bool()
-            } && (info.hwndActive == foreground || info.hwndCapture == foreground);
+            } && (info.hwndActive == foreground
+                || info.hwndCapture == foreground);
             if is_menu_owner || is_popup_owner || same_thread_hidden_owner {
                 return Some((target.clone(), foreground));
             }

@@ -153,8 +153,12 @@ struct Client {
     ime_unavailable: bool,
     pending_hover: Option<(u64, u64, [i32; 2])>,
     hover_in_flight: Option<u64>,
+    pending_hover_wheel: Option<pointer::PendingHoverWheel>,
+    hover_wheel_in_flight: Option<u64>,
     pending_focused_move: Option<[i32; 2]>,
     focused_move_in_flight: Option<u64>,
+    pending_focused_wheel: Option<pointer::PendingWheel>,
+    focused_wheel_in_flight: Option<u64>,
     transient_popup_focused: bool,
     last_media_error_log: Option<Instant>,
     suppressed_media_errors: u64,
@@ -1943,8 +1947,12 @@ impl Client {
                 self.views.reset_remote_cursor();
                 self.pending_hover = None;
                 self.hover_in_flight = None;
+                self.pending_hover_wheel = None;
+                self.hover_wheel_in_flight = None;
                 self.pending_focused_move = None;
                 self.focused_move_in_flight = None;
+                self.pending_focused_wheel = None;
+                self.focused_wheel_in_flight = None;
                 self.transient_popup_focused = false;
                 self.caption_menu = None;
                 self.reject_deferred_api_view(reason.clone());
@@ -1997,9 +2005,21 @@ impl Client {
                 }
                 if event
                     .request_id()
+                    .is_some_and(|id| self.hover_wheel_in_flight == Some(id.get()))
+                {
+                    self.hover_wheel_in_flight = None;
+                }
+                if event
+                    .request_id()
                     .is_some_and(|id| self.focused_move_in_flight == Some(id.get()))
                 {
                     self.focused_move_in_flight = None;
+                }
+                if event
+                    .request_id()
+                    .is_some_and(|id| self.focused_wheel_in_flight == Some(id.get()))
+                {
+                    self.focused_wheel_in_flight = None;
                 }
                 if embedded {
                     self.restore_reply(&event);
@@ -2528,8 +2548,12 @@ fn run_viewer(
         ime_unavailable: false,
         pending_hover: None,
         hover_in_flight: None,
+        pending_hover_wheel: None,
+        hover_wheel_in_flight: None,
         pending_focused_move: None,
         focused_move_in_flight: None,
+        pending_focused_wheel: None,
+        focused_wheel_in_flight: None,
         transient_popup_focused: false,
         last_media_error_log: None,
         suppressed_media_errors: 0,
@@ -2700,7 +2724,9 @@ impl ViewerPump {
         client.expire_caption_menu()?;
         client.flush_pointer()?;
         client.flush_focused_move()?;
+        client.flush_focused_wheel()?;
         client.flush_hover()?;
+        client.flush_hover_wheel()?;
         // Poll may have armed keyboard input on a static frame. Deliver keys
         // waiting on that transition even when no more native events arrive.
         if client

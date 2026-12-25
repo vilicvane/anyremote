@@ -242,3 +242,11 @@
     1. **服务升级重启后首次建连无 10 秒受限超时与 DPI 震荡**：升级重启 `AnyRemoteServer` 后从客户端按需唤醒 `ExclusiveVirtual`，服务端从 `protected\last-display.json` 直接以目标分辨率和 DPI（如 `2880×1920 @ 200%`）建立回环 RDP；即使发生短断连重连，独占虚拟屏不退回 `1920×1080 @ 100%`，`host.stderr.log` 无 `main_observe` / `msg_control` 多秒阻塞与客户端首连 `request_timeout` 受限提示。
     2. **多窗口（含静态窗口）快速出帧不卡死与无变化视口秒切**：在映射播放视频的浏览器后继续映射并切换静态应用（微信、Windows Terminal 等），新映射窗口迅速完成首帧出图；对已处于目标分辨率/DPI 的窗口切换焦点触发空操作 `SetWindowViewport` 时保留既有 WGC 会话直接补发 IDR，不再出现 `wgc=0` / `viewport observation timed out at Frame` 卡死。
     3. **退出独占会话零 10 秒 `dxgkrnl` 看门狗卡顿**：客户端断开或本机接管结束独占会话时，回环 RDP 立即冲刷待确认的 `RDPGFX_FRAME_ACKNOWLEDGE_PDU` 再关闭，Windows `LocalSessionManager` 断开耗时在 1 秒级完成且系统 Application 日志不再产生 `LKD_0x193_DxgkrnlLiveDump:81E` 实时核转储。
+42. **输入法激活态退格/回车/组合键全场景可用与高分屏流畅滚动**：
+    1. **本地中文输入法激活态全键盘可用（含 WeType 微信输入法与微软拼音）**：在映射微信、Windows Terminal、VS Code/Antigravity、浏览器等窗口且本机中文输入法处于激活状态（含刚提交中文词语后的瞬间及英文模式）时：
+       - 非组合态按下或长按 `Backspace`、`Enter`、小键盘 `Enter`、`Tab`、`Esc`、`Delete`、方向键、`Home`/`End`、`PgUp`/`PgDn`、`F1..F24` 均即时生效不吞键、不卡键；
+       - `Shift+Enter`（微信/对话框换行）、`Shift+方向键`（选区）、`Ctrl+A/C/V/X/Z/F/S`、`Alt+<key>` 全部稳定生效；
+       - 中文拼音组合态内 `Backspace` 删拼音、`Enter` 上屏字母、`Space`/`1..9` 选词、`Esc` 取消、以及单击 `Shift` 切中英与 `Ctrl+.` 切中英文标点均正常无冲突。
+    2. **高分屏持续双指/滚轮滚动流畅抗拥塞**：在 Surface（`2880×1920`）映射浏览器、编辑器、微信并持续快速双指滚动（同时经过触发悬停提示卡的链接/标签区域）：
+       - 画面跟手平滑、不触发输入租约反复释放或文本租约反复重连；
+       - 宿主机 `host.stderr.log` 不再出现几十上百次 `media_worker_keyframe` / `keyframe_req` IDR 风暴，QUIC 拥塞与丢包大幅下降且无 `cwnd` 塌缩至个位包数的卡顿。

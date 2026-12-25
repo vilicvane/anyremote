@@ -266,6 +266,7 @@ pub(crate) struct MediaStream {
     allow_translation: bool,
     preserve_alpha: bool,
     focused: bool,
+    rate_scale_pct: u8,
     device: Arc<Device>,
     compositor: Compositor,
     drag_visual: Option<drag_visual::DragVisual>,
@@ -317,6 +318,7 @@ impl MediaStream {
             allow_translation: options.allow_translation,
             preserve_alpha: options.preserve_alpha,
             focused: options.focused,
+            rate_scale_pct: 100,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
             encoded_frames: 0,
@@ -446,6 +448,14 @@ impl MediaStream {
     pub fn request_keyframe(&mut self) {
         self.delivery.request_keyframe();
     }
+
+    pub fn refresh_frame(&mut self) {
+        self.delivery.dirty(true);
+    }
+
+    pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
+        self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+    }
     pub fn diagnostic_summary(&self) -> String {
         let bound = self
             .order
@@ -569,6 +579,7 @@ impl MediaStream {
             },
             self.preserve_alpha,
             self.focused,
+            self.rate_scale_pct,
         )
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {

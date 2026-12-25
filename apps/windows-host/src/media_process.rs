@@ -43,7 +43,7 @@ use windows::{
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
-const COMMAND_CAPACITY: usize = 8;
+const COMMAND_CAPACITY: usize = 16;
 const NOTICE_CAPACITY: usize = 32;
 const FRAME_CAPACITY: usize = 4;
 const MAX_LOG_LINE: usize = 64 * 1024;
@@ -169,6 +169,8 @@ struct WritePending {
     serial: u64,
     deadline: Instant,
     keyframe: Option<u64>,
+    refresh: Option<u64>,
+    rate_scale: bool,
 }
 
 struct Operation {
@@ -273,6 +275,7 @@ pub(crate) struct MediaProcess {
     desired: Option<Option<SceneSpec>>,
     next_operation: u64,
     next_write: u64,
+    last_bitrate_scale: u8,
     timeout: Duration,
     first_frame_encoded: bool,
     ready: bool,
@@ -378,6 +381,7 @@ impl MediaProcess {
             desired: None,
             next_operation: 1,
             next_write: 1,
+            last_bitrate_scale: 100,
             timeout,
             first_frame_encoded: false,
             ready: false,
@@ -507,6 +511,39 @@ impl MediaProcess {
         )
     }
 
+    pub(crate) fn refresh_frame(&mut self, attachment: u64) -> Result<()> {
+        self.poll()?;
+        self.ensure_running()?;
+        if self
+            .writes
+            .iter()
+            .any(|write| write.refresh == Some(attachment) || write.keyframe == Some(attachment))
+        {
+            return Ok(());
+        }
+        self.enqueue(
+            Command::RefreshFrame { attachment },
+            Instant::now() + self.timeout,
+        )
+    }
+
+    pub(crate) fn set_bitrate_scale(&mut self, scale_pct: u8) -> Result<()> {
+        let clamped = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        if self.last_bitrate_scale == clamped {
+            return Ok(());
+        }
+        self.poll()?;
+        self.ensure_running()?;
+        if self.writes.iter().any(|write| write.rate_scale) {
+            return Ok(());
+        }
+        self.last_bitrate_scale = clamped;
+        self.enqueue(
+            Command::SetBitrateScale { scale_pct: clamped },
+            Instant::now() + self.timeout,
+        )
+    }
+
     pub(crate) fn take(&mut self) -> Result<Option<Output>> {
         self.poll()?;
         let output = self.output.pop_front();
@@ -589,6 +626,11 @@ impl MediaProcess {
             Command::Keyframe { attachment } => Some(*attachment),
             _ => None,
         };
+        let refresh = match &command {
+            Command::RefreshFrame { attachment } => Some(*attachment),
+            _ => None,
+        };
+        let rate_scale = matches!(&command, Command::SetBitrateScale { .. });
         let result = self
             .commands
             .as_ref()
@@ -600,6 +642,8 @@ impl MediaProcess {
                     serial,
                     deadline,
                     keyframe,
+                    refresh,
+                    rate_scale,
                 });
                 Ok(())
             }

@@ -306,12 +306,8 @@ impl Runtime {
         // ownership below must never be replayed after an observation error.
         let input = if self.view_count() == 0 {
             let mut input = InputController::new(target.clone())?;
-            input.set_targets(
-                &members
-                    .iter()
-                    .map(|member| member.target.clone())
-                    .collect::<Vec<_>>(),
-            )?;
+            let targets = super::interactive_input_targets(target.id(), &members);
+            input.set_targets(&targets)?;
             Some(input)
         } else {
             None
@@ -463,14 +459,11 @@ impl Runtime {
                 .expect("view checked")
                 .target
                 .clone();
-            let members = self.catalog.family(target.id().value())?;
+            let root_id = target.id();
+            let members = self.catalog.family(root_id.value())?;
             let mut input = InputController::new(target)?;
-            input.set_targets(
-                &members
-                    .iter()
-                    .map(|member| member.target.clone())
-                    .collect::<Vec<_>>(),
-            )?;
+            let targets = super::interactive_input_targets(root_id, &members);
+            input.set_targets(&targets)?;
             Ok(input)
         })();
         let input = match prepared {

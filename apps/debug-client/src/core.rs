@@ -879,7 +879,7 @@ impl ClientCore {
             {
                 PendingInput::Reset
             }
-            InputCommand::PointerMove { .. }
+            InputCommand::PointerMove { .. } | InputCommand::Wheel { .. }
                 if matches!(binding, InputBinding::None)
                     && self.input.synchronized()
                     && !self.input.has_pressed_buttons() =>
@@ -1012,7 +1012,6 @@ impl ClientCore {
         self.presented_desktop = Some(header.mapping.clone());
         self.input.queue_view_reset(reset, header, id, now);
         self.flush_keys(now)?;
-        self.control(0, Command::RequestKeyframe { attachment }, now)?;
         Ok(())
     }
 
@@ -1085,7 +1084,6 @@ impl ClientCore {
             ResumeIntent::Focus(focus) => self.input.queue_focus_retry(reset, focus, header),
         }
         self.flush_keys(now)?;
-        self.control(0, Command::RequestKeyframe { attachment }, now)?;
         self.log(
             json!({"event":"input_resume","attachment":attachment,"epoch":self.input.epoch(),"resume_after_mapping":resume_mapping,"presented_mapping":header.mapping_id}),
         );
@@ -1272,18 +1270,6 @@ impl ClientCore {
             }
         };
         self.resume_after_cleanup = None;
-        if self.ensure_request_slot().is_ok()
-            && let Err(error) = self.control(0, Command::RequestKeyframe { attachment }, now)
-        {
-            // BeginClick is already on the ordered input queue. A keyframe is
-            // only a latency hint and must not make the caller believe that
-            // the native DOWN was not submitted.
-            self.log(json!({
-                "event": "keyframe_request_failed",
-                "attachment": attachment,
-                "message": error.to_string(),
-            }));
-        }
         Ok(press)
     }
 
@@ -2144,13 +2130,6 @@ impl ClientCore {
                 )? {
                     self.update_window(window);
                     self.flush_keys(now)?;
-                    self.control(
-                        0,
-                        Command::RequestKeyframe {
-                            attachment: *attachment,
-                        },
-                        now,
-                    )?;
                 }
             }
             ServerEvent::InputResult {
@@ -2205,7 +2184,6 @@ impl ClientCore {
                                 intent: ResumeIntent::Focus(focus),
                             });
                             let attachment = self.attached()?;
-                            self.control(0, Command::RequestKeyframe { attachment }, now)?;
                             self.log(json!({"event":"focus_recovery","attachment":attachment,
                                 "after_mapping":self.observed_mapping,"epoch":self.input.epoch()}));
                         } else if cleanup.is_none() && pending.input_kind != PendingInput::Release {

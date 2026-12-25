@@ -125,6 +125,10 @@ pub(crate) enum Message {
         attachment: u64,
         delivered: bool,
     },
+    BitrateScale {
+        connection: u64,
+        scale_pct: u8,
+    },
     Stop,
 }
 
@@ -1027,6 +1031,14 @@ impl Runtime {
                     active.sent(delivered);
                 }
             }
+            Message::BitrateScale {
+                connection,
+                scale_pct,
+            } => {
+                if self.clients.contains_key(&connection) {
+                    self.media_routes.set_bitrate_scale(scale_pct);
+                }
+            }
             Message::Stop | Message::Listening => {}
         }
         self.reconcile_exchange();
@@ -1617,7 +1629,7 @@ impl Runtime {
         };
         let resume_after_mapping =
             matches!(cleanup, CleanupResult::Complete).then(|| active.view.last_mapping_id());
-        active.view.request_keyframe();
+        active.view.refresh_frame();
         self.input_event(
             connection,
             ServerEvent::InputState {
@@ -1715,6 +1727,9 @@ impl Runtime {
         let had_client = self.clients.remove(&connection).map(|client| {
             let _ = client.cancellation.cancel();
         });
+        if self.clients.is_empty() {
+            self.media_routes.set_bitrate_scale(100);
+        }
         let had_active = self
             .active
             .as_ref()
@@ -1911,7 +1926,21 @@ impl Runtime {
                         matches!(request.command, InputCommand::PointerMove { .. })
                             && self.catalog_fault.is_none()
                             && self.thread_drag_active();
-                    if !active_thread_drag {
+                    // Idle wheel input validates live Win32 target geometry,
+                    // foreground, and unobstructed WindowFromPoint directly
+                    // before SendInput; skip the synchronous full-desktop
+                    // catalog sweep per scroll tick so high-frequency scrolling
+                    // never stalls on WinEvent churn.
+                    let direct_idle_wheel = matches!(request.command, InputCommand::Wheel { .. })
+                        && self.catalog_fault.is_none()
+                        && self.observation_recovery.is_none()
+                        && self.observed_desktop_revision == self.desktop_catalog_revision()
+                        && !self.active.as_ref().is_some_and(|active| {
+                            anyremote_input::Button::ALL
+                                .into_iter()
+                                .any(|button| active.view.owns_button(button))
+                        });
+                    if !active_thread_drag && !direct_idle_wheel {
                         self.set_stage(
                             stall_watchdog::Stage::MessageInputObserve,
                             request.attachment,
@@ -1994,8 +2023,9 @@ impl Runtime {
                     && let Some(active) = self.active.as_mut()
                     && let ViewResources::Window(view) = &mut active.view
                 {
-                    let members = self.catalog.family(view.target.id().value())?;
-                    let targets = members.into_iter().map(|m| m.target).collect::<Vec<_>>();
+                    let root_id = view.target.id();
+                    let members = self.catalog.family(root_id.value())?;
+                    let targets = interactive_input_targets(root_id, &members);
                     view.input.set_targets(&targets)?;
                 }
                 self.state.claim_control(connection, request.attachment)?;
@@ -2036,6 +2066,11 @@ impl Runtime {
                     let events = events.iter().cloned().map(Into::into).collect::<Vec<_>>();
                     let active = self.active.as_mut().expect("attachment checked");
                     active.view.keyboard(*sequence, &events)?;
+                    if resetting {
+                        // Advance the presented mapping_id via a lightweight
+                        // delta frame on static windows without forcing an IDR.
+                        active.view.refresh_frame();
+                    }
                     Ok(Some(*sequence))
                 }
                 InputCommand::BeginClick {
@@ -2052,6 +2087,7 @@ impl Runtime {
                     let candidate = self.gesture_candidate(connection, request)?;
                     let active = self.active.as_mut().expect("attachment checked");
                     active.begin_click(*sequence, *epoch, *mapping_id, *point, (*button).into())?;
+                    active.view.refresh_frame();
                     if let ViewResources::Window(view) = &mut active.view {
                         view.drag_visual_press =
                             (*button == anyremote_session::Button::Left).then_some(drag_press);
@@ -2435,7 +2471,11 @@ impl Runtime {
                             view.stream.capture_ready(),
                             "waiting for the resized window's first frame"
                         );
-                        let (snapshot, client_point) = view.stream.pointer(mapping_id, point)?;
+                        let (snapshot, client_point) = if wheel.is_some() {
+                            view.stream.wheel_pointer(mapping_id, point)?
+                        } else {
+                            view.stream.pointer(mapping_id, point)?
+                        };
                         let target = self
                             .catalog
                             .members
@@ -2495,7 +2535,11 @@ impl Runtime {
                     parked.stream.capture_ready(),
                     "waiting for the parked window's first frame"
                 );
-                let (snapshot, client_point) = parked.stream.pointer(mapping_id, point)?;
+                let (snapshot, client_point) = if wheel.is_some() {
+                    parked.stream.wheel_pointer(mapping_id, point)?
+                } else {
+                    parked.stream.pointer(mapping_id, point)?
+                };
                 let target = self
                     .catalog
                     .members
@@ -2709,7 +2753,7 @@ impl Runtime {
             if self.observation_recovery.is_some()
                 && let Some(active) = &mut self.active
             {
-                active.view.request_keyframe();
+                active.view.refresh_frame();
             }
             self.observation_recovery = None;
             self.catalog_fault = None;
@@ -3046,7 +3090,8 @@ impl Runtime {
         // the newly authorized family. No new input can claim a Releasing lease.
         let mut pending = None;
         if !matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
-            let targets = members.iter().map(|m| m.target.clone()).collect::<Vec<_>>();
+            let root_id = active.view.window_mut()?.target.id();
+            let targets = interactive_input_targets(root_id, &members);
             if let Err(error) = set_targets(&mut active.view.window_mut()?.input, &targets) {
                 if error.cleanup.is_some()
                     && matches!(
@@ -3135,6 +3180,11 @@ impl Runtime {
                     root_translation: None,
                     window: window.clone(),
                 });
+                if let Some(active) = &mut self.active
+                    && active.identity.id == pending.attachment
+                {
+                    active.view.refresh_frame();
+                }
                 self.control_event(
                     pending.connection,
                     ServerEvent::Activation {
@@ -3402,6 +3452,25 @@ fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
         let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, esc, LPARAM(0x0001_0001));
         let _ = PostMessageW(Some(hwnd), WM_KEYUP, esc, LPARAM(0xC001_0001));
     }
+}
+
+/// Excludes click-through non-activating owned popups (such as tab hover cards
+/// and tooltips) from `InputController`'s input-authorization scope while
+/// keeping them in visual capture (`window.stream.observe`). Such popups cannot
+/// own keyboard focus or pointer capture; omitting them prevents transient
+/// tooltip creation/destruction during scrolling from triggering `release_all`
+/// and full input-epoch revocation.
+fn interactive_input_targets(
+    root_id: anyremote_windows_control::WindowId,
+    members: &[crate::family::Member],
+) -> Vec<TrackedWindow> {
+    members
+        .iter()
+        .filter(|member| {
+            member.target.id() == root_id || !(member.no_activate && member.click_through)
+        })
+        .map(|member| member.target.clone())
+        .collect()
 }
 
 fn control_error_attachment(command: &Command) -> Option<u64> {

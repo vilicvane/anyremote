@@ -218,6 +218,13 @@ impl ViewResources {
         }
     }
 
+    pub fn refresh_frame(&mut self) {
+        match self {
+            Self::Window(view) => view.stream.refresh_frame(),
+            Self::Desktop(view) => view.stream.refresh_frame(),
+        }
+    }
+
     pub fn last_mapping_id(&self) -> u64 {
         match self {
             Self::Window(view) => view.stream.last_mapping_id(),
@@ -398,7 +405,7 @@ impl ActiveAttachment {
     ) -> Result<()> {
         match &mut self.view {
             ViewResources::Window(view) => {
-                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                let (snapshot, point) = view.stream.wheel_pointer(mapping, point)?;
                 view.input
                     .wheel(epoch, &snapshot, point, delta, horizontal)?;
             }

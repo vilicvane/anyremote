@@ -5,10 +5,11 @@ use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
 
-/// Pipeline up to two encoded frames in flight for an active/focused attachment
-/// so capture/encode overlaps with one Wi-Fi/Tailscale RTT without building a
-/// multi-frame queue. Parked background attachments stay at one frame in flight.
-pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 2;
+/// Pipeline up to three encoded frames in flight for an active/focused
+/// attachment so 60 fps scrolling stays smooth across 30–50 ms Wi-Fi/Tailscale
+/// RTTs without building a deep buffer. Parked background attachments stay at
+/// one frame in flight.
+pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 3;
 pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
 struct Delivery {
@@ -164,6 +165,7 @@ impl<S> MediaDelivery<S> {
         picture: Picture<S>,
         preserve_alpha: bool,
         focused: bool,
+        rate_scale_pct: u8,
     ) -> Result<()> {
         if worker.submit(Job {
             attachment: self.attachment,
@@ -172,6 +174,7 @@ impl<S> MediaDelivery<S> {
             keyframe: self.state.force_keyframe,
             preserve_alpha,
             focused,
+            rate_scale_pct,
             cancellation: self.cancellation.clone(),
         })? {
             self.pending = Some(picture);
@@ -269,16 +272,21 @@ mod tests {
         delivery.submitted();
         delivery.encoded(true, false);
         assert_eq!(delivery.sending, 1);
-        // Pipelining allows a second delta frame while the first is on the wire, then blocks.
+        // Pipelining allows up to ACTIVE_MAX_IN_FLIGHT (3) delta frames in flight, then blocks.
         delivery.dirty = true;
         assert!(delivery.ready());
         delivery.submitted();
         delivery.encoded(true, false);
         assert_eq!(delivery.sending, 2);
         delivery.dirty = true;
+        assert!(delivery.ready());
+        delivery.submitted();
+        delivery.encoded(true, false);
+        assert_eq!(delivery.sending, 3);
+        delivery.dirty = true;
         assert!(!delivery.ready());
         delivery.sent(false);
-        assert_eq!(delivery.sending, 1);
+        assert_eq!(delivery.sending, 2);
         assert!(delivery.ready() && delivery.force_keyframe);
     }
 
@@ -309,7 +317,11 @@ mod tests {
         delivery.dirty = true;
         assert!(!delivery.ready(), "background view caps in-flight at 1");
         delivery.set_max_in_flight(ACTIVE_MAX_IN_FLIGHT);
-        assert!(delivery.ready(), "promoting to active restores 2 in-flight");
+        assert!(delivery.ready(), "promoting to active restores 3 in-flight");
+        delivery.submitted();
+        delivery.encoded(true, false);
+        delivery.dirty = true;
+        assert!(delivery.ready());
         delivery.submitted();
         delivery.encoded(true, false);
         delivery.dirty = true;
@@ -331,7 +343,7 @@ mod tests {
         assert!(delivery.complete_revision(4, 4));
         delivery.encoded(true, false);
         delivery.request_keyframe();
-        // Second pipeline slot can still submit; once both slots are busy, wait for sent().
+        // Second pipeline slot can still submit; once IDR is in flight, deltas wait for drain.
         assert!(delivery.ready());
         delivery.submitted();
         delivery.encoded(true, true);
@@ -354,8 +366,11 @@ mod tests {
         delivery.sent(false);
         assert!(delivery.encoding && !delivery.ready());
         delivery.encoded(true, false);
-        // First in-flight slot used; a second dirty keyframe can start immediately,
-        // and once two are in flight further encodes wait for transport ACKs.
+        // Active pipeline allows up to 3 frames in flight before waiting for ACKs.
+        assert!(delivery.ready() && delivery.force_keyframe);
+        delivery.submitted();
+        delivery.encoded(true, false);
+        delivery.request_keyframe();
         assert!(delivery.ready() && delivery.force_keyframe);
         delivery.submitted();
         delivery.encoded(true, false);
