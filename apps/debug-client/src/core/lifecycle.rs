@@ -12,6 +12,8 @@ pub enum DesktopAction {
         icon_id: String,
         action: anyremote_session::TrayIconAction,
     },
+    ActivateNotification(u32),
+    DismissNotification(u32),
 }
 
 impl DesktopAction {
@@ -33,6 +35,22 @@ impl DesktopAction {
                     }
                 }
             }
+            (
+                Ok(()),
+                ServerEvent::NotificationActivated {
+                    notification_id,
+                    window_id,
+                    ..
+                },
+            ) => match core.connection_id.filter(|_| core.remote_allowed()) {
+                Some(connection_id) => Effect::NotificationActivated {
+                    id,
+                    connection_id,
+                    notification_id: *notification_id,
+                    window_id: *window_id,
+                },
+                None => Effect::SelectionResult(id, Err("remote session authority changed".into())),
+            },
             (result, _) => Effect::SelectionResult(id, result),
         }
     }
@@ -52,6 +70,18 @@ impl DesktopAction {
                 Self::ActivateTrayIcon { icon_id, .. },
                 ServerEvent::TrayIconActivated { icon_id: ack, .. },
             ) => icon_id == ack,
+            (
+                Self::ActivateNotification(expected),
+                ServerEvent::NotificationActivated {
+                    notification_id, ..
+                },
+            ) => expected == notification_id,
+            (
+                Self::DismissNotification(expected),
+                ServerEvent::NotificationDismissed {
+                    notification_id, ..
+                },
+            ) => expected == notification_id,
             (_, ServerEvent::Error { error, .. }) => return Err(error.message.clone()),
             _ => false,
         };
@@ -124,6 +154,20 @@ impl ClientCore {
                 Command::ActivateTrayIcon {
                     icon_id: icon_id.clone(),
                     action: *tray_action,
+                },
+                now,
+            )?,
+            DesktopAction::ActivateNotification(notification_id) => self.control(
+                id,
+                Command::ActivateNotification {
+                    notification_id: *notification_id,
+                },
+                now,
+            )?,
+            DesktopAction::DismissNotification(notification_id) => self.control(
+                id,
+                Command::DismissNotification {
+                    notification_id: *notification_id,
                 },
                 now,
             )?,

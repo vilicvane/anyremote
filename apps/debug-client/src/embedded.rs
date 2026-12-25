@@ -111,6 +111,23 @@ pub enum EmbeddedEvent {
         window_id: u64,
         kind: anyremote_session::WindowAssetKind,
     },
+    /// New remote Windows Toast notification received while watching.
+    NotificationPosted {
+        connection_id: u64,
+        notification: anyremote_session::SystemNotification,
+    },
+    /// Previously forwarded remote Toast notification disappeared on the host.
+    NotificationRemoved {
+        connection_id: u64,
+        notification_id: u32,
+    },
+    /// Completion of `DesktopAction::ActivateNotification`, with optional activated window ID.
+    NotificationActivated {
+        id: u64,
+        connection_id: u64,
+        notification_id: u32,
+        window_id: Option<u64>,
+    },
     Reply {
         id: u64,
         result: Result<(), String>,

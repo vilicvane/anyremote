@@ -13,7 +13,9 @@
 //!   `Shell_TrayWnd`, and their original `IsPromoted` state is restored
 //!   immediately upon unwatch, authority loss, disconnect, or host shutdown.
 
-use crate::app_identity::{executable_friendly_name, sanitize_app_name};
+use crate::app_identity::{
+    executable_friendly_name, process_aumid, sanitize_app_name, taskbar_group_id,
+};
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_session::{RequestId, TrayIconAction, TrayIconInfo};
 use std::{
@@ -134,12 +136,17 @@ enum WorkerCommand {
         icon_id: String,
         action: TrayIconAction,
     },
+    ActivateInternal {
+        icon_id: String,
+        action: TrayIconAction,
+    },
     Shutdown,
 }
 
 struct Shared {
     inbox: VecDeque<WorkerCommand>,
     outbox: VecDeque<TrayOutcome>,
+    last_icons: Vec<TrayIconInfo>,
 }
 
 pub(crate) struct TrayHost {
@@ -157,6 +164,7 @@ impl TrayHost {
         let shared = Arc::new(Mutex::new(Shared {
             inbox: VecDeque::new(),
             outbox: VecDeque::new(),
+            last_icons: Vec::new(),
         }));
 
         let worker_shared = Arc::clone(&shared);
@@ -184,6 +192,7 @@ impl TrayHost {
             shared: Arc::new(Mutex::new(Shared {
                 inbox: VecDeque::new(),
                 outbox: VecDeque::new(),
+                last_icons: Vec::new(),
             })),
             wake_event: None,
             reply_event: create_auto_event()?,
@@ -243,6 +252,37 @@ impl TrayHost {
             icon_id,
             action,
         });
+    }
+
+    pub(crate) fn activate_internal(&self, icon_id: String, action: TrayIconAction) {
+        self.send(WorkerCommand::ActivateInternal { icon_id, action });
+    }
+
+    pub(crate) fn find_matching_icon(
+        &self,
+        app_group_id: Option<&str>,
+        app_name: Option<&str>,
+    ) -> Option<String> {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(group) = app_group_id
+            && let Some(icon) = guard
+                .last_icons
+                .iter()
+                .find(|i| i.app_group_id.as_deref() == Some(group))
+        {
+            return Some(icon.icon_id.clone());
+        }
+        if let Some(name) = app_name.filter(|s| !s.is_empty())
+            && let Some(icon) = guard.last_icons.iter().find(|i| {
+                i.app_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    || i.title.eq_ignore_ascii_case(name)
+            })
+        {
+            return Some(icon.icon_id.clone());
+        }
+        None
     }
 
     pub(crate) fn drain(&self) -> Vec<TrayOutcome> {
@@ -483,10 +523,13 @@ impl WorkerState {
                             pre_existing_hwnds,
                         });
                     }
-                    click_tray_rect(click_rect, false)?;
+                    click_tray_rect(click_rect, TrayIconAction::PrimaryClick)?;
+                }
+                TrayIconAction::DoubleClick => {
+                    click_tray_rect(click_rect, TrayIconAction::DoubleClick)?;
                 }
                 TrayIconAction::ContextClick => {
-                    click_tray_rect(click_rect, true)?;
+                    click_tray_rect(click_rect, TrayIconAction::ContextClick)?;
                 }
             }
             Ok(TrayActivation {
@@ -548,7 +591,11 @@ fn run_worker(
         arm_reg_notify(k.0, HANDLE(ev.as_raw_handle()));
     }
 
-    let push_outcomes = |items: Vec<TrayOutcome>| {
+    let push_outcomes = |items: Vec<TrayOutcome>, latest_icons: Option<&[TrayIconInfo]>| {
+        if let Some(icons) = latest_icons {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_icons = icons.to_vec();
+        }
         if items.is_empty() {
             return;
         }
@@ -643,6 +690,10 @@ fn run_worker(
                     });
                     need_scan = true;
                 }
+                WorkerCommand::ActivateInternal { icon_id, action } => {
+                    let _ = state.activate_icon(&icon_id, action);
+                    need_scan = true;
+                }
             }
         }
 
@@ -653,7 +704,7 @@ fn run_worker(
                 outcomes.push(TrayOutcome::Changed { icons });
             }
         }
-        push_outcomes(outcomes);
+        push_outcomes(outcomes, state.last_published.as_deref());
 
         {
             let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -686,7 +737,10 @@ fn run_worker(
                 let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
                 if state.last_published.as_ref() != Some(&icons) {
                     state.last_published = Some(icons.clone());
-                    push_outcomes(vec![TrayOutcome::Changed { icons }]);
+                    push_outcomes(
+                        vec![TrayOutcome::Changed { icons }],
+                        state.last_published.as_deref(),
+                    );
                 }
             }
         } else if wait.0 != WAIT_OBJECT_0.0 && !state.connected.is_empty() {
@@ -694,7 +748,10 @@ fn run_worker(
             let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
             if state.last_published.as_ref() != Some(&icons) {
                 state.last_published = Some(icons.clone());
-                push_outcomes(vec![TrayOutcome::Changed { icons }]);
+                push_outcomes(
+                    vec![TrayOutcome::Changed { icons }],
+                    state.last_published.as_deref(),
+                );
             }
         }
     }
@@ -964,11 +1021,27 @@ fn scan_live_icons(
             }
         }
 
+        let owner_aumid = owner_pids.iter().find_map(|&pid| {
+            // SAFETY: read-only process handle queried for packaged AUMID and immediately closed.
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                let aumid = process_aumid(handle);
+                let _ = CloseHandle(handle);
+                aumid
+            }
+        });
+        let app_group_id = taskbar_group_id(
+            None,
+            owner_aumid.as_deref(),
+            resolved_exe.as_deref().map(Path::new),
+        );
+
         let candidate = LiveIcon {
             info: TrayIconInfo {
                 icon_id: key_name,
                 title,
                 app_name,
+                app_group_id,
                 icon_png,
             },
             rect,
@@ -1246,7 +1319,8 @@ fn invoke_tray_button_via_uia(uia: &IUIAutomation, target_rect: RECT) -> bool {
     }
 }
 
-fn click_tray_rect(rect: RECT, right_button: bool) -> Result<()> {
+fn click_tray_rect(rect: RECT, action: TrayIconAction) -> Result<()> {
+    let right_button = matches!(action, TrayIconAction::ContextClick);
     let _dpi = crate::native::PhysicalPixels::new().ok();
     let cx = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
@@ -1279,7 +1353,7 @@ fn click_tray_rect(rect: RECT, right_button: bool) -> Result<()> {
     };
     let (ax, ay) = normalize_virtual_desktop_point(cx, cy, vx, vy, vw, vh);
 
-    // SAFETY: activate Shell_TrayWnd so any context menu receives foreground permission.
+    // SAFETY: activate Shell_TrayWnd so any context menu or activated window receives foreground permission.
     unsafe {
         let _ = SetForegroundWindow(tray_hwnd);
     }
@@ -1311,8 +1385,15 @@ fn click_tray_rect(rect: RECT, right_button: bool) -> Result<()> {
     thread::sleep(Duration::from_millis(20));
     ensure!(send_mouse(up_flag) == 1, "SendInput(UP) failed");
 
+    if matches!(action, TrayIconAction::DoubleClick) {
+        thread::sleep(Duration::from_millis(45));
+        ensure!(send_mouse(down_flag) == 1, "SendInput(DBL_DOWN) failed");
+        thread::sleep(Duration::from_millis(20));
+        ensure!(send_mouse(up_flag) == 1, "SendInput(DBL_UP) failed");
+    }
+
     if !right_button && let Some(pt) = saved_cursor {
-        // SAFETY: restore cursor after primary click so remote pointer doesn't jump to taskbar.
+        // SAFETY: restore cursor after primary/double click so remote pointer doesn't jump to taskbar.
         unsafe {
             let _ = SetCursorPos(pt.x, pt.y);
         }

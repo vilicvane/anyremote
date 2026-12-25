@@ -707,6 +707,43 @@ impl Client {
                         });
                     }
                 }
+                Effect::NotificationPosted {
+                    connection_id,
+                    notification,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::NotificationPosted {
+                            connection_id,
+                            notification,
+                        });
+                    }
+                }
+                Effect::NotificationRemoved {
+                    connection_id,
+                    notification_id,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::NotificationRemoved {
+                            connection_id,
+                            notification_id,
+                        });
+                    }
+                }
+                Effect::NotificationActivated {
+                    id,
+                    connection_id,
+                    notification_id,
+                    window_id,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::NotificationActivated {
+                            id,
+                            connection_id,
+                            notification_id,
+                            window_id,
+                        });
+                    }
+                }
                 Effect::AppLaunched {
                     id,
                     connection_id,

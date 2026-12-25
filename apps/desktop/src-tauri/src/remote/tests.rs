@@ -151,12 +151,14 @@ fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
             icon_id: "1001".into(),
             title: "OneDrive".into(),
             app_name: Some("Microsoft OneDrive".into()),
+            app_group_id: None,
             icon_png: None,
         },
         anyremote_session::TrayIconInfo {
             icon_id: "1002".into(),
             title: "7-Zip Agent".into(),
             app_name: None,
+            app_group_id: None,
             icon_png: None,
         },
     ]);
@@ -196,12 +198,14 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
             icon_id: "1001".into(),
             title: "OneDrive".into(),
             app_name: None,
+            app_group_id: None,
             icon_png: None,
         },
         anyremote_session::TrayIconInfo {
             icon_id: "1002".into(),
             title: "WeChat".into(),
             app_name: Some("WeChat".into()),
+            app_group_id: None,
             icon_png: None,
         },
     ]);

@@ -70,6 +70,20 @@ pub(crate) enum Effect {
         window_id: u64,
         kind: anyremote_session::WindowAssetKind,
     },
+    NotificationPosted {
+        connection_id: u64,
+        notification: anyremote_session::SystemNotification,
+    },
+    NotificationRemoved {
+        connection_id: u64,
+        notification_id: u32,
+    },
+    NotificationActivated {
+        id: u64,
+        connection_id: u64,
+        notification_id: u32,
+        window_id: Option<u64>,
+    },
     Control(ControlRequest),
     Input(InputRequest),
     Connect(u64),
@@ -165,6 +179,8 @@ pub(crate) struct ClientCore {
     pub hover_pointer: bool,
     pub cursor_shape: bool,
     cursor_watching: bool,
+    pub notifications_supported: bool,
+    notifications_watching: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -246,6 +262,8 @@ impl ClientCore {
             hover_pointer: false,
             cursor_shape: false,
             cursor_watching: false,
+            notifications_supported: false,
+            notifications_watching: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -299,6 +317,14 @@ impl ClientCore {
         {
             self.cursor_watching = true;
             self.control(0, Command::SetCursorWatch { enabled: true }, now)?;
+        }
+        if self.notifications_supported
+            && self.remote_allowed()
+            && !self.notifications_watching
+            && self.ensure_request_slot().is_ok()
+        {
+            self.notifications_watching = true;
+            self.control(0, Command::SetNotificationWatch { enabled: true }, now)?;
         }
         Ok(())
     }
@@ -1465,6 +1491,8 @@ impl ClientCore {
         self.hover_pointer = false;
         self.cursor_shape = false;
         self.cursor_watching = false;
+        self.notifications_supported = false;
+        self.notifications_watching = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1710,11 +1738,47 @@ impl ClientCore {
             self.error(pending.ids[0], "launch_mismatch", error);
             return Ok(());
         }
+        if let ServerEvent::NotificationPosted { notification } = &event
+            && self.remote_allowed()
+            && let Some(connection_id) = self.connection_id
+        {
+            self.effects.push(Effect::NotificationPosted {
+                connection_id,
+                notification: notification.clone(),
+            });
+        }
+        if let ServerEvent::NotificationRemoved { notification_id } = &event
+            && self.remote_allowed()
+            && let Some(connection_id) = self.connection_id
+        {
+            self.effects.push(Effect::NotificationRemoved {
+                connection_id,
+                notification_id: *notification_id,
+            });
+        }
         if let Some(p) = &pending
             && p.search
         {
             self.finish_search(p.ids[0], event);
             return Ok(());
+        }
+        if let ServerEvent::NotificationPosted { notification } = &event
+            && self.remote_allowed()
+            && let Some(connection_id) = self.connection_id
+        {
+            self.effects.push(Effect::NotificationPosted {
+                connection_id,
+                notification: notification.clone(),
+            });
+        }
+        if let ServerEvent::NotificationRemoved { notification_id } = &event
+            && self.remote_allowed()
+            && let Some(connection_id) = self.connection_id
+        {
+            self.effects.push(Effect::NotificationRemoved {
+                connection_id,
+                notification_id: *notification_id,
+            });
         }
         if let Some(p) = &pending
             && let Some(view) = p.view
@@ -1758,6 +1822,24 @@ impl ClientCore {
                 kind: *kind,
             });
         }
+        if let ServerEvent::NotificationPosted { notification } = &event
+            && self.remote_allowed()
+            && let Some(connection_id) = self.connection_id
+        {
+            self.effects.push(Effect::NotificationPosted {
+                connection_id,
+                notification: notification.clone(),
+            });
+        }
+        if let ServerEvent::NotificationRemoved { notification_id } = &event
+            && self.remote_allowed()
+            && let Some(connection_id) = self.connection_id
+        {
+            self.effects.push(Effect::NotificationRemoved {
+                connection_id,
+                notification_id: *notification_id,
+            });
+        }
         if let Some(p) = &pending
             && p.input_kind == PendingInput::UnfocusedHover
         {
@@ -1791,6 +1873,7 @@ impl ClientCore {
                 tray_icons,
                 hover_pointer,
                 cursor_shape,
+                notifications,
                 desktop_text,
                 microphone,
                 ..
@@ -1811,6 +1894,8 @@ impl ClientCore {
                 self.tray_icons = None;
                 self.hover_pointer = *hover_pointer;
                 self.cursor_shape = *cursor_shape;
+                self.notifications_supported = *notifications;
+                self.notifications_watching = false;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

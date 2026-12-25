@@ -382,6 +382,7 @@ fn broker_runtime_with_supervisor(
         clipboard_sync_allowed: tokio::sync::watch::channel(false).0,
         shutdown_reason: std::sync::Arc::new(std::sync::Mutex::new(b"session closed")),
         tray: crate::tray::TrayHost::disabled().unwrap(),
+        notifications: crate::notifications::NotificationHost::disabled().unwrap(),
         pending_tray_popup: None,
         cursor: crate::cursor::Watcher::default(),
         displays: DisplayTracker::new().unwrap(),

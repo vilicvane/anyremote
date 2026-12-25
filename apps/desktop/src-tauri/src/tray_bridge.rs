@@ -35,6 +35,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicIsize, AtomicU32, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, WebviewWindow, image::Image};
 use windows::{
@@ -46,6 +47,7 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Input::KeyboardAndMouse::GetDoubleClickTime,
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
                 Shell_NotifyIconW,
@@ -53,8 +55,9 @@ use windows::{
             WindowsAndMessaging::{
                 CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
                 DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, HICON, ICONINFO,
-                MSGFLT_ALLOW, RegisterClassW, RegisterWindowMessageW, WM_APP, WM_LBUTTONUP,
-                WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+                KillTimer, MSGFLT_ALLOW, RegisterClassW, RegisterWindowMessageW, SetTimer, WM_APP,
+                WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
             },
         },
     },
@@ -62,8 +65,98 @@ use windows::{
 };
 
 const WM_MIRRORED_TRAY: u32 = WM_APP + 77;
+const PRIMARY_CLICK_TIMER_ID: usize = 1;
+const SUPPRESS_DBLCLICK_UP_WINDOW: Duration = Duration::from_millis(600);
 const MIRRORED_UID_BASE: u32 = 0x4000_0000;
 const MIRRORED_UID_MASK: u32 = 0x3FFF_FFFF;
+
+#[derive(Debug, Default)]
+struct TrayClickStateMachine {
+    pending_primary: Option<(u32, Option<[i32; 2]>)>,
+    suppressed_up: Option<(u32, Instant)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClickDecision {
+    Ignore,
+    ArmPrimaryTimer,
+    Dispatch {
+        uid: u32,
+        action: TrayIconAction,
+        click_pos: Option<[i32; 2]>,
+        cancel_timer: bool,
+    },
+    FlushAndArm {
+        flushed_uid: u32,
+        flushed_pos: Option<[i32; 2]>,
+    },
+}
+
+impl TrayClickStateMachine {
+    fn on_mouse(
+        &mut self,
+        uid: u32,
+        mouse_msg: u32,
+        click_pos: Option<[i32; 2]>,
+        now: Instant,
+    ) -> ClickDecision {
+        match mouse_msg {
+            WM_RBUTTONUP => {
+                let cancel_timer = self.pending_primary.take().is_some();
+                ClickDecision::Dispatch {
+                    uid,
+                    action: TrayIconAction::ContextClick,
+                    click_pos,
+                    cancel_timer,
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                let cancel_timer = self.pending_primary.take().is_some();
+                self.suppressed_up = Some((uid, now));
+                ClickDecision::Dispatch {
+                    uid,
+                    action: TrayIconAction::DoubleClick,
+                    click_pos,
+                    cancel_timer,
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some((sup_uid, at)) = self.suppressed_up {
+                    self.suppressed_up = None;
+                    if sup_uid == uid && now.saturating_duration_since(at) < SUPPRESS_DBLCLICK_UP_WINDOW
+                    {
+                        return ClickDecision::Ignore;
+                    }
+                }
+                if let Some((prev_uid, prev_pos)) = self.pending_primary.replace((uid, click_pos))
+                    && prev_uid != uid
+                {
+                    return ClickDecision::FlushAndArm {
+                        flushed_uid: prev_uid,
+                        flushed_pos: prev_pos,
+                    };
+                }
+                ClickDecision::ArmPrimaryTimer
+            }
+            _ => ClickDecision::Ignore,
+        }
+    }
+
+    fn on_timer(&mut self) -> Option<(u32, Option<[i32; 2]>)> {
+        self.pending_primary.take()
+    }
+}
+
+static CLICK_MACHINE: Mutex<TrayClickStateMachine> = Mutex::new(TrayClickStateMachine {
+    pending_primary: None,
+    suppressed_up: None,
+});
+
+fn double_click_coalesce_ms() -> u32 {
+    // SAFETY: read-only OS user double-click threshold query.
+    let sys = unsafe { GetDoubleClickTime() };
+    sys.clamp(180, 260)
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct DesiredTray {
@@ -325,39 +418,110 @@ fn ensure_host_window() -> Option<HWND> {
     }
 }
 
+fn spawn_uid_activation(uid: u32, action: TrayIconAction, click_pos: Option<[i32; 2]>) {
+    let token = {
+        let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|reg| {
+            let key = reg.by_uid.get(&uid)?;
+            reg.by_key.get(key).map(|entry| entry.desired.token.clone())
+        })
+    };
+    if let (Some(handle), Some(tok)) = (APP_HANDLE.get().cloned(), token) {
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = dispatch_tray_activation(handle, tok, action, click_pos).await {
+                diagnostic!("Remote tray activation failed: {error}");
+            }
+        });
+    }
+}
+
+/// Opens and focuses a remote window discovered asynchronously after a user
+/// activation intent (such as clicking an item in a mirrored tray menu).
+pub(crate) fn open_window_from_intent(window_token: String, is_popup: bool) {
+    if let Some(handle) = APP_HANDLE.get().cloned() {
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = crate::host::open_tray_window(handle, window_token, is_popup).await
+            {
+                diagnostic!("Deferred activation window open failed: {error}");
+            }
+        });
+    }
+}
+
 unsafe extern "system" fn mirrored_tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_TIMER && wparam.0 == PRIMARY_CLICK_TIMER_ID {
+        // SAFETY: cancels our private one-shot double-click coalesce timer on this HWND.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), PRIMARY_CLICK_TIMER_ID);
+        }
+        let fired = {
+            let mut machine = CLICK_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            machine.on_timer()
+        };
+        if let Some((uid, click_pos)) = fired {
+            spawn_uid_activation(uid, TrayIconAction::PrimaryClick, click_pos);
+        }
+        return LRESULT(0);
+    }
+
     if msg == WM_MIRRORED_TRAY {
         let uid = wparam.0 as u32;
         let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-        let action = match mouse_msg {
-            WM_LBUTTONUP => Some(TrayIconAction::PrimaryClick),
-            WM_RBUTTONUP => Some(TrayIconAction::ContextClick),
-            _ => None,
-        };
-        if let Some(action) = action {
+        if matches!(mouse_msg, WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP) {
             let mut pt = POINT::default();
             // SAFETY: reads current physical pointer coordinates for click anchor placement.
             let click_pos = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| [pt.x, pt.y]);
-            let token = {
-                let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().and_then(|reg| {
-                    let key = reg.by_uid.get(&uid)?;
-                    reg.by_key.get(key).map(|entry| entry.desired.token.clone())
-                })
+            let decision = {
+                let mut machine = CLICK_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+                machine.on_mouse(uid, mouse_msg, click_pos, Instant::now())
             };
-            if let (Some(handle), Some(tok)) = (APP_HANDLE.get().cloned(), token) {
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) =
-                        dispatch_tray_activation(handle, tok, action, click_pos).await
-                    {
-                        diagnostic!("Remote tray activation failed: {error}");
+            match decision {
+                ClickDecision::Ignore => {}
+                ClickDecision::ArmPrimaryTimer => {
+                    // SAFETY: arms a bounded one-shot timer on this private tray host HWND.
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            PRIMARY_CLICK_TIMER_ID,
+                            double_click_coalesce_ms(),
+                            None,
+                        );
                     }
-                });
+                }
+                ClickDecision::FlushAndArm {
+                    flushed_uid,
+                    flushed_pos,
+                } => {
+                    spawn_uid_activation(flushed_uid, TrayIconAction::PrimaryClick, flushed_pos);
+                    // SAFETY: re-arms the coalesce timer for the newly clicked tray icon.
+                    unsafe {
+                        let _ = SetTimer(
+                            Some(hwnd),
+                            PRIMARY_CLICK_TIMER_ID,
+                            double_click_coalesce_ms(),
+                            None,
+                        );
+                    }
+                }
+                ClickDecision::Dispatch {
+                    uid,
+                    action,
+                    click_pos,
+                    cancel_timer,
+                } => {
+                    if cancel_timer {
+                        // SAFETY: cancels the pending single-click coalesce timer.
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), PRIMARY_CLICK_TIMER_ID);
+                        }
+                    }
+                    spawn_uid_activation(uid, action, click_pos);
+                }
             }
         }
         return LRESULT(0);
@@ -697,6 +861,7 @@ async fn dispatch_tray_activation(
 #[serde(rename_all = "camelCase")]
 pub enum TrayClick {
     Primary,
+    Double,
     Context,
 }
 
@@ -704,6 +869,7 @@ impl From<TrayClick> for TrayIconAction {
     fn from(value: TrayClick) -> Self {
         match value {
             TrayClick::Primary => Self::PrimaryClick,
+            TrayClick::Double => Self::DoubleClick,
             TrayClick::Context => Self::ContextClick,
         }
     }
@@ -799,5 +965,72 @@ mod tests {
         let img = Image::new_owned([20u8, 140, 240, 255].repeat(32 * 32), 32, 32);
         let owned = OwnedIcon::from_image(&img).expect("build Win32 HICON from RGBA");
         drop(owned);
+    }
+
+    #[test]
+    fn tray_click_state_machine_coalesces_double_click_and_suppresses_trailing_up() {
+        let mut sm = TrayClickStateMachine::default();
+        let t0 = Instant::now();
+        let uid = 0x4000_0042;
+
+        // 1. Single left click arms timer, then fires one PrimaryClick on timeout.
+        assert_eq!(
+            sm.on_mouse(uid, WM_LBUTTONUP, Some([10, 20]), t0),
+            ClickDecision::ArmPrimaryTimer
+        );
+        assert_eq!(sm.on_timer(), Some((uid, Some([10, 20]))));
+        assert_eq!(sm.on_timer(), None);
+
+        // 2. Fast double click: LBUTTONUP -> LBUTTONDBLCLK -> LBUTTONUP dispatches
+        // exactly one DoubleClick, cancels the single-click timer, and ignores trailing UP.
+        assert_eq!(
+            sm.on_mouse(uid, WM_LBUTTONUP, Some([10, 20]), t0),
+            ClickDecision::ArmPrimaryTimer
+        );
+        assert_eq!(
+            sm.on_mouse(
+                uid,
+                WM_LBUTTONDBLCLK,
+                Some([10, 20]),
+                t0 + Duration::from_millis(120),
+            ),
+            ClickDecision::Dispatch {
+                uid,
+                action: TrayIconAction::DoubleClick,
+                click_pos: Some([10, 20]),
+                cancel_timer: true,
+            }
+        );
+        assert_eq!(
+            sm.on_mouse(
+                uid,
+                WM_LBUTTONUP,
+                Some([10, 20]),
+                t0 + Duration::from_millis(150),
+            ),
+            ClickDecision::Ignore
+        );
+        assert_eq!(sm.on_timer(), None);
+
+        // 3. Right click fires ContextClick immediately and cancels any pending primary click.
+        assert_eq!(
+            sm.on_mouse(uid, WM_LBUTTONUP, Some([10, 20]), t0 + Duration::from_secs(1)),
+            ClickDecision::ArmPrimaryTimer
+        );
+        assert_eq!(
+            sm.on_mouse(
+                uid,
+                WM_RBUTTONUP,
+                Some([12, 22]),
+                t0 + Duration::from_millis(1050),
+            ),
+            ClickDecision::Dispatch {
+                uid,
+                action: TrayIconAction::ContextClick,
+                click_pos: Some([12, 22]),
+                cancel_timer: true,
+            }
+        );
+        assert_eq!(sm.on_timer(), None);
     }
 }

@@ -34,6 +34,12 @@ anyremote-windows-capture = { path = "../../crates/anyremote-windows-capture" }
 anyremote-windows-graphics = { path = "../../crates/anyremote-windows-graphics" }
 anyremote-windows-video = { path = "../../crates/anyremote-windows-video" }
 windows = { workspace = true, features = [
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_Properties",

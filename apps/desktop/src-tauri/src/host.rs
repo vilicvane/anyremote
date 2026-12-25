@@ -412,6 +412,25 @@ impl Host {
     }
 
     #[cfg(windows)]
+    pub(crate) async fn activate_remote_notification(
+        &self,
+        token: &str,
+        app_group_id: Option<String>,
+        app_name: Option<String>,
+    ) -> Result<Option<(String, bool)>, String> {
+        let (remote, local) = self.route(token)?;
+        remote
+            .activate_notification(local, app_group_id, app_name)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn dismiss_remote_notification(&self, token: &str) -> Result<(), String> {
+        let (remote, local) = self.route(token)?;
+        remote.dismiss_notification(local).await
+    }
+
+    #[cfg(windows)]
     pub fn shutdown(&self) {
         let pending = self.remotes.lock().unwrap().close();
         tauri::async_runtime::block_on(async {

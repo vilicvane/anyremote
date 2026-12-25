@@ -1,5 +1,6 @@
 //! Projects authenticated Windows host state into the launcher's directory.
 //! The native session owns the connection, video surface, input and attachment.
+mod activation;
 pub(crate) mod assets;
 mod commands;
 pub(crate) mod exchange;
@@ -379,6 +380,9 @@ struct Observation {
     synced_tray_watch: Option<Vec<String>>,
     desktop_saved_windows: Vec<u64>,
     last_source: Option<EmbeddedDirectory>,
+    tracked_tray_popup: Option<activation::TrackedTrayPopup>,
+    followup_intent: Option<activation::ActivationIntent>,
+    notification_requests: BTreeMap<u64, oneshot::Sender<Result<Option<u64>, String>>>,
 }
 
 struct Observer {
@@ -466,6 +470,11 @@ impl Observer {
             observed.synced_tray_watch = None;
             observed.desktop_saved_windows.clear();
             observed.last_source = None;
+            observed.tracked_tray_popup = None;
+            observed.followup_intent = None;
+            for (_, tx) in std::mem::take(&mut observed.notification_requests) {
+                let _ = tx.send(Err(reason.into()));
+            }
             observed.presentation.invalidate("远端连接已断开。");
             observed.reads.clear();
             if let Some(pending) = observed.pending.take() {
@@ -476,6 +485,7 @@ impl Observer {
             }
             observed.offline = true;
         }
+        crate::notification_bridge::clear_attempt(self.attempt.0);
         file_drop::refresh(None);
         (self.publish)(self.config.directory("offline", reason));
     }
@@ -507,11 +517,23 @@ impl Observer {
                     authority_changed,
                     grant,
                 );
+                let mut clear_notifications = false;
                 if authority_changed {
                     observed.reads.clear();
                     observed.launcher_icon_cache.clear();
                     observed.presented_attachments.clear();
                     observed.desktop_saved_windows.clear();
+                    observed.tracked_tray_popup = None;
+                    observed.followup_intent = None;
+                    for (_, tx) in std::mem::take(&mut observed.notification_requests) {
+                        let _ = tx.send(Err("远端连接或授权已变化。".into()));
+                    }
+                    if !source.remote_allowed || connection_changed {
+                        clear_notifications = true;
+                    }
+                }
+                if source.mapped_display.is_some() {
+                    clear_notifications = true;
                 }
                 if let Some(pending) = observed.pending.take_if(|p| {
                     connection_changed
@@ -607,6 +629,51 @@ impl Observer {
                     }
                 }
                 observed.last_source = Some((*source).clone());
+                let mut followup_open = None;
+                let now = std::time::Instant::now();
+                if let Some(tracked) = &observed.tracked_tray_popup {
+                    if !source.remote_allowed
+                        || connection != Some(tracked.session)
+                        || now >= tracked.expires
+                    {
+                        observed.tracked_tray_popup = None;
+                    } else {
+                        let popup_alive = source
+                            .windows
+                            .iter()
+                            .any(|w| w.window_id == tracked.popup_window_id && w.visible);
+                        if !popup_alive {
+                            let tracked = observed.tracked_tray_popup.take().expect("checked");
+                            observed.followup_intent = Some(activation::ActivationIntent {
+                                session: tracked.session,
+                                preferred_app_group_id: tracked.preferred_app_group_id,
+                                preferred_app_name: tracked.preferred_app_name,
+                                want_context: false,
+                                allow_existing_fallback: false,
+                                prior: tracked.prior,
+                                created: now,
+                                expires: now + std::time::Duration::from_millis(1_500),
+                            });
+                        }
+                    }
+                }
+                if let Some(intent) = &observed.followup_intent {
+                    if !source.remote_allowed
+                        || connection != Some(intent.session)
+                        || now >= intent.expires
+                    {
+                        observed.followup_intent = None;
+                    } else if let Some((wid, is_popup)) =
+                        activation::select_activation_target(intent, &source, now)
+                    {
+                        let session = intent.session;
+                        observed.followup_intent = None;
+                        followup_open = Some((
+                            self.attempt.window(session.0, session.1, wid),
+                            is_popup,
+                        ));
+                    }
+                }
                 let projected = self.config.project_state(
                     self.attempt,
                     &source,
@@ -614,6 +681,12 @@ impl Observer {
                     Some(&observed.presented_attachments),
                 );
                 drop(observed);
+                if clear_notifications {
+                    crate::notification_bridge::clear_attempt(self.attempt.0);
+                }
+                if let Some((window_token, is_popup)) = followup_open {
+                    crate::tray_bridge::open_window_from_intent(window_token, is_popup);
+                }
                 if let Some((sync_id, conn, watch_list)) = tray_watch_sync {
                     self.dispatch_tray_watch_sync(sync_id, conn, watch_list);
                 }
@@ -676,6 +749,8 @@ impl Observer {
                     let _ = read.done.send(Some(Err(result
                         .err()
                         .unwrap_or_else(|| "未收到远端窗口资产。".into()))));
+                } else if let Some(tx) = observed.notification_requests.remove(&id) {
+                    let _ = tx.send(result.map(|()| None));
                 } else if let Some(pending) = observed.pending.take_if(|pending| pending.id == id) {
                     let _ = pending.done.send(result);
                 }
@@ -759,6 +834,70 @@ impl Observer {
                     crate::shell::request_remote_attention(
                         &self.attempt.window(session, connection, window_id),
                     );
+                }
+            }
+            EmbeddedEvent::NotificationPosted {
+                connection_id,
+                notification,
+            } => {
+                let forward = {
+                    let state = self.observed.lock().unwrap();
+                    let in_desktop = state
+                        .last_source
+                        .as_ref()
+                        .is_some_and(|s| s.mapped_display.is_some());
+                    (!in_desktop)
+                        .then(|| {
+                            state
+                                .connection
+                                .filter(|(_, current)| state.allowed && *current == connection_id)
+                        })
+                        .flatten()
+                };
+                if let Some((session, connection)) = forward {
+                    let token = self.attempt.bind(format_args!(
+                        "n-{session}-{connection}-{}",
+                        notification.notification_id
+                    ));
+                    crate::notification_bridge::post(
+                        self.attempt.0,
+                        &self.config.name,
+                        token,
+                        notification,
+                    );
+                }
+            }
+            EmbeddedEvent::NotificationRemoved {
+                connection_id,
+                notification_id,
+            } => {
+                let matches = {
+                    let state = self.observed.lock().unwrap();
+                    state
+                        .connection
+                        .is_some_and(|(_, current)| current == connection_id)
+                };
+                if matches {
+                    crate::notification_bridge::remove(self.attempt.0, notification_id);
+                }
+            }
+            EmbeddedEvent::NotificationActivated {
+                id,
+                connection_id,
+                window_id,
+                ..
+            } => {
+                let mut state = self.observed.lock().unwrap();
+                if let Some(tx) = state.notification_requests.remove(&id) {
+                    if state.allowed
+                        && state
+                            .connection
+                            .is_some_and(|(_, current)| current == connection_id)
+                    {
+                        let _ = tx.send(Ok(window_id));
+                    } else {
+                        let _ = tx.send(Err("远端连接或授权已变化。".into()));
+                    }
                 }
             }
             EmbeddedEvent::WindowAssetChanged {
@@ -1087,7 +1226,7 @@ impl RemoteSession {
         local: &str,
         action: anyremote_session::TrayIconAction,
     ) -> Result<Option<(String, bool)>, String> {
-        let (session, raw_icon_id, in_desktop, prior_visible) = {
+        let (session, raw_icon_id, in_desktop, intent) = {
             let observed = self.observer.observed.lock().unwrap();
             let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
             if !observed.allowed {
@@ -1101,19 +1240,35 @@ impl RemoteSession {
             if !observed.enabled_tray_icons.contains(&raw_id) {
                 return Err("该远端托盘图标尚未开启本机映射。".into());
             }
-            let (in_desktop, prior_visible) = match &observed.last_source {
-                Some(src) => {
-                    let vis: std::collections::BTreeSet<u64> = src
-                        .windows
-                        .iter()
-                        .filter(|w| w.role == WindowRole::Independent && w.visible && !w.minimized)
-                        .map(|w| w.window_id)
-                        .collect();
-                    (src.mapped_display.is_some(), vis)
-                }
-                None => (false, Default::default()),
+            let (in_desktop, prior, preferred_app_group_id, preferred_app_name) =
+                match &observed.last_source {
+                    Some(src) => {
+                        let meta = src
+                            .tray_icons
+                            .as_ref()
+                            .and_then(|icons| icons.iter().find(|i| i.icon_id == raw_id));
+                        (
+                            src.mapped_display.is_some(),
+                            activation::snapshot_prior_windows(src),
+                            meta.and_then(|i| i.app_group_id.clone()),
+                            meta.and_then(|i| i.app_name.clone()),
+                        )
+                    }
+                    None => (false, Default::default(), None, None),
+                };
+            let want_context = matches!(action, anyremote_session::TrayIconAction::ContextClick);
+            let now = std::time::Instant::now();
+            let intent = activation::ActivationIntent {
+                session: (session, connection),
+                preferred_app_group_id,
+                preferred_app_name,
+                want_context,
+                allow_existing_fallback: !want_context,
+                prior,
+                created: now,
+                expires: now + std::time::Duration::from_millis(1_500),
             };
-            ((session, connection), raw_id, in_desktop, prior_visible)
+            ((session, connection), raw_id, in_desktop, intent)
         };
 
         self.mapping_step(session, None, |client, id| {
@@ -1132,42 +1287,169 @@ impl RemoteSession {
             return Ok(None);
         }
 
-        // In standalone APP mode, if activating the tray icon caused a tray
-        // context menu (ContextClick) or a previously hidden/new independent
-        // window to appear on the remote desktop, return its token so the
-        // client maps and focuses it immediately.
-        let want_context = matches!(action, anyremote_session::TrayIconAction::ContextClick);
-        for _ in 0..25 {
+        let target = self.await_activation_intent(intent.clone()).await;
+        if let Some((wid, is_popup)) = target {
+            if is_popup && intent.want_context {
+                let mut observed = self.observer.observed.lock().unwrap();
+                if observed.connection == Some(session) && observed.allowed {
+                    let now = std::time::Instant::now();
+                    let prior = observed
+                        .last_source
+                        .as_ref()
+                        .map(activation::snapshot_prior_windows)
+                        .unwrap_or_else(|| intent.prior.clone());
+                    observed.tracked_tray_popup = Some(activation::TrackedTrayPopup {
+                        session,
+                        popup_window_id: wid,
+                        preferred_app_group_id: intent.preferred_app_group_id,
+                        preferred_app_name: intent.preferred_app_name,
+                        prior,
+                        expires: now + std::time::Duration::from_secs(30),
+                    });
+                }
+            }
+            return Ok(Some((
+                self.attempt().window(session.0, session.1, wid),
+                is_popup,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn activate_notification(
+        &self,
+        local: &str,
+        app_group_id: Option<String>,
+        app_name: Option<String>,
+    ) -> Result<Option<(String, bool)>, String> {
+        let (session, notification_id, in_desktop, intent) = {
+            let observed = self.observer.observed.lock().unwrap();
+            let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
+            if !observed.allowed {
+                return Err("远端当前不允许通知操作。".into());
+            }
+            let notif_id: u32 = local
+                .strip_prefix(&format!("n-{session}-{connection}-"))
+                .and_then(|s| s.parse().ok())
+                .ok_or("远端通知或会话已变化。")?;
+            let (in_desktop, prior) = match &observed.last_source {
+                Some(src) => (
+                    src.mapped_display.is_some(),
+                    activation::snapshot_prior_windows(src),
+                ),
+                None => (false, Default::default()),
+            };
+            let now = std::time::Instant::now();
+            let intent = activation::ActivationIntent {
+                session: (session, connection),
+                preferred_app_group_id: app_group_id,
+                preferred_app_name: app_name,
+                want_context: false,
+                allow_existing_fallback: true,
+                prior,
+                created: now,
+                expires: now + std::time::Duration::from_millis(2_500),
+            };
+            ((session, connection), notif_id, in_desktop, intent)
+        };
+
+        let activated_window = self
+            .send_notification_action(
+                session,
+                anyremote_debug_client::DesktopAction::ActivateNotification(notification_id),
+            )
+            .await?;
+
+        if in_desktop {
+            return Ok(None);
+        }
+
+        if let Some(wid) = activated_window {
+            return Ok(Some((
+                self.attempt().window(session.0, session.1, wid),
+                false,
+            )));
+        }
+
+        if let Some((wid, is_popup)) = self.await_activation_intent(intent).await {
+            return Ok(Some((
+                self.attempt().window(session.0, session.1, wid),
+                is_popup,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn dismiss_notification(&self, local: &str) -> Result<(), String> {
+        let (session, notification_id) = {
+            let observed = self.observer.observed.lock().unwrap();
+            let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
+            if !observed.allowed {
+                return Ok(());
+            }
+            let notif_id: u32 = local
+                .strip_prefix(&format!("n-{session}-{connection}-"))
+                .and_then(|s| s.parse().ok())
+                .ok_or("远端通知或会话已变化。")?;
+            ((session, connection), notif_id)
+        };
+        let _ = self
+            .send_notification_action(
+                session,
+                anyremote_debug_client::DesktopAction::DismissNotification(notification_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_notification_action(
+        &self,
+        session: (u64, u64),
+        action: anyremote_debug_client::DesktopAction,
+    ) -> Result<Option<u64>, String> {
+        let completed = {
+            let runtime = self.runtime.lock().unwrap();
+            let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
+            let mut observed = self.observer.observed.lock().unwrap();
+            if observed.connection != Some(session) || !observed.allowed {
+                return Err("远端会话或授权已变化。".into());
+            }
+            observed.next_id = observed.next_id.checked_add(1).ok_or("操作标识已耗尽。")?;
+            let id = observed.next_id;
+            let (tx, rx) = oneshot::channel();
+            client
+                .desktop_action(id, session.1, action)
+                .map_err(|error| error.to_string())?;
+            observed.notification_requests.insert(id, tx);
+            rx
+        };
+        completed
+            .await
+            .map_err(|_| "Windows Remote 已关闭。".to_string())?
+    }
+
+    async fn await_activation_intent(
+        &self,
+        intent: activation::ActivationIntent,
+    ) -> Option<(u64, bool)> {
+        loop {
+            let now = std::time::Instant::now();
+            if now >= intent.expires {
+                return None;
+            }
             {
                 let observed = self.observer.observed.lock().unwrap();
-                if observed.connection == Some(session)
-                    && observed.allowed
-                    && let Some(src) = &observed.last_source
-                    && let Some(win) = src
-                        .windows
-                        .iter()
-                        .filter(|w| {
-                            w.role == WindowRole::Independent
-                                && w.visible
-                                && !w.minimized
-                                && (want_context || !w.transient_popup)
-                                && !prior_visible.contains(&w.window_id)
-                                && !src.attachments.iter().any(|a| {
-                                    a.connection_id == session.1
-                                        && a.target.window_id() == Some(w.window_id)
-                                })
-                        })
-                        .max_by_key(|w| (want_context && w.transient_popup, w.foreground, w.window_id))
+                if observed.connection != Some(intent.session) || !observed.allowed {
+                    return None;
+                }
+                if let Some(src) = &observed.last_source
+                    && let Some(target) = activation::select_activation_target(&intent, src, now)
                 {
-                    return Ok(Some((
-                        self.attempt().window(session.0, session.1, win.window_id),
-                        win.transient_popup,
-                    )));
+                    return Some(target);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         }
-        Ok(None)
     }
 
     /// Called by the endpoint's lifecycle queue, off the UI and observer threads.

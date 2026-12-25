@@ -256,6 +256,7 @@ struct Runtime {
     clipboard_sync_allowed: tokio::sync::watch::Sender<bool>,
     shutdown_reason: std::sync::Arc<std::sync::Mutex<&'static [u8]>>,
     tray: crate::tray::TrayHost,
+    notifications: crate::notifications::NotificationHost,
     pending_tray_popup: Option<PendingTrayPopup>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
@@ -396,6 +397,8 @@ pub(crate) fn run(
         let shutdown_reason: std::sync::Arc<std::sync::Mutex<&'static [u8]>> =
             std::sync::Arc::new(std::sync::Mutex::new(b"session closed"));
         let tray = crate::tray::TrayHost::new(settings.desktop && authority.allowed())?;
+        let notifications =
+            crate::notifications::NotificationHost::new(settings.desktop && authority.allowed())?;
         let mut runtime = Runtime {
             tracker,
             catalog,
@@ -450,6 +453,7 @@ pub(crate) fn run(
             clipboard_sync_allowed: clipboard_sync_tx,
             shutdown_reason: std::sync::Arc::clone(&shutdown_reason),
             tray,
+            notifications,
             pending_tray_popup: None,
             cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
@@ -636,6 +640,7 @@ pub(crate) fn run(
             runtime.sync_uac_target();
             runtime.set_stage(stall_watchdog::Stage::MainTrayAndCursor, 0);
             runtime.advance_tray();
+            runtime.advance_notifications();
             runtime.advance_cursor();
             runtime.announce_asset_changes();
             runtime.set_stage(stall_watchdog::Stage::MainViewport, 0);
@@ -654,6 +659,7 @@ pub(crate) fn run(
             let mut events = vec![runtime.tracker.change_event()];
             events.push(runtime.assets.event());
             events.push(runtime.tray.event());
+            events.push(runtime.notifications.event());
             events.extend(runtime.audio.wait_handles());
             events.extend(runtime.microphone.wait_handles());
             events.extend(runtime.text.event());
@@ -961,6 +967,7 @@ impl Runtime {
                             cursor_shape: self.authority.allowed(),
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             clipboard_sync: self.clipboard_exchange.enabled && !self.diagnostics,
+                            notifications: self.desktop_authorized,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),
@@ -1439,6 +1446,35 @@ impl Runtime {
                 );
                 self.tray.activate(connection, request.id, icon_id, action);
             }
+            Command::SetNotificationWatch { enabled } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "system notification observation is unavailable"
+                );
+                self.notifications.set_watch(connection, request.id, enabled);
+            }
+            Command::ActivateNotification { notification_id } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "system notification activation is unavailable"
+                );
+                self.notifications
+                    .activate(connection, request.id, notification_id);
+            }
+            Command::DismissNotification { notification_id } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "system notification dismissal is unavailable"
+                );
+                self.notifications
+                    .dismiss(connection, request.id, notification_id);
+            }
             Command::SetCursorWatch { enabled } => {
                 ensure!(
                     self.authority.allowed(),
@@ -1531,6 +1567,210 @@ impl Runtime {
                 },
             }
         }
+    }
+
+    fn advance_notifications(&mut self) {
+        let allowed =
+            self.desktop_authorized && self.authority.allowed() && self.ordinary_desktop_ready();
+        self.notifications.sync_allowed(allowed);
+        for outcome in self.notifications.drain() {
+            match outcome {
+                crate::notifications::NotificationOutcome::WatchSet {
+                    connection,
+                    request_id,
+                    enabled,
+                    available,
+                } => {
+                    self.control_event(
+                        connection,
+                        ServerEvent::NotificationWatchSet {
+                            request_id,
+                            enabled,
+                            available,
+                        },
+                    );
+                }
+                crate::notifications::NotificationOutcome::Posted {
+                    connections,
+                    notification,
+                } => {
+                    if allowed {
+                        for connection in connections {
+                            self.control_event(
+                                connection,
+                                ServerEvent::NotificationPosted {
+                                    notification: notification.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+                crate::notifications::NotificationOutcome::Removed {
+                    connections,
+                    notification_id,
+                } => {
+                    if allowed {
+                        for connection in connections {
+                            self.control_event(
+                                connection,
+                                ServerEvent::NotificationRemoved { notification_id },
+                            );
+                        }
+                    }
+                }
+                crate::notifications::NotificationOutcome::Activated {
+                    connection,
+                    request_id,
+                    notification_id,
+                    meta,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        self.control_event(
+                            connection,
+                            ServerEvent::Error {
+                                request_id,
+                                attachment: None,
+                                error: Self::failure(ErrorCode::Unavailable, err),
+                            },
+                        );
+                        continue;
+                    }
+                    let activated_window = meta
+                        .as_ref()
+                        .and_then(|m| self.activate_notification_source(m));
+                    self.control_event(
+                        connection,
+                        ServerEvent::NotificationActivated {
+                            request_id,
+                            notification_id,
+                            window_id: activated_window,
+                        },
+                    );
+                }
+                crate::notifications::NotificationOutcome::Dismissed {
+                    connection,
+                    request_id,
+                    notification_id,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        self.control_event(
+                            connection,
+                            ServerEvent::Error {
+                                request_id,
+                                attachment: None,
+                                error: Self::failure(ErrorCode::Unavailable, err),
+                            },
+                        );
+                    } else {
+                        self.control_event(
+                            connection,
+                            ServerEvent::NotificationDismissed {
+                                request_id,
+                                notification_id,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Three-tier activation when the user clicks a mirrored remote Toast:
+    /// 1. Restore/focus a live matching independent window in `self.catalog`.
+    /// 2. If the app is packaged (`is_packaged_aumid`), activate its AUMID on a
+    ///    detached helper thread so `Runtime` never blocks on COM.
+    /// 3. If a live tray icon matches (e.g. Win32 app hidden to tray), invoke
+    ///    its primary click; otherwise fall back to generic AUMID activation.
+    fn activate_notification_source(
+        &mut self,
+        meta: &crate::notifications::ActivatedNotificationMeta,
+    ) -> Option<u64> {
+        let matched = self
+            .catalog
+            .members
+            .values()
+            .filter(|m| {
+                m.role == anyremote_session::WindowRole::Independent
+                    && !m.transient_popup
+                    && (m.snapshot.visible || m.snapshot.minimized)
+                    && m.snapshot.enabled
+            })
+            .filter_map(|m| {
+                let group_match = meta.app_group_id.is_some()
+                    && m.app_group_id.as_deref() == meta.app_group_id.as_deref();
+                let name_match = meta
+                    .app_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|name| {
+                        m.app_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    });
+                (group_match || name_match).then_some((
+                    group_match,
+                    !m.snapshot.minimized,
+                    m.snapshot.foreground,
+                    std::cmp::Reverse(m.z_order),
+                    m.target.id().value(),
+                    m.target.hwnd(),
+                    m.snapshot.minimized,
+                ))
+            })
+            .max_by_key(|k| (k.0, k.1, k.2, k.3));
+
+        if let Some((_, _, _, _, window_id, hwnd, minimized)) = matched {
+            // SAFETY: restores/foregrounds an authorized live desktop window on this session.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+                if minimized {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                }
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            }
+            self.observed = 0;
+            return Some(window_id);
+        }
+
+        if let Some(aumid) = meta
+            .aumid
+            .as_deref()
+            .filter(|a| crate::app_identity::is_packaged_aumid(a))
+        {
+            let aumid = aumid.to_owned();
+            std::thread::spawn(move || {
+                if let Err(err) = crate::applications::activate_aumid(&aumid) {
+                    crate::diagnostic!("Notification AUMID activation failed for {aumid}: {err:#}");
+                }
+            });
+            return None;
+        }
+
+        if let Some(icon_id) = self
+            .tray
+            .find_matching_icon(meta.app_group_id.as_deref(), meta.app_name.as_deref())
+        {
+            self.tray
+                .activate_internal(icon_id, anyremote_session::TrayIconAction::PrimaryClick);
+            return None;
+        }
+
+        if let Some(aumid) = meta.aumid.as_deref().filter(|s| !s.is_empty()) {
+            let aumid = aumid.to_owned();
+            std::thread::spawn(move || {
+                if let Err(err) = crate::applications::activate_aumid(&aumid) {
+                    crate::diagnostic!("Notification AUMID activation failed for {aumid}: {err:#}");
+                }
+            });
+        }
+        None
     }
 
     /// All non-retiring cleanup (focus loss, resize and explicit release) uses
@@ -1771,6 +2011,7 @@ impl Runtime {
         }
         self.assets.cancel(Some(connection), None);
         self.tray.disconnect(connection);
+        self.notifications.disconnect(connection);
         self.cursor.disconnect(connection);
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);

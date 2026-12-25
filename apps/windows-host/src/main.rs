@@ -72,6 +72,8 @@ mod native;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
+mod notifications;
+#[cfg(windows)]
 mod passkey_bridge;
 #[cfg(windows)]
 mod power;

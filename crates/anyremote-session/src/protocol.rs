@@ -284,6 +284,9 @@ pub struct TrayIconInfo {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    /// Opaque host taskbar grouping token matching `WindowInfo::app_group_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_group_id: Option<String>,
     /// Optional PNG artwork snapshot (at most 64 KiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_png: Option<Vec<u8>>,
@@ -293,7 +296,32 @@ pub struct TrayIconInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrayIconAction {
     PrimaryClick,
+    DoubleClick,
     ContextClick,
+}
+
+/// One live remote Windows Toast notification mirrored to the client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemNotification {
+    /// Host-scoped Windows `UserNotification::Id`.
+    pub notification_id: u32,
+    /// Human-readable source application name when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    /// Opaque host taskbar grouping token matching `WindowInfo::app_group_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_group_id: Option<String>,
+    /// Primary notification heading line.
+    pub title: String,
+    /// Secondary notification body lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<String>,
+    /// Optional PNG source application icon artwork (at most 64 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<Vec<u8>>,
+    /// Unix timestamp in milliseconds when the notification was created.
+    #[serde(default)]
+    pub created_at_unix_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,10 +524,23 @@ pub enum Command {
     SetTrayIconWatch {
         icon_ids: Vec<String>,
     },
-    /// Deliver a primary or context activation to a live remote tray icon.
+    /// Deliver a primary, double, or context activation to a live remote tray icon.
     ActivateTrayIcon {
         icon_id: String,
         action: TrayIconAction,
+    },
+    /// Opt in or out of unsolicited `ServerEvent::NotificationPosted` and
+    /// `ServerEvent::NotificationRemoved` events. Requires `Welcome.notifications`.
+    SetNotificationWatch {
+        enabled: bool,
+    },
+    /// Activate the remote application owning a mirrored notification and clear it.
+    ActivateNotification {
+        notification_id: u32,
+    },
+    /// Dismiss a mirrored notification on the remote host without activating its app.
+    DismissNotification {
+        notification_id: u32,
     },
     /// Opt in or out of unsolicited `ServerEvent::CursorChanged` updates.
     /// Requires `Welcome.cursor_shape`.
@@ -1155,6 +1196,9 @@ pub enum ServerEvent {
         /// Supports automatic bidirectional lazy clipboard sync (`ARC1` streams).
         #[serde(default, skip_serializing_if = "is_false")]
         clipboard_sync: bool,
+        /// Supports `Command::SetNotificationWatch`, `ActivateNotification`, and `DismissNotification`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        notifications: bool,
     },
     /// Remote mouse cursor shape update. `request_id` is present in reply to
     /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.
@@ -1173,6 +1217,33 @@ pub enum ServerEvent {
     TrayIconActivated {
         request_id: RequestId,
         icon_id: String,
+    },
+    /// Acknowledges `Command::SetNotificationWatch`.
+    NotificationWatchSet {
+        request_id: RequestId,
+        enabled: bool,
+        available: bool,
+    },
+    /// Unsolicited new remote Toast notification while watching.
+    NotificationPosted {
+        notification: SystemNotification,
+    },
+    /// Unsolicited removal of a previously posted remote Toast notification.
+    NotificationRemoved {
+        notification_id: u32,
+    },
+    /// Acknowledges `Command::ActivateNotification`, optionally naming the
+    /// already-live window activated on the remote desktop.
+    NotificationActivated {
+        request_id: RequestId,
+        notification_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u64>,
+    },
+    /// Acknowledges `Command::DismissNotification`.
+    NotificationDismissed {
+        request_id: RequestId,
+        notification_id: u32,
     },
     Windows {
         request_id: RequestId,
@@ -1443,6 +1514,9 @@ impl ServerEvent {
             | Self::KeyframeRequested { request_id, .. }
             | Self::TrayIcons { request_id, .. }
             | Self::TrayIconActivated { request_id, .. }
+            | Self::NotificationWatchSet { request_id, .. }
+            | Self::NotificationActivated { request_id, .. }
+            | Self::NotificationDismissed { request_id, .. }
             | Self::Status { request_id, .. }
             | Self::InputResult { request_id, .. }
             | Self::TextResult { request_id, .. }
@@ -1458,6 +1532,8 @@ impl ServerEvent {
             | Self::InputDesktopReady { .. }
             | Self::DisplaysChanged { .. }
             | Self::TrayIconsChanged { .. }
+            | Self::NotificationPosted { .. }
+            | Self::NotificationRemoved { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }
@@ -1495,6 +1571,13 @@ impl ServerEvent {
         }
         if let Self::TrayIconsChanged { icons } = self {
             return serde_json::json!({"TrayIconsChanged":{"count":icons.len()}});
+        }
+        if let Self::NotificationPosted { notification } = self {
+            return serde_json::json!({"NotificationPosted":{
+                "notification_id":notification.notification_id,
+                "app_name":notification.app_name,
+                "has_icon":notification.icon_png.is_some(),
+            }});
         }
         if let Self::CursorChanged { request_id, shape } = self {
             let kind = match shape {

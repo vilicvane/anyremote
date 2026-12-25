@@ -20,6 +20,8 @@ mod launcher;
 mod local_server;
 mod model;
 #[cfg(windows)]
+mod notification_bridge;
+#[cfg(windows)]
 mod preview_bitmap;
 #[cfg(windows)]
 mod profile_commands;
@@ -82,6 +84,7 @@ fn main() {
                     let profiles = profile_commands::Profiles::new(config_dir);
                     profiles.initialize(app.handle());
                     app.manage(profiles);
+                    notification_bridge::init(app.handle());
                 }
                 #[cfg(windows)]
                 if shell::jumplist::parse_cli_action(std::env::args().skip(1)).is_some() {
@@ -168,6 +171,7 @@ fn main() {
                     {
                         shell::clear_jumplists();
                         tray_bridge::remove_all(app);
+                        notification_bridge::remove_all();
                         app.state::<host::Host>().shutdown();
                         app.state::<local_server::LocalServer>().shutdown();
                     }

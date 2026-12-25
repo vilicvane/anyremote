@@ -1035,9 +1035,20 @@ fn activate_packaged_application(aumid: &str) -> Result<u32> {
         crate::app_identity::is_packaged_aumid(aumid),
         "invalid packaged AppUserModelId"
     );
-    let wide = wide(OsStr::new(aumid))?;
+    activate_aumid(aumid)
+}
 
-    // SAFETY: permits the Windows activation broker to foreground the newly activated package.
+/// Activates a packaged MSIX/UWP or Start-Menu-registered Win32 AppUserModelId
+/// via Windows' out-of-process `ApplicationActivationManager`.
+pub(crate) fn activate_aumid(aumid: &str) -> Result<u32> {
+    let trimmed = aumid.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control),
+        "invalid AppUserModelId"
+    );
+    let wide = wide(OsStr::new(trimmed))?;
+
+    // SAFETY: permits the Windows activation broker to foreground the newly activated app.
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -1054,8 +1065,8 @@ fn activate_packaged_application(aumid: &str) -> Result<u32> {
     // SAFETY: `wide` is a validated NUL-terminated UTF-16 AUMID with no raw arguments.
     let pid =
         unsafe { manager.ActivateApplication(PCWSTR(wide.as_ptr()), PCWSTR::null(), AO_NONE) }
-            .context("activate packaged application")?;
-    ensure!(pid != 0, "packaged application activation returned PID 0");
+            .context("activate application by AUMID")?;
+    ensure!(pid != 0, "application activation returned PID 0");
     Ok(pid)
 }
 
