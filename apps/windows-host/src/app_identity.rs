@@ -42,7 +42,7 @@ const MAX_APP_NAME_BYTES: usize = 256;
 const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_VERSION_INFO_BYTES: u32 = 2 * 1024 * 1024;
 const WINDOW_AUMID_PRESENT_TTL: Duration = Duration::from_secs(60);
-const WINDOW_AUMID_ABSENT_TTL: Duration = Duration::from_secs(5);
+const WINDOW_AUMID_ABSENT_TTL: Duration = Duration::from_secs(30);
 
 /// If `hwnd` is a Windows `ApplicationFrameWindow` hosting a UWP `CoreWindow`,
 /// returns the hosted UWP application's process ID; otherwise returns `window_pid`.

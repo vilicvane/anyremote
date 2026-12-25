@@ -7,6 +7,7 @@ use super::{
         parse_dvc_first_len, parse_dvc_id, parse_x224_connection_confirm, push_u16_le, push_u32_le,
         read_u16_le, read_u32_le, try_parse_server_frame, wrap_static_vc, wrap_tpkt,
     },
+    rdpgfx::{GfxBatch, RdpGfxSink, build_rdpgfx_frame_ack},
 };
 
 #[test]
@@ -244,4 +245,141 @@ fn disconnect_classification_maps_other_connection_to_local_takeover() {
         DisconnectReason::LocalTakeover
     );
     assert_eq!(ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, 0x0000_0005);
+}
+
+#[test]
+fn rdpgfx_frame_ack_encodes_valid_20_byte_pdu() {
+    let pkt = build_rdpgfx_frame_ack(9, 42, 7, 0);
+    // Static VC header (8) + DYNVC_DATA (1) + 1-byte ch_id (1) = 10
+    let gfx = &pkt[10..];
+    assert_eq!(gfx.len(), 20);
+    assert_eq!(read_u16_le(gfx, 0), 0x000D); // RDPGFX_CMDID_FRAMEACKNOWLEDGE
+    assert_eq!(read_u16_le(gfx, 2), 0);
+    assert_eq!(read_u32_le(gfx, 4), 20);
+    assert_eq!(read_u32_le(gfx, 8), 0); // queueDepth
+    assert_eq!(read_u32_le(gfx, 12), 42); // frameId
+    assert_eq!(read_u32_le(gfx, 16), 7); // totalFramesDecoded
+}
+
+fn push_rdpgfx_pdu(out: &mut Vec<u8>, cmd_id: u16, body: &[u8]) {
+    push_u16_le(out, cmd_id);
+    push_u16_le(out, 0);
+    push_u32_le(out, (8 + body.len()) as u32);
+    out.extend_from_slice(body);
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    used: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            used: 0,
+        }
+    }
+
+    fn push_bits(&mut self, value: u32, nbits: u8) {
+        for i in (0..nbits).rev() {
+            let bit = ((value >> i) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.used += 1;
+            if self.used == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.used = 0;
+            }
+        }
+    }
+
+    fn finish_zgfx_segment(mut self) -> Vec<u8> {
+        let unused = if self.used == 0 {
+            0
+        } else {
+            let pad = 8 - self.used;
+            self.cur <<= pad;
+            self.bytes.push(self.cur);
+            pad
+        };
+        let mut seg = Vec::with_capacity(self.bytes.len() + 2);
+        seg.push(0x24); // PACKET_COMPRESSED (0x20) | PACKET_COMPR_TYPE_RDP8 (0x04)
+        seg.extend_from_slice(&self.bytes);
+        seg.push(unused);
+        seg
+    }
+}
+
+#[test]
+fn rdpgfx_sink_parses_fragmented_uncompressed_and_zgfx_compressed_frames() {
+    let mut sink = RdpGfxSink::default();
+
+    // 1. Single uncompressed segment split across two DVC chunks containing
+    //    RESET_GRAPHICS + START_FRAME + END_FRAME(frame_id=11).
+    let mut payload = Vec::new();
+    push_rdpgfx_pdu(&mut payload, 0x000E, &[0u8; 24]); // RESET_GRAPHICS
+    push_rdpgfx_pdu(&mut payload, 0x000B, &[0, 0, 0, 0, 11, 0, 0, 0]); // START_FRAME
+    push_rdpgfx_pdu(&mut payload, 0x000C, &11u32.to_le_bytes()); // END_FRAME(11)
+
+    let mut single = Vec::with_capacity(2 + payload.len());
+    single.push(0xE0); // ZGFX_SEGMENTED_SINGLE
+    single.push(0x04); // uncompressed RDP8
+    single.extend_from_slice(&payload);
+
+    let mid = single.len() / 2;
+    assert_eq!(
+        sink.handle_dvc_chunk(true, Some(single.len()), &single[..mid]),
+        GfxBatch::default()
+    );
+    let batch = sink.handle_dvc_chunk(false, None, &single[mid..]);
+    assert_eq!(
+        batch,
+        GfxBatch {
+            reset_graphics: true,
+            end_frame_ids: vec![11],
+        }
+    );
+
+    // 2. ZGFX-compressed multipart segment using short literal tokens (0x00, 0x0C),
+    //    raw 1+8 literals, and a back-reference match to encode END_FRAME(frame_id=0x01010101).
+    //    END_FRAME(0x01010101) bytes = [0x0C, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01]
+    let mut bw = BitWriter::new();
+    // 0x0C via 8-bit literal token (prefix 252 = 0b11111100)
+    bw.push_bits(252, 8);
+    // Three 0x00 bytes via 5-bit literal token (prefix 24 = 0b11000)
+    for _ in 0..3 {
+        bw.push_bits(24, 5);
+    }
+    // Repeat the first 4 bytes [0x0C, 0x00, 0x00, 0x00] via match: distance=4 (prefix 17=10001 + 5-bit val 4),
+    // length=4 (len bit 1, stop bit 0, 2 extra bits = 0 -> 4 + 0 = 4)
+    bw.push_bits(17, 5);
+    bw.push_bits(4, 5);
+    bw.push_bits(1, 1);
+    bw.push_bits(0, 1);
+    bw.push_bits(0, 2);
+    // 0x01 via 5-bit literal token (prefix 25 = 0b11001), then overlapping RLE match distance=1, length=3 (bit 0)
+    bw.push_bits(25, 5);
+    bw.push_bits(17, 5);
+    bw.push_bits(1, 5);
+    bw.push_bits(0, 1);
+    let seg = bw.finish_zgfx_segment();
+
+    let mut multipart = Vec::new();
+    multipart.push(0xE1); // ZGFX_SEGMENTED_MULTIPART
+    push_u16_le(&mut multipart, 1); // segmentCount = 1
+    push_u32_le(&mut multipart, 12); // uncompressedSize = 12
+    push_u32_le(&mut multipart, seg.len() as u32);
+    multipart.extend_from_slice(&seg);
+
+    let batch2 = sink.handle_dvc_chunk(true, Some(multipart.len()), &multipart);
+    assert_eq!(
+        batch2,
+        GfxBatch {
+            reset_graphics: false,
+            end_frame_ids: vec![0x0101_0101],
+        }
+    );
 }

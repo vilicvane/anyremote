@@ -238,3 +238,7 @@
     1. **首连视口收敛期间映射浏览器即刻有声**：在 `ExclusiveVirtual` 按需唤醒后第一时间映射浏览器并播放视频（即便叠加首次 `MS-RDPEDISP` 切屏与 `1920→2880` 视口收敛），宿主机 5 秒收敛窗口与客户端有界指数退避重试确保音频自动拉起并在 `client.log` 记录 `Remote audio started`；静音应用（如终端、空载微信）在 WASAPI `±1` LSB TPDF 抖动下保持零音频包洪泛与零 QUIC 流重置。
     2. **同线程无主/工具弹出层正常呈现与交互（含微信表情面板）**：在映射的微信聊天窗口点击表情按钮，表情选择弹出层立即在客户端显示于正确位置且支持悬停、滚动与点击发表情，不误把 `WS_EX_TRANSPARENT` 辅助垫片窗或独立托盘菜单并入应用窗口族。
     3. **宿主机热路径减负与主线程阶段看门狗**：每窗口显式 AUMID（`SHGetPropertyStoreForWindow`）按窗口句柄分 TTL 缓存，不再在每次目录观测重复发起全量 Shell COM 调用；如再次发生任何 `>=1s` 主线程阻塞，`host.stderr.log` 在卡顿发生瞬间自动输出 `runtime_stall_watchdog stage=<stage> elapsed=<ms>ms detail=<id>` 精确锁定具体阻塞阶段。
+41. **`MS-RDPEGFX` 节拍确认防 `RDPUDD`/`dwm.exe`/WGC 僵死、独占显示持久化与无变化视口 WGC 保活**：
+    1. **服务升级重启后首次建连无 10 秒受限超时与 DPI 震荡**：升级重启 `AnyRemoteServer` 后从客户端按需唤醒 `ExclusiveVirtual`，服务端从 `protected\last-display.json` 直接以目标分辨率和 DPI（如 `2880×1920 @ 200%`）建立回环 RDP；即使发生短断连重连，独占虚拟屏不退回 `1920×1080 @ 100%`，`host.stderr.log` 无 `main_observe` / `msg_control` 多秒阻塞与客户端首连 `request_timeout` 受限提示。
+    2. **多窗口（含静态窗口）快速出帧不卡死与无变化视口秒切**：在映射播放视频的浏览器后继续映射并切换静态应用（微信、Windows Terminal 等），新映射窗口迅速完成首帧出图；对已处于目标分辨率/DPI 的窗口切换焦点触发空操作 `SetWindowViewport` 时保留既有 WGC 会话直接补发 IDR，不再出现 `wgc=0` / `viewport observation timed out at Frame` 卡死。
+    3. **退出独占会话零 10 秒 `dxgkrnl` 看门狗卡顿**：客户端断开或本机接管结束独占会话时，回环 RDP 立即冲刷待确认的 `RDPGFX_FRAME_ACKNOWLEDGE_PDU` 再关闭，Windows `LocalSessionManager` 断开耗时在 1 秒级完成且系统 Application 日志不再产生 `LKD_0x193_DxgkrnlLiveDump:81E` 实时核转储。

@@ -91,6 +91,7 @@ impl Runtime {
             deadline,
             hopped: false,
             topology_extended: false,
+            scale_changed: false,
             stage: Stage::Resizing(None, dpi),
         });
         Ok(())

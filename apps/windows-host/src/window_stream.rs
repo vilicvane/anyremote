@@ -369,6 +369,15 @@ impl WindowStream {
         Ok(self.next_mapping)
     }
 
+    /// Retires old pointer mappings and requests a fresh keyframe without
+    /// reopening WGC when geometry, monitor, and DPI did not change.
+    pub fn frame_barrier(&mut self) -> Result<u64> {
+        self.mappings.clear();
+        self.refresh()?;
+        self.request_keyframe();
+        Ok(self.next_mapping)
+    }
+
     pub fn sent(&mut self, delivered: bool) {
         if let Err(error) = self.media.borrow_mut().sent(self.identity.id, delivered) {
             crate::diagnostic!("media credit: {error:#}");

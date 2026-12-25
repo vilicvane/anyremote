@@ -25,9 +25,14 @@ use std::{
 };
 use windows::Win32::Foundation::HWND;
 
+/// Bounded wait before reopening WGC when no initial frame has arrived yet.
+/// Avoids tearing down a slow-starting WGC session every 160 ms before DWM
+/// delivers its first frame.
+const INITIAL_NO_FRAME_RETRY_AFTER: Duration = Duration::from_millis(1_000);
+const MAX_NO_FRAME_RESTARTS: u8 = 3;
 /// Bounded wait before reopening WGC on a static surface whose initial snapshot
 /// arrived before DWM's extended-frame geometry settled.
-const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(160);
+const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(250);
 const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
 /// Full capture cadence for the focused/active window; parked background
 /// windows step down to keep multi-window GPU decode and Wi-Fi bandwidth bounded.
@@ -160,10 +165,15 @@ impl Surface {
                 origin,
             }))
         })?;
+        let (retry_after, max_restarts) = if self.wgc_frames == 0 {
+            (INITIAL_NO_FRAME_RETRY_AFTER, MAX_NO_FRAME_RESTARTS)
+        } else {
+            (INITIAL_BIND_RETRY_AFTER, MAX_INITIAL_BIND_RESTARTS)
+        };
         if !resolved
             && self.needs_fresh_bind(&before)
-            && self.restarts < MAX_INITIAL_BIND_RESTARTS
-            && self.capture_started_at.elapsed() >= INITIAL_BIND_RETRY_AFTER
+            && self.restarts < max_restarts
+            && self.capture_started_at.elapsed() >= retry_after
         {
             self.binding.candidate = None;
             self.capture = start_surface_capture(
@@ -189,12 +199,18 @@ impl Surface {
         if self.binding.candidate.is_some() {
             return Some(16);
         }
+        let max_restarts = if self.wgc_frames == 0 {
+            MAX_NO_FRAME_RESTARTS
+        } else {
+            MAX_INITIAL_BIND_RESTARTS
+        };
         let missing_current_layout = self
             .binding
             .bound
             .as_ref()
             .is_none_or(|bound| bound.snapshot.layout_revision != self.last_layout_revision);
-        (missing_current_layout && self.restarts < MAX_INITIAL_BIND_RESTARTS).then_some(32)
+        (missing_current_layout && self.restarts < max_restarts)
+            .then_some(if self.wgc_frames == 0 { 100 } else { 32 })
     }
     fn observe(&mut self, snapshot: &WindowSnapshot, allow_translation: bool) -> bool {
         let Some(raw) = &mut self.binding.bound else {

@@ -135,6 +135,10 @@ impl Routes {
         self.scene_barrier(attachment, || stream.viewport_barrier())
     }
 
+    fn frame_barrier(&mut self, attachment: u64, stream: &mut WindowStream) -> Result<u64> {
+        self.scene_barrier(attachment, || stream.frame_barrier())
+    }
+
     fn drag_visual(
         &mut self,
         attachment: u64,
@@ -415,6 +419,22 @@ impl Runtime {
             self.media_routes.viewport_barrier(attachment, stream)?
         };
         self.advance_input_scene("window capture barrier");
+        Ok(floor)
+    }
+
+    pub(super) fn window_frame_barrier(&mut self, connection: u64, attachment: u64) -> Result<u64> {
+        self.require_selected(connection, attachment)?;
+        let floor = {
+            let stream = &mut self
+                .active
+                .as_mut()
+                .context("window attachment retired before frame barrier")?
+                .view
+                .window_mut()?
+                .stream;
+            self.media_routes.frame_barrier(attachment, stream)?
+        };
+        self.advance_input_scene("window frame barrier");
         Ok(floor)
     }
 

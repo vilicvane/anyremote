@@ -6,15 +6,17 @@
 //! without custom WRDS Session Providers, custom IDD drivers, or `TermService`
 //! restarts.
 //!
-//! Graphics overhead is eliminated via `MS-RDPEGFX` frame-acknowledgement
-//! backpressure (advertising `Microsoft::Windows::RDS::Graphics` capabilities
-//! and intentionally withholding `RDPGFX_FRAME_ACKNOWLEDGE_PDU`), keeping
-//! loopback traffic at `0 B/s` while preserving full-rate hardware D3D11 WGC
-//! and hardware NVENC/GPU encoding. Dynamic multi-monitor mixed-DPI layouts
-//! are driven live through `MS-RDPEDISP` (`Microsoft::Windows::RDS::DisplayControl`).
+//! Graphics overhead is minimized via paced `[MS-RDPEGFX]` frame
+//! acknowledgements (immediate during startup, `MS-RDPEDISP` layout changes,
+//! `RESET_GRAPHICS`, and teardown; 200 ms paced during steady state), keeping
+//! `RDPUDD`, `dwm.exe`, and hardware D3D11 WGC completely unblocked while
+//! avoiding full-rate RDP bitmap re-encoding overhead. Dynamic multi-monitor
+//! mixed-DPI layouts are driven live through `MS-RDPEDISP`
+//! (`Microsoft::Windows::RDS::DisplayControl`).
 
 mod client;
 mod protocol;
+mod rdpgfx;
 mod sspi;
 
 #[cfg(test)]

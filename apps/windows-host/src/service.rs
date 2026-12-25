@@ -999,7 +999,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
     let mut exclusive_wake_pending = false;
     let mut wake_allowed_at: Option<Instant> = None;
     let preferred_exclusive_display: Arc<Mutex<Option<InitialDisplaySpec>>> =
-        Arc::new(Mutex::new(None));
+        Arc::new(Mutex::new(InitialDisplaySpec::load(&protected_dir)));
     let mut last_error: Option<String> = None;
     let mut failed_exclusive_config: Option<ServerConfig> = None;
     let mut last_cmd_id = 0u64;

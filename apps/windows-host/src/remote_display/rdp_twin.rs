@@ -73,7 +73,6 @@ pub(crate) struct RdpTwinDisplays {
     grant: DisplayGrant,
     display_pipe: String,
     tracker: DisplayTracker,
-    original: Vec<DisplayMonitorSpec>,
     last: Vec<DisplayMonitorSpec>,
     last_submitted_at: Option<Instant>,
     resubmitted: bool,
@@ -274,10 +273,9 @@ impl RdpTwinDisplays {
             grant,
             display_pipe,
             tracker,
-            last: original.clone(),
+            last: original,
             last_submitted_at: None,
             resubmitted: false,
-            original,
             confirmed: None,
             work: Vec::new(),
         })
@@ -451,10 +449,11 @@ impl RdpTwinDisplays {
         authority.verify_display_grant(&self.grant, true)?;
         self.confirmed = None;
         self.restore_work(authority, true)?;
-        if self.last != self.original && !self.original.is_empty() {
-            submit_display_layout(&self.display_pipe, &self.original, true)?;
-            self.last = self.original.clone();
-        }
+        // Keep the exclusive virtual monitor at its current client-adapted
+        // resolution/DPI across brief disconnects/reconnects so reconnecting
+        // clients do not bounce the entire desktop back and forth between
+        // 192 DPI and 96 DPI. When the exclusive session itself exits, the
+        // loopback RDP connection closes and Windows returns to physical displays.
         Ok(())
     }
 }

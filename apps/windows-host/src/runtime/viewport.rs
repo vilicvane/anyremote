@@ -80,6 +80,7 @@ struct Request {
     cleanup_wait: Option<&'static str>,
     hopped: bool,
     topology_extended: bool,
+    scale_changed: bool,
     stage: Stage,
 }
 
@@ -168,6 +169,7 @@ impl Viewports {
             cleanup_wait: None,
             hopped: false,
             topology_extended: false,
+            scale_changed: false,
             stage: Stage::Frame {
                 target_dpi: None,
                 floor: 1,
@@ -414,6 +416,7 @@ impl Runtime {
             cleanup_wait: None,
             hopped: false,
             topology_extended: false,
+            scale_changed: false,
             stage: Stage::Admission,
         });
         self.advance_viewport();
@@ -1024,6 +1027,7 @@ impl Runtime {
             source.display.is_none() && !source.route.owns_connector(),
         )?;
         source.placement.begin_update()?;
+        let mut scale_changed = false;
         let (target_dpi, preserve_natural) =
             if let (Some(display), Some(requested)) = (&mut source.display, request.dpi) {
                 let current = display.observe(&self.authority, Some(target))?;
@@ -1044,6 +1048,8 @@ impl Runtime {
                             source.placement.cancel_scale();
                         }
                         return Err(error);
+                    } else {
+                        scale_changed = true;
                     }
                 }
                 (
@@ -1059,6 +1065,7 @@ impl Runtime {
             .as_mut()
             .context("viewport retired during display configuration")?;
         pending.cleanup_wait = None;
+        pending.scale_changed |= scale_changed;
         pending.stage = Stage::Display {
             target_dpi,
             preserve_natural,
@@ -1298,8 +1305,17 @@ impl Runtime {
             .as_mut()
             .context("viewport source retired")?;
         source.record_viewport_settled(owned_resize)?;
-        // Refresh even for pure DPI changes with identical client bounds.
-        let floor = self.window_capture_barrier(request.connection, request.attachment)?;
+        let pixels_invalidated =
+            owned_resize || request.hopped || request.topology_extended || request.scale_changed;
+        let floor = if pixels_invalidated {
+            // Reopen WGC after any display, DPI, monitor-hop, or resize change
+            // so stale pre-transition pixels cannot satisfy Stage::Frame.
+            self.window_capture_barrier(request.connection, request.attachment)?
+        } else {
+            // Pure no-op viewport: monitor, DPI, and size are unchanged. Retire
+            // old mappings and request a fresh IDR without tearing down WGC.
+            self.window_frame_barrier(request.connection, request.attachment)?
+        };
         self.viewport
             .request
             .as_mut()

@@ -29,7 +29,7 @@ use std::{
     mem::size_of,
     net::SocketAddr,
     os::windows::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -264,11 +264,13 @@ impl Drop for StandbyGate {
 const INITIAL_WIDTH: u16 = 1920;
 const INITIAL_HEIGHT: u16 = 1080;
 const INITIAL_SCALE_PERCENT: u32 = 100;
+const LAST_DISPLAY_FILE: &str = "last-display.json";
 
 /// Primary monitor geometry/scale cached from the most recent client workspace
-/// so repeat on-demand `ExclusiveVirtual` wakeups connect directly at the
-/// client's native resolution and DPI without a `192 -> 96 -> 192` thrash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// so repeat on-demand `ExclusiveVirtual` wakeups (including after service
+/// restarts) connect directly at the client's native resolution and DPI
+/// without a `192 -> 96 -> 192` thrash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InitialDisplaySpec {
     pub(crate) width: u16,
     pub(crate) height: u16,
@@ -286,6 +288,36 @@ impl Default for InitialDisplaySpec {
 }
 
 impl InitialDisplaySpec {
+    fn sanitized(self) -> Self {
+        Self {
+            width: (self.width.clamp(640, 8192) & !1),
+            height: self.height.clamp(480, 8192),
+            scale_percent: self.scale_percent.clamp(100, 500),
+        }
+    }
+
+    pub(crate) fn load(protected_dir: &Path) -> Option<Self> {
+        let bytes = std::fs::read(protected_dir.join(LAST_DISPLAY_FILE)).ok()?;
+        serde_json::from_slice::<Self>(&bytes)
+            .ok()
+            .map(Self::sanitized)
+    }
+
+    pub(crate) fn save(protected_dir: &Path, spec: Self) {
+        let clean = spec.sanitized();
+        let Ok(bytes) = serde_json::to_vec(&clean) else {
+            return;
+        };
+        let path = protected_dir.join(LAST_DISPLAY_FILE);
+        let tmp = protected_dir.join(format!("{LAST_DISPLAY_FILE}.tmp"));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path).or_else(|_| {
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(&path, &bytes)
+            });
+        }
+    }
+
     fn from_monitors(monitors: &[crate::loopback_rdp::DisplayMonitorSpec]) -> Option<Self> {
         let primary = monitors
             .iter()
@@ -608,6 +640,7 @@ impl DisplayPipeServer {
         pipe_name: String,
         user_sid: String,
         rdp: LoopbackRdpHandle,
+        protected_dir: PathBuf,
         preferred_initial: Arc<Mutex<Option<InitialDisplaySpec>>>,
     ) -> Result<Self> {
         // SAFETY: private manual-reset stop event for clean overlapped pipe shutdown.
@@ -627,6 +660,7 @@ impl DisplayPipeServer {
                     rdp,
                     worker_stop,
                     worker_allowed,
+                    &protected_dir,
                     preferred_initial,
                 )
             })
@@ -660,6 +694,7 @@ fn run_display_pipe_loop(
     rdp: LoopbackRdpHandle,
     stop_event: Arc<OwnedHandle>,
     allowed_host: Arc<Mutex<Option<(u32, u64)>>>,
+    protected_dir: &Path,
     preferred_initial: Arc<Mutex<Option<InitialDisplaySpec>>>,
 ) {
     let sddl = format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})");
@@ -731,19 +766,24 @@ fn run_display_pipe_loop(
             continue;
         }
 
-        let reply =
-            match handle_display_pipe_request(pipe.0, &rdp, &allowed_host, &preferred_initial) {
-                Ok(()) => DisplayPipeReply {
-                    ok: true,
-                    error: None,
-                    epoch_ended: false,
-                },
-                Err(err) => DisplayPipeReply {
-                    ok: false,
-                    error: Some(err.to_string()),
-                    epoch_ended: rdp.is_disconnected(),
-                },
-            };
+        let reply = match handle_display_pipe_request(
+            pipe.0,
+            &rdp,
+            &allowed_host,
+            protected_dir,
+            &preferred_initial,
+        ) {
+            Ok(()) => DisplayPipeReply {
+                ok: true,
+                error: None,
+                epoch_ended: false,
+            },
+            Err(err) => DisplayPipeReply {
+                ok: false,
+                error: Some(err.to_string()),
+                epoch_ended: rdp.is_disconnected(),
+            },
+        };
 
         if let Ok(bytes) = serde_json::to_vec(&reply) {
             let len = (bytes.len() as u32).to_le_bytes();
@@ -757,6 +797,7 @@ fn handle_display_pipe_request(
     pipe: HANDLE,
     rdp: &LoopbackRdpHandle,
     allowed_host: &Arc<Mutex<Option<(u32, u64)>>>,
+    protected_dir: &Path,
     preferred_initial: &Arc<Mutex<Option<InitialDisplaySpec>>>,
 ) -> Result<()> {
     let mut client_pid = 0u32;
@@ -799,7 +840,13 @@ fn handle_display_pipe_request(
     if !req.cleanup
         && let Some(spec) = InitialDisplaySpec::from_monitors(&req.monitors)
     {
-        *preferred_initial.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+        let mut slot = preferred_initial.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *slot != Some(spec);
+        *slot = Some(spec);
+        drop(slot);
+        if changed {
+            InitialDisplaySpec::save(protected_dir, spec);
+        }
     }
     rdp.apply_monitors(&req.monitors)
 }
@@ -1086,6 +1133,7 @@ impl ExclusiveRun {
             display_pipe,
             user_sid.clone(),
             rdp.handle(),
+            protected_dir.to_path_buf(),
             preferred_initial,
         ) {
             Ok(srv) => srv,
@@ -1350,5 +1398,34 @@ mod tests {
             })
         );
         assert_eq!(InitialDisplaySpec::from_monitors(&[]), None);
+    }
+
+    #[test]
+    fn initial_display_spec_persists_and_sanitizes_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-initial-display-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(InitialDisplaySpec::load(&dir), None);
+
+        InitialDisplaySpec::save(
+            &dir,
+            InitialDisplaySpec {
+                width: 2881,
+                height: 1920,
+                scale_percent: 200,
+            },
+        );
+        assert_eq!(
+            InitialDisplaySpec::load(&dir),
+            Some(InitialDisplaySpec {
+                width: 2880,
+                height: 1920,
+                scale_percent: 200,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

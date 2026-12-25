@@ -538,7 +538,14 @@ pub(crate) fn run(
                 break;
             }
             let mut stop = false;
-            for _ in 0..64 {
+            let batch_started = Instant::now();
+            for index in 0..64 {
+                if index > 0 && batch_started.elapsed() >= Duration::from_millis(16) {
+                    // Yield to PeekMessageW, viewport settling, and video
+                    // dispatch when a burst of control messages is slow;
+                    // `!receiver.is_empty()` below immediately re-enters.
+                    break;
+                }
                 let Ok(message) = receiver.try_recv() else {
                     break;
                 };
@@ -2567,8 +2574,17 @@ impl Runtime {
             return;
         }
         let mut published = false;
+        let t0 = Instant::now();
+        let mut t_discover = 0u128;
+        let mut t_eligible = 0u128;
+        let mut t_catalog = 0u128;
+        let mut t_dir = 0u128;
+        let mut window_count = 0usize;
         let result = (|| -> Result<()> {
             let desktop = discover(&self.tracker)?;
+            window_count = desktop.windows.len();
+            let after_discover = Instant::now();
+            t_discover = after_discover.saturating_duration_since(t0).as_millis();
             let revision = desktop.revision;
             let desktop_grant = desktop_revision
                 .map(|_| {
@@ -2577,6 +2593,10 @@ impl Runtime {
                     })
                 })
                 .transpose()?;
+            let after_eligible = Instant::now();
+            t_eligible = after_eligible
+                .saturating_duration_since(after_discover)
+                .as_millis();
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
@@ -2591,7 +2611,15 @@ impl Runtime {
             let observation = self
                 .catalog
                 .observe(desktop, desktop_grant.as_ref(), &mapped)?;
+            let after_catalog = Instant::now();
+            t_catalog = after_catalog
+                .saturating_duration_since(after_eligible)
+                .as_millis();
             let directory = observation.directory()?;
+            let after_dir = Instant::now();
+            t_dir = after_dir
+                .saturating_duration_since(after_catalog)
+                .as_millis();
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
@@ -2691,6 +2719,19 @@ impl Runtime {
             self.refresh_attention();
             Ok(())
         })();
+        let total_ms = t0.elapsed().as_millis();
+        if total_ms >= 500 {
+            crate::diagnostic!(
+                "observe_slow total={}ms ok={} windows={} discover={}ms eligible={}ms catalog={}ms dir={}ms",
+                total_ms,
+                result.is_ok(),
+                window_count,
+                t_discover,
+                t_eligible,
+                t_catalog,
+                t_dir,
+            );
+        }
         if let Err(error) = result {
             self.clear_asset_changes();
             if matches!(
