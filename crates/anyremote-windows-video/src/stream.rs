@@ -51,6 +51,31 @@ impl Encoder {
     pub fn request_keyframe(&mut self) {
         self.force_idr = true;
     }
+    /// Dynamically update the target mean and optional peak bitrate (bits/sec)
+    /// on the live encoder without resetting the reference chain or bumping
+    /// stream generation. Failures leave the encoder unpoisoned and usable.
+    pub fn set_bitrate(&mut self, bitrate: u32, peak_bitrate: Option<u32>) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::message(
+                ErrorKind::ResetRequired,
+                "encoder requires a new generation",
+            ));
+        }
+        if bitrate == 0 || peak_bitrate.is_some_and(|peak| peak < bitrate) {
+            return Err(Error::invalid(
+                "bitrate must be positive and optional peak bitrate must be >= bitrate",
+            ));
+        }
+        if self.options.bitrate == bitrate && self.options.peak_bitrate == peak_bitrate {
+            return Ok(());
+        }
+        self.codec
+            .set_bitrate(bitrate, peak_bitrate)
+            .map_err(Error::from)?;
+        self.options.bitrate = bitrate;
+        self.options.peak_bitrate = peak_bitrate;
+        Ok(())
+    }
     /// Replace the reference chain atomically with a strictly newer generation.
     /// Failure to construct the replacement leaves the previous encoder intact.
     pub fn reconfigure(

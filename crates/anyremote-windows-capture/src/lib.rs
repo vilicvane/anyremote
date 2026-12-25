@@ -203,6 +203,25 @@ impl Capture {
             timestamp: frame.timestamp_100ns,
         }))
     }
+    /// Dynamically update WGC's minimum update interval on this live capture
+    /// session (`0` removes the producer limit). Does not recreate the frame
+    /// pool or invalidate previously captured GPU frames.
+    pub fn set_max_fps(&mut self, max_fps: u16) -> Result<(), Error> {
+        if self.0.is_closed() {
+            return Err(Error {
+                kind: ErrorKind::SourceClosed,
+                source: anyhow::anyhow!("capture source closed"),
+            });
+        }
+        self.0.set_max_fps(max_fps).map_err(|e| Error {
+            kind: if self.0.is_closed() {
+                ErrorKind::SourceClosed
+            } else {
+                ErrorKind::Platform
+            },
+            source: e,
+        })
+    }
     /// Whether WGC has reported the source closed.
     pub fn is_closed(&self) -> bool {
         self.0.is_closed()

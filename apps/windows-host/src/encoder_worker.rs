@@ -33,29 +33,59 @@ const FRAME_RATE: [u32; 2] = [60, 1];
 const FRAME_DURATION_100NS: i64 = 166_667;
 const GOP_FRAMES: u32 = 600;
 const REFERENCE_PIXELS: u64 = 1920 * 1080;
-const REFERENCE_MEAN_BITRATE: u64 = 16_000_000;
-const REFERENCE_PEAK_BITRATE: u64 = 28_000_000;
-const MIN_MEAN_BITRATE: u32 = 6_000_000;
-const MAX_MEAN_BITRATE: u32 = 48_000_000;
-const MIN_PEAK_BITRATE: u32 = 12_000_000;
-const MAX_PEAK_BITRATE: u32 = 64_000_000;
+const ACTIVE_REFERENCE_MEAN_BITRATE: u64 = 12_000_000;
+const ACTIVE_REFERENCE_PEAK_BITRATE: u64 = 20_000_000;
+const ACTIVE_MIN_MEAN_BITRATE: u32 = 6_000_000;
+const ACTIVE_MAX_MEAN_BITRATE: u32 = 28_000_000;
+const ACTIVE_MIN_PEAK_BITRATE: u32 = 10_000_000;
+const ACTIVE_MAX_PEAK_BITRATE: u32 = 42_000_000;
+const BACKGROUND_REFERENCE_MEAN_BITRATE: u64 = 3_000_000;
+const BACKGROUND_REFERENCE_PEAK_BITRATE: u64 = 5_000_000;
+const BACKGROUND_MIN_MEAN_BITRATE: u32 = 2_000_000;
+const BACKGROUND_MAX_MEAN_BITRATE: u32 = 6_000_000;
+const BACKGROUND_MIN_PEAK_BITRATE: u32 = 4_000_000;
+const BACKGROUND_MAX_PEAK_BITRATE: u32 = 10_000_000;
 
-fn bitrate_for_size(size: [u32; 2]) -> (u32, u32) {
+fn bitrate_for_size(size: [u32; 2], focused: bool) -> (u32, u32) {
+    let (ref_mean, ref_peak, min_mean, max_mean, min_peak, max_peak) = if focused {
+        (
+            ACTIVE_REFERENCE_MEAN_BITRATE,
+            ACTIVE_REFERENCE_PEAK_BITRATE,
+            ACTIVE_MIN_MEAN_BITRATE,
+            ACTIVE_MAX_MEAN_BITRATE,
+            ACTIVE_MIN_PEAK_BITRATE,
+            ACTIVE_MAX_PEAK_BITRATE,
+        )
+    } else {
+        (
+            BACKGROUND_REFERENCE_MEAN_BITRATE,
+            BACKGROUND_REFERENCE_PEAK_BITRATE,
+            BACKGROUND_MIN_MEAN_BITRATE,
+            BACKGROUND_MAX_MEAN_BITRATE,
+            BACKGROUND_MIN_PEAK_BITRATE,
+            BACKGROUND_MAX_PEAK_BITRATE,
+        )
+    };
     let pixels = u64::from(size[0]).saturating_mul(u64::from(size[1]));
     let mean = pixels
-        .saturating_mul(REFERENCE_MEAN_BITRATE)
+        .saturating_mul(ref_mean)
         .div_ceil(REFERENCE_PIXELS)
-        .clamp(u64::from(MIN_MEAN_BITRATE), u64::from(MAX_MEAN_BITRATE)) as u32;
+        .clamp(u64::from(min_mean), u64::from(max_mean)) as u32;
     let peak = pixels
-        .saturating_mul(REFERENCE_PEAK_BITRATE)
+        .saturating_mul(ref_peak)
         .div_ceil(REFERENCE_PIXELS)
-        .clamp(u64::from(MIN_PEAK_BITRATE), u64::from(MAX_PEAK_BITRATE))
+        .clamp(u64::from(min_peak), u64::from(max_peak))
         .max(u64::from(mean)) as u32;
     (mean, peak)
 }
 
-fn options_for_size(base: &EncoderOptions, size: [u32; 2], alpha: AlphaMode) -> EncoderOptions {
-    let (bitrate, peak) = bitrate_for_size(size);
+fn options_for_size(
+    base: &EncoderOptions,
+    size: [u32; 2],
+    alpha: AlphaMode,
+    focused: bool,
+) -> EncoderOptions {
+    let (bitrate, peak) = bitrate_for_size(size, focused);
     EncoderOptions {
         bitrate,
         peak_bitrate: Some(peak),
@@ -70,6 +100,7 @@ pub(crate) struct Job {
     pub captured: i64,
     pub keyframe: bool,
     pub preserve_alpha: bool,
+    pub focused: bool,
     pub cancellation: Cancellation,
 }
 
@@ -110,10 +141,17 @@ impl EncoderWorker {
                         native::wake_thread(self.0, self.1);
                     }
                 }
+                struct ActiveEncoder {
+                    attachment: u64,
+                    encoder: Encoder,
+                    last_timestamp: i64,
+                    alpha: AlphaMode,
+                    bitrate: (u32, u32),
+                }
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
                 let _apartment = native::Apartment::new()?;
                 let mut green_input_monitor = HostGreenInputMonitor::new(device.clone());
-                let mut current: Option<(u64, Encoder, i64, AlphaMode)> = None;
+                let mut current: Option<ActiveEncoder> = None;
                 let mut options = EncoderOptions {
                     backend: if software {
                         EncoderBackend::Software
@@ -121,8 +159,8 @@ impl EncoderWorker {
                         EncoderBackend::Hardware
                     },
                     frame_rate: FRAME_RATE,
-                    bitrate: MIN_MEAN_BITRATE,
-                    peak_bitrate: Some(MIN_PEAK_BITRATE),
+                    bitrate: ACTIVE_MIN_MEAN_BITRATE,
+                    peak_bitrate: Some(ACTIVE_MIN_PEAK_BITRATE),
                     gop_frames: GOP_FRAMES,
                     alpha: AlphaMode::Opaque,
                     ..Default::default()
@@ -149,10 +187,15 @@ impl EncoderWorker {
                             } else {
                                 AlphaMode::Opaque
                             };
-                            let sized_options = options_for_size(&options, size, desired_alpha);
+                            let sized_options =
+                                options_for_size(&options, size, desired_alpha, job.focused);
+                            let target_bitrate = (
+                                sized_options.bitrate,
+                                sized_options.peak_bitrate.unwrap_or(sized_options.bitrate),
+                            );
                             if current
                                 .as_ref()
-                                .is_none_or(|(id, _, _, _)| *id != job.attachment)
+                                .is_none_or(|active| active.attachment != job.attachment)
                             {
                                 let desc = StreamDescription {
                                     stream_id: job.attachment,
@@ -170,36 +213,49 @@ impl EncoderWorker {
                                             "hardware H.264 encoder unavailable ({hw_err}); falling back to software encoder"
                                         );
                                         options.backend = EncoderBackend::Software;
-                                        let fallback =
-                                            options_for_size(&options, size, desired_alpha);
+                                        let fallback = options_for_size(
+                                            &options,
+                                            size,
+                                            desired_alpha,
+                                            job.focused,
+                                        );
                                         Encoder::new(device.clone(), desc, fallback)?
                                     }
                                     Err(err) => return Err(err.into()),
                                 };
                                 crate::diagnostic!(
-                                    "H.264 encoder initialized: attachment={} adapter={} backend={} size={}x{} alpha={:?} bitrate={}..={}bps",
+                                    "H.264 encoder initialized: attachment={} adapter={} backend={} size={}x{} alpha={:?} focused={} bitrate={}..={}bps",
                                     job.attachment,
                                     adapter_name(&device),
                                     next.backend_name(),
                                     size[0],
                                     size[1],
                                     desired_alpha,
-                                    sized_options.bitrate,
-                                    sized_options.peak_bitrate.unwrap_or(sized_options.bitrate),
+                                    job.focused,
+                                    target_bitrate.0,
+                                    target_bitrate.1,
                                 );
-                                current = Some((job.attachment, next, 0, desired_alpha));
+                                current = Some(ActiveEncoder {
+                                    attachment: job.attachment,
+                                    encoder: next,
+                                    last_timestamp: 0,
+                                    alpha: desired_alpha,
+                                    bitrate: target_bitrate,
+                                });
                             }
-                            let (_, encoder, last_time, current_alpha) =
-                                current.as_mut().expect("encoder initialized");
-                            if encoder.description().size != size || *current_alpha != desired_alpha
+                            let active = current.as_mut().expect("encoder initialized");
+                            if active.encoder.description().size != size
+                                || active.alpha != desired_alpha
                             {
-                                let generation = encoder
+                                let generation = active
+                                    .encoder
                                     .description()
                                     .generation
                                     .checked_add(1)
                                     .context("video generation exhausted")?;
-                                let reconfigured = options_for_size(&options, size, desired_alpha);
-                                encoder.reconfigure(
+                                let reconfigured =
+                                    options_for_size(&options, size, desired_alpha, job.focused);
+                                active.encoder.reconfigure(
                                     StreamDescription {
                                         stream_id: job.attachment,
                                         generation,
@@ -207,18 +263,29 @@ impl EncoderWorker {
                                     },
                                     reconfigured,
                                 )?;
-                                *current_alpha = desired_alpha;
+                                active.alpha = desired_alpha;
+                                active.bitrate = target_bitrate;
+                            } else if active.bitrate != target_bitrate {
+                                // Live focus tier change updates MFT rate control in place without
+                                // tearing down the reference chain or forcing a keyframe.
+                                let _ = active
+                                    .encoder
+                                    .set_bitrate(target_bitrate.0, Some(target_bitrate.1));
+                                active.bitrate = target_bitrate;
                             }
                             if job.keyframe {
-                                encoder.request_keyframe();
+                                active.encoder.request_keyframe();
                             }
-                            let timestamp = job
-                                .captured
-                                .max(last_time.checked_add(1).context("video time exhausted")?);
+                            let timestamp = job.captured.max(
+                                active
+                                    .last_timestamp
+                                    .checked_add(1)
+                                    .context("video time exhausted")?,
+                            );
                             if let Some(monitor) = green_input_monitor.as_mut() {
                                 monitor.observe(&job.image, job.attachment, job.keyframe);
                             }
-                            let packet = encoder.encode(
+                            let packet = active.encoder.encode(
                                 &job.image,
                                 FrameTiming {
                                     timestamp_100ns: timestamp,
@@ -229,7 +296,7 @@ impl EncoderWorker {
                                     cancellation: &job.cancellation,
                                 },
                             )?;
-                            *last_time = timestamp;
+                            active.last_timestamp = timestamp;
                             Ok(packet)
                         })();
                         if diagnostics {
@@ -553,21 +620,44 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_scales_with_window_area_within_bounds() {
+    fn bitrate_scales_with_window_area_and_focus_tier_within_bounds() {
         assert_eq!(
-            bitrate_for_size([400, 300]),
-            (MIN_MEAN_BITRATE, MIN_PEAK_BITRATE)
+            bitrate_for_size([400, 300], true),
+            (ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE)
         );
         assert_eq!(
-            bitrate_for_size([1920, 1080]),
-            (REFERENCE_MEAN_BITRATE as u32, REFERENCE_PEAK_BITRATE as u32)
+            bitrate_for_size([1920, 1080], true),
+            (
+                ACTIVE_REFERENCE_MEAN_BITRATE as u32,
+                ACTIVE_REFERENCE_PEAK_BITRATE as u32
+            )
         );
-        let (surface_mean, surface_peak) = bitrate_for_size([2880, 1824]);
-        assert!((36_000_000..=MAX_MEAN_BITRATE).contains(&surface_mean));
-        assert!(surface_peak >= surface_mean && surface_peak <= MAX_PEAK_BITRATE);
+        let (surface_mean, surface_peak) = bitrate_for_size([2880, 1824], true);
         assert_eq!(
-            bitrate_for_size([3840, 2160]),
-            (MAX_MEAN_BITRATE, MAX_PEAK_BITRATE)
+            (surface_mean, surface_peak),
+            (ACTIVE_MAX_MEAN_BITRATE, ACTIVE_MAX_PEAK_BITRATE)
         );
+        assert_eq!(
+            bitrate_for_size([3840, 2160], true),
+            (ACTIVE_MAX_MEAN_BITRATE, ACTIVE_MAX_PEAK_BITRATE)
+        );
+
+        assert_eq!(
+            bitrate_for_size([400, 300], false),
+            (BACKGROUND_MIN_MEAN_BITRATE, BACKGROUND_MIN_PEAK_BITRATE)
+        );
+        assert_eq!(
+            bitrate_for_size([1920, 1080], false),
+            (
+                BACKGROUND_REFERENCE_MEAN_BITRATE as u32,
+                BACKGROUND_REFERENCE_PEAK_BITRATE as u32
+            )
+        );
+        let (bg_mean, bg_peak) = bitrate_for_size([2880, 1824], false);
+        assert_eq!(
+            (bg_mean, bg_peak),
+            (BACKGROUND_MAX_MEAN_BITRATE, BACKGROUND_MAX_PEAK_BITRATE)
+        );
+        assert!(bg_mean < surface_mean / 4);
     }
 }

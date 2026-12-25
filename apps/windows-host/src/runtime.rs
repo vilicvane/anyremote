@@ -65,6 +65,11 @@ mod viewport_placement;
 mod viewport_resize;
 use cleanup::CleanupRecovery;
 
+pub(crate) struct VideoDelivery {
+    pub frame: VideoFrame,
+    pub high_priority: bool,
+}
+
 pub(crate) enum Outbound {
     Control(ServerEvent),
     Input(ServerEvent),
@@ -96,7 +101,7 @@ pub(crate) enum Message {
     Connect {
         peer: String,
         events: crate::network::outbox::Sender,
-        media: mpsc::Sender<VideoFrame>,
+        media: mpsc::Sender<VideoDelivery>,
         audio: mpsc::Sender<crate::audio::Delivery>,
         microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
         cancellation: Cancellation,
@@ -168,7 +173,7 @@ pub(crate) struct Settings {
 struct Client {
     peer: String,
     events: crate::network::outbox::Sender,
-    media: mpsc::Sender<VideoFrame>,
+    media: mpsc::Sender<VideoDelivery>,
     audio: mpsc::Sender<crate::audio::Delivery>,
     microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
     cancellation: Cancellation,

@@ -7,13 +7,19 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
 /// Bounded exponential backoff when a desired-online remote host restarts or
 /// drops connectivity, avoiding tight QUIC handshake loops while recovering promptly.
 const RECONNECT_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
+/// Grace window after the exclusive-mode standby gate acknowledges mTLS and
+/// closes with `"waking exclusive session"` while loopback RDP and the host
+/// process start on UDP 47990. Keeps UI status steadily `"connecting"`.
+const EXCLUSIVE_WAKEUP_GRACE: Duration = Duration::from_secs(20);
+/// Steady poll interval while waiting for an exclusive host session to bind.
+const EXCLUSIVE_WAKEUP_POLL_DELAY: Duration = Duration::from_millis(600);
 
 pub(super) struct ObserveOutcome {
     pub changed: bool,
@@ -26,6 +32,7 @@ pub(super) struct Entry {
     pub session: Option<RemoteSession>,
     pub desired_online: bool,
     pub suppress_reconnect_on_offline: bool,
+    pub waking_until: Option<Instant>,
     pub reconnect_failures: u32,
     pub reconnect_generation: u64,
     pub reconnect_task: Option<tauri::async_runtime::JoinHandle<()>>,
@@ -36,12 +43,20 @@ impl Entry {
         self.session.is_some() && self.directory.backends[0].status != "offline"
     }
 
+    fn active_or_waking(&self, now: Instant) -> bool {
+        self.connected_or_starting() || self.waking_until.is_some_and(|until| now < until)
+    }
+
     fn cancel_reconnect_timer(&mut self) {
         self.reconnect_generation = self.reconnect_generation.wrapping_add(1);
         if let Some(task) = self.reconnect_task.take() {
             task.abort();
         }
     }
+}
+
+fn is_exclusive_wakeup_reason(description: &str) -> bool {
+    description.contains("waking exclusive session")
 }
 
 /// Returns `Some(friendly_message)` when the disconnect reason represents a
@@ -141,7 +156,7 @@ impl Remotes {
         }
         if let Ok(entry) = self.entry(&config.backend_id)
             && !entry.config.same_endpoint(config)
-            && entry.connected_or_starting()
+            && entry.active_or_waking(Instant::now())
         {
             return Err("请先断开连接，再更换地址或身份文件。".into());
         }
@@ -167,10 +182,11 @@ impl Remotes {
         if entry.connected_or_starting() {
             return Ok(None);
         }
+        let now = Instant::now();
         if self.entries.iter().any(|other| {
             other.config.backend_id != id
                 && other.config.address == entry.config.address
-                && other.connected_or_starting()
+                && other.active_or_waking(now)
         }) {
             return Err("该地址已有连接，请先断开后再连接。".into());
         }
@@ -188,6 +204,7 @@ impl Remotes {
             return Ok(false);
         }
         self.check(&config)?;
+        let now = Instant::now();
         if !config.temporary
             && let Some(previous) = self
                 .entries
@@ -195,7 +212,7 @@ impl Remotes {
                 .find(|e| {
                     e.config.temporary
                         && e.config.address == config.address
-                        && !e.connected_or_starting()
+                        && !e.active_or_waking(now)
                 })
                 .map(|e| e.config.backend_id.clone())
         {
@@ -206,6 +223,7 @@ impl Remotes {
                 entry.cancel_reconnect_timer();
                 entry.desired_online = false;
                 entry.suppress_reconnect_on_offline = false;
+                entry.waking_until = None;
                 entry.reconnect_failures = 0;
                 let previous = entry.session.take();
                 let address = entry.config.address;
@@ -223,6 +241,7 @@ impl Remotes {
                 session: None,
                 desired_online: false,
                 suppress_reconnect_on_offline: false,
+                waking_until: None,
                 reconnect_failures: 0,
                 reconnect_generation: 0,
                 reconnect_task: None,
@@ -244,6 +263,7 @@ impl Remotes {
             entry.suppress_reconnect_on_offline = false;
             entry.reconnect_failures = 0;
         } else {
+            entry.waking_until = None;
             entry.cancel_reconnect_timer();
         }
         Ok(())
@@ -255,6 +275,7 @@ impl Remotes {
         if let Ok(entry) = self.entry_mut(id) {
             entry.desired_online = false;
             entry.suppress_reconnect_on_offline = true;
+            entry.waking_until = None;
             entry.reconnect_failures = 0;
             entry.cancel_reconnect_timer();
         }
@@ -313,7 +334,15 @@ impl Remotes {
         let entry = self.entry_mut(id)?;
         entry.cancel_reconnect_timer();
         let address = entry.config.address;
-        entry.directory = entry.config.initial_directory();
+        let now = Instant::now();
+        entry.directory = if entry.waking_until.is_some_and(|until| now < until) {
+            entry
+                .config
+                .directory("connecting", "正在等待远端独占会话就绪…")
+        } else {
+            entry.waking_until = None;
+            entry.config.initial_directory()
+        };
         let previous = entry.session.replace(session.clone());
         self.schedule(address, previous, Some(session));
         Ok(())
@@ -323,6 +352,7 @@ impl Remotes {
         let entry = self.entry_mut(id)?;
         entry.desired_online = false;
         entry.suppress_reconnect_on_offline = false;
+        entry.waking_until = None;
         entry.reconnect_failures = 0;
         entry.cancel_reconnect_timer();
         entry.directory = entry.config.directory("offline", "已断开连接。");
@@ -366,11 +396,16 @@ impl Remotes {
         }
     }
 
-    pub fn observe(
+    pub fn observe(&mut self, id: &str, attempt: Attempt, directory: Directory) -> ObserveOutcome {
+        self.observe_at(id, attempt, directory, Instant::now())
+    }
+
+    pub(super) fn observe_at(
         &mut self,
         id: &str,
         attempt: Attempt,
         mut directory: Directory,
+        now: Instant,
     ) -> ObserveOutcome {
         let closed = self.closed;
         let Ok(entry) = self.entry_mut(id) else {
@@ -399,13 +434,16 @@ impl Remotes {
         if status == "online" {
             entry.reconnect_failures = 0;
             entry.suppress_reconnect_on_offline = false;
+            entry.waking_until = None;
         } else if is_local_return_status(&status, &description) {
             entry.reconnect_failures = 0;
             entry.desired_online = false;
             entry.suppress_reconnect_on_offline = true;
+            entry.waking_until = None;
             entry.cancel_reconnect_timer();
         } else if status == "restricted" {
             entry.reconnect_failures = 0;
+            entry.waking_until = None;
         }
         let mut reconnect = None;
         if status == "offline" {
@@ -416,11 +454,13 @@ impl Remotes {
             if entry.suppress_reconnect_on_offline {
                 entry.suppress_reconnect_on_offline = false;
                 entry.desired_online = false;
+                entry.waking_until = None;
                 entry.reconnect_failures = 0;
                 entry.cancel_reconnect_timer();
                 entry.directory.backends[0].description = "已将会话控制权交还给远端电脑。".into();
             } else if let Some(friendly) = permanent_disconnect_message(&description) {
                 entry.desired_online = false;
+                entry.waking_until = None;
                 entry.reconnect_failures = 0;
                 entry.cancel_reconnect_timer();
                 if !friendly.is_empty() {
@@ -428,10 +468,29 @@ impl Remotes {
                 }
             } else if entry.desired_online && !closed {
                 entry.cancel_reconnect_timer();
-                let index = (entry.reconnect_failures as usize).min(RECONNECT_BACKOFF_MS.len() - 1);
-                let delay = Duration::from_millis(RECONNECT_BACKOFF_MS[index]);
-                entry.reconnect_failures = entry.reconnect_failures.saturating_add(1);
-                reconnect = Some((entry.reconnect_generation, delay));
+                if is_exclusive_wakeup_reason(&description) {
+                    entry.waking_until = Some(now + EXCLUSIVE_WAKEUP_GRACE);
+                    entry.reconnect_failures = 0;
+                    entry.directory = entry
+                        .config
+                        .directory("connecting", "正在唤醒远端独占会话…");
+                    reconnect = Some((entry.reconnect_generation, EXCLUSIVE_WAKEUP_POLL_DELAY));
+                } else if entry.waking_until.is_some_and(|until| now < until) {
+                    entry.reconnect_failures = 0;
+                    entry.directory = entry
+                        .config
+                        .directory("connecting", "正在等待远端独占会话就绪…");
+                    reconnect = Some((entry.reconnect_generation, EXCLUSIVE_WAKEUP_POLL_DELAY));
+                } else {
+                    entry.waking_until = None;
+                    let index =
+                        (entry.reconnect_failures as usize).min(RECONNECT_BACKOFF_MS.len() - 1);
+                    let delay = Duration::from_millis(RECONNECT_BACKOFF_MS[index]);
+                    entry.reconnect_failures = entry.reconnect_failures.saturating_add(1);
+                    reconnect = Some((entry.reconnect_generation, delay));
+                }
+            } else {
+                entry.waking_until = None;
             }
             self.schedule(address, previous, None);
         }

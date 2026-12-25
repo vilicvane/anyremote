@@ -3,7 +3,7 @@
 use anyremote_session::media::VideoFrame;
 use std::collections::{BTreeMap, VecDeque};
 
-const CAPACITY: usize = 5;
+const CAPACITY: usize = 8;
 /// Maximum out-of-order delta frames buffered while waiting for an earlier
 /// pipelined QUIC unidirectional video stream before declaring real frame loss.
 const MAX_REORDER_LAG: usize = 2;
@@ -332,15 +332,15 @@ mod tests {
         let mut queue = FrameQueue::new();
         queue.push(frame(1, true));
         assert!(queue.pop().unwrap().reset_decoder);
-        for seq in 2..=8 {
+        for seq in 2..=10 {
             queue.push(frame(seq, false));
         }
         assert!(queue.pop().is_none());
-        assert_eq!(queue.notice(), Some((7, true, 2)));
-        queue.push(frame(9, true));
-        queue.push(frame(10, false));
+        assert_eq!(queue.notice(), Some((9, true, 2)));
+        queue.push(frame(11, true));
+        queue.push(frame(12, false));
         let recovered = queue.pop().unwrap();
-        assert_eq!(recovered.frame.header.sequence, 9);
+        assert_eq!(recovered.frame.header.sequence, 11);
         assert!(recovered.reset_decoder);
         assert!(!queue.pop().unwrap().reset_decoder);
     }
@@ -351,12 +351,12 @@ mod tests {
         queue.push(frame(1, false));
         assert_eq!(queue.notice(), Some((1, true, 1)));
         queue.push(frame(2, true));
-        for sequence in 3..=7 {
+        for sequence in 3..=10 {
             queue.push(frame(sequence, false));
         }
-        assert_eq!(queue.notice(), Some((7, true, 2)));
-        queue.push(frame(8, false));
-        assert_eq!(queue.notice(), Some((8, true, 2)));
+        assert_eq!(queue.notice(), Some((10, true, 2)));
+        queue.push(frame(11, false));
+        assert_eq!(queue.notice(), Some((11, true, 2)));
     }
 
     #[test]
@@ -378,7 +378,7 @@ mod tests {
         };
         assert!(routes.push(for_view(1, 1, true)));
         assert!(routes.push(for_view(2, 1, true)));
-        for seq in 2..8 {
+        for seq in 2..=9 {
             routes.push(for_view(1, seq, false));
         }
         assert!(first.lock().unwrap().pop().is_none());

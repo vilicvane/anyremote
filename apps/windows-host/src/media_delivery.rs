@@ -5,23 +5,42 @@ use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
 
-/// Pipeline up to two encoded frames in flight per attachment so capture/encode
-/// overlaps with one Wi-Fi/Tailscale RTT without building a multi-frame queue.
-const MAX_IN_FLIGHT: u8 = 2;
+/// Pipeline up to two encoded frames in flight for an active/focused attachment
+/// so capture/encode overlaps with one Wi-Fi/Tailscale RTT without building a
+/// multi-frame queue. Parked background attachments stay at one frame in flight.
+pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 2;
+pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
-#[derive(Default)]
 struct Delivery {
     dirty: bool,
     force_keyframe: bool,
     encoding: bool,
     sending: u8,
+    max_in_flight: u8,
     /// While an IDR is in flight on the wire, wait for it to finish before
     /// starting a smaller P-frame on a competing QUIC uni stream so the IDR
     /// receives full pacing bandwidth and cannot be overtaken by `IDR+1`.
     keyframe_in_flight: bool,
 }
 
+impl Default for Delivery {
+    fn default() -> Self {
+        Self {
+            dirty: false,
+            force_keyframe: false,
+            encoding: false,
+            sending: 0,
+            max_in_flight: ACTIVE_MAX_IN_FLIGHT,
+            keyframe_in_flight: false,
+        }
+    }
+}
+
 impl Delivery {
+    fn set_max_in_flight(&mut self, limit: u8) {
+        self.max_in_flight = limit.clamp(BACKGROUND_MAX_IN_FLIGHT, ACTIVE_MAX_IN_FLIGHT);
+    }
+
     fn request_keyframe(&mut self) {
         self.force_keyframe = true;
         self.dirty = true;
@@ -31,7 +50,7 @@ impl Delivery {
         let limit = if self.keyframe_in_flight {
             0
         } else {
-            MAX_IN_FLIGHT
+            self.max_in_flight
         };
         self.dirty && !self.encoding && self.sending < limit
     }
@@ -117,6 +136,9 @@ impl<S> MediaDelivery<S> {
     pub fn request_keyframe(&mut self) {
         self.state.request_keyframe();
     }
+    pub fn set_max_in_flight(&mut self, limit: u8) {
+        self.state.set_max_in_flight(limit);
+    }
     pub fn ready(&self) -> bool {
         self.state.ready()
     }
@@ -130,6 +152,7 @@ impl<S> MediaDelivery<S> {
         image: Image,
         picture: Picture<S>,
         preserve_alpha: bool,
+        focused: bool,
     ) -> Result<()> {
         if worker.submit(Job {
             attachment: self.attachment,
@@ -137,6 +160,7 @@ impl<S> MediaDelivery<S> {
             captured: picture.captured,
             keyframe: self.state.force_keyframe,
             preserve_alpha,
+            focused,
             cancellation: self.cancellation.clone(),
         })? {
             self.pending = Some(picture);
@@ -260,6 +284,27 @@ mod tests {
         assert!(!delivery.ready(), "delta must wait for in-flight IDR");
         delivery.sent(true);
         assert!(delivery.ready() && !delivery.force_keyframe);
+    }
+
+    #[test]
+    fn background_delivery_bounds_in_flight_to_one_and_restores_pipelining_on_focus() {
+        let mut delivery = Delivery {
+            dirty: true,
+            ..Default::default()
+        };
+        delivery.set_max_in_flight(BACKGROUND_MAX_IN_FLIGHT);
+        delivery.submitted();
+        delivery.encoded(true, false);
+        delivery.dirty = true;
+        assert!(!delivery.ready(), "background view caps in-flight at 1");
+        delivery.set_max_in_flight(ACTIVE_MAX_IN_FLIGHT);
+        assert!(delivery.ready(), "promoting to active restores 2 in-flight");
+        delivery.submitted();
+        delivery.encoded(true, false);
+        delivery.dirty = true;
+        assert!(!delivery.ready());
+        delivery.sent(true);
+        assert!(delivery.ready());
     }
 
     #[test]

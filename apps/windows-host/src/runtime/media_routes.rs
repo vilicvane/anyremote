@@ -228,20 +228,29 @@ impl Routes {
         Ok(())
     }
 
-    pub(super) fn flush(&mut self, clients: &HashMap<u64, Client>) -> Vec<u64> {
+    pub(super) fn flush(
+        &mut self,
+        clients: &HashMap<u64, Client>,
+        active: Option<u64>,
+    ) -> Vec<u64> {
         let mut failed = Vec::new();
         let count = self.slots.len();
-        let start = self.cursor;
-        for offset in 0..count {
-            let index = (start + offset) % count;
-            let slot = &mut self.slots[index];
+        if count == 0 {
+            return failed;
+        }
+        let active_index = active.and_then(|id| {
+            self.slots
+                .iter()
+                .position(|slot| slot.attachment == Some(id))
+        });
+        let try_send_slot = |slot: &mut Slot, high_priority: bool, failed: &mut Vec<u64>| -> bool {
             let Some(pending) = slot.pending.as_ref() else {
-                continue;
+                return false;
             };
             let connection = pending.connection;
             let Some(client) = clients.get(&connection) else {
                 slot.pending = None;
-                continue;
+                return false;
             };
             match client.media.try_reserve() {
                 Ok(permit) => {
@@ -253,17 +262,37 @@ impl Routes {
                         .try_send(Outbound::Control(pending.mapping))
                         .is_ok()
                     {
-                        permit.send(pending.frame);
-                        self.cursor = (index + 1) % count;
+                        permit.send(VideoDelivery {
+                            frame: pending.frame,
+                            high_priority,
+                        });
+                        true
                     } else {
                         let _ = client.cancellation.cancel();
                         failed.push(connection);
+                        false
                     }
                 }
-                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Full(_)) => false,
                 Err(TrySendError::Closed(_)) => {
                     failed.push(connection);
+                    false
                 }
+            }
+        };
+        // Always flush the focused/active attachment first so parked background
+        // windows cannot starve the window the user is actively interacting with.
+        if let Some(index) = active_index {
+            let _ = try_send_slot(&mut self.slots[index], true, &mut failed);
+        }
+        let start = self.cursor;
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            if active_index == Some(index) {
+                continue;
+            }
+            if try_send_slot(&mut self.slots[index], false, &mut failed) {
+                self.cursor = (index + 1) % count;
             }
         }
         failed.sort_unstable();
@@ -481,7 +510,9 @@ impl Runtime {
                 ),
             }
         }
-        self.failed_clients
-            .extend(self.media_routes.flush(&self.clients));
+        self.failed_clients.extend(self.media_routes.flush(
+            &self.clients,
+            self.active.as_ref().map(|view| view.identity.id),
+        ));
     }
 }

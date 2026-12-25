@@ -120,6 +120,14 @@ impl WindowCapture {
             .context("set WGC cursor capture policy")
     }
 
+    /// Dynamically adjust WGC's minimum update interval on this live session.
+    pub fn set_max_fps(&self, max_fps: u16) -> Result<()> {
+        let interval = crate::rate::interval_100ns(max_fps);
+        self.session
+            .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
+            .context("set WGC update interval")
+    }
+
     /// WARP is a CPU renderer used when the guest has no usable GPU adapter.
     pub fn device_kind(&self) -> DeviceKind {
         self.gpu_device.kind()

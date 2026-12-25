@@ -549,6 +549,32 @@ impl Encoder {
             poisoned: false,
         })
     }
+    pub(crate) fn set_bitrate(&mut self, bitrate: u32, peak_bitrate: Option<u32>) -> Result<()> {
+        ensure!(!self.poisoned, Failure::Poisoned);
+        ensure!(
+            bitrate > 0 && peak_bitrate.is_none_or(|peak| peak >= bitrate),
+            Failure::Protocol("invalid bitrate or peak bitrate")
+        );
+        if self.config.bitrate == bitrate && self.config.peak_bitrate == peak_bitrate {
+            return Ok(());
+        }
+        set(
+            &self.core.transform,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            VARIANT::from(bitrate),
+        )
+        .context("update H.264 mean bitrate")?;
+        if let Some(peak) = peak_bitrate {
+            let _ = set(
+                &self.core.transform,
+                &CODECAPI_AVEncCommonMaxBitRate,
+                VARIANT::from(peak),
+            );
+        }
+        self.config.bitrate = bitrate;
+        self.config.peak_bitrate = peak_bitrate;
+        Ok(())
+    }
     pub(crate) fn encode_nv12(
         &mut self,
         data: &[u8],

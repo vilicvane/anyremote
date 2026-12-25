@@ -74,27 +74,28 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     )]);
     let mut ids = Vec::new();
     for _ in 0..MAX_VIEWS {
-        assert!(routes.flush(&clients).is_empty());
+        assert!(routes.flush(&clients, None).is_empty());
         // Unrelated wakes while this connection is backpressured must not
         // change which attachment receives the next available video credit.
         for _ in 0..3 {
-            assert!(routes.flush(&clients).is_empty());
+            assert!(routes.flush(&clients, None).is_empty());
         }
         let actual = media_rx.try_recv().unwrap();
+        assert!(!actual.high_priority);
         let Outbound::Control(ServerEvent::Mapping { attachment, .. }) =
             event_rx.try_recv().unwrap()
         else {
             panic!("missing exact frame mapping")
         };
-        assert_eq!(attachment, actual.header.attachment);
-        assert_eq!(actual.h264, vec![attachment as u8]);
+        assert_eq!(attachment, actual.frame.header.attachment);
+        assert_eq!(actual.frame.h264, vec![attachment as u8]);
         ids.push(attachment);
     }
     assert_eq!(ids, (1..=(MAX_VIEWS as u64)).collect::<Vec<_>>());
     let (mapping, picture) = frame(2);
     routes.queue(1, mapping, picture).unwrap();
     routes.retire(2);
-    assert!(routes.flush(&clients).is_empty());
+    assert!(routes.flush(&clients, None).is_empty());
     assert!(
         media_rx.try_recv().is_err(),
         "retired pending pixels must not publish"
@@ -102,6 +103,54 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
     let reused = routes.acquire().unwrap();
     routes.bind((MAX_VIEWS as u64) + 1, &reused).unwrap();
     assert!(routes.worker(2).is_none());
+    routes.shutdown();
+}
+
+#[test]
+fn active_attachment_preempts_parked_attachments_under_backpressure() {
+    let first = Rc::new(RefCell::new(MediaProcess::idle_test_worker()));
+    let mut routes = Routes::new(first, true, false, 0);
+    for _ in 1..3 {
+        routes.add_test_worker(Rc::new(RefCell::new(MediaProcess::idle_test_worker())));
+    }
+    for id in 1..=3 {
+        let worker = routes.acquire().unwrap();
+        routes.bind(id, &worker).unwrap();
+        let (mapping, picture) = frame(id);
+        routes.queue(1, mapping, picture).unwrap();
+    }
+    let (events, mut event_rx) = mpsc::channel(8);
+    let (media, mut media_rx) = mpsc::channel(1);
+    let clients = HashMap::from([(
+        1,
+        Client {
+            peer: String::new(),
+            events: events.into(),
+            media,
+            audio: mpsc::channel(4).0,
+            microphone: tokio::sync::watch::channel(None).0,
+            cancellation: Cancellation::new().unwrap(),
+        },
+    )]);
+    assert!(routes.flush(&clients, Some(3)).is_empty());
+    let first_delivery = media_rx.try_recv().unwrap();
+    assert_eq!(first_delivery.frame.header.attachment, 3);
+    assert!(first_delivery.high_priority);
+    assert!(matches!(
+        event_rx.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Mapping { attachment: 3, .. })
+    ));
+
+    // Remaining parked views still drain fairly at background priority.
+    let mut parked = Vec::new();
+    for _ in 0..2 {
+        assert!(routes.flush(&clients, Some(3)).is_empty());
+        let delivery = media_rx.try_recv().unwrap();
+        assert!(!delivery.high_priority);
+        parked.push(delivery.frame.header.attachment);
+        let _ = event_rx.try_recv().unwrap();
+    }
+    assert_eq!(parked, vec![1, 2]);
     routes.shutdown();
 }
 
@@ -195,7 +244,14 @@ fn verify_barrier(drag: bool) {
         }
         let (media, mut media_rx) = mpsc::channel(1);
         // Already-enqueued network credit must remain untouched by the barrier.
-        assert!(media.try_send(frame(99).1).is_ok());
+        assert!(
+            media
+                .try_send(VideoDelivery {
+                    frame: frame(99).1,
+                    high_priority: true,
+                })
+                .is_ok()
+        );
         let clients = HashMap::from([(
             1,
             Client {
@@ -211,7 +267,7 @@ fn verify_barrier(drag: bool) {
             let (mapping, picture) = frame(id);
             routes.queue(1, mapping, picture).unwrap();
         }
-        assert!(routes.flush(&clients).is_empty());
+        assert!(routes.flush(&clients, Some(1)).is_empty());
         assert!(event_rx.try_recv().is_err());
         assert!(stream.capture_ready());
         if drag {
@@ -239,15 +295,15 @@ fn verify_barrier(drag: bool) {
                 .is_ok()
         );
         for _ in 0..3 {
-            assert!(routes.flush(&clients).is_empty());
+            assert!(routes.flush(&clients, Some(1)).is_empty());
         }
         assert!(matches!(
             event_rx.try_recv().unwrap(),
             Outbound::Control(ServerEvent::WindowModeResult { .. })
         ));
-        assert_eq!(media_rx.try_recv().unwrap().header.attachment, 99);
-        assert!(routes.flush(&clients).is_empty());
-        assert_eq!(media_rx.try_recv().unwrap().header.attachment, 2);
+        assert_eq!(media_rx.try_recv().unwrap().frame.header.attachment, 99);
+        assert!(routes.flush(&clients, Some(1)).is_empty());
+        assert_eq!(media_rx.try_recv().unwrap().frame.header.attachment, 2);
         assert!(matches!(
             event_rx.try_recv().unwrap(),
             Outbound::Control(ServerEvent::Mapping { attachment: 2, .. })
@@ -279,11 +335,11 @@ fn verify_barrier(drag: bool) {
         picture.header.mapping_id = 2;
         picture.header.sequence = 2;
         routes.queue(1, mapping, picture).unwrap();
-        assert!(routes.flush(&clients).is_empty());
+        assert!(routes.flush(&clients, Some(1)).is_empty());
         // Once in client.media, this frame owns the ordinary network ACK.
         // A further barrier must not issue a second false Credit for it.
         routes.viewport_barrier(1, &mut stream).unwrap();
-        assert_eq!(media_rx.try_recv().unwrap().header.mapping_id, 2);
+        assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 2);
         assert!(matches!(
             event_rx.try_recv().unwrap(),
             Outbound::Control(ServerEvent::Mapping {

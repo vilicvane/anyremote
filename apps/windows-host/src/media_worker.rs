@@ -299,11 +299,13 @@ impl Worker {
                 drag_visual,
                 allow_translation,
                 preserve_alpha,
+                focused,
                 ..
             } => {
                 let members = configured.members(&self.tracker)?;
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
                     stream.set_allow_translation(allow_translation);
+                    stream.set_focused(focused);
                     stream.observe(configured.spec.revision, &members)?;
                 } else {
                     let ViewTarget::Window { app_id, window_id } = configured.spec.identity.target
@@ -327,6 +329,7 @@ impl Worker {
                             diagnostics: self.diagnostics,
                             allow_translation,
                             preserve_alpha,
+                            focused,
                         },
                     )?));
                 }

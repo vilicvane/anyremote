@@ -28,6 +28,46 @@ pub(crate) mod native;
 const MAX_CAPTURES: usize = 8;
 const QUEUED_PACKETS: usize = 16;
 pub(crate) const PACKET_AGE: Duration = Duration::from_millis(200);
+/// Trailing silence kept after sound stops (200 ms at 48 kHz) so the remote
+/// speaker ring drains cleanly to zero without clicks before pausing packet
+/// transmission during prolonged app silence.
+const SILENCE_HANGOVER_FRAMES: u32 = 9_600;
+
+#[derive(Debug)]
+struct SilenceGate {
+    hangover_remaining: u32,
+    suppressed: bool,
+}
+
+impl Default for SilenceGate {
+    fn default() -> Self {
+        Self {
+            hangover_remaining: 0,
+            suppressed: true,
+        }
+    }
+}
+
+impl SilenceGate {
+    /// Returns `Some(resumed)` when `packet` should be encoded and transmitted
+    /// (`resumed == true` marks a discontinuity after suppressed silence), or
+    /// `None` when the app is silent beyond the hangover tail.
+    fn admit(&mut self, packet: &anyremote_windows_audio::Packet) -> Option<bool> {
+        let is_silent = packet.silent || packet.pcm.iter().all(|&b| b == 0);
+        if !is_silent {
+            let resumed = self.suppressed;
+            self.suppressed = false;
+            self.hangover_remaining = SILENCE_HANGOVER_FRAMES;
+            return Some(resumed);
+        }
+        if self.hangover_remaining > 0 {
+            self.hangover_remaining = self.hangover_remaining.saturating_sub(packet.frames.max(1));
+            return Some(false);
+        }
+        self.suppressed = true;
+        None
+    }
+}
 
 /// The network must race every in-flight stream against this permanent grant
 /// revocation; checking only while dequeuing leaves bytes writable after Stop.
@@ -406,13 +446,20 @@ fn capture(
         .started = true;
     wake(event);
     let mut packet_error = None;
-    let reason = capture.run(cancellation, |packet| {
+    let mut silence_gate = SilenceGate::default();
+    let reason = capture.run(cancellation, |mut packet| {
         let produced = Instant::now();
         if cancelled.load(Ordering::Acquire) {
             return ControlFlow::Break(());
         }
         let result = (|| -> Result<()> {
             target.validate()?;
+            let Some(resumed) = silence_gate.admit(&packet) else {
+                return Ok(());
+            };
+            if resumed {
+                packet.discontinuity = true;
+            }
             let frames = encoder.encode(&packet, produced)?;
             let mut mailbox = mailbox
                 .lock()

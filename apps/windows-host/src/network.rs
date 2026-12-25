@@ -183,7 +183,7 @@ async fn client(
     let (events, control_output, input_output) = outbox::channel();
     let mut feedback = events.feedback();
     let feedback_sender = media_sender.clone();
-    let (media, mut media_receiver) = mpsc::channel::<anyremote_session::media::VideoFrame>(4);
+    let (media, mut media_receiver) = mpsc::channel::<crate::runtime::VideoDelivery>(4);
     let (reply, response) = oneshot::channel();
     bridge
         .send(Message::Connect {
@@ -334,16 +334,20 @@ async fn client(
                     }
                 }
                 maybe_frame = media_receiver.recv(), if !closed => {
-                    let Some(frame) = maybe_frame else {
+                    let Some(delivery) = maybe_frame else {
                         closed = true;
                         if in_flight.is_empty() {
                             break;
                         }
                         continue;
                     };
-                    let attachment = frame.header.attachment;
+                    let attachment = delivery.frame.header.attachment;
                     match media_sender
-                        .start(&frame, Instant::now() + Duration::from_secs(2))
+                        .start_with_priority(
+                            &delivery.frame,
+                            delivery.high_priority,
+                            Instant::now() + Duration::from_secs(2),
+                        )
                         .await
                     {
                         Ok(ack) => {

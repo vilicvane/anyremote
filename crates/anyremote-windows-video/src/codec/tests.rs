@@ -400,6 +400,27 @@ fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
                 )
                 .unwrap();
             assert!(frame.is_keyframe());
+            // Dynamically lower bitrate for a background view and encode a delta frame
+            // on the same generation without poisoning or forcing an IDR.
+            enc.set_bitrate(4_000_000, Some(8_000_000)).unwrap();
+            let delta = enc
+                .encode(
+                    &image,
+                    crate::FrameTiming {
+                        timestamp_100ns: 166_667,
+                        duration_100ns: 166_667,
+                    },
+                    crate::Wait {
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        cancellation: &cancellation,
+                    },
+                )
+                .unwrap();
+            assert_eq!(delta.description().generation, 1);
+            assert_eq!(delta.sequence(), 2);
+            // Invalid peak < mean is rejected without poisoning the live encoder.
+            assert!(enc.set_bitrate(12_000_000, Some(8_000_000)).is_err());
+            enc.set_bitrate(16_000_000, Some(28_000_000)).unwrap();
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
-    media_delivery::{MediaDelivery, Picture},
+    media_delivery::{ACTIVE_MAX_IN_FLIGHT, BACKGROUND_MAX_IN_FLIGHT, MediaDelivery, Picture},
     media_ipc::DragVisualSpec,
     native,
 };
@@ -29,17 +29,30 @@ use windows::Win32::Foundation::HWND;
 /// arrived before DWM's extended-frame geometry settled.
 const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(160);
 const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
+/// Full capture cadence for the focused/active window; parked background
+/// windows step down to keep multi-window GPU decode and Wi-Fi bandwidth bounded.
+const ACTIVE_MAX_FPS: u16 = 60;
+const BACKGROUND_MAX_FPS: u16 = 12;
+
+fn target_fps(focused: bool) -> u16 {
+    if focused {
+        ACTIVE_MAX_FPS
+    } else {
+        BACKGROUND_MAX_FPS
+    }
+}
 
 fn start_surface_capture(
     device: Arc<Device>,
     hwnd: HWND,
+    max_fps: u16,
     (thread, wake): (u32, u32),
 ) -> Result<Capture> {
     Ok(Capture::start_with_device(
         device,
         Target::Window(hwnd),
         Options {
-            max_fps: 60,
+            max_fps,
             ..Default::default()
         },
         move || native::wake_thread(thread, wake),
@@ -89,6 +102,7 @@ impl<C, B> Binding<C, B> {
 struct Surface {
     target: TrackedWindow,
     capture: Capture,
+    max_fps: u16,
     device: Arc<Device>,
     wake: (u32, u32),
     capture_started_at: Instant,
@@ -97,6 +111,14 @@ struct Surface {
     binding: Binding<Candidate, BoundSurface>,
 }
 impl Surface {
+    fn set_max_fps(&mut self, max_fps: u16) {
+        if self.max_fps == max_fps {
+            return;
+        }
+        self.max_fps = max_fps;
+        let _ = self.capture.set_max_fps(max_fps);
+    }
+
     fn poll(&mut self) -> Result<bool> {
         let before = self.target.snapshot()?;
         if before.layout_revision != self.last_layout_revision {
@@ -142,8 +164,12 @@ impl Surface {
             && self.capture_started_at.elapsed() >= INITIAL_BIND_RETRY_AFTER
         {
             self.binding.candidate = None;
-            self.capture =
-                start_surface_capture(self.device.clone(), self.target.hwnd(), self.wake)?;
+            self.capture = start_surface_capture(
+                self.device.clone(),
+                self.target.hwnd(),
+                self.max_fps,
+                self.wake,
+            )?;
             self.capture_started_at = Instant::now();
             self.restarts += 1;
         }
@@ -221,6 +247,7 @@ pub(crate) struct MediaStream {
     diagnostics: bool,
     allow_translation: bool,
     preserve_alpha: bool,
+    focused: bool,
     device: Arc<Device>,
     compositor: Compositor,
     drag_visual: Option<drag_visual::DragVisual>,
@@ -241,6 +268,7 @@ pub(crate) struct MediaStreamOptions {
     pub diagnostics: bool,
     pub allow_translation: bool,
     pub preserve_alpha: bool,
+    pub focused: bool,
 }
 
 impl MediaStream {
@@ -253,16 +281,23 @@ impl MediaStream {
         wake: (u32, u32),
         options: MediaStreamOptions,
     ) -> Result<Self> {
+        let mut delivery = MediaDelivery::new(identity.id)?;
+        delivery.set_max_in_flight(if options.focused {
+            ACTIVE_MAX_IN_FLIGHT
+        } else {
+            BACKGROUND_MAX_IN_FLIGHT
+        });
         let mut stream = Self {
             identity: identity.clone(),
             revision,
             root: target.clone(),
             surfaces: HashMap::new(),
             order: Vec::new(),
-            delivery: MediaDelivery::new(identity.id)?,
+            delivery,
             diagnostics: options.diagnostics,
             allow_translation: options.allow_translation,
             preserve_alpha: options.preserve_alpha,
+            focused: options.focused,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
             device,
@@ -277,6 +312,22 @@ impl MediaStream {
         if self.allow_translation != allow {
             self.allow_translation = allow;
             self.delivery.dirty(true);
+        }
+    }
+
+    pub fn set_focused(&mut self, focused: bool) {
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        self.delivery.set_max_in_flight(if focused {
+            ACTIVE_MAX_IN_FLIGHT
+        } else {
+            BACKGROUND_MAX_IN_FLIGHT
+        });
+        let max_fps = target_fps(focused);
+        for surface in self.surfaces.values_mut() {
+            surface.set_max_fps(max_fps);
         }
     }
     pub fn trace(&self, stage: &str) {
@@ -319,13 +370,19 @@ impl MediaStream {
                     .dirty(surface.observe(&member.snapshot, self.allow_translation));
             } else {
                 let wake = (self.thread, self.wake);
-                let capture =
-                    start_surface_capture(self.device.clone(), member.target.hwnd(), wake)?;
+                let max_fps = target_fps(self.focused);
+                let capture = start_surface_capture(
+                    self.device.clone(),
+                    member.target.hwnd(),
+                    max_fps,
+                    wake,
+                )?;
                 self.surfaces.insert(
                     id,
                     Surface {
                         target: member.target.clone(),
                         capture,
+                        max_fps,
                         device: self.device.clone(),
                         wake,
                         capture_started_at: Instant::now(),
@@ -463,6 +520,7 @@ impl MediaStream {
                 captured,
             },
             self.preserve_alpha,
+            self.focused,
         )
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {

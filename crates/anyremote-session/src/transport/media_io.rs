@@ -22,7 +22,10 @@ pub enum MediaPacket {
 }
 
 enum Payload<'a> {
-    Video(&'a VideoFrame),
+    Video {
+        frame: &'a VideoFrame,
+        priority: i32,
+    },
     DragFeedback(&'a crate::drag_feedback::Packet),
     Audio(&'a PcmFrame),
     AppAudio(&'a AudioPacket),
@@ -59,10 +62,23 @@ impl MediaSender {
         frame: &VideoFrame,
         deadline: Instant,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
+        self.start_with_priority(frame, true, deadline).await
+    }
+
+    /// Queue a video frame with explicit focus priority (`true` for the active
+    /// view or full desktop, `false` for parked background views that must yield
+    /// QUIC pacing and bandwidth to control, input, audio, and active video).
+    pub async fn start_with_priority(
+        &mut self,
+        frame: &VideoFrame,
+        high_priority: bool,
+        deadline: Instant,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
+        let priority = if high_priority { -2 } else { -4 };
         let transfer = start(
             &self.connection,
             &self.credit,
-            Payload::Video(frame),
+            Payload::Video { frame, priority },
             deadline,
         )
         .await?;
@@ -144,8 +160,8 @@ async fn start(
                 guard.stream.set_priority(-1)?;
                 crate::drag_feedback::write(&mut guard.stream, packet).await?;
             }
-            Payload::Video(frame) => {
-                guard.stream.set_priority(-2)?;
+            Payload::Video { frame, priority } => {
+                guard.stream.set_priority(priority)?;
                 media::write_frame(&mut guard.stream, frame).await?;
             }
             Payload::Audio(frame) => {

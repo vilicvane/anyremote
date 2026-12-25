@@ -288,6 +288,52 @@ fn invalid_source_time_stays_invalid_and_bad_packet_never_becomes_pcm() {
 }
 
 #[test]
+fn silence_gate_suppresses_idle_audio_keeps_hangover_tail_and_marks_resume_discontinuity() {
+    let silent_packet = |flag: bool| Packet {
+        pcm: vec![0; 480 * 4],
+        frames: 480,
+        device_position: 0,
+        qpc_100ns: 1,
+        timestamp_valid: true,
+        discontinuity: false,
+        silent: flag,
+    };
+    let active_packet = || Packet {
+        pcm: vec![0x12; 480 * 4],
+        frames: 480,
+        device_position: 0,
+        qpc_100ns: 1,
+        timestamp_valid: true,
+        discontinuity: false,
+        silent: false,
+    };
+
+    let mut gate = SilenceGate::default();
+    // Initial app silence (whether WASAPI sets AUDCLNT_BUFFERFLAGS_SILENT or all-zero PCM)
+    // is suppressed immediately without opening any QUIC streams.
+    assert_eq!(gate.admit(&silent_packet(true)), None);
+    assert_eq!(gate.admit(&silent_packet(false)), None);
+
+    // First non-silent packet resumes transmission and flags discontinuity.
+    assert_eq!(gate.admit(&active_packet()), Some(true));
+    // Continuous sound stays seamless with discontinuity=false.
+    assert_eq!(gate.admit(&active_packet()), Some(false));
+
+    // After sound stops, 200 ms (9600 frames = 20 x 480-frame packets) of
+    // trailing silence pass through cleanly so the speaker buffer drains to zero.
+    for _ in 0..20 {
+        assert_eq!(gate.admit(&silent_packet(true)), Some(false));
+    }
+    // Subsequent silence is suppressed again.
+    assert_eq!(gate.admit(&silent_packet(true)), None);
+    assert_eq!(gate.admit(&silent_packet(false)), None);
+
+    // Sound starting again flags discontinuity for clean codec/playback resume.
+    assert_eq!(gate.admit(&active_packet()), Some(true));
+    assert_eq!(gate.admit(&active_packet()), Some(false));
+}
+
+#[test]
 fn backlog_drops_oldest_and_marks_first_surviving_packet_not_an_unrelated_later_one() {
     let mut mailbox = Mailbox::default();
     let now = Instant::now();

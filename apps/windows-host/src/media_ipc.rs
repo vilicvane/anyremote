@@ -107,6 +107,10 @@ pub(crate) struct SceneSpec {
     pub source: SceneSource,
 }
 
+fn default_focused() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SceneSource {
     /// Authorized family in top-to-bottom order, including currently hidden members.
@@ -117,6 +121,8 @@ pub(crate) enum SceneSource {
         allow_translation: bool,
         #[serde(default)]
         preserve_alpha: bool,
+        #[serde(default = "default_focused")]
+        focused: bool,
     },
     Monitor {
         spec: MonitorSpec,

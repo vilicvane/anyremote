@@ -155,6 +155,7 @@ impl Host {
             if let Err(reason) = self.start_remote(app, &mut remotes, &id)
                 && let Ok(entry) = remotes.entry_mut(&id)
             {
+                entry.waking_until = None;
                 entry.directory = entry.config.directory("offline", &reason);
             }
         }
@@ -182,6 +183,7 @@ impl Host {
             if let Err(reason) = host.start_remote(&app, &mut registry, &backend)
                 && let Ok(entry) = registry.entry_mut(&backend)
             {
+                entry.waking_until = None;
                 entry.directory = entry.config.directory("offline", &reason);
             }
             if let Err(error) = host.publish_remote(&app, registry) {

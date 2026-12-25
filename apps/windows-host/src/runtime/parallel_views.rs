@@ -325,13 +325,14 @@ impl Runtime {
             },
         )?;
         let selected = self.state.snapshot().selected_attachment == Some(identity.id);
-        let stream = match WindowStream::new_with_translation(
+        let stream = match WindowStream::new_with_options(
             identity.clone(),
             &target,
             &members,
             worker.clone(),
             self.diagnostics,
             !selected,
+            selected,
         ) {
             Ok(stream) => stream,
             Err(error) => {
@@ -450,9 +451,9 @@ impl Runtime {
         }
         self.state.clear_selection(connection)?;
         if let Some(previous) = self.active.take() {
-            self.parallel
-                .parked
-                .insert(previous.identity.id, Passive::park(previous));
+            let mut parked = Passive::park(previous);
+            let _ = parked.stream.set_focused(false);
+            self.parallel.parked.insert(parked.identity.id, parked);
         }
         let prepared = (|| -> Result<_> {
             let target = self
@@ -493,7 +494,7 @@ impl Runtime {
             .expect("view checked")
             .activate(input);
         if let ViewResources::Window(window) = &mut next.view {
-            let _ = window.stream.set_allow_translation(false);
+            let _ = window.stream.set_active_mode(false, true);
         }
         // A fresh frame plus the caller's new KeyboardReset/BeginClick is still
         // required; selection never synthesizes an epoch or native activation.

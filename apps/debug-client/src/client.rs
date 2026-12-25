@@ -153,6 +153,8 @@ struct Client {
     pending_focused_move: Option<[i32; 2]>,
     focused_move_in_flight: Option<u64>,
     transient_popup_focused: bool,
+    last_media_error_log: Option<Instant>,
+    suppressed_media_errors: u64,
 }
 
 #[path = "client_pointer.rs"]
@@ -2015,7 +2017,29 @@ impl Client {
             }
             Incoming::MediaError(error) => {
                 // An unidentifiable stream error cannot be attributed to the selected window.
-                self.error(0, "media", error)?;
+                // Rate-limit diagnostic emission so transient QUIC stream-reset bursts
+                // cannot stall the GUI thread on synchronous log flushes.
+                const MEDIA_ERROR_LOG_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_secs(5);
+                let now = Instant::now();
+                let emit_now = self
+                    .last_media_error_log
+                    .is_none_or(|last| now.duration_since(last) >= MEDIA_ERROR_LOG_INTERVAL);
+                if emit_now {
+                    let suppressed = std::mem::take(&mut self.suppressed_media_errors);
+                    self.last_media_error_log = Some(now);
+                    if suppressed > 0 {
+                        self.error(
+                            0,
+                            "media",
+                            format!("{error} (+{suppressed} suppressed in last 5s)"),
+                        )?;
+                    } else {
+                        self.error(0, "media", error)?;
+                    }
+                } else {
+                    self.suppressed_media_errors = self.suppressed_media_errors.saturating_add(1);
+                }
             }
             Incoming::EndOfInput => self.running = false,
         }
@@ -2456,6 +2480,8 @@ fn run_viewer(
         pending_focused_move: None,
         focused_move_in_flight: None,
         transient_popup_focused: false,
+        last_media_error_log: None,
+        suppressed_media_errors: 0,
         directory_dirty: true,
         last_directory: None,
     };
@@ -2559,6 +2585,7 @@ impl ViewerPump {
             Ok(wait) if self.client.running => Some(wait),
             Ok(_) => None,
             Err(error) => {
+                crate::log_diagnostic(&format!("viewer pump fatal error: {error:#}"));
                 self.failure = Some(error);
                 None
             }

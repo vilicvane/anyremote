@@ -347,3 +347,175 @@ fn host_local_takeover_return_and_operator_disconnect_close_reasons_halt_auto_re
         );
     }
 }
+
+#[test]
+fn exclusive_wakeup_keeps_connecting_status_polls_fast_and_respects_cancel_and_timeout() {
+    let mut remotes = Remotes::default();
+    let a = config("first", 4001);
+    let attempt1 = register(&mut remotes, &a);
+    remotes.set_desired_online("first", true).unwrap();
+
+    let t0 = Instant::now();
+    // Standby gate accepts mTLS and closes with "waking exclusive session".
+    // Status must stay "connecting" (never flash "offline") and poll at 600ms.
+    let wake = remotes.observe_at(
+        "first",
+        attempt1,
+        a.directory(
+            "offline",
+            "Windows Remote 连接已断开：application closed: waking exclusive session (code 0)",
+        ),
+        t0,
+    );
+    assert!(wake.changed);
+    let (gen1, delay1) = wake.reconnect.expect("wakeup poll scheduled");
+    assert_eq!(delay1, EXCLUSIVE_WAKEUP_POLL_DELAY);
+    assert!(remotes.should_reconnect("first", gen1));
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "connecting"
+    );
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].description,
+        "正在唤醒远端独占会话…"
+    );
+    // Changing endpoint while waking must be rejected just like while connected.
+    assert!(remotes.check(&config("first", 4002)).is_err());
+
+    // Poll attempt 2 hits transient connection refused while host starts -> still "connecting".
+    let attempt2 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt2));
+        entry.directory = a.directory("connecting", "正在等待远端独占会话就绪…");
+    }
+    let transient = remotes.observe_at(
+        "first",
+        attempt2,
+        a.directory("offline", "Windows Remote 连接已断开：connection refused"),
+        t0 + Duration::from_secs(2),
+    );
+    assert!(transient.changed);
+    let (gen2, delay2) = transient.reconnect.expect("steady wakeup poll");
+    assert_eq!(delay2, EXCLUSIVE_WAKEUP_POLL_DELAY);
+    assert!(remotes.should_reconnect("first", gen2));
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "connecting"
+    );
+
+    // Once the host comes online, wakeup grace clears cleanly.
+    let attempt3 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt3));
+        entry.directory = a.directory("connecting", "正在等待远端独占会话就绪…");
+    }
+    assert!(
+        remotes
+            .observe_at(
+                "first",
+                attempt3,
+                snapshot(&a, attempt3),
+                t0 + Duration::from_secs(3),
+            )
+            .changed
+    );
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "online"
+    );
+    assert!(remotes.entry("first").unwrap().waking_until.is_none());
+
+    // If wakeup grace expires without reaching online, status honestly falls back to offline.
+    let attempt4 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt4));
+        entry.directory = a.initial_directory();
+    }
+    let _ = remotes.observe_at(
+        "first",
+        attempt4,
+        a.directory("offline", "application closed: waking exclusive session"),
+        t0,
+    );
+    let attempt5 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt5));
+        entry.directory = a.directory("connecting", "正在等待远端独占会话就绪…");
+    }
+    let expired = remotes.observe_at(
+        "first",
+        attempt5,
+        a.directory("offline", "Windows Remote 连接已断开：timed out"),
+        t0 + EXCLUSIVE_WAKEUP_GRACE + Duration::from_secs(1),
+    );
+    assert!(expired.changed);
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "offline"
+    );
+    assert_eq!(expired.reconnect.unwrap().1, Duration::from_millis(1_000));
+    assert!(remotes.entry("first").unwrap().waking_until.is_none());
+
+    // Manual disconnect during wakeup immediately halts polling and shows offline.
+    let attempt6 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt6));
+        entry.directory = a.initial_directory();
+    }
+    let wake_before_cancel = remotes.observe_at(
+        "first",
+        attempt6,
+        a.directory("offline", "application closed: waking exclusive session"),
+        t0,
+    );
+    let (gen_before_cancel, _) = wake_before_cancel.reconnect.unwrap();
+    remotes.disconnect("first", false).unwrap();
+    assert!(!remotes.should_reconnect("first", gen_before_cancel));
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "offline"
+    );
+    assert!(remotes.entry("first").unwrap().waking_until.is_none());
+
+    // Permanent disconnect (local session active) during wakeup also halts immediately.
+    remotes.set_desired_online("first", true).unwrap();
+    let attempt7 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt7));
+        entry.directory = a.initial_directory();
+    }
+    let _ = remotes.observe_at(
+        "first",
+        attempt7,
+        a.directory("offline", "application closed: waking exclusive session"),
+        t0,
+    );
+    let attempt8 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt8));
+        entry.directory = a.directory("connecting", "正在等待远端独占会话就绪…");
+    }
+    let takeover = remotes.observe_at(
+        "first",
+        attempt8,
+        a.directory("offline", "application closed: local session active"),
+        t0 + Duration::from_secs(1),
+    );
+    assert!(takeover.reconnect.is_none());
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "offline"
+    );
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].description,
+        "远端电脑正在本地使用此会话。"
+    );
+    assert!(remotes.entry("first").unwrap().waking_until.is_none());
+}

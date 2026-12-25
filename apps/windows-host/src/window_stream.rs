@@ -172,16 +172,17 @@ impl WindowStream {
         media: Rc<RefCell<MediaProcess>>,
         diagnostics: bool,
     ) -> Result<Self> {
-        Self::new_with_translation(identity, root, members, media, diagnostics, false)
+        Self::new_with_options(identity, root, members, media, diagnostics, false, true)
     }
 
-    pub fn new_with_translation(
+    pub fn new_with_options(
         identity: Attachment,
         root: &TrackedWindow,
         members: &[Member],
         media: Rc<RefCell<MediaProcess>>,
         diagnostics: bool,
         allow_translation: bool,
+        focused: bool,
     ) -> Result<Self> {
         let preserve_alpha = members.iter().any(|m| m.transient_popup);
         let scene = SceneSpec {
@@ -192,6 +193,7 @@ impl WindowStream {
                 drag_visual: None,
                 allow_translation,
                 preserve_alpha,
+                focused,
                 surfaces: members
                     .iter()
                     .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
@@ -222,6 +224,37 @@ impl WindowStream {
         };
         if *allow_translation != allow {
             *allow_translation = allow;
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_focused(&mut self, focused: bool) -> Result<()> {
+        let SceneSource::WindowFamily {
+            focused: current, ..
+        } = &mut self.scene.source
+        else {
+            anyhow::bail!("window stream requires a window family");
+        };
+        if *current != focused {
+            *current = focused;
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_active_mode(&mut self, allow: bool, focused: bool) -> Result<()> {
+        let SceneSource::WindowFamily {
+            allow_translation,
+            focused: current_focused,
+            ..
+        } = &mut self.scene.source
+        else {
+            anyhow::bail!("window stream requires a window family");
+        };
+        if *allow_translation != allow || *current_focused != focused {
+            *allow_translation = allow;
+            *current_focused = focused;
             self.refresh()?;
         }
         Ok(())

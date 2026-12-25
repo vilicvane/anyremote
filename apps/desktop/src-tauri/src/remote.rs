@@ -835,9 +835,27 @@ impl Observer {
                 }
             }
             EmbeddedEvent::Disconnected(reason) => {
+                diagnostic!(
+                    "Remote backend {} ({}) disconnected: {reason}",
+                    self.config.backend_id,
+                    self.config.address
+                );
                 self.disconnected(&format!("Windows Remote 连接已断开：{reason}"))
             }
             EmbeddedEvent::Stopped(error) => {
+                if let Some(error) = &error {
+                    diagnostic!(
+                        "Remote backend {} ({}) stopped with error: {error}",
+                        self.config.backend_id,
+                        self.config.address
+                    );
+                } else {
+                    diagnostic!(
+                        "Remote backend {} ({}) stopped cleanly",
+                        self.config.backend_id,
+                        self.config.address
+                    );
+                }
                 // Initialization errors can originate in the identity file parser.
                 // Keep its raw input and path out of the WebView snapshot.
                 self.disconnected(if error.is_some() {

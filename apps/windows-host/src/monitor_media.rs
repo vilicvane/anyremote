@@ -139,6 +139,7 @@ impl MonitorMedia {
                 captured: bound.captured,
             },
             false,
+            true,
         )
     }
 
