@@ -335,8 +335,11 @@ impl Client {
         let pres = presentation.map_or("n/a", |p| p.label());
         let active_summary = self.view.video.summary(self.view.attachment);
         let parked_summary = self.views.parked_summaries();
+        let (kb_blk, kb_unobs) = self.core.input.keyboard_blocker_counts();
+        let (ime_comp, ime_pe, ime_phys) =
+            crate::native_ime::diagnostic_state(self.view.viewer.surface_hwnd());
         crate::log_diagnostic(&format!(
-            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} restore={} pres={pres}) active=[{active_summary}] parked=[{parked_summary}]",
+            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} restore={} pres={pres} kb={kb_blk}/{kb_unobs} ime={}/{}/{}) active=[{active_summary}] parked=[{parked_summary}]",
             self.telemetry.summary(),
             self.core.connected(),
             self.core.remote_allowed(),
@@ -349,6 +352,9 @@ impl Client {
             self.input_geometry_ready(),
             self.viewport.has_pending_work(),
             self.restoration.is_some(),
+            u8::from(ime_comp),
+            u8::from(ime_pe),
+            u8::from(ime_phys),
         ));
     }
 
@@ -1329,7 +1335,32 @@ impl Client {
             .begin_click(id, header, point, button, Instant::now())?;
         Ok(())
     }
+    pub(super) fn reconcile_keyboard_blockers(&mut self, context: &'static str) {
+        let before = self.core.input.keyboard_blocker_counts();
+        if before == (0, 0) {
+            return;
+        }
+        // SAFETY: read-only physical state; release-only reconciliation never synthesizes input.
+        self.core
+            .input
+            .reconcile_released(|key| unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0);
+        let after = self.core.input.keyboard_blocker_counts();
+        if after != before {
+            crate::log_diagnostic(&format!(
+                "keyboard_blockers_reconciled context={context} blocked={}->{} unobserved={}->{}",
+                before.0, after.0, before.1, after.1
+            ));
+        }
+    }
+
     fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<bool> {
+        // If a prior key-up was consumed by the OS shell (e.g. Win+Space,
+        // Alt+Tab), another window, or local IME, clear any blocker that
+        // Windows confirms is no longer physically held before rejecting a
+        // fresh keystroke. Genuinely held modifiers remain blocked.
+        if raw.down && !raw.repeat && self.core.input.has_keyboard_blockers() {
+            self.reconcile_keyboard_blockers("key_down");
+        }
         let forwarding = forwarding
             && self.input_geometry_ready()
             && self.core.remote_allowed()
@@ -1342,6 +1373,14 @@ impl Client {
                 Ok(true)
             }
             Ok(false) => {
+                if forwarding && raw.down && !raw.repeat && self.core.input.has_keyboard_blockers()
+                {
+                    let (blk, unobs) = self.core.input.keyboard_blocker_counts();
+                    crate::log_diagnostic(&format!(
+                        "keyboard_key_blocked vk=0x{:02x} scan=0x{:02x} blocked={blk} unobserved={unobs}",
+                        raw.key.virtual_key, raw.key.scan_code
+                    ));
+                }
                 if id != 0 {
                     self.emit(
                         json!({"event":"input_ignored","id":id,"synchronized":self.core.input.synchronized(),"epoch":self.core.input.epoch()}),
@@ -1350,6 +1389,10 @@ impl Client {
                 Ok(false)
             }
             Err(error) => {
+                crate::log_diagnostic(&format!(
+                    "keyboard_observe_error vk=0x{:02x} down={} repeat={} err={error:#}",
+                    raw.key.virtual_key, raw.down, raw.repeat
+                ));
                 self.core.release(Instant::now())?;
                 Err(error)
             }
@@ -2179,13 +2222,13 @@ impl Client {
                     if self.view.viewer.is_transient_popup() {
                         self.transient_popup_focused = true;
                     }
-                    // SAFETY: read-only physical state; blocking held keys does not synthesize input.
-                    self.core.input.reconcile_released(
-                        |key| unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0,
-                    );
-                    // SAFETY: snapshot only blocks held keys until their native release.
+                    self.reconcile_keyboard_blockers("focus");
+                    let swallows_shell = self.view.viewer.swallows_local_shell_keys();
+                    // SAFETY: snapshot only blocks held keys whose release can actually
+                    // reach Keyboard::observe (excluding generic modifier aliases, IME
+                    // protocol VKs, and local shell Win keys in mapped-window mode).
                     let held = (8u16..=254)
-                        .filter(|key| !matches!(*key, 0x10..=0x12 | 0xe5 | 0xe7))
+                        .filter(|key| should_block_focus_held_vk(*key, swallows_shell))
                         .filter(|key| unsafe { GetAsyncKeyState(i32::from(*key)) } < 0)
                         .collect::<Vec<_>>();
                     self.core.input.block_held(held);
@@ -2847,5 +2890,60 @@ impl ViewerPump {
                 .min(u128::from(u32::MAX - 1)) as u32
         });
         Ok(timeout)
+    }
+}
+
+/// Whether a physically held VK sampled on `WM_SETFOCUS` should enter
+/// `Keyboard`'s unobserved-held blocker set. Excludes generic modifier aliases
+/// (exact left/right `0xA0..=0xA5` are tracked instead), IME protocol/process
+/// VKs that never enter `Keyboard::observe`, and local OS shell `Win` keys in
+/// mapped-window mode whose `WM_KEYUP` is intentionally swallowed by `viewer`.
+fn should_block_focus_held_vk(vk: u16, swallows_local_shell_keys: bool) -> bool {
+    if matches!(
+        vk,
+        0x10..=0x12 | 0x15..=0x1a | 0x1c..=0x1f | 0xe5 | 0xe7 | 0xf0..=0xf5
+    ) {
+        return false;
+    }
+    if swallows_local_shell_keys && matches!(vk, 0x5b | 0x5c) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod focus_blocker_tests {
+    use super::*;
+
+    #[test]
+    fn focus_held_blocker_filter_excludes_swallowed_win_and_ime_vks_but_keeps_modifiers() {
+        // Mapped windows swallow LWin/RWin key-ups locally (e.g. Win+Space IME
+        // switch, Win+Tab); blocking them on focus would deadlock raw keys.
+        assert!(!should_block_focus_held_vk(0x5b, true));
+        assert!(!should_block_focus_held_vk(0x5c, true));
+        // Fullscreen remote desktop still forwards Win keys, so Win stays tracked.
+        assert!(should_block_focus_held_vk(0x5b, false));
+        assert!(should_block_focus_held_vk(0x5c, false));
+
+        // Generic modifier aliases and IME protocol/process VKs never enter Keyboard::observe.
+        for excluded in [
+            0x10u16, 0x11, 0x12, 0x15, 0x19, 0x1c, 0x1f, 0xe5, 0xe7, 0xf0,
+        ] {
+            assert!(
+                !should_block_focus_held_vk(excluded, true),
+                "vk=0x{excluded:02x}"
+            );
+            assert!(
+                !should_block_focus_held_vk(excluded, false),
+                "vk=0x{excluded:02x}"
+            );
+        }
+
+        // Exact left/right modifiers and normal keys remain guarded while held across focus.
+        for kept in [
+            0x08u16, 0x09, 0x0d, 0x20, 0x41, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
+        ] {
+            assert!(should_block_focus_held_vk(kept, true), "vk=0x{kept:02x}");
+        }
     }
 }

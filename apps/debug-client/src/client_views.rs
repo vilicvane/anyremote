@@ -859,7 +859,11 @@ impl Client {
         self.desktop_picture = None;
         self.caption_menu = None;
         self.transient_popup_focused = false;
-        self.core.input.focus(self.view.viewer.has_input_focus());
+        let focused = self.view.viewer.has_input_focus();
+        self.core.input.focus(focused);
+        if focused {
+            self.reconcile_keyboard_blockers("view_switch");
+        }
         Ok(true)
     }
 

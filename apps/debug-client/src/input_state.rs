@@ -302,6 +302,12 @@ impl InputState {
     pub fn reconcile_released(&mut self, held: impl FnMut(anyremote_input::KeyIdentity) -> bool) {
         self.keyboard.reconcile_released(held);
     }
+    pub fn has_keyboard_blockers(&self) -> bool {
+        self.keyboard.has_blockers()
+    }
+    pub fn keyboard_blocker_counts(&self) -> (usize, usize) {
+        self.keyboard.blocker_counts()
+    }
     pub fn block_held(&mut self, keys: impl IntoIterator<Item = u16>) {
         self.keyboard.block_held(keys);
     }

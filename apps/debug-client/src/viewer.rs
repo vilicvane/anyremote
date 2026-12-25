@@ -448,9 +448,12 @@ unsafe extern "system" fn surface_proc(
             let vk = wparam.0 as u16;
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 frame::clear_click();
-                // SAFETY: read-only modifier query; local shell keys pass to DefWindowProcW.
+                // SAFETY: read-only live physical key query; GetKeyState can stay
+                // stale after an OS shell hotkey (such as Win+Space or Win+Tab)
+                // intercepts VK_LWIN/VK_RWIN key-up on another desktop overlay.
                 let win_down = unsafe {
-                    GetKeyState(i32::from(VK_LWIN.0)) < 0 || GetKeyState(i32::from(VK_RWIN.0)) < 0
+                    GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                        || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
                 };
                 if is_local_shell_key(mapped_window, vk, win_down) {
                     if !matches!(vk, 0x5B | 0x5C) {
@@ -462,6 +465,12 @@ unsafe extern "system" fn surface_proc(
                     }
                     // SAFETY: forward unmodified local shell key message to DefWindowProcW.
                     return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+                }
+                if mapped_window {
+                    current()
+                        .swallowed_win_keys
+                        .borrow_mut()
+                        .retain(|&k| k != vk);
                 }
             } else if mapped_window {
                 let was_swallowed = {
@@ -2287,6 +2296,10 @@ impl Viewer {
     pub fn has_input_focus(&self) -> bool {
         // SAFETY: this is the owning GUI thread for both HWNDs.
         unsafe { GetFocus() == self.surface && GetForegroundWindow() == self.hwnd }
+    }
+
+    pub fn swallows_local_shell_keys(&self) -> bool {
+        self.state.mapped_only.get() && !self.state.desktop.get().is_fullscreen()
     }
 
     pub fn cancel_frame_gesture(&self) {

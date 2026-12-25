@@ -275,6 +275,16 @@ impl Keyboard {
     pub fn is_synchronized(&self) -> bool {
         self.inner.synchronized
     }
+    /// Whether previously held or unobserved physical keys are still blocking
+    /// fresh key-down forwarding.
+    pub fn has_blockers(&self) -> bool {
+        self.inner.has_blockers()
+    }
+    /// Number of `(observed_blocked, unobserved_held)` keys currently blocking
+    /// fresh key-down forwarding.
+    pub fn blocker_counts(&self) -> (usize, usize) {
+        self.inner.blocker_counts()
+    }
     /// Reconcile missed key-ups after refocus. This only releases blockers;
     /// it never synthesizes a remote key-down from an asynchronous snapshot.
     pub fn reconcile_released(&mut self, is_down: impl FnMut(KeyIdentity) -> bool) {

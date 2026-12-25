@@ -245,7 +245,13 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
             false,
             false
         ),
-        (KeyOwner::Local, None)
+        (
+            KeyOwner::Local,
+            Some(KeyProbe::ActiveComposition {
+                vk: 0x08,
+                modifier: false,
+            })
+        )
     );
     assert_eq!(
         key_owner_with_modifiers(
@@ -269,7 +275,13 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
             false,
             false
         ),
-        (KeyOwner::Local, None)
+        (
+            KeyOwner::Local,
+            Some(KeyProbe::ActiveComposition {
+                vk: 0x0d,
+                modifier: false,
+            })
+        )
     );
     // Even if Enter commits and ends composition, its matching WM_KEYUP stays Local.
     write_local(|s| s.composing = false);
@@ -440,7 +452,13 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
     );
     assert_eq!(
         key_owner_with_modifiers(HWND::default(), WM_KEYDOWN, pkey, a_scan, true, true, false),
-        (KeyOwner::Local, Some((0x41, false)))
+        (
+            KeyOwner::Local,
+            Some(KeyProbe::OutsideComposition {
+                vk: 0x41,
+                mode_toggle_chord: false,
+            })
+        )
     );
     assert_eq!(
         key_owner_with_modifiers(HWND::default(), WM_KEYUP, 0x41, a_scan, true, true, false),
@@ -456,7 +474,13 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
             false,
             false
         ),
-        (KeyOwner::Local, Some((0x20, true)))
+        (
+            KeyOwner::Local,
+            Some(KeyProbe::OutsideComposition {
+                vk: 0x20,
+                mode_toggle_chord: true,
+            })
+        )
     );
     assert_eq!(
         key_owner_with_modifiers(
@@ -480,7 +504,13 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
             false,
             false
         ),
-        (KeyOwner::Local, Some((0xbe, true)))
+        (
+            KeyOwner::Local,
+            Some(KeyProbe::OutsideComposition {
+                vk: 0xbe,
+                mode_toggle_chord: true,
+            })
+        )
     );
     assert_eq!(
         key_owner_with_modifiers(
@@ -504,7 +534,13 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
             false,
             true
         ),
-        (KeyOwner::Local, Some((0x20, true)))
+        (
+            KeyOwner::Local,
+            Some(KeyProbe::OutsideComposition {
+                vk: 0x20,
+                mode_toggle_chord: true,
+            })
+        )
     );
     assert_eq!(
         key_owner_with_modifiers(
@@ -649,8 +685,9 @@ fn has_queued_ime_output_ignores_spurious_ime_notify_and_detects_real_output() {
     };
 
     drain_hwnd(hwnd);
-    assert!(!has_queued_ime_output(hwnd, false));
-    assert!(!has_queued_ime_output(hwnd, true));
+    assert!(!has_queued_ime_output(hwnd, false, false));
+    assert!(!has_queued_ime_output(hwnd, true, false));
+    assert!(!has_queued_ime_output(hwnd, false, true));
 
     // Spurious IMN_PRIVATE notifications never count as IME consumption.
     // SAFETY: posts a synthetic message to this thread's private hidden HWND.
@@ -663,8 +700,8 @@ fn has_queued_ime_output_ignores_spurious_ime_notify_and_detects_real_output() {
         )
     }
     .unwrap();
-    assert!(!has_queued_ime_output(hwnd, false));
-    assert!(!has_queued_ime_output(hwnd, true));
+    assert!(!has_queued_ime_output(hwnd, false, false));
+    assert!(!has_queued_ime_output(hwnd, true, true));
     drain_hwnd(hwnd);
 
     // Open/conversion/sentence status notifications only count for explicit mode-toggle chords.
@@ -683,8 +720,20 @@ fn has_queued_ime_output_ignores_spurious_ime_notify_and_detects_real_output() {
             )
         }
         .unwrap();
-        assert!(!has_queued_ime_output(hwnd, false), "notify={notify}");
-        assert!(has_queued_ime_output(hwnd, true), "notify={notify}");
+        assert!(!has_queued_ime_output(hwnd, false, true), "notify={notify}");
+        assert!(has_queued_ime_output(hwnd, true, false), "notify={notify}");
+        drain_hwnd(hwnd);
+    }
+
+    // Composition end and candidate close count only when probing an active composition.
+    for (msg, wparam) in [
+        (WM_IME_ENDCOMPOSITION, 0),
+        (WM_IME_NOTIFY, IMN_CLOSECANDIDATE as usize),
+    ] {
+        // SAFETY: posts a synthetic message to this thread's private hidden HWND.
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)) }.unwrap();
+        assert!(!has_queued_ime_output(hwnd, false, false));
+        assert!(has_queued_ime_output(hwnd, false, true));
         drain_hwnd(hwnd);
     }
 
@@ -700,7 +749,7 @@ fn has_queued_ime_output_ignores_spurious_ime_notify_and_detects_real_output() {
         // SAFETY: posts a synthetic message to this thread's private hidden HWND.
         unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)) }.unwrap();
         assert!(
-            has_queued_ime_output(hwnd, false),
+            has_queued_ime_output(hwnd, false, false),
             "msg=0x{msg:x} wparam=0x{wparam:x}"
         );
         drain_hwnd(hwnd);
@@ -710,12 +759,15 @@ fn has_queued_ime_output_ignores_spurious_ime_notify_and_detects_real_output() {
     for control in [0x08usize, 0x0d, 0x1b, 0x7f] {
         // SAFETY: posts a synthetic message to this thread's private hidden HWND.
         unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(control), LPARAM(0)) }.unwrap();
-        assert!(!has_queued_ime_output(hwnd, false), "char=0x{control:x}");
+        assert!(
+            !has_queued_ime_output(hwnd, false, true),
+            "char=0x{control:x}"
+        );
         drain_hwnd(hwnd);
     }
     // SAFETY: posts a synthetic printable WM_CHAR to this thread's private hidden HWND.
     unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(b'a')), LPARAM(0)) }.unwrap();
-    assert!(has_queued_ime_output(hwnd, false));
+    assert!(has_queued_ime_output(hwnd, false, false));
     drain_hwnd(hwnd);
 }
 
@@ -835,10 +887,80 @@ fn hidden_surface_dispatch_resolves_processkey_control_keys_in_both_ime_and_phys
         [(0x08, 0x0e, false, true), (0x08, 0x0e, false, false)]
     );
 
+    // 4. Orphaned `composing == true` (with `preedit_empty == false` and empty IMC
+    // composition string) self-heals on Backspace/Enter instead of swallowing keys forever.
+    {
+        let _scope = viewer::enter_window(hwnd);
+        write_local(|s| {
+            *s = Local::default();
+            s.composing = true;
+            s.preedit_empty = false;
+        });
+    }
+    send(WM_KEYDOWN, pkey, back_scan);
+    send(WM_KEYUP, pkey, back_scan | (0xc000_0000u32 as i32 as isize));
+    assert_eq!(
+        collect_keys(),
+        [(0x08, 0x0e, false, true), (0x08, 0x0e, false, false)]
+    );
+    assert_eq!(diagnostic_state(hwnd), (false, false, false));
+
+    // 5. Real active composition ending via queued WM_IME_ENDCOMPOSITION keeps Backspace
+    // strictly local and never leaks a remote delete behind the cleared preedit.
+    {
+        let _scope = viewer::enter_window(hwnd);
+        write_local(|s| {
+            *s = Local::default();
+            s.composing = true;
+            s.preedit_empty = false;
+        });
+    }
+    // SAFETY: posts a synthetic WM_IME_ENDCOMPOSITION to our private hidden surface HWND.
+    unsafe { PostMessageW(Some(hwnd), WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0)) }.unwrap();
+    send(WM_KEYDOWN, pkey, back_scan);
+    send(WM_KEYUP, pkey, back_scan | (0xc000_0000u32 as i32 as isize));
+    assert!(collect_keys().is_empty());
+    // Drain the synthetic WM_IME_ENDCOMPOSITION cleanly.
+    let mut queued = MSG::default();
+    // SAFETY: drains only messages posted to our private hidden surface HWND.
+    unsafe { while PeekMessageW(&mut queued, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {} }
+
     {
         let _scope = viewer::enter_window(hwnd);
         write_local(|s| *s = Local::default());
     }
+}
+
+#[test]
+fn preedit_empty_allows_followup_wm_char_while_active_preedit_still_suppresses_it() {
+    let editor = editor();
+    viewer::drain();
+
+    // Active non-empty preedit suppresses non-IME WM_CHAR duplicates.
+    write_local(|s| {
+        *s = Local::default();
+        s.composing = true;
+        s.preedit_empty = false;
+        s.local_key = true;
+    });
+    character(editor, u16::from(b'a'), false);
+    assert!(viewer::drain().is_empty());
+
+    // Once preedit_empty is true (post-commit before WM_IME_ENDCOMPOSITION),
+    // a genuine printable WM_CHAR is delivered instead of silently dropped.
+    write_local(|s| {
+        *s = Local::default();
+        s.composing = true;
+        s.preedit_empty = true;
+        s.local_key = true;
+    });
+    character(editor, u16::from(b'a'), false);
+    let events = viewer::drain();
+    assert!(
+        matches!(events.as_slice(), [Event::Ime(_, Edit::Result(units))] if units == &[u16::from(b'a')])
+    );
+
+    write_local(|s| *s = Local::default());
 }
 
 #[test]

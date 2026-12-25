@@ -80,6 +80,18 @@ enum NonComposingRoute {
     ProbeIme { vk: u16, mode_toggle_chord: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyProbe {
+    /// Outside composition: key wrapped as `VK_PROCESSKEY` whose resolved VK
+    /// should forward remotely if `TranslateMessage` emits no IME output.
+    OutsideComposition { vk: u16, mode_toggle_chord: bool },
+    /// Inside composition: `Local.composing` is set, so `TranslateMessage`
+    /// runs first, but if the IME produces zero synchronous/queued messages
+    /// AND the IMC composition string is empty (`GCS_COMPSTR <= 0`), the
+    /// stale `composing` flag self-heals and the key forwards remotely.
+    ActiveComposition { vk: u16, modifier: bool },
+}
+
 #[derive(Default)]
 struct Local {
     editor: Option<Editor>,
@@ -110,6 +122,7 @@ struct Local {
     // TranslateMessage opened/closed the IME or changed VK_PROCESSKEY to a VK.
     held: std::collections::HashMap<u32, KeyOwner>,
 }
+
 #[derive(Default)]
 pub(crate) struct SurfaceState {
     local: RefCell<Local>,
@@ -643,7 +656,31 @@ fn has_live_composition() -> bool {
     read_local(|s| s.composing && !s.preedit_empty)
 }
 
-fn has_queued_ime_output(hwnd: HWND, mode_toggle_chord: bool) -> bool {
+/// Checks whether the active IMM context currently holds a non-empty preedit
+/// string. Used strictly in the negative direction while `Local.composing` is
+/// already true so an orphaned `composing == true` (when TSF/CUAS omits
+/// `WM_IME_ENDCOMPOSITION`) can self-heal without falsely treating stale
+/// post-commit `GCS_COMPSTR` buffers as active compositions.
+fn has_live_imm_compstr(hwnd: HWND) -> bool {
+    let Some(input) = InputContext::get(hwnd) else {
+        return false;
+    };
+    // SAFETY: read-only byte-length query for the active IMC composition string.
+    unsafe { ImmGetCompositionStringW(input.1, GCS_COMPSTR, None, 0) > 0 }
+}
+
+pub(crate) fn diagnostic_state(hwnd: HWND) -> (bool, bool, bool) {
+    let _scope = viewer::enter_window(hwnd);
+    let suspended = viewer::surface_context()
+        .ime
+        .suspended_context
+        .get()
+        .is_some();
+    let (composing, preedit_empty) = read_local(|s| (s.composing, s.preedit_empty));
+    (composing, preedit_empty, suspended)
+}
+
+fn has_queued_ime_output(hwnd: HWND, mode_toggle_chord: bool, include_end: bool) -> bool {
     let mut queued = MSG::default();
     // SAFETY: read-only queue inspection for this GUI thread's surface HWND.
     unsafe {
@@ -663,6 +700,15 @@ fn has_queued_ime_output(hwnd: HWND, mode_toggle_chord: bool) -> bool {
                 PM_NOREMOVE,
             )
             .as_bool()
+            || (include_end
+                && PeekMessageW(
+                    &mut queued,
+                    Some(hwnd),
+                    WM_IME_ENDCOMPOSITION,
+                    WM_IME_ENDCOMPOSITION,
+                    PM_NOREMOVE,
+                )
+                .as_bool())
             || PeekMessageW(
                 &mut queued,
                 Some(hwnd),
@@ -701,6 +747,7 @@ fn has_queued_ime_output(hwnd: HWND, mode_toggle_chord: bool) -> bool {
         {
             let kind = queued.wParam.0 as u32;
             if matches!(kind, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE)
+                || (include_end && kind == IMN_CLOSECANDIDATE)
                 || (mode_toggle_chord
                     && matches!(
                         kind,
@@ -760,7 +807,7 @@ fn key_owner_with_modifiers(
     ctrl: bool,
     alt: bool,
     shift: bool,
-) -> (KeyOwner, Option<(u16, bool)>) {
+) -> (KeyOwner, Option<KeyProbe>) {
     let raw_vk = vk as u16;
     let resolved_vk = resolve_real_vk(hwnd, raw_vk, flags);
     let tag = key_tag(resolved_vk.unwrap_or(raw_vk), flags);
@@ -819,7 +866,13 @@ fn key_owner_with_modifiers(
     }
 
     let (owner, probe) = if has_live_composition() {
-        (KeyOwner::Local, None)
+        let probe = resolved_vk.filter(|&vk| !is_ime_protocol_vk(vk)).map(|vk| {
+            KeyProbe::ActiveComposition {
+                vk,
+                modifier: is_modifier_or_lock_vk(vk),
+            }
+        });
+        (KeyOwner::Local, probe)
     } else {
         match classify_key_outside_composition(
             raw_vk,
@@ -835,7 +888,13 @@ fn key_owner_with_modifiers(
             NonComposingRoute::ProbeIme {
                 vk,
                 mode_toggle_chord,
-            } => (KeyOwner::Local, Some((vk, mode_toggle_chord))),
+            } => (
+                KeyOwner::Local,
+                Some(KeyProbe::OutsideComposition {
+                    vk,
+                    mode_toggle_chord,
+                }),
+            ),
         }
     };
 
@@ -848,7 +907,7 @@ fn key_owner_with_modifiers(
     (owner, probe)
 }
 
-fn key_owner(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> (KeyOwner, Option<(u16, bool)>) {
+fn key_owner(hwnd: HWND, msg: u32, vk: usize, flags: isize) -> (KeyOwner, Option<KeyProbe>) {
     let (ctrl, alt, shift) = modifier_state();
     key_owner_with_modifiers(hwnd, msg, vk, flags, ctrl, alt, shift)
 }
@@ -897,25 +956,60 @@ pub(crate) fn dispatch(message: &MSG) {
         if !key || owner.needs_translate() {
             let _ = TranslateMessage(message);
         }
-        if let (Some((real_vk, mode_toggle_chord)), Some((out_before, mode_before))) =
-            (probe, seq_before)
-        {
-            let consumed = read_local(|s| {
-                s.ime_output_seq != out_before
-                    || (mode_toggle_chord && s.ime_mode_seq != mode_before)
-            }) || has_live_composition()
-                || has_queued_ime_output(message.hwnd, mode_toggle_chord);
-            if !consumed {
-                // Local IME declined this VK_PROCESSKEY outside composition:
-                // clean up any non-printable control char or duplicate CUAS
-                // keydown and forward the resolved VK remotely.
-                drain_declined_messages(message.hwnd, real_vk, message.lParam.0, sys_key);
-                let tag = key_tag(real_vk, message.lParam.0);
-                owner = KeyOwner::Remote(real_vk);
-                write_local(|state| {
-                    state.local_key = false;
-                    state.held.insert(tag, owner);
-                });
+        if let (Some(probe), Some((out_before, mode_before))) = (probe, seq_before) {
+            match probe {
+                KeyProbe::OutsideComposition {
+                    vk: real_vk,
+                    mode_toggle_chord,
+                } => {
+                    let consumed = read_local(|s| {
+                        s.ime_output_seq != out_before
+                            || (mode_toggle_chord && s.ime_mode_seq != mode_before)
+                    }) || has_live_composition()
+                        || has_queued_ime_output(message.hwnd, mode_toggle_chord, false);
+                    if !consumed {
+                        // Local IME declined this VK_PROCESSKEY outside composition:
+                        // clean up any non-printable control char or duplicate CUAS
+                        // keydown and forward the resolved VK remotely.
+                        drain_declined_messages(message.hwnd, real_vk, message.lParam.0, sys_key);
+                        let tag = key_tag(real_vk, message.lParam.0);
+                        owner = KeyOwner::Remote(real_vk);
+                        write_local(|state| {
+                            state.local_key = false;
+                            state.held.insert(tag, owner);
+                        });
+                    }
+                }
+                KeyProbe::ActiveComposition {
+                    vk: real_vk,
+                    modifier,
+                } => {
+                    let consumed = read_local(|s| s.ime_output_seq != out_before)
+                        || has_queued_ime_output(message.hwnd, false, true)
+                        || has_live_imm_compstr(message.hwnd);
+                    if !consumed {
+                        // Local composition flag was orphaned (e.g. TSF/CUAS
+                        // ended composition without WM_IME_ENDCOMPOSITION):
+                        // clear stale state and forward the key remotely.
+                        crate::log_diagnostic(&format!(
+                            "native_ime_healed_stale_composition vk=0x{real_vk:02x} raw=0x{:02x}",
+                            message.wParam.0 as u16
+                        ));
+                        drain_declined_messages(message.hwnd, real_vk, message.lParam.0, sys_key);
+                        let tag = key_tag(real_vk, message.lParam.0);
+                        owner = if modifier {
+                            KeyOwner::Both(real_vk)
+                        } else {
+                            KeyOwner::Remote(real_vk)
+                        };
+                        write_local(|state| {
+                            state.composing = false;
+                            state.preedit_empty = false;
+                            state.local_key = false;
+                            state.held.insert(tag, owner);
+                        });
+                    }
+                }
             }
         }
         let local_only = key && owner.is_local_only();
@@ -953,7 +1047,8 @@ fn character(editor: Editor, unit: u16, ime_char: bool) {
         echo.clear();
         // Focus/authority transitions clear local_key. Delayed WM_IME_CHAR
         // from the previous field must not become an insert in the next one.
-        if (!s.local_key && !s.composing) || (!ime_char && s.composing) {
+        // Only suppress non-IME WM_CHAR while a non-empty preedit is active.
+        if (!s.local_key && !s.composing) || (!ime_char && s.composing && !s.preedit_empty) {
             return None;
         }
         if ime_char && s.char_echo.len() < MAX_TEXT {
@@ -1096,7 +1191,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
                 };
                 let empty_preedit = edit.text.is_empty();
                 write_local(|s| {
-                    if !empty_preedit {
+                    if !empty_preedit || !s.preedit_empty {
                         s.ime_output_seq = s.ime_output_seq.wrapping_add(1);
                     }
                     s.cursor = edit.cursor;
@@ -1129,7 +1224,11 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         WM_IME_ENDCOMPOSITION => {
             let active = write_local(|s| {
                 s.preedit_empty = false;
-                std::mem::take(&mut s.composing)
+                let was_active = std::mem::take(&mut s.composing);
+                if was_active {
+                    s.ime_output_seq = s.ime_output_seq.wrapping_add(1);
+                }
+                was_active
             });
             if active && let Some(editor) = editor {
                 viewer::enqueue(Event::Ime(editor, Edit::End));
@@ -1159,6 +1258,14 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));
             let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
             set_position(hwnd, caret, l.0 as u32, caret.is_some());
+            None
+        }
+        WM_IME_NOTIFY if w.0 == IMN_CLOSECANDIDATE as usize => {
+            write_local(|s| {
+                if s.composing {
+                    s.ime_output_seq = s.ime_output_seq.wrapping_add(1);
+                }
+            });
             None
         }
         WM_IME_NOTIFY

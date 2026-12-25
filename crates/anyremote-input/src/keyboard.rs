@@ -215,6 +215,12 @@ impl Keyboard {
         self.synchronized = true;
         Ok(())
     }
+    pub fn has_blockers(&self) -> bool {
+        !self.blocked.is_empty() || !self.unobserved_held.is_empty()
+    }
+    pub fn blocker_counts(&self) -> (usize, usize) {
+        (self.blocked.len(), self.unobserved_held.len())
+    }
     /// Refocus can miss key-up messages delivered to another local window.
     /// This is release-only reconciliation: it never creates desired/remote DOWN.
     pub fn forget_released_blockers(&mut self, mut is_down: impl FnMut(KeyIdentity) -> bool) {
@@ -531,5 +537,53 @@ mod tests {
         assert!(!up.down);
         assert!(!up.repeat);
         assert_eq!(up.repeat_count, 1);
+    }
+
+    #[test]
+    fn reconcile_released_clears_stale_unobserved_and_observed_blockers_while_keeping_held_modifier()
+     {
+        let mut keyboard = synchronized();
+        let ctrl = RawKey {
+            key: KeyIdentity {
+                virtual_key: 0xa2,
+                scan_code: 0x1d,
+                extended: false,
+            },
+            ..key(true, false)
+        };
+        // Simulate a stale observed blocker (Ctrl pressed before reset) and a
+        // stale unobserved blocker (Win held across focus whose UP was swallowed).
+        keyboard.observe(ctrl, true).unwrap();
+        keyboard.reset("focus_handoff");
+        let reset = keyboard.flight(&[InputEvent::KeyboardReset { epoch: 2 }]);
+        keyboard.reset_pending = false;
+        keyboard
+            .acknowledge(
+                &reset,
+                &KeyboardState {
+                    epoch: 2,
+                    synchronized: true,
+                    pressed: vec![],
+                },
+                true,
+            )
+            .unwrap();
+        keyboard.block_unobserved_held([0x5b]);
+        assert!(keyboard.has_blockers());
+        assert_eq!(keyboard.blocker_counts(), (1, 1));
+
+        // While Ctrl is genuinely held and Win was already released, reconciling
+        // clears Win only and keeps Ctrl blocking fresh typing.
+        keyboard.forget_released_blockers(|k| k.virtual_key == 0xa2);
+        assert_eq!(keyboard.blocker_counts(), (1, 0));
+        assert!(keyboard.observe(key(true, false), true).unwrap().is_none());
+
+        // Once Ctrl is also physically released (missed UP), reconciliation clears
+        // all blockers and Backspace/normal keys resume immediately.
+        keyboard.forget_released_blockers(|_| false);
+        assert!(!keyboard.has_blockers());
+        assert_eq!(keyboard.blocker_counts(), (0, 0));
+        let back = RawKey::from_message(0x100, 0x08, 1 | (0x0e << 16));
+        assert!(keyboard.observe(back, true).unwrap().is_some());
     }
 }
