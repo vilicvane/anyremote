@@ -76,3 +76,27 @@ mod window_catalog;
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(windows)]
+type DiagnosticSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(windows)]
+static DIAGNOSTIC_SINK: std::sync::OnceLock<DiagnosticSink> = std::sync::OnceLock::new();
+
+/// Registers an optional sink receiving diagnostic lines (decoder fallbacks,
+/// mapped viewer errors, video anomalies) when embedded in a GUI application
+/// whose `stderr` is detached.
+#[cfg(windows)]
+pub fn set_diagnostic_sink(sink: DiagnosticSink) {
+    let _ = DIAGNOSTIC_SINK.set(sink);
+}
+
+#[cfg(windows)]
+pub(crate) fn log_diagnostic(message: &str) {
+    if let Some(sink) = DIAGNOSTIC_SINK.get() {
+        sink(message);
+    } else {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}

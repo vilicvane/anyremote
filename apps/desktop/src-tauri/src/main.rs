@@ -1,14 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 // The launcher outlives its parent process. A closed diagnostic pipe must
-// never unwind through an Explorer or User32 callback.
+// never unwind through an Explorer or User32 callback. Also tee to the rolling
+// client log because `windows_subsystem = "windows"` discards stderr in release.
 macro_rules! diagnostic {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+        let line = format!($($arg)*);
+        crate::client_log::write_line(&line);
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
     }};
 }
 
+mod client_log;
 mod host;
 mod icons;
 mod launcher;
@@ -34,6 +38,7 @@ use tauri::Manager;
 const BACKGROUND_ARG: &str = "--background";
 
 fn main() {
+    client_log::init();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         let directory = model::Directory::empty_remote();

@@ -299,12 +299,10 @@ impl Client {
         if self.observer.is_none() {
             emit(value)?;
         } else if value["event"] == "error" {
-            let _ = writeln!(
-                std::io::stderr().lock(),
+            crate::log_diagnostic(&format!(
                 "Mapped viewer {}: {}",
-                value["code"],
-                value["message"]
-            );
+                value["code"], value["message"]
+            ));
         }
         Ok(())
     }

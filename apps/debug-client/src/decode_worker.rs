@@ -9,16 +9,28 @@ use anyremote_windows_video::{
     Error as VideoError, ErrorKind, FrameTiming, StreamDescription, Wait,
 };
 use std::{
-    io::Write,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use windows::Win32::{
-    Foundation::{E_NOINTERFACE, E_NOTIMPL},
-    Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED,
-    Media::MediaFoundation::MF_E_UNSUPPORTED_D3D_TYPE,
-    System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+use windows::{
+    Win32::{
+        Foundation::{E_NOINTERFACE, E_NOTIMPL},
+        Graphics::{
+            Direct3D11::{
+                D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+                ID3D11Texture2D,
+            },
+            Dxgi::{
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+                DXGI_ERROR_UNSUPPORTED, IDXGIDevice,
+            },
+        },
+        Media::MediaFoundation::MF_E_UNSUPPORTED_D3D_TYPE,
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+    },
+    core::Interface,
 };
 
 pub(crate) struct Decoded {
@@ -108,6 +120,13 @@ impl DecodeWorker {
             }
         }
         let _apartment = Apartment;
+        crate::log_diagnostic(&format!(
+            "video decoder worker started: adapter={} requested={:?}",
+            adapter_name(&device),
+            options.backend
+        ));
+        let mut monitor = GreenFrameMonitor::new(device.clone());
+        let mut logged_backend = false;
         let mut decoder = PlaybackDecoder::new(device, options.clone());
         let mut generation = 0;
         loop {
@@ -129,12 +148,49 @@ impl DecodeWorker {
                 // A fresh attachment may reuse the old stream's sequence numbers.
                 decoder.codec = None;
                 decoder.options.backend = options.backend;
+                logged_backend = false;
                 generation = next;
             }
             let Some(job) = job else {
                 continue;
             };
+            let keyframe_bytes = job.frame.header.keyframe.then(|| job.frame.h264.clone());
+            let reset_decoder = job.reset_decoder;
             let result = decode(&mut decoder, job, &cancellation);
+            if let Ok(decoded) = &result {
+                if !logged_backend {
+                    logged_backend = true;
+                    crate::log_diagnostic(&format!(
+                        "video decoder active: attachment={} backend={} size={}x{}",
+                        decoded.header.attachment,
+                        decoder
+                            .codec
+                            .as_ref()
+                            .and_then(|c| c.backend_name())
+                            .unwrap_or("unknown"),
+                        decoded.header.size[0],
+                        decoded.header.size[1],
+                    ));
+                }
+                if let Some(monitor) = monitor.as_mut() {
+                    monitor.observe(
+                        &decoded.image,
+                        ClientFrameMeta {
+                            header: decoded.header.clone(),
+                            reset_decoder,
+                            h264_bytes: decoded.h264_bytes,
+                            decode_us: decoded.decode_us,
+                            backend: decoder
+                                .codec
+                                .as_ref()
+                                .and_then(|c| c.backend_name())
+                                .unwrap_or("unknown")
+                                .to_owned(),
+                            keyframe_h264: keyframe_bytes,
+                        },
+                    );
+                }
+            }
             let mut state = shared.state.lock().expect("decoder queue poisoned");
             if state.generation == generation && !state.stopped {
                 state.result = Some(result);
@@ -257,10 +313,9 @@ impl PlaybackDecoder {
         // creation alone says nothing about the availability of DXGI output.
         self.codec = None;
         self.options.backend = DecoderBackend::Software;
-        let _ = writeln!(
-            std::io::stderr().lock(),
+        crate::log_diagnostic(&format!(
             "Mapped video uses software H.264 decoding on the same display device: {error}"
-        );
+        ));
         if !packet.is_keyframe() {
             // Recovery requests a fresh IDR before the new reference chain starts.
             return Err(error.into());
@@ -325,6 +380,252 @@ fn decode(
         h264_bytes,
         alpha_bytes,
     })
+}
+
+fn adapter_name(device: &Device) -> String {
+    let Ok(dxgi) = device.raw().cast::<IDXGIDevice>() else {
+        return "unknown".to_owned();
+    };
+    // SAFETY: read-only adapter descriptor query on a live DXGI device.
+    let Ok(desc) = (unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }) else {
+        return "unknown".to_owned();
+    };
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    format!(
+        "{} (0x{:04x}:0x{:04x})",
+        String::from_utf16_lossy(&desc.Description[..end]),
+        desc.VendorId,
+        desc.DeviceId
+    )
+}
+
+fn is_nv12_zero_green(bgra: [u8; 4]) -> bool {
+    let [b, g, r, _] = bgra;
+    g >= 50 && g > r.saturating_add(35) && g > b.saturating_add(35)
+}
+
+struct ClientFrameMeta {
+    header: VideoHeader,
+    reset_decoder: bool,
+    h264_bytes: usize,
+    decode_us: u128,
+    backend: String,
+    keyframe_h264: Option<Vec<u8>>,
+}
+
+struct GreenSlot {
+    staging: ID3D11Texture2D,
+    meta: Option<ClientFrameMeta>,
+}
+
+/// Zero-stall 4-slot ring sampling 5 pixels (20 bytes) per decoded frame using
+/// `D3D11_MAP_FLAG_DO_NOT_WAIT` so a transient solid-green flash is captured
+/// forensically with zero GPU synchronization overhead on normal frames.
+struct GreenFrameMonitor {
+    device: Arc<Device>,
+    slots: Vec<GreenSlot>,
+    cursor: usize,
+    last_log: Option<Instant>,
+}
+
+impl GreenFrameMonitor {
+    fn new(device: Arc<Device>) -> Option<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 5,
+            Height: 1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut slots = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut tex = None;
+            // SAFETY: valid 5x1 staging texture descriptor on live D3D11 device.
+            if unsafe { device.raw().CreateTexture2D(&desc, None, Some(&mut tex)) }.is_err() {
+                return None;
+            }
+            slots.push(GreenSlot {
+                staging: tex?,
+                meta: None,
+            });
+        }
+        Some(Self {
+            device,
+            slots,
+            cursor: 0,
+            last_log: None,
+        })
+    }
+
+    fn observe(&mut self, image: &Image, meta: ClientFrameMeta) {
+        let [w, h] = image.size();
+        if w < 8 || h < 8 {
+            return;
+        }
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+
+        // Check the oldest slot without ever blocking the GPU.
+        if let Some(old_meta) = self.slots[idx].meta.take() {
+            let staging = &self.slots[idx].staging;
+            let samples = self.device.with_context(|c| {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: non-blocking map on owned 5x1 BGRA8 staging texture, paired with Unmap.
+                unsafe {
+                    if c.Map(
+                        staging,
+                        0,
+                        D3D11_MAP_READ,
+                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                        Some(&mut mapped),
+                    )
+                    .is_err()
+                    {
+                        return None;
+                    }
+                    let out = if !mapped.pData.is_null() && mapped.RowPitch >= 20 {
+                        let ptr = mapped.pData.cast::<u8>();
+                        let mut px = [[0u8; 4]; 5];
+                        for (i, slot) in px.iter_mut().enumerate() {
+                            *slot = *ptr.add(i * 4).cast::<[u8; 4]>();
+                        }
+                        Some(px)
+                    } else {
+                        None
+                    };
+                    c.Unmap(staging, 0);
+                    out
+                }
+            });
+            if let Some(samples) = samples
+                && samples.iter().all(|&px| is_nv12_zero_green(px))
+                && self
+                    .last_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                self.last_log = Some(Instant::now());
+                let sw_note = old_meta
+                    .keyframe_h264
+                    .as_deref()
+                    .map(|bytes| software_redecode_check(&self.device, &old_meta.header, bytes))
+                    .unwrap_or_else(|| "non-keyframe".to_owned());
+                crate::log_diagnostic(&format!(
+                    "GREEN FRAME DETECTED on client decode: attachment={} gen={} seq={} key={} reset={} size={}x{} h264={}B decode_us={} backend={} samples={:?} sw_check={}",
+                    old_meta.header.attachment,
+                    old_meta.header.generation,
+                    old_meta.header.sequence,
+                    old_meta.header.keyframe,
+                    old_meta.reset_decoder,
+                    old_meta.header.size[0],
+                    old_meta.header.size[1],
+                    old_meta.h264_bytes,
+                    old_meta.decode_us,
+                    old_meta.backend,
+                    samples,
+                    sw_note,
+                ));
+            }
+        }
+
+        let [ox, oy] = image.origin();
+        let pts = [
+            [ox + w / 4, oy + h / 4],
+            [ox + (w * 3) / 4, oy + h / 4],
+            [ox + w / 2, oy + h / 2],
+            [ox + w / 4, oy + (h * 3) / 4],
+            [ox + (w * 3) / 4, oy + (h * 3) / 4],
+        ];
+        let staging = &self.slots[idx].staging;
+        self.device.with_context(|c| {
+            for (i, [x, y]) in pts.into_iter().enumerate() {
+                let src_box = D3D11_BOX {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                    front: 0,
+                    back: 1,
+                };
+                // SAFETY: 1x1 in-bounds BGRA8 copy into owned 5x1 staging texture.
+                unsafe {
+                    c.CopySubresourceRegion(
+                        staging,
+                        0,
+                        i as u32,
+                        0,
+                        0,
+                        image.texture(),
+                        image.subresource(),
+                        Some(&src_box),
+                    );
+                }
+            }
+        });
+        self.slots[idx].meta = Some(meta);
+    }
+}
+
+fn software_redecode_check(device: &Arc<Device>, header: &VideoHeader, h264: &[u8]) -> String {
+    let run = || -> Result<String> {
+        let packet = EncodedFrame::from_parts(
+            StreamDescription {
+                stream_id: header.stream_id,
+                generation: header.generation,
+                size: header.size,
+            },
+            header.sequence,
+            FrameTiming {
+                timestamp_100ns: header.timestamp_100ns,
+                duration_100ns: header.duration_100ns,
+            },
+            header.frame_rate,
+            h264.to_vec(),
+            AlphaPlane::Opaque,
+        )?;
+        let cancel = Cancellation::new()?;
+        let mut sw = Decoder::new(
+            device.clone(),
+            DecoderOptions {
+                backend: DecoderBackend::Software,
+                ..Default::default()
+            },
+        )?;
+        let decoded = sw.decode(
+            &packet,
+            Wait {
+                deadline: Instant::now() + Duration::from_secs(2),
+                cancellation: &cancel,
+            },
+        )?;
+        let bytes = decoded.image().readback()?;
+        let [w, h] = header.size;
+        let pts = [
+            [w / 4, h / 4],
+            [(w * 3) / 4, h / 4],
+            [w / 2, h / 2],
+            [w / 4, (h * 3) / 4],
+            [(w * 3) / 4, (h * 3) / 4],
+        ];
+        let mut samples = [[0u8; 4]; 5];
+        for (i, [x, y]) in pts.into_iter().enumerate() {
+            let o = ((y * w + x) * 4) as usize;
+            samples[i].copy_from_slice(&bytes[o..o + 4]);
+        }
+        let all_green = samples.iter().all(|&px| is_nv12_zero_green(px));
+        Ok(format!("sw_green={all_green} sw_samples={samples:?}"))
+    };
+    run().unwrap_or_else(|e| format!("sw_err={e:#}"))
 }
 
 #[cfg(test)]

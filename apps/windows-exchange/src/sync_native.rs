@@ -222,7 +222,24 @@ struct StaState {
     /// Cache fetched PNG for the active remote offer generation so a target app
     /// requesting both `PNG` and `CF_DIBV5` in one paste only fetches once.
     cached_image: Option<(u64, Vec<u8>)>,
+    /// True while this STA thread is actively replacing or clearing its own
+    /// clipboard ownership via `EmptyClipboard` / `OleSetClipboard`. Prevents
+    /// synchronous `WM_DESTROYCLIPBOARD` / `WM_CLIPBOARDUPDATE` callbacks from
+    /// clearing incoming state or echoing our own write.
+    publishing: bool,
     shutting_down: bool,
+}
+
+struct PublishingGuard;
+
+impl Drop for PublishingGuard {
+    fn drop(&mut self) {
+        STA_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.publishing = false;
+            }
+        });
+    }
 }
 
 thread_local! {
@@ -325,6 +342,7 @@ fn run_sta_loop(
             active_remote_offer: None,
             current_ole: None,
             cached_image: None,
+            publishing: false,
             shutting_down: false,
         });
     });
@@ -341,12 +359,12 @@ fn run_sta_loop(
     }
 
     // Ensure remote placeholder is cleared cleanly before destroying HWND/OLE.
-    STA_STATE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            state.clear_remote_if_owned();
-        }
-        slot.borrow_mut().take();
-    });
+    // Never hold `STA_STATE` borrowed across `EmptyClipboard`/`OleSetClipboard`
+    // or COM object release because Win32 synchronously dispatches
+    // `WM_DESTROYCLIPBOARD` back into `sync_wnd_proc`.
+    clear_remote_if_owned();
+    let retired = STA_STATE.with(|slot| slot.borrow_mut().take());
+    drop(retired);
 
     // SAFETY: unregisters listener and destroys owned message-only HWND before `OleUninitialize`.
     unsafe {
@@ -361,17 +379,15 @@ unsafe extern "system" fn sync_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    // Never allow a Rust panic to unwind across an `extern "system"` WndProc
+    // boundary (which aborts the entire host/client process via `__fastfail`).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_SYNC_COMMAND => {
             drain_commands();
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
-            STA_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.on_clipboard_update();
-                }
-            });
+            handle_clipboard_update();
             LRESULT(0)
         }
         WM_RENDERFORMAT => {
@@ -384,17 +400,24 @@ unsafe extern "system" fn sync_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROYCLIPBOARD => {
-            STA_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.active_remote_offer = None;
-                    state.cached_image = None;
+            // Drop any retired COM object outside the `RefCell` borrow.
+            let retired_ole = STA_STATE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let state = guard.as_mut()?;
+                if state.publishing {
+                    return None;
                 }
+                state.active_remote_offer = None;
+                state.cached_image = None;
+                state.current_ole.take()
             });
+            drop(retired_ole);
             LRESULT(0)
         }
         // SAFETY: forwards all unhandled messages unchanged to Win32 default handler.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 fn drain_commands() {
@@ -412,41 +435,23 @@ fn drain_commands() {
             break;
         };
         match cmd {
-            StaCommand::ApplyRemoteOffer(offer) => {
-                STA_STATE.with(|slot| {
-                    if let Some(state) = slot.borrow_mut().as_mut() {
-                        state.apply_remote_offer(offer);
-                    }
-                });
-            }
-            StaCommand::ClearRemote => {
-                STA_STATE.with(|slot| {
-                    if let Some(state) = slot.borrow_mut().as_mut() {
-                        state.clear_remote_if_owned();
-                    }
-                });
-            }
+            StaCommand::ApplyRemoteOffer(offer) => apply_remote_offer(offer),
+            StaCommand::ClearRemote => clear_remote_if_owned(),
             StaCommand::ReadLocalFormat {
                 generation,
                 format,
                 reply,
             } => {
-                let result = STA_STATE.with(|slot| {
-                    let mut guard = slot.borrow_mut();
-                    match guard.as_mut() {
-                        Some(state) => state.read_local_format(generation, format),
-                        None => bail!("clipboard sync stopped"),
-                    }
-                });
+                let result = read_local_format(generation, format);
                 let _ = reply.send(result);
             }
             StaCommand::Shutdown => {
                 STA_STATE.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
                         state.shutting_down = true;
-                        state.clear_remote_if_owned();
                     }
                 });
+                clear_remote_if_owned();
                 // SAFETY: terminates this thread's own `GetMessageW` loop.
                 unsafe {
                     PostQuitMessage(0);
@@ -633,282 +638,396 @@ unsafe fn read_global_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>> {
     }
 }
 
-impl StaState {
-    fn owns_clipboard(&self) -> bool {
-        // SAFETY: read-only clipboard ownership queries on this STA thread.
-        unsafe {
-            if GetClipboardOwner() == Ok(self.hwnd) {
-                return true;
+fn owns_clipboard(hwnd: HWND, current_ole: Option<&IDataObject>) -> bool {
+    // SAFETY: read-only clipboard ownership queries on this STA thread.
+    unsafe {
+        if GetClipboardOwner() == Ok(hwnd) {
+            return true;
+        }
+        if let Some(obj) = current_ole
+            && OleIsCurrentClipboard(obj).is_ok()
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn apply_remote_offer(offer: ClipboardOffer) {
+    if offer.validate().is_err() {
+        return;
+    }
+    let prep = STA_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.shutting_down {
+            return None;
+        }
+        state.publishing = true;
+        state.active_remote_offer = None;
+        state.cached_image = None;
+        let old_ole = state.current_ole.take();
+        Some((state.hwnd, state.atoms, Arc::clone(&state.fetcher), old_ole))
+    });
+    let Some((hwnd, atoms, fetcher, old_ole)) = prep else {
+        return;
+    };
+    let _publishing = PublishingGuard;
+    drop(old_ole);
+
+    if !offer.files.is_empty() {
+        let Ok(obj) = virtual_files::create_virtual_files_data_object(
+            offer.generation,
+            offer.files.clone(),
+            fetcher,
+        ) else {
+            return;
+        };
+        // SAFETY: publishes COM `IDataObject` on this STA thread's clipboard without
+        // holding any `STA_STATE` borrow (Win32/OLE may synchronously re-enter WndProc).
+        if unsafe { OleSetClipboard(&obj) }.is_ok() {
+            // SAFETY: read-only sequence counter query.
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            STA_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.our_seq = Some(seq);
+                    state.current_ole = Some(obj);
+                    state.active_remote_offer = Some(offer);
+                }
+            });
+        }
+        return;
+    }
+
+    // Delayed rendering for non-file formats. No `STA_STATE` borrow is held across
+    // `OpenClipboard` / `EmptyClipboard` / `SetClipboardData` / `CloseClipboard`
+    // because `EmptyClipboard` synchronously dispatches `WM_DESTROYCLIPBOARD` to
+    // `sync_wnd_proc` whenever `hwnd` already owns the clipboard.
+    let Ok(_open) = open_clipboard_retry(hwnd) else {
+        return;
+    };
+    // SAFETY: holds open clipboard owned by `hwnd`; passing `None` registers
+    // delayed-rendering placeholders resolved on demand in `WM_RENDERFORMAT`.
+    unsafe {
+        if EmptyClipboard().is_err() {
+            return;
+        }
+        for format in &offer.formats {
+            match format {
+                ClipboardFormat::Text => {
+                    let _ = SetClipboardData(CF_UNICODETEXT, None);
+                }
+                ClipboardFormat::Image => {
+                    let _ = SetClipboardData(atoms.png, None);
+                    let _ = SetClipboardData(CF_DIBV5, None);
+                }
+                ClipboardFormat::Html => {
+                    let _ = SetClipboardData(atoms.html, None);
+                }
+                ClipboardFormat::Rtf => {
+                    let _ = SetClipboardData(atoms.rtf, None);
+                }
             }
-            if let Some(obj) = &self.current_ole
-                && OleIsCurrentClipboard(obj).is_ok()
-            {
-                return true;
+        }
+        if let Ok(marker) = alloc_moveable(&[1u8])
+            && SetClipboardData(atoms.sync_marker, Some(HANDLE(marker.0))).is_err()
+        {
+            let _ = GlobalFree(Some(marker));
+        }
+    }
+    drop(_open);
+    // SAFETY: read-only sequence counter query immediately after publication.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    STA_STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.our_seq = Some(seq);
+            state.active_remote_offer = Some(offer);
+        }
+    });
+}
+
+fn clear_remote_if_owned() {
+    let prep = STA_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.publishing = true;
+        state.active_remote_offer = None;
+        state.cached_image = None;
+        let old_ole = state.current_ole.take();
+        Some((state.hwnd, old_ole))
+    });
+    let Some((hwnd, old_ole)) = prep else {
+        return;
+    };
+    let _publishing = PublishingGuard;
+
+    if let Some(obj) = old_ole {
+        // SAFETY: clears OLE clipboard only if our virtual-files object is still active,
+        // without holding any `STA_STATE` borrow across reentrant OLE/Win32 calls.
+        let new_seq = unsafe {
+            if OleIsCurrentClipboard(&obj).is_ok() {
+                let _ = OleSetClipboard(None);
+                Some(GetClipboardSequenceNumber())
+            } else {
+                None
             }
-            false
+        };
+        drop(obj);
+        if let Some(seq) = new_seq {
+            STA_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.our_seq = Some(seq);
+                }
+            });
+        }
+        return;
+    }
+
+    // SAFETY: clears delayed-rendering clipboard only if our HWND still owns it,
+    // without holding any `STA_STATE` borrow across `EmptyClipboard` (`WM_DESTROYCLIPBOARD`).
+    let new_seq = unsafe {
+        if GetClipboardOwner() == Ok(hwnd)
+            && let Ok(_open) = open_clipboard_retry(hwnd)
+        {
+            let _ = EmptyClipboard();
+            drop(_open);
+            Some(GetClipboardSequenceNumber())
+        } else {
+            None
+        }
+    };
+    if let Some(seq) = new_seq {
+        STA_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.our_seq = Some(seq);
+            }
+        });
+    }
+}
+
+fn handle_clipboard_update() {
+    // SAFETY: read-only sequence counter query for echo suppression.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    let snap = STA_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref()?;
+        if state.shutting_down || state.publishing || state.our_seq == Some(seq) {
+            return None;
+        }
+        Some((
+            state.hwnd,
+            state.atoms,
+            state.current_ole.clone(),
+            state.events.clone(),
+        ))
+    });
+    let Some((hwnd, atoms, current_ole, events)) = snap else {
+        return;
+    };
+    let still_ours = owns_clipboard(hwnd, current_ole.as_ref());
+    drop(current_ole);
+    if still_ours {
+        return;
+    }
+
+    // A real local application updated the clipboard. Clear any active remote state
+    // and drop retired COM references outside the `RefCell` borrow.
+    let retired_ole = STA_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.active_remote_offer = None;
+        state.cached_image = None;
+        state.our_seq = None;
+        state.current_ole.take()
+    });
+    drop(retired_ole);
+
+    let Ok(_open) = open_clipboard_retry(hwnd) else {
+        return;
+    };
+
+    // Enumerate format IDs ONLY without calling GetClipboardData on large payloads.
+    let mut available = Vec::new();
+    // SAFETY: enumerates formats while clipboard is open on this thread.
+    unsafe {
+        let mut fmt = 0u32;
+        loop {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                break;
+            }
+            available.push(fmt);
         }
     }
 
-    fn apply_remote_offer(&mut self, offer: ClipboardOffer) {
-        if offer.validate().is_err() {
-            return;
-        }
-        self.cached_image = None;
+    // Ignore clipboard updates published by any AnyRemote clipboard sync
+    // instance (prevents ping-pong even during same-desktop loopback tests).
+    if available.contains(&atoms.sync_marker) {
+        return;
+    }
 
-        if !offer.files.is_empty() {
-            let Ok(obj) = virtual_files::create_virtual_files_data_object(
-                offer.generation,
-                offer.files.clone(),
-                Arc::clone(&self.fetcher),
-            ) else {
-                return;
-            };
-            // SAFETY: publishes COM `IDataObject` on this STA thread's clipboard.
-            if unsafe { OleSetClipboard(&obj) }.is_ok() {
-                // SAFETY: read-only sequence counter query.
-                self.our_seq = Some(unsafe { GetClipboardSequenceNumber() });
-                self.current_ole = Some(obj);
-                self.active_remote_offer = Some(offer);
-            }
-            return;
-        }
-
-        // Delayed rendering for non-file formats.
-        self.current_ole = None;
-        let Ok(_open) = open_clipboard_retry(self.hwnd) else {
-            return;
-        };
-        // SAFETY: holds open clipboard owned by `self.hwnd`; passing `None` registers
-        // delayed-rendering placeholders resolved on demand in `WM_RENDERFORMAT`.
-        unsafe {
-            if EmptyClipboard().is_err() {
-                return;
-            }
-            for format in &offer.formats {
-                match format {
-                    ClipboardFormat::Text => {
-                        let _ = SetClipboardData(CF_UNICODETEXT, None);
-                    }
-                    ClipboardFormat::Image => {
-                        let _ = SetClipboardData(self.atoms.png, None);
-                        let _ = SetClipboardData(CF_DIBV5, None);
-                    }
-                    ClipboardFormat::Html => {
-                        let _ = SetClipboardData(self.atoms.html, None);
-                    }
-                    ClipboardFormat::Rtf => {
-                        let _ = SetClipboardData(self.atoms.rtf, None);
-                    }
-                }
-            }
-            if let Ok(marker) = alloc_moveable(&[1u8])
-                && SetClipboardData(self.atoms.sync_marker, Some(HANDLE(marker.0))).is_err()
-            {
-                let _ = GlobalFree(Some(marker));
-            }
-        }
+    // Respect password manager & Windows Clipboard History privacy markers.
+    if is_excluded_clipboard(&available, &atoms) {
         drop(_open);
-        // SAFETY: read-only sequence counter query immediately after publication.
-        self.our_seq = Some(unsafe { GetClipboardSequenceNumber() });
-        self.active_remote_offer = Some(offer);
+        let _ = events.try_send(LocalClipboardEvent::Cleared);
+        return;
     }
 
-    fn clear_remote_if_owned(&mut self) {
-        self.active_remote_offer = None;
-        self.cached_image = None;
-        if let Some(obj) = self.current_ole.take() {
-            // SAFETY: clears OLE clipboard only if our virtual-files object is still active.
-            unsafe {
-                if OleIsCurrentClipboard(&obj).is_ok() {
-                    let _ = OleSetClipboard(None);
-                    self.our_seq = Some(GetClipboardSequenceNumber());
-                }
-            }
-            return;
-        }
-        // SAFETY: clears delayed-rendering clipboard only if our HWND still owns it.
-        unsafe {
-            if GetClipboardOwner() == Ok(self.hwnd)
-                && let Ok(_open) = open_clipboard_retry(self.hwnd)
-            {
-                let _ = EmptyClipboard();
-                drop(_open);
-                self.our_seq = Some(GetClipboardSequenceNumber());
-            }
-        }
-    }
-
-    fn on_clipboard_update(&mut self) {
-        if self.shutting_down {
-            return;
-        }
-        // SAFETY: read-only sequence counter query for echo suppression.
-        let seq = unsafe { GetClipboardSequenceNumber() };
-        if self.our_seq == Some(seq) || self.owns_clipboard() {
-            return;
-        }
-
-        // A real local application updated the clipboard.
-        self.active_remote_offer = None;
-        self.current_ole = None;
-        self.cached_image = None;
-        self.our_seq = None;
-
-        let Ok(_open) = open_clipboard_retry(self.hwnd) else {
-            return;
-        };
-
-        // Enumerate format IDs ONLY without calling GetClipboardData on large payloads.
-        let mut available = Vec::new();
-        // SAFETY: enumerates formats while clipboard is open on this thread.
-        unsafe {
-            let mut fmt = 0u32;
-            loop {
-                fmt = EnumClipboardFormats(fmt);
-                if fmt == 0 {
-                    break;
-                }
-                available.push(fmt);
-            }
-        }
-
-        // Ignore clipboard updates published by any AnyRemote clipboard sync
-        // instance (prevents ping-pong even during same-desktop loopback tests).
-        if available.contains(&self.atoms.sync_marker) {
-            return;
-        }
-
-        // Respect password manager & Windows Clipboard History privacy markers.
-        if is_excluded_clipboard(&available, &self.atoms) {
-            drop(_open);
-            let _ = self.events.try_send(LocalClipboardEvent::Cleared);
-            return;
-        }
-
-        // Check files (`CF_HDROP`) first — collect metadata ONLY (zero file bytes read!).
-        if available.contains(&CF_HDROP) {
-            let hdrop_paths = read_hdrop_paths();
-            drop(_open);
-            if let Ok(raw_paths) = hdrop_paths
-                && let Ok((entries, file_paths)) = files::describe_virtual_sources(&raw_paths)
-                && !entries.is_empty()
-            {
-                self.local_generation = self.local_generation.saturating_add(1).max(1);
+    // Check files (`CF_HDROP`) first — collect metadata ONLY (zero file bytes read!).
+    if available.contains(&CF_HDROP) {
+        let hdrop_paths = read_hdrop_paths();
+        drop(_open);
+        if let Ok(raw_paths) = hdrop_paths
+            && let Ok((entries, file_paths)) = files::describe_virtual_sources(&raw_paths)
+            && !entries.is_empty()
+        {
+            let generation = next_local_generation();
+            if let Some(generation) = generation {
                 let offer = ClipboardOffer {
-                    generation: self.local_generation,
+                    generation,
                     formats: Vec::new(),
                     files: entries,
                 };
                 if offer.validate().is_ok() {
-                    let _ = self
-                        .events
-                        .try_send(LocalClipboardEvent::Offer { offer, file_paths });
+                    let _ = events.try_send(LocalClipboardEvent::Offer { offer, file_paths });
                     return;
                 }
+            } else {
+                return;
             }
-            let _ = self.events.try_send(LocalClipboardEvent::Cleared);
-            return;
         }
-
-        drop(_open);
-
-        let mut formats = Vec::new();
-        if available.contains(&CF_UNICODETEXT) {
-            formats.push(ClipboardFormat::Text);
-        }
-        if available.contains(&self.atoms.png)
-            || available.contains(&CF_DIBV5)
-            || available.contains(&CF_DIB)
-        {
-            formats.push(ClipboardFormat::Image);
-        }
-        if available.contains(&self.atoms.html) {
-            formats.push(ClipboardFormat::Html);
-        }
-        if available.contains(&self.atoms.rtf) {
-            formats.push(ClipboardFormat::Rtf);
-        }
-
-        if formats.is_empty() {
-            let _ = self.events.try_send(LocalClipboardEvent::Cleared);
-            return;
-        }
-
-        self.local_generation = self.local_generation.saturating_add(1).max(1);
-        let offer = ClipboardOffer {
-            generation: self.local_generation,
-            formats,
-            files: Vec::new(),
-        };
-        let _ = self.events.try_send(LocalClipboardEvent::Offer {
-            offer,
-            file_paths: Vec::new(),
-        });
+        let _ = events.try_send(LocalClipboardEvent::Cleared);
+        return;
     }
 
-    fn read_local_format(&self, generation: u64, format: ClipboardFormat) -> Result<Vec<u8>> {
-        ensure!(
-            generation == self.local_generation && !self.owns_clipboard(),
-            "requested clipboard generation is stale"
-        );
-        let _open = open_clipboard_retry(self.hwnd)?;
+    drop(_open);
 
-        // SAFETY: reads requested format from open clipboard with strict size bounds.
-        unsafe {
-            match format {
-                ClipboardFormat::Text => {
-                    let handle = GetClipboardData(CF_UNICODETEXT)?;
-                    let mem = HGLOBAL(handle.0);
-                    let bytes = GlobalSize(mem);
-                    ensure!(
-                        (2..=2 * (MAX_TEXT_BYTES as usize + 1)).contains(&bytes),
-                        "clipboard text exceeds limit"
-                    );
-                    let ptr = GlobalLock(mem).cast::<u16>();
-                    ensure!(!ptr.is_null(), "cannot lock clipboard text");
-                    let units = std::slice::from_raw_parts(ptr, bytes / 2);
-                    let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
-                    let text = String::from_utf16(&units[..end])?;
-                    let _ = GlobalUnlock(mem);
-                    ensure!(
-                        text.len() as u64 <= MAX_TEXT_BYTES && !text.contains('\0'),
-                        "clipboard text exceeds limit"
-                    );
-                    Ok(text.into_bytes())
+    let mut formats = Vec::new();
+    if available.contains(&CF_UNICODETEXT) {
+        formats.push(ClipboardFormat::Text);
+    }
+    if available.contains(&atoms.png)
+        || available.contains(&CF_DIBV5)
+        || available.contains(&CF_DIB)
+    {
+        formats.push(ClipboardFormat::Image);
+    }
+    if available.contains(&atoms.html) {
+        formats.push(ClipboardFormat::Html);
+    }
+    if available.contains(&atoms.rtf) {
+        formats.push(ClipboardFormat::Rtf);
+    }
+
+    if formats.is_empty() {
+        let _ = events.try_send(LocalClipboardEvent::Cleared);
+        return;
+    }
+
+    let Some(generation) = next_local_generation() else {
+        return;
+    };
+    let offer = ClipboardOffer {
+        generation,
+        formats,
+        files: Vec::new(),
+    };
+    let _ = events.try_send(LocalClipboardEvent::Offer {
+        offer,
+        file_paths: Vec::new(),
+    });
+}
+
+fn next_local_generation() -> Option<u64> {
+    STA_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.shutting_down || state.publishing || state.active_remote_offer.is_some() {
+            return None;
+        }
+        state.local_generation = state.local_generation.saturating_add(1).max(1);
+        Some(state.local_generation)
+    })
+}
+
+fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>> {
+    let snap = STA_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref()?;
+        Some((
+            state.hwnd,
+            state.atoms,
+            state.local_generation,
+            state.current_ole.clone(),
+        ))
+    });
+    let Some((hwnd, atoms, local_generation, current_ole)) = snap else {
+        bail!("clipboard sync stopped");
+    };
+    let ours = owns_clipboard(hwnd, current_ole.as_ref());
+    drop(current_ole);
+    ensure!(
+        generation == local_generation && !ours,
+        "requested clipboard generation is stale"
+    );
+    let _open = open_clipboard_retry(hwnd)?;
+
+    // SAFETY: reads requested format from open clipboard with strict size bounds,
+    // without holding any `STA_STATE` borrow across reentrant delayed-render fetches.
+    unsafe {
+        match format {
+            ClipboardFormat::Text => {
+                let handle = GetClipboardData(CF_UNICODETEXT)?;
+                let mem = HGLOBAL(handle.0);
+                let bytes = GlobalSize(mem);
+                ensure!(
+                    (2..=2 * (MAX_TEXT_BYTES as usize + 1)).contains(&bytes),
+                    "clipboard text exceeds limit"
+                );
+                let ptr = GlobalLock(mem).cast::<u16>();
+                ensure!(!ptr.is_null(), "cannot lock clipboard text");
+                let units = std::slice::from_raw_parts(ptr, bytes / 2);
+                let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+                let text = String::from_utf16(&units[..end])?;
+                let _ = GlobalUnlock(mem);
+                ensure!(
+                    text.len() as u64 <= MAX_TEXT_BYTES && !text.contains('\0'),
+                    "clipboard text exceeds limit"
+                );
+                Ok(text.into_bytes())
+            }
+            ClipboardFormat::Image => {
+                if let Ok(raw) = read_global_bytes(atoms.png, MAX_IMAGE_BYTES as usize)
+                    && image_codec::decode_png(&raw).is_ok()
+                {
+                    return Ok(raw);
                 }
-                ClipboardFormat::Image => {
-                    if let Ok(raw) = read_global_bytes(self.atoms.png, MAX_IMAGE_BYTES as usize)
-                        && image_codec::decode_png(&raw).is_ok()
+                let max_dib = (anyremote_session::exchange::MAX_IMAGE_PIXELS_RGBA as usize)
+                    .saturating_add(4096);
+                for dib_fmt in [CF_DIBV5, CF_DIB] {
+                    if let Ok(raw) = read_global_bytes(dib_fmt, max_dib)
+                        && let Ok(img) = image_codec::decode_dib(&raw)
                     {
-                        return Ok(raw);
+                        return Ok(img.png);
                     }
-                    let max_dib = (anyremote_session::exchange::MAX_IMAGE_PIXELS_RGBA as usize)
-                        .saturating_add(4096);
-                    for dib_fmt in [CF_DIBV5, CF_DIB] {
-                        if let Ok(raw) = read_global_bytes(dib_fmt, max_dib)
-                            && let Ok(img) = image_codec::decode_dib(&raw)
-                        {
-                            return Ok(img.png);
-                        }
-                    }
-                    bail!("clipboard contains no decodable image")
                 }
-                ClipboardFormat::Html => {
-                    let mut raw = read_global_bytes(self.atoms.html, MAX_RICH_BYTES as usize)?;
-                    if let Some(nul) = raw.iter().position(|b| *b == 0) {
-                        raw.truncate(nul);
-                    }
-                    ensure!(!raw.is_empty(), "empty HTML clipboard payload");
-                    Ok(raw)
+                bail!("clipboard contains no decodable image")
+            }
+            ClipboardFormat::Html => {
+                let mut raw = read_global_bytes(atoms.html, MAX_RICH_BYTES as usize)?;
+                if let Some(nul) = raw.iter().position(|b| *b == 0) {
+                    raw.truncate(nul);
                 }
-                ClipboardFormat::Rtf => {
-                    let mut raw = read_global_bytes(self.atoms.rtf, MAX_RICH_BYTES as usize)?;
-                    if let Some(nul) = raw.iter().position(|b| *b == 0) {
-                        raw.truncate(nul);
-                    }
-                    ensure!(!raw.is_empty(), "empty RTF clipboard payload");
-                    Ok(raw)
+                ensure!(!raw.is_empty(), "empty HTML clipboard payload");
+                Ok(raw)
+            }
+            ClipboardFormat::Rtf => {
+                let mut raw = read_global_bytes(atoms.rtf, MAX_RICH_BYTES as usize)?;
+                if let Some(nul) = raw.iter().position(|b| *b == 0) {
+                    raw.truncate(nul);
                 }
+                ensure!(!raw.is_empty(), "empty RTF clipboard payload");
+                Ok(raw)
             }
         }
     }
@@ -953,5 +1072,137 @@ fn read_hdrop_paths() -> Result<Vec<PathBuf>> {
             paths.push(PathBuf::from(String::from_utf16(&buf[..len])?));
         }
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtual_files::RemoteByteStream;
+
+    struct DummyFetcher;
+    impl RemoteFetcher for DummyFetcher {
+        fn fetch_format(&self, _generation: u64, _format: ClipboardFormat) -> Result<Vec<u8>> {
+            bail!("unused")
+        }
+
+        fn open_file_stream(
+            &self,
+            _generation: u64,
+            _index: u32,
+            _offset: u64,
+        ) -> Result<Box<dyn RemoteByteStream>> {
+            bail!("unused")
+        }
+    }
+
+    #[test]
+    fn reentrant_destroy_clipboard_during_publish_never_panics_or_clobbers_state() -> Result<()> {
+        // Create a real message-only HWND wired to `sync_wnd_proc` on an isolated test
+        // thread without touching the user's desktop clipboard, and verify that
+        // synchronous `WM_DESTROYCLIPBOARD` / `WM_CLIPBOARDUPDATE` re-entry during
+        // publication and outside publication both succeed cleanly without `RefCell`
+        // re-borrow panics.
+        let handle = thread::spawn(|| -> Result<()> {
+            let atoms = FormatAtoms::register()?;
+            let class_name = w!("AnyRemoteClipboardSyncWindow");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(sync_wnd_proc),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            // SAFETY: registers process-local message-only class for test HWND.
+            unsafe {
+                let _ = RegisterClassW(&class);
+            }
+            // SAFETY: creates message-only test HWND owned by this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )?
+            };
+
+            let (tx, _rx) = tokio_mpsc::channel(4);
+            let offer = ClipboardOffer {
+                generation: 42,
+                formats: vec![ClipboardFormat::Text],
+                files: Vec::new(),
+            };
+            STA_STATE.with(|slot| {
+                *slot.borrow_mut() = Some(StaState {
+                    hwnd,
+                    atoms,
+                    queue: Arc::new(SharedQueue {
+                        commands: Mutex::new(VecDeque::new()),
+                    }),
+                    fetcher: Arc::new(DummyFetcher),
+                    events: tx,
+                    local_generation: 0,
+                    our_seq: None,
+                    active_remote_offer: Some(offer.clone()),
+                    current_ole: None,
+                    cached_image: Some((42, vec![1, 2, 3])),
+                    publishing: true,
+                    shutting_down: false,
+                });
+            });
+
+            // 1. Synchronous `WM_DESTROYCLIPBOARD` + `WM_CLIPBOARDUPDATE` while `publishing == true`
+            // (exact call stack triggered by Win32 `EmptyClipboard()` / `OleSetClipboard()`).
+            // SAFETY: `hwnd` is a live message-only window owned by this thread.
+            unsafe {
+                SendMessageW(hwnd, WM_DESTROYCLIPBOARD, Some(WPARAM(0)), Some(LPARAM(0)));
+                SendMessageW(hwnd, WM_CLIPBOARDUPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            let still_active = STA_STATE.with(|slot| {
+                slot.borrow().as_ref().is_some_and(|s| {
+                    s.active_remote_offer.as_ref().map(|o| o.generation) == Some(42)
+                })
+            });
+            ensure!(still_active, "publishing guard must protect active offer");
+
+            // 2. Synchronous `WM_DESTROYCLIPBOARD` when another app takes ownership (`publishing == false`).
+            STA_STATE.with(|slot| {
+                if let Some(s) = slot.borrow_mut().as_mut() {
+                    s.publishing = false;
+                }
+            });
+            // SAFETY: `hwnd` is a live message-only window owned by this thread.
+            unsafe {
+                SendMessageW(hwnd, WM_DESTROYCLIPBOARD, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            let cleared = STA_STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.active_remote_offer.is_none() && s.cached_image.is_none())
+            });
+            ensure!(
+                cleared,
+                "external WM_DESTROYCLIPBOARD must clear remote offer and image cache"
+            );
+
+            let retired = STA_STATE.with(|slot| slot.borrow_mut().take());
+            drop(retired);
+            // SAFETY: destroys owned test message-only window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            Ok(())
+        });
+
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("sync_native test thread panicked"))?
     }
 }

@@ -15,6 +15,19 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use windows::{
+    Win32::Graphics::{
+        Direct3D11::{
+            D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+        },
+        Dxgi::{
+            Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+            IDXGIDevice,
+        },
+    },
+    core::Interface,
+};
 
 const FRAME_RATE: [u32; 2] = [60, 1];
 const FRAME_DURATION_100NS: i64 = 166_667;
@@ -99,6 +112,7 @@ impl EncoderWorker {
                 }
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
                 let _apartment = native::Apartment::new()?;
+                let mut green_input_monitor = HostGreenInputMonitor::new(device.clone());
                 let mut current: Option<(u64, Encoder, i64, AlphaMode)> = None;
                 let mut options = EncoderOptions {
                     backend: if software {
@@ -163,8 +177,9 @@ impl EncoderWorker {
                                     Err(err) => return Err(err.into()),
                                 };
                                 crate::diagnostic!(
-                                    "H.264 encoder initialized: attachment={} backend={} size={}x{} alpha={:?} bitrate={}..={}bps",
+                                    "H.264 encoder initialized: attachment={} adapter={} backend={} size={}x{} alpha={:?} bitrate={}..={}bps",
                                     job.attachment,
+                                    adapter_name(&device),
                                     next.backend_name(),
                                     size[0],
                                     size[1],
@@ -200,6 +215,9 @@ impl EncoderWorker {
                             let timestamp = job
                                 .captured
                                 .max(last_time.checked_add(1).context("video time exhausted")?);
+                            if let Some(monitor) = green_input_monitor.as_mut() {
+                                monitor.observe(&job.image, job.attachment, job.keyframe);
+                            }
                             let packet = encoder.encode(
                                 &job.image,
                                 FrameTiming {
@@ -302,6 +320,178 @@ fn process_jobs<T, R>(
         let completed = encode(job);
         *output.lock().expect("encoder result poisoned") = Some(completed);
         wake();
+    }
+}
+
+fn adapter_name(device: &Device) -> String {
+    let Ok(dxgi) = device.raw().cast::<IDXGIDevice>() else {
+        return "unknown".to_owned();
+    };
+    // SAFETY: read-only adapter descriptor query on a live DXGI device.
+    let Ok(desc) = (unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }) else {
+        return "unknown".to_owned();
+    };
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    format!(
+        "{} (0x{:04x}:0x{:04x})",
+        String::from_utf16_lossy(&desc.Description[..end]),
+        desc.VendorId,
+        desc.DeviceId
+    )
+}
+
+fn is_solid_green(bgra: [u8; 4]) -> bool {
+    let [b, g, r, _] = bgra;
+    g >= 50 && g > r.saturating_add(35) && g > b.saturating_add(35)
+}
+
+struct HostGreenSlot {
+    staging: ID3D11Texture2D,
+    meta: Option<(u64, [u32; 2], bool)>,
+}
+
+/// Zero-stall 4-slot ring sampling 5 pixels (20 bytes) from captured BGRA input
+/// before encoding via `D3D11_MAP_FLAG_DO_NOT_WAIT` to distinguish source/WGC
+/// green frames from downstream codec or presentation artifacts.
+struct HostGreenInputMonitor {
+    device: Arc<Device>,
+    slots: Vec<HostGreenSlot>,
+    cursor: usize,
+    last_log: Option<Instant>,
+}
+
+impl HostGreenInputMonitor {
+    fn new(device: Arc<Device>) -> Option<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 5,
+            Height: 1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut slots = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let mut tex = None;
+            // SAFETY: valid 5x1 staging texture descriptor on live D3D11 device.
+            if unsafe { device.raw().CreateTexture2D(&desc, None, Some(&mut tex)) }.is_err() {
+                return None;
+            }
+            slots.push(HostGreenSlot {
+                staging: tex?,
+                meta: None,
+            });
+        }
+        Some(Self {
+            device,
+            slots,
+            cursor: 0,
+            last_log: None,
+        })
+    }
+
+    fn observe(&mut self, image: &Image, attachment: u64, keyframe: bool) {
+        let [w, h] = image.size();
+        if w < 8 || h < 8 {
+            return;
+        }
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+
+        if let Some((old_att, old_size, old_key)) = self.slots[idx].meta.take() {
+            let staging = &self.slots[idx].staging;
+            let samples = self.device.with_context(|c| {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: non-blocking map on owned 5x1 BGRA8 staging texture, paired with Unmap.
+                unsafe {
+                    if c.Map(
+                        staging,
+                        0,
+                        D3D11_MAP_READ,
+                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                        Some(&mut mapped),
+                    )
+                    .is_err()
+                    {
+                        return None;
+                    }
+                    let out = if !mapped.pData.is_null() && mapped.RowPitch >= 20 {
+                        let ptr = mapped.pData.cast::<u8>();
+                        let mut px = [[0u8; 4]; 5];
+                        for (i, slot) in px.iter_mut().enumerate() {
+                            *slot = *ptr.add(i * 4).cast::<[u8; 4]>();
+                        }
+                        Some(px)
+                    } else {
+                        None
+                    };
+                    c.Unmap(staging, 0);
+                    out
+                }
+            });
+            if let Some(samples) = samples
+                && samples.iter().all(|&px| is_solid_green(px))
+                && self
+                    .last_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                self.last_log = Some(Instant::now());
+                crate::diagnostic!(
+                    "GREEN INPUT DETECTED on host before encode: attachment={} size={}x{} keyframe={} samples={:?}",
+                    old_att,
+                    old_size[0],
+                    old_size[1],
+                    old_key,
+                    samples,
+                );
+            }
+        }
+
+        let [ox, oy] = image.origin();
+        let pts = [
+            [ox + w / 4, oy + h / 4],
+            [ox + (w * 3) / 4, oy + h / 4],
+            [ox + w / 2, oy + h / 2],
+            [ox + w / 4, oy + (h * 3) / 4],
+            [ox + (w * 3) / 4, oy + (h * 3) / 4],
+        ];
+        let staging = &self.slots[idx].staging;
+        self.device.with_context(|c| {
+            for (i, [x, y]) in pts.into_iter().enumerate() {
+                let src_box = D3D11_BOX {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                    front: 0,
+                    back: 1,
+                };
+                // SAFETY: 1x1 in-bounds BGRA8 copy into owned 5x1 staging texture.
+                unsafe {
+                    c.CopySubresourceRegion(
+                        staging,
+                        0,
+                        i as u32,
+                        0,
+                        0,
+                        image.texture(),
+                        image.subresource(),
+                        Some(&src_box),
+                    );
+                }
+            }
+        });
+        self.slots[idx].meta = Some((attachment, [w, h], keyframe));
     }
 }
 

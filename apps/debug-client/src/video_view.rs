@@ -193,6 +193,12 @@ impl VideoView {
             )
         };
         if let Some((dropped, waiting, _revision)) = notice {
+            if waiting {
+                crate::log_diagnostic(&format!(
+                    "video frame queue waiting keyframe: attachment={} dropped={dropped}",
+                    attachment.id
+                ));
+            }
             self.record(
                 json!({"event":"queue","dropped":dropped,"waiting_keyframe":waiting,"capacity":5}),
             )?;
@@ -210,6 +216,10 @@ impl VideoView {
                 }
                 Ok(_) => {}
                 Err(error) => {
+                    crate::log_diagnostic(&format!(
+                        "video decode error: attachment={} err={error:#}",
+                        attachment.id
+                    ));
                     self.update.decode_failed = true;
                     self.record_error(0, "decode", error);
                     self.recover()?;

@@ -108,6 +108,15 @@ impl Events {
         Ok(())
     }
 
+    pub fn try_send(&self, event: Incoming) -> bool {
+        if self.sender.try_send(event).is_ok() {
+            (self.wake)();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn blocking_send(&self, event: Incoming) -> Result<()> {
         self.sender
             .blocking_send(event)
@@ -417,9 +426,8 @@ async fn connected(
                 Err(error) => {
                     // A malformed stream may not identify a window. Each decoder
                     // recovers its own prediction chain on the next discontinuity.
-                    media_events
-                        .send(Incoming::MediaError(format!("{error:#}")))
-                        .await?;
+                    // Never back-pressure the QUIC media reader on diagnostic notices.
+                    let _ = media_events.try_send(Incoming::MediaError(format!("{error:#}")));
                     // A closed QUIC connection is terminal; a rejected uni stream is recoverable.
                     if let Some(reason) = connection.close_reason() {
                         anyhow::bail!("{reason}");
