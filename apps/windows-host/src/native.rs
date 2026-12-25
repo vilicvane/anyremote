@@ -196,6 +196,68 @@ pub(crate) fn monitor_dpi(target: &TrackedWindow) -> Result<u32> {
     Ok(x)
 }
 
+fn classify_monitor_fullscreen(
+    window: anyremote_windows_control::Rect,
+    client: anyremote_windows_control::Rect,
+    maximized: bool,
+    style: u32,
+    monitor: RECT,
+    work: RECT,
+) -> bool {
+    if monitor.right <= monitor.left || monitor.bottom <= monitor.top {
+        return false;
+    }
+    let covers_monitor = window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom;
+    if !covers_monitor {
+        return false;
+    }
+    let client_covers_monitor = client.left <= monitor.left
+        && client.top <= monitor.top
+        && client.right >= monitor.right
+        && client.bottom >= monitor.bottom;
+    let borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+    let monitor_has_taskbar = monitor != work;
+    (monitor_has_taskbar && client_covers_monitor)
+        || (!maximized && (client_covers_monitor || borderless))
+}
+
+/// True when `target` is visible, unminimized, and spans the full physical
+/// monitor (`rcMonitor`) in borderless/fullscreen mode rather than an ordinary
+/// maximized work-area placement.
+pub(crate) fn is_monitor_fullscreen(target: &TrackedWindow, snapshot: &WindowSnapshot) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    if !snapshot.visible || snapshot.minimized || target.validate().is_err() {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only monitor and style queries on a validated HWND.
+    let (ok, style) = unsafe {
+        let monitor = MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST);
+        let ok = GetMonitorInfoW(monitor, &mut info).as_bool();
+        let style = GetWindowLongPtrW(target.hwnd(), GWL_STYLE) as u32;
+        (ok, style)
+    };
+    if !ok || target.validate().is_err() {
+        return false;
+    }
+    classify_monitor_fullscreen(
+        snapshot.window,
+        snapshot.client,
+        snapshot.maximized,
+        style,
+        info.rcMonitor,
+        info.rcWork,
+    )
+}
+
 pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64) -> Result<()> {
     target.validate()?;
     let started = Instant::now();
@@ -513,5 +575,106 @@ mod tests {
             DestroyWindow(marker).unwrap();
             UnregisterClassW(class, None).unwrap();
         }
+    }
+
+    #[test]
+    fn monitor_fullscreen_distinguishes_borderless_fullscreen_from_maximized_windows() {
+        use anyremote_windows_control::Rect;
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work_with_taskbar = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Maximized browser on a monitor with a taskbar: window overhangs 8px on
+        // sides/top, client stops above taskbar -> NOT fullscreen.
+        assert!(!classify_monitor_fullscreen(
+            Rect {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1040,
+            },
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            },
+            true,
+            WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0,
+            mon,
+            work_with_taskbar,
+        ));
+        // Maximized browser on a monitor with auto-hidden taskbar (rcWork == rcMonitor)
+        // stays maximized -> NOT fullscreen.
+        assert!(!classify_monitor_fullscreen(
+            Rect {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1088,
+            },
+            full,
+            true,
+            WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0,
+            mon,
+            mon,
+        ));
+        // Normal Chrome window manually stretched on taskbar-less monitor still has
+        // WS_CAPTION and 8px resize insets -> NOT fullscreen.
+        assert!(!classify_monitor_fullscreen(
+            full,
+            Rect {
+                left: 8,
+                top: 0,
+                right: 1912,
+                bottom: 1072,
+            },
+            false,
+            WS_OVERLAPPEDWINDOW.0,
+            mon,
+            mon,
+        ));
+        // Chrome/Edge HTML5 <video> or F11 fullscreen on a monitor with taskbar -> fullscreen.
+        assert!(classify_monitor_fullscreen(
+            full,
+            full,
+            false,
+            WS_POPUP.0 | WS_CLIPCHILDREN.0,
+            mon,
+            work_with_taskbar,
+        ));
+        // Borderless fullscreen on an auto-hide / secondary monitor (rcWork == rcMonitor) -> fullscreen.
+        assert!(classify_monitor_fullscreen(
+            full,
+            full,
+            false,
+            WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0,
+            mon,
+            mon,
+        ));
+        // Custom-caption app (retains WS_CAPTION bit, strips borders via WM_NCCALCSIZE)
+        // in unmaximized fullscreen covering rcMonitor -> fullscreen.
+        assert!(classify_monitor_fullscreen(
+            full,
+            full,
+            false,
+            WS_OVERLAPPEDWINDOW.0,
+            mon,
+            work_with_taskbar,
+        ));
     }
 }

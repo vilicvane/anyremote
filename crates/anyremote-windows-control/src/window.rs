@@ -806,12 +806,18 @@ impl TrackedWindow {
         self.owns_thread_window(capture)
     }
 
-    /// Cleanup-only ownership check that remains valid after the original HWND
+    /// Returns whether the tracked window's retained OS process handle is still
+    /// alive (preventing OS PID reuse even after the original HWND has closed).
+    pub fn process_alive(&self) -> bool {
+        self.0.process_alive()
+    }
+
+    /// Cleanup/handoff ownership check that remains valid after the original HWND
     /// closes so long as its retained OS process handle is still alive (preventing
     /// PID reuse) and `hwnd` belongs to the exact same live process, UI thread,
     /// and desktop (for example, a browser tab window destroyed as it merges back
     /// into a sibling window that retains mouse capture on the same GUI thread).
-    fn owns_cleanup_thread_window(&self, hwnd: HWND) -> Result<bool, Error> {
+    pub fn owns_cleanup_thread_window(&self, hwnd: HWND) -> Result<bool, Error> {
         if hwnd.0.is_null() {
             return Ok(false);
         }
@@ -821,7 +827,7 @@ impl TrackedWindow {
             return Ok(false);
         }
 
-        if !self.0.original_ended() {
+        if self.0.validate_native(true).is_ok() {
             return self.owns_thread_window(hwnd);
         }
 

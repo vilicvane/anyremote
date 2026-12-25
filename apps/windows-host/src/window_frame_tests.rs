@@ -346,6 +346,7 @@ fn native_frame_metadata_only_leaves_the_independent_root_directory() {
         no_activate: false,
         click_through: false,
         transient_popup: false,
+        floating_overlay: false,
         z_order: 0,
     };
     assert_eq!(member.info().unwrap().frame, Some(all(true)));
@@ -382,6 +383,7 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         no_activate: false,
         click_through: false,
         transient_popup: false,
+        floating_overlay: false,
         z_order: 2,
     };
     root.snapshot.visible = true;
@@ -400,6 +402,7 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         no_activate: true,
         click_through: false,
         transient_popup: false,
+        floating_overlay: false,
         z_order: 0,
     };
     cached_popup.snapshot.visible = true;
@@ -436,6 +439,7 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         no_activate: false,
         click_through: false,
         transient_popup: false,
+        floating_overlay: false,
         z_order: 1,
     };
     dialog.snapshot.visible = true;

@@ -83,6 +83,31 @@ fn take_tray_popup_anchor() -> Option<[i32; 2]> {
     (recorded_at.elapsed() <= std::time::Duration::from_secs(3)).then_some(point)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlayKind {
+    None,
+    TransientPopup,
+    FloatingOverlay { frameless: bool, no_activate: bool },
+}
+
+impl OverlayKind {
+    pub(crate) fn for_window(window: &WindowInfo) -> Self {
+        if window.transient_popup {
+            Self::TransientPopup
+        } else if window.floating_overlay {
+            let frameless = window
+                .frame
+                .is_none_or(|frame| !frame.system_caption && !frame.can_resize);
+            Self::FloatingOverlay {
+                frameless,
+                no_activate: window.no_activate,
+            }
+        } else {
+            Self::None
+        }
+    }
+}
+
 fn compute_transient_popup_rect(anchor: [i32; 2], size: [u32; 2], monitor: [i32; 4]) -> [i32; 4] {
     let [ml, mt, mr, mb] = monitor;
     let mw = (mr - ml).max(1);
@@ -240,6 +265,7 @@ fn layout_picture(hwnd: HWND) {
             }
             let mapped_window = current().mapped_only.get()
                 && !current().desktop.get().is_fullscreen()
+                && !current().is_app_fullscreen()
                 && current()
                     .presented
                     .borrow()
@@ -695,10 +721,18 @@ unsafe extern "system" fn window_proc(
         return LRESULT(0);
     }
     match message {
-        WM_NCCALCSIZE if current().transient_popup.get() => {
+        WM_NCCALCSIZE
+            if current().transient_popup.get()
+                || current().floating_frameless.get()
+                || current().is_app_fullscreen() =>
+        {
             return LRESULT(0);
         }
-        WM_NCHITTEST if current().transient_popup.get() => {
+        WM_NCHITTEST
+            if current().transient_popup.get()
+                || current().floating_frameless.get()
+                || current().is_app_fullscreen() =>
+        {
             return LRESULT(HTCLIENT as isize);
         }
         WM_NCCALCSIZE if frame::hidden_caption() => {
@@ -713,6 +747,8 @@ unsafe extern "system" fn window_proc(
         WM_NCLBUTTONDOWN
             if current().mapped_only.get()
                 && !current().desktop.get().is_fullscreen()
+                && !current().is_app_fullscreen()
+                && !current().floating_frameless.get()
                 && resize::is_resize_hit(wparam.0 as u32)
                 && resize::start(hwnd, wparam.0 as u32, point(lparam)) =>
         {
@@ -1026,6 +1062,8 @@ unsafe extern "system" fn window_proc(
             }
             if wparam.0 != SIZE_MINIMIZED as usize && current().desktop.get().is_fullscreen() {
                 let _ = fullscreen::refit(hwnd, false);
+            } else if wparam.0 != SIZE_MINIMIZED as usize && current().is_app_fullscreen() {
+                let _ = fullscreen::refit_app_fullscreen(hwnd, false);
             }
             layout_picture(hwnd);
             if wparam.0 != SIZE_MINIMIZED as usize {
@@ -1056,6 +1094,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE if current().desktop.get().is_fullscreen() => {
             let _ = fullscreen::refit(hwnd, false);
+            return LRESULT(0);
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE if current().is_app_fullscreen() => {
+            let _ = fullscreen::refit_app_fullscreen(hwnd, false);
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE if current().mapped_only.get() => {
@@ -1309,18 +1351,38 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(no_activate: bool, mapped_only: bool) -> Result<Self> {
-        Self::create(no_activate, mapped_only, None, false)
+        Self::create(no_activate, mapped_only, None, OverlayKind::None)
     }
 
     fn create(
         no_activate: bool,
         mapped_only: bool,
         position: Option<crate::desktop_resume::WindowPosition>,
-        transient_popup: bool,
+        overlay: OverlayKind,
     ) -> Result<Self> {
         let dpi = state::Dpi::acquire()?;
         let state = NativeState::new(mapped_only);
+        let transient_popup = matches!(overlay, OverlayKind::TransientPopup);
+        let floating_overlay = matches!(overlay, OverlayKind::FloatingOverlay { .. });
+        let floating_frameless = matches!(
+            overlay,
+            OverlayKind::FloatingOverlay {
+                frameless: true,
+                ..
+            }
+        );
+        let no_activate_overlay = matches!(
+            overlay,
+            OverlayKind::FloatingOverlay {
+                no_activate: true,
+                ..
+            }
+        );
+        let frameless_overlay = transient_popup || floating_frameless;
         state.transient_popup.set(transient_popup);
+        state.floating_overlay.set(floating_overlay);
+        state.floating_frameless.set(floating_frameless);
+        state.no_activate_overlay.set(no_activate_overlay);
         let _scope = state.enter();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -1344,7 +1406,7 @@ impl Viewer {
             ..Default::default()
         };
         let classes = state::Classes::acquire(&class, &surface_class)?;
-        let [left, top, width, height] = if transient_popup {
+        let [left, top, width, height] = if frameless_overlay {
             [0, 0, 1, 1]
         } else {
             position.map_or([CW_USEDEFAULT, CW_USEDEFAULT, 1280, 820], |p| {
@@ -1352,12 +1414,12 @@ impl Viewer {
                 [left, top, right - left, bottom - top]
             })
         };
-        let mut style = if transient_popup {
+        let mut style = if frameless_overlay {
             WS_POPUP | WS_CLIPCHILDREN
         } else {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
         };
-        if !transient_popup {
+        if !frameless_overlay {
             if let Some(saved) = position.and_then(|p| p.frame) {
                 state.frame.set(Some(saved));
                 style = frame::style_for(style, saved);
@@ -1371,8 +1433,10 @@ impl Viewer {
         } else {
             WINDOW_EX_STYLE::default()
         };
-        if transient_popup {
+        if frameless_overlay {
             ex_style |= WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        } else if floating_overlay {
+            ex_style |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         }
 
         // SAFETY: create one owned window; no raw user data or callbacks escape the thread.
@@ -1401,7 +1465,7 @@ impl Viewer {
             _classes: classes,
             _dpi: dpi,
         };
-        if position.is_none() && !transient_popup {
+        if position.is_none() && !frameless_overlay {
             let work = work_area(hwnd)?;
             // SAFETY: the native window now has its actual monitor DPI, before being shown.
             let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -1439,7 +1503,7 @@ impl Viewer {
         };
         viewer.state.primary.set(viewer.surface);
         if mapped_only {
-            if !transient_popup {
+            if !frameless_overlay {
                 // SAFETY: this newly-created mapped window owns its system menu.
                 unsafe {
                     let menu = GetSystemMenu(hwnd, false);
@@ -1540,14 +1604,16 @@ impl Viewer {
 
     pub fn sync_remote_driven_frame(&self, header: &VideoHeader, crop: Crop) {
         let _scope = self.state.enter();
-        if self.state.transient_popup.get() && !crop.size.contains(&0) {
+        if (self.state.transient_popup.get() || self.state.floating_frameless.get())
+            && !crop.size.contains(&0)
+        {
             if let Ok(live) = client_extent(self.hwnd)
                 && live != crop.size
             {
-                // Keep frameless DirectComposition transient popups sized 1:1
-                // to the arriving remote pixels so neither shadow margins nor
-                // expanded sub-menus get clipped or padded.
-                // SAFETY: updates only this GUI thread's owned transient popup HWND.
+                // Keep frameless DirectComposition transient popups and overlays
+                // sized 1:1 to arriving remote pixels so neither shadow margins
+                // nor dynamic cards get clipped or padded.
+                // SAFETY: updates only this GUI thread's owned popup/overlay HWND.
                 unsafe {
                     let mut rect = RECT::default();
                     if GetWindowRect(self.hwnd, &mut rect).is_ok() {
@@ -1589,6 +1655,7 @@ impl Viewer {
         }
         if self.state.mapped_only.get()
             && !self.state.desktop.get().is_fullscreen()
+            && !self.state.is_app_fullscreen()
             && header.mapping.window().is_some()
         {
             resize::sync_container_to_frame(self.hwnd, self.surface, header.attachment, crop.size);
@@ -1696,6 +1763,24 @@ impl Viewer {
         self.state.transient_popup.get()
     }
 
+    pub(crate) fn is_floating_overlay(&self) -> bool {
+        self.state.floating_overlay.get()
+    }
+
+    pub(crate) fn is_no_activate_overlay(&self) -> bool {
+        self.state.no_activate_overlay.get()
+    }
+
+    pub(crate) fn work_area_rect(&self) -> Option<[i32; 4]> {
+        let work = work_area(self.hwnd).ok()?;
+        Some([work.left, work.top, work.right, work.bottom])
+    }
+
+    pub(crate) fn window_dpi(&self) -> u32 {
+        // SAFETY: read-only DPI query on this thread's own PMv2 root HWND.
+        unsafe { GetDpiForWindow(self.hwnd) }.max(96)
+    }
+
     pub fn configure_mapping(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
         self.configure_mapping_at(attachment, window, None)
     }
@@ -1709,6 +1794,9 @@ impl Viewer {
         self.leave_desktop_for_app()?;
         if window.transient_popup {
             return self.configure_transient_popup(attachment, window);
+        }
+        if window.floating_overlay {
+            return self.configure_floating_overlay(attachment, window, origin);
         }
         if let Some([x, y]) = origin {
             // Select the destination monitor before measuring its DPI and decorations.
@@ -1738,7 +1826,109 @@ impl Viewer {
                 last_viewport: None,
             }),
             origin,
-        )
+        )?;
+        if window.fullscreen {
+            self.sync_app_fullscreen(window)?;
+        }
+        Ok(())
+    }
+
+    fn configure_floating_overlay(
+        &self,
+        attachment: u64,
+        window: &WindowInfo,
+        origin: Option<[i32; 2]>,
+    ) -> Result<()> {
+        let _scope = self.state.enter();
+        popup::clear();
+        let frameless = window
+            .frame
+            .is_none_or(|frame| !frame.system_caption && !frame.can_resize);
+        self.state.floating_overlay.set(true);
+        self.state.floating_frameless.set(frameless);
+        self.state.no_activate_overlay.set(window.no_activate);
+        self.state.frame.set(window.frame);
+        // SAFETY: updates styles and bounds of this thread's own hidden overlay HWND.
+        unsafe {
+            if frameless {
+                let style = (WS_POPUP | WS_CLIPCHILDREN).0 as i32;
+                SetWindowLongW(self.hwnd, GWL_STYLE, style);
+            }
+            let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let next_ex = (cur_ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_ex as i32);
+            let monitor = match origin {
+                Some([x, y]) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+                None => MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+            };
+            let info = monitor_details(monitor)?;
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                .is_ok()
+                && dpi_x >= 96
+            {
+                dpi_x
+            } else {
+                GetDpiForWindow(self.hwnd).max(96)
+            };
+            let extent = viewport::local_client_extent(window, dpi);
+            let work = info.rcWork;
+            let (w, h, x, y) = if frameless {
+                let mw = (info.rcMonitor.right - info.rcMonitor.left).max(1);
+                let mh = (info.rcMonitor.bottom - info.rcMonitor.top).max(1);
+                let w = i32::try_from(extent[0]).unwrap_or(mw).clamp(1, mw);
+                let h = i32::try_from(extent[1]).unwrap_or(mh).clamp(1, mh);
+                let [ox, oy] = origin.unwrap_or([
+                    work.left + (work.right - work.left - w) / 2,
+                    work.top + (work.bottom - work.top - h) / 2,
+                ]);
+                let x = ox.clamp(info.rcMonitor.left, (info.rcMonitor.right - w).max(info.rcMonitor.left));
+                let y = oy.clamp(info.rcMonitor.top, (info.rcMonitor.bottom - h).max(info.rcMonitor.top));
+                (w, h, x, y)
+            } else {
+                let [w, h] = outer_for_client(self.hwnd, work, dpi, extent, false)?;
+                let mut frame_rect = RECT::default();
+                frame::outer_rect(self.hwnd, &mut frame_rect, dpi)?;
+                let [x, y] = if let Some([ox, oy]) = origin {
+                    [
+                        ox.saturating_add(frame_rect.left)
+                            .clamp(work.left, (work.right - w).max(work.left)),
+                        oy.saturating_add(frame_rect.top)
+                            .clamp(work.top, (work.bottom - h).max(work.top)),
+                    ]
+                } else {
+                    [
+                        work.left + (work.right - work.left - w) / 2,
+                        work.top + (work.bottom - work.top - h) / 2,
+                    ]
+                };
+                (w, h, x, y)
+            };
+            self.state.mapped_view.set(Some(MappedView {
+                attachment,
+                dpi,
+                last_viewport: None,
+            }));
+            self.state.last_frame_click.set(None);
+            self.state.remote_resize.set(None);
+            self.state.resize_anchor.set(None);
+            self.state.presented.take();
+            self.state.exact_video_resize.set(true);
+            let res = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+            self.state.exact_video_resize.set(false);
+            res?;
+        }
+        viewport_changed(self.hwnd);
+        Ok(())
     }
 
     fn configure_transient_popup(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
@@ -1959,6 +2149,7 @@ impl Viewer {
         let _scope = self.state.enter();
         if actual == current
             || actual.contains(&0)
+            || self.state.is_app_fullscreen()
             || self.state.modal_depth.get() != 0
             || self.state.remote_resize.get().is_some()
         {
@@ -2006,6 +2197,21 @@ impl Viewer {
     }
 
     pub(crate) fn position(&self) -> Option<crate::desktop_resume::WindowPosition> {
+        if let Some(saved) = self.state.app_fullscreen.get() {
+            // SAFETY: read-only iconic query on this GUI thread's live HWND.
+            let minimized = unsafe { IsIconic(self.hwnd).as_bool() };
+            return Some(crate::desktop_resume::WindowPosition {
+                frame: self.state.frame.get(),
+                bounds: [
+                    saved.saved_rect.left,
+                    saved.saved_rect.top,
+                    saved.saved_rect.right,
+                    saved.saved_rect.bottom,
+                ],
+                maximized: saved.was_maximized,
+                minimized,
+            });
+        }
         let mut placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -2036,20 +2242,20 @@ impl Viewer {
         saved: Option<crate::desktop_resume::WindowPosition>,
         app: Option<u64>,
     ) -> Result<(Self, bool)> {
-        Self::for_mapping_with_popup(saved, app, false)
+        Self::for_mapping_with_overlay(saved, app, OverlayKind::None)
     }
 
-    pub(crate) fn for_mapping_with_popup(
+    pub(crate) fn for_mapping_with_overlay(
         saved: Option<crate::desktop_resume::WindowPosition>,
         app: Option<u64>,
-        transient_popup: bool,
+        overlay: OverlayKind,
     ) -> Result<(Self, bool)> {
-        let saved = if transient_popup {
+        let saved = if overlay != OverlayKind::None {
             None
         } else {
             saved.and_then(mode::restore_position)
         };
-        let viewer = Self::create(false, true, saved, transient_popup)?;
+        let viewer = Self::create(false, true, saved, overlay)?;
         if app.is_none() {
             viewer.state.desktop.set(fullscreen::DesktopMode::Windowed);
         }
@@ -2075,25 +2281,35 @@ impl Viewer {
         }
     }
 
-    /// Visually hides a single-tab mapped window after it merges into a
-    /// same-thread sibling mid-drag, revealing the sibling's live tab strip
-    /// underneath while preserving local HWND focus and `SetCapture` until UP.
-    pub(crate) fn set_merged_drag_hidden(&self, hidden: bool) {
-        if self.state.merged_drag_hidden.replace(hidden) == hidden {
+    /// Turns a retiring drag-origin viewer HWND into an invisible, click-through
+    /// capture carrier so local `SetCapture` and `GetFocus` remain alive through
+    /// physical `WM_LBUTTONUP` while revealing the surviving sibling window
+    /// underneath.
+    pub(crate) fn enter_capture_carrier_mode(&self) {
+        self.end_feedback();
+        self.clear_surface();
+        self.set_drag_passthrough(true);
+        if self.state.capture_carrier.replace(true) {
             return;
         }
         // SAFETY: updates only this GUI thread's owned top-level viewer HWND.
         // On success SetWindowRgn takes ownership of the GDI region handle.
         unsafe {
-            if hidden {
-                let rgn = CreateRectRgn(0, 0, 0, 0);
-                if !rgn.is_invalid() && SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
-                    let _ = DeleteObject(rgn.into());
-                }
-            } else {
+            let rgn = CreateRectRgn(0, 0, 0, 0);
+            if !rgn.is_invalid() && SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
+                let _ = DeleteObject(rgn.into());
+            }
+        }
+    }
+
+    pub(crate) fn exit_capture_carrier_mode(&self) {
+        if self.state.capture_carrier.replace(false) {
+            // SAFETY: restores normal region ownership on this GUI thread's HWND.
+            unsafe {
                 let _ = SetWindowRgn(self.hwnd, None, true);
             }
         }
+        self.set_drag_passthrough(false);
     }
 
     pub(crate) fn reposition_related_client(&self, client: [i32; 4], raise_above: bool) {
@@ -2175,6 +2391,22 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn show_background_topmost(&self) {
+        self.show_without_mode_intent(SW_SHOWNA);
+        // SAFETY: raises only this thread's owned floating overlay without stealing focus.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub(crate) fn show_background(&self) {
         let command = if self.state.resume_minimized.replace(false) {
             SW_SHOWMINNOACTIVE
@@ -2227,7 +2459,7 @@ impl Viewer {
             } else {
                 SW_SHOW
             };
-            let z_order = if self.state.transient_popup.get() {
+            let z_order = if self.state.transient_popup.get() || self.state.floating_overlay.get() {
                 HWND_TOPMOST
             } else {
                 HWND_TOP
@@ -2281,7 +2513,8 @@ impl Viewer {
 
     pub fn hide_mapping(&self) {
         self.end_feedback();
-        self.set_merged_drag_hidden(false);
+        self.exit_capture_carrier_mode();
+        let _ = self.leave_app_fullscreen(None);
         let _scope = self.state.enter();
         popup::clear();
         self.state.left_press.set(None);

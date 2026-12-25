@@ -189,6 +189,7 @@ impl RemoteConfig {
             .filter(|info| {
                 info.role == WindowRole::Independent
                     && !info.transient_popup
+                    && !info.floating_overlay
                     && (info.visible || info.minimized)
             })
         {
@@ -383,6 +384,7 @@ struct Observation {
     tracked_tray_popup: Option<activation::TrackedTrayPopup>,
     followup_intent: Option<activation::ActivationIntent>,
     notification_requests: BTreeMap<u64, oneshot::Sender<Result<Option<u64>, String>>>,
+    media_controls: BTreeMap<u64, anyremote_session::WindowMediaControls>,
 }
 
 struct Observer {
@@ -472,6 +474,7 @@ impl Observer {
             observed.last_source = None;
             observed.tracked_tray_popup = None;
             observed.followup_intent = None;
+            observed.media_controls.clear();
             for (_, tx) in std::mem::take(&mut observed.notification_requests) {
                 let _ = tx.send(Err(reason.into()));
             }
@@ -900,6 +903,41 @@ impl Observer {
                     }
                 }
             }
+            EmbeddedEvent::MediaControlsChanged {
+                connection_id,
+                controls,
+            } => {
+                let updates: Vec<(String, Option<anyremote_session::WindowMediaControls>)> = {
+                    let mut observed = self.observed.lock().unwrap();
+                    let Some((session, current)) = observed
+                        .connection
+                        .filter(|(_, c)| observed.allowed && *c == connection_id)
+                    else {
+                        return;
+                    };
+                    let next: BTreeMap<u64, anyremote_session::WindowMediaControls> =
+                        controls.into_iter().map(|c| (c.window_id, c)).collect();
+                    let previous = std::mem::replace(&mut observed.media_controls, next.clone());
+                    let mut diff = Vec::new();
+                    for (&window_id, &ctrl) in &next {
+                        if previous.get(&window_id) != Some(&ctrl) {
+                            diff.push((
+                                self.attempt.window(session, current, window_id),
+                                Some(ctrl),
+                            ));
+                        }
+                    }
+                    for &window_id in previous.keys() {
+                        if !next.contains_key(&window_id) {
+                            diff.push((self.attempt.window(session, current, window_id), None));
+                        }
+                    }
+                    diff
+                };
+                for (key, ctrl) in updates {
+                    crate::shell::apply_remote_media_controls(&key, ctrl);
+                }
+            }
             EmbeddedEvent::WindowAssetChanged {
                 connection_id,
                 window_id,
@@ -927,7 +965,13 @@ impl Observer {
                 window_id,
                 hwnd,
             } => {
-                let connection = self.observed.lock().unwrap().connection;
+                let (connection, cached_media) = {
+                    let observed = self.observed.lock().unwrap();
+                    (
+                        observed.connection,
+                        observed.media_controls.get(&window_id).copied(),
+                    )
+                };
                 file_drop::bind(
                     hwnd,
                     connection.map(|(session, connection)| file_drop::Key {
@@ -942,14 +986,23 @@ impl Observer {
                         .as_deref()
                         .map(|group| format!("group-{group}"))
                         .unwrap_or_else(|| app_id(session, application));
+                    let key = self.attempt.window(session, connection, window_id);
+                    let observer = Arc::clone(self);
+                    let invoker: Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync> =
+                        Arc::new(move |action| {
+                            observer.invoke_media_control(window_id, action);
+                        });
                     if let Err(error) = crate::shell::identify_remote_viewer(
                         hwnd,
                         &self.config.backend_id,
                         &group_identity,
-                        Some(&self.attempt.window(session, connection, window_id)),
+                        Some(&key),
                         None,
+                        Some(invoker),
                     ) {
                         diagnostic!("Cannot group remote viewer: {error}");
+                    } else if cached_media.is_some() {
+                        crate::shell::apply_remote_media_controls(&key, cached_media);
                     }
                 }
             }
@@ -969,6 +1022,7 @@ impl Observer {
                     "desktop",
                     None,
                     display_key.as_deref(),
+                    None,
                 ) {
                     diagnostic!("Cannot group remote desktop: {error}");
                 }
@@ -1003,6 +1057,33 @@ impl Observer {
                     "Windows Remote 连接已关闭。"
                 });
             }
+        }
+    }
+
+    fn invoke_media_control(&self, window_id: u64, action: anyremote_session::MediaControlAction) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let req = {
+            let mut observed = self.observed.lock().unwrap();
+            let Some((_, conn)) = observed.connection else {
+                return;
+            };
+            if !observed.allowed {
+                return;
+            }
+            observed.next_id = observed.next_id.wrapping_add(1).max(1);
+            (observed.next_id, conn)
+        };
+        let guard = runtime.lock().unwrap();
+        if let Some(client) = &guard.client
+            && let Err(error) = client.desktop_action(
+                req.0,
+                req.1,
+                anyremote_debug_client::DesktopAction::InvokeMediaControl { window_id, action },
+            )
+        {
+            diagnostic!("Cannot invoke remote media control: {error:#}");
         }
     }
 

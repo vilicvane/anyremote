@@ -110,6 +110,8 @@ fn active_press_survives_only_accepted_modifiers_in_its_own_epoch() {
             identity: scope.identity,
             original: target.snapshot().unwrap(),
             anchor: [10, 20],
+            coord_ref_delta: [0, 0],
+            coord_ref_remote: [10, 20],
             follow_root: false,
             follow_maximized_caption: false,
             observe_resize: false,

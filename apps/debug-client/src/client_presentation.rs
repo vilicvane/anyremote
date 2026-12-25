@@ -361,6 +361,7 @@ mod tests {
             attachment,
             reason: RetirementReason::SourceClosed,
             cleanup: CleanupResult::Complete,
+            retained_press: None,
         }
     }
 

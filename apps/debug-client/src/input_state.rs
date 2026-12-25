@@ -761,6 +761,9 @@ impl InputState {
             return Ok(Vec::new());
         };
         let fresh = barrier.admits(header, windows);
+        let no_activate_overlay = windows.iter().any(|w| {
+            w.window_id == barrier.window && w.floating_overlay && w.no_activate
+        });
         let foreground = foreground && crate::input_gate::input_ready(&header.mapping);
         let compatible = self.gesture.iter().all(|g| {
             g.attachment == header.attachment
@@ -801,6 +804,22 @@ impl InputState {
         // committing it; each planned command commits after its own submit.
         let mut planned_buttons = self.buttons.clone();
         if click && !(fresh && foreground) {
+            if no_activate_overlay && fresh && self.focused && compatible {
+                // Explicitly scoped `WS_EX_NOACTIVATE` overlays never become
+                // the Win32 foreground window; flush queued pointer motion/UP
+                // once the click mapping is fresh and discard keyboard events.
+                self.phase = Handshake::Ready;
+                while let Some(gesture) = self.gesture.pop_front() {
+                    if let ActivationInput::Pointer(pointer) = gesture.step
+                        && let Some(planned) =
+                            self.pointer_command_with(header.mapping_id, pointer, &planned_buttons)
+                    {
+                        Self::record_planned_button(&mut planned_buttons, pointer);
+                        effects.push(PointerEffect::Send(planned));
+                    }
+                }
+                return Ok(effects);
+            }
             if self.gesture.iter().enumerate().any(|(index, g)| index > 0 && matches!(g.pointer(), Some(Pointer::Button { button, down: false, .. }) if self.owns_button(button))) {
                 return Ok(vec![PointerEffect::Release("gesture_cancelled")]);
             }
@@ -825,7 +844,7 @@ impl InputState {
         if self.gesture.is_empty() {
             // Button-up and the next physical keystroke can arrive in two
             // different event-loop turns, before the catalog shows focus.
-            if !click || foreground {
+            if !click || foreground || no_activate_overlay {
                 self.phase = Handshake::Ready;
             }
             return Ok(effects);

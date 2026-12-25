@@ -139,6 +139,21 @@ pub struct WindowInfo {
     /// near the triggering pointer without moving or resizing the host window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transient_popup: bool,
+    /// Standalone top-level interactive overlay surface (such as a floating
+    /// password prompt, SSH approval card, or quick palette) admitted without
+    /// an owning ordinary application window. Client viewers auto-map newly
+    /// opened overlays topmost and skip-taskbar at their remote screen position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floating_overlay: bool,
+    /// Whether the source window carries `WS_EX_NOACTIVATE`. Client viewers
+    /// show it passively without stealing focus and deliver clicks without
+    /// waiting for remote foreground activation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_activate: bool,
+    /// Whether the source window currently covers its full remote monitor
+    /// (`rcMonitor`), extending over the taskbar or running borderless fullscreen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fullscreen: bool,
 }
 
 /// Native frame capabilities observed for this source window.
@@ -542,12 +557,41 @@ pub enum Command {
     DismissNotification {
         notification_id: u32,
     },
+    /// Opt in or out of unsolicited `ServerEvent::MediaControlsChanged` updates.
+    /// Requires `Welcome.media_controls`.
+    SetMediaControlsWatch {
+        enabled: bool,
+    },
+    /// Invoke a playback transport action on the remote SMTC session owning `window_id`.
+    InvokeMediaControl {
+        window_id: u64,
+        action: MediaControlAction,
+    },
     /// Opt in or out of unsolicited `ServerEvent::CursorChanged` updates.
     /// Requires `Welcome.cursor_shape`.
     SetCursorWatch {
         enabled: bool,
     },
     Status,
+}
+
+/// Playback transport action invoked from a mirrored taskbar preview toolbar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaControlAction {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// Live SMTC playback controls associated with one remote window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WindowMediaControls {
+    pub window_id: u64,
+    pub playing: bool,
+    pub can_previous: bool,
+    pub can_play_pause: bool,
+    pub can_next: bool,
 }
 
 /// Standard Windows system cursor identifiers synced natively without bitmaps.
@@ -1199,6 +1243,9 @@ pub enum ServerEvent {
         /// Supports `Command::SetNotificationWatch`, `ActivateNotification`, and `DismissNotification`.
         #[serde(default, skip_serializing_if = "is_false")]
         notifications: bool,
+        /// Supports `Command::SetMediaControlsWatch`, `InvokeMediaControl`, and `ServerEvent::MediaControlsChanged`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        media_controls: bool,
     },
     /// Remote mouse cursor shape update. `request_id` is present in reply to
     /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.
@@ -1244,6 +1291,24 @@ pub enum ServerEvent {
     NotificationDismissed {
         request_id: RequestId,
         notification_id: u32,
+    },
+    /// Acknowledges `Command::SetMediaControlsWatch` with the current snapshot.
+    MediaControlsWatchSet {
+        request_id: RequestId,
+        enabled: bool,
+        available: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        controls: Vec<WindowMediaControls>,
+    },
+    /// Unsolicited full snapshot of remote windows currently exposing SMTC controls.
+    MediaControlsChanged {
+        controls: Vec<WindowMediaControls>,
+    },
+    /// Acknowledges `Command::InvokeMediaControl`.
+    MediaControlInvoked {
+        request_id: RequestId,
+        window_id: u64,
+        action: MediaControlAction,
     },
     Windows {
         request_id: RequestId,
@@ -1433,6 +1498,12 @@ pub enum ServerEvent {
         attachment: u64,
         reason: RetirementReason,
         cleanup: CleanupResult,
+        /// Set when `attachment` closed (`SourceClosed`) mid-drag while this
+        /// accepted DOWN (`RequestId`) remains actively owned on the host
+        /// under the same keyboard epoch (e.g. a single-tab browser window
+        /// merging into a same-thread sibling tab strip before physical UP).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_press: Option<RequestId>,
     },
     WindowOpened {
         window: WindowInfo,
@@ -1517,6 +1588,8 @@ impl ServerEvent {
             | Self::NotificationWatchSet { request_id, .. }
             | Self::NotificationActivated { request_id, .. }
             | Self::NotificationDismissed { request_id, .. }
+            | Self::MediaControlsWatchSet { request_id, .. }
+            | Self::MediaControlInvoked { request_id, .. }
             | Self::Status { request_id, .. }
             | Self::InputResult { request_id, .. }
             | Self::TextResult { request_id, .. }
@@ -1534,6 +1607,7 @@ impl ServerEvent {
             | Self::TrayIconsChanged { .. }
             | Self::NotificationPosted { .. }
             | Self::NotificationRemoved { .. }
+            | Self::MediaControlsChanged { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }

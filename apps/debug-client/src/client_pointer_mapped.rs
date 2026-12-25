@@ -79,11 +79,12 @@ impl Client {
     fn supports_mapped_input(&self) -> bool {
         self.observer.is_some()
             && self.core.mapped_pointer_gestures
-            && self
+            && (self
                 .core
                 .attachment
                 .as_ref()
                 .is_some_and(|a| a.target.window_id().is_some())
+                || self.core.retained_gesture().is_some())
     }
 
     /// A mapped DOWN may start only while no root, activation, native-frame or
@@ -193,7 +194,7 @@ impl Client {
 
     pub(super) fn drain_mapped_input(&mut self) -> Result<()> {
         if let PointerRoute::Mapped(active) = &self.pointer_route
-            && (self.core.attached().ok() != Some(active.source_point().attachment)
+            && (self.core.active_input_attachment() != Some(active.source_point().attachment)
                 || self.core.input.epoch() != active.epoch()
                 || !self.core.remote_allowed()
                 || !self.core.input.focused()

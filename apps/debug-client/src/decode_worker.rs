@@ -156,17 +156,26 @@ impl DecodeWorker {
             if jobs.is_empty() {
                 continue;
             }
-            // Decode all frames in the burst sequentially to maintain the H.264
-            // reference chain, returning only the latest picture to the GUI so
-            // DirectComposition never replays stale queued frames.
+            // Decode superseded intermediate frames in the burst using
+            // `decode_discard` (advancing H.264 DPB references without GPU
+            // NV12 copy, D3D11 flush, or BGRA8 conversion) and run full decode
+            // only on the final frame returned to the GUI.
             let mut latest_result: Option<(Result<Decoded>, Option<Vec<u8>>, bool)> = None;
-            for job in jobs {
+            let last_idx = jobs.len() - 1;
+            for (idx, job) in jobs.into_iter().enumerate() {
                 if cancellation.is_cancelled() {
                     latest_result = None;
                     break;
                 }
                 let keyframe_bytes = job.frame.header.keyframe.then(|| job.frame.h264.clone());
                 let reset_decoder = job.reset_decoder;
+                if idx < last_idx {
+                    if let Err(error) = decode_discard(&mut decoder, job, &cancellation) {
+                        latest_result = Some((Err(error), keyframe_bytes, reset_decoder));
+                        break;
+                    }
+                    continue;
+                }
                 let res = decode(&mut decoder, job, &cancellation);
                 let is_err = res.is_err();
                 latest_result = Some((res, keyframe_bytes, reset_decoder));
@@ -334,6 +343,48 @@ impl PlaybackDecoder {
         }
     }
 
+    fn decode_discard(
+        &mut self,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+        reset: bool,
+    ) -> Result<()> {
+        let decoder = self.codec()?;
+        if reset {
+            decoder.reset();
+        }
+        match decoder.decode_discard(packet, wait) {
+            Ok(()) => Ok(()),
+            Err(error) => self.try_software_discard(error, packet, wait),
+        }
+    }
+
+    fn try_software_discard(
+        &mut self,
+        error: VideoError,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+    ) -> Result<()> {
+        if self.options.backend != DecoderBackend::D3d11
+            || !unsupported_surface(&error)
+            || wait.cancellation.is_cancelled()
+            || Instant::now() >= wait.deadline
+        {
+            return Err(error.into());
+        }
+        self.codec = None;
+        self.options.backend = DecoderBackend::Software;
+        crate::log_diagnostic(&format!(
+            "Mapped video uses software H.264 decoding on the same display device: {error}"
+        ));
+        if !packet.is_keyframe() {
+            return Err(error.into());
+        }
+        self.codec()?.decode_discard(packet, wait).with_context(|| {
+            format!("software H.264 fallback after D3D11 decoding failed ({error})")
+        })
+    }
+
     fn try_software(
         &mut self,
         error: VideoError,
@@ -376,6 +427,39 @@ fn unsupported_surface(error: &VideoError) -> bool {
             .iter()
             .any(|hr| hr.0 == code)
         })
+}
+
+fn decode_discard(
+    decoder: &mut PlaybackDecoder,
+    queued: QueuedFrame,
+    cancellation: &Cancellation,
+) -> Result<()> {
+    let frame = queued.frame;
+    let header = frame.header;
+    let packet = EncodedFrame::from_parts(
+        StreamDescription {
+            stream_id: header.stream_id,
+            generation: header.generation,
+            size: header.size,
+        },
+        header.sequence,
+        FrameTiming {
+            timestamp_100ns: header.timestamp_100ns,
+            duration_100ns: header.duration_100ns,
+        },
+        header.frame_rate,
+        frame.h264,
+        frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
+    )?;
+    let start = Instant::now();
+    decoder.decode_discard(
+        &packet,
+        Wait {
+            deadline: start + Duration::from_secs(2),
+            cancellation,
+        },
+        queued.reset_decoder,
+    )
 }
 
 fn decode(

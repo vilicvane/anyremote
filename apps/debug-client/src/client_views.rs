@@ -16,6 +16,7 @@ pub(super) struct ViewSlot {
     // Drop GPU presenters before destroying their HWND.
     pub viewer: Viewer,
     pub attachment: Option<u64>,
+    pub gesture_carrier: Option<u64>,
     pub layout: Option<viewport_state::ConfirmedLayout>,
     pub parked_presentation: Presentation,
     pub(super) picture: presentation::Picture,
@@ -172,12 +173,12 @@ impl Views {
         &self,
         attachment: &Attachment,
         picture: presentation::Picture,
-        transient_popup: bool,
+        overlay: viewer::OverlayKind,
     ) -> Result<ViewSlot> {
-        let (viewer, configured) = Viewer::for_mapping_with_popup(
+        let (viewer, configured) = Viewer::for_mapping_with_overlay(
             self.resume.placement(attachment.target),
             attachment.target.window_id().map(|_| attachment.id),
-            transient_popup,
+            overlay,
         )?;
         if let Some(shape) = &self.remote_cursor {
             viewer.set_remote_cursor(shape);
@@ -196,6 +197,7 @@ impl Views {
             frames,
             viewer,
             attachment: Some(attachment.id),
+            gesture_carrier: None,
             layout: None,
             // Before its first selection a passive view follows the source
             // without ever requesting a local viewport.
@@ -572,13 +574,53 @@ impl Client {
             || self.pointer_route.holds_pointer_focus()
             || self.released_input.is_some()
             || self.core.input.has_pressed_buttons()
+            || self.core.retained_gesture().is_some()
+            || self.view.gesture_carrier.is_some()
+    }
+
+    /// Activates the surviving remote foreground mapped view before tearing
+    /// down a capture-carrier HWND so Windows grants unconditional
+    /// `SetForegroundWindow` and immediately routes subsequent input there.
+    fn promote_post_drag_focus(&mut self) {
+        let foreground_root = crate::window_catalog::foreground_root(&self.core.windows);
+        let target_id = self
+            .views
+            .parked
+            .iter()
+            .filter(|(_, view)| {
+                view.video
+                    .header()
+                    .is_some_and(|h| self.core.accepts_view_frame(h))
+            })
+            .max_by_key(|(id, view)| {
+                let is_fg = self
+                    .core
+                    .retained
+                    .get(id)
+                    .and_then(|a| a.target.window_id())
+                    .is_some_and(|wid| foreground_root == Some(wid));
+                (is_fg, view.focus_after_drag, **id)
+            })
+            .map(|(id, _)| *id);
+        if let Some(target_id) = target_id {
+            for view in self.views.parked.values_mut() {
+                view.focus_after_drag = false;
+            }
+            if let Some(view) = self.views.parked.get(&target_id) {
+                self.views.follow.changed = false;
+                view.viewer.show_mapping();
+                self.views.focus_request = Some(target_id);
+            }
+        }
     }
 
     fn finish_related_drags(&mut self) {
         if self.is_pointer_drag_active() || self.core.view_transition() {
             return;
         }
-        self.view.viewer.set_merged_drag_hidden(false);
+        if self.view.gesture_carrier.is_none() {
+            self.view.viewer.set_drag_passthrough(false);
+        }
         let mut finished = false;
         for (id, view) in &mut self.views.parked {
             if !view.related_dragging {
@@ -708,7 +750,13 @@ impl Client {
                 .native_selection
                 .is_some_and(|id| Some(id) == self.view.attachment)
         {
-            self.view.viewer.show_background();
+            if self.view.viewer.is_floating_overlay() {
+                self.view.viewer.show_background_topmost();
+            } else {
+                self.view.viewer.show_background();
+            }
+        } else if self.view.viewer.is_no_activate_overlay() {
+            self.view.viewer.show_background_topmost();
         } else {
             self.view.viewer.show_mapping();
         }
@@ -722,7 +770,12 @@ impl Client {
             .as_ref()
             .filter(|a| allowed && self.core.retained.contains_key(&a.id));
         let next = selected.map(|a| a.id);
-        let changed = self.view.attachment != next;
+        let retained_carrier_id = self
+            .core
+            .retained_gesture()
+            .map(|g| g.attachment)
+            .filter(|&id| self.view.attachment == Some(id) || self.view.gesture_carrier == Some(id));
+        let changed = self.view.attachment != next || (self.view.gesture_carrier.is_some() && retained_carrier_id.is_none());
         if self.observer.is_none() {
             if changed {
                 self.views.routes.retain(|_| false);
@@ -767,8 +820,15 @@ impl Client {
                     {
                         view.viewer.reposition_related_client(rect, false);
                     }
-                    if self.core.window_mode_control {
-                        view.modes.observe(window.mode, Some(attachment.id) == next);
+                    if self.core.window_mode_control
+                        && !window.transient_popup
+                        && !window.floating_overlay
+                    {
+                        if window.fullscreen {
+                            view.modes.accept_remote_normal();
+                        } else {
+                            view.modes.observe(window.mode, Some(attachment.id) == next);
+                        }
                     }
                     if Some(attachment.id) != next
                         && view.background_once
@@ -793,13 +853,13 @@ impl Client {
             {
                 picture.display(display, None, false);
             }
-            let is_transient_popup = self
+            let overlay = self
                 .core
                 .windows
                 .iter()
                 .find(|w| Some(w.window_id) == attachment.target.window_id())
-                .is_some_and(|w| w.transient_popup);
-            let mut view = self.views.create(attachment, picture, is_transient_popup)?;
+                .map_or(viewer::OverlayKind::None, viewer::OverlayKind::for_window);
+            let mut view = self.views.create(attachment, picture, overlay)?;
             let reopening = self.views.resume.is_reopening(attachment.target)
                 || attachment
                     .target
@@ -816,12 +876,28 @@ impl Client {
                 .iter()
                 .find(|w| attachment.target.window_id() == Some(w.window_id))
             {
-                if !view.configured
-                    && let Some(origin) = self.views.related.opening_origin(window)
-                {
-                    view.viewer
-                        .configure_mapping_at(attachment.id, window, Some(origin))?;
-                    view.configured = true;
+                if !view.configured {
+                    if window.floating_overlay {
+                        let work = view
+                            .viewer
+                            .work_area_rect()
+                            .unwrap_or([0, 0, 1920, 1080]);
+                        let extent = crate::viewport::local_client_extent(
+                            window,
+                            view.viewer.window_dpi(),
+                        );
+                        let origin = self
+                            .views
+                            .related
+                            .overlay_origin(window, &self.core, work, extent);
+                        view.viewer
+                            .configure_mapping_at(attachment.id, window, Some(origin))?;
+                        view.configured = true;
+                    } else if let Some(origin) = self.views.related.opening_origin(window) {
+                        view.viewer
+                            .configure_mapping_at(attachment.id, window, Some(origin))?;
+                        view.configured = true;
+                    }
                 }
                 self.views
                     .related
@@ -831,7 +907,11 @@ impl Client {
             view.reopening_background = reopening && Some(attachment.id) != next;
             view.related_foreground_once = related_opening;
             view.related_born_foreground = related_born_fg;
-            if related_opening && Some(attachment.id) != next && self.is_pointer_drag_active() {
+            if related_opening
+                && !view.viewer.is_floating_overlay()
+                && Some(attachment.id) != next
+                && self.is_pointer_drag_active()
+            {
                 view.related_dragging = true;
                 view.focus_after_drag = true;
                 view.viewer.set_drag_passthrough(true);
@@ -848,11 +928,19 @@ impl Client {
                     view.configured = true;
                 }
                 view.viewer.title(&window.title)?;
-                if self.core.window_mode_control {
-                    view.modes.observe(window.mode, false);
+                if self.core.window_mode_control
+                    && !window.transient_popup
+                    && !window.floating_overlay
+                {
+                    if window.fullscreen {
+                        view.modes.accept_remote_normal();
+                    } else {
+                        view.modes.observe(window.mode, false);
+                    }
                 }
                 if let Some(observer) = &self.observer
                     && !window.transient_popup
+                    && !window.floating_overlay
                 {
                     observer(EmbeddedEvent::Presenting {
                         app_id: window.app_id,
@@ -864,7 +952,11 @@ impl Client {
                 // Selection is confirmed separately. Showing a second window
                 // must never start sending it input before the selection ACK.
                 if !self.defer_window_focus {
-                    view.viewer.show_background();
+                    if view.viewer.is_floating_overlay() {
+                        view.viewer.show_background_topmost();
+                    } else {
+                        view.viewer.show_background();
+                    }
                     view.background_once = false;
                 } else if view.background_once
                     && view.viewer.restore_minimized_background(window.minimized)
@@ -875,10 +967,31 @@ impl Client {
             }
             self.views.parked.insert(attachment.id, view);
         }
+        if let Some(carrier_id) = retained_carrier_id {
+            if self.view.gesture_carrier.is_none() {
+                self.view.gesture_carrier = self.view.attachment.take();
+                self.views.routes.retain(|id| id != carrier_id && live(id));
+                self.view
+                    .frames
+                    .lock()
+                    .expect("frame queue poisoned")
+                    .clear();
+                let _ = self.view.video.clear(true);
+                self.ime = Default::default();
+                crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
+                self.view.viewer.enter_capture_carrier_mode();
+            }
+            return Ok(false);
+        }
         if !changed {
             return Ok(false);
         }
 
+        let was_carrier = self.view.gesture_carrier.take().is_some();
+        if was_carrier {
+            self.promote_post_drag_focus();
+            self.view.viewer.exit_capture_carrier_mode();
+        }
         self.cancel_pointer_gesture();
         crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
         let mut next_view = match next {
@@ -892,9 +1005,9 @@ impl Client {
         next_view.related_dragging = false;
         next_view.focus_after_drag = false;
         next_view.viewer.set_drag_passthrough(false);
-        next_view.viewer.set_merged_drag_hidden(false);
+        next_view.viewer.exit_capture_carrier_mode();
         let previous = std::mem::replace(&mut self.view, next_view);
-        previous.viewer.set_merged_drag_hidden(false);
+        previous.viewer.exit_capture_carrier_mode();
         self.views.native_selection_retries = 0;
         match previous.attachment {
             Some(id) if allowed && self.core.retained.contains_key(&id) => {
@@ -904,6 +1017,7 @@ impl Client {
                 self.views.parked.insert(id, previous);
             }
             Some(_) => {}
+            None if was_carrier => {}
             None => self.views.idle = Some(previous),
         }
         self.ime = Default::default();
@@ -1320,7 +1434,13 @@ impl Client {
                         && (local_viewer_foreground
                             || crate::uac_view::take_recent_uac_foreground_handoff());
                     let below_selected = std::mem::take(&mut view.reopening_background);
-                    if focus_related && !defer_focus {
+                    if view.viewer.is_floating_overlay() {
+                        if !view.viewer.is_no_activate_overlay() && focus_related && !defer_focus {
+                            view.viewer.show_mapping();
+                        } else {
+                            view.viewer.show_background_topmost();
+                        }
+                    } else if focus_related && !defer_focus {
                         view.viewer.show_mapping();
                     } else if focus_related {
                         // Never steal local capture from an active pointer drag

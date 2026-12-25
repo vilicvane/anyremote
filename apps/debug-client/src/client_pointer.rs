@@ -1,9 +1,59 @@
 //! Route native input according to the owner of the physical press. Mouse
 //! capture and the observed source-window geometry have independent lifetimes.
 use super::*;
+use std::{collections::VecDeque, time::Duration};
 #[path = "client_pointer_mapped.rs"]
 mod mapped;
 pub(super) use mapped::MappedInput;
+
+/// Maximum pipelined in-flight requests per streaming pointer lane (wheel /
+/// hover / unfocused move), replacing 1-in-flight stop-and-wait lockstep so
+/// 60–120 Hz Precision Touchpad scrolling stays smooth across 30–60 ms RTTs.
+const MAX_STREAM_INPUT_IN_FLIGHT: usize = 8;
+/// Coalesce cadence for streaming pointer lanes (120 Hz): the first sample
+/// dispatches with 0 ms delay, while dense 250 Hz micro-ticks merge cleanly.
+const STREAM_INPUT_COALESCE: Duration = Duration::from_millis(8);
+
+#[derive(Default)]
+pub(super) struct StreamInputLane {
+    in_flight: VecDeque<u64>,
+    last_sent: Option<Instant>,
+}
+
+impl StreamInputLane {
+    pub(super) fn clear(&mut self) {
+        self.in_flight.clear();
+        self.last_sent = None;
+    }
+
+    pub(super) fn acknowledge(&mut self, wire_id: u64) -> bool {
+        if let Some(pos) = self.in_flight.iter().position(|&id| id == wire_id) {
+            self.in_flight.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn can_send(&self, now: Instant) -> bool {
+        self.in_flight.len() < MAX_STREAM_INPUT_IN_FLIGHT
+            && self
+                .last_sent
+                .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_INPUT_COALESCE)
+    }
+
+    fn record_sent(&mut self, wire_id: u64, now: Instant) {
+        self.in_flight.push_back(wire_id);
+        self.last_sent = Some(now);
+    }
+
+    fn next_deadline(&self, has_pending: bool) -> Option<Instant> {
+        if !has_pending || self.in_flight.len() >= MAX_STREAM_INPUT_IN_FLIGHT {
+            return None;
+        }
+        self.last_sent.map(|t| t + STREAM_INPUT_COALESCE)
+    }
+}
 
 /// Two-axis signed wheel accumulator that coalesces high-frequency Precision
 /// Touchpad micro-deltas while a single wheel request is in flight, preserving
@@ -410,21 +460,37 @@ impl Client {
         self.flush_hover_wheel()
     }
 
+    pub(super) fn stream_input_deadline(&self) -> Option<Instant> {
+        [
+            self.hover_lane.next_deadline(self.pending_hover.is_some()),
+            self.hover_wheel_lane
+                .next_deadline(self.pending_hover_wheel.is_some()),
+            self.focused_move_lane
+                .next_deadline(self.pending_focused_move.is_some()),
+            self.focused_wheel_lane
+                .next_deadline(self.pending_focused_wheel.is_some()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     pub(super) fn flush_hover_wheel(&mut self) -> Result<()> {
-        if self.hover_wheel_in_flight.is_some() {
-            if !self.core.remote_allowed()
-                || self.core.connection != crate::core::Connection::Connected
-            {
-                self.hover_wheel_in_flight = None;
-                self.pending_hover_wheel = None;
-            }
+        if !self.core.remote_allowed()
+            || self.core.connection != crate::core::Connection::Connected
+        {
+            self.hover_wheel_lane.clear();
+            self.pending_hover_wheel = None;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.hover_wheel_lane.can_send(now) {
             return Ok(());
         }
         let Some(mut pending) = self.pending_hover_wheel.take() else {
             return Ok(());
         };
         if !self.core.hover_pointer
-            || !self.core.remote_allowed()
             || self.core.switching.busy()
             || self.core.input.has_pressed_buttons()
             || !matches!(self.pointer_route, PointerRoute::Direct)
@@ -444,32 +510,31 @@ impl Client {
             point,
             delta,
             horizontal,
-            Instant::now(),
+            now,
         )? {
-            self.hover_wheel_in_flight = Some(wire.get());
+            self.hover_wheel_lane.record_sent(wire.get(), now);
         }
         Ok(())
     }
 
     pub(super) fn flush_focused_wheel(&mut self) -> Result<()> {
-        if self.focused_wheel_in_flight.is_some() {
-            if !self.core.remote_allowed()
-                || self.core.connection != crate::core::Connection::Connected
-                || !self.core.input.synchronized()
-                || !self.core.input.focused()
-            {
-                self.focused_wheel_in_flight = None;
-                self.pending_focused_wheel = None;
-            }
+        if !self.core.remote_allowed()
+            || self.core.connection != crate::core::Connection::Connected
+            || !self.core.input.synchronized()
+            || !self.core.input.focused()
+        {
+            self.focused_wheel_lane.clear();
+            self.pending_focused_wheel = None;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.focused_wheel_lane.can_send(now) {
             return Ok(());
         }
         let Some(mut pending) = self.pending_focused_wheel.take() else {
             return Ok(());
         };
         if !self.input_geometry_ready()
-            || !self.core.remote_allowed()
-            || !self.core.input.focused()
-            || !self.core.input.synchronized()
             || self.core.input.arming()
             || (!self.core.is_desktop() && !self.core.foreground())
             || self.core.switching.busy()
@@ -497,32 +562,31 @@ impl Client {
                 delta,
                 horizontal,
             },
-            Instant::now(),
+            now,
         )? {
-            self.focused_wheel_in_flight = Some(wire.get());
+            self.focused_wheel_lane.record_sent(wire.get(), now);
         }
         Ok(())
     }
 
     pub(super) fn flush_focused_move(&mut self) -> Result<()> {
-        if self.focused_move_in_flight.is_some() {
-            if !self.core.remote_allowed()
-                || self.core.connection != crate::core::Connection::Connected
-                || !self.core.input.synchronized()
-                || !self.core.input.focused()
-            {
-                self.focused_move_in_flight = None;
-                self.pending_focused_move = None;
-            }
+        if !self.core.remote_allowed()
+            || self.core.connection != crate::core::Connection::Connected
+            || !self.core.input.synchronized()
+            || !self.core.input.focused()
+        {
+            self.focused_move_lane.clear();
+            self.pending_focused_move = None;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.focused_move_lane.can_send(now) {
             return Ok(());
         }
         let Some(point) = self.pending_focused_move.take() else {
             return Ok(());
         };
         if !self.input_geometry_ready()
-            || !self.core.remote_allowed()
-            || !self.core.input.focused()
-            || !self.core.input.synchronized()
             || self.core.input.arming()
             || (!self.core.is_desktop() && !self.core.foreground())
             || self.core.switching.busy()
@@ -536,30 +600,31 @@ impl Client {
         let Ok(mapping) = self.pointer_context(point, false) else {
             return Ok(());
         };
-        if let Some(wire) =
-            self.core
-                .send_pointer(vec![0], mapping, Pointer::Move(point), Instant::now())?
+        if let Some(wire) = self
+            .core
+            .send_pointer(vec![0], mapping, Pointer::Move(point), now)?
         {
-            self.focused_move_in_flight = Some(wire.get());
+            self.focused_move_lane.record_sent(wire.get(), now);
         }
         Ok(())
     }
 
     pub(super) fn flush_hover(&mut self) -> Result<()> {
-        if self.hover_in_flight.is_some() {
-            if !self.core.remote_allowed()
-                || self.core.connection != crate::core::Connection::Connected
-            {
-                self.hover_in_flight = None;
-                self.pending_hover = None;
-            }
+        if !self.core.remote_allowed()
+            || self.core.connection != crate::core::Connection::Connected
+        {
+            self.hover_lane.clear();
+            self.pending_hover = None;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.hover_lane.can_send(now) {
             return Ok(());
         }
         let Some((attachment, mapping_id, point)) = self.pending_hover.take() else {
             return Ok(());
         };
         if !self.core.hover_pointer
-            || !self.core.remote_allowed()
             || self.core.switching.busy()
             || self.core.input.has_pressed_buttons()
             || !matches!(self.pointer_route, PointerRoute::Direct)
@@ -569,9 +634,9 @@ impl Client {
         }
         if let Some(wire) = self
             .core
-            .send_hover(attachment, mapping_id, point, Instant::now())?
+            .send_hover(attachment, mapping_id, point, now)?
         {
-            self.hover_in_flight = Some(wire.get());
+            self.hover_lane.record_sent(wire.get(), now);
         }
         Ok(())
     }
@@ -892,6 +957,10 @@ impl Client {
                     return;
                 }
             }
+            if self.view.gesture_carrier.is_none() {
+                let moving_passthrough = drag.moving_window() && !drag.projects_caption();
+                self.view.viewer.set_drag_passthrough(moving_passthrough);
+            }
             if self.core.foreground()
                 && (drag.awaiting_caption_projection()
                     || self.view.viewer.should_handoff_snap_edge(drag))
@@ -1098,6 +1167,7 @@ impl Client {
         }
         if self.observer.is_some()
             && !self.view.viewer.is_transient_popup()
+            && !self.view.viewer.is_no_activate_overlay()
             && press != 0
             && let Pointer::Button {
                 point,
@@ -1162,6 +1232,9 @@ impl Client {
     fn end_pointer_route(&mut self) {
         self.view.viewer.end_feedback();
         self.stop_pointer_projection();
+        if self.view.gesture_carrier.is_none() {
+            self.view.viewer.set_drag_passthrough(false);
+        }
         self.pointer_route = PointerRoute::Direct;
     }
 
@@ -1170,11 +1243,11 @@ impl Client {
         self.released_input = None;
         self.recent_client_hit = None;
         self.pending_focused_move = None;
-        self.focused_move_in_flight = None;
+        self.focused_move_lane.clear();
         self.pending_focused_wheel = None;
-        self.focused_wheel_in_flight = None;
+        self.focused_wheel_lane.clear();
         self.pending_hover_wheel = None;
-        self.hover_wheel_in_flight = None;
+        self.hover_wheel_lane.clear();
         self.mapped_input.clear();
         self.end_pointer_route();
         self.view.selection_press = None;
@@ -2043,5 +2116,33 @@ mod tests {
         assert_eq!(big.take_chunk(), Some(([3, 4], i16::MAX, false)));
         assert_eq!(big.take_chunk(), Some(([3, 4], 120, false)));
         assert!(big.is_empty());
+    }
+
+    #[test]
+    fn stream_input_lane_dispatches_first_immediately_and_pipelines_at_120hz() {
+        let t0 = Instant::now();
+        let mut lane = StreamInputLane::default();
+        assert!(lane.can_send(t0));
+        assert_eq!(lane.next_deadline(false), None);
+
+        // First sample fires with 0 ms delay; subsequent dense ticks coalesce
+        // onto a one-shot 8 ms deadline without waiting for RTT ack.
+        lane.record_sent(1, t0);
+        assert!(!lane.can_send(t0 + Duration::from_millis(3)));
+        assert_eq!(lane.next_deadline(false), None);
+        assert_eq!(lane.next_deadline(true), Some(t0 + STREAM_INPUT_COALESCE));
+
+        for i in 2..=MAX_STREAM_INPUT_IN_FLIGHT as u64 {
+            let ti = t0 + STREAM_INPUT_COALESCE * (i as u32 - 1);
+            assert!(lane.can_send(ti));
+            lane.record_sent(i, ti);
+        }
+        // Full pipeline window blocks further sends until an ack returns.
+        let t_full = t0 + STREAM_INPUT_COALESCE * (MAX_STREAM_INPUT_IN_FLIGHT as u32 + 2);
+        assert!(!lane.can_send(t_full));
+        assert_eq!(lane.next_deadline(true), None);
+
+        assert!(lane.acknowledge(1));
+        assert!(lane.can_send(t_full));
     }
 }

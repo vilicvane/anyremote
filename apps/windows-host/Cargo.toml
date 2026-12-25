@@ -37,6 +37,7 @@ windows = { workspace = true, features = [
     "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
+    "Media_Control",
     "Storage_Streams",
     "UI_Notifications",
     "UI_Notifications_Management",

@@ -80,6 +80,8 @@ pub(super) struct RelatedWindows {
     desktop_grace_until: Option<Instant>,
     desktop_seen: BTreeSet<u64>,
     twin_seen: BTreeSet<u64>,
+    overlay_baseline_ready: bool,
+    overlay_seen: BTreeSet<u64>,
     foreground_born: BTreeSet<u64>,
     retried: BTreeSet<u64>,
     last_anchor: Option<Anchor>,
@@ -106,11 +108,14 @@ impl RelatedWindows {
     }
 
     pub fn project_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
-        if self.workspace_displays {
+        if self.workspace_displays && (!window.floating_overlay || self.born_on_twin(window) || self.twin_bounds.is_empty()) {
             return Some([
                 window.geometry.client[0].saturating_sub(self.workspace_origin[0]),
                 window.geometry.client[1].saturating_sub(self.workspace_origin[1]),
             ]);
+        }
+        if window.floating_overlay {
+            return None;
         }
         let anchor = self
             .watches
@@ -119,6 +124,41 @@ impl RelatedWindows {
             .and_then(|w| w.anchor)
             .or(self.last_anchor)?;
         anchor.project(window.geometry.client)
+    }
+
+    pub fn overlay_origin(
+        &self,
+        window: &WindowInfo,
+        core: &ClientCore,
+        local_work: [i32; 4],
+        local_size: [u32; 2],
+    ) -> [i32; 2] {
+        if let Some(exact) = self.project_origin(window) {
+            return exact;
+        }
+        let rect = window.geometry.window;
+        let cx = i64::from(rect[0]) + (i64::from(rect[2]) - i64::from(rect[0])) / 2;
+        let cy = i64::from(rect[1]) + (i64::from(rect[3]) - i64::from(rect[1])) / 2;
+        let host_display = core
+            .displays
+            .iter()
+            .find(|d| {
+                cx >= i64::from(d.bounds[0])
+                    && cx < i64::from(d.bounds[2])
+                    && cy >= i64::from(d.bounds[1])
+                    && cy < i64::from(d.bounds[3])
+            })
+            .or_else(|| core.displays.iter().find(|d| d.primary))
+            .or_else(|| core.displays.first())
+            .map(|d| d.bounds);
+        if let Some(host_bounds) = host_display {
+            project_overlay_origin(rect, host_bounds, local_work, local_size)
+        } else {
+            let [wl, wt, wr, wb] = local_work;
+            let w = i32::try_from(local_size[0]).unwrap_or(wr - wl).clamp(1, (wr - wl).max(1));
+            let h = i32::try_from(local_size[1]).unwrap_or(wb - wt).clamp(1, (wb - wt).max(1));
+            [wl + (wr - wl - w) / 2, wt + (wb - wt - h) / 2]
+        }
     }
 
     pub fn project_client_rect(&self, window_id: u64, client: [i32; 4]) -> Option<[i32; 4]> {
@@ -252,6 +292,10 @@ impl RelatedWindows {
         if !self.sync(core) || w.role != WindowRole::Independent {
             return;
         }
+        if w.floating_overlay {
+            self.overlay_seen.insert(w.window_id);
+            return;
+        }
         if core.retained.len() == 1 && !reopening && !self.is_opening(Some(w.window_id)) {
             self.watches.clear();
             self.pending.clear();
@@ -339,7 +383,25 @@ impl RelatedWindows {
         self.expects(window.window_id)
     }
 
-    fn observe_root(&mut self, w: &WindowInfo, desktop_following: bool, twin_following: bool) {
+    fn observe_root(
+        &mut self,
+        w: &WindowInfo,
+        desktop_following: bool,
+        twin_following: bool,
+        from_opened: bool,
+    ) {
+        if w.floating_overlay && w.role == WindowRole::Independent && !w.transient_popup {
+            if from_opened {
+                self.overlay_baseline_ready = true;
+            }
+            if self.overlay_baseline_ready && self.overlay_seen.insert(w.window_id) {
+                if w.foreground && !w.no_activate {
+                    self.foreground_born.insert(w.window_id);
+                }
+                self.enqueue(w.window_id);
+            }
+            return;
+        }
         let mut matched = false;
         if let Some(watch) = self
             .watches
@@ -362,7 +424,18 @@ impl RelatedWindows {
     }
 
     pub fn on_desktop_ready(&mut self, core: &ClientCore, resume_pending: bool, now: Instant) {
-        if !self.sync(core) || (self.watches.is_empty() && !self.desktop_active) {
+        if !self.sync(core) {
+            return;
+        }
+        if !self.overlay_baseline_ready && !core.windows.is_empty() {
+            for w in &core.windows {
+                if w.floating_overlay {
+                    self.overlay_seen.insert(w.window_id);
+                }
+            }
+            self.overlay_baseline_ready = true;
+        }
+        if self.watches.is_empty() && !self.desktop_active {
             return;
         }
         if self.desktop_active && resume_pending {
@@ -371,7 +444,7 @@ impl RelatedWindows {
         let desktop_following = self.desktop_following(core, resume_pending, now);
         let twin_following = self.twin_following(core, resume_pending, now);
         for w in &core.windows {
-            self.observe_root(w, desktop_following, twin_following);
+            self.observe_root(w, desktop_following, twin_following, false);
         }
     }
 
@@ -387,8 +460,25 @@ impl RelatedWindows {
         resume_pending: bool,
         now: Instant,
     ) {
-        if !self.sync(core) || (self.watches.is_empty() && !self.desktop_active) {
+        if !self.sync(core) {
             return;
+        }
+        if !self.overlay_baseline_ready {
+            if let ServerEvent::Windows { windows, .. } = event {
+                for w in windows {
+                    if w.floating_overlay {
+                        self.overlay_seen.insert(w.window_id);
+                    }
+                }
+                self.overlay_baseline_ready = true;
+            } else if !core.windows.is_empty() {
+                for w in &core.windows {
+                    if w.floating_overlay {
+                        self.overlay_seen.insert(w.window_id);
+                    }
+                }
+                self.overlay_baseline_ready = true;
+            }
         }
         if core.exclusive_session
             && let ServerEvent::Displays { displays, .. } = event
@@ -417,20 +507,21 @@ impl RelatedWindows {
         let twin_following = self.twin_following(core, resume_pending, now);
         match event {
             ServerEvent::WindowOpened { window } => {
-                self.observe_root(window, desktop_following, twin_following)
+                self.observe_root(window, desktop_following, twin_following, true)
             }
             ServerEvent::WindowChanged { window, .. } => {
-                if window.foreground && self.expects(window.window_id) {
+                if window.foreground && !window.no_activate && self.expects(window.window_id) {
                     self.foreground_born.insert(window.window_id);
                 }
             }
             ServerEvent::Windows { windows, .. } => {
                 for w in windows {
-                    self.observe_root(w, desktop_following, twin_following);
+                    self.observe_root(w, desktop_following, twin_following, false);
                 }
             }
             ServerEvent::WindowClosed { window_id } => {
                 self.pending.retain(|id| id != window_id);
+                self.overlay_seen.remove(window_id);
                 self.foreground_born.remove(window_id);
                 self.retried.remove(window_id);
             }
@@ -489,13 +580,22 @@ impl RelatedWindows {
                 && w.role == WindowRole::Independent
                 && w.visible
                 && !w.minimized
-                && (desktop_following
+                && (w.floating_overlay
+                    || desktop_following
                     || (twin_following && self.born_on_twin(w))
                     || self.watches.iter().any(|watch| watch.instance.includes(w)))
         })
     }
 
     pub fn closing(&mut self, core: &ClientCore, attachment: u64) {
+        let source = core.retained.get(&attachment).and_then(|a| {
+            core.windows
+                .iter()
+                .find(|w| a.target.window_id() == Some(w.window_id))
+        });
+        if source.is_some_and(|w| w.floating_overlay) {
+            return;
+        }
         let has_other_live = core
             .retained
             .keys()
@@ -508,11 +608,7 @@ impl RelatedWindows {
             self.retried.clear();
             self.pending.clear();
         }
-        let Some(source) = core.retained.get(&attachment).and_then(|a| {
-            core.windows
-                .iter()
-                .find(|w| a.target.window_id() == Some(w.window_id))
-        }) else {
+        let Some(source) = source else {
             return;
         };
         self.watches.retain(|watch| {
@@ -549,8 +645,9 @@ impl RelatedWindows {
             };
             let watched = watches.iter().any(|watch| watch.instance.includes(w));
             let on_twin = twin_following && window_in_bounds(twin_bounds, w);
+            let overlay = w.floating_overlay && !w.transient_popup;
             if w.role != WindowRole::Independent
-                || (!desktop_following && !on_twin && !watched && !drag_active)
+                || (!overlay && !desktop_following && !on_twin && !watched && !drag_active)
                 || core
                     .retained
                     .values()
@@ -558,7 +655,11 @@ impl RelatedWindows {
             {
                 return false;
             }
-            if next.is_none() && w.visible && !w.minimized && (!drag_active || watched) {
+            if next.is_none()
+                && w.visible
+                && !w.minimized
+                && (!drag_active || watched)
+            {
                 next = Some(id);
                 return false;
             }
@@ -587,9 +688,49 @@ fn window_in_bounds(bounds: &[[i32; 4]], w: &WindowInfo) -> bool {
     })
 }
 
+/// Projects a floating overlay's position from its host display bounds onto the
+/// local monitor work area while preserving screen-edge anchoring (e.g.
+/// bottom-right SSH prompts stay bottom-right, centered unlock popups stay centered).
+pub(crate) fn project_overlay_origin(
+    window_rect: [i32; 4],
+    host_display: [i32; 4],
+    local_work: [i32; 4],
+    local_size: [u32; 2],
+) -> [i32; 2] {
+    let [wl, wt, wr, wb] = local_work;
+    let lw = (wr - wl).max(1);
+    let lh = (wb - wt).max(1);
+    let w = i32::try_from(local_size[0]).unwrap_or(lw).clamp(1, lw);
+    let h = i32::try_from(local_size[1]).unwrap_or(lh).clamp(1, lh);
+    let hw = (i64::from(host_display[2]) - i64::from(host_display[0])).max(1);
+    let hh = (i64::from(host_display[3]) - i64::from(host_display[1])).max(1);
+    let ow = (i64::from(window_rect[2]) - i64::from(window_rect[0])).clamp(1, hw);
+    let oh = (i64::from(window_rect[3]) - i64::from(window_rect[1])).clamp(1, hh);
+    let map_axis = |win_start: i32, win_span: i64, host_start: i32, host_span: i64, loc_start: i32, loc_span: i32, loc_size: i32| {
+        let host_slack = (host_span - win_span).max(0);
+        let loc_slack = i64::from((loc_span - loc_size).max(0));
+        if host_slack == 0 || loc_slack == 0 {
+            return loc_start;
+        }
+        let offset = (i64::from(win_start) - i64::from(host_start)).clamp(0, host_slack);
+        let mapped = (offset * loc_slack + host_slack / 2) / host_slack;
+        loc_start.saturating_add(mapped as i32)
+    };
+    let x = map_axis(window_rect[0], ow, host_display[0], hw, wl, lw, w)
+        .clamp(wl, (wr - w).max(wl));
+    let y = map_axis(window_rect[1], oh, host_display[1], hh, wt, lh, h)
+        .clamp(wt, (wb - h).max(wt));
+    [x, y]
+}
+
 #[cfg(test)]
 mod placement_tests {
-    use super::Anchor;
+    use super::{Anchor, RelatedWindows, project_overlay_origin};
+    use crate::core::ClientCore;
+    use anyremote_session::{
+        InputDesktopState, RequestId, ServerEvent, WindowsSessionInfo, WindowsSessionState,
+    };
+    use std::time::Instant;
 
     #[test]
     fn project_a_related_client_from_its_source_pixels_to_the_local_monitor() {
@@ -606,5 +747,115 @@ mod placement_tests {
         };
         assert_eq!(scaled.project([-1330, 460, -330, 1260]), Some([-445, 180]));
         assert_eq!(scaled.project([i32::MAX, 0, i32::MAX, 1]), None);
+    }
+
+    #[test]
+    fn overlay_origin_preserves_corner_and_center_anchoring_across_resolutions() {
+        // Bottom-right SSH prompt on 1920x1080 projected onto 2880x1860 work area.
+        let br = project_overlay_origin([1544, 875, 1904, 1016], [0, 0, 1920, 1080], [0, 0, 2880, 1860], [540, 212]);
+        assert!(br[0] > 2280 && br[0] + 540 <= 2880, "expected bottom-right X, got {br:?}");
+        assert!(br[1] > 1520 && br[1] + 212 <= 1860, "expected bottom-right Y, got {br:?}");
+        // Centered password prompt stays centered.
+        let center = project_overlay_origin([760, 390, 1160, 690], [0, 0, 1920, 1080], [0, 0, 2880, 1860], [600, 450]);
+        assert_eq!(center, [1140, 705]);
+    }
+
+    #[test]
+    fn standalone_floating_overlays_auto_map_only_when_newly_opened() {
+        let now = Instant::now();
+        let mut core = ClientCore::new(None);
+        core.connect(1).unwrap();
+        core.on_connected();
+        core.server(
+            ServerEvent::Welcome {
+                version: anyremote_session::PROTOCOL_VERSION,
+                session_id: 1,
+                connection_id: 1,
+                window_close: true,
+                window_mode_control: true,
+                desktop_text: false,
+                mapped_pointer_gestures: false,
+                mapped_window_layout: true,
+                workspace_displays: false,
+                workspace_launch: false,
+                exclusive_session: false,
+                tray_icons: true,
+                hover_pointer: true,
+                cursor_shape: true,
+                clipboard_exchange: false,
+                clipboard_sync: false,
+                notifications: false,
+                media_controls: false,
+                app_audio: false,
+                app_audio_opus10: false,
+                microphone: false,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::WindowsSessionChanged {
+                status: WindowsSessionInfo {
+                    windows_session_id: 1,
+                    session_identity: "0".repeat(64),
+                    state: WindowsSessionState::RemoteAllowed,
+                    revision: 1,
+                    generation: 1,
+                    reason: None,
+                    cleanup: anyremote_session::CleanupResult::Complete,
+                },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::InputDesktopChanged {
+                revision: 1,
+                state: InputDesktopState::DefaultActive,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::InputDesktopReady { revision: 1 }, now)
+            .unwrap();
+
+        let mut pre_existing = crate::test_support::window(false, 1);
+        pre_existing.window_id = 101;
+        pre_existing.floating_overlay = true;
+        pre_existing.no_activate = true;
+
+        let mut related = RelatedWindows::default();
+        let initial_list = ServerEvent::Windows {
+            request_id: RequestId::new(1).unwrap(),
+            windows: vec![pre_existing.clone()],
+        };
+        related.observe(&core, &initial_list);
+        core.server(initial_list, now).unwrap();
+        assert!(!related.expects(101), "pre-existing overlay must not ambush on connect");
+
+        // Newly appearing Monoid-style overlay auto-maps without setting foreground_born.
+        let mut ssh_overlay = crate::test_support::window(false, 2);
+        ssh_overlay.window_id = 202;
+        ssh_overlay.floating_overlay = true;
+        ssh_overlay.no_activate = true;
+        let open_ssh = ServerEvent::WindowOpened {
+            window: ssh_overlay.clone(),
+        };
+        related.observe(&core, &open_ssh);
+        core.server(open_ssh, now).unwrap();
+        assert!(related.expects(202));
+        related.advance(&mut core, now).unwrap();
+        assert!(related.is_opening(Some(202)));
+        assert!(!related.take_opening_foreground(Some(202)));
+
+        // Closing and re-opening the same overlay ID auto-maps again cleanly.
+        let close_ssh = ServerEvent::WindowClosed { window_id: 202 };
+        related.observe(&core, &close_ssh);
+        core.server(close_ssh, now).unwrap();
+        let reopen_ssh = ServerEvent::WindowOpened {
+            window: ssh_overlay,
+        };
+        related.observe(&core, &reopen_ssh);
+        assert!(related.expects(202));
     }
 }

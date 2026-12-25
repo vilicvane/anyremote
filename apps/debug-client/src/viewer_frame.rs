@@ -33,6 +33,11 @@ impl Viewer {
     }
 
     pub(crate) fn sync_source_frame(&self, window: &WindowInfo) -> Result<()> {
+        let _ = self.sync_app_fullscreen(window)?;
+        if self.state.is_app_fullscreen() || self.state.floating_frameless.get() {
+            self.state.frame.set(window.frame);
+            return Ok(());
+        }
         let Some(frame) = window.frame else {
             return Ok(());
         };
@@ -112,7 +117,10 @@ impl Viewer {
 
     pub(crate) fn update_frame(&self, frame: Option<WindowFrame>) -> Result<()> {
         let _scope = self.state.enter();
-        if self.state.transient_popup.get() {
+        if self.state.transient_popup.get()
+            || self.state.floating_frameless.get()
+            || self.state.is_app_fullscreen()
+        {
             self.state.frame.set(frame);
             return Ok(());
         }

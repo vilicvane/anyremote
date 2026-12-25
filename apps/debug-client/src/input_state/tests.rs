@@ -665,3 +665,79 @@ fn explicit_begin_click_discards_old_queued_keys_and_gesture() {
     assert!(input.prepare().unwrap().is_none());
     assert!(input.synchronized());
 }
+
+#[test]
+fn no_activate_floating_overlay_flushes_move_and_up_without_foreground() {
+    let now = Instant::now();
+    let mut input = InputState::default();
+    input.focus(true);
+    let mut overlay = crate::test_support::window(false, 2);
+    overlay.floating_overlay = true;
+    overlay.no_activate = true;
+
+    let frame1 = header(1, 2);
+    input.activate(1, 10, 1, now);
+    input
+        .activation(1, ActivationOutcome::NotForeground, 20, 2)
+        .unwrap();
+    input
+        .queue_pointer(
+            &frame1,
+            Pointer::Button {
+                point: [12, 12],
+                button: Button::Left,
+                down: true,
+            },
+        )
+        .unwrap();
+    input.queue_pointer(&frame1, Pointer::Move([13, 12])).unwrap();
+    input
+        .queue_pointer(
+            &frame1,
+            Pointer::Button {
+                point: [13, 12],
+                button: Button::Left,
+                down: false,
+            },
+        )
+        .unwrap();
+
+    let frame2 = header(2, 2);
+    let effects = input
+        .poll(Some(&frame2), false, std::slice::from_ref(&overlay), now)
+        .unwrap();
+    assert!(matches!(
+        &effects[..],
+        [PointerEffect::BeginClick {
+            point: [12, 12],
+            button: Button::Left
+        }]
+    ));
+
+    let (seq, _) = input
+        .begin_click(&frame2, 20, Button::Left, now)
+        .unwrap();
+    input
+        .snapshot(Some(seq), &state(input.epoch(), true))
+        .unwrap();
+
+    let frame3 = header(3, 2);
+    let effects = input
+        .poll(Some(&frame3), false, std::slice::from_ref(&overlay), now)
+        .unwrap();
+    assert_eq!(effects.len(), 2);
+    assert!(matches!(effects[0], PointerEffect::Send(ref p) if matches!(p.pointer(), Pointer::Move([13, 12]))));
+    assert!(matches!(
+        effects[1],
+        PointerEffect::Send(ref p)
+            if matches!(
+                p.pointer(),
+                Pointer::Button {
+                    point: [13, 12],
+                    button: Button::Left,
+                    down: false
+                }
+            )
+    ));
+    assert!(!input.arming(), "no_activate overlay must return to Ready after UP");
+}

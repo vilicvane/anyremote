@@ -224,6 +224,8 @@ struct Runtime {
     clients: HashMap<u64, Client>,
     state: SessionState,
     active: Option<ActiveAttachment>,
+    retained_drag: Option<crate::attachment::RetainedDrag>,
+    drag_boosted_attachment: Option<u64>,
     parallel: parallel_views::Views,
     pending_attaches: parallel_views::attach_wait::AttachWait,
     media_routes: media_routes::Routes,
@@ -258,6 +260,7 @@ struct Runtime {
     shutdown_reason: std::sync::Arc<std::sync::Mutex<&'static [u8]>>,
     tray: crate::tray::TrayHost,
     notifications: crate::notifications::NotificationHost,
+    media_controls: crate::media_controls::MediaControlsHost,
     pending_tray_popup: Option<PendingTrayPopup>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
@@ -300,6 +303,13 @@ impl Drop for Runtime {
         }
         if let Some(broker) = &self.input_broker {
             broker.borrow_mut().shutdown();
+        }
+        if let Some(mut retained) = self.retained_drag.take() {
+            if let Err(error) = retained.release_native() {
+                crate::diagnostic!("retained drag teardown: {error:#}");
+            }
+            let _ = self.state.begin_release(retained.origin_attachment);
+            let _ = self.state.confirm_released(retained.origin_attachment);
         }
         if let Some(active) = self.active.take() {
             let text = self.text.revoke(active.identity.id);
@@ -400,6 +410,8 @@ pub(crate) fn run(
         let tray = crate::tray::TrayHost::new(settings.desktop && authority.allowed())?;
         let notifications =
             crate::notifications::NotificationHost::new(settings.desktop && authority.allowed())?;
+        let media_controls =
+            crate::media_controls::MediaControlsHost::new(settings.desktop && authority.allowed())?;
         let mut runtime = Runtime {
             tracker,
             catalog,
@@ -410,6 +422,8 @@ pub(crate) fn run(
             clients: HashMap::new(),
             state: SessionState::new(session_id)?,
             active: None,
+            retained_drag: None,
+            drag_boosted_attachment: None,
             parallel: Default::default(),
             media_routes: media_routes::Routes::new(
                 worker.clone(),
@@ -456,6 +470,7 @@ pub(crate) fn run(
             shutdown_reason: std::sync::Arc::clone(&shutdown_reason),
             tray,
             notifications,
+            media_controls,
             pending_tray_popup: None,
             cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
@@ -608,7 +623,7 @@ pub(crate) fn run(
             runtime.observe();
             runtime.set_stage(stall_watchdog::Stage::MainHeldMoves, 0);
             runtime.expire_pending_thread_drag();
-            runtime.check_deferred_close_retirement();
+            runtime.expire_retained_drag();
             runtime.advance_launch_handoffs();
             runtime.advance_held_moves();
             runtime.announce_attention();
@@ -644,6 +659,7 @@ pub(crate) fn run(
             runtime.set_stage(stall_watchdog::Stage::MainTrayAndCursor, 0);
             runtime.advance_tray();
             runtime.advance_notifications();
+            runtime.advance_media_controls();
             runtime.advance_cursor();
             runtime.announce_asset_changes();
             runtime.set_stage(stall_watchdog::Stage::MainViewport, 0);
@@ -663,6 +679,7 @@ pub(crate) fn run(
             events.push(runtime.assets.event());
             events.push(runtime.tray.event());
             events.push(runtime.notifications.event());
+            events.push(runtime.media_controls.event());
             events.extend(runtime.audio.wait_handles());
             events.extend(runtime.microphone.wait_handles());
             events.extend(runtime.text.event());
@@ -732,7 +749,7 @@ impl Runtime {
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.held_move_deadline())
             .chain(self.pending_thread_drag_deadline())
-            .chain(self.deferred_close_deadline())
+            .chain(self.retained_drag_deadline())
             .chain(self.display_recovery.as_ref().map(|r| r.next))
             .chain(self.viewport.deadline())
             .chain(self.workspace_launch.as_ref().map(|launch| launch.next))
@@ -980,6 +997,7 @@ impl Runtime {
                             clipboard_exchange: self.clipboard_exchange.enabled,
                             clipboard_sync: self.clipboard_exchange.enabled && !self.diagnostics,
                             notifications: self.desktop_authorized,
+                            media_controls: self.desktop_authorized,
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),
@@ -1235,7 +1253,6 @@ impl Runtime {
                             (window_id, member.target.hwnd(), member.snapshot.thread_id)
                         })
                     });
-                let deferred_close = self.take_deferred_close(attachment);
                 let cleanup = self.retire(connection, attachment)?;
                 if let Some((window_id, hwnd, thread_id)) = popup_to_dismiss {
                     dismiss_transient_popup(hwnd, thread_id);
@@ -1255,9 +1272,6 @@ impl Runtime {
                         cleanup,
                     },
                 );
-                if let Some(deferred) = deferred_close {
-                    self.flush_deferred_close_events(deferred);
-                }
                 if !pending_cleanup {
                     self.lease_changed();
                 }
@@ -1283,14 +1297,34 @@ impl Runtime {
                     .context("attachment is no longer active")?;
                 let active_window_id = active.window_id()?;
                 let members = self.catalog.family(active_window_id)?;
-                let target = crate::family::select_activation_target(&members)
-                    .context("window family has no activatable surface")?
-                    .target
-                    .clone();
+                let selected_member = crate::family::select_activation_target(&members)
+                    .context("window family has no activatable surface")?;
+                let target = selected_member.target.clone();
+                let is_no_activate_overlay =
+                    selected_member.floating_overlay && selected_member.no_activate;
                 ensure!(
                     self.activation.is_none(),
                     "another activation is awaiting its observation"
                 );
+                if is_no_activate_overlay && let Ok(snapshot) = target.snapshot() {
+                    let window = self.info(&target, &snapshot)?;
+                    if let Some(member) = self.catalog.members.get_mut(&target.id().value()) {
+                        member.snapshot = snapshot;
+                    }
+                    if let Some(active_mut) = self.active.as_mut() {
+                        active_mut.view.refresh_frame();
+                    }
+                    self.control_event(
+                        connection,
+                        ServerEvent::Activation {
+                            request_id: request.id,
+                            attachment,
+                            outcome: ActivationOutcome::NotForeground,
+                            window,
+                        },
+                    );
+                    return Ok(());
+                }
                 if self.catalog.is_transient_popup(active_window_id)
                     && let Ok(snapshot) = target.snapshot()
                     && transient_popup_is_foreground(&snapshot)
@@ -1491,6 +1525,25 @@ impl Runtime {
                 self.notifications
                     .dismiss(connection, request.id, notification_id);
             }
+            Command::SetMediaControlsWatch { enabled } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "media controls observation is unavailable"
+                );
+                self.media_controls.set_watch(connection, request.id, enabled);
+            }
+            Command::InvokeMediaControl { window_id, action } => {
+                ensure!(
+                    self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready(),
+                    "media controls interaction is unavailable"
+                );
+                self.media_controls
+                    .invoke(connection, request.id, window_id, action)?;
+            }
             Command::SetCursorWatch { enabled } => {
                 ensure!(
                     self.authority.allowed(),
@@ -1581,6 +1634,125 @@ impl Runtime {
                         );
                     }
                 },
+            }
+        }
+    }
+
+    fn media_control_candidates(&self) -> Vec<crate::media_controls::WindowMatchCandidate> {
+        let mut pid_exes: HashMap<u32, Option<String>> = HashMap::new();
+        self.announced
+            .values()
+            .filter(|w| {
+                w.role == WindowRole::Independent && !w.transient_popup && !w.floating_overlay
+            })
+            .map(|w| {
+                let exe_filename = pid_exes
+                    .entry(w.process_id)
+                    .or_insert_with(|| crate::media_controls::process_exe_filename(w.process_id))
+                    .clone();
+                crate::media_controls::WindowMatchCandidate {
+                    window_id: w.window_id,
+                    app_group_id: w.app_group_id.clone(),
+                    app_name: w.app_name.clone(),
+                    exe_filename,
+                }
+            })
+            .collect()
+    }
+
+    fn advance_media_controls(&mut self) {
+        let allowed =
+            self.desktop_authorized && self.authority.allowed() && self.ordinary_desktop_ready();
+        self.media_controls.sync_allowed(allowed);
+        let outcomes = self.media_controls.drain();
+        let mut catalog_reconcile = !outcomes.is_empty();
+        for outcome in outcomes {
+            match outcome {
+                crate::media_controls::MediaControlsOutcome::WatchSet {
+                    connection,
+                    request_id,
+                    enabled,
+                    available,
+                    sessions,
+                } => {
+                    self.media_controls.update_sessions(sessions);
+                    let controls = if enabled && allowed {
+                        let candidates = self.media_control_candidates();
+                        self.media_controls.current_for_windows(&candidates)
+                    } else {
+                        Vec::new()
+                    };
+                    self.control_event(
+                        connection,
+                        ServerEvent::MediaControlsWatchSet {
+                            request_id,
+                            enabled,
+                            available,
+                            controls,
+                        },
+                    );
+                    catalog_reconcile = false;
+                }
+                crate::media_controls::MediaControlsOutcome::SessionsChanged {
+                    connections,
+                    sessions,
+                } => {
+                    self.media_controls.update_sessions(sessions);
+                    if allowed {
+                        let candidates = self.media_control_candidates();
+                        if let Some(controls) = self.media_controls.reconcile_windows(&candidates) {
+                            for conn in connections {
+                                self.control_event(
+                                    conn,
+                                    ServerEvent::MediaControlsChanged {
+                                        controls: controls.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    catalog_reconcile = false;
+                }
+                crate::media_controls::MediaControlsOutcome::Invoked {
+                    connection,
+                    request_id,
+                    window_id,
+                    action,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        self.control_event(
+                            connection,
+                            ServerEvent::Error {
+                                request_id,
+                                attachment: None,
+                                error: Self::failure(ErrorCode::Unavailable, err),
+                            },
+                        );
+                    } else {
+                        self.control_event(
+                            connection,
+                            ServerEvent::MediaControlInvoked {
+                                request_id,
+                                window_id,
+                                action,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if allowed && self.media_controls.has_watchers() && catalog_reconcile {
+            let candidates = self.media_control_candidates();
+            if let Some(controls) = self.media_controls.reconcile_windows(&candidates) {
+                for conn in self.media_controls.watchers() {
+                    self.control_event(
+                        conn,
+                        ServerEvent::MediaControlsChanged {
+                            controls: controls.clone(),
+                        },
+                    );
+                }
             }
         }
     }
@@ -1837,6 +2009,9 @@ impl Runtime {
         let observed = self.tracker.revision();
         let broker_notice = self.broker_notice();
         let Some(active) = &mut self.active else {
+            if self.retained_drag.is_some() {
+                return self.release_retained_drag();
+            }
             return CleanupResult::Complete;
         };
         let previous_input = active.input_snapshot();
@@ -1951,19 +2126,14 @@ impl Runtime {
         if self.parallel.parked.is_empty() && matches!(text, CleanupResult::Complete) {
             text = self.advance_parked_placements(true);
         }
-        let deferred_close = self
-            .active
-            .as_mut()
-            .and_then(|active| active.view.window_mut().ok())
-            .and_then(|view| view.deferred_close_retirement.take());
         let result = self
             .active
             .take()
             .expect("attachment checked")
             .retire(&mut self.state, text);
         self.media_routes.retire(attachment);
-        if let Some(deferred) = deferred_close {
-            self.flush_deferred_close_events(deferred);
+        if self.drag_boosted_attachment == Some(attachment) {
+            self.drag_boosted_attachment = None;
         }
         if self.diagnostics {
             native::trace("attachment_drop_end", Some(attachment));
@@ -1976,7 +2146,6 @@ impl Runtime {
             return;
         };
         let (connection, attachment) = (active.identity.connection_id, active.identity.id);
-        let deferred_close = self.take_deferred_close(attachment);
         match self.retire(connection, attachment) {
             Ok(cleanup) => self.control_event(
                 connection,
@@ -1984,6 +2153,7 @@ impl Runtime {
                     attachment,
                     reason,
                     cleanup,
+                    retained_press: None,
                 },
             ),
             Err(error) => self.control_event(
@@ -1993,9 +2163,6 @@ impl Runtime {
                     error: Self::failure(ErrorCode::Platform, error),
                 },
             ),
-        }
-        if let Some(deferred) = deferred_close {
-            self.flush_deferred_close_events(deferred);
         }
         self.lease_changed();
     }
@@ -2051,6 +2218,7 @@ impl Runtime {
         self.assets.cancel(Some(connection), None);
         self.tray.disconnect(connection);
         self.notifications.disconnect(connection);
+        self.media_controls.disconnect(connection);
         self.cursor.disconnect(connection);
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);
@@ -2068,6 +2236,13 @@ impl Runtime {
                 "connection retired",
             )),
         );
+        if self
+            .retained_drag
+            .as_ref()
+            .is_some_and(|r| r.connection_id == connection)
+        {
+            let _ = self.release_retained_drag();
+        }
         if let Some(active) = &self.active
             && active.identity.connection_id == connection
         {
@@ -2177,6 +2352,11 @@ impl Runtime {
                 && matches!(active.view, ViewResources::Desktop(_))
                 && active.view.owns_button(anyremote_input::Button::Left)
         });
+        let is_retained_drag = self.retained_drag.as_ref().is_some_and(|r| {
+            r.connection_id == connection && r.origin_attachment == request.attachment
+        });
+        let mut retained_up_snapshot: Option<anyremote_session::InputSnapshot> = None;
+        let mut retained_up_completed = false;
         self.measure_released_motion(connection, request);
         let mut result = (|| -> Result<Option<u64>> {
             request.validate()?;
@@ -2201,17 +2381,16 @@ impl Runtime {
                         "display observation is unavailable"
                     );
                 } else {
-                    // During an active same-thread window drag (either the primary
-                    // root translating or a torn-off/target sibling window), every
-                    // injected mouse move advances the desktop WinEvent revision.
-                    // The thread-drag path validates live Win32 state directly
-                    // before SendInput without reading the cached catalog, so skip
-                    // the per-move catalog barrier and publish WindowChanged
-                    // asynchronously without stalling or expiring held moves.
-                    let active_thread_drag =
-                        matches!(request.command, InputCommand::PointerMove { .. })
+                    // During an active or settling same-thread window drag
+                    // (primary root translating, sibling tear-out, or a
+                    // RetainedDrag after the single-tab origin closed), every
+                    // injected move advances desktop WinEvent revisions. The
+                    // thread-drag path validates live Win32 state directly
+                    // before SendInput, so skip the per-move catalog barrier.
+                    let active_thread_drag = is_retained_drag
+                        || (matches!(request.command, InputCommand::PointerMove { .. })
                             && self.catalog_fault.is_none()
-                            && self.thread_drag_active();
+                            && (self.thread_drag_active() || self.thread_drag_pending()));
                     // Idle wheel input validates live Win32 target geometry,
                     // foreground, and unobstructed WindowFromPoint directly
                     // before SendInput; skip the synchronous full-desktop
@@ -2260,6 +2439,70 @@ impl Runtime {
                         );
                     }
                 }
+            }
+            if is_retained_drag {
+                if matches!(request.command, InputCommand::Release) {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputRelease,
+                        request.attachment,
+                    );
+                    let outcome = self.release_retained_drag();
+                    let complete = matches!(outcome, CleanupResult::Complete);
+                    cleanup = Some(outcome);
+                    ensure!(complete, "native input cleanup remains pending");
+                    return Ok(None);
+                }
+                if matches!(request.command, InputCommand::Button { down: false, .. })
+                    && !self.ordinary_desktop_ready()
+                {
+                    cleanup = Some(self.release_retained_drag());
+                    anyhow::bail!("window input authority ended before button release");
+                }
+                self.state
+                    .require_gesture_control(connection, request.attachment)?;
+                if request.gesture.is_some() && self.layout_control_input(connection, request)? {
+                    button_changed =
+                        matches!(request.command, InputCommand::Button { down: false, .. });
+                    if button_changed {
+                        retained_up_snapshot = self
+                            .retained_drag
+                            .as_ref()
+                            .map(crate::attachment::RetainedDrag::input_snapshot);
+                        retained_up_completed = true;
+                    }
+                    return Ok(None);
+                }
+                if request.observe_root_drag.is_some()
+                    && matches!(request.command, InputCommand::PointerMove { .. })
+                {
+                    self.anchored_drag_motion(connection, request)?;
+                    return Ok(None);
+                }
+                if let InputCommand::Button {
+                    epoch,
+                    button: anyremote_session::Button::Left,
+                    down: false,
+                    ..
+                } = request.command
+                {
+                    let dummy_snap = self
+                        .active_drag_original()
+                        .cloned()
+                        .context("retained drag press missing")?;
+                    let retained = self.retained_drag.as_mut().expect("retained drag checked");
+                    retained.input.button(
+                        epoch,
+                        &dummy_snap,
+                        anyremote_windows_control::ClientPoint { x: 0, y: 0 },
+                        anyremote_input::Button::Left,
+                        false,
+                    )?;
+                    button_changed = true;
+                    retained_up_snapshot = Some(retained.input_snapshot());
+                    retained_up_completed = true;
+                    return Ok(None);
+                }
+                anyhow::bail!("retained drag accepts only held motion, left release, or Release");
             }
             self.state.attachment(connection, request.attachment)?;
             ensure!(
@@ -2594,14 +2837,34 @@ impl Runtime {
         {
             cleanup = Some(self.release_view());
         }
-        let state = self
-            .active
-            .as_ref()
-            .filter(|active| {
-                active.identity.id == request.attachment
-                    && active.identity.connection_id == connection
+        if retained_up_completed && result.is_ok() {
+            let release_cleanup = self.finish_retained_drag_after_up();
+            if !matches!(release_cleanup, CleanupResult::Complete) {
+                cleanup = Some(release_cleanup);
+            }
+            // Publish the updated foreground sibling state BEFORE emitting the
+            // UP reply so the client immediately knows which surviving window
+            // owns remote foreground before releasing its local capture carrier.
+            self.observe();
+        }
+        let state = retained_up_snapshot
+            .or_else(|| {
+                self.active
+                    .as_ref()
+                    .filter(|active| {
+                        active.identity.id == request.attachment
+                            && active.identity.connection_id == connection
+                    })
+                    .and_then(ActiveAttachment::input_snapshot)
             })
-            .and_then(ActiveAttachment::input_snapshot);
+            .or_else(|| {
+                self.retained_drag
+                    .as_ref()
+                    .filter(|r| {
+                        r.connection_id == connection && r.origin_attachment == request.attachment
+                    })
+                    .map(crate::attachment::RetainedDrag::input_snapshot)
+            });
         if layout_up && let Err(reason) = &result {
             crate::diagnostic!(
                 "{}",
@@ -2680,7 +2943,7 @@ impl Runtime {
         if !cleanup_reported && previous_lease != self.state.snapshot().lease {
             self.lease_changed();
         }
-        self.check_deferred_close_retirement();
+        self.expire_retained_drag();
         if button_changed
             && accepted
             && matches!(
@@ -2946,23 +3209,13 @@ impl Runtime {
             t_catalog = after_catalog
                 .saturating_duration_since(after_eligible)
                 .as_millis();
-            let mut directory = observation.directory()?;
+            let directory = observation.directory()?;
             let after_dir = Instant::now();
             t_dir = after_dir
                 .saturating_duration_since(after_catalog)
                 .as_millis();
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
-            }
-            if let Some(deferred) = self
-                .active
-                .as_ref()
-                .and_then(|active| active.view.window().ok())
-                .and_then(|view| view.deferred_close_retirement)
-                && !directory.contains_key(&deferred.window_id)
-                && let Some(hidden) = self.announced.get(&deferred.window_id).cloned()
-            {
-                directory.insert(deferred.window_id, hidden);
             }
             // Finish every native metadata read before replacing either the
             // authority graph or the snapshot served to joining connections.
@@ -2987,7 +3240,7 @@ impl Runtime {
             // not preserve input using the superseded directory.
             published = true;
             let changes = self.catalog.apply(observation);
-            let previous_announced = std::mem::replace(&mut self.announced, directory);
+            self.announced = directory;
             self.observed_desktop_revision = desktop_revision;
             for window_id in changes.closed {
                 let retired: Vec<_> = self
@@ -3001,15 +3254,22 @@ impl Runtime {
                     self.retire_view_unsolicited(id, RetirementReason::SourceClosed);
                 }
                 self.assets.cancel(None, Some(window_id));
-                if self.defer_closed_sibling_drag(window_id, &previous_announced) {
-                    continue;
-                }
-                if let Some(active) = self
+                if self
                     .active
                     .as_ref()
-                    .filter(|a| a.identity.target.window_id() == Some(window_id))
+                    .is_some_and(|a| a.identity.target.window_id() == Some(window_id))
                 {
-                    let target = &active.view.window()?.target;
+                    if self.try_retire_active_retaining_drag(window_id) {
+                        self.broadcast(ServerEvent::WindowClosed { window_id });
+                        continue;
+                    }
+                    let target = &self
+                        .active
+                        .as_ref()
+                        .expect("active checked")
+                        .view
+                        .window()?
+                        .target;
                     let reason = if target.validate().is_err()
                         || target.snapshot().is_ok_and(|snapshot| !snapshot.visible)
                     {
@@ -3025,14 +3285,6 @@ impl Runtime {
                 self.broadcast(ServerEvent::WindowClosed { window_id });
             }
             for app_id in changes.applications_closed {
-                if let Some(active) = self.active.as_mut()
-                    && active.identity.target.app_id() == Some(app_id)
-                    && let Ok(view) = active.view.window_mut()
-                    && let Some(deferred) = view.deferred_close_retirement.as_mut()
-                {
-                    deferred.app_id = Some(app_id);
-                    continue;
-                }
                 if self.handoff_adopted_apps.remove(&app_id).is_some() {
                     self.broadcast(ServerEvent::AppExited {
                         app_id,
@@ -3067,6 +3319,23 @@ impl Runtime {
             self.observation_generation = self.observation_generation.wrapping_add(1);
             self.refresh_asset_changes();
             self.refresh_attention();
+            if self.desktop_authorized
+                && self.authority.allowed()
+                && self.ordinary_desktop_ready()
+                && self.media_controls.has_watchers()
+            {
+                let candidates = self.media_control_candidates();
+                if let Some(controls) = self.media_controls.reconcile_windows(&candidates) {
+                    for conn in self.media_controls.watchers() {
+                        self.control_event(
+                            conn,
+                            ServerEvent::MediaControlsChanged {
+                                controls: controls.clone(),
+                            },
+                        );
+                    }
+                }
+            }
             Ok(())
         })();
         let total_ms = t0.elapsed().as_millis();
@@ -3098,7 +3367,7 @@ impl Runtime {
                         error.downcast_ref::<anyremote_windows_control::Error>(),
                         Some(anyremote_windows_control::Error::StateChanged)
                     )
-                    && self.thread_drag_active();
+                    && (self.thread_drag_active() || self.retained_drag.is_some());
                 let recovery = self
                     .observation_recovery
                     .get_or_insert_with(|| ObservationRecovery::new(now));
@@ -3157,6 +3426,34 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn thread_drag_retained(&self) -> bool {
+        if let Some(retained) = &self.retained_drag {
+            let now = Instant::now();
+            if now < retained.deadline
+                && retained.input.owns_button(anyremote_input::Button::Left)
+                && let Some(original) = self.active_drag_original()
+            {
+                return matches!(
+                    crate::runtime::hit_test::thread_drag_owner_retry(
+                        &retained.input,
+                        original,
+                        original,
+                    ),
+                    Ok(Some(
+                        anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
+                    ))
+                ) || matches!(
+                    crate::runtime::hit_test::thread_drag_owner_retry(
+                        &retained.input,
+                        original,
+                        original,
+                    ),
+                    Ok(Some(
+                        anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
+                    )) if retained.allows_pending_thread_drag(now)
+                );
+            }
+            return false;
+        }
         let Some(active) = &self.active else {
             return false;
         };
@@ -3202,150 +3499,243 @@ impl Runtime {
             .map(|pending| pending.deadline)
     }
 
-    fn deferred_close_deadline(&self) -> Option<Instant> {
-        self.active
-            .as_ref()?
-            .view
-            .window()
-            .ok()?
-            .deferred_close_retirement
-            .map(|deferred| deferred.deadline)
+    fn retained_drag_deadline(&self) -> Option<Instant> {
+        let retained = self.retained_drag.as_ref()?;
+        Some(
+            retained
+                .pending_thread_drag
+                .map_or(retained.deadline, |p| p.deadline.min(retained.deadline)),
+        )
     }
 
-    /// Defers `SourceClosed` retirement when a dragged single-tab root closes
-    /// while LMB is still physically held and a live same-thread sibling owns
-    /// foreground/capture (for example, merging a Chrome tab window back into a
-    /// sibling window's tab strip before physical button-up).
-    fn defer_closed_sibling_drag(
-        &mut self,
-        window_id: u64,
-        previous_announced: &HashMap<u64, WindowInfo>,
-    ) -> bool {
-        let Some(active) = self.active.as_ref() else {
-            return false;
-        };
-        if active.identity.target.window_id() != Some(window_id) {
+    /// Retires a closing dragged origin `WindowView` immediately (freeing its
+    /// capture worker, placement lease, and catalog membership) while lifting
+    /// its native `InputController` + `TrackedWindow` into `self.retained_drag`
+    /// so an ongoing same-thread sibling drag (e.g. a single-tab browser window
+    /// merging into a sibling tab strip) continues uninterrupted until UP.
+    fn try_retire_active_retaining_drag(&mut self, window_id: u64) -> bool {
+        if self.retained_drag.is_some() {
             return false;
         }
-        let Ok(view) = active.view.window() else {
-            return false;
+        let (connection, attachment, press_id, original) = {
+            let Some(active) = self.active.as_ref() else {
+                return false;
+            };
+            if active.identity.target.window_id() != Some(window_id) {
+                return false;
+            }
+            let Ok(view) = active.view.window() else {
+                return false;
+            };
+            if !view.input.owns_button(anyremote_input::Button::Left) {
+                return false;
+            }
+            let Some(press_info) = self.active_drag_press_for_window(
+                active.identity.connection_id,
+                active.identity.id,
+                window_id,
+            ) else {
+                return false;
+            };
+            let sibling_owns_drag = matches!(
+                crate::runtime::hit_test::thread_drag_owner_retry(
+                    &view.input,
+                    &press_info.1,
+                    &press_info.1,
+                ),
+                Ok(Some(
+                    anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
+                        | anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
+                ))
+            );
+            if !sibling_owns_drag {
+                return false;
+            }
+            (
+                active.identity.connection_id,
+                active.identity.id,
+                press_info.0,
+                press_info.1,
+            )
         };
-        if view.deferred_close_retirement.is_some() {
-            return true;
-        }
-        if !view.input.owns_button(anyremote_input::Button::Left) {
+        if self
+            .state
+            .detach_retaining_gesture(connection, attachment)
+            .is_err()
+        {
             return false;
         }
-        let Some(original) = self
-            .active_drag_original()
-            .filter(|orig| orig.id.value() == window_id)
-            .cloned()
-        else {
-            return false;
+        self.retire_view_selection(connection, attachment);
+        self.forget_view_input(attachment);
+        self.cancel_audio_attachment(connection, attachment);
+        self.cancel_microphone_attachment(connection, attachment);
+        self.clipboard_exchange.retire(connection, attachment);
+        self.reject_broker_queue(attachment);
+        let _ = self.text.revoke(attachment);
+        let _ = self.retire_viewport(connection, attachment);
+        let active = self.active.take().expect("active checked");
+        let ViewResources::Window(window) = active.view else {
+            unreachable!("window view checked");
         };
-        let sibling_owns_drag = matches!(
-            crate::runtime::hit_test::thread_drag_owner_retry(&view.input, &original, &original),
+        let crate::attachment::WindowView {
+            target,
+            input,
+            pending_thread_drag,
+            stream,
+            ..
+        } = *window;
+        drop(stream);
+        self.media_routes.retire(attachment);
+        let now = Instant::now();
+        let mut retained = crate::attachment::RetainedDrag {
+            connection_id: connection,
+            origin_attachment: attachment,
+            press_id,
+            target,
+            input,
+            pending_thread_drag,
+            deadline: now + Duration::from_secs(30),
+        };
+        if !matches!(
+            crate::runtime::hit_test::thread_drag_owner_retry(
+                &retained.input,
+                &original,
+                &original,
+            ),
             Ok(Some(
                 anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
-                    | anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
             ))
+        ) {
+            retained.retain_pending_thread_drag(now);
+        }
+        self.retained_drag = Some(retained);
+        self.sync_drag_video_focus(None);
+        crate::diagnostic!(
+            "{}",
+            serde_json::json!({
+                "event": "drag_origin_retired_retaining_gesture",
+                "connection_id": connection,
+                "attachment": attachment,
+                "window_id": window_id,
+                "press_id": press_id,
+            })
         );
-        if !sibling_owns_drag {
-            return false;
-        }
-        let now = Instant::now();
-        if let Some(active) = self.active.as_mut()
-            && let Ok(view) = active.view.window_mut()
-        {
-            view.deferred_close_retirement = Some(crate::attachment::DeferredCloseRetirement {
-                window_id,
-                app_id: None,
-                deadline: now + Duration::from_secs(30),
-            });
-            view.retain_pending_thread_drag(now);
-        }
-        if let Some(mut hidden) = previous_announced.get(&window_id).cloned() {
-            hidden.visible = false;
-            hidden.foreground = false;
-            hidden.minimized = false;
-            self.announced.insert(window_id, hidden.clone());
-            self.broadcast(ServerEvent::WindowChanged {
-                root_translation: None,
-                window: hidden,
-            });
-        }
+        self.control_event(
+            connection,
+            ServerEvent::AttachmentRetired {
+                attachment,
+                reason: RetirementReason::SourceClosed,
+                cleanup: CleanupResult::Complete,
+                retained_press: Some(press_id),
+            },
+        );
         true
     }
 
-    fn deferred_sibling_drag_alive(&mut self) -> bool {
+    fn finish_retained_drag_after_up(&mut self) -> CleanupResult {
+        let Some(mut retained) = self.retained_drag.take() else {
+            return CleanupResult::Complete;
+        };
+        let attachment = retained.origin_attachment;
+        self.sync_drag_video_focus(None);
+        let _ = self.state.begin_release(attachment);
+        let cleanup = match retained.release_native() {
+            Ok(()) => {
+                let _ = self.state.confirm_released(attachment);
+                CleanupResult::Complete
+            }
+            Err(error) => {
+                let started = Instant::now();
+                let observed = self.tracker.revision();
+                let broker_notice = self.broker_notice();
+                let pending = CleanupResult::Pending {
+                    error: Self::failure(ErrorCode::CleanupPending, error),
+                };
+                let mut recovery =
+                    CleanupRecovery::new(attachment, started, observed, true, broker_notice);
+                recovery.pending(started, pending.clone());
+                self.cleanup_recovery = Some(recovery);
+                pending
+            }
+        };
+        drop(retained);
+        self.lease_changed();
+        cleanup
+    }
+
+    pub(super) fn release_retained_drag(&mut self) -> CleanupResult {
+        let Some(mut retained) = self.retained_drag.take() else {
+            return CleanupResult::Complete;
+        };
+        let connection = retained.connection_id;
+        let attachment = retained.origin_attachment;
+        self.cancel_held_moves(
+            Some(connection),
+            Some(attachment),
+            "retained drag input is being released",
+        );
+        self.hit_tests.invalidate_drag();
+        self.sync_drag_video_focus(None);
+        let _ = self.state.begin_release(attachment);
+        let cleanup = match retained.release_native() {
+            Ok(()) => {
+                let _ = self.state.confirm_released(attachment);
+                CleanupResult::Complete
+            }
+            Err(error) => {
+                let started = Instant::now();
+                let observed = self.tracker.revision();
+                let broker_notice = self.broker_notice();
+                let pending = CleanupResult::Pending {
+                    error: Self::failure(ErrorCode::CleanupPending, error),
+                };
+                let mut recovery =
+                    CleanupRecovery::new(attachment, started, observed, true, broker_notice);
+                recovery.pending(started, pending.clone());
+                self.cleanup_recovery = Some(recovery);
+                pending
+            }
+        };
+        drop(retained);
+        self.lease_changed();
+        cleanup
+    }
+
+    fn expire_retained_drag(&mut self) {
         let drag_original = self.active_drag_original().cloned();
-        let Some(active) = self.active.as_mut() else {
-            return false;
-        };
-        let Ok(view) = active.view.window_mut() else {
-            return false;
-        };
-        let Some(deferred) = view.deferred_close_retirement else {
-            return false;
-        };
-        let now = Instant::now();
-        if now >= deferred.deadline || !view.input.owns_button(anyremote_input::Button::Left) {
-            return false;
-        }
-        let Some(original) = drag_original.filter(|orig| orig.id.value() == deferred.window_id)
-        else {
-            return false;
-        };
-        match crate::runtime::hit_test::thread_drag_owner_retry(&view.input, &original, &original) {
-            Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_))) => {
-                view.pending_thread_drag = None;
-                true
+        let alive = {
+            let Some(retained) = self.retained_drag.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            if now >= retained.deadline
+                || !retained.input.owns_button(anyremote_input::Button::Left)
+            {
+                false
+            } else if let Some(original) = drag_original
+                .as_ref()
+                .filter(|orig| orig.id == retained.target.id())
+            {
+                match crate::runtime::hit_test::thread_drag_owner_retry(
+                    &retained.input,
+                    original,
+                    original,
+                ) {
+                    Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_))) => {
+                        retained.pending_thread_drag = None;
+                        true
+                    }
+                    Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(_))) => {
+                        retained.retain_pending_thread_drag(now)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
             }
-            Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(_))) => {
-                view.retain_pending_thread_drag(now)
-            }
-            _ => false,
-        }
-    }
-
-    fn take_deferred_close(
-        &mut self,
-        attachment: u64,
-    ) -> Option<crate::attachment::DeferredCloseRetirement> {
-        self.active
-            .as_mut()
-            .filter(|active| active.identity.id == attachment)
-            .and_then(|active| active.view.window_mut().ok())
-            .and_then(|view| view.deferred_close_retirement.take())
-    }
-
-    fn flush_deferred_close_events(
-        &mut self,
-        deferred: crate::attachment::DeferredCloseRetirement,
-    ) {
-        self.announced.remove(&deferred.window_id);
-        self.broadcast(ServerEvent::WindowClosed {
-            window_id: deferred.window_id,
-        });
-        if let Some(app_id) = deferred.app_id {
-            if self.handoff_adopted_apps.remove(&app_id).is_some() {
-                self.broadcast(ServerEvent::AppExited {
-                    app_id,
-                    exit_code: Some(0),
-                });
-            }
-            self.broadcast(ServerEvent::AppClosed { app_id });
-        }
-    }
-
-    fn check_deferred_close_retirement(&mut self) {
-        let has_deferred = self
-            .active
-            .as_ref()
-            .and_then(|active| active.view.window().ok())
-            .is_some_and(|view| view.deferred_close_retirement.is_some());
-        if has_deferred && !self.deferred_sibling_drag_alive() {
-            self.retire_unsolicited(RetirementReason::SourceClosed);
+        };
+        if !alive {
+            let _ = self.release_retained_drag();
         }
     }
 
@@ -3453,14 +3843,6 @@ impl Runtime {
             // a window-family grant. Desktop mappings are checked separately.
             return Ok(());
         };
-        if active
-            .view
-            .window()
-            .is_ok_and(|view| view.deferred_close_retirement.is_some())
-        {
-            self.check_deferred_close_retirement();
-            return Ok(());
-        }
         let Some(root) = self
             .catalog
             .members
@@ -4152,6 +4534,7 @@ mod target_tests {
             no_activate,
             click_through,
             transient_popup: false,
+            floating_overlay: false,
             z_order,
         };
 

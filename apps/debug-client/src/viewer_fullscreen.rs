@@ -18,6 +18,17 @@ impl DesktopMode {
     }
 }
 
+/// Saved windowed/maximized state while a mapped remote APP is in borderless
+/// monitor fullscreen (`window.fullscreen == true`), so exiting fullscreen
+/// restores the original frame decorations, bounds, and maximized state cleanly.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AppFullscreen {
+    pub(super) monitor: HMONITOR,
+    pub(super) decorations: WINDOW_STYLE,
+    pub(super) was_maximized: bool,
+    pub(super) saved_rect: RECT,
+}
+
 const DECORATIONS: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_OVERLAPPEDWINDOW.0);
 
 fn style(hwnd: HWND) -> WINDOW_STYLE {
@@ -99,7 +110,204 @@ pub(super) fn refit(hwnd: HWND, frame_changed: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn refit_app_fullscreen(hwnd: HWND, frame_changed: bool) -> Result<()> {
+    let state = current();
+    let Some(saved) = state.app_fullscreen.get() else {
+        return Ok(());
+    };
+    if state.exact_video_resize.get() {
+        return Ok(());
+    }
+    let screen = match monitor_details(saved.monitor) {
+        Ok(info) => info.rcMonitor,
+        Err(_) => {
+            // SAFETY: rebind to nearest remaining display if the original unplugged.
+            let nearest = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let info = monitor_details(nearest)?;
+            state.app_fullscreen.set(Some(AppFullscreen {
+                monitor: nearest,
+                ..saved
+            }));
+            info.rcMonitor
+        }
+    };
+    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    if frame_changed {
+        flags |= SWP_FRAMECHANGED;
+    }
+    // SAFETY: all geometry is in PMv2 screen pixels and belongs to this GUI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            if !frame_changed {
+                return Ok(());
+            }
+            flags |= SWP_NOMOVE | SWP_NOSIZE;
+        } else if !frame_changed {
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds)?;
+            if bounds == screen {
+                return Ok(());
+            }
+        }
+        let insert_after = if frame_changed && GetForegroundWindow() == hwnd {
+            flags &= !SWP_NOZORDER;
+            Some(HWND_TOP)
+        } else {
+            None
+        };
+        let prev_resize = state.exact_video_resize.replace(true);
+        let result = SetWindowPos(
+            hwnd,
+            insert_after,
+            screen.left,
+            screen.top,
+            screen.right - screen.left,
+            screen.bottom - screen.top,
+            flags,
+        );
+        state.exact_video_resize.set(prev_resize);
+        result?;
+    }
+    Ok(())
+}
+
 impl Viewer {
+    pub(crate) fn is_app_fullscreen(&self) -> bool {
+        self.state.is_app_fullscreen()
+    }
+
+    /// Synchronizes local borderless monitor fullscreen (`WS_POPUP` spanning
+    /// `rcMonitor`, letting Windows Shell hide the local taskbar) with the
+    /// remote mapped window's `fullscreen` state. Returns `true` on transition.
+    pub(crate) fn sync_app_fullscreen(&self, window: &WindowInfo) -> Result<bool> {
+        if !self.state.mapped_only.get()
+            || !matches!(self.state.desktop.get(), DesktopMode::Inactive)
+            || self.state.transient_popup.get()
+            || self.state.floating_overlay.get()
+        {
+            return Ok(false);
+        }
+        let currently_fs = self.state.is_app_fullscreen();
+        if window.fullscreen == currently_fs {
+            return Ok(false);
+        }
+        let _scope = self.state.enter();
+        if window.fullscreen {
+            // SAFETY: read-only monitor, placement, and style queries on this GUI thread's HWND.
+            let (monitor, was_maximized, saved_rect) = unsafe {
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let info = monitor_details(monitor)?;
+                let was_maximized = IsZoomed(self.hwnd).as_bool();
+                let mut placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                let saved_rect = if GetWindowPlacement(self.hwnd, &mut placement).is_ok() {
+                    let r = placement.rcNormalPosition;
+                    let dx = info.rcWork.left - info.rcMonitor.left;
+                    let dy = info.rcWork.top - info.rcMonitor.top;
+                    RECT {
+                        left: r.left + dx,
+                        top: r.top + dy,
+                        right: r.right + dx,
+                        bottom: r.bottom + dy,
+                    }
+                } else {
+                    let mut r = RECT::default();
+                    GetWindowRect(self.hwnd, &mut r)?;
+                    r
+                };
+                (monitor, was_maximized, saved_rect)
+            };
+            let decorations = style(self.hwnd) & DECORATIONS;
+            let prev_mode = self.state.applying_mode.replace(true);
+            let prev_resize = self.state.exact_video_resize.replace(true);
+            if was_maximized {
+                // Clear WS_MAXIMIZE without stealing activation or emitting a
+                // spurious WindowMode::Normal intent back to the host.
+                self.show_without_mode_intent(SW_SHOWNOACTIVATE);
+            }
+            let set_res = set_decorations(self.hwnd, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
+            self.state.exact_video_resize.set(prev_resize);
+            self.state.applying_mode.set(prev_mode);
+            set_res?;
+            self.state.app_fullscreen.set(Some(AppFullscreen {
+                monitor,
+                decorations,
+                was_maximized,
+                saved_rect,
+            }));
+            if let Err(error) = refit_app_fullscreen(self.hwnd, true) {
+                self.state.app_fullscreen.set(None);
+                let _ = set_decorations(self.hwnd, decorations);
+                return Err(error);
+            }
+            layout_picture(self.hwnd);
+            if let Some(mut view) = self.state.mapped_view.get()
+                && let Ok(size) = client_extent(self.hwnd)
+                && !size.contains(&0)
+            {
+                view.last_viewport = Some(LocalViewport {
+                    size,
+                    dpi: view.dpi,
+                });
+                self.state.mapped_view.set(Some(view));
+            }
+            Ok(true)
+        } else {
+            self.leave_app_fullscreen(window.frame)?;
+            Ok(true)
+        }
+    }
+
+    pub(super) fn leave_app_fullscreen(
+        &self,
+        restore_frame: Option<anyremote_session::WindowFrame>,
+    ) -> Result<()> {
+        let Some(saved) = self.state.app_fullscreen.take() else {
+            return Ok(());
+        };
+        let _scope = self.state.enter();
+        let target_frame = restore_frame
+            .or_else(|| self.state.frame.get())
+            .unwrap_or(frame::STANDARD);
+        let restored_style = frame::style_for(saved.decorations, target_frame);
+        let prev_mode = self.state.applying_mode.replace(true);
+        let prev_resize = self.state.exact_video_resize.replace(true);
+        let result = (|| -> Result<()> {
+            set_decorations(self.hwnd, restored_style)?;
+            let w = (saved.saved_rect.right - saved.saved_rect.left).max(1);
+            let h = (saved.saved_rect.bottom - saved.saved_rect.top).max(1);
+            // SAFETY: restores this thread's own HWND to its pre-fullscreen bounds.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    saved.saved_rect.left,
+                    saved.saved_rect.top,
+                    w,
+                    h,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+                )?;
+                if saved.was_maximized && !IsIconic(self.hwnd).as_bool() {
+                    let show = if GetForegroundWindow() == self.hwnd {
+                        SW_SHOWMAXIMIZED
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    };
+                    self.show_without_mode_intent(show);
+                }
+            }
+            Ok(())
+        })();
+        self.state.exact_video_resize.set(prev_resize);
+        self.state.applying_mode.set(prev_mode);
+        result?;
+        layout_picture(self.hwnd);
+        viewport_changed(self.hwnd);
+        Ok(())
+    }
+
     /// Fits a desktop mapping to the launcher's local monitor without activating
     /// the window. The caller separately grants focus to the presented frame.
     pub fn enter_desktop_fullscreen(&self, anchor: isize) -> Result<()> {
@@ -284,4 +492,33 @@ pub(super) fn check_on_private_desktop() {
         .unwrap();
     assert!(!style(desktop.hwnd).contains(WS_POPUP));
     assert!(desktop.enter_desktop_fullscreen(anchor).is_err());
+
+    // Remote mapped APP borderless fullscreen covers rcMonitor (over taskbar)
+    // and restores exact saved bounds and frame decorations upon exit.
+    let mut app_win = test_support::window(true, 2);
+    app_win.fullscreen = true;
+    assert!(app.sync_app_fullscreen(&app_win).unwrap());
+    assert!(app.is_app_fullscreen());
+    assert_eq!(bounds(app.hwnd), screen);
+    assert_eq!(client_extent(app.hwnd).unwrap(), size);
+    assert!(style(app.hwnd).contains(WS_POPUP));
+    assert_eq!(style(app.hwnd).0 & (WS_CAPTION | WS_THICKFRAME).0, 0);
+    // Repeated fullscreen sync is an idempotent no-op.
+    assert!(!app.sync_app_fullscreen(&app_win).unwrap());
+    // DPI / display notifications preserve full monitor coverage.
+    // SAFETY: sends synthetic WM_DPICHANGED to this test thread's isolated private-desktop HWND.
+    unsafe {
+        SendMessageW(
+            app.hwnd,
+            WM_DPICHANGED,
+            Some(WPARAM(144 | (144 << 16))),
+            Some(LPARAM((&app_rect as *const RECT) as isize)),
+        );
+        assert_eq!(bounds(app.hwnd), screen);
+    }
+    app_win.fullscreen = false;
+    assert!(app.sync_app_fullscreen(&app_win).unwrap());
+    assert!(!app.is_app_fullscreen());
+    assert!(!style(app.hwnd).contains(WS_POPUP));
+    assert_eq!(bounds(app.hwnd), app_rect);
 }

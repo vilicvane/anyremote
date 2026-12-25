@@ -33,7 +33,12 @@ const PREVIOUS: u32 = 0xa101;
 const TOGGLE: u32 = 0xa102;
 const NEXT: u32 = 0xa103;
 
-struct Icon(HICON);
+pub(super) struct Icon(HICON);
+impl Icon {
+    pub(super) fn raw(&self) -> HICON {
+        self.0
+    }
+}
 impl Drop for Icon {
     fn drop(&mut self) {
         // SAFETY: this is an exclusively owned icon created by CreateIcon.
@@ -271,7 +276,7 @@ unsafe extern "system" fn window_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-fn make_icon(kind: u8) -> Result<Icon> {
+pub(super) fn make_icon(kind: u8) -> Result<Icon> {
     // Supply an active-state glyph; Explorer applies disabled/hover treatment.
     // White fill with a dark outline stays legible on light, dark and contrast
     // themes without coupling these Shell assets to the WebView's theme.

@@ -152,13 +152,13 @@ struct Client {
     recovering_picture: bool,
     ime_unavailable: bool,
     pending_hover: Option<(u64, u64, [i32; 2])>,
-    hover_in_flight: Option<u64>,
+    hover_lane: pointer::StreamInputLane,
     pending_hover_wheel: Option<pointer::PendingHoverWheel>,
-    hover_wheel_in_flight: Option<u64>,
+    hover_wheel_lane: pointer::StreamInputLane,
     pending_focused_move: Option<[i32; 2]>,
-    focused_move_in_flight: Option<u64>,
+    focused_move_lane: pointer::StreamInputLane,
     pending_focused_wheel: Option<pointer::PendingWheel>,
-    focused_wheel_in_flight: Option<u64>,
+    focused_wheel_lane: pointer::StreamInputLane,
     transient_popup_focused: bool,
     last_media_error_log: Option<Instant>,
     suppressed_media_errors: u64,
@@ -402,10 +402,17 @@ impl Client {
                 .cloned()
             {
                 self.view.viewer.sync_source_frame(&window)?;
-                if self.core.window_mode_control && !window.transient_popup {
-                    self.view
-                        .modes
-                        .observe(window.mode, self.shown != current || refocus);
+                if self.core.window_mode_control
+                    && !window.transient_popup
+                    && !window.floating_overlay
+                {
+                    if window.fullscreen {
+                        self.view.modes.accept_remote_normal();
+                    } else {
+                        self.view
+                            .modes
+                            .observe(window.mode, self.shown != current || refocus);
+                    }
                 }
                 if let Some(target) = self.viewport_target() {
                     match viewport_state::open_step(
@@ -464,9 +471,28 @@ impl Client {
                                 self.view.viewer.retry_viewport(target.attachment);
                             } else {
                                 self.view.picture.prepare();
+                                let origin = if window.floating_overlay {
+                                    let work = self
+                                        .view
+                                        .viewer
+                                        .work_area_rect()
+                                        .unwrap_or([0, 0, 1920, 1080]);
+                                    let extent = crate::viewport::local_client_extent(
+                                        &window,
+                                        self.view.viewer.window_dpi(),
+                                    );
+                                    Some(self.views.related.overlay_origin(
+                                        &window,
+                                        &self.core,
+                                        work,
+                                        extent,
+                                    ))
+                                } else {
+                                    None
+                                };
                                 self.view
                                     .viewer
-                                    .configure_mapping(target.attachment, &window)
+                                    .configure_mapping_at(target.attachment, &window, origin)
                                     .inspect_err(|error| {
                                         self.view.picture.fail(&error.to_string())
                                     })?;
@@ -486,7 +512,7 @@ impl Client {
                 }
                 self.update_mapping_title(&window)?;
                 if self.shown != current || refocus {
-                    if !window.transient_popup {
+                    if !window.transient_popup && !window.floating_overlay {
                         observer(EmbeddedEvent::Presenting {
                             app_id: window.app_id,
                             app_group_id: window.app_group_id.clone(),
@@ -743,6 +769,17 @@ impl Client {
                             connection_id,
                             notification_id,
                             window_id,
+                        });
+                    }
+                }
+                Effect::MediaControlsChanged {
+                    connection_id,
+                    controls,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::MediaControlsChanged {
+                            connection_id,
+                            controls,
                         });
                     }
                 }
@@ -1271,6 +1308,8 @@ impl Client {
         // a drag) once the interaction has completely settled.
         if !self.viewport.has_pending_work()
             && !self.viewport.failed()
+            && !self.view.viewer.is_app_fullscreen()
+            && !self.view.viewer.is_floating_overlay()
             && !self.view.viewer.fixed_source_size()
             && !self.view.viewer.in_remote_resize()
             && !self.view.viewer.has_resize_anchor()
@@ -2028,13 +2067,13 @@ impl Client {
                 self.view.viewer.reset_remote_cursor();
                 self.views.reset_remote_cursor();
                 self.pending_hover = None;
-                self.hover_in_flight = None;
+                self.hover_lane.clear();
                 self.pending_hover_wheel = None;
-                self.hover_wheel_in_flight = None;
+                self.hover_wheel_lane.clear();
                 self.pending_focused_move = None;
-                self.focused_move_in_flight = None;
+                self.focused_move_lane.clear();
                 self.pending_focused_wheel = None;
-                self.focused_wheel_in_flight = None;
+                self.focused_wheel_lane.clear();
                 self.transient_popup_focused = false;
                 self.caption_menu = None;
                 self.reject_deferred_api_view(reason.clone());
@@ -2079,29 +2118,11 @@ impl Client {
                     self.view.viewer.set_remote_cursor(shape);
                     self.views.set_remote_cursor(shape);
                 }
-                if event
-                    .request_id()
-                    .is_some_and(|id| self.hover_in_flight == Some(id.get()))
-                {
-                    self.hover_in_flight = None;
-                }
-                if event
-                    .request_id()
-                    .is_some_and(|id| self.hover_wheel_in_flight == Some(id.get()))
-                {
-                    self.hover_wheel_in_flight = None;
-                }
-                if event
-                    .request_id()
-                    .is_some_and(|id| self.focused_move_in_flight == Some(id.get()))
-                {
-                    self.focused_move_in_flight = None;
-                }
-                if event
-                    .request_id()
-                    .is_some_and(|id| self.focused_wheel_in_flight == Some(id.get()))
-                {
-                    self.focused_wheel_in_flight = None;
+                if let Some(id) = event.request_id().map(|id| id.get()) {
+                    self.hover_lane.acknowledge(id);
+                    self.hover_wheel_lane.acknowledge(id);
+                    self.focused_move_lane.acknowledge(id);
+                    self.focused_wheel_lane.acknowledge(id);
                 }
                 if embedded {
                     self.restore_reply(&event);
@@ -2157,18 +2178,6 @@ impl Client {
                 {
                     self.views.native_selection_retries += 1;
                     self.views.focus_request = Some(*id);
-                }
-                if embedded
-                    && let ServerEvent::WindowChanged { window, .. } = &*event
-                    && self
-                        .core
-                        .attachment
-                        .as_ref()
-                        .is_some_and(|a| a.target.window_id() == Some(window.window_id))
-                {
-                    let merged_hidden =
-                        !window.visible && !window.minimized && self.is_pointer_drag_active();
-                    self.view.viewer.set_merged_drag_hidden(merged_hidden);
                 }
                 self.core.server(*event, Instant::now())?;
                 if embedded && is_desktop_ready {
@@ -2614,6 +2623,7 @@ fn run_viewer(
             viewer,
             frames,
             attachment: None,
+            gesture_carrier: None,
             layout: None,
             parked_presentation: viewport_state::Presentation::Unrestricted,
             picture: Default::default(),
@@ -2656,13 +2666,13 @@ fn run_viewer(
         recovering_picture: false,
         ime_unavailable: false,
         pending_hover: None,
-        hover_in_flight: None,
+        hover_lane: Default::default(),
         pending_hover_wheel: None,
-        hover_wheel_in_flight: None,
+        hover_wheel_lane: Default::default(),
         pending_focused_move: None,
-        focused_move_in_flight: None,
+        focused_move_lane: Default::default(),
         pending_focused_wheel: None,
-        focused_wheel_in_flight: None,
+        focused_wheel_lane: Default::default(),
         transient_popup_focused: false,
         last_media_error_log: None,
         suppressed_media_errors: 0,
@@ -2923,6 +2933,7 @@ impl ViewerPump {
             client.core.input.deadline(),
             client.ime.deadline(),
             client.pointer_route.deadline(),
+            client.stream_input_deadline(),
             client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
                 .released_input

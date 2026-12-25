@@ -5,23 +5,23 @@ use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
 
-/// Pipeline up to three encoded frames in flight for an active/focused
-/// attachment so 60 fps scrolling stays smooth across 30–50 ms Wi-Fi/Tailscale
+/// Pipeline up to five encoded frames in flight for an active/focused
+/// attachment so 60 fps scrolling stays smooth across 30–65 ms Wi-Fi/Tailscale
 /// RTTs without building a deep buffer. Parked background attachments stay at
 /// one frame in flight.
-pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 3;
+pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 5;
 pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
 /// Bound in-flight video frames dynamically by focus and congestion state so
 /// congested paths skip intermediate WGC captures instead of queuing laggy
-/// frames on the wire.
+/// frames on the wire, while keeping focused paths above stop-and-wait lockstep.
 pub(crate) fn in_flight_limit(focused: bool, rate_scale_pct: u8) -> u8 {
     if !focused {
         BACKGROUND_MAX_IN_FLIGHT
-    } else if rate_scale_pct <= 60 {
-        1
-    } else if rate_scale_pct < 90 {
+    } else if rate_scale_pct < 50 {
         2
+    } else if rate_scale_pct < 80 {
+        3
     } else {
         ACTIVE_MAX_IN_FLIGHT
     }
@@ -287,21 +287,18 @@ mod tests {
         delivery.submitted();
         delivery.encoded(true, false);
         assert_eq!(delivery.sending, 1);
-        // Pipelining allows up to ACTIVE_MAX_IN_FLIGHT (3) delta frames in flight, then blocks.
-        delivery.dirty = true;
-        assert!(delivery.ready());
-        delivery.submitted();
-        delivery.encoded(true, false);
-        assert_eq!(delivery.sending, 2);
-        delivery.dirty = true;
-        assert!(delivery.ready());
-        delivery.submitted();
-        delivery.encoded(true, false);
-        assert_eq!(delivery.sending, 3);
+        // Pipelining allows up to ACTIVE_MAX_IN_FLIGHT delta frames in flight, then blocks.
+        for expected in 2..=ACTIVE_MAX_IN_FLIGHT {
+            delivery.dirty = true;
+            assert!(delivery.ready());
+            delivery.submitted();
+            delivery.encoded(true, false);
+            assert_eq!(delivery.sending, expected);
+        }
         delivery.dirty = true;
         assert!(!delivery.ready());
         delivery.sent(false);
-        assert_eq!(delivery.sending, 2);
+        assert_eq!(delivery.sending, ACTIVE_MAX_IN_FLIGHT - 1);
         assert!(delivery.ready() && delivery.force_keyframe);
     }
 
@@ -373,14 +370,15 @@ mod tests {
         delivery.dirty = true;
         assert!(!delivery.ready(), "background view caps in-flight at 1");
         delivery.set_max_in_flight(ACTIVE_MAX_IN_FLIGHT);
-        assert!(delivery.ready(), "promoting to active restores 3 in-flight");
-        delivery.submitted();
-        delivery.encoded(true, false);
-        delivery.dirty = true;
-        assert!(delivery.ready());
-        delivery.submitted();
-        delivery.encoded(true, false);
-        delivery.dirty = true;
+        assert!(delivery.ready(), "promoting to active restores pipelining");
+        for _ in 1..ACTIVE_MAX_IN_FLIGHT {
+            delivery.submitted();
+            delivery.encoded(true, false);
+            delivery.dirty = true;
+            if delivery.sending < ACTIVE_MAX_IN_FLIGHT {
+                assert!(delivery.ready());
+            }
+        }
         assert!(!delivery.ready());
         delivery.sent(true);
         assert!(delivery.ready());
@@ -422,15 +420,13 @@ mod tests {
         delivery.sent(false);
         assert!(delivery.encoding && !delivery.ready());
         delivery.encoded(true, false);
-        // Active pipeline allows up to 3 frames in flight before waiting for ACKs.
-        assert!(delivery.ready() && delivery.force_keyframe);
-        delivery.submitted();
-        delivery.encoded(true, false);
-        delivery.request_keyframe();
-        assert!(delivery.ready() && delivery.force_keyframe);
-        delivery.submitted();
-        delivery.encoded(true, false);
-        delivery.request_keyframe();
+        // Active pipeline allows up to ACTIVE_MAX_IN_FLIGHT frames in flight before waiting for ACKs.
+        for _ in 1..ACTIVE_MAX_IN_FLIGHT {
+            assert!(delivery.ready() && delivery.force_keyframe);
+            delivery.submitted();
+            delivery.encoded(true, false);
+            delivery.request_keyframe();
+        }
         assert!(!delivery.ready());
         delivery.sent(true);
         assert!(delivery.ready() && delivery.force_keyframe);
@@ -532,11 +528,11 @@ mod tests {
     #[test]
     fn congestion_tightens_active_in_flight_limit_and_keeps_background_at_one() {
         assert_eq!(in_flight_limit(true, 100), ACTIVE_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(true, 90), ACTIVE_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(true, 80), 2);
-        assert_eq!(in_flight_limit(true, 61), 2);
-        assert_eq!(in_flight_limit(true, 60), 1);
-        assert_eq!(in_flight_limit(true, 35), 1);
+        assert_eq!(in_flight_limit(true, 80), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(true, 79), 3);
+        assert_eq!(in_flight_limit(true, 50), 3);
+        assert_eq!(in_flight_limit(true, 49), 2);
+        assert_eq!(in_flight_limit(true, 35), 2);
         assert_eq!(in_flight_limit(false, 100), BACKGROUND_MAX_IN_FLIGHT);
         assert_eq!(in_flight_limit(false, 35), BACKGROUND_MAX_IN_FLIGHT);
     }

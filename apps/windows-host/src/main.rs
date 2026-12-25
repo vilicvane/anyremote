@@ -56,6 +56,8 @@ pub(crate) use logging::diagnostic;
 #[cfg(windows)]
 mod cursor;
 #[cfg(windows)]
+mod media_controls;
+#[cfg(windows)]
 mod media_delivery;
 #[cfg(windows)]
 mod media_ipc;

@@ -463,11 +463,43 @@ impl Runtime {
         original: &WindowSnapshot,
         left_held: bool,
     ) -> Option<(Scope, &TrackedWindow)> {
+        let now = Instant::now();
+        if let Some(retained) = self.retained_drag.as_ref().filter(|r| {
+            r.connection_id == identity.connection() && r.origin_attachment == identity.attachment()
+        }) {
+            if !left_held
+                || !self.gesture_identity_current(&identity)
+                || self.catalog_fault.is_some()
+                || self.viewport.busy()
+                || self.cleanup_recovery.is_some()
+                || retained.target.id() != original.id
+                || now >= retained.deadline
+            {
+                return None;
+            }
+            let input = retained.input_snapshot();
+            if !input.keyboard.synchronized
+                || input.keyboard.epoch != identity.epoch()
+                || !retained.input.owns_button(anyremote_input::Button::Left)
+            {
+                return None;
+            }
+            let sibling_alive = match thread_drag_owner_retry(&retained.input, original, original) {
+                Ok(Some(ThreadDragOwner::SiblingActive(_))) => true,
+                Ok(Some(ThreadDragOwner::SiblingPending(_))) => {
+                    retained.allows_pending_thread_drag(now)
+                }
+                _ => false,
+            };
+            if !sibling_alive {
+                return None;
+            }
+            return Some((Scope { identity, input }, &retained.target));
+        }
         let active = self.active.as_ref()?;
         let view = active.view.window().ok()?;
         let member = self.catalog.members.get(&identity.root().value())?;
         let input = active.input_snapshot()?;
-        let now = Instant::now();
         let live_snapshot = live_snapshot_retry(&view.target).ok();
         let probe = live_snapshot.as_ref().unwrap_or(&member.snapshot);
         let thread_owner = left_held
@@ -496,7 +528,7 @@ impl Runtime {
                             .is_some_and(|pending| now < pending.deadline))
                         || (was_thread_drag
                             && (fg.0.is_null()
-                                || view.target.owns_thread_window(fg).unwrap_or(false))
+                                || view.target.owns_cleanup_thread_window(fg).unwrap_or(false))
                             && view.allows_pending_thread_drag(now))
                 }
                 _ => false,
@@ -555,6 +587,12 @@ impl Runtime {
                     .is_some_and(|p| p.delivery.is_thread_drag()));
         self.root_gesture_scope(identity, original, held)
             .is_some_and(|(scope, target)| {
+                if self.retained_drag.as_ref().is_some_and(|r| {
+                    r.connection_id == scope.identity.connection()
+                        && r.origin_attachment == scope.identity.attachment()
+                }) {
+                    return true;
+                }
                 let desktop = self.desktop_catalog_revision();
                 let desktop_active = desktop.is_some() && desktop == self.observed_desktop_revision;
                 self.catalog
@@ -763,6 +801,18 @@ impl Runtime {
         if matches!(press.motion, Motion::Resizing(_)) {
             return false;
         }
+        if let Some(retained) = self.retained_drag.as_ref().filter(|r| {
+            r.connection_id == press.identity.connection()
+                && r.origin_attachment == press.identity.attachment()
+        }) {
+            if retained.target.id() != press.original.id {
+                return false;
+            }
+            return matches!(
+                thread_drag_owner_retry(&retained.input, &press.original, &press.original),
+                Ok(Some(ThreadDragOwner::SiblingActive(_)))
+            );
+        }
         let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
             return false;
         };
@@ -795,17 +845,29 @@ impl Runtime {
         )
     }
 
-    pub(super) fn thread_drag_pending(&self) -> bool {
+    pub(in crate::runtime) fn thread_drag_pending(&self) -> bool {
         let Some(press) = self.hit_tests.drag.active.as_ref() else {
             return false;
         };
+        let now = Instant::now();
+        if let Some(retained) = self.retained_drag.as_ref().filter(|r| {
+            r.connection_id == press.identity.connection()
+                && r.origin_attachment == press.identity.attachment()
+        }) {
+            if retained.target.id() != press.original.id || now >= retained.deadline {
+                return false;
+            }
+            return matches!(
+                thread_drag_owner_retry(&retained.input, &press.original, &press.original),
+                Ok(Some(ThreadDragOwner::SiblingPending(_)))
+            ) && retained.allows_pending_thread_drag(now);
+        }
         let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {
             return false;
         };
         if view.target.id() != press.original.id {
             return false;
         }
-        let now = Instant::now();
         let live = live_snapshot_retry(&view.target).ok();
         let probe = live.as_ref().unwrap_or(&view.previous);
         match thread_drag_owner_retry(&view.input, &press.original, probe)
@@ -955,12 +1017,17 @@ impl Runtime {
                 && press.identity.epoch() == scope.input.keyboard.epoch
                 && press.identity.attachment() == scope.identity.attachment()
                 && press.identity.connection() == scope.identity.connection()
-        }) && self.active.as_ref().is_some_and(|active| {
+        }) && (self.active.as_ref().is_some_and(|active| {
             active.identity.id == scope.identity.attachment()
                 && active.identity.connection_id == scope.identity.connection()
                 && active.view.keyboard_state().epoch == scope.input.keyboard.epoch
                 && active.view.owns_button(anyremote_input::Button::Left)
-        })
+        }) || self.retained_drag.as_ref().is_some_and(|retained| {
+            retained.origin_attachment == scope.identity.attachment()
+                && retained.connection_id == scope.identity.connection()
+                && retained.input.keyboard_state().epoch == scope.input.keyboard.epoch
+                && retained.input.owns_button(anyremote_input::Button::Left)
+        }))
     }
 
     pub(in crate::runtime) fn held_move_deadline(&self) -> Option<Instant> {
@@ -1179,7 +1246,15 @@ impl Runtime {
             .filter(|a| {
                 a.identity.connection_id == connection && a.identity.id == request.attachment
             })
-            .and_then(ActiveAttachment::input_snapshot);
+            .and_then(ActiveAttachment::input_snapshot)
+            .or_else(|| {
+                self.retained_drag
+                    .as_ref()
+                    .filter(|r| {
+                        r.connection_id == connection && r.origin_attachment == request.attachment
+                    })
+                    .map(crate::attachment::RetainedDrag::input_snapshot)
+            });
         self.input_event(
             connection,
             ServerEvent::InputResult {

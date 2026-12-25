@@ -54,7 +54,6 @@ impl Passive {
             input,
             drag_visual_press: _,
             pending_thread_drag: _,
-            deferred_close_retirement: _,
             input_epoch_floor,
             previous,
             family_foreground,
@@ -83,7 +82,6 @@ impl Passive {
                 input,
                 drag_visual_press: None,
                 pending_thread_drag: None,
-                deferred_close_retirement: None,
                 input_epoch_floor: self.epoch_floor,
                 previous: self.previous,
                 family_foreground: self.family_foreground,
@@ -493,6 +491,9 @@ impl Runtime {
             .remove(&attachment)
             .expect("view checked")
             .activate(input);
+        if self.drag_boosted_attachment == Some(attachment) {
+            self.drag_boosted_attachment = None;
+        }
         if let ViewResources::Window(window) = &mut next.view {
             let _ = window.stream.set_active_mode(false, true);
         }
@@ -550,6 +551,7 @@ impl Runtime {
                     attachment,
                     reason,
                     cleanup,
+                    retained_press: None,
                 },
             ),
             Err(error) => self.control_event(
@@ -672,13 +674,12 @@ impl Runtime {
         for (&id, view) in &self.parallel.parked {
             match view.target.snapshot() {
                 Ok(snapshot) => {
-                    if snapshot.client != view.previous.client
+                    if (snapshot.client != view.previous.client
                         || snapshot.window != view.previous.window
-                        || snapshot.visible != view.previous.visible
+                        || snapshot.visible != view.previous.visible)
+                        && let Ok(window) = self.info(&view.target, &snapshot)
                     {
-                        if let Ok(window) = self.info(&view.target, &snapshot) {
-                            updates.push((id, snapshot, window));
-                        }
+                        updates.push((id, snapshot, window));
                     }
                 }
                 Err(

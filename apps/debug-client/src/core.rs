@@ -84,6 +84,10 @@ pub(crate) enum Effect {
         notification_id: u32,
         window_id: Option<u64>,
     },
+    MediaControlsChanged {
+        connection_id: u64,
+        controls: Vec<anyremote_session::WindowMediaControls>,
+    },
     Control(ControlRequest),
     Input(InputRequest),
     Connect(u64),
@@ -152,6 +156,16 @@ struct TextObservation {
     cleanup: Option<CleanupResult>,
 }
 
+/// Retained session-scoped drag input lease on the client when the drag's
+/// origin attachment closed (`SourceClosed`) mid-drag while the host kept the
+/// accepted press alive on a same-thread sibling window until physical UP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedGestureLease {
+    pub attachment: u64,
+    pub press: RequestId,
+    pub epoch: u64,
+}
+
 pub(crate) struct ClientCore {
     pub connection: Connection,
     pub session: Option<u64>,
@@ -181,9 +195,13 @@ pub(crate) struct ClientCore {
     cursor_watching: bool,
     pub notifications_supported: bool,
     notifications_watching: bool,
+    pub media_controls_supported: bool,
+    media_controls_watching: bool,
+    pub media_controls: Vec<anyremote_session::WindowMediaControls>,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
+    gesture_lease: Option<RetainedGestureLease>,
     pub retained: std::collections::BTreeMap<u64, Attachment>,
     pub switching: AttachmentSwitch,
     remembered: Option<SelectionTarget>,
@@ -264,9 +282,13 @@ impl ClientCore {
             cursor_watching: false,
             notifications_supported: false,
             notifications_watching: false,
+            media_controls_supported: false,
+            media_controls_watching: false,
+            media_controls: Vec::new(),
             desktop_text: false,
             microphone: false,
             attachment: None,
+            gesture_lease: None,
             retained: Default::default(),
             switching: AttachmentSwitch::default(),
             remembered: remembered.map(SelectionTarget::Window),
@@ -291,6 +313,17 @@ impl ClientCore {
             effects: Vec::new(),
         }
     }
+    pub fn retained_gesture(&self) -> Option<RetainedGestureLease> {
+        self.gesture_lease
+    }
+
+    pub fn active_input_attachment(&self) -> Option<u64> {
+        self.attachment
+            .as_ref()
+            .map(|a| a.id)
+            .or_else(|| self.gesture_lease.map(|g| g.attachment))
+    }
+
     pub fn connected(&self) -> bool {
         self.connection == Connection::Connected
     }
@@ -325,6 +358,14 @@ impl ClientCore {
         {
             self.notifications_watching = true;
             self.control(0, Command::SetNotificationWatch { enabled: true }, now)?;
+        }
+        if self.media_controls_supported
+            && self.remote_allowed()
+            && !self.media_controls_watching
+            && self.ensure_request_slot().is_ok()
+        {
+            self.media_controls_watching = true;
+            self.control(0, Command::SetMediaControlsWatch { enabled: true }, now)?;
         }
         Ok(())
     }
@@ -368,6 +409,16 @@ impl ClientCore {
         }
         self.retained.clear();
         self.tray_icons = None;
+        self.media_controls_watching = false;
+        if !self.media_controls.is_empty() {
+            self.media_controls.clear();
+            if let Some(connection_id) = self.connection_id {
+                self.effects.push(Effect::MediaControlsChanged {
+                    connection_id,
+                    controls: Vec::new(),
+                });
+            }
+        }
         self.effects.push(Effect::WindowsChanged);
         self.retire_asset_reads(true);
         self.invalidate()?;
@@ -563,8 +614,22 @@ impl ClientCore {
                 | Command::SetTrayIconWatch { .. }
                 | Command::ActivateTrayIcon { .. }
                 | Command::SetCursorWatch { .. }
+                | Command::SetNotificationWatch { .. }
+                | Command::ActivateNotification { .. }
+                | Command::DismissNotification { .. }
+                | Command::SetMediaControlsWatch { .. }
+                | Command::InvokeMediaControl { .. }
         ) {
             self.require_remote()?;
+        }
+        if matches!(
+            command,
+            Command::SetMediaControlsWatch { .. } | Command::InvokeMediaControl { .. }
+        ) {
+            ensure!(
+                self.media_controls_supported,
+                "remote does not support media controls"
+            );
         }
         if matches!(
             command,
@@ -889,7 +954,9 @@ impl ClientCore {
             );
             self.require_remote()?;
         }
-        let attachment = self.attached()?;
+        let attachment = self
+            .active_input_attachment()
+            .context("no attachment is selected")?;
         let wire = self.next_id(ids, Some(self.input.epoch()), now)?;
         let pending = self
             .pending
@@ -1001,10 +1068,12 @@ impl ClientCore {
         self.release_with_id(id, now)
     }
     fn release_with_id(&mut self, id: u64, now: Instant) -> Result<()> {
+        let had_attachment = self.active_input_attachment().is_some();
         self.invalidate()?;
-        if self.attachment.is_some() && !self.switching.busy() && self.connected() {
+        if had_attachment && !self.switching.busy() && self.connected() {
             self.send_input(vec![id], InputCommand::Release, now)?;
         }
+        self.gesture_lease = None;
         Ok(())
     }
     pub fn reset_input(&mut self, id: u64, now: Instant) -> Result<()> {
@@ -1117,7 +1186,7 @@ impl ClientCore {
     }
     pub fn flush_keys(&mut self, now: Instant) -> Result<()> {
         if self.remote_allowed()
-            && self.attachment.is_some()
+            && self.active_input_attachment().is_some()
             && !self.switching.busy()
             && let Some((ids, command)) = self.input.prepare()?
         {
@@ -1362,6 +1431,7 @@ impl ClientCore {
         }
     }
     fn clear_attachment(&mut self, queue: bool) -> Result<()> {
+        self.gesture_lease = None;
         self.invalidate()?;
         self.attachment = None;
         self.observed_mapping = 0;
@@ -1466,6 +1536,16 @@ impl ClientCore {
         self.desktop_ready_revision = None;
         self.retained.clear();
         self.tray_icons = None;
+        self.media_controls_watching = false;
+        if !self.media_controls.is_empty() {
+            self.media_controls.clear();
+            if let Some(connection_id) = self.connection_id {
+                self.effects.push(Effect::MediaControlsChanged {
+                    connection_id,
+                    controls: Vec::new(),
+                });
+            }
+        }
         self.effects.push(Effect::WindowsChanged);
         self.connection_id = None;
         self.launcher_icons = false;
@@ -1493,6 +1573,9 @@ impl ClientCore {
         self.cursor_watching = false;
         self.notifications_supported = false;
         self.notifications_watching = false;
+        self.media_controls_supported = false;
+        self.media_controls_watching = false;
+        self.media_controls.clear();
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1738,47 +1821,11 @@ impl ClientCore {
             self.error(pending.ids[0], "launch_mismatch", error);
             return Ok(());
         }
-        if let ServerEvent::NotificationPosted { notification } = &event
-            && self.remote_allowed()
-            && let Some(connection_id) = self.connection_id
-        {
-            self.effects.push(Effect::NotificationPosted {
-                connection_id,
-                notification: notification.clone(),
-            });
-        }
-        if let ServerEvent::NotificationRemoved { notification_id } = &event
-            && self.remote_allowed()
-            && let Some(connection_id) = self.connection_id
-        {
-            self.effects.push(Effect::NotificationRemoved {
-                connection_id,
-                notification_id: *notification_id,
-            });
-        }
         if let Some(p) = &pending
             && p.search
         {
             self.finish_search(p.ids[0], event);
             return Ok(());
-        }
-        if let ServerEvent::NotificationPosted { notification } = &event
-            && self.remote_allowed()
-            && let Some(connection_id) = self.connection_id
-        {
-            self.effects.push(Effect::NotificationPosted {
-                connection_id,
-                notification: notification.clone(),
-            });
-        }
-        if let ServerEvent::NotificationRemoved { notification_id } = &event
-            && self.remote_allowed()
-            && let Some(connection_id) = self.connection_id
-        {
-            self.effects.push(Effect::NotificationRemoved {
-                connection_id,
-                notification_id: *notification_id,
-            });
         }
         if let Some(p) = &pending
             && let Some(view) = p.view
@@ -1848,10 +1895,14 @@ impl ClientCore {
             return Ok(());
         }
         let current = |attachment| self.attachment.as_ref().is_some_and(|a| a.id == attachment);
+        let retained_gesture_match =
+            |attachment| self.gesture_lease.is_some_and(|g| g.attachment == attachment);
         let relevant_input = match &event {
             ServerEvent::InputResult { attachment, .. }
             | ServerEvent::InputState { attachment, .. } => {
-                current(*attachment) && !self.switching.busy() && self.remote_allowed()
+                (current(*attachment) || retained_gesture_match(*attachment))
+                    && !self.switching.busy()
+                    && self.remote_allowed()
             }
             _ => false,
         };
@@ -1874,6 +1925,7 @@ impl ClientCore {
                 hover_pointer,
                 cursor_shape,
                 notifications,
+                media_controls,
                 desktop_text,
                 microphone,
                 ..
@@ -1896,6 +1948,9 @@ impl ClientCore {
                 self.cursor_shape = *cursor_shape;
                 self.notifications_supported = *notifications;
                 self.notifications_watching = false;
+                self.media_controls_supported = *media_controls;
+                self.media_controls_watching = false;
+                self.media_controls.clear();
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
@@ -2027,6 +2082,7 @@ impl ClientCore {
                     self.remember_view(attachment)?;
                     self.cancel_selection("view_only", "APP view opened without input selection");
                 } else {
+                    self.gesture_lease = None;
                     self.remember_view(attachment)?;
                     self.invalidate()?;
                     self.text_observation = None;
@@ -2052,6 +2108,29 @@ impl ClientCore {
             ServerEvent::TrayIcons { icons, .. } | ServerEvent::TrayIconsChanged { icons } => {
                 self.tray_icons = Some(icons.clone());
                 self.effects.push(Effect::WindowsChanged);
+            }
+            ServerEvent::MediaControlsWatchSet {
+                enabled, controls, ..
+            } => {
+                self.media_controls_watching = *enabled;
+                self.media_controls.clone_from(controls);
+                if let Some(connection_id) = self.connection_id {
+                    self.effects.push(Effect::MediaControlsChanged {
+                        connection_id,
+                        controls: controls.clone(),
+                    });
+                }
+            }
+            ServerEvent::MediaControlsChanged { controls } => {
+                self.media_controls.clone_from(controls);
+                if self.remote_allowed()
+                    && let Some(connection_id) = self.connection_id
+                {
+                    self.effects.push(Effect::MediaControlsChanged {
+                        connection_id,
+                        controls: controls.clone(),
+                    });
+                }
             }
             ServerEvent::Windows { windows, .. } => {
                 self.windows.clone_from(windows);
@@ -2187,18 +2266,49 @@ impl ClientCore {
             },
             ServerEvent::Lease { lease } => {
                 self.lease = lease.clone();
+                if matches!(self.lease, LeaseState::Available)
+                    && let Some(gesture) = self.gesture_lease
+                    && !self.pending.values().any(|p| p.epoch == Some(gesture.epoch))
+                {
+                    self.gesture_lease = None;
+                    self.invalidate()?;
+                }
                 self.resume_switch_after_cleanup(now)?;
             }
-            ServerEvent::AttachmentRetired { attachment, .. } => {
+            ServerEvent::AttachmentRetired {
+                attachment,
+                retained_press,
+                ..
+            } => {
                 let selected = current(*attachment);
                 self.forget_view(*attachment);
                 if selected {
-                    self.remembered = None;
-                    self.cancel_selection(
-                        "attachment_retired",
-                        "current attachment was retired by the host",
-                    );
-                    self.clear_attachment(true)?;
+                    if let Some(press) = *retained_press
+                        && self.input.synchronized()
+                        && self.input.owns_button(anyremote_input::Button::Left)
+                    {
+                        self.remembered = None;
+                        self.cancel_selection(
+                            "attachment_retired",
+                            "current attachment was retired by the host",
+                        );
+                        self.attachment = None;
+                        self.observed_mapping = 0;
+                        self.presented_desktop = None;
+                        self.gesture_lease = Some(RetainedGestureLease {
+                            attachment: *attachment,
+                            press,
+                            epoch: self.input.epoch(),
+                        });
+                        self.effects.push(Effect::ClearVideo { queue: true });
+                    } else {
+                        self.remembered = None;
+                        self.cancel_selection(
+                            "attachment_retired",
+                            "current attachment was retired by the host",
+                        );
+                        self.clear_attachment(true)?;
+                    }
                 }
             }
             ServerEvent::Activation {
@@ -2267,8 +2377,14 @@ impl ClientCore {
                             None
                         };
                         let failed_retry = self.input.focus_retry();
+                        let was_retained_gesture = self.gesture_lease.is_some();
                         self.invalidate()?;
-                        if let Some(focus) = recovery {
+                        if was_retained_gesture {
+                            if cleanup.is_none() && pending.input_kind != PendingInput::Release {
+                                let _ = self.send_input(vec![0], InputCommand::Release, now);
+                            }
+                            self.gesture_lease = None;
+                        } else if let Some(focus) = recovery {
                             self.resume_after_cleanup = Some(ResumeAfterCleanup {
                                 epoch: state.as_ref().map_or(0, |s| s.keyboard.epoch),
                                 mapping: Some(self.observed_mapping),
@@ -2288,6 +2404,13 @@ impl ClientCore {
                                 "focus reset retry rejected; explicit focus is required",
                             );
                         }
+                    } else if self.gesture_lease.is_some()
+                        && state
+                            .as_ref()
+                            .is_some_and(|s| !s.buttons.contains(&anyremote_session::Button::Left))
+                    {
+                        self.gesture_lease = None;
+                        self.invalidate()?;
                     } else {
                         self.flush_keys(now)?;
                     }

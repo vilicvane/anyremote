@@ -173,6 +173,7 @@ impl Configured {
                     no_activate: false,
                     click_through: false,
                     transient_popup: false,
+                    floating_overlay: false,
                     z_order: index as u32,
                 })
             })

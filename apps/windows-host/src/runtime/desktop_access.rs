@@ -68,6 +68,7 @@ impl Runtime {
         self.cancel_broker_attach_for_desktop(&error);
         self.cancel_all_window_attaches(error.clone());
         self.retire_parallel(None, RetirementReason::Failure(error.clone()));
+        let _ = self.release_retained_drag();
         self.retire_unsolicited(RetirementReason::Failure(error));
         if let Some(owner) = self.text.owner().cloned() {
             self.text.revoke(owner.id);

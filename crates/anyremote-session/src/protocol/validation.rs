@@ -274,6 +274,9 @@ impl ControlRequest {
                 }
             }
             Command::ActivateTrayIcon { ref icon_id, .. } => tray_icon_id(icon_id)?,
+            Command::InvokeMediaControl { window_id, .. } => {
+                anyhow::ensure!(window_id != 0, "media control window ID must be nonzero");
+            }
             _ => (),
         }
         Ok(())
@@ -1024,6 +1027,25 @@ impl ServerEvent {
                 }
             }
             Self::TrayIconActivated { icon_id, .. } => tray_icon_id(icon_id)?,
+            Self::MediaControlsWatchSet { controls, .. }
+            | Self::MediaControlsChanged { controls } => {
+                anyhow::ensure!(controls.len() <= 64, "media controls count exceeds limit");
+                for (index, item) in controls.iter().enumerate() {
+                    anyhow::ensure!(
+                        item.window_id != 0,
+                        "media controls window ID must be nonzero"
+                    );
+                    anyhow::ensure!(
+                        !controls[..index]
+                            .iter()
+                            .any(|other| other.window_id == item.window_id),
+                        "duplicate media controls window identity"
+                    );
+                }
+            }
+            Self::MediaControlInvoked { window_id, .. } => {
+                anyhow::ensure!(*window_id != 0, "media control window ID must be nonzero");
+            }
             Self::CursorChanged { shape, .. } => validate_cursor_shape(shape)?,
             _ => (),
         }

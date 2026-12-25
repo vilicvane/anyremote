@@ -449,3 +449,117 @@ fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popu
         assert!(!catalog.members.contains_key(&non_app_id));
     });
 }
+
+#[test]
+fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windows() {
+    run(|| {
+        // Monoid-style bottom-right approval card: topmost + WS_EX_NOACTIVATE, non-transparent.
+        // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
+        let ssh_card = Fixture(unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_APPWINDOW,
+                w!("STATIC"),
+                w!("SSH Approval"),
+                WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                100,
+                100,
+                360,
+                141,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        // 1Password-style Quick Access / unlock popup: unowned WS_POPUP + WS_EX_TOOLWINDOW.
+        // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
+        let password_popup = Fixture(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Quick Access"),
+                WS_POPUP | WS_VISIBLE,
+                200,
+                200,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        // Click-through helper shim (Tao Thread Event Target style) must be excluded.
+        // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
+        let click_through = Fixture(unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                w!("STATIC"),
+                w!("Helper"),
+                WS_POPUP | WS_VISIBLE,
+                10,
+                10,
+                360,
+                141,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        // Tiny non-transparent helper must also be excluded.
+        // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
+        let tiny_helper = Fixture(unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Tiny"),
+                WS_POPUP | WS_VISIBLE,
+                10,
+                10,
+                24,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        // Non-topmost WS_EX_NOACTIVATE passive window must be excluded.
+        let passive = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_NOACTIVATE, None);
+
+        let tracker = WindowTracker::new().unwrap();
+        let (snapshot, _) = observed(&tracker);
+        let grant = eligible(&tracker, &snapshot, |_| false).unwrap();
+
+        let ssh_id = selected(&snapshot, ssh_card.0).target.id().value();
+        let pwd_id = selected(&snapshot, password_popup.0).target.id().value();
+        let ct_id = selected(&snapshot, click_through.0).target.id().value();
+        let tiny_id = selected(&snapshot, tiny_helper.0).target.id().value();
+        let passive_id = selected(&snapshot, passive.0).target.id().value();
+
+        assert!(grant.roots.contains(&ssh_id));
+        assert!(grant.overlays.contains(&ssh_id));
+        assert!(grant.roots.contains(&pwd_id));
+        assert!(grant.overlays.contains(&pwd_id));
+        for excluded in [ct_id, tiny_id, passive_id] {
+            assert!(!grant.roots.contains(&excluded));
+            assert!(!grant.overlays.contains(&excluded));
+        }
+
+        // Once a visible ordinary root exists on the exact same thread, a same-thread
+        // WS_EX_TOOLWINDOW popup reverts to owned-popup membership instead of standalone overlay.
+        let normal = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        let (with_normal, _) = observed(&tracker);
+        let grant_with_normal = eligible(&tracker, &with_normal, |_| false).unwrap();
+        let normal_id = selected(&with_normal, normal.0).target.id().value();
+        assert!(grant_with_normal.roots.contains(&normal_id));
+        assert!(!grant_with_normal.overlays.contains(&pwd_id));
+        assert!(grant_with_normal.owned.contains(&pwd_id));
+        assert!(!grant_with_normal.overlays.contains(&ssh_id));
+    });
+}

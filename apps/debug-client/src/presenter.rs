@@ -54,6 +54,8 @@ struct Presenter {
     device: Arc<Device>,
     swap: IDXGISwapChain1,
     composition: Option<CompositionTarget>,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    allow_tearing: bool,
     size: [u32; 2],
 }
 
@@ -79,36 +81,71 @@ impl Presenter {
     fn new_hwnd(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
         let dxgi: IDXGIDevice = device.raw().cast()?;
         // SAFETY: the device and live viewer HWND outlive this swapchain.
-        let swap = unsafe {
+        let (swap, flags, allow_tearing) = unsafe {
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let swap = factory.CreateSwapChainForHwnd(
-                device.raw(),
-                hwnd,
-                &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: size[0],
-                    Height: size[1],
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
+            let mut tearing = 0u32;
+            let allow_tearing = factory
+                .cast::<IDXGIFactory5>()
+                .ok()
+                .is_some_and(|f5| {
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        (&raw mut tearing).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                        && tearing != 0
+                });
+            let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            if allow_tearing {
+                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            }
+            let make_swap = |swap_flags: DXGI_SWAP_CHAIN_FLAG| {
+                factory.CreateSwapChainForHwnd(
+                    device.raw(),
+                    hwnd,
+                    &DXGI_SWAP_CHAIN_DESC1 {
+                        Width: size[0],
+                        Height: size[1],
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 2,
+                        Scaling: DXGI_SCALING_STRETCH,
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                        Flags: swap_flags.0 as u32,
+                        ..Default::default()
                     },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                    ..Default::default()
-                },
-                None,
-                None,
-            )?;
+                    None,
+                    None,
+                )
+            };
+            let (swap, used_flags, used_tearing) = match make_swap(flags) {
+                Ok(swap) => (swap, flags, allow_tearing),
+                Err(_) => (
+                    make_swap(DXGI_SWAP_CHAIN_FLAG(0))?,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                    false,
+                ),
+            };
+            if used_flags.contains(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+                && let Ok(swap2) = swap.cast::<IDXGISwapChain2>()
+            {
+                let _ = swap2.SetMaximumFrameLatency(1);
+            }
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            swap
+            (swap, used_flags, used_tearing)
         };
         Ok(Self {
             device,
             swap,
             composition: None,
+            flags,
+            allow_tearing,
             size,
         })
     }
@@ -160,6 +197,8 @@ impl Presenter {
             device,
             swap,
             composition: Some(composition),
+            flags: DXGI_SWAP_CHAIN_FLAG(0),
+            allow_tearing: false,
             size,
         })
     }
@@ -178,7 +217,7 @@ impl Presenter {
                     crop.size[0],
                     crop.size[1],
                     DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    self.flags,
                 )?;
                 self.size = crop.size;
             }
@@ -207,7 +246,15 @@ impl Presenter {
                     Some(&region),
                 )
             });
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            let present_flags = if self.allow_tearing && self.composition.is_none() {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            if self.swap.Present(0, present_flags).is_err() && self.allow_tearing {
+                self.allow_tearing = false;
+                self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            }
             if resized && let Some(comp) = &self.composition {
                 comp.device.Commit()?;
             }
@@ -223,7 +270,12 @@ mod tests {
 
     #[test]
     fn direct_composition_presenter_handles_premultiplied_alpha_and_resize() {
-        let (viewer, configured) = Viewer::for_mapping_with_popup(None, Some(99), true).unwrap();
+        let (viewer, configured) = Viewer::for_mapping_with_overlay(
+            None,
+            Some(99),
+            crate::viewer::OverlayKind::TransientPopup,
+        )
+        .unwrap();
         assert!(!configured);
         assert!(viewer.is_transient_popup());
 

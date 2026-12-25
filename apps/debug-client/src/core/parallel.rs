@@ -427,6 +427,7 @@ mod tests {
                 attachment: 10,
                 reason: anyremote_session::RetirementReason::SourceClosed,
                 cleanup: CleanupResult::Complete,
+                retained_press: None,
             },
         );
         let query = RequestId::new(99).unwrap();

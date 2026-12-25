@@ -139,6 +139,21 @@ impl SessionState {
         );
         Ok(())
     }
+    /// Verifies that `connection` still owns the active control lease for
+    /// `attachment`, including after `attachment`'s source window closed mid-drag
+    /// and was detached via `detach_retaining_gesture`.
+    pub fn require_gesture_control(&self, connection: u64, attachment: u64) -> Result<()> {
+        ensure!(
+            self.connections.contains_key(&connection),
+            "connection is retired"
+        );
+        ensure!(
+            self.lease == (LeaseState::Held { attachment })
+                && self.lease_connection == Some(connection),
+            "connection does not own retained gesture control"
+        );
+        Ok(())
+    }
     pub fn begin_release(&mut self, attachment: u64) -> Result<()> {
         match self.lease {
             LeaseState::Held {
@@ -176,6 +191,21 @@ impl SessionState {
         );
         self.lease = LeaseState::Available;
         self.lease_connection = None;
+        Ok(())
+    }
+    /// Retires the view immediately while retaining the active control lease
+    /// for an in-flight cross-window drag gesture carried by a same-thread sibling.
+    pub fn detach_retaining_gesture(&mut self, connection: u64, attachment: u64) -> Result<()> {
+        self.attachment(connection, attachment)?;
+        ensure!(
+            self.lease == (LeaseState::Held { attachment })
+                && self.lease_connection == Some(connection),
+            "attachment does not own active gesture lease"
+        );
+        self.attachments.remove(&attachment);
+        if self.selected_attachment == Some(attachment) {
+            self.selected_attachment = None;
+        }
         Ok(())
     }
     /// Retires the view immediately; returns whether native cleanup is required.

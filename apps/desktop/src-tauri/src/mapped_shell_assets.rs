@@ -1,11 +1,16 @@
-//! Each native HWND owns its HICON and Explorer progress on the viewer STA.
+//! Each native HWND owns its HICON, Explorer progress, and lazy SMTC
+//! thumbnail toolbar on the viewer STA.
 //! Remote updates carry a connection-qualified window identity.
-use super::windows::Icon;
-use anyremote_session::{TaskbarProgress, TaskbarState, WindowAsset, WindowAssetKind};
+use super::{taskbar, windows::Icon};
+use anyremote_session::{
+    MediaControlAction, TaskbarProgress, TaskbarState, WindowAsset, WindowAssetKind,
+    WindowMediaControls,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
 };
 use windows::{
     Win32::{
@@ -15,11 +20,13 @@ use windows::{
             Shell::{
                 DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass,
                 TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG,
-                TaskbarList,
+                THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THBF_HIDDEN,
+                THBN_CLICKED, THUMBBUTTON, TaskbarList,
             },
             WindowsAndMessaging::{
                 FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOTOWNER, GetAncestor,
-                GetForegroundWindow, IsWindowVisible, RegisterWindowMessageW, WM_NCDESTROY,
+                GetForegroundWindow, IsWindowVisible, RegisterWindowMessageW, WM_COMMAND,
+                WM_NCDESTROY,
             },
         },
     },
@@ -27,6 +34,12 @@ use windows::{
 };
 
 const SUBCLASS: usize = 0x4156;
+const BTN_PREVIOUS: u32 = 0xa201;
+const BTN_PLAY_PAUSE: u32 = 0xa202;
+const BTN_NEXT: u32 = 0xa203;
+
+pub(super) type MediaInvoker = Arc<dyn Fn(MediaControlAction) + Send + Sync>;
+
 thread_local! {
     static MAPPED: RefCell<BTreeMap<isize,Rc<Mapped>>> = const { RefCell::new(BTreeMap::new()) };
 }
@@ -39,6 +52,10 @@ struct Mapped {
     icon: RefCell<Option<Rc<Icon>>>,
     taskbar: RefCell<Option<ITaskbarList3>>,
     progress: Cell<Option<TaskbarProgress>>,
+    media_controls: Cell<Option<WindowMediaControls>>,
+    thumbbar_added: Cell<bool>,
+    media_icons: RefCell<Option<[taskbar::Icon; 4]>>,
+    media_invoker: RefCell<Option<MediaInvoker>>,
 }
 
 fn progress_value(progress: Option<TaskbarProgress>) -> (TBPFLAG, Option<(u64, u64)>) {
@@ -60,12 +77,100 @@ fn progress_value(progress: Option<TaskbarProgress>) -> (TBPFLAG, Option<(u64, u
     }
 }
 
+fn thumbbar_action(wparam: WPARAM) -> Option<MediaControlAction> {
+    if ((wparam.0 >> 16) & 0xffff) as u32 != THBN_CLICKED {
+        return None;
+    }
+    match (wparam.0 & 0xffff) as u32 {
+        BTN_PREVIOUS => Some(MediaControlAction::Previous),
+        BTN_PLAY_PAUSE => Some(MediaControlAction::PlayPause),
+        BTN_NEXT => Some(MediaControlAction::Next),
+        _ => None,
+    }
+}
+
+fn button_flags(controls: Option<WindowMediaControls>) -> [windows::Win32::UI::Shell::THUMBBUTTONFLAGS; 3] {
+    let Some(c) = controls else {
+        return [THBF_HIDDEN, THBF_HIDDEN, THBF_HIDDEN];
+    };
+    let flag = |enabled| if enabled { THBF_ENABLED } else { THBF_DISABLED };
+    [
+        flag(c.can_previous),
+        flag(c.can_play_pause),
+        flag(c.can_next),
+    ]
+}
+
 impl Mapped {
     fn set_icon(&self, icon: Option<Rc<Icon>>) {
         let new_icon = icon.as_ref().unwrap_or(&self.fallback).clone();
         // Both prior handles stay owned until both WM_SETICON calls return.
         new_icon.set_on(self.hwnd);
         self.icon.replace(icon);
+    }
+
+    fn build_thumb_buttons(&self, controls: Option<WindowMediaControls>) -> Result<[THUMBBUTTON; 3]> {
+        if self.media_icons.borrow().is_none() {
+            let icons = [
+                taskbar::make_icon(0)?,
+                taskbar::make_icon(1)?,
+                taskbar::make_icon(2)?,
+                taskbar::make_icon(3)?,
+            ];
+            self.media_icons.replace(Some(icons));
+        }
+        let guard = self.media_icons.borrow();
+        let icons = guard.as_ref().expect("media icons initialized");
+        let playing = controls.is_some_and(|c| c.playing);
+        let flags = button_flags(controls);
+        let specs = [
+            (BTN_PREVIOUS, "上一曲", 0usize, flags[0]),
+            (
+                BTN_PLAY_PAUSE,
+                if playing { "暂停" } else { "播放" },
+                if playing { 2 } else { 1 },
+                flags[1],
+            ),
+            (BTN_NEXT, "下一曲", 3usize, flags[2]),
+        ];
+        Ok(specs.map(|(id, tooltip, icon_idx, dw_flags)| {
+            let mut button = THUMBBUTTON {
+                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
+                iId: id,
+                hIcon: icons[icon_idx].raw(),
+                dwFlags: dw_flags,
+                ..Default::default()
+            };
+            for (slot, code) in button.szTip.iter_mut().zip(tooltip.encode_utf16()) {
+                *slot = code;
+            }
+            button
+        }))
+    }
+
+    fn update_media_controls(&self) -> Result<()> {
+        let Some(taskbar) = self.taskbar.borrow().clone() else {
+            return Ok(());
+        };
+        let controls = self.media_controls.get();
+        if !self.thumbbar_added.get() {
+            // Lazy install: never reserve a thumbnail toolbar slot on non-media
+            // windows until SMTC actually publishes active controls for it.
+            if controls.is_none() {
+                return Ok(());
+            }
+            let buttons = self.build_thumb_buttons(controls)?;
+            // SAFETY: invoked on the owning STA after TaskbarButtonCreated;
+            // ThumbBarAddButtons is called at most once per taskbar button epoch.
+            unsafe {
+                taskbar.ThumbBarAddButtons(self.hwnd, &buttons)?;
+            }
+            self.thumbbar_added.set(true);
+            return Ok(());
+        }
+        let buttons = self.build_thumb_buttons(controls)?;
+        // SAFETY: toolbar was already added on this HWND with stable button IDs.
+        unsafe { taskbar.ThumbBarUpdateButtons(self.hwnd, &buttons) }
     }
 
     fn update_progress(&self) -> Result<()> {
@@ -85,6 +190,7 @@ impl Mapped {
 
     fn button_created(&self) -> Result<()> {
         self.taskbar.take();
+        self.thumbbar_added.set(false);
         // SAFETY: this is the owning STA responding to TaskbarButtonCreated.
         let taskbar: ITaskbarList3 = unsafe {
             let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
@@ -92,14 +198,16 @@ impl Mapped {
             list
         };
         self.taskbar.replace(Some(taskbar));
-        self.update_progress()
+        self.update_progress()?;
+        self.update_media_controls()
     }
 }
 
-pub(super) fn bind(hwnd: HWND, key: Option<&str>) -> Result<()> {
+pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>) -> Result<()> {
     let existing = MAPPED.with_borrow(|windows| windows.get(&(hwnd.0 as isize)).cloned());
     let mapped = if let Some(mapped) = existing {
         if mapped.key.borrow().as_deref() == key {
+            mapped.media_invoker.replace(invoker);
             return Ok(());
         }
         mapped
@@ -119,6 +227,10 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>) -> Result<()> {
             )?),
             taskbar: Default::default(),
             progress: Cell::new(None),
+            media_controls: Cell::new(None),
+            thumbbar_added: Cell::new(false),
+            media_icons: Default::default(),
+            media_invoker: Default::default(),
         });
         // SAFETY: the subclass uses thread-local ownership and no raw Rust pointer.
         if !unsafe { SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) }.as_bool() {
@@ -131,9 +243,12 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>) -> Result<()> {
         mapped
     };
     mapped.key.replace(key.map(str::to_owned));
+    mapped.media_invoker.replace(invoker);
     mapped.set_icon(None);
     mapped.progress.set(None);
-    mapped.update_progress()
+    mapped.media_controls.set(None);
+    mapped.update_progress()?;
+    mapped.update_media_controls()
 }
 
 fn bound(key: &str) -> Option<Rc<Mapped>> {
@@ -167,6 +282,19 @@ pub(super) fn attention(key: &str) {
             });
         }
     }
+}
+
+pub(super) fn apply_media_controls(
+    key: &str,
+    controls: Option<WindowMediaControls>,
+) -> Result<()> {
+    let Some(mapped) = bound(key) else {
+        return Ok(());
+    };
+    if mapped.media_controls.replace(controls) == controls {
+        return Ok(());
+    }
+    mapped.update_media_controls()
 }
 
 pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
@@ -212,6 +340,11 @@ unsafe extern "system" fn proc(
             && let Err(error) = mapped.button_created()
         {
             diagnostic!("Cannot restore mapped taskbar progress: {error}");
+        } else if msg == WM_COMMAND
+            && let Some(action) = thumbbar_action(wp)
+            && let Some(invoker) = mapped.media_invoker.borrow().clone()
+        {
+            invoker(action);
         } else if msg == WM_NCDESTROY {
             // SAFETY: remove this subclass before the HWND can be reused.
             unsafe {
@@ -285,9 +418,9 @@ mod tests {
             // SAFETY: synchronous read of the test's own HWND on this thread.
             unsafe { SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None) }
         };
-        bind(hwnd, Some("w-1-5-2")).unwrap();
+        bind(hwnd, Some("w-1-5-2"), None).unwrap();
         let fallback = icon();
-        bind(second, Some("w-1-5-3")).unwrap();
+        bind(second, Some("w-1-5-3"), None).unwrap();
         // SAFETY: this other hidden HWND belongs to the same test thread.
         let second_icon =
             || unsafe { SendMessageW(second, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None) };
@@ -312,7 +445,7 @@ mod tests {
             assert_eq!(m[&(second.0 as isize)].progress.get(), Some(progress));
             assert_eq!(m[&(hwnd.0 as isize)].progress.get(), None);
         });
-        bind(hwnd, Some("w-1-6-2")).unwrap();
+        bind(hwnd, Some("w-1-6-2"), None).unwrap();
         assert_eq!(icon(), fallback);
         apply("w-1-5-2", &asset).unwrap();
         assert_eq!(icon(), fallback);
@@ -320,7 +453,7 @@ mod tests {
         assert_ne!(icon(), fallback);
         apply("w-1-6-2", &WindowAsset::Unavailable(WindowAssetKind::Icon)).unwrap();
         assert_eq!(icon(), fallback);
-        bind(hwnd, None).unwrap();
+        bind(hwnd, None, None).unwrap();
         apply("w-1-6-2", &asset).unwrap();
         assert_eq!(icon(), fallback);
         // SAFETY: this hidden HWND is still live and belongs to this thread.
@@ -331,5 +464,35 @@ mod tests {
         // SAFETY: this test owns the remaining hidden HWND.
         unsafe { DestroyWindow(second) }.unwrap();
         assert!(MAPPED.with_borrow(|m| m.is_empty()));
+    }
+
+    #[test]
+    fn thumbbar_flags_and_command_decoding_match_smtc_state() {
+        assert_eq!(button_flags(None), [THBF_HIDDEN, THBF_HIDDEN, THBF_HIDDEN]);
+        assert_eq!(
+            button_flags(Some(WindowMediaControls {
+                window_id: 7,
+                playing: true,
+                can_previous: false,
+                can_play_pause: true,
+                can_next: true,
+            })),
+            [THBF_DISABLED, THBF_ENABLED, THBF_ENABLED]
+        );
+        let mk = |notify: u32, id: u32| WPARAM(((notify as usize) << 16) | (id as usize));
+        assert_eq!(
+            thumbbar_action(mk(THBN_CLICKED, BTN_PREVIOUS)),
+            Some(MediaControlAction::Previous)
+        );
+        assert_eq!(
+            thumbbar_action(mk(THBN_CLICKED, BTN_PLAY_PAUSE)),
+            Some(MediaControlAction::PlayPause)
+        );
+        assert_eq!(
+            thumbbar_action(mk(THBN_CLICKED, BTN_NEXT)),
+            Some(MediaControlAction::Next)
+        );
+        assert_eq!(thumbbar_action(mk(0, BTN_PLAY_PAUSE)), None);
+        assert_eq!(thumbbar_action(mk(THBN_CLICKED, 0x9999)), None);
     }
 }

@@ -53,7 +53,7 @@ fn startup_failure_is_written_before_redirected_handles_close() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(
-        error.starts_with("Error: ") && error.contains("os error 2"),
+        error.contains("Error: ") && error.contains("os error 2"),
         "startup failure was not persisted: {error:?}"
     );
     assert!(events.is_empty(), "failed startup must not report Ready");

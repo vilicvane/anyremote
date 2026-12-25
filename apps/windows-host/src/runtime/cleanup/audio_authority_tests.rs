@@ -283,7 +283,6 @@ fn microphone_scope_uses_live_selection_and_lifetime_without_cached_foreground()
             input: InputController::new(target.clone()).unwrap(),
             drag_visual_press: None,
             pending_thread_drag: None,
-            deferred_close_retirement: None,
             input_epoch_floor: 0,
             target: target.clone(),
             previous,

@@ -1,7 +1,7 @@
 use anyremote_session::{
-    ActivationOutcome, Button, CleanupResult, ControlRequest, ErrorCode, Failure, Geometry,
-    InputOutcome, InputSnapshot, KeyboardState, RequestId, RetirementReason, ServerEvent,
-    WindowInfo,
+    ActivationOutcome, Button, CleanupResult, Command, ControlRequest, ErrorCode, Failure,
+    Geometry, InputOutcome, InputSnapshot, KeyboardState, MediaControlAction, RequestId,
+    RetirementReason, ServerEvent, WindowInfo, WindowMediaControls,
 };
 
 fn request() -> RequestId {
@@ -229,6 +229,9 @@ fn window(foreground: bool) -> WindowInfo {
         frame: None,
         mode: None,
         transient_popup: false,
+        floating_overlay: false,
+        no_activate: false,
+        fullscreen: false,
     }
 }
 
@@ -493,8 +496,16 @@ fn asynchronous_cleanup_and_retirement_cannot_acknowledge_a_request() -> anyhow:
         attachment: 42,
         reason: RetirementReason::SourceClosed,
         cleanup: cleanup.clone(),
+        retained_press: None,
     };
     assert_eq!(roundtrip(&retired)?.request_id(), None);
+    let retired_retained = ServerEvent::AttachmentRetired {
+        attachment: 42,
+        reason: RetirementReason::SourceClosed,
+        cleanup: CleanupResult::Complete,
+        retained_press: Some(request()),
+    };
+    assert_eq!(roundtrip(&retired_retained)?.request_id(), None);
     assert_eq!(
         roundtrip(&ServerEvent::Detached {
             request_id: request(),
@@ -611,4 +622,82 @@ fn unfocused_hover_validates_mapping_and_point_and_requires_no_epoch() {
         cleanup: None,
     };
     accepted.validate().unwrap();
+}
+
+#[test]
+fn media_controls_protocol_roundtrips_and_validates_identities() -> anyhow::Result<()> {
+    let watch = ControlRequest {
+        id: request(),
+        command: Command::SetMediaControlsWatch { enabled: true },
+    };
+    watch.validate()?;
+    assert_eq!(
+        serde_json::from_slice::<ControlRequest>(&serde_json::to_vec(&watch)?)?,
+        watch
+    );
+
+    let invoke = ControlRequest {
+        id: request(),
+        command: Command::InvokeMediaControl {
+            window_id: 9,
+            action: MediaControlAction::PlayPause,
+        },
+    };
+    invoke.validate()?;
+    assert_eq!(
+        serde_json::from_slice::<ControlRequest>(&serde_json::to_vec(&invoke)?)?,
+        invoke
+    );
+    assert!(
+        ControlRequest {
+            id: request(),
+            command: Command::InvokeMediaControl {
+                window_id: 0,
+                action: MediaControlAction::Next,
+            },
+        }
+        .validate()
+        .is_err()
+    );
+
+    let item = WindowMediaControls {
+        window_id: 9,
+        playing: true,
+        can_previous: true,
+        can_play_pause: true,
+        can_next: true,
+    };
+    let watch_set = ServerEvent::MediaControlsWatchSet {
+        request_id: request(),
+        enabled: true,
+        available: true,
+        controls: vec![item],
+    };
+    assert_eq!(roundtrip(&watch_set)?.request_id(), Some(request()));
+
+    let changed = ServerEvent::MediaControlsChanged {
+        controls: vec![item],
+    };
+    assert_eq!(roundtrip(&changed)?.request_id(), None);
+
+    let duplicate = ServerEvent::MediaControlsChanged {
+        controls: vec![item, item],
+    };
+    assert!(duplicate.validate().is_err());
+
+    let zero_window = ServerEvent::MediaControlsChanged {
+        controls: vec![WindowMediaControls {
+            window_id: 0,
+            ..item
+        }],
+    };
+    assert!(zero_window.validate().is_err());
+
+    let invoked = ServerEvent::MediaControlInvoked {
+        request_id: request(),
+        window_id: 9,
+        action: MediaControlAction::Previous,
+    };
+    assert_eq!(roundtrip(&invoked)?.request_id(), Some(request()));
+    Ok(())
 }

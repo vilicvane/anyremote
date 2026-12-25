@@ -121,7 +121,9 @@ pub(super) fn gui_thread_info(thread: u32) -> windows::core::Result<GUITHREADINF
             }) else {
                 return Err(err);
             };
+            // SAFETY: handle is a valid thread handle opened above and closed immediately below.
             let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+            // SAFETY: closes the thread handle opened by OpenThread above exactly once.
             let _ = unsafe { CloseHandle(handle) };
             if !alive {
                 return Err(err);
@@ -132,6 +134,7 @@ pub(super) fn gui_thread_info(thread: u32) -> windows::core::Result<GUITHREADINF
             };
             // SAFETY: query foreground queue (used by conhost.exe for ConsoleWindowClass).
             let fg_hwnd = unsafe { GetForegroundWindow() };
+            // SAFETY: fg is properly initialized with cbSize for this synchronous query.
             if unsafe { GetGUIThreadInfo(0, &mut fg) }.is_ok()
                 && [
                     fg.hwndActive,
@@ -142,7 +145,10 @@ pub(super) fn gui_thread_info(thread: u32) -> windows::core::Result<GUITHREADINF
                     fg_hwnd,
                 ]
                 .into_iter()
-                .any(|h| !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == thread)
+                .any(|h| {
+                    // SAFETY: read-only thread query on a non-null HWND from GetGUIThreadInfo.
+                    !h.0.is_null() && unsafe { GetWindowThreadProcessId(h, None) } == thread
+                })
             {
                 Ok(fg)
             } else {
@@ -225,6 +231,8 @@ struct Press {
     layout: Option<layout_capture::LandingGrant>,
     original: WindowSnapshot,
     anchor: [i32; 2],
+    coord_ref_delta: [i32; 2],
+    coord_ref_remote: [i32; 2],
     follow_root: bool,
     follow_maximized_caption: bool,
     observe_resize: bool,
@@ -781,6 +789,19 @@ impl Runtime {
             .map(|press| &press.original)
     }
 
+    pub(in crate::runtime) fn active_drag_press_for_window(
+        &self,
+        connection: u64,
+        attachment: u64,
+        window_id: u64,
+    ) -> Option<(RequestId, WindowSnapshot)> {
+        let press = self.hit_tests.drag.active.as_ref()?;
+        (press.identity.connection() == connection
+            && press.identity.attachment() == attachment
+            && press.original.id.value() == window_id)
+            .then(|| (press.identity.down(), press.original.clone()))
+    }
+
     pub(in crate::runtime) fn active_thread_drag(&self) -> bool {
         self.hit_tests
             .drag
@@ -863,10 +884,9 @@ impl Runtime {
                 (native_loop || allow_client_caption)
                     && press.caption_feedback(&current, capture, allow_client_caption)
                     && lbutton_down
-            } else if let Some(handoff_caption) = press.maximized_source_move(view, &current) {
-                handoff_caption && lbutton_down
             } else {
-                return None;
+                let handoff_caption = press.maximized_source_move(view, &current)?;
+                handoff_caption && lbutton_down
             }
         } else {
             let (position, _) = drag.released_tags(
@@ -1136,6 +1156,8 @@ impl Runtime {
             }),
             original,
             anchor,
+            coord_ref_delta: [0, 0],
+            coord_ref_remote: anchor,
             follow_root,
             follow_maximized_caption,
             observe_resize: req.observe_root_resize,
@@ -1233,14 +1255,118 @@ impl Runtime {
         }
     }
 
+    /// Resolves exact host screen coordinates for a stationary mapped window
+    /// currently underneath the client pointer during a cross-window drag,
+    /// skipping any window that is itself translating.
+    fn resolve_stationary_drag_landing(
+        &self,
+        connection: u64,
+        over: anyremote_session::MappedPointerPoint,
+        translating_hwnd: Option<HWND>,
+    ) -> Option<(HWND, ScreenPoint)> {
+        let (target_hwnd, stream) = if let Some(parked) = self
+            .parallel
+            .parked
+            .get(&over.attachment)
+            .filter(|view| view.identity.connection_id == connection)
+        {
+            (parked.target.hwnd(), &parked.stream)
+        } else {
+            let active = self.active.as_ref().filter(|a| {
+                a.identity.id == over.attachment && a.identity.connection_id == connection
+            })?;
+            let view = active.view.window().ok()?;
+            (view.target.hwnd(), &view.stream)
+        };
+        if translating_hwnd == Some(target_hwnd) {
+            return None;
+        }
+        let (snap, local) = stream.pointer(over.mapping_id, over.point).ok()?;
+        let x = snap.client.left.checked_add(local.x)?;
+        let y = snap.client.top.checked_add(local.y)?;
+        Some((target_hwnd, ScreenPoint { x, y }))
+    }
+
+    /// Returns the parked sibling attachment currently carrying an active
+    /// same-thread drag (`ThreadDragOwner::SiblingActive`), if any, so video
+    /// capture and flush can temporarily boost that target window to 60 FPS.
+    pub(in crate::runtime) fn drag_video_carrier_attachment(&self) -> Option<u64> {
+        let press = self.hit_tests.drag.active.as_ref()?;
+        let owner = if let Some(retained) = self.retained_drag.as_ref().filter(|r| {
+            r.connection_id == press.identity.connection()
+                && r.origin_attachment == press.identity.attachment()
+        }) {
+            thread_drag_owner_retry(&retained.input, &press.original, &press.original)
+                .ok()
+                .flatten()
+        } else if let Some(view) = self
+            .active
+            .as_ref()
+            .filter(|a| {
+                a.identity.connection_id == press.identity.connection()
+                    && a.identity.id == press.identity.attachment()
+            })
+            .and_then(|a| a.view.window().ok())
+        {
+            let live = live_snapshot_retry(&view.target).ok();
+            let probe = live.as_ref().unwrap_or(&view.previous);
+            thread_drag_owner_retry(&view.input, &press.original, probe)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let Some(ThreadDragOwner::SiblingActive(hwnd)) = owner else {
+            return None;
+        };
+        self.parallel
+            .parked
+            .iter()
+            .find(|(_, view)| view.target.hwnd() == hwnd)
+            .map(|(&id, _)| id)
+    }
+
+    /// Synchronizes dynamic 60 FPS video boost for whichever parked sibling
+    /// currently holds `ThreadDragOwner::SiblingActive` during a drag, and
+    /// restores parked cadence once the drag moves elsewhere or finishes.
+    pub(in crate::runtime) fn sync_drag_video_focus(&mut self, hint: Option<ThreadDragOwner>) {
+        let carrier = match hint {
+            Some(ThreadDragOwner::SiblingActive(hwnd)) => self
+                .parallel
+                .parked
+                .iter()
+                .find(|(_, view)| view.target.hwnd() == hwnd)
+                .map(|(&id, _)| id),
+            Some(_) => None,
+            None => self.drag_video_carrier_attachment(),
+        };
+        if carrier == self.drag_boosted_attachment {
+            return;
+        }
+        if let Some(old) = self.drag_boosted_attachment.take()
+            && let Some(view) = self.parallel.parked.get_mut(&old)
+        {
+            let _ = view.stream.set_active_mode(false, false);
+        }
+        if let Some(new_id) = carrier
+            && let Some(view) = self.parallel.parked.get_mut(&new_id)
+        {
+            let _ = view.stream.set_active_mode(false, true);
+            view.stream.refresh_frame();
+            self.drag_boosted_attachment = Some(new_id);
+        }
+    }
+
     /// Unified screen-space same-thread window-drag router for both
     /// `layout_control_input` and `anchored_drag_motion`. Handles primary-root
     /// moves (`GUI_INMOVESIZE` and app-driven `SetWindowPos + SetCapture`,
     /// normal or maximized-to-normal) and same-thread sibling drags (tab
-    /// tear-out / cross-window merge) through one path with zero prewrite
-    /// `StateChanged` leaks.
+    /// tear-out / cross-window merge, including `RetainedDrag` after the
+    /// single-tab origin closes) through one path with piecewise-continuous
+    /// cross-window coordinates and zero prewrite `StateChanged` leaks.
     pub(super) fn try_thread_drag_input(
         &mut self,
+        connection: u64,
         req: &InputRequest,
         current: &WindowSnapshot,
     ) -> Result<Option<bool>> {
@@ -1273,65 +1399,77 @@ impl Runtime {
         }
         let now = Instant::now();
         let moving = matches!(req.command, InputCommand::PointerMove { .. });
+        let is_retained = self.retained_drag.as_ref().is_some_and(|r| {
+            r.connection_id == connection && r.origin_attachment == req.attachment
+        });
+        let was_thread_drag = self
+            .hit_tests
+            .drag
+            .active
+            .as_ref()
+            .is_some_and(|p| p.delivery.is_thread_drag());
         let owner = {
-            let view = self
-                .active
-                .as_mut()
-                .context("view ended")?
-                .view
-                .window_mut()?;
-            let owner =
-                deferred::prewrite_read(|| view.input.thread_drag_owner(&original, current))?;
+            let (target, input, pending_slot) = if is_retained {
+                let retained = self.retained_drag.as_mut().expect("retained drag checked");
+                (
+                    &retained.target,
+                    &mut retained.input,
+                    &mut retained.pending_thread_drag,
+                )
+            } else {
+                let view = self
+                    .active
+                    .as_mut()
+                    .context("view ended")?
+                    .view
+                    .window_mut()?;
+                (&view.target, &mut view.input, &mut view.pending_thread_drag)
+            };
+            let owner = deferred::prewrite_read(|| input.thread_drag_owner(&original, current))?;
             match owner {
-                Some(ThreadDragOwner::SourceMove { native_loop: true }) if !handles_native_loop => {
+                Some(ThreadDragOwner::SourceMove { native_loop: true })
+                    if !is_retained && !handles_native_loop =>
+                {
                     return Ok(None);
                 }
-                Some(ThreadDragOwner::SourceMove { native_loop }) => {
-                    view.pending_thread_drag = None;
+                Some(ThreadDragOwner::SourceMove { native_loop }) if !is_retained => {
+                    *pending_slot = None;
                     Some(ThreadDragOwner::SourceMove { native_loop })
                 }
                 Some(ThreadDragOwner::SiblingActive(hwnd)) => {
-                    view.pending_thread_drag = None;
+                    *pending_slot = None;
                     Some(ThreadDragOwner::SiblingActive(hwnd))
                 }
                 Some(ThreadDragOwner::SiblingPending(_)) => {
-                    if view.retain_pending_thread_drag(now) {
+                    if crate::attachment::retain_pending_thread_drag_slot(pending_slot, now) {
                         return Err(deferred::awaiting_observation());
                     }
                     None
                 }
-                Some(ThreadDragOwner::SourcePending) => {
+                Some(ThreadDragOwner::SourcePending) if !is_retained => {
                     if moving {
-                        if view.retain_pending_thread_drag(now) {
+                        if crate::attachment::retain_pending_thread_drag_slot(pending_slot, now) {
                             return Err(deferred::awaiting_observation());
                         }
                         None
                     } else {
-                        view.pending_thread_drag = None;
+                        *pending_slot = None;
                         Some(ThreadDragOwner::SourcePending)
                     }
                 }
-                None => {
+                _ => {
                     // SAFETY: read-only foreground query on the current input desktop.
                     let fg = unsafe { GetForegroundWindow() };
                     if fg.0.is_null()
-                        && view
-                            .pending_thread_drag
-                            .is_some_and(|pending| now < pending.deadline)
+                        && pending_slot.is_some_and(|pending| now < pending.deadline)
                     {
                         return Err(deferred::awaiting_observation());
                     }
-                    let was_thread_drag = self
-                        .hit_tests
-                        .drag
-                        .active
-                        .as_ref()
-                        .is_some_and(|p| p.delivery.is_thread_drag());
                     if was_thread_drag
                         && (fg.0.is_null()
-                            || (fg != view.target.hwnd()
-                                && view.target.owns_thread_window(fg).unwrap_or(false)))
-                        && view.retain_pending_thread_drag(now)
+                            || (fg != target.hwnd()
+                                && target.owns_cleanup_thread_window(fg).unwrap_or(false)))
+                        && crate::attachment::retain_pending_thread_drag_slot(pending_slot, now)
                     {
                         return Err(deferred::awaiting_observation());
                     }
@@ -1343,21 +1481,72 @@ impl Runtime {
             return Ok(None);
         };
 
-        let State {
-            active: active_press,
-            shield,
-            ..
-        } = &mut self.hit_tests.drag;
-        shield.hide();
-        let press = active_press.as_mut().context("thread drag press ended")?;
-
         if moving {
             let InputCommand::PointerMove { point: signed, .. } = req.command else {
                 unreachable!()
             };
-            let requested = ScreenPoint {
-                x: i32::try_from(i64::from(anchor[0]) + i64::from(signed[0]) - i64::from(down[0]))?,
-                y: i32::try_from(i64::from(anchor[1]) + i64::from(signed[1]) - i64::from(down[1]))?,
+            let delta = [
+                i32::try_from(i64::from(signed[0]) - i64::from(down[0]))?,
+                i32::try_from(i64::from(signed[1]) - i64::from(down[1]))?,
+            ];
+            let translating_hwnd = owner.is_source_move().then_some(current.hwnd);
+            let landed = req.gesture.and_then(|s| s.over).and_then(|over| {
+                self.resolve_stationary_drag_landing(connection, over, translating_hwnd)
+            });
+            if let Some((dest_hwnd, dest_screen)) = landed
+                && owner.is_source_move()
+            {
+                let _dpi = native::PhysicalPixels::new();
+                // SAFETY: read-only hit query; if an unrelated host window
+                // sits between the moving source and the stationary merge
+                // target on the host desktop, place the target directly below
+                // the moving source without activating it.
+                unsafe {
+                    let hit_root = GetAncestor(
+                        WindowFromPoint(POINT {
+                            x: dest_screen.x,
+                            y: dest_screen.y,
+                        }),
+                        GA_ROOT,
+                    );
+                    if hit_root != current.hwnd && hit_root != dest_hwnd {
+                        let _ = SetWindowPos(
+                            dest_hwnd,
+                            Some(current.hwnd),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
+            }
+
+            let State {
+                active: active_press,
+                shield,
+                ..
+            } = &mut self.hit_tests.drag;
+            shield.hide();
+            let press = active_press.as_mut().context("thread drag press ended")?;
+            let requested = if let Some((_, dest_screen)) = landed {
+                press.coord_ref_delta = delta;
+                press.coord_ref_remote = [dest_screen.x, dest_screen.y];
+                dest_screen
+            } else {
+                ScreenPoint {
+                    x: i32::try_from(
+                        i64::from(press.coord_ref_remote[0])
+                            + i64::from(delta[0])
+                            - i64::from(press.coord_ref_delta[0]),
+                    )?,
+                    y: i32::try_from(
+                        i64::from(press.coord_ref_remote[1])
+                            + i64::from(delta[1])
+                            - i64::from(press.coord_ref_delta[1]),
+                    )?,
+                }
             };
             let destination = match press.layout.as_ref().and_then(|l| l.workspace.as_ref()) {
                 Some(workspace) if has_workspace => workspace
@@ -1365,16 +1554,29 @@ impl Runtime {
                     .map_err(|err| deferred::prewrite_error(err.into()))?,
                 _ => requested,
             };
-            let view = self
-                .active
-                .as_mut()
-                .context("view ended")?
-                .view
-                .window_mut()?;
-            if owner.is_source_move() {
-                let _ = view.stream.set_allow_translation(true);
-            }
-            let delivered =
+            let delivered = if is_retained {
+                let retained = self.retained_drag.as_mut().expect("retained drag checked");
+                match retained
+                    .input
+                    .try_move_thread_drag(epoch, &original, current, destination)
+                {
+                    Ok(Some(delivered)) => delivered,
+                    Ok(None) => return Err(deferred::awaiting_observation()),
+                    Err(error) => {
+                        press.delivery.clear();
+                        return Err(error.into());
+                    }
+                }
+            } else {
+                let view = self
+                    .active
+                    .as_mut()
+                    .context("view ended")?
+                    .view
+                    .window_mut()?;
+                if owner.is_source_move() {
+                    let _ = view.stream.set_allow_translation(true);
+                }
                 match view
                     .input
                     .try_move_thread_drag(epoch, &original, current, destination)
@@ -1385,50 +1587,77 @@ impl Runtime {
                         press.delivery.clear();
                         return Err(error.into());
                     }
-                };
-            if owner.is_source_move() && !original.maximized && current.window != original.window {
+                }
+            };
+            if !is_retained
+                && owner.is_source_move()
+                && !original.maximized
+                && current.window != original.window
+            {
                 press.motion = Motion::Translating;
             }
             press.delivery.record_thread_drag(delivered);
+            self.sync_drag_video_focus(Some(owner));
             self.publish_live_drag_positions(owner);
             return Ok(Some(true));
         }
 
-        let expected = press
-            .delivery
-            .last_submitted_point()
-            .unwrap_or(ScreenPoint {
-                x: anchor[0],
-                y: anchor[1],
-            });
-        let view = self
-            .active
-            .as_mut()
-            .context("view ended")?
-            .view
-            .window_mut()?;
-        if !view
-            .input
-            .try_release_thread_drag(epoch, &original, current, expected)?
-        {
-            return Err(deferred::awaiting_observation());
+        let expected = {
+            let State {
+                active: active_press,
+                shield,
+                ..
+            } = &mut self.hit_tests.drag;
+            shield.hide();
+            let press = active_press.as_mut().context("thread drag press ended")?;
+            press
+                .delivery
+                .last_submitted_point()
+                .unwrap_or(ScreenPoint {
+                    x: anchor[0],
+                    y: anchor[1],
+                })
+        };
+        if is_retained {
+            let retained = self.retained_drag.as_mut().expect("retained drag checked");
+            if !retained
+                .input
+                .try_release_thread_drag(epoch, &original, current, expected)?
+            {
+                return Err(deferred::awaiting_observation());
+            }
+        } else {
+            let view = self
+                .active
+                .as_mut()
+                .context("view ended")?
+                .view
+                .window_mut()?;
+            if !view
+                .input
+                .try_release_thread_drag(epoch, &original, current, expected)?
+            {
+                return Err(deferred::awaiting_observation());
+            }
+            view.drag_visual_press = None;
+            let _ = view.stream.set_allow_translation(false);
+            if owner.is_source_move()
+                && let Ok(settled) = live_snapshot_retry(&view.target)
+                && let Some(released) = self.hit_tests.drag.released.as_mut()
+                && released.measured.id == settled.id
+                && !settled.maximized
+            {
+                released.measured = settled;
+            }
         }
-        view.drag_visual_press = None;
-        let _ = view.stream.set_allow_translation(false);
-        if owner.is_source_move()
-            && let Ok(settled) = live_snapshot_retry(&view.target)
-            && let Some(released) = self.hit_tests.drag.released.as_mut()
-            && released.measured.id == settled.id
-            && !settled.maximized
-        {
-            released.measured = settled;
-        }
+        self.sync_drag_video_focus(None);
         crate::diagnostic!(
             "{}",
             serde_json::json!({
                 "event": "thread_drag_release",
                 "request_id": req.id,
                 "source": req.attachment,
+                "retained": is_retained,
                 "owner": if owner.is_sibling() { "sibling" } else { "source" },
                 "landed": [expected.x, expected.y],
             })
@@ -1449,7 +1678,7 @@ impl Runtime {
         else {
             anyhow::bail!("expected held motion")
         };
-        let (q, original_id) = {
+        let (q, original_id, original_snapshot) = {
             let press = self
                 .hit_tests
                 .drag
@@ -1465,9 +1694,20 @@ impl Runtime {
                     && *mapping_id >= q.mapping,
                 "stale root press"
             );
-            (q, press.original.id)
+            (q, press.original.id, press.original.clone())
         };
-        let current = {
+        let is_retained = self.retained_drag.as_ref().is_some_and(|r| {
+            r.connection_id == connection && r.origin_attachment == req.attachment
+        });
+        let current = if is_retained {
+            let retained = self.retained_drag.as_ref().expect("retained drag checked");
+            ensure!(
+                retained.target.id() == original_id
+                    && retained.input.owns_button(anyremote_input::Button::Left),
+                "retained drag no longer owns the press"
+            );
+            original_snapshot
+        } else {
             let active = self.active.as_ref().context("inactive source drag")?;
             let view = active.view.window()?;
             ensure!(
@@ -1475,21 +1715,15 @@ impl Runtime {
                     && view.input.owns_button(anyremote_input::Button::Left),
                 "source no longer owns the press"
             );
-            if view.deferred_close_retirement.is_some() {
-                self.hit_tests
-                    .drag
-                    .active
-                    .as_ref()
-                    .context("root drag has expired")?
-                    .original
-                    .clone()
-            } else {
-                deferred::prewrite_read(|| view.target.snapshot())?
-            }
+            deferred::prewrite_read(|| view.target.snapshot())?
         };
-        if self.try_thread_drag_input(req, &current)?.is_some() {
+        if self
+            .try_thread_drag_input(connection, req, &current)?
+            .is_some()
+        {
             return Ok(());
         }
+        ensure!(!is_retained, "retained drag lost same-thread sibling owner");
         let press = self
             .hit_tests
             .drag

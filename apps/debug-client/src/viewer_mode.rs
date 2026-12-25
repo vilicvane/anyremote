@@ -130,6 +130,9 @@ impl Viewer {
     /// A false result defers until the user's move loop finishes or this HWND
     /// is foreground. Windows has no SW_SHOWMAXIMIZED-without-activation flag.
     pub(crate) fn reflect_mode(&self, mode: WindowMode) -> bool {
+        if self.state.is_app_fullscreen() && mode != WindowMode::Minimized {
+            return true;
+        }
         if read(self.hwnd) == mode {
             return true;
         }

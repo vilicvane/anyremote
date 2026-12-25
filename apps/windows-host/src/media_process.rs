@@ -276,6 +276,7 @@ pub(crate) struct MediaProcess {
     next_operation: u64,
     next_write: u64,
     last_bitrate_scale: u8,
+    pending_bitrate_scale: Option<u8>,
     timeout: Duration,
     first_frame_encoded: bool,
     ready: bool,
@@ -382,6 +383,7 @@ impl MediaProcess {
             next_operation: 1,
             next_write: 1,
             last_bitrate_scale: 100,
+            pending_bitrate_scale: None,
             timeout,
             first_frame_encoded: false,
             ready: false,
@@ -529,12 +531,17 @@ impl MediaProcess {
 
     pub(crate) fn set_bitrate_scale(&mut self, scale_pct: u8) -> Result<()> {
         let clamped = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
-        if self.last_bitrate_scale == clamped {
+        if self.last_bitrate_scale == clamped && self.pending_bitrate_scale.is_none() {
             return Ok(());
         }
         self.poll()?;
         self.ensure_running()?;
         if self.writes.iter().any(|write| write.rate_scale) {
+            self.pending_bitrate_scale = Some(clamped);
+            return Ok(());
+        }
+        self.pending_bitrate_scale = None;
+        if self.last_bitrate_scale == clamped {
             return Ok(());
         }
         self.last_bitrate_scale = clamped;
@@ -706,6 +713,18 @@ impl MediaProcess {
             return self.fault(format!("media worker {operation} timed out"));
         }
         self.dispatch_scene()?;
+        if !self.shutdown_started
+            && !self.exited
+            && !self.writes.iter().any(|write| write.rate_scale)
+            && let Some(clamped) = self.pending_bitrate_scale.take()
+            && clamped != self.last_bitrate_scale
+        {
+            self.last_bitrate_scale = clamped;
+            self.enqueue(
+                Command::SetBitrateScale { scale_pct: clamped },
+                Instant::now() + self.timeout,
+            )?;
+        }
         self.wake_pending();
         Ok(())
     }

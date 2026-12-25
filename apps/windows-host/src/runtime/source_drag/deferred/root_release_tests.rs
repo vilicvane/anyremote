@@ -568,6 +568,8 @@ fn actual_terminal_move_rejection_clears_the_press_before_any_queued_up() {
             identity: scope.identity,
             original: target.snapshot().unwrap(),
             anchor: [10, 20],
+            coord_ref_delta: [0, 0],
+            coord_ref_remote: [10, 20],
             observe_resize: false,
             follow_root: true,
             follow_maximized_caption: false,

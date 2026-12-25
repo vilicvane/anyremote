@@ -350,7 +350,10 @@ impl Runtime {
             );
         }
         let active = self.active.as_ref().context("attachment retired")?;
-        if self.catalog.is_transient_popup(active.window_id()?) {
+        let active_window_id = active.window_id()?;
+        if self.catalog.is_transient_popup(active_window_id)
+            || self.catalog.is_floating_overlay(active_window_id)
+        {
             let target = &active.view.window()?.target;
             let snapshot = target.snapshot()?;
             ensure!(
@@ -362,6 +365,11 @@ impl Runtime {
                 snapshot.client.width().max(1),
                 snapshot.client.height().max(1),
             ];
+            let workspace_origin = if self.catalog.is_floating_overlay(active_window_id) {
+                self.workspace_origin()
+            } else {
+                [0, 0]
+            };
             let active_mut = self.active.as_mut().context("attachment retired")?;
             active_mut.view.refresh_frame();
             let min_mapping_id = active_mut.view.last_mapping_id().max(1);
@@ -375,7 +383,7 @@ impl Runtime {
                     monitor_dpi,
                     mode: WindowViewportMode::Preserved,
                     min_mapping_id,
-                    workspace_origin: [0, 0],
+                    workspace_origin,
                 },
             );
             return Ok(());
@@ -1239,6 +1247,7 @@ impl Runtime {
             physical_extent(request.size, monitor_dpi, dpi)
         });
         if !preserve_natural
+            && !native::is_monitor_fullscreen(&source.target, &snapshot)
             && let Some(size) = viewport_resize_size(
                 &snapshot,
                 crate::window_frame::read(&source.target, &snapshot, monitor_dpi),
@@ -1629,12 +1638,12 @@ impl Source {
                 viewport_placement::PendingReason::NativeWrite,
             ));
         }
-        if self.modes.pending() {
-            if let Ok(false) = self.modes.poll_for_console_cleanup(&self.target) {
-                return Ok(RestoreStatus::Pending(
-                    viewport_placement::PendingReason::NativeWrite,
-                ));
-            }
+        if self.modes.pending()
+            && let Ok(false) = self.modes.poll_for_console_cleanup(&self.target)
+        {
+            return Ok(RestoreStatus::Pending(
+                viewport_placement::PendingReason::NativeWrite,
+            ));
         }
         if !authority.check_placement_cleanup()? {
             return Ok(RestoreStatus::AuthorityLost);

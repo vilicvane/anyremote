@@ -259,6 +259,27 @@ impl Runtime {
     /// root replacement. Such a press is delivered, but it must never become an
     /// active gesture under the new scene.
     pub(in crate::runtime) fn gesture_identity_current(&self, identity: &GestureIdentity) -> bool {
+        if let Some(retained) = self.retained_drag.as_ref().filter(|r| {
+            r.connection_id == identity.connection && r.origin_attachment == identity.attachment
+        }) {
+            let keys = retained.input.keyboard_state();
+            return retained.press_id == identity.down
+                && retained.target.id() == identity.root
+                && retained.target.process_alive()
+                && keys.synchronized
+                && keys.epoch == identity.epoch
+                && retained.input.owns_button(anyremote_input::Button::Left)
+                && self
+                    .state
+                    .require_gesture_control(identity.connection, identity.attachment)
+                    .is_ok()
+                && self.authority.allowed()
+                && self.authority.info().revision == identity.authority
+                && self.ordinary_desktop_ready()
+                && self.input_desktop.current().revision == identity.desktop
+                && self.input_scene_generation == identity.scene
+                && !self.viewport.busy();
+        }
         let Some(active) = self.active.as_ref() else {
             return false;
         };
@@ -736,6 +757,8 @@ mod tests {
                 layout: None,
                 original: original.clone(),
                 anchor: [500, 400],
+                coord_ref_delta: [0, 0],
+                coord_ref_remote: [500, 400],
                 follow_root: false,
                 follow_maximized_caption: false,
                 observe_resize: false,
@@ -781,6 +804,8 @@ mod tests {
                 layout: None,
                 original: original.clone(),
                 anchor: [500, 400],
+                coord_ref_delta: [0, 0],
+                coord_ref_remote: [500, 400],
                 follow_root: false,
                 follow_maximized_caption: false,
                 observe_resize: false,
@@ -832,6 +857,79 @@ mod tests {
             assert!(fixture.runtime.hit_tests.drag.active.is_none());
             assert!(fixture.runtime.hit_tests.drag.released.is_none());
             assert!(fixture.runtime.hit_tests.drag.pending.is_none());
+        });
+    }
+
+    #[test]
+    fn retained_drag_identity_and_release_survive_closed_origin_without_catalog_membership() {
+        run(|| {
+            let mut fixture = fixture();
+            let request = press(&fixture, [10, 20]);
+            fixture.runtime.hit_tests.drag.offered = Some(offer(&fixture, [10, 20]));
+            let identity = fixture
+                .runtime
+                .gesture_candidate(fixture.connection, &request)
+                .unwrap()
+                .unwrap();
+            let original = fixture.target.snapshot().unwrap();
+            let orig_id = fixture.target.id().value();
+
+            // Simulate the origin attachment detaching into RetainedDrag after
+            // its HWND closed while holding the active session control lease.
+            fixture
+                .runtime
+                .state
+                .detach_retaining_gesture(fixture.connection, fixture.attachment)
+                .unwrap();
+            let active = fixture.runtime.active.take().unwrap();
+            let ViewResources::Window(window) = active.view else {
+                unreachable!()
+            };
+            let crate::attachment::WindowView {
+                target,
+                input,
+                stream,
+                ..
+            } = *window;
+            drop(stream);
+            fixture.runtime.media_routes.retire(fixture.attachment);
+            fixture.runtime.catalog.members.remove(&orig_id);
+            fixture.runtime.retained_drag = Some(crate::attachment::RetainedDrag {
+                connection_id: fixture.connection,
+                origin_attachment: fixture.attachment,
+                press_id: identity.down(),
+                target,
+                input,
+                pending_thread_drag: None,
+                deadline: Instant::now() + Duration::from_secs(30),
+            });
+            fixture.runtime.hit_tests.drag.active = Some(Press {
+                identity,
+                layout: None,
+                original,
+                anchor: [500, 400],
+                coord_ref_delta: [0, 0],
+                coord_ref_remote: [500, 400],
+                follow_root: false,
+                follow_maximized_caption: false,
+                observe_resize: false,
+                caption_origin: false,
+                motion: Motion::Undecided,
+                delivery: DeliveryLedger::default(),
+            });
+
+            // Before left button ownership is established on the synthetic
+            // controller, gesture_identity_current must stay false (fail closed).
+            assert!(!fixture.runtime.gesture_identity_current(&identity));
+            // Releasing the retained drag frees the session lease cleanly.
+            let cleanup = fixture.runtime.release_retained_drag();
+            assert_eq!(cleanup, CleanupResult::Complete);
+            assert!(fixture.runtime.retained_drag.is_none());
+            assert!(fixture.runtime.hit_tests.drag.active.is_none());
+            assert_eq!(
+                fixture.runtime.state.snapshot().lease,
+                LeaseState::Available
+            );
         });
     }
 }

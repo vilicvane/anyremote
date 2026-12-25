@@ -257,6 +257,7 @@ pub(crate) struct Member {
     pub no_activate: bool,
     pub click_through: bool,
     pub transient_popup: bool,
+    pub floating_overlay: bool,
     pub z_order: u32,
 }
 
@@ -264,7 +265,9 @@ impl Member {
     pub fn activatable(&self) -> bool {
         self.snapshot.visible
             && self.snapshot.enabled
-            && (self.transient_popup || (self.role != WindowRole::Menu && !self.no_activate))
+            && (self.transient_popup
+                || self.floating_overlay
+                || (self.role != WindowRole::Menu && !self.no_activate))
     }
 
     pub fn info(&self) -> Result<WindowInfo> {
@@ -287,7 +290,7 @@ impl Member {
                 .then(|| crate::window_frame::read(&self.target, &self.snapshot, monitor_dpi))
                 .flatten()
         };
-        let mode = if self.transient_popup {
+        let mode = if self.transient_popup || self.floating_overlay {
             Some(anyremote_session::WindowMode::Normal)
         } else {
             (self.role == WindowRole::Independent).then_some(if self.snapshot.minimized {
@@ -298,6 +301,10 @@ impl Member {
                 anyremote_session::WindowMode::Normal
             })
         };
+        let fullscreen = !self.transient_popup
+            && !self.floating_overlay
+            && self.role == WindowRole::Independent
+            && native::is_monitor_fullscreen(&self.target, &self.snapshot);
         Ok(WindowInfo {
             window_id: self.target.id().value(),
             app_id: self.app_id,
@@ -321,6 +328,9 @@ impl Member {
             mode,
             foreground: self.snapshot.foreground,
             transient_popup: self.transient_popup,
+            floating_overlay: self.floating_overlay,
+            no_activate: self.no_activate,
+            fullscreen,
         })
     }
 }
@@ -383,6 +393,12 @@ impl Catalog {
 
     pub(crate) fn is_transient_popup(&self, window_id: u64) -> bool {
         self.transient_popups.contains(&window_id)
+    }
+
+    pub(crate) fn is_floating_overlay(&self, window_id: u64) -> bool {
+        self.members
+            .get(&window_id)
+            .is_some_and(|member| member.floating_overlay)
     }
 
     /// True for a published window whose membership came from the desktop
@@ -545,6 +561,7 @@ impl Catalog {
                 no_activate,
                 click_through,
                 transient_popup: false,
+                floating_overlay: false,
                 z_order: u32::MAX,
             },
         );
@@ -588,6 +605,7 @@ impl Catalog {
         });
         let desktop_roots = combined_desktop_roots.as_ref();
         let desktop_owned = desktop_grant.map(|grant| &grant.owned);
+        let desktop_overlays = desktop_grant.map(|grant| &grant.overlays);
         let old: HashSet<_> = self.members.keys().copied().collect();
         let observed: HashSet<_> = desktop
             .windows
@@ -853,6 +871,9 @@ impl Catalog {
                         no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0,
                         click_through: (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0,
                         transient_popup: self.transient_popups.contains(&id),
+                        floating_overlay: relation.role == WindowRole::Independent
+                            && !self.transient_popups.contains(&id)
+                            && desktop_overlays.is_some_and(|overlays| overlays.contains(&id)),
                         z_order: window.z_order,
                     },
                 );

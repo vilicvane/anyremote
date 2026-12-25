@@ -239,3 +239,61 @@ fn begin_click_preserves_reset_identity_and_the_actual_button() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[test]
+fn detach_retaining_gesture_retires_view_while_holding_control_lease() -> anyhow::Result<()> {
+    let mut session = SessionState::new(3)?;
+    let conn_a = session.connect("A".into())?;
+    let conn_b = session.connect("B".into())?;
+    let origin = session.attach(
+        conn_a,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 10,
+        },
+    )?;
+    let target = session.attach(
+        conn_a,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 11,
+        },
+    )?;
+    let other = session.attach(
+        conn_b,
+        anyremote_session::ViewTarget::Window {
+            app_id: 2,
+            window_id: 12,
+        },
+    )?;
+    session.claim_control(conn_a, origin.id)?;
+
+    // Detach the closing drag-origin attachment while retaining its active
+    // control lease for the in-flight cross-window drag gesture.
+    session.detach_retaining_gesture(conn_a, origin.id)?;
+    assert!(session.attachment(conn_a, origin.id).is_err());
+    assert_eq!(session.snapshot().selected_attachment, None);
+    assert_eq!(
+        session.snapshot().lease,
+        LeaseState::Held {
+            attachment: origin.id
+        }
+    );
+
+    // The owning connection retains gesture control, while other connections
+    // and non-origin attachments are blocked until the gesture completes.
+    session.require_gesture_control(conn_a, origin.id)?;
+    assert!(session.require_gesture_control(conn_b, origin.id).is_err());
+    assert!(session.require_control(conn_a, origin.id).is_err());
+    assert!(session.select(conn_a, target.id).is_err());
+    assert!(session.select(conn_b, other.id).is_err());
+
+    // Once the gesture finishes (UP or release), the lease returns to Available
+    // and the surviving sibling window can be selected immediately.
+    session.begin_release(origin.id)?;
+    session.confirm_released(origin.id)?;
+    assert!(session.require_gesture_control(conn_a, origin.id).is_err());
+    session.select(conn_a, target.id)?;
+    session.claim_control(conn_a, target.id)?;
+    Ok(())
+}

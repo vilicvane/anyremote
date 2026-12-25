@@ -168,17 +168,19 @@ impl Runtime {
         let original_id = press.original.id;
         let original_position_revision = press.original.position_revision;
         let original_snapshot = press.original.clone();
-        let current = {
+        let is_retained = self.retained_drag.as_ref().is_some_and(|r| {
+            r.connection_id == connection && r.origin_attachment == req.attachment
+        });
+        let current = if is_retained {
+            original_snapshot.clone()
+        } else {
             let view = self.active.as_ref().context("view ended")?.view.window()?;
-            if view.deferred_close_retirement.is_some() {
-                original_snapshot.clone()
-            } else {
-                deferred::prewrite_read(|| view.target.snapshot())?
-            }
+            deferred::prewrite_read(|| view.target.snapshot())?
         };
-        if let Some(handled) = self.try_thread_drag_input(req, &current)? {
+        if let Some(handled) = self.try_thread_drag_input(connection, req, &current)? {
             return Ok(handled);
         }
+        ensure!(!is_retained, "retained drag lost same-thread sibling owner");
         // Real root resize loops retain their dedicated observed geometry
         // route. A content receiver never gains this permission from its layout.
         if self.root_move_capture().is_ok() {

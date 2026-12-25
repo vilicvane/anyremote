@@ -389,6 +389,67 @@ pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
             || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16))
 }
 
+/// True for a standalone visible, non-click-through interactive overlay
+/// (such as a floating password unlock prompt, SSH approval card, or quick
+/// palette) that has no explicit Win32 owner and no visible ordinary root on
+/// the same `(pid, thread_id)`. Excludes tiny helper shims, click-through
+/// surfaces (`WS_EX_TRANSPARENT`), and Windows shell/IME popups.
+pub(crate) fn is_standalone_interactive_overlay(
+    window: &DiscoveredWindow,
+    shell_pid: u32,
+    shell: HWND,
+    desktop: HWND,
+) -> bool {
+    let snapshot = &window.snapshot;
+    if !snapshot.visible
+        || snapshot.minimized
+        || snapshot.window.width() < 80
+        || snapshot.window.height() < 40
+        || snapshot.owner.is_some()
+        || window.root_owner != snapshot.hwnd
+        || window.root != snapshot.hwnd
+        || (window.style.0 & WS_CHILD.0) != 0
+        || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
+        || snapshot.hwnd == shell
+        || snapshot.hwnd == desktop
+        || matches!(
+            window.class_name.as_str(),
+            "#32768"
+                | "Windows.UI.Core.CoreWindow"
+                | "Windows.UI.Core.CoreComponentInputSource"
+                | "ApplicationFrameWindow"
+                | "tooltips_class32"
+                | "IME"
+                | "MSCTFIME UI"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "Shell_InputSwitchTopLevelWindow"
+        )
+        || (shell_pid != 0
+            && snapshot.pid == shell_pid
+            && matches!(
+                window.class_name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "EdgeUiInputTopWndClass"
+            ))
+    {
+        return false;
+    }
+    let no_activate = (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0;
+    let topmost = (window.extended_style.0 & WS_EX_TOPMOST.0) != 0;
+    let tool = (window.extended_style.0 & WS_EX_TOOLWINDOW.0) != 0;
+    let popup = (window.style.0 & WS_POPUP.0) != 0;
+    // Pattern 1: topmost non-activating interactive card (e.g. bottom-right SSH
+    // approval overlays using `WS_EX_TOPMOST | WS_EX_NOACTIVATE`).
+    // Pattern 2: standalone activatable popup/topmost tool window (e.g.
+    // password manager Quick Access / unlock dialogs using `WS_EX_TOOLWINDOW`
+    // with `WS_POPUP` or `WS_EX_TOPMOST`).
+    (no_activate && topmost) || (tool && !no_activate && (popup || topmost))
+}
+
 fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
     // SAFETY: read-only native metadata; zero is valid unless last-error is set.
     unsafe {
@@ -403,12 +464,19 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
 
 fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
     const STYLE_MASK: u32 = WS_CHILD.0;
-    const EXTENDED_MASK: u32 =
-        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0 | WS_EX_TRANSPARENT.0;
+    let extended_mask = WS_EX_TOOLWINDOW.0
+        | WS_EX_NOACTIVATE.0
+        | WS_EX_APPWINDOW.0
+        | WS_EX_TRANSPARENT.0
+        | if (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0 {
+            WS_EX_TOPMOST.0
+        } else {
+            0
+        };
     let target = &window.target;
     target.validate()?;
     let current_style = style(target.hwnd(), GWL_STYLE)? & STYLE_MASK;
-    let current_extended = style(target.hwnd(), GWL_EXSTYLE)? & EXTENDED_MASK;
+    let current_extended = style(target.hwnd(), GWL_EXSTYLE)? & extended_mask;
     let mut cloaked = 0u32;
     // SAFETY: bounded read-only DWM metadata; failure never means uncloaked.
     unsafe {
@@ -450,9 +518,9 @@ fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
         || root_owner != window.root_owner
         || String::from_utf16_lossy(&class[..length as usize]) != window.class_name
         || current_style != window.style.0 & STYLE_MASK
-        || current_extended != window.extended_style.0 & EXTENDED_MASK
+        || current_extended != window.extended_style.0 & extended_mask
         || current_style != style(target.hwnd(), GWL_STYLE)? & STYLE_MASK
-        || current_extended != style(target.hwnd(), GWL_EXSTYLE)? & EXTENDED_MASK
+        || current_extended != style(target.hwnd(), GWL_EXSTYLE)? & extended_mask
     {
         return Err(Error::StateChanged.into());
     }
@@ -511,6 +579,8 @@ pub(crate) fn permits_drag_landing(
 pub(crate) struct DesktopEligible {
     pub roots: HashSet<u64>,
     pub owned: HashSet<u64>,
+    /// Subset of `roots` admitted as standalone interactive floating overlays.
+    pub overlays: HashSet<u64>,
 }
 
 /// Return eligible IDs from this exact tracker observation. Minimized ordinary
@@ -582,12 +652,17 @@ fn eligible_for_login(
     // unowned frameless WS_POPUP on the same (pid, tid) is a popover belonging
     // to that root rather than a separate launcher window.
     let mut threads_with_ordinary_root: HashSet<(u32, u32)> = HashSet::new();
+    let mut threads_with_visible_ordinary_root: HashSet<(u32, u32)> = HashSet::new();
     for window in &desktop.windows {
         let stub_owned_app = has_hidden_stub_owner_chain(window, desktop, &by_hwnd, &was_published);
         if ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd)
             && !is_unowned_frameless_popup(window)
         {
             threads_with_ordinary_root.insert((window.snapshot.pid, window.snapshot.thread_id));
+            if !window.snapshot.minimized {
+                threads_with_visible_ordinary_root
+                    .insert((window.snapshot.pid, window.snapshot.thread_id));
+            }
         }
     }
     let mut result = DesktopEligible::default();
@@ -596,8 +671,14 @@ fn eligible_for_login(
         let frameless_same_thread_popup = is_unowned_frameless_popup(window)
             && threads_with_ordinary_root
                 .contains(&(window.snapshot.pid, window.snapshot.thread_id));
-        let is_root = !frameless_same_thread_popup
+        let is_ordinary_root = !frameless_same_thread_popup
             && ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd);
+        let is_overlay = !is_ordinary_root
+            && !frameless_same_thread_popup
+            && !threads_with_visible_ordinary_root
+                .contains(&(window.snapshot.pid, window.snapshot.thread_id))
+            && is_standalone_interactive_overlay(window, shell_pid, shell, desktop_hwnd);
+        let is_root = is_ordinary_root || is_overlay;
         let is_owned = !is_root
             && (frameless_same_thread_popup || owned_popup(window, shell_pid, shell, desktop_hwnd));
         if !is_root && !is_owned {
@@ -639,7 +720,11 @@ fn eligible_for_login(
         match unchanged(window) {
             Ok(true) => {
                 if is_root {
-                    result.roots.insert(window.target.id().value());
+                    let id = window.target.id().value();
+                    result.roots.insert(id);
+                    if is_overlay {
+                        result.overlays.insert(id);
+                    }
                 } else {
                     result.owned.insert(window.target.id().value());
                 }

@@ -565,9 +565,11 @@ impl Runtime {
                 ),
             }
         }
-        self.failed_clients.extend(self.media_routes.flush(
-            &self.clients,
-            self.active.as_ref().map(|view| view.identity.id),
-        ));
+        self.sync_drag_video_focus(None);
+        let effective_video_focus = self
+            .drag_boosted_attachment
+            .or_else(|| self.active.as_ref().map(|view| view.identity.id));
+        self.failed_clients
+            .extend(self.media_routes.flush(&self.clients, effective_video_focus));
     }
 }

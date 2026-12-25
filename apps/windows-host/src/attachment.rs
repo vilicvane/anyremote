@@ -22,15 +22,54 @@ pub(crate) struct PendingThreadDrag {
     pub deadline: std::time::Instant,
 }
 
-/// Bounded deferment when an active dragged root closes while a live
-/// same-thread sibling window takes foreground and pointer capture (for
+/// Session-scoped drag input lease that outlives a closing origin `WindowView`
+/// when a live same-thread sibling window carries the active LMB gesture (for
 /// example, merging a single-tab browser window back into a sibling tab strip
 /// before the user physically releases LMB).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DeferredCloseRetirement {
-    pub window_id: u64,
-    pub app_id: Option<u64>,
+///
+/// The origin `WindowStream`, `PlacementLease`, media route, and `Catalog`
+/// entry retire immediately; only the native `InputController` and
+/// `TrackedWindow` (whose retained OS process handle prevents PID reuse)
+/// survive until physical UP, explicit Release, disconnect, or loss of sibling
+/// ownership.
+pub(crate) struct RetainedDrag {
+    pub connection_id: u64,
+    pub origin_attachment: u64,
+    pub press_id: anyremote_session::RequestId,
+    pub target: TrackedWindow,
+    pub input: InputController,
+    pub pending_thread_drag: Option<PendingThreadDrag>,
     pub deadline: std::time::Instant,
+}
+
+impl RetainedDrag {
+    pub(crate) fn input_snapshot(&self) -> InputSnapshot {
+        InputSnapshot {
+            keyboard: self.input.keyboard_state().into(),
+            buttons: [
+                Button::Left,
+                Button::Right,
+                Button::Middle,
+                Button::X1,
+                Button::X2,
+            ]
+            .into_iter()
+            .filter(|button| self.input.owns_button((*button).into()))
+            .collect(),
+        }
+    }
+
+    pub(crate) fn retain_pending_thread_drag(&mut self, now: std::time::Instant) -> bool {
+        retain_pending_thread_drag_slot(&mut self.pending_thread_drag, now)
+    }
+
+    pub(crate) fn allows_pending_thread_drag(&self, now: std::time::Instant) -> bool {
+        allows_pending_thread_drag_slot(self.pending_thread_drag, now)
+    }
+
+    pub(crate) fn release_native(&mut self) -> Result<()> {
+        self.input.release_all().map_err(Into::into)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -45,9 +84,6 @@ pub(crate) struct WindowView {
     pub drag_visual_press: Option<DragPress>,
     /// Bounded transition window for a same-thread drag handoff or capture gap.
     pub pending_thread_drag: Option<PendingThreadDrag>,
-    /// Deferred SourceClosed retirement while a live same-thread sibling holds
-    /// the ongoing LMB drag capture.
-    pub deferred_close_retirement: Option<DeferredCloseRetirement>,
     /// Ended epoch retained when a passive view receives a fresh native owner.
     pub input_epoch_floor: u64,
     pub previous: WindowSnapshot,
@@ -65,7 +101,7 @@ impl WindowView {
     }
 }
 
-fn retain_pending_thread_drag_slot(
+pub(crate) fn retain_pending_thread_drag_slot(
     slot: &mut Option<PendingThreadDrag>,
     now: std::time::Instant,
 ) -> bool {

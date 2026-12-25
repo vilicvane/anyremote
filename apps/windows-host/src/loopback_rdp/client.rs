@@ -46,10 +46,10 @@ const WTS_FRAGMENT_BYTES: usize = 1600;
 const CHANNEL_FLAG_FIRST: u32 = 1;
 const CHANNEL_FLAG_LAST: u32 = 2;
 const MAX_WEBAUTHN_MESSAGE_BYTES: usize = 256 * 1024;
-/// Steady-state `[MS-RDPEGFX]` ACK cadence (~5 fps cap during active video,
-/// 0 fps when idle) so `rdpcorets`/`RDPUDD`/`dwm.exe` never wedge while
-/// avoiding 60 fps loopback RDP re-encoding.
-const GFX_PACED_ACK_DELAY: Duration = Duration::from_millis(200);
+/// Steady-state `[MS-RDPEGFX]` ACK cadence (~30 fps cap during active motion,
+/// 0 fps when idle) so `rdpcorets`/`RDPUDD`/`dwm.exe` never hit their unacked
+/// frame stall threshold while keeping loopback RDP overhead minimal.
+const GFX_PACED_ACK_DELAY: Duration = Duration::from_millis(33);
 /// Immediate (0 ms) `[MS-RDPEGFX]` ACK window following connect,
 /// `MS-RDPEDISP` layout changes, and `RDPGFX_RESET_GRAPHICS_PDU`.
 const GFX_IMMEDIATE_WINDOW: Duration = Duration::from_secs(2);

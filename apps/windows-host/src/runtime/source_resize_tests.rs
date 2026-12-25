@@ -321,6 +321,8 @@ fn final_motion_receipt_survives_foreign_failures_and_plain_hover() {
             identity: state.released.as_ref().unwrap().identity,
             original: measured,
             anchor: [10, 10],
+            coord_ref_delta: [0, 0],
+            coord_ref_remote: [10, 10],
             follow_root: true,
             follow_maximized_caption: false,
             observe_resize: false,

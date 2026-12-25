@@ -349,6 +349,7 @@ fn current_grants_override_a_still_published_managed_or_desktop_member() {
         let grant = crate::native::desktop_windows::DesktopEligible {
             roots: std::collections::HashSet::from([id]),
             owned: Default::default(),
+            overlays: Default::default(),
         };
         let observation = desktop
             .observe(discover(), Some(&grant), &Default::default())

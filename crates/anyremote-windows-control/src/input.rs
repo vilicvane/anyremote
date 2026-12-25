@@ -1055,13 +1055,29 @@ impl InputController {
             {
                 return Ok(Some(ThreadDragOwner::SourcePending));
             }
+            // Dead-origin null-foreground transition: the origin HWND just
+            // closed mid-drag (e.g. a 1-tab window merging into a sibling tab
+            // strip) and foreground/active are transiently NULL (or still
+            // pointing at the dying origin) while the exact same live process
+            // & UI thread transfers activation and capture to a sibling. Any
+            // foreign foreground or capture is rejected at once.
+            if !origin_live
+                && origin.process_alive()
+                && (foreground.0.is_null() || foreground == origin.hwnd())
+                && (fg_gui.hwndCapture.0.is_null()
+                    || fg_gui.hwndCapture == origin.hwnd()
+                    || origin.owns_cleanup_thread_capture(fg_gui.hwndCapture)?)
+            {
+                return Ok(Some(ThreadDragOwner::SiblingPending(HWND::default())));
+            }
             return Ok(None);
         }
-        if self
-            .scope
-            .borrow()
-            .iter()
-            .any(|member| member.hwnd() == candidate)
+        if origin_live
+            && self
+                .scope
+                .borrow()
+                .iter()
+                .any(|member| member.hwnd() == candidate)
         {
             return Ok(None);
         }
@@ -2005,10 +2021,36 @@ impl InputController {
             })
         }
     }
-    fn pointer_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
-        self.keyboard
+    fn ensure_pointer_target(&self, geometry: &WindowSnapshot) -> Result<(), Error> {
+        match self
+            .keyboard
             .backend()
-            .ensure_target(&self.keyboard.state().pressed)?;
+            .ensure_target(&self.keyboard.state().pressed)
+        {
+            Ok(()) => Ok(()),
+            Err(Error::NotForeground)
+                if matches!(self.keyboard.backend().target, NativeTarget::Window(_)) =>
+            {
+                let target = self.keyboard.backend().find(geometry.id)?;
+                // Explicitly scoped `WS_EX_NOACTIVATE` overlays (such as
+                // non-focus-stealing approval cards) never become the Win32
+                // foreground window; permit pointer clicks/motion/wheel while
+                // keeping live `WindowFromPoint` and keyboard-foreground checks.
+                // SAFETY: read-only extended style query on a strongly validated HWND.
+                let ex_style = unsafe { GetWindowLongPtrW(target.hwnd(), GWL_EXSTYLE) } as u32;
+                target.validate()?;
+                if (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+                    Ok(())
+                } else {
+                    Err(Error::NotForeground)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn pointer_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
+        self.ensure_pointer_target(geometry)?;
         for button in Button::ALL {
             if !self.buttons.contains(button)
                 // SAFETY: Fixed physical button VK; cleanup never enters this guard.
@@ -2033,9 +2075,7 @@ impl InputController {
     /// without rejecting on non-geometric WinEvents (such as window title,
     /// scrollbar, or tooltip state updates) that advance `input_revision`.
     fn wheel_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
-        self.keyboard
-            .backend()
-            .ensure_target(&self.keyboard.state().pressed)?;
+        self.ensure_pointer_target(geometry)?;
         for button in Button::ALL {
             if !self.buttons.contains(button)
                 // SAFETY: Fixed physical button VK; cleanup never enters this guard.
@@ -2377,6 +2417,8 @@ impl InputController {
                     Ok(true)
                 } else if endpoint.is_none()
                     && button == Button::Left
+                    && self.only_left_owned()
+                    && self.keyboard.state().synchronized
                     && let Ok(current) = target.snapshot()
                     && matches!(
                         self.classify_thread_drag(None, &current, false)?,
@@ -2396,6 +2438,14 @@ impl InputController {
                     {
                         return Err(Error::StaleGeometry);
                     }
+                    Ok(true)
+                } else if endpoint.is_none()
+                    && button == Button::Left
+                    && self.only_left_owned()
+                    && self.keyboard.state().synchronized
+                    && matches!(target.validate(), Err(Error::Closed | Error::StaleTarget))
+                    && target.owns_cleanup_thread_capture(capture)?
+                {
                     Ok(true)
                 } else {
                     Ok(false)

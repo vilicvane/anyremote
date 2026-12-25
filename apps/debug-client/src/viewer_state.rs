@@ -51,9 +51,19 @@ pub(crate) struct NativeState {
     pub(super) iconic_thumbnail: Cell<bool>,
     pub(super) thumbnail_clip: Cell<Option<[i32; 4]>>,
     pub(super) drag_passthrough: Cell<bool>,
-    pub(super) merged_drag_hidden: Cell<bool>,
+    pub(super) capture_carrier: Cell<bool>,
     pub(super) transient_popup: Cell<bool>,
+    pub(super) floating_overlay: Cell<bool>,
+    pub(super) floating_frameless: Cell<bool>,
+    pub(super) no_activate_overlay: Cell<bool>,
+    pub(super) app_fullscreen: Cell<Option<super::fullscreen::AppFullscreen>>,
     pub ime: native_ime::SurfaceState,
+}
+
+impl NativeState {
+    pub(super) fn is_app_fullscreen(&self) -> bool {
+        self.app_fullscreen.get().is_some()
+    }
 }
 
 thread_local! {

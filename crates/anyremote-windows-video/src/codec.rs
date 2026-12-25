@@ -900,6 +900,25 @@ impl Decoder {
         self.poisoned = false;
         Ok(image)
     }
+    /// Advances the H.264 DPB reference state without copying, flushing, or
+    /// reading back the decoded output surface (used for superseded intermediate
+    /// frames in a decode burst).
+    pub(crate) fn decode_discard(
+        &mut self,
+        encoded: &[u8],
+        time: i64,
+        duration: i64,
+        wait: &Wait<'_>,
+    ) -> Result<()> {
+        ensure!(!self.poisoned, Failure::Poisoned);
+        self.poisoned = true;
+        let sample = self.decode(encoded, time, duration, wait)?;
+        drop(sample);
+        wait.check()?;
+        self.time = Some(time);
+        self.poisoned = false;
+        Ok(())
+    }
     fn decode(
         &mut self,
         encoded: &[u8],
@@ -913,17 +932,20 @@ impl Decoder {
             !encoded.is_empty() && encoded.len() <= self.max_packet_bytes,
             Failure::Protocol("invalid H.264 packet length")
         );
-        if self.time.is_none() {
-            let nals = nal_types(encoded);
+        let nals = nal_types(encoded);
+        let is_idr = nals.contains(&5);
+        let is_first = self.time.is_none();
+        if is_first {
             ensure!(
-                nals.contains(&5) && nals.contains(&7) && nals.contains(&8),
+                is_idr && nals.contains(&7) && nals.contains(&8),
                 Failure::Protocol("new decoder requires an Annex B IDR with SPS/PPS")
             );
         }
-        // The synchronous software MFT can release a retained compressed sample
-        // after its first ProcessOutput returned NEED_MORE_INPUT. Async codecs
-        // already signal output readiness; GPU decoding keeps its existing path.
-        let track_release = self.core.events.is_none() && self.core.device.is_none();
+        // Synchronous MFTs (including hardware DXVA MFTs on first IDR and the
+        // software H.264 MFT) may release a retained compressed sample shortly
+        // after returning NEED_MORE_INPUT. Tracking release gives one clean
+        // bounded wake before declaring failure.
+        let track_release = self.core.events.is_none();
         let input = input_sample(
             &self.core.transform,
             self.core.input,
@@ -933,6 +955,15 @@ impl Decoder {
             self.max_sample_bytes,
             track_release,
         )?;
+        // SAFETY: Attributes apply only to this newly created input sample.
+        unsafe {
+            if is_idr {
+                let _ = input.SetUINT32(&MFSampleExtension_CleanPoint, 1);
+            }
+            if is_first {
+                let _ = input.SetUINT32(&MFSampleExtension_Discontinuity, 1);
+            }
+        }
         self.core
             .input(&input, wait)
             .context("H.264 decoder input/event")?;

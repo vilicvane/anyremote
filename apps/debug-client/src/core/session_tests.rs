@@ -54,6 +54,7 @@ fn ordinary_desktop_resume_requires_the_original_grant_retirement_and_ready_revi
                 message: "input desktop changed".into(),
             }),
             cleanup: CleanupResult::Complete,
+            retained_press: None,
         };
         assert!(!has_attach(&deliver(&mut core, retired)));
         if change_grant {
@@ -133,6 +134,7 @@ fn interrupted_reopen_waits_for_a_fresh_barrier_and_rechecks_the_original_source
                     message: "input desktop changed".into(),
                 }),
                 cleanup: CleanupResult::Complete,
+                retained_press: None,
             },
         )
         .expect("the source can now reopen");
@@ -216,6 +218,7 @@ fn four_window_resume_waits_for_the_selected_viewport_without_losing_parked_sour
                     message: "input desktop changed".into(),
                 }),
                 cleanup: CleanupResult::Complete,
+                retained_press: None,
             },
         );
     }
@@ -576,6 +579,7 @@ fn uac_winlogon_round_trip_restores_reindexed_windows_and_auto_maps_new_elevated
                     message: "input desktop changed".into(),
                 }),
                 cleanup: CleanupResult::Complete,
+                retained_press: None,
             },
         );
     }
@@ -726,4 +730,175 @@ fn uac_winlogon_round_trip_restores_reindexed_windows_and_auto_maps_new_elevated
         !core.view_transition(),
         "pre-existing unmapped window 40 stays unmapped"
     );
+}
+
+#[test]
+fn attachment_retired_with_retained_press_preserves_gesture_lease_until_up_completes() {
+    use anyremote_session::{
+        Button, InputCommand, InputOutcome, InputSnapshot, KeyboardState, LeaseState,
+        MappedPointerPoint, PointerGestureSample, RetirementReason,
+    };
+
+    let now = Instant::now();
+    let mut core = tests::active();
+    core.mapped_pointer_gestures = true;
+    let origin = core.attachment.clone().expect("active origin");
+    core.retained.insert(origin.id, origin.clone());
+
+    // Establish a synchronized input epoch and an accepted LMB press.
+    core.reset_input(0, now).unwrap();
+    let reset_wire = core.wire;
+    let epoch = core.input.epoch();
+    core.take_effects();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: RequestId::new(reset_wire).unwrap(),
+            attachment: origin.id,
+            sequence: Some(1),
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: Vec::new(),
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    let press_id = RequestId::new(100).unwrap();
+    let down_cmd = core
+        .input
+        .pointer_command(
+            1,
+            crate::input_state::Pointer::Button {
+                point: [10, 10],
+                button: anyremote_input::Button::Left,
+                down: true,
+            },
+        )
+        .expect("down planned");
+    core.send_planned_pointer(vec![0], down_cmd, now).unwrap();
+    let down_wire = core.wire;
+    core.take_effects();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: RequestId::new(down_wire).unwrap(),
+            attachment: origin.id,
+            sequence: None,
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: vec![Button::Left],
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.input.owns_button(anyremote_input::Button::Left));
+
+    // Host retires the merged origin attachment while retaining the active press.
+    core.server(
+        ServerEvent::AttachmentRetired {
+            attachment: origin.id,
+            reason: RetirementReason::SourceClosed,
+            cleanup: CleanupResult::Complete,
+            retained_press: Some(press_id),
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.attachment.is_none());
+    assert!(!core.retained.contains_key(&origin.id));
+    assert_eq!(core.active_input_attachment(), Some(origin.id));
+    let retained = core.retained_gesture().expect("retained gesture lease installed");
+    assert_eq!(retained.attachment, origin.id);
+    assert_eq!(retained.press, press_id);
+    assert_eq!(retained.epoch, epoch);
+    assert!(core.input.synchronized());
+    assert!(core.input.owns_button(anyremote_input::Button::Left));
+    core.take_effects();
+
+    // PointerMove and Left UP continue routing onto origin.id under the same epoch.
+    let sample = PointerGestureSample {
+        press: press_id,
+        over: Some(MappedPointerPoint {
+            attachment: 99,
+            mapping_id: 5,
+            point: [40, 12],
+        }),
+    };
+    let move_id = core
+        .continue_pointer(
+            1,
+            crate::input_state::Pointer::Move([25, 12]),
+            sample,
+            now,
+        )
+        .unwrap();
+    let up_id = core
+        .continue_pointer(
+            1,
+            crate::input_state::Pointer::Button {
+                point: [25, 12],
+                button: anyremote_input::Button::Left,
+                down: false,
+            },
+            sample,
+            now,
+        )
+        .unwrap();
+    let effects = core.take_effects();
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Input(req)
+            if req.id == move_id
+                && req.attachment == origin.id
+                && matches!(req.command, InputCommand::PointerMove { epoch: e_id, .. } if e_id == epoch)
+    )));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Input(req)
+            if req.id == up_id
+                && req.attachment == origin.id
+                && matches!(req.command, InputCommand::Button { button: Button::Left, down: false, .. })
+    )));
+
+    // Completing UP clears the retained gesture lease and releases the epoch.
+    core.server(
+        ServerEvent::InputResult {
+            request_id: up_id,
+            attachment: origin.id,
+            sequence: None,
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: Vec::new(),
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    core.server(
+        ServerEvent::Lease {
+            lease: LeaseState::Available,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.retained_gesture().is_none());
+    assert!(core.active_input_attachment().is_none());
 }

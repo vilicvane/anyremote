@@ -128,6 +128,11 @@ pub enum EmbeddedEvent {
         notification_id: u32,
         window_id: Option<u64>,
     },
+    /// Authoritative snapshot of remote windows exposing SMTC playback controls.
+    MediaControlsChanged {
+        connection_id: u64,
+        controls: Vec<anyremote_session::WindowMediaControls>,
+    },
     Reply {
         id: u64,
         result: Result<(), String>,

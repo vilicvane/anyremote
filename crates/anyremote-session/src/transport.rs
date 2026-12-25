@@ -54,8 +54,15 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
     // slow-start stalls, while RFC 8312 CUBIC backs off cleanly on loss instead
     // of experimental BBRv1 growing cwnd to 10+ MiB over Tailscale/Wi-Fi.
     cubic.initial_window(256 * 1024);
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    // Cap peer delayed-ACK holdoff to 5 ms (down from RFC 9000's 25 ms default)
+    // so video stream credit acks and interactive input acks return promptly.
+    ack_freq
+        .ack_eliciting_threshold(2u32.into())
+        .max_ack_delay(Some(Duration::from_millis(5)));
     let mut config = TransportConfig::default();
     config
+        .ack_frequency_config(Some(ack_freq))
         // Control and input remain open, plus concurrent server-initiated
         // WebAuthn dynamic channels and client-initiated clipboard exchanges.
         .max_concurrent_bidi_streams(24u32.into())

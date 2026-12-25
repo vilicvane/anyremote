@@ -14,6 +14,10 @@ pub enum DesktopAction {
     },
     ActivateNotification(u32),
     DismissNotification(u32),
+    InvokeMediaControl {
+        window_id: u64,
+        action: anyremote_session::MediaControlAction,
+    },
 }
 
 impl DesktopAction {
@@ -82,6 +86,14 @@ impl DesktopAction {
                     notification_id, ..
                 },
             ) => expected == notification_id,
+            (
+                Self::InvokeMediaControl { window_id, action },
+                ServerEvent::MediaControlInvoked {
+                    window_id: ack_window,
+                    action: ack_action,
+                    ..
+                },
+            ) => window_id == ack_window && action == ack_action,
             (_, ServerEvent::Error { error, .. }) => return Err(error.message.clone()),
             _ => false,
         };
@@ -168,6 +180,14 @@ impl ClientCore {
                 id,
                 Command::DismissNotification {
                     notification_id: *notification_id,
+                },
+                now,
+            )?,
+            DesktopAction::InvokeMediaControl { window_id, action } => self.control(
+                id,
+                Command::InvokeMediaControl {
+                    window_id: *window_id,
+                    action: *action,
                 },
                 now,
             )?,

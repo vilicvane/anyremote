@@ -431,6 +431,71 @@ impl Decoder {
             }
         }
     }
+    /// Advance the H.264 reference chain for a superseded intermediate frame
+    /// without running GPU NV12 copy, D3D11 flush, or BGRA8 color conversion.
+    pub fn decode_discard(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<()> {
+        validate_limits(
+            packet.description(),
+            packet.frame_rate(),
+            self.options.max_frame_bytes,
+            self.options.max_packet_bytes,
+        )?;
+        if packet.payload_len() > self.options.max_packet_bytes {
+            return Err(Error::invalid("packet exceeds decoder byte limit"));
+        }
+        wait.check()?;
+        let rebuild = match self.state.check(packet) {
+            Ok(rebuild) => rebuild,
+            Err(error) => {
+                if error.kind() == ErrorKind::MissingKeyframe {
+                    self.reset();
+                }
+                return Err(error);
+            }
+        };
+        if rebuild || self.codec.is_none() {
+            let (selection, gpu) = match self.options.backend {
+                DecoderBackend::D3d11 => (codec::DecodeSelection::D3d11, Some(self.device.clone())),
+                DecoderBackend::Software => (codec::DecodeSelection::Software, None),
+            };
+            match codec::Decoder::new(
+                packet.description().coded_size()?,
+                packet.frame_rate(),
+                selection,
+                gpu,
+                self.options.max_frame_bytes,
+                self.options.max_packet_bytes,
+            ) {
+                Ok(codec) => self.codec = Some(codec),
+                Err(error) => {
+                    self.reset();
+                    return Err(error.into());
+                }
+            }
+        }
+        let timing = packet.timing();
+        let result = self
+            .codec
+            .as_mut()
+            .expect("decoder initialized before processing")
+            .decode_discard(
+                packet.data(),
+                timing.timestamp_100ns,
+                timing.duration_100ns,
+                &wait.native(),
+            )
+            .map_err(Error::from);
+        match result {
+            Ok(()) => {
+                self.state.accept(packet);
+                Ok(())
+            }
+            Err(error) => {
+                self.reset();
+                Err(error)
+            }
+        }
+    }
     fn decode_inner(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
         let codec = self
             .codec

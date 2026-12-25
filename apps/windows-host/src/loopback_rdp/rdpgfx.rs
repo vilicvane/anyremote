@@ -315,6 +315,28 @@ const ZGFX_TOKEN_TABLE: &[ZgfxToken] = &[
     },
 ];
 
+/// Compile-time 9-bit prefix lookup table mapping any 9-bit lookahead to its
+/// `ZGFX_TOKEN_TABLE` index (`0xFF` for invalid prefixes), replacing the
+/// per-token 40-entry linear bit-by-bit scan.
+const ZGFX_LUT_INVALID: u8 = 0xFF;
+const ZGFX_LUT: [u8; 512] = {
+    let mut lut = [ZGFX_LUT_INVALID; 512];
+    let mut i = 0usize;
+    while i < ZGFX_TOKEN_TABLE.len() {
+        let tok = ZGFX_TOKEN_TABLE[i];
+        let shift = 9 - tok.prefix_len;
+        let start = (tok.prefix_code as usize) << shift;
+        let count = 1usize << shift;
+        let mut j = 0usize;
+        while j < count {
+            lut[start + j] = i as u8;
+            j += 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
 struct BitReader<'a> {
     input: &'a [u8],
     pos: usize,
@@ -337,6 +359,45 @@ impl<'a> BitReader<'a> {
             bits_current: 0,
             nbits_current: 0,
         })
+    }
+
+    fn ensure_bits(&mut self, nbits: u8) {
+        while self.nbits_current < nbits && self.pos < self.input.len() {
+            let byte = self.input[self.pos];
+            self.pos += 1;
+            self.bits_current = (self.bits_current << 8) | u64::from(byte);
+            self.nbits_current += 8;
+        }
+    }
+
+    fn decode_zgfx_token(&mut self) -> Option<ZgfxToken> {
+        if self.bits_remaining == 0 {
+            return None;
+        }
+        self.ensure_bits(9);
+        let avail = self.nbits_current.min(self.bits_remaining.min(9) as u8);
+        if avail == 0 {
+            return None;
+        }
+        // Left-align the next `avail` bits into a 9-bit index (trailing bits 0).
+        let top = (self.bits_current >> (self.nbits_current - avail)) as usize;
+        let idx = (top << (9 - avail)) & 0x1FF;
+        let entry = ZGFX_LUT[idx];
+        if entry == ZGFX_LUT_INVALID {
+            return None;
+        }
+        let tok = ZGFX_TOKEN_TABLE[usize::from(entry)];
+        if usize::from(tok.prefix_len) > self.bits_remaining {
+            return None;
+        }
+        self.bits_remaining -= usize::from(tok.prefix_len);
+        self.nbits_current -= tok.prefix_len;
+        if self.nbits_current == 0 {
+            self.bits_current = 0;
+        } else {
+            self.bits_current &= (1u64 << self.nbits_current) - 1;
+        }
+        Some(tok)
     }
 
     fn read_bits(&mut self, nbits: u8) -> Option<u32> {
@@ -476,25 +537,7 @@ impl ZgfxDecoder {
         };
 
         while reader.bits_remaining > 0 {
-            let mut have_bits = 0u8;
-            let mut in_prefix = 0u16;
-            let mut matched_token = None;
-
-            for token in ZGFX_TOKEN_TABLE {
-                while have_bits < token.prefix_len {
-                    let Some(bit) = reader.read_bits(1) else {
-                        return false;
-                    };
-                    in_prefix = (in_prefix << 1) | (bit as u16);
-                    have_bits += 1;
-                }
-                if in_prefix == token.prefix_code {
-                    matched_token = Some(*token);
-                    break;
-                }
-            }
-
-            let Some(token) = matched_token else {
+            let Some(token) = reader.decode_zgfx_token() else {
                 return false;
             };
 

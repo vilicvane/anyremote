@@ -37,6 +37,7 @@ pub fn identify_remote_viewer(
     application_id: &str,
     window_key: Option<&str>,
     display_key: Option<&str>,
+    media_invoker: Option<std::sync::Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>>,
 ) -> Result<(), String> {
     let hwnd_raw = hwnd;
     let hwnd = ::windows::Win32::Foundation::HWND(hwnd as _);
@@ -57,7 +58,7 @@ pub fn identify_remote_viewer(
             jumplist::UnmapTarget::Display(key.to_owned()),
         );
     }
-    mapped_assets::bind(hwnd, window_key).map_err(|e| e.to_string())
+    mapped_assets::bind(hwnd, window_key, media_invoker).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -83,6 +84,16 @@ pub(crate) fn request_remote_attention(key: &str) {
 pub(crate) fn apply_remote_viewer_asset(key: &str, asset: &anyremote_session::WindowAsset) {
     if let Err(error) = mapped_assets::apply(key, asset) {
         diagnostic!("Cannot update mapped taskbar artwork: {error}");
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_remote_media_controls(
+    key: &str,
+    controls: Option<anyremote_session::WindowMediaControls>,
+) {
+    if let Err(error) = mapped_assets::apply_media_controls(key, controls) {
+        diagnostic!("Cannot update mapped taskbar media controls: {error}");
     }
 }
 

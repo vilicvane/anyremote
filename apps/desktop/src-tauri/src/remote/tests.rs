@@ -17,6 +17,9 @@ pub(super) fn source() -> EmbeddedDirectory {
         frame: None,
         mode: None,
         transient_popup: false,
+        floating_overlay: false,
+        no_activate: false,
+        fullscreen: false,
         geometry: Geometry {
             position_revision: 1,
             layout_revision: 1,
