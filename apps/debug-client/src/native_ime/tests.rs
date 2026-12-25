@@ -602,6 +602,15 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
             "vk=0x{vk:02x}"
         );
     }
+    // Unwrapped modifiers (such as VK_SHIFT while Pinyin/WeType is in English
+    // mode) must still run TranslateMessage so solo Shift toggles back to CN.
+    for vk in [0x10u16, 0x11, 0x12, 0xa0, 0xa1] {
+        assert_eq!(
+            classify_key_outside_composition(vk, Some(vk), false, false, false, false),
+            NonComposingRoute::TranslateAndRemote(vk),
+            "unwrapped modifier vk=0x{vk:02x}"
+        );
+    }
 
     write_local(|s| *s = Local::default());
 }

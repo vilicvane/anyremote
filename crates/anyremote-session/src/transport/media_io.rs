@@ -98,6 +98,30 @@ pub struct AudioSender {
 }
 
 impl AudioSender {
+    /// Send a negotiated 10 ms Opus packet as an unreliable QUIC datagram when
+    /// negotiated by the peer and within the current path MTU. Returns
+    /// `Ok(false)` when callers should fall back to a disposable uni-stream
+    /// (for example PCM packets, older peers, or temporary MTU shrinkage).
+    pub fn try_send_datagram(&self, frame: &AudioPacket) -> Result<bool> {
+        let AudioPacket::Opus { .. } = frame else {
+            return Ok(false);
+        };
+        let Some(max_size) = self.connection.max_datagram_size() else {
+            return Ok(false);
+        };
+        let encoded = audio::encode_opus_datagram(frame)?;
+        if encoded.len() > max_size {
+            return Ok(false);
+        }
+        match self.connection.send_datagram(encoded.into()) {
+            Ok(()) => Ok(true),
+            Err(quinn::SendDatagramError::TooLarge)
+            | Err(quinn::SendDatagramError::UnsupportedByPeer)
+            | Err(quinn::SendDatagramError::Disabled) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Submit an explicitly negotiated APP packet with the shared audio credit.
     pub async fn start_app(
         &mut self,
@@ -243,6 +267,10 @@ impl MediaReceiver {
         loop {
             tokio::select! {
                 biased;
+                datagram = self.connection.read_datagram() => {
+                    let bytes = datagram?;
+                    return Ok(MediaPacket::Audio(audio::decode_opus_datagram(&bytes)?));
+                }
                 result = self.reads.join_next(), if !self.reads.is_empty() => {
                     return result.context("media reader ended")?.context("media reader panicked")?;
                 }

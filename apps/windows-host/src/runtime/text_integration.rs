@@ -99,7 +99,9 @@ impl Runtime {
                                 "text target is outside the authorized window family",
                             )
                         })?;
-                    let snapshot = target.snapshot().map_err(crate::text::control_failure)?;
+                    let snapshot = target
+                        .snapshot_settled()
+                        .map_err(crate::text::control_failure)?;
                     if !snapshot.foreground
                         || !snapshot.enabled
                         || !snapshot.visible

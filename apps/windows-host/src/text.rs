@@ -494,7 +494,7 @@ impl TextHost {
         self.next_generation = generation
             .checked_add(1)
             .ok_or_else(|| failure(FailureKind::Unavailable, "text generation exhausted"))?;
-        let snapshot = target.snapshot().map_err(control_failure)?;
+        let snapshot = target.snapshot_settled().map_err(control_failure)?;
         let layout_revision = snapshot.layout_revision;
         let session = match self.installation.clone() {
             Some(dll) => {

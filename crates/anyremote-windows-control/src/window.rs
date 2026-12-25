@@ -1092,6 +1092,19 @@ impl TrackedWindow {
         Ok(snapshot)
     }
 
+    /// Read live physical geometry and state, retrying briefly if an unrelated
+    /// native WinEvent (such as a hover tooltip or toast popup) lands during
+    /// the short query window (`Error::StateChanged`).
+    pub fn snapshot_settled(&self) -> Result<WindowSnapshot, Error> {
+        for attempt in 0..4 {
+            match self.snapshot() {
+                Err(Error::StateChanged) if attempt < 3 => continue,
+                other => return other,
+            }
+        }
+        unreachable!()
+    }
+
     fn read_snapshot(&self) -> Result<WindowSnapshot, Error> {
         // SAFETY: Changes only this thread's DPI context and restores it before returning.
         let context =

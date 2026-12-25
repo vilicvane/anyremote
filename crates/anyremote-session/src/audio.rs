@@ -161,6 +161,55 @@ pub async fn read_payload(reader: &mut (impl AsyncRead + Unpin)) -> Result<PcmFr
     Ok(frame)
 }
 
+pub(crate) fn encode_opus_datagram(frame: &AudioPacket) -> Result<Vec<u8>> {
+    let AudioPacket::Opus { header, payload } = frame else {
+        anyhow::bail!("audio datagram requires an Opus10 packet");
+    };
+    header.validate()?;
+    ensure!(
+        header.frames == OPUS_FRAMES && payload.len() == OPUS_BYTES,
+        "invalid Opus10 packet extent"
+    );
+    let header_bytes = serde_json::to_vec(header)?;
+    ensure!(
+        header_bytes.len() <= MAX_HEADER_BYTES,
+        "audio header too large"
+    );
+    let mut encoded = Vec::with_capacity(OPUS_MAGIC.len() + 4 + header_bytes.len() + payload.len());
+    encoded.extend_from_slice(&OPUS_MAGIC);
+    encoded.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    encoded.extend_from_slice(&header_bytes);
+    encoded.extend_from_slice(payload);
+    Ok(encoded)
+}
+
+pub(crate) fn decode_opus_datagram(bytes: &[u8]) -> Result<AudioPacket> {
+    ensure!(
+        bytes.len() >= OPUS_MAGIC.len() + 4 && bytes[..4] == OPUS_MAGIC,
+        "unrecognized audio datagram format"
+    );
+    let size = u32::from_le_bytes(bytes[4..8].try_into().expect("4-byte header length")) as usize;
+    ensure!(
+        (1..=MAX_HEADER_BYTES).contains(&size),
+        "invalid audio header size"
+    );
+    let payload_start = 8 + size;
+    ensure!(
+        bytes.len() == payload_start + OPUS_BYTES,
+        "audio datagram extent differs from negotiated Opus10 packet"
+    );
+    let header: PcmHeader = serde_json::from_slice(&bytes[8..payload_start])?;
+    header.validate()?;
+    ensure!(
+        header.frames == OPUS_FRAMES,
+        "invalid negotiated Opus duration"
+    );
+    Ok(AudioPacket::Opus {
+        header,
+        payload: bytes[payload_start..].to_vec(),
+    })
+}
+
 pub(crate) async fn read_opus_payload(
     reader: &mut (impl AsyncRead + Unpin),
 ) -> Result<AudioPacket> {
@@ -264,9 +313,18 @@ mod tests {
                 .is_err()
         );
         let bad = AudioPacket::Opus {
-            header,
+            header: header.clone(),
             payload: vec![0; OPUS_BYTES + 1],
         };
         assert!(write_packet(&mut Vec::new(), &bad).await.is_err());
+
+        let datagram = encode_opus_datagram(&packet).unwrap();
+        assert_eq!(decode_opus_datagram(&datagram).unwrap(), packet);
+        assert!(decode_opus_datagram(&datagram[..datagram.len() - 1]).is_err());
+        let mut extra = datagram.clone();
+        extra.push(0);
+        assert!(decode_opus_datagram(&extra).is_err());
+        assert!(encode_opus_datagram(&bad).is_err());
+        let _ = header;
     }
 }

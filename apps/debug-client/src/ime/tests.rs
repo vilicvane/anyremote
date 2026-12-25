@@ -539,6 +539,7 @@ fn transient_window_open_busy_retries_with_bounded_backoff_and_recovers() {
     );
     // Before backoff elapses, next_at waits and exposes a wake deadline.
     let wake = ime.deadline().expect("transient Busy schedules retry");
+    assert!(ime.is_opening_or_retrying());
     assert!(wake > start);
     assert!(ime.next_at(Some(TARGET), AUTH, None, start).is_none());
 
@@ -546,9 +547,32 @@ fn transient_window_open_busy_retries_with_bounded_backoff_and_recovers() {
     let retry = ime.next_at(Some(TARGET), AUTH, None, wake).unwrap();
     assert!(matches!(retry, TextCommand::Open { window_id: 20 }));
     ime.sent(2, &retry);
+    assert!(ime.is_opening_or_retrying());
     ime.server_at(&reply(2, snapshot(true)), wake);
     assert!(ime.editor().is_some());
+    assert!(!ime.is_opening_or_retrying());
     assert!(ime.deadline().is_none());
+
+    // Pre-mutation Err(Busy) on Apply must not brick the live lease.
+    let editor = ime.editor().unwrap();
+    ime.enqueue(editor, Edit::Start);
+    let apply = ime.next_at(Some(TARGET), AUTH, None, wake).unwrap();
+    ime.sent(3, &apply);
+    ime.server_at(
+        &ServerEvent::TextResult {
+            request_id: RequestId::new(3).unwrap(),
+            attachment: 10,
+            generation: Some(9),
+            outcome: Err(Failure::new(
+                FailureKind::Busy,
+                "window changed during observation",
+            )),
+            cleanup: None,
+        },
+        wake,
+    );
+    assert!(ime.editor().is_some());
+    assert!(ime.editor().unwrap() != editor);
 }
 
 #[test]

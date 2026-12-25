@@ -88,6 +88,10 @@ impl HostNetTelemetry {
         self.audio_in_flight.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn on_audio_datagram(&self) {
+        self.audio_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn on_audio_finish(&self) {
         let _ = self
             .audio_in_flight
@@ -425,26 +429,43 @@ async fn client(
         let mut in_flight: JoinSet<(u64, Result<()>)> = JoinSet::new();
         let mut rate = AdaptiveRateController::new(Instant::now());
         let mut closed = false;
+        let sample_rate = async |rate: &mut AdaptiveRateController,
+                                 conn: &anyremote_session::passkey::Connection,
+                                 bridge: &Bridge,
+                                 id: u64| {
+            let stats = conn.stats();
+            if let Some(scale_pct) = rate.sample(
+                Instant::now(),
+                stats.path.rtt.as_millis() as u64,
+                stats.path.sent_packets,
+                stats.path.lost_packets,
+                stats.path.congestion_events,
+            ) {
+                let _ = bridge
+                    .send(Message::BitrateScale {
+                        connection: id,
+                        scale_pct,
+                    })
+                    .await;
+            }
+        };
         loop {
             tokio::select! {
                 biased;
                 Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
                     let (attachment, result) = done.context("video ack task panicked")?;
                     video_telemetry.on_video_finish(result.is_ok());
-                    let stats = video_conn.stats();
-                    if let Some(scale_pct) = rate.sample(
-                        Instant::now(),
-                        stats.path.rtt.as_millis() as u64,
-                        stats.path.sent_packets,
-                        stats.path.lost_packets,
-                        stats.path.congestion_events,
-                    ) {
+                    if result.is_err()
+                        && let Some(scale_pct) = rate.on_delivery_failure(Instant::now())
+                    {
                         let _ = bridge
                             .send(Message::BitrateScale {
                                 connection: id,
                                 scale_pct,
                             })
                             .await;
+                    } else {
+                        sample_rate(&mut rate, &video_conn, &bridge, id).await;
                     }
                     bridge
                         .send(Message::MediaSent {
@@ -456,6 +477,12 @@ async fn client(
                     if let Err(error) = result {
                         crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
                     }
+                }
+                // Only armed while a video frame is actively in flight so a
+                // stalled transfer backs off bitrate within 250 ms instead of
+                // waiting for the full 2 s transmission deadline; zero idle timer.
+                _ = tokio::time::sleep(AdaptiveRateController::SAMPLE_INTERVAL), if !in_flight.is_empty() => {
+                    sample_rate(&mut rate, &video_conn, &bridge, id).await;
                 }
                 maybe_frame = media_receiver.recv(), if !closed => {
                     let Some(delivery) = maybe_frame else {
@@ -480,6 +507,14 @@ async fn client(
                         }
                         Err(error) => {
                             video_telemetry.on_video_start_failed();
+                            if let Some(scale_pct) = rate.on_delivery_failure(Instant::now()) {
+                                let _ = bridge
+                                    .send(Message::BitrateScale {
+                                        connection: id,
+                                        scale_pct,
+                                    })
+                                    .await;
+                            }
                             bridge
                                 .send(Message::MediaSent {
                                     connection: id,
@@ -714,6 +749,17 @@ async fn send_audio(
                     telemetry.on_audio_drop();
                     continue;
                 }
+                match sender.try_send_datagram(&delivery.frame) {
+                    Ok(true) => {
+                        telemetry.on_audio_datagram();
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        telemetry.on_audio_drop();
+                        continue;
+                    }
+                }
                 let started = tokio::select! {
                     biased;
                     _ = delivery.allowed.changed() => continue,
@@ -738,13 +784,16 @@ async fn send_audio(
     }
 }
 
-/// Lightweight AIMD bitrate scaler driven by QUIC path telemetry (`rtt`, packet
-/// loss ratio, and congestion events). Keeps scrolling responsive over Wi-Fi /
-/// Tailscale instead of driving `cwnd` into bufferbloat collapse.
+/// Lightweight AIMD bitrate scaler driven by QUIC path telemetry (`rtt`,
+/// queueing delay over rolling `min_rtt`, packet loss ratio, congestion events,
+/// and delivery deadline expirations). Keeps scrolling and focus switches
+/// responsive over Wi-Fi / Tailscale instead of driving into bufferbloat.
 struct AdaptiveRateController {
     scale_pct: u8,
     last_sample: Instant,
     last_change: Instant,
+    min_rtt_ms: Option<u64>,
+    min_rtt_updated: Instant,
     prev_sent: u64,
     prev_lost: u64,
     prev_cong: u64,
@@ -754,7 +803,9 @@ struct AdaptiveRateController {
 impl AdaptiveRateController {
     const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
     const INCREASE_COOLDOWN: Duration = Duration::from_millis(500);
+    const MIN_RTT_WINDOW: Duration = Duration::from_secs(30);
     const HIGH_RTT_MS: u64 = 90;
+    const QUEUE_DELAY_MS: u64 = 45;
     const CLEAN_RTT_MS: u64 = 45;
 
     fn new(now: Instant) -> Self {
@@ -762,10 +813,25 @@ impl AdaptiveRateController {
             scale_pct: 100,
             last_sample: now,
             last_change: now,
+            min_rtt_ms: None,
+            min_rtt_updated: now,
             prev_sent: 0,
             prev_lost: 0,
             prev_cong: 0,
             initialized: false,
+        }
+    }
+
+    fn on_delivery_failure(&mut self, now: Instant) -> Option<u8> {
+        let next = ((u32::from(self.scale_pct) * 3) / 4)
+            .max(u32::from(crate::encoder_worker::MIN_RATE_SCALE_PCT)) as u8;
+        self.last_sample = now;
+        if next != self.scale_pct {
+            self.scale_pct = next;
+            self.last_change = now;
+            Some(next)
+        } else {
+            None
         }
     }
 
@@ -781,6 +847,8 @@ impl AdaptiveRateController {
             self.initialized = true;
             self.last_sample = now;
             self.last_change = now;
+            self.min_rtt_ms = Some(rtt_ms);
+            self.min_rtt_updated = now;
             self.prev_sent = sent_packets;
             self.prev_lost = lost_packets;
             self.prev_cong = congestion_events;
@@ -789,6 +857,21 @@ impl AdaptiveRateController {
         if now.saturating_duration_since(self.last_sample) < Self::SAMPLE_INTERVAL {
             return None;
         }
+        let min_rtt = match self.min_rtt_ms {
+            Some(prev)
+                if rtt_ms >= prev
+                    && now.saturating_duration_since(self.min_rtt_updated)
+                        < Self::MIN_RTT_WINDOW =>
+            {
+                prev
+            }
+            _ => {
+                self.min_rtt_ms = Some(rtt_ms);
+                self.min_rtt_updated = now;
+                rtt_ms
+            }
+        };
+        let queue_delay_ms = rtt_ms.saturating_sub(min_rtt);
         let delta_sent = sent_packets.saturating_sub(self.prev_sent);
         let delta_lost = lost_packets.saturating_sub(self.prev_lost);
         let delta_cong = congestion_events.saturating_sub(self.prev_cong);
@@ -798,12 +881,16 @@ impl AdaptiveRateController {
         self.prev_cong = congestion_events;
 
         let high_loss = delta_sent >= 20 && delta_lost.saturating_mul(100) >= delta_sent * 2;
-        let congested = delta_cong > 0 || high_loss || rtt_ms >= Self::HIGH_RTT_MS;
+        let congested = delta_cong > 0
+            || high_loss
+            || rtt_ms >= Self::HIGH_RTT_MS
+            || queue_delay_ms >= Self::QUEUE_DELAY_MS;
         let next = if congested {
             ((u32::from(self.scale_pct) * 3) / 4)
                 .max(u32::from(crate::encoder_worker::MIN_RATE_SCALE_PCT)) as u8
         } else if delta_lost == 0
             && rtt_ms <= Self::CLEAN_RTT_MS
+            && queue_delay_ms < Self::QUEUE_DELAY_MS / 2
             && now.saturating_duration_since(self.last_change) >= Self::INCREASE_COOLDOWN
         {
             self.scale_pct.saturating_add(10).min(100)
@@ -830,35 +917,37 @@ mod rate_tests {
         let mut rate = AdaptiveRateController::new(t0);
         assert_eq!(rate.sample(t0, 15, 100, 0, 0), None);
 
-        // Congestion event triggers immediate multiplicative decrease (100 -> 75 -> 56 -> 42 -> 35).
+        // Queueing delay (+50 ms above 15 ms baseline) backs off even below 90 ms absolute RTT.
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(250), 30, 300, 5, 1),
+            rate.sample(t0 + Duration::from_millis(250), 65, 200, 0, 0),
             Some(75)
         );
+        // Delivery failure backs off immediately without waiting for sample interval.
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(500), 120, 500, 5, 1),
+            rate.on_delivery_failure(t0 + Duration::from_millis(300)),
             Some(56)
         );
+        // Congestion event continues multiplicative decrease (56 -> 42 -> 35).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(750), 30, 700, 15, 1),
+            rate.sample(t0 + Duration::from_millis(600), 30, 500, 15, 1),
             Some(42)
         );
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_000), 30, 900, 25, 2),
+            rate.sample(t0 + Duration::from_millis(900), 30, 700, 25, 2),
             Some(crate::encoder_worker::MIN_RATE_SCALE_PCT)
         );
 
         // Clean path holds briefly during cooldown, then steps up +10% every 500 ms.
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_250), 15, 1_100, 25, 2),
+            rate.sample(t0 + Duration::from_millis(1_150), 15, 900, 25, 2),
             None
         );
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_500), 15, 1_300, 25, 2),
+            rate.sample(t0 + Duration::from_millis(1_400), 15, 1_100, 25, 2),
             Some(45)
         );
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(2_000), 15, 1_500, 25, 2),
+            rate.sample(t0 + Duration::from_millis(1_900), 15, 1_300, 25, 2),
             Some(55)
         );
     }

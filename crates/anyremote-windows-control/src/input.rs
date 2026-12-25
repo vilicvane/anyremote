@@ -402,7 +402,7 @@ fn validate_hover_window(
 ) -> Result<POINT, Error> {
     Desktop::current()?.ensure_active()?;
     ensure_no_physical_buttons_held()?;
-    let current = target.snapshot()?;
+    let current = target.snapshot_settled()?;
     if !current.visible || !current.enabled || current.minimized {
         return Err(Error::StateChanged);
     }
@@ -1983,7 +1983,11 @@ impl InputController {
                 return Err(Error::ForeignInput(button.virtual_key()));
             }
         }
-        let current = self.keyboard.backend().find(geometry.id)?.snapshot()?;
+        let current = self
+            .keyboard
+            .backend()
+            .find(geometry.id)?
+            .snapshot_settled()?;
         self.keyboard
             .backend()
             .eligible_target(&current, &self.keyboard.state().pressed)?;
@@ -2006,7 +2010,11 @@ impl InputController {
                 return Err(Error::ForeignInput(button.virtual_key()));
             }
         }
-        let current = self.keyboard.backend().find(geometry.id)?.snapshot()?;
+        let current = self
+            .keyboard
+            .backend()
+            .find(geometry.id)?
+            .snapshot_settled()?;
         self.keyboard
             .backend()
             .eligible_target(&current, &self.keyboard.state().pressed)?;

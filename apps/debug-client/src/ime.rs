@@ -160,6 +160,16 @@ impl Ime {
             .flatten()
     }
 
+    /// True while a text lease is actively opening or backing off after a
+    /// transient pre-mutation `Busy`/`FocusLost` rejection. Callers keep the
+    /// HWND's local HIMC attached during this short window so Windows 11 does
+    /// not flash IME to English or disable Shift toggles.
+    pub fn is_opening_or_retrying(&self) -> bool {
+        !self.blocked
+            && !self.retiring
+            && (matches!(self.pending, Some((_, Request::Open))) || self.open_retry.is_some())
+    }
+
     pub fn editor(&self) -> Option<Editor> {
         let context = self.context.as_ref()?;
         if self.blocked || self.retiring || !(context.can_insert || context.supported) {
@@ -553,7 +563,44 @@ impl Ime {
                             self.observe(&reply.context, None);
                         }
                     }
-                    Ok(_) | Err(_) => {
+                    Ok(_) => {
+                        self.stop_editing();
+                    }
+                    Err(failure) if request == Request::Apply && cleanup.is_none() => {
+                        match failure.kind {
+                            anyremote_text::FailureKind::Busy => {
+                                // Pre-mutation Busy on Apply (e.g. concurrent
+                                // catalog observation race): discard only the
+                                // unapplied local edit without bricking the
+                                // live text lease.
+                                self.edits.clear();
+                                self.composition = None;
+                                self.input_lifetime = self.input_lifetime.saturating_add(1);
+                            }
+                            anyremote_text::FailureKind::StaleContext
+                            | anyremote_text::FailureKind::FocusLost
+                            | anyremote_text::FailureKind::Cancelled
+                                if target.desktop_revision.is_none() =>
+                            {
+                                // Pre-mutation lease loss without native
+                                // mutation: reopen with bounded backoff instead
+                                // of locking IME out until refocus.
+                                self.edits.clear();
+                                self.composition = None;
+                                self.generation = None;
+                                self.context = None;
+                                self.geometry = None;
+                                self.input_lifetime = self.input_lifetime.saturating_add(1);
+                                if self.schedule_open_retry(target, now) {
+                                    self.target = None;
+                                } else {
+                                    self.stop_editing();
+                                }
+                            }
+                            _ => self.stop_editing(),
+                        }
+                    }
+                    Err(_) => {
                         self.stop_editing();
                     }
                 }

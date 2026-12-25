@@ -371,12 +371,31 @@ pub(crate) fn sync(
     context: Option<&Context>,
     placement: Option<ImePlacement>,
 ) {
+    sync_with_policy(hwnd, editor, context, placement, false);
+}
+
+pub(crate) fn sync_with_policy(
+    hwnd: HWND,
+    editor: Option<Editor>,
+    context: Option<&Context>,
+    placement: Option<ImePlacement>,
+    keep_ime_attached: bool,
+) {
     let _scope = viewer::enter_window(hwnd);
     // Native focus notifications can be in flight while the protocol queue
     // drains. Never repopulate an unfocused window's local document cache.
     // SAFETY: this queries the focus of the surface's owning thread.
-    let editor = editor.filter(|_| unsafe { GetFocus() } == hwnd);
+    let focused = unsafe { GetFocus() } == hwnd;
+    let editor = editor.filter(|_| focused);
     if editor.is_none() {
+        if focused && keep_ime_attached {
+            // Transient text-lease open/retry (e.g. host Busy during a Toast
+            // notification or catalog WinEvent): clear local editor metadata
+            // without detaching the HWND's HIMC so Windows 11 does not flash
+            // the IME to English or ignore Shift mode toggles mid-retry.
+            update_document(hwnd, None, None, None, false);
+            return;
+        }
         physical_only(hwnd, true);
         return;
     }
@@ -635,11 +654,12 @@ fn classify_key_outside_composition(
     }
     let wrapped = raw_vk == VK_PROCESSKEY.0;
     if is_modifier_or_lock_vk(vk) {
-        return if wrapped {
-            NonComposingRoute::TranslateAndRemote(vk)
-        } else {
-            NonComposingRoute::DirectRemote(vk)
-        };
+        // Always pass modifier/lock keys through TranslateMessage while local
+        // IME is attached, even when not wrapped as VK_PROCESSKEY (for example
+        // Microsoft Pinyin / WeType in English mode delivers raw VK_SHIFT).
+        // TranslateMessage never emits WM_CHAR for bare modifiers, and both CN
+        // and EN modes need Shift to reach the local IME to toggle cleanly.
+        return NonComposingRoute::TranslateAndRemote(vk);
     }
     if !wrapped {
         return NonComposingRoute::DirectRemote(vk);

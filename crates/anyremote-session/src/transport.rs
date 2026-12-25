@@ -49,23 +49,28 @@ pub fn format_connection_stats(conn: &Connection) -> String {
 }
 
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    // 256 KiB initial window delivers a high-DPI desktop IDR in ~1 RTT on LAN
-    // without slow-start stalls, while BBR avoids Cubic's cwnd collapse on
-    // transient Wi-Fi/Tailscale single-packet losses.
-    bbr.initial_window(256 * 1024);
+    let mut cubic = quinn::congestion::CubicConfig::default();
+    // 256 KiB initial window delivers a high-DPI IDR in ~1 RTT on LAN without
+    // slow-start stalls, while RFC 8312 CUBIC backs off cleanly on loss instead
+    // of experimental BBRv1 growing cwnd to 10+ MiB over Tailscale/Wi-Fi.
+    cubic.initial_window(256 * 1024);
     let mut config = TransportConfig::default();
     config
         // Control and input remain open, plus concurrent server-initiated
         // WebAuthn dynamic channels and client-initiated clipboard exchanges.
         .max_concurrent_bidi_streams(24u32.into())
         .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
-        .send_window(16 * 1024 * 1024)
-        .stream_receive_window((8u32 * 1024 * 1024).into())
-        .receive_window((16u32 * 1024 * 1024).into())
+        // Cap in-flight buffering to bound worst-case interactive bufferbloat
+        // while preserving >1 Gbps LAN throughput for video and file exchange.
+        .send_window(2 * 1024 * 1024)
+        .stream_receive_window((1024u32 * 1024).into())
+        .receive_window((4u32 * 1024 * 1024).into())
         .initial_rtt(Duration::from_millis(30))
-        .congestion_controller_factory(Arc::new(bbr))
-        .datagram_receive_buffer_size(None)
+        .congestion_controller_factory(Arc::new(cubic))
+        // RFC 9221 unreliable datagrams carry 10 ms Opus audio packets without
+        // per-packet uni-stream open/FIN/RESET_STREAM churn or stale retries.
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .datagram_send_buffer_size(64 * 1024)
         // Peer liveness only; these timers never batch input or media.
         .max_idle_timeout(Some(
             Duration::from_secs(30).try_into().expect("valid timeout"),

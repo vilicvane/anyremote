@@ -292,11 +292,13 @@ impl Client {
             }
         }
         let editor = self.ime.local_editor(target, placement);
-        crate::native_ime::sync(
+        let keep_ime_attached = target.is_some() && self.ime.is_opening_or_retrying();
+        crate::native_ime::sync_with_policy(
             self.view.viewer.surface_hwnd(),
             editor,
             self.ime.context(),
             placement,
+            keep_ime_attached,
         );
         if self.ime_unavailable && editor.is_some() {
             self.ime_unavailable = false;

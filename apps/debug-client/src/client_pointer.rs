@@ -1294,10 +1294,18 @@ impl Client {
             self.core.input.synchronized() && !self.core.input.arming() && self.core.foreground();
         if hit == anyremote_session::WindowHit::Client {
             self.view.viewer.clear_native_frame_click();
+            let dpi = self
+                .view
+                .viewer
+                .local_viewport(header.attachment)
+                .map_or(96, |v| v.dpi)
+                .max(96);
             self.recent_client_hit = crate::hit_test::RecentClientHit::from_hit(
                 &header,
                 test.window,
                 test.point,
+                dpi,
+                self.view.viewer.has_hidden_caption(),
                 Instant::now(),
             );
         } else {

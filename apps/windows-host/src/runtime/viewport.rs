@@ -363,7 +363,7 @@ impl Runtime {
                 snapshot.client.height().max(1),
             ];
             let active_mut = self.active.as_mut().context("attachment retired")?;
-            active_mut.view.request_keyframe();
+            active_mut.view.refresh_frame();
             let min_mapping_id = active_mut.view.last_mapping_id().max(1);
             self.control_event(
                 connection,

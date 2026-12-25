@@ -1687,6 +1687,7 @@ impl Runtime {
         &mut self,
         meta: &crate::notifications::ActivatedNotificationMeta,
     ) -> Option<u64> {
+        let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
         let matched = self
             .catalog
             .members
@@ -1709,8 +1710,16 @@ impl Runtime {
                             .as_deref()
                             .is_some_and(|n| n.eq_ignore_ascii_case(name))
                     });
-                (group_match || name_match).then_some((
+                let exe_match = aumid_exe.is_some_and(|exe| {
+                    m.app_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(exe))
+                        || process_exe_filename(m.snapshot.pid)
+                            .is_some_and(|file| file.eq_ignore_ascii_case(exe))
+                });
+                (group_match || name_match || exe_match).then_some((
                     group_match,
+                    name_match,
                     !m.snapshot.minimized,
                     m.snapshot.foreground,
                     std::cmp::Reverse(m.z_order),
@@ -1719,9 +1728,9 @@ impl Runtime {
                     m.snapshot.minimized,
                 ))
             })
-            .max_by_key(|k| (k.0, k.1, k.2, k.3));
+            .max_by_key(|k| (k.0, k.1, k.2, k.3, k.4));
 
-        if let Some((_, _, _, _, window_id, hwnd, minimized)) = matched {
+        if let Some((_, _, _, _, _, window_id, hwnd, minimized)) = matched {
             // SAFETY: restores/foregrounds an authorized live desktop window on this session.
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
@@ -1762,7 +1771,14 @@ impl Runtime {
             return None;
         }
 
-        if let Some(aumid) = meta.aumid.as_deref().filter(|s| !s.is_empty()) {
+        // Skip raw KnownFolder-GUID executable paths (`{GUID}\...\foo.exe`)
+        // that `IApplicationActivationManager::ActivateApplication` rejects
+        // with E_INVALIDARG (0x80070057) when unregistered in AppsFolder.
+        if let Some(aumid) = meta
+            .aumid
+            .as_deref()
+            .filter(|s| !s.is_empty() && known_folder_aumid_exe_name(s).is_none())
+        {
             let aumid = aumid.to_owned();
             std::thread::spawn(move || {
                 if let Err(err) = crate::applications::activate_aumid(&aumid) {
@@ -3757,6 +3773,41 @@ fn timeout_ms_until(deadline: Instant, now: Instant) -> u32 {
         .min(u128::from(u32::MAX - 1)) as u32
 }
 
+/// Extracts the executable filename (e.g. `powershell.exe`) from a Win32
+/// KnownFolder-GUID AUMID such as
+/// `{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe`.
+/// Returns `None` for normal packaged or registered AppUserModelIDs.
+fn known_folder_aumid_exe_name(aumid: &str) -> Option<&str> {
+    let trimmed = aumid.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("}\\") {
+        return None;
+    }
+    let name = trimmed.rsplit(['\\', '/']).next()?;
+    let lower_exe = name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe");
+    lower_exe.then_some(name)
+}
+
+fn process_exe_filename(pid: u32) -> Option<String> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Query-only process handle closed immediately after image name query.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let path = crate::app_identity::process_image_path(handle);
+    // SAFETY: Closes the handle opened immediately above.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    path?
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -3898,5 +3949,20 @@ mod target_tests {
             .map(|target| target.id())
             .collect();
         assert_eq!(authorized_ids, [root.id(), dialog.id(), dropdown.id()]);
+    }
+
+    #[test]
+    fn known_folder_aumid_exe_name_identifies_win32_path_aumids_only() {
+        assert_eq!(
+            known_folder_aumid_exe_name(
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+            ),
+            Some("powershell.exe")
+        );
+        assert_eq!(
+            known_folder_aumid_exe_name("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            None
+        );
+        assert_eq!(known_folder_aumid_exe_name("AnyRemote.Desktop"), None);
     }
 }

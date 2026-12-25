@@ -198,7 +198,7 @@ impl Runtime {
                 }) {
                 Ok((hit, work)) => {
                     if hit.observe_root
-                        && let Ok(before) = work.target.snapshot()
+                        && let Ok(before) = work.target.snapshot_settled()
                     {
                         let layout_generation = query.layout_generation.filter(|&generation| {
                             self.landing_generation(query.connection, query.attachment)
@@ -296,7 +296,7 @@ impl Runtime {
                 return false;
             };
             let [x, y] = offer.anchor;
-            view.target.snapshot().is_ok_and(|now| {
+            view.target.snapshot_settled().is_ok_and(|now| {
                 caption_press_matches(
                     &offer.original,
                     &now,

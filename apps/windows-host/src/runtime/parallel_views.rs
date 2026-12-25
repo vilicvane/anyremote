@@ -494,9 +494,11 @@ impl Runtime {
         if let ViewResources::Window(window) = &mut next.view {
             let _ = window.stream.set_active_mode(false, true);
         }
-        // A fresh frame plus the caller's new KeyboardReset/BeginClick is still
-        // required; selection never synthesizes an epoch or native activation.
-        next.view.request_keyframe();
+        // A fresh mapping frame plus the caller's new KeyboardReset/BeginClick
+        // is still required; selection never synthesizes an epoch or native
+        // activation. Use a lightweight delta refresh when the client already
+        // has a live decode chain instead of forcing a full IDR on every switch.
+        next.view.refresh_frame();
         self.active = Some(next);
         self.worker = worker;
         self.worker_error = None;

@@ -242,6 +242,64 @@ async fn negotiated_opus_requires_exactly_one_packet_and_fin() -> anyhow::Result
 }
 
 #[tokio::test]
+async fn negotiated_opus_datagram_delivers_without_uni_streams_and_pcm_falls_back()
+-> anyhow::Result<()> {
+    use anyremote_session::{
+        MediaPacket,
+        audio::{AudioPacket, OPUS_BYTES, OPUS_FRAMES, PcmFrame, PcmHeader},
+    };
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+    let opus = AudioPacket::Opus {
+        header: PcmHeader {
+            attachment: 4,
+            generation: 2,
+            sequence: 7,
+            frames: OPUS_FRAMES,
+            device_position: 3360,
+            qpc_100ns: 42_000,
+            timestamp_valid: true,
+            discontinuity: false,
+            silent: false,
+        },
+        payload: vec![0x5a; OPUS_BYTES],
+    };
+    let pcm = AudioPacket::Pcm(PcmFrame {
+        header: PcmHeader {
+            attachment: 4,
+            generation: 2,
+            sequence: 8,
+            frames: 480,
+            device_position: 3840,
+            qpc_100ns: 52_000,
+            timestamp_valid: true,
+            discontinuity: false,
+            silent: false,
+        },
+        pcm: vec![0x11; 480 * 4],
+    });
+    let sender = host.audio_sender();
+    let mut receiver = client.media_receiver();
+
+    assert!(
+        sender.try_send_datagram(&opus)?,
+        "Opus10 must use QUIC unreliable datagrams when peer negotiates them"
+    );
+    let received = tokio::time::timeout(Duration::from_secs(2), receiver.recv_packet()).await??;
+    assert!(matches!(received, MediaPacket::Audio(value) if value == opus));
+    assert_eq!(
+        host.connection.stats().frame_tx.reset_stream,
+        0,
+        "datagram audio must never emit RESET_STREAM frames"
+    );
+    assert!(
+        !sender.try_send_datagram(&pcm)?,
+        "PCM audio must return Ok(false) to fall back to uni-streams"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn microphone_streams_keep_capture_order_when_acks_are_polled_in_reverse()
 -> anyhow::Result<()> {
     use anyremote_session::audio::{PcmFrame, PcmHeader, read_frame};

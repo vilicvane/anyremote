@@ -123,19 +123,49 @@ pub(crate) struct RecentClientHit {
     layout_revision: u64,
     client: [i32; 4],
     point: [i32; 2],
+    dpi: u32,
     at: Instant,
 }
 
 impl RecentClientHit {
     const WINDOW_MS: u64 = 550;
-    const SLOP_PX: i32 = 8;
+    const LOGICAL_SLOP_PX: i64 = 8;
+    const CUSTOM_CAPTION_BAND_DIP: u64 = 72;
+
+    /// Returns whether `point` lies inside the top custom-chrome caption/tab
+    /// band of a borderless window (`!system_caption`). Rapid clicks followed
+    /// by a drag inside this band (e.g. selecting then tearing out a browser
+    /// tab, or touchpad double-tap-dragging a tab) must always run
+    /// `WindowHitTest` so `PointerRoute::Source` / `observe_drag` is armed.
+    pub fn in_custom_caption_band(
+        frame: &VideoHeader,
+        point: [i32; 2],
+        dpi: u32,
+        hidden_caption: bool,
+    ) -> bool {
+        if !hidden_caption {
+            return false;
+        }
+        let Some((_, geometry, _)) = frame.mapping.window() else {
+            return false;
+        };
+        let client_top_y = geometry.client[1] - geometry.capture_origin[1];
+        let rel_y = point[1] - client_top_y;
+        let band = ((Self::CUSTOM_CAPTION_BAND_DIP * u64::from(dpi.max(96))) / 96).max(60) as i32;
+        rel_y >= 0 && rel_y <= band
+    }
 
     pub fn from_hit(
         frame: &VideoHeader,
         window: u64,
         point: [i32; 2],
+        dpi: u32,
+        hidden_caption: bool,
         now: Instant,
     ) -> Option<Self> {
+        if Self::in_custom_caption_band(frame, point, dpi, hidden_caption) {
+            return None;
+        }
         let (root, geometry, _) = frame.mapping.window()?;
         (root == window).then_some(Self {
             attachment: frame.attachment,
@@ -143,6 +173,7 @@ impl RecentClientHit {
             layout_revision: geometry.layout_revision,
             client: geometry.client,
             point,
+            dpi: dpi.max(96),
             at: now,
         })
     }
@@ -151,14 +182,17 @@ impl RecentClientHit {
         let Some((root, geometry, _)) = frame.mapping.window() else {
             return false;
         };
+        let slop =
+            ((Self::LOGICAL_SLOP_PX * i64::from(self.dpi.max(96))) / 96).max(Self::LOGICAL_SLOP_PX)
+                as i32;
         now.saturating_duration_since(self.at) <= Duration::from_millis(Self::WINDOW_MS)
             && self.attachment == frame.attachment
             && self.window == window
             && root == window
             && self.layout_revision == geometry.layout_revision
             && self.client == geometry.client
-            && (point[0] - self.point[0]).abs() <= Self::SLOP_PX
-            && (point[1] - self.point[1]).abs() <= Self::SLOP_PX
+            && (point[0] - self.point[0]).abs() <= slop
+            && (point[1] - self.point[1]).abs() <= slop
     }
 }
 
@@ -630,11 +664,24 @@ mod tests {
     fn recent_client_hit_allows_fast_double_click_within_slop_and_window() {
         let now = Instant::now();
         let frame = header(8, 1);
-        let hit = RecentClientHit::from_hit(&frame, 20, [100, 100], now).unwrap();
+        let hit = RecentClientHit::from_hit(&frame, 20, [100, 100], 96, false, now).unwrap();
         assert!(hit.matches(&frame, 20, [104, 97], now + Duration::from_millis(180)));
         assert!(!hit.matches(&frame, 20, [120, 100], now + Duration::from_millis(180)));
         assert!(!hit.matches(&frame, 20, [100, 100], now + Duration::from_millis(700)));
         assert!(!hit.matches(&frame, 21, [100, 100], now + Duration::from_millis(100)));
+
+        // High-DPI (200%) scales slop to 16 physical pixels (8 logical px) so
+        // touchpad double-tap jitter still matches in document content.
+        let hidpi = RecentClientHit::from_hit(&frame, 20, [200, 260], 192, true, now).unwrap();
+        assert!(hidpi.matches(&frame, 20, [214, 268], now + Duration::from_millis(180)));
+        assert!(!hidpi.matches(&frame, 20, [220, 260], now + Duration::from_millis(180)));
+
+        // Top custom-chrome tab/title strip never caches RecentClientHit so an
+        // immediate follow-up drag (or double-tap-drag) always arms SourceDrag.
+        assert!(
+            RecentClientHit::from_hit(&frame, 20, [200, 40], 192, true, now).is_none(),
+            "custom-chrome top strip must preserve WindowHitTest + observe_drag"
+        );
     }
 
     #[test]
