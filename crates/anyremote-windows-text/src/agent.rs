@@ -917,6 +917,8 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
             "TSF native composition"
         }
         .into();
+        let active_composition = state.composition.borrow().clone();
+        let has_composition = active_composition.is_some();
         if !c.sensitive {
             if let Ok(acp) = range.cast::<ITfRangeACP>() {
                 let mut start = 0;
@@ -925,56 +927,82 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
                     c.selection = Some([start, len]);
                 }
             }
-            let caret = range.Clone()?;
-            caret.Collapse(
-                cookie,
-                if style.ase == TF_AE_START {
-                    TF_ANCHOR_START
-                } else {
-                    TF_ANCHOR_END
-                },
-            )?;
-            let mut rect = RECT::default();
-            let mut clipped = windows::core::BOOL(0);
+
             let physical_root = owner_root.and_then(physical_window_rect);
-            let tsf_caret = if view
-                .GetTextExt(cookie, &caret, &mut rect, &mut clipped)
-                .is_ok()
-                && rect.bottom > rect.top
-                && (rect.left != 0 || rect.top != 0 || rect.right != 0 || rect.bottom != 0)
-                && !clipped.as_bool()
-            {
-                let phys = to_physical_screen_rect(
-                    if !focus.0.is_null() { focus } else { hwnd },
-                    [rect.left, rect.top, rect.right, rect.bottom],
-                );
-                match physical_root {
-                    Some(root_rect) => validate_caret_in_root(phys, root_rect),
-                    None => Some(phys),
+            let target_hwnd = if !focus.0.is_null() { focus } else { hwnd };
+            let query_tsf_ext = |target_range: &ITfRange| -> Option<[i32; 4]> {
+                let mut rect = RECT::default();
+                let mut clipped = windows::core::BOOL(0);
+                if view
+                    .GetTextExt(cookie, target_range, &mut rect, &mut clipped)
+                    .is_ok()
+                    && rect.bottom > rect.top
+                    && (rect.left != 0 || rect.top != 0 || rect.right != 0 || rect.bottom != 0)
+                    && !clipped.as_bool()
+                {
+                    let phys = to_physical_screen_rect(
+                        target_hwnd,
+                        [rect.left, rect.top, rect.right, rect.bottom],
+                    );
+                    match physical_root {
+                        Some(root_rect) => validate_caret_in_root(phys, root_rect),
+                        None => Some(phys),
+                    }
+                } else {
+                    None
                 }
-            } else {
-                None
             };
-            if let Some(valid) = tsf_caret {
+
+            let tsf_caret = if let Some(comp_range) = active_composition
+                .as_ref()
+                .and_then(|active| active.object.GetRange().ok())
+            {
+                // Anchor an active composition at its start rather than advancing
+                // to TF_ANCHOR_END on every preedit character. Try the full
+                // non-empty composition range first, then its collapsed start.
+                let full_ext = (!comp_range.IsEmpty(cookie).unwrap_or_default().as_bool())
+                    .then(|| query_tsf_ext(&comp_range))
+                    .flatten()
+                    .filter(|&rect| is_usable_tsf_caret_height(rect));
+                full_ext.or_else(|| {
+                    let start = comp_range.Clone().ok()?;
+                    start.Collapse(cookie, TF_ANCHOR_START).ok()?;
+                    query_tsf_ext(&start)
+                })
+            } else {
+                let caret = range.Clone()?;
+                caret.Collapse(
+                    cookie,
+                    if style.ase == TF_AE_START {
+                        TF_ANCHOR_START
+                    } else {
+                        TF_ANCHOR_END
+                    },
+                )?;
+                query_tsf_ext(&caret)
+            };
+
+            let tsf_valid = tsf_caret.filter(|&rect| is_usable_tsf_caret_height(rect));
+            if let Some(valid) = tsf_valid {
                 c.caret = Some(valid);
                 c.clipped = false;
-            } else if let Some(native) = owner_root
-                .and_then(|root| native_caret_rect(if !focus.0.is_null() { focus } else { hwnd }, root))
+            } else if let Some(native) =
+                owner_root.and_then(|root| native_caret_rect(target_hwnd, root))
             {
-                // CUAS / IMM32 apps (Qt5, WeChat, custom editors) and transitory
-                // contexts frequently return TF_E_NOLAYOUT, whole-window, or
-                // clipped/zero rects from GetTextExt before composition begins.
-                // Fall back directly to standard IMM32 (IMR_QUERYCHARPOSITION /
-                // ImmGetCompositionWindow / ImmGetCandidateWindow) and Win32
-                // caret coordinates on the same UI thread.
+                // CUAS / IMM32 apps (Qt5/Qt6, WeChat, custom editors) and transitory
+                // contexts frequently return TF_E_NOLAYOUT, degenerate 1px rects, or
+                // clipped/zero rects from GetTextExt. Fall back directly to standard
+                // IMM32 and Win32 caret coordinates on the same UI thread.
                 c.caret = Some(native);
+                c.clipped = false;
+            } else if let Some(degenerate) = tsf_caret.filter(|_| !has_composition) {
+                c.caret = Some(degenerate);
                 c.clipped = false;
             } else {
                 c.caret = None;
                 c.clipped = true;
             }
         }
-        let has_composition = state.composition.borrow().is_some();
         if c.supported && !has_composition && !range.IsEmpty(cookie)?.as_bool() {
             // TSF can replace text but cannot round-trip arbitrary APP formatting.
             // Preserve a selected rich range until the client commits via the APP's
@@ -1908,7 +1936,12 @@ fn legacy_context(state: &State) -> Context {
     result.hwnd = focus.0 as u64;
     result.read_only = control.read_only;
     result.sensitive = control.sensitive;
-    let owner_info = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| (owner.lease, owner.root)));
+    let owner_info = OWNER.with(|owner| {
+        owner
+            .borrow()
+            .as_ref()
+            .map(|owner| (owner.lease, owner.root))
+    });
     let lease = owner_info.map(|(lease, _)| lease);
     let root = owner_info.map(|(_, root)| root).unwrap_or(focus);
     result.can_insert = control.legacy
@@ -2063,6 +2096,12 @@ struct NativeControl {
     sensitive: bool,
     legacy: bool,
 }
+/// Reject degenerate 1-3px tall rects returned by Qt/CUAS editors when
+/// `GetTextExt` is queried on a collapsed mid-composition anchor.
+fn is_usable_tsf_caret_height(rect: [i32; 4]) -> bool {
+    rect[3].saturating_sub(rect[1]) >= 4
+}
+
 fn validate_caret_in_root(rect: [i32; 4], root_rect: RECT) -> Option<[i32; 4]> {
     let [left, top, right, bottom] = rect;
     let right = right.max(left.saturating_add(1));
@@ -2097,7 +2136,12 @@ fn observer_context(epoch: u64, fallback_detail: &str) -> Context {
         let focus = GetFocus();
         (focus, native_control(focus))
     };
-    let owner_info = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| (owner.lease, owner.root)));
+    let owner_info = OWNER.with(|owner| {
+        owner
+            .borrow()
+            .as_ref()
+            .map(|owner| (owner.lease, owner.root))
+    });
     let root = owner_info.map(|(_, root)| root).unwrap_or(focus);
     let query_hwnd = if !focus.0.is_null() { focus } else { root };
     result.hwnd = query_hwnd.0 as u64;
@@ -2280,13 +2324,12 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
                 continue;
             }
             let mut logfont = LOGFONTW::default();
-            let font_h = if ImmGetCompositionFontW(himc, &mut logfont).as_bool()
-                && logfont.lfHeight != 0
-            {
-                logfont.lfHeight.unsigned_abs().clamp(10, 200) as i32
-            } else {
-                default_line_h
-            };
+            let font_h =
+                if ImmGetCompositionFontW(himc, &mut logfont).as_bool() && logfont.lfHeight != 0 {
+                    logfont.lfHeight.unsigned_abs().clamp(10, 200) as i32
+                } else {
+                    default_line_h
+                };
 
             let mut imm_rect = None;
             let mut cand_screen = None;
@@ -2295,9 +2338,7 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
                 if cand.dwStyle == CFS_EXCLUDE
                     && cand.rcArea.bottom > cand.rcArea.top
                     && cand.rcArea.right >= cand.rcArea.left
-                    && (target_hwnd != root_hwnd
-                        || cand.rcArea.left != 0
-                        || cand.rcArea.top != 0)
+                    && (target_hwnd != root_hwnd || cand.rcArea.left != 0 || cand.rcArea.top != 0)
                 {
                     let mut tl = POINT {
                         x: cand.rcArea.left,
@@ -2684,13 +2725,10 @@ fn activate_owned_proxy() -> WinResult<()> {
     unsafe {
         let (lease, previous_lang, transition) = OWNER
             .with(|owner| {
-                owner.borrow().as_ref().map(|owner| {
-                    (
-                        owner.lease,
-                        owner.previous.langid,
-                        owner.transition.clone(),
-                    )
-                })
+                owner
+                    .borrow()
+                    .as_ref()
+                    .map(|owner| (owner.lease, owner.previous.langid, owner.transition.clone()))
             })
             .ok_or_else(|| domain(FailureKind::Cancelled, "text connection lease ended"))?;
         if !owner_valid(lease, true) {
@@ -3166,6 +3204,8 @@ mod tests {
             validate_caret_in_root([350, 420, 350, 444], root),
             Some([350, 420, 351, 444])
         );
+        assert!(is_usable_tsf_caret_height([350, 420, 351, 444]));
+        assert!(!is_usable_tsf_caret_height([709, 1597, 713, 1598]));
         assert_eq!(validate_caret_in_root([200, 100, 1200, 900], root), None);
         assert_eq!(validate_caret_in_root([350, 420, 352, 420], root), None);
         assert_eq!(validate_caret_in_root([10, 420, 12, 444], root), None);

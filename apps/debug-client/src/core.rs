@@ -106,7 +106,7 @@ enum InputBinding {
     Gesture(PointerGestureSample, Option<RequestId>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingInput {
     Other,
     Release,
@@ -2165,6 +2165,13 @@ impl ClientCore {
                         });
                     if invalid || (matches!(outcome, InputOutcome::Rejected { .. }) && !idle_hover)
                     {
+                        #[cfg(windows)]
+                        if let InputOutcome::Rejected { error } = outcome {
+                            crate::log_diagnostic(&format!(
+                                "input_rejected_invalidated kind={:?} code={:?} msg={} cleanup={:?} invalid={invalid}",
+                                pending.input_kind, error.code, error.message, cleanup
+                            ));
+                        }
                         let recovery = if pending.input_kind == PendingInput::Reset
                             && matches!(cleanup, Some(CleanupResult::Complete))
                             && state.as_ref().is_some_and(|s| !s.keyboard.synchronized)

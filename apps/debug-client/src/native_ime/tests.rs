@@ -1079,3 +1079,72 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     assert!(!key_route(hwnd, WM_KEYUP, 0xe5, enter_flags));
     assert_eq!(InputContext::get(hwnd).unwrap().1, original);
 }
+
+#[test]
+fn right_shift_numlock_stale_compstr_healing_and_composition_anchor_stability() {
+    // 1. Right Shift (0x36) and NumLock (0x45) resolve cleanly even with KF_EXTENDED set,
+    // and Right Shift keeps a single key_tag regardless of bit 24.
+    let rshift_ext = 1 | (0x36 << 16) | (1 << 24);
+    let rshift_plain = 1 | (0x36 << 16);
+    let numlock_ext = 1 | (0x45 << 16) | (1 << 24);
+    assert_eq!(map_scan_code_to_vk(rshift_ext), Some(0xa1));
+    assert_eq!(map_scan_code_to_vk(rshift_plain), Some(0xa1));
+    assert_eq!(map_scan_code_to_vk(numlock_ext), Some(0x90));
+    assert_eq!(key_tag(0xa1, rshift_ext), key_tag(0xa1, rshift_plain));
+
+    // 2. ActiveComposition probe: Backspace (0x08), Enter (0x0D), and Escape (0x1B)
+    // never let stale GCS_COMPSTR bytes suppress healing when TranslateMessage emits nothing,
+    // while boundary navigation keys (Left Arrow) still respect live IMC preedit.
+    for vk in [0x08u16, 0x0d, 0x1b] {
+        assert!(!active_composition_consumed(vk, false, false, || true));
+        assert!(active_composition_consumed(vk, true, false, || false));
+        assert!(active_composition_consumed(vk, false, true, || false));
+    }
+    assert!(active_composition_consumed(0x25, false, false, || true));
+    assert!(!active_composition_consumed(0x25, false, false, || false));
+
+    // 3. Candidate placement stays anchored at composition start during non-empty preedit
+    // instead of shifting right/up on every preedit character, then unlocks on commit/end.
+    let start_anchor = ImePlacement {
+        caret: [696, 1596, 713, 1616],
+        document: [0, 0, 2880, 1824],
+    };
+    let shifted_degenerate = ImePlacement {
+        caret: [709, 1597, 713, 1598],
+        document: [0, 0, 2880, 1824],
+    };
+    let post_commit = ImePlacement {
+        caret: [724, 1596, 741, 1616],
+        document: [0, 0, 2880, 1824],
+    };
+    assert_eq!(
+        resolve_document_placement(
+            false,
+            true,
+            false,
+            Some(start_anchor),
+            Some(shifted_degenerate)
+        ),
+        Some(start_anchor)
+    );
+    assert_eq!(
+        resolve_document_placement(false, true, false, None, Some(start_anchor)),
+        Some(start_anchor)
+    );
+    assert_eq!(
+        resolve_document_placement(false, true, true, Some(start_anchor), Some(post_commit)),
+        Some(post_commit)
+    );
+    assert_eq!(
+        resolve_document_placement(false, true, true, Some(start_anchor), None),
+        Some(start_anchor)
+    );
+    assert_eq!(
+        resolve_document_placement(false, false, false, Some(start_anchor), Some(post_commit)),
+        Some(post_commit)
+    );
+    assert_eq!(
+        resolve_document_placement(true, false, false, Some(start_anchor), Some(post_commit)),
+        Some(post_commit)
+    );
+}

@@ -538,7 +538,7 @@ pub fn hover_desktop_wheel(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadDragOwner {
     /// The primary window itself is being moved (translated) by its own UI
-    /// thread — either inside Windows' native `WM_SYSCOMMAND` move loop
+    /// thread - either inside Windows' native `WM_SYSCOMMAND` move loop
     /// (`native_loop == true`) or via application-driven `SetWindowPos` while
     /// the primary window or one of its children holds live mouse capture
     /// (`native_loop == false`, e.g. dragging a single-tab window by its tab).
@@ -2839,7 +2839,7 @@ impl ButtonBackend for NativeButtons<'_> {
     }
 }
 
-fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {
+fn keyboard_input(key: KeyIdentity, down: bool) -> INPUT {
     let mut flags = if down {
         KEYBD_EVENT_FLAGS(0)
     } else {
@@ -2848,10 +2848,11 @@ fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {
     if key.scan_code != 0 {
         flags |= KEYEVENTF_SCANCODE;
     }
-    if key.extended {
+    // SendInput silently drops Set-1 Right Shift (0x36) when KEYEVENTF_EXTENDEDKEY is set.
+    if key.extended && key.scan_code != 0x36 {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    let input = INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -2865,7 +2866,11 @@ fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {
                 ..Default::default()
             },
         },
-    };
+    }
+}
+
+fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {
+    let input = keyboard_input(key, down);
     let inputs = vec![input; usize::from(count)];
     // SAFETY: Initialized contiguous INPUT values, exact ABI size, bounded u16 count.
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as u16 }
@@ -3069,14 +3074,19 @@ fn map_key(key: KeyIdentity, layout: HKL) -> Result<u16, Error> {
     if key.scan_code == 0 {
         return Ok(key.virtual_key);
     }
+
+    // Set-1 Right Shift (0x36) and NumLock (0x45) are non-E0 in Windows'
+    // MAPVK_VSC_TO_VK_EX table (0xE036 and 0xE045 both return 0), even though
+    // WM_KEYDOWN/WM_KEYUP commonly sets KF_EXTENDED on both keys.
+    let vsc = u32::from(key.scan_code)
+        | if key.extended && !matches!(key.scan_code, 0x36 | 0x45) {
+            0xe000
+        } else {
+            0
+        };
+
     // SAFETY: This API returns a value mapping, without modifying keyboard state.
-    let code = unsafe {
-        MapVirtualKeyExW(
-            u32::from(key.scan_code) | if key.extended { 0xe000 } else { 0 },
-            MAPVK_VSC_TO_VK_EX,
-            Some(layout),
-        )
-    };
+    let code = unsafe { MapVirtualKeyExW(vsc, MAPVK_VSC_TO_VK_EX, Some(layout)) };
     u16::try_from(code)
         .ok()
         .filter(|&c| c != 0 && c <= 0xfe)
@@ -3328,5 +3338,48 @@ mod tests {
             check_wheel_geometry(&base, &other_id),
             Err(Error::StaleGeometry)
         ));
+    }
+
+    #[test]
+    fn right_shift_and_numlock_normalize_extended_flag_for_map_and_send_input() {
+        let layout = thread_keyboard_layout(0);
+        let rshift_ext = KeyIdentity {
+            virtual_key: 0xa1,
+            scan_code: 0x36,
+            extended: true,
+        };
+        let rshift_plain = KeyIdentity {
+            extended: false,
+            ..rshift_ext
+        };
+        assert_eq!(map_key(rshift_ext, layout).unwrap(), 0xa1);
+        assert_eq!(map_key(rshift_plain, layout).unwrap(), 0xa1);
+
+        let numlock_ext = KeyIdentity {
+            virtual_key: 0x90,
+            scan_code: 0x45,
+            extended: true,
+        };
+        assert_eq!(map_key(numlock_ext, layout).unwrap(), 0x90);
+
+        let rctrl = KeyIdentity {
+            virtual_key: 0xa3,
+            scan_code: 0x1d,
+            extended: true,
+        };
+        assert_eq!(map_key(rctrl, layout).unwrap(), 0xa3);
+
+        // SAFETY: keyboard_input always initializes the `ki` union variant.
+        let rshift_flags = unsafe { keyboard_input(rshift_ext, true).Anonymous.ki.dwFlags };
+        assert!(rshift_flags.contains(KEYEVENTF_SCANCODE));
+        assert!(!rshift_flags.contains(KEYEVENTF_EXTENDEDKEY));
+
+        // SAFETY: keyboard_input always initializes the `ki` union variant.
+        let rctrl_flags = unsafe { keyboard_input(rctrl, true).Anonymous.ki.dwFlags };
+        assert!(rctrl_flags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
+
+        // SAFETY: keyboard_input always initializes the `ki` union variant.
+        let numlock_flags = unsafe { keyboard_input(numlock_ext, true).Anonymous.ki.dwFlags };
+        assert!(numlock_flags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
     }
 }

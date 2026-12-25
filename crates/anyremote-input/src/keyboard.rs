@@ -28,7 +28,11 @@ impl RawKey {
     pub(crate) fn from_message(message: u32, virtual_key: u16, flags: isize) -> Self {
         let down = matches!(message, 0x100 | 0x104);
         let mut scan_code = ((flags as usize >> 16) & 0xff) as u16;
-        let extended = flags as usize & (1 << 24) != 0;
+        // Right Shift (Set-1 0x36) is not an E0-prefixed key, yet Windows HID/RDP
+        // stacks frequently set KF_EXTENDED (bit 24) on WM_KEYDOWN/WM_KEYUP.
+        // Both MapVirtualKeyExW(0xE036, MAPVK_VSC_TO_VK_EX) and SendInput with
+        // KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY reject/ignore 0x36.
+        let extended = (flags as usize & (1 << 24) != 0) && scan_code != 0x36;
         let virtual_key = match virtual_key {
             0x10 => match scan_code {
                 0x2a => 0xa0,
@@ -527,6 +531,13 @@ mod tests {
                 .virtual_key,
             0xa1
         );
+        // Surface/HID keyboards frequently set KF_EXTENDED (bit 24) on Right Shift.
+        let rshift_ext_down = RawKey::from_message(0x100, 0x10, 1 | (0x36 << 16) | (1 << 24));
+        let rshift_plain_up = RawKey::from_message(0x101, 0x10, (0xc0360001_u32) as isize);
+        assert_eq!(rshift_ext_down.key.virtual_key, 0xa1);
+        assert_eq!(rshift_ext_down.key.scan_code, 0x36);
+        assert!(!rshift_ext_down.key.extended);
+        assert_eq!(key_tag(rshift_ext_down.key), key_tag(rshift_plain_up.key));
         assert_eq!(
             RawKey::from_message(0x100, 0x13, 1 | (0x45 << 16))
                 .key

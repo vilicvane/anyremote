@@ -408,6 +408,26 @@ pub(crate) fn sync(
     }
 }
 
+fn resolve_document_placement(
+    changed: bool,
+    composing: bool,
+    preedit_empty: bool,
+    current: Option<ImePlacement>,
+    incoming: Option<ImePlacement>,
+) -> Option<ImePlacement> {
+    // Keep the candidate window anchored at composition start while a non-empty
+    // preedit is live on the same editor. Remote TSF updates advance the caret
+    // along the preedit (and some Qt/CUAS editors return degenerate 1px rects
+    // mid-composition), which would otherwise make the candidate popup jump
+    // between keystrokes. Unlock immediately once preedit empties/ends so the
+    // post-commit caret applies for the next composition.
+    if !changed && composing && ((!preedit_empty && current.is_some()) || incoming.is_none()) {
+        current
+    } else {
+        incoming
+    }
+}
+
 fn update_document(
     hwnd: HWND,
     editor: Option<Editor>,
@@ -429,13 +449,13 @@ fn update_document(
             state.cursor = 0;
         }
         state.editor = editor;
-        // RichEdit and other TSF editors briefly report clipped/null caret rects
-        // while re-laying out an active preedit. Keep the last confirmed placement
-        // for the same live editor so the local candidate window does not jump.
-        let resolved_placement = match (changed, state.composing, placement) {
-            (false, true, None) => state.placement,
-            _ => placement,
-        };
+        let resolved_placement = resolve_document_placement(
+            changed,
+            state.composing,
+            state.preedit_empty,
+            state.placement,
+            placement,
+        );
         let place = state.placement != resolved_placement || changed;
         state.placement = resolved_placement;
         let revision = context.map(|c| c.revision);
@@ -470,7 +490,11 @@ fn is_key(message: u32) -> bool {
     matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
 }
 fn key_tag(vk: u16, flags: isize) -> u32 {
-    let scan = (flags as u32 >> 16) & 0x1ff;
+    let mut scan = (flags as u32 >> 16) & 0x1ff;
+    // Right Shift (0x36) is non-E0 in Set-1 even when HID/RDP sets bit 24.
+    if (scan & 0xff) == 0x36 {
+        scan = 0x36;
+    }
     if scan == 0 {
         0x10000 | u32::from(vk)
     } else {
@@ -534,7 +558,9 @@ fn map_scan_code_to_vk(flags: isize) -> Option<u16> {
     if scan == 0 {
         return None;
     }
-    let extended = ((flags as usize) & (1 << 24)) != 0;
+    // Windows MAPVK_VSC_TO_VK_EX maps 0x36 (Right Shift) and 0x45 (NumLock)
+    // without the 0xE0 prefix, even when WM_KEYDOWN sets KF_EXTENDED.
+    let extended = ((flags as usize) & (1 << 24)) != 0 && !matches!(scan, 0x36 | 0x45);
     let vsc = (scan as u32) | if extended { 0xe000 } else { 0 };
     // SAFETY: read-only layout lookup on the current GUI thread.
     let vk = unsafe { MapVirtualKeyExW(vsc, MAPVK_VSC_TO_VK_EX, Some(GetKeyboardLayout(0))) };
@@ -661,6 +687,19 @@ fn has_live_composition() -> bool {
 /// already true so an orphaned `composing == true` (when TSF/CUAS omits
 /// `WM_IME_ENDCOMPOSITION`) can self-heal without falsely treating stale
 /// post-commit `GCS_COMPSTR` buffers as active compositions.
+/// Backspace, Enter, and Escape are never silent no-ops inside a live IME
+/// composition - they always mutate/commit/cancel preedit or close candidates.
+/// Never let stale Win11 TSF/CUAS `GCS_COMPSTR` bytes suppress healing for
+/// these editing keys when `TranslateMessage` produced zero IME output.
+fn active_composition_consumed(
+    real_vk: u16,
+    output_changed: bool,
+    queued_output: bool,
+    has_imm_compstr: impl FnOnce() -> bool,
+) -> bool {
+    output_changed || queued_output || (!matches!(real_vk, 0x08 | 0x0d | 0x1b) && has_imm_compstr())
+}
+
 fn has_live_imm_compstr(hwnd: HWND) -> bool {
     let Some(input) = InputContext::get(hwnd) else {
         return false;
@@ -984,9 +1023,12 @@ pub(crate) fn dispatch(message: &MSG) {
                     vk: real_vk,
                     modifier,
                 } => {
-                    let consumed = read_local(|s| s.ime_output_seq != out_before)
-                        || has_queued_ime_output(message.hwnd, false, true)
-                        || has_live_imm_compstr(message.hwnd);
+                    let consumed = active_composition_consumed(
+                        real_vk,
+                        read_local(|s| s.ime_output_seq != out_before),
+                        has_queued_ime_output(message.hwnd, false, true),
+                        || has_live_imm_compstr(message.hwnd),
+                    );
                     if !consumed {
                         // Local composition flag was orphaned (e.g. TSF/CUAS
                         // ended composition without WM_IME_ENDCOMPOSITION):
