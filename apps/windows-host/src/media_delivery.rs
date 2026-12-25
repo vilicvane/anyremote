@@ -306,6 +306,47 @@ mod tests {
     }
 
     #[test]
+    fn refresh_frame_dirty_schedules_delta_without_blocking_pipeline_as_keyframe() {
+        let mut delivery = MediaDelivery::<()>::new(7).unwrap();
+        // Complete the initial stream keyframe first.
+        delivery.dirty(true);
+        assert!(delivery.ready() && delivery.state.force_keyframe);
+        delivery.state.submitted();
+        delivery.state.encoded(true, true);
+        delivery.sent(true);
+        assert!(!delivery.state.force_keyframe && !delivery.state.keyframe_in_flight);
+
+        // RefreshFrame only calls dirty(true): it requests a fresh delta P-frame
+        // (force_keyframe == false) and leaves pipelining open while in flight.
+        delivery.dirty(true);
+        assert!(delivery.ready());
+        assert!(!delivery.state.force_keyframe);
+        delivery.state.submitted();
+        delivery.state.encoded(true, false);
+        assert!(!delivery.state.keyframe_in_flight);
+        assert_eq!(delivery.state.sending, 1);
+
+        // A second RefreshFrame/dirty while the first delta is still in flight
+        // stays ready immediately (unlike request_keyframe / IDR).
+        delivery.dirty(true);
+        assert!(delivery.ready());
+        assert!(!delivery.state.force_keyframe);
+
+        // Contrast with request_keyframe: sets force_keyframe and blocks deltas
+        // once the IDR is in flight.
+        delivery.request_keyframe();
+        assert!(delivery.ready() && delivery.state.force_keyframe);
+        delivery.state.submitted();
+        delivery.state.encoded(true, true);
+        assert!(delivery.state.keyframe_in_flight);
+        delivery.dirty(true);
+        assert!(
+            !delivery.ready(),
+            "in-flight IDR must block follow-up delta"
+        );
+    }
+
+    #[test]
     fn background_delivery_bounds_in_flight_to_one_and_restores_pipelining_on_focus() {
         let mut delivery = Delivery {
             dirty: true,

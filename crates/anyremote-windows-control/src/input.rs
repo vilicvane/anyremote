@@ -2010,13 +2010,7 @@ impl InputController {
         self.keyboard
             .backend()
             .eligible_target(&current, &self.keyboard.state().pressed)?;
-        if geometry.id != current.id
-            || geometry.position_revision != current.position_revision
-            || !geometry.layout_matches(&current)
-            || geometry.client != current.client
-        {
-            return Err(Error::StaleGeometry);
-        }
+        check_wheel_geometry(geometry, &current)?;
         Ok(current)
     }
 
@@ -3051,6 +3045,18 @@ fn check_geometry(geometry: &WindowSnapshot, current: &WindowSnapshot) -> Result
         Ok(())
     }
 }
+
+fn check_wheel_geometry(geometry: &WindowSnapshot, current: &WindowSnapshot) -> Result<(), Error> {
+    if geometry.id != current.id
+        || geometry.position_revision != current.position_revision
+        || !geometry.layout_matches(current)
+        || geometry.client != current.client
+    {
+        Err(Error::StaleGeometry)
+    } else {
+        Ok(())
+    }
+}
 fn screen_point(current: &WindowSnapshot, point: ClientPoint) -> Result<POINT, Error> {
     Ok(POINT {
         x: i32::try_from(i64::from(current.client.left) + i64::from(point.x))
@@ -3263,5 +3269,64 @@ mod tests {
             raw_gui_info(tid).is_err(),
             "exited thread must still fail GetGUIThreadInfo"
         );
+    }
+
+    #[test]
+    fn wheel_geometry_tolerates_input_revision_drift_but_rejects_geometric_changes() {
+        let base = crate::window::tests::snapshot();
+        assert!(check_geometry(&base, &base).is_ok());
+        assert!(check_wheel_geometry(&base, &base).is_ok());
+
+        // Non-geometric WinEvents (title, scrollbar, tooltip) advance input_revision only.
+        let mut input_drift = base.clone();
+        input_drift.input_revision += 1;
+        assert!(matches!(
+            check_geometry(&base, &input_drift),
+            Err(Error::StaleGeometry)
+        ));
+        assert!(check_wheel_geometry(&base, &input_drift).is_ok());
+
+        // Any geometric, layout, DPI, or identity change must still reject wheel input.
+        let mut moved = base.clone();
+        moved.position_revision += 1;
+        assert!(matches!(
+            check_wheel_geometry(&base, &moved),
+            Err(Error::StaleGeometry)
+        ));
+
+        let mut relayout = base.clone();
+        relayout.layout_revision += 1;
+        assert!(matches!(
+            check_wheel_geometry(&base, &relayout),
+            Err(Error::StaleGeometry)
+        ));
+
+        let mut resized_client = base.clone();
+        resized_client.client.right += 1;
+        assert!(matches!(
+            check_wheel_geometry(&base, &resized_client),
+            Err(Error::StaleGeometry)
+        ));
+
+        let mut resized_window = base.clone();
+        resized_window.window.bottom += 1;
+        assert!(matches!(
+            check_wheel_geometry(&base, &resized_window),
+            Err(Error::StaleGeometry)
+        ));
+
+        let mut dpi_changed = base.clone();
+        dpi_changed.dpi = 144;
+        assert!(matches!(
+            check_wheel_geometry(&base, &dpi_changed),
+            Err(Error::StaleGeometry)
+        ));
+
+        let mut other_id = base.clone();
+        other_id.id = crate::window::tests::window_id(2);
+        assert!(matches!(
+            check_wheel_geometry(&base, &other_id),
+            Err(Error::StaleGeometry)
+        ));
     }
 }

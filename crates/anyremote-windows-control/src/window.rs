@@ -1487,6 +1487,10 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn window_id(value: u64) -> WindowId {
+        WindowId(value)
+    }
+
     #[test]
     fn layout_equivalence_does_not_stamp_old_input_as_current() {
         let original = snapshot();

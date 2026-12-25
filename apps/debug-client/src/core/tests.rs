@@ -960,6 +960,251 @@ fn rejected_motion_requires_cleanup_when_ownership_is_held_or_uncertain() {
 }
 
 #[test]
+fn rejected_idle_wheel_preserves_keyboard_sync_while_held_button_wheel_releases() {
+    let now = Instant::now();
+
+    // Idle Wheel (no held mouse buttons) rejected on an old frame or stale geometry
+    // must preserve keyboard synchronization and emit no Release.
+    for code in [ErrorCode::InputRejected, ErrorCode::StaleGeometry] {
+        let mut core = active();
+        let (reset_id, sequence, epoch) = reset(&mut core);
+        core.server(
+            ServerEvent::InputResult {
+                request_id: reset_id,
+                attachment: 10,
+                sequence: Some(sequence),
+                outcome: InputOutcome::Accepted,
+                state: Some(state(epoch, true)),
+                cleanup: None,
+            },
+            now,
+        )
+        .unwrap();
+        let wheel_wire = core
+            .send_bound_input(
+                vec![82],
+                InputCommand::Wheel {
+                    epoch,
+                    mapping_id: 2,
+                    point: [44, 22],
+                    delta: -120,
+                    horizontal: false,
+                },
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        core.take_effects();
+        core.server(
+            ServerEvent::InputResult {
+                request_id: wheel_wire,
+                attachment: 10,
+                sequence: None,
+                outcome: InputOutcome::Rejected {
+                    error: Failure { code, ..error() },
+                },
+                state: Some(state(epoch, true)),
+                cleanup: None,
+            },
+            now,
+        )
+        .unwrap();
+        let effects = core.take_effects();
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::Input(_))),
+            "idle wheel rejection ({code:?}) must not emit Release"
+        );
+        assert_eq!(core.pending_count(), 0);
+        assert_eq!(core.input.epoch(), epoch);
+        assert!(core.input.synchronized());
+    }
+
+    // Wheel while a mouse button is held owns pointer state, so rejection still releases.
+    let mut core = active();
+    let (reset_id, sequence, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputResult {
+            request_id: reset_id,
+            attachment: 10,
+            sequence: Some(sequence),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    core.input
+        .pointer(
+            1,
+            crate::input_state::Pointer::Button {
+                point: [20, 20],
+                button: anyremote_input::Button::Left,
+                down: true,
+            },
+        )
+        .unwrap();
+    let wheel_wire = core
+        .send_bound_input(
+            vec![83],
+            InputCommand::Wheel {
+                epoch,
+                mapping_id: 2,
+                point: [44, 22],
+                delta: -120,
+                horizontal: false,
+            },
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+    core.take_effects();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: wheel_wire,
+            attachment: 10,
+            sequence: None,
+            outcome: InputOutcome::Rejected {
+                error: Failure {
+                    code: ErrorCode::StaleGeometry,
+                    ..error()
+                },
+            },
+            state: Some(state(epoch, true)),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(!core.input.synchronized());
+    assert_eq!(
+        core.take_effects()
+            .iter()
+            .filter(|e| matches!(
+                e,
+                Effect::Input(InputRequest {
+                    command: InputCommand::Release,
+                    ..
+                })
+            ))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn activation_begin_click_resume_and_focus_desktop_do_not_request_keyframes() {
+    let now = Instant::now();
+    let has_keyframe_request = |effects: &[Effect]| {
+        effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::Control(ControlRequest {
+                    command: Command::RequestKeyframe { .. },
+                    ..
+                })
+            )
+        })
+    };
+
+    // 1. Activate + ServerEvent::Activation emits zero RequestKeyframe commands.
+    let mut core = active();
+    core.activate(1, 1, now).unwrap();
+    let activate_wire = id(core.wire);
+    assert!(!has_keyframe_request(&core.take_effects()));
+    core.server(
+        ServerEvent::Activation {
+            request_id: activate_wire,
+            attachment: 10,
+            outcome: anyremote_session::ActivationOutcome::Foreground,
+            window: window(true, 7),
+        },
+        now,
+    )
+    .unwrap();
+    assert!(!has_keyframe_request(&core.take_effects()));
+
+    // 2. BeginClick + Accepted InputResult emits zero RequestKeyframe commands.
+    let mut core = active();
+    let frame_header = header(2, 1);
+    core.begin_click(
+        1,
+        &frame_header,
+        [20, 20],
+        anyremote_input::Button::Left,
+        now,
+    )
+    .unwrap();
+    let effects = core.take_effects();
+    assert!(!has_keyframe_request(&effects));
+    let (press_wire, begin_seq) = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Input(InputRequest {
+                id,
+                command: InputCommand::BeginClick { sequence, .. },
+                ..
+            }) => Some((id, sequence)),
+            _ => None,
+        })
+        .expect("begin_click emits InputCommand::BeginClick");
+    core.server(
+        ServerEvent::InputResult {
+            request_id: press_wire,
+            attachment: 10,
+            sequence: Some(begin_seq),
+            outcome: InputOutcome::Accepted,
+            state: Some(state(core.input.epoch(), true)),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(!has_keyframe_request(&core.take_effects()));
+
+    // 3. Automatic cleanup resume emits zero RequestKeyframe commands.
+    let mut core = active();
+    core.input.focus(true);
+    let (_, _, epoch) = reset(&mut core);
+    core.server(
+        ServerEvent::InputState {
+            resume_after_mapping: Some(4),
+            attachment: 10,
+            state: state(epoch, false),
+            cleanup: Some(CleanupResult::Complete),
+        },
+        now,
+    )
+    .unwrap();
+    core.take_effects();
+    core.resume_input(Some(&header(5, 1)), now).unwrap();
+    let effects = core.take_effects();
+    assert!(!has_keyframe_request(&effects));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Input(_))));
+
+    // 4. focus_desktop emits zero RequestKeyframe commands.
+    let mut core = active();
+    core.attachment = Some(Attachment {
+        id: 10,
+        connection_id: 1,
+        target: ViewTarget::Desktop { display_id: 7 },
+    });
+    let mut desktop_header = header(3, 1);
+    desktop_header.mapping = anyremote_session::media::ViewMapping::Desktop {
+        display_id: 7,
+        revision: 1,
+        bounds: [0, 0, 120, 80],
+        dpi: 96,
+    };
+    core.focus_desktop(1, &desktop_header, now).unwrap();
+    let effects = core.take_effects();
+    assert!(!has_keyframe_request(&effects));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Input(_))));
+}
+
+#[test]
 fn old_input_reply_push_and_old_attachment_cannot_invalidate_new_epoch() {
     let mut core = active();
     let (old, sequence, epoch) = reset(&mut core);

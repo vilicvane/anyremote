@@ -571,6 +571,277 @@ fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly()
 }
 
 #[test]
+fn resolve_vk_from_parts_rejects_stale_zero_and_processkey_imm_values() {
+    let pkey = VK_PROCESSKEY.0;
+
+    // Non-VK_PROCESSKEY messages pass through directly unless out of bounds.
+    assert_eq!(resolve_vk_from_parts(0x41, None, 0), Some(0x41));
+    assert_eq!(resolve_vk_from_parts(0, Some(0x08), 0x08), None);
+    assert_eq!(resolve_vk_from_parts(0xff, Some(0x08), 0x08), None);
+
+    // Layout-invariant control/navigation/modifier scan codes always beat
+    // stale, zero, or VK_PROCESSKEY ImmGetVirtualKey values.
+    for invariant in [0x08u16, 0x09, 0x0d, 0x1b, 0x2e, 0x70, 0xa0] {
+        for stale_imm in [0u16, 0x41, pkey, 0xff] {
+            assert_eq!(
+                resolve_vk_from_parts(pkey, Some(invariant), stale_imm),
+                Some(invariant),
+                "invariant=0x{invariant:02x} stale_imm=0x{stale_imm:02x}"
+            );
+        }
+    }
+
+    // Printable scan codes reject stale layout-invariant, zero, or 0xE5 IMM VKs,
+    // while accepting a genuine layout-remapped printable IMM VK (e.g. AZERTY).
+    for stale_imm in [0u16, 0x08, 0x0d, 0x20, pkey, 0xff] {
+        assert_eq!(
+            resolve_vk_from_parts(pkey, Some(0x41), stale_imm),
+            Some(0x41),
+            "stale_imm=0x{stale_imm:02x}"
+        );
+    }
+    assert_eq!(resolve_vk_from_parts(pkey, Some(0x41), 0x51), Some(0x51));
+
+    // When no scan code is available, fall back to a valid IMM VK only.
+    assert_eq!(resolve_vk_from_parts(pkey, None, 0x41), Some(0x41));
+    assert_eq!(resolve_vk_from_parts(pkey, None, 0x08), Some(0x08));
+    assert_eq!(resolve_vk_from_parts(pkey, None, 0), None);
+    assert_eq!(resolve_vk_from_parts(pkey, None, pkey), None);
+    assert_eq!(resolve_vk_from_parts(pkey, None, 0xff), None);
+}
+
+#[test]
+fn has_queued_ime_output_ignores_spurious_ime_notify_and_detects_real_output() {
+    struct StaticWindow(HWND);
+    impl Drop for StaticWindow {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window owned by this test.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    // SAFETY: hidden private STATIC window with no activation or visibility.
+    let window = StaticWindow(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let hwnd = window.0;
+
+    let drain_hwnd = |hwnd: HWND| {
+        let mut msg = MSG::default();
+        // SAFETY: drains only messages posted to this private test HWND.
+        unsafe { while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {} }
+    };
+
+    drain_hwnd(hwnd);
+    assert!(!has_queued_ime_output(hwnd, false));
+    assert!(!has_queued_ime_output(hwnd, true));
+
+    // Spurious IMN_PRIVATE notifications never count as IME consumption.
+    // SAFETY: posts a synthetic message to this thread's private hidden HWND.
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_IME_NOTIFY,
+            WPARAM(IMN_PRIVATE as usize),
+            LPARAM(0),
+        )
+    }
+    .unwrap();
+    assert!(!has_queued_ime_output(hwnd, false));
+    assert!(!has_queued_ime_output(hwnd, true));
+    drain_hwnd(hwnd);
+
+    // Open/conversion/sentence status notifications only count for explicit mode-toggle chords.
+    for notify in [
+        IMN_SETOPENSTATUS,
+        IMN_SETCONVERSIONMODE,
+        IMN_SETSENTENCEMODE,
+    ] {
+        // SAFETY: posts a synthetic message to this thread's private hidden HWND.
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                WM_IME_NOTIFY,
+                WPARAM(notify as usize),
+                LPARAM(0),
+            )
+        }
+        .unwrap();
+        assert!(!has_queued_ime_output(hwnd, false), "notify={notify}");
+        assert!(has_queued_ime_output(hwnd, true), "notify={notify}");
+        drain_hwnd(hwnd);
+    }
+
+    // Candidate list open/change and composition start always count as IME output.
+    for (msg, wparam) in [
+        (WM_IME_NOTIFY, IMN_OPENCANDIDATE as usize),
+        (WM_IME_NOTIFY, IMN_CHANGECANDIDATE as usize),
+        (WM_IME_STARTCOMPOSITION, 0),
+        (WM_IME_COMPOSITION, 0),
+        (WM_IME_CHAR, 0x4f60),
+        (WM_DEADCHAR, usize::from(b'`')),
+    ] {
+        // SAFETY: posts a synthetic message to this thread's private hidden HWND.
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)) }.unwrap();
+        assert!(
+            has_queued_ime_output(hwnd, false),
+            "msg=0x{msg:x} wparam=0x{wparam:x}"
+        );
+        drain_hwnd(hwnd);
+    }
+
+    // Control WM_CHAR (Backspace, Enter, DEL) is ignored; printable WM_CHAR is detected.
+    for control in [0x08usize, 0x0d, 0x1b, 0x7f] {
+        // SAFETY: posts a synthetic message to this thread's private hidden HWND.
+        unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(control), LPARAM(0)) }.unwrap();
+        assert!(!has_queued_ime_output(hwnd, false), "char=0x{control:x}");
+        drain_hwnd(hwnd);
+    }
+    // SAFETY: posts a synthetic printable WM_CHAR to this thread's private hidden HWND.
+    unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(b'a')), LPARAM(0)) }.unwrap();
+    assert!(has_queued_ime_output(hwnd, false));
+    drain_hwnd(hwnd);
+}
+
+#[test]
+fn hidden_surface_dispatch_resolves_processkey_control_keys_in_both_ime_and_physical_modes() {
+    let view = viewer::Viewer::new(true, true).unwrap();
+    let hwnd = view.surface_hwnd();
+    viewer::drain_routed();
+
+    let back_scan = 0x000e_0001isize;
+    let enter_scan = 0x001c_0001isize;
+    let num_enter_scan = 0x011c_0001isize;
+    let del_scan = 0x0153_0001isize;
+    let pkey = WPARAM(usize::from(VK_PROCESSKEY.0));
+
+    let send = |message: u32, wparam: WPARAM, flags: isize| {
+        dispatch(&MSG {
+            hwnd,
+            message,
+            wParam: wparam,
+            lParam: LPARAM(flags),
+            ..Default::default()
+        });
+    };
+
+    let collect_keys = || -> Vec<(u16, u16, bool, bool)> {
+        viewer::drain_routed()
+            .into_iter()
+            .filter_map(|(id, event)| match event {
+                Event::Key(key) if id == view.id() => Some((
+                    key.key.virtual_key,
+                    key.key.scan_code,
+                    key.key.extended,
+                    key.down,
+                )),
+                Event::Ime(..) | Event::ImeUnavailable => {
+                    panic!("control key unexpectedly entered local IME")
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Physical-only mode (suspended HIMC): queued VK_PROCESSKEY messages still
+    // resolve from hardware scan codes and never leak 0xE5 into RawKey.
+    send(WM_KEYDOWN, pkey, back_scan);
+    send(WM_KEYUP, pkey, back_scan | (0xc000_0000u32 as i32 as isize));
+    send(WM_KEYDOWN, pkey, enter_scan);
+    send(
+        WM_KEYUP,
+        pkey,
+        enter_scan | (0xc000_0000u32 as i32 as isize),
+    );
+    assert_eq!(
+        collect_keys(),
+        [
+            (0x08, 0x0e, false, true),
+            (0x08, 0x0e, false, false),
+            (0x0d, 0x1c, false, true),
+            (0x0d, 0x1c, false, false),
+        ]
+    );
+
+    // 2. Active IMM mode (not composing): Backspace, Enter, Numpad Enter, and Delete
+    // wrapped as VK_PROCESSKEY bypass TranslateMessage and dispatch resolved VKs.
+    {
+        let _scope = viewer::enter_window(hwnd);
+        physical_only(hwnd, false);
+        write_local(|s| *s = Local::default());
+    }
+    send(WM_KEYDOWN, pkey, back_scan);
+    send(WM_KEYDOWN, pkey, back_scan | (1 << 30));
+    send(WM_KEYUP, pkey, back_scan | (0xc000_0000u32 as i32 as isize));
+    send(WM_KEYDOWN, pkey, enter_scan);
+    send(
+        WM_KEYUP,
+        pkey,
+        enter_scan | (0xc000_0000u32 as i32 as isize),
+    );
+    send(WM_KEYDOWN, pkey, num_enter_scan);
+    send(
+        WM_KEYUP,
+        pkey,
+        num_enter_scan | (0xc000_0000u32 as i32 as isize),
+    );
+    send(WM_KEYDOWN, pkey, del_scan);
+    send(WM_KEYUP, pkey, del_scan | (0xc000_0000u32 as i32 as isize));
+    assert_eq!(
+        collect_keys(),
+        [
+            (0x08, 0x0e, false, true),
+            (0x08, 0x0e, false, true),
+            (0x08, 0x0e, false, false),
+            (0x0d, 0x1c, false, true),
+            (0x0d, 0x1c, false, false),
+            (0x0d, 0x1c, true, true),
+            (0x0d, 0x1c, true, false),
+            (0x2e, 0x53, true, true),
+            (0x2e, 0x53, true, false),
+        ]
+    );
+
+    // 3. Stale `composing == true` with `preedit_empty == true` (after empty preedit
+    // update before WM_IME_ENDCOMPOSITION) still routes Backspace directly to remote.
+    {
+        let _scope = viewer::enter_window(hwnd);
+        write_local(|s| {
+            *s = Local::default();
+            s.composing = true;
+            s.preedit_empty = true;
+        });
+    }
+    send(WM_KEYDOWN, pkey, back_scan);
+    send(WM_KEYUP, pkey, back_scan | (0xc000_0000u32 as i32 as isize));
+    assert_eq!(
+        collect_keys(),
+        [(0x08, 0x0e, false, true), (0x08, 0x0e, false, false)]
+    );
+
+    {
+        let _scope = viewer::enter_window(hwnd);
+        write_local(|s| *s = Local::default());
+    }
+}
+
+#[test]
 #[ignore = "requires a Windows interactive session with an IMM context"]
 fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};

@@ -816,13 +816,6 @@ impl WindowStream {
             snapshot.enabled && snapshot.client.contains(screen[0], screen[1]),
             "topmost surface is disabled or pointer is in its nonclient area"
         );
-        let member_current = |old: &WindowSnapshot, live: &WindowSnapshot| {
-            if allow_input_revision_drift {
-                same_landing(old, live)
-            } else {
-                MappingState::member(old, live) == MappingState::Current
-            }
-        };
         match self.mapping_state(&mapping.snapshots)? {
             MappingState::Current => {}
             _ if snapshot.id == self.root.id() => {
@@ -832,7 +825,7 @@ impl WindowStream {
                 // unchanged, unobstructed root pixel.
                 let live = self.root.snapshot()?;
                 ensure!(
-                    member_current(snapshot, &live),
+                    member_is_current(snapshot, &live, allow_input_revision_drift),
                     "window family changed since the presented mapping"
                 );
                 for member in self.visible() {
@@ -869,7 +862,7 @@ impl WindowStream {
                 };
                 let live = visible[position].target.snapshot()?;
                 ensure!(
-                    member_current(snapshot, &live),
+                    member_is_current(snapshot, &live, allow_input_revision_drift),
                     "window family changed since the presented mapping"
                 );
                 for member in &visible[..position] {
@@ -1045,6 +1038,18 @@ fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
         && a.foreground == b.foreground
 }
 
+fn member_is_current(
+    old: &WindowSnapshot,
+    live: &WindowSnapshot,
+    allow_input_revision_drift: bool,
+) -> bool {
+    if allow_input_revision_drift {
+        same_landing(old, live)
+    } else {
+        MappingState::member(old, live) == MappingState::Current
+    }
+}
+
 pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
     Geometry {
         position_revision: snapshot.position_revision,
@@ -1114,5 +1119,128 @@ mod tests {
         // (e.g. WinUI Xaml_WindowedPopupClass dropdowns) follow native hit test.
         assert!(owned_surface_receives_pointer(true, false, || true));
         assert!(!owned_surface_receives_pointer(true, false, || false));
+    }
+
+    #[test]
+    fn wheel_member_validation_tolerates_input_revision_drift_while_enforcing_geometry_and_eligibility()
+     {
+        use anyremote_windows_control::WindowTracker;
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                // SAFETY: destroys the private hidden window owned by this test.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        let create_hidden = || {
+            // SAFETY: private hidden STATIC window with no visibility or activation.
+            HiddenWindow(unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    120,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        };
+
+        let stable_snapshot = |target: &TrackedWindow| {
+            for _ in 0..32 {
+                match target.snapshot() {
+                    Ok(snap) => return snap,
+                    Err(anyremote_windows_control::Error::StateChanged) => std::thread::yield_now(),
+                    Err(err) => panic!("unexpected snapshot error: {err:?}"),
+                }
+            }
+            panic!("snapshot did not stabilize");
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        let w1 = create_hidden();
+        let w2 = create_hidden();
+        let t1 = tracker.track(w1.0).unwrap();
+        let t2 = tracker.track(w2.0).unwrap();
+
+        let mut base = stable_snapshot(&t1);
+        base.visible = true;
+        base.enabled = true;
+        base.minimized = false;
+        base.maximized = false;
+        base.foreground = true;
+
+        assert!(member_is_current(&base, &base, false));
+        assert!(member_is_current(&base, &base, true));
+
+        // Pure input_revision drift is rejected for strict pointer mapping but
+        // tolerated for wheel mapping.
+        let mut input_drift = base.clone();
+        input_drift.input_revision += 1;
+        assert!(!member_is_current(&base, &input_drift, false));
+        assert!(member_is_current(&base, &input_drift, true));
+
+        // Geometry, layout, visibility, enabled, minimized, maximized, owner,
+        // and target-identity changes must all fail even for wheel mapping.
+        let mut moved = base.clone();
+        moved.position_revision += 1;
+        assert!(!member_is_current(&base, &moved, true));
+
+        let mut relayout = base.clone();
+        relayout.layout_revision += 1;
+        assert!(!member_is_current(&base, &relayout, true));
+
+        let mut resized = base.clone();
+        resized.client.right += 1;
+        assert!(!member_is_current(&base, &resized, true));
+
+        let mut hidden = base.clone();
+        hidden.visible = false;
+        assert!(!member_is_current(&base, &hidden, true));
+
+        let mut disabled = base.clone();
+        disabled.enabled = false;
+        assert!(!member_is_current(&base, &disabled, true));
+
+        let mut minimized = base.clone();
+        minimized.minimized = true;
+        assert!(!member_is_current(&base, &minimized, true));
+
+        let mut maximized = base.clone();
+        maximized.maximized = true;
+        assert!(!member_is_current(&base, &maximized, true));
+
+        let mut reowned = base.clone();
+        reowned.owner = Some(w2.0);
+        assert!(!member_is_current(&base, &reowned, true));
+
+        let mut other_id = base.clone();
+        other_id.id = t2.id();
+        assert!(!member_is_current(&base, &other_id, true));
+
+        // Foreground transition fails strict pointer mapping while wheel mapping
+        // leaves foreground enforcement to InputController::wheel_geometry
+        // (so unfocused HoverWheel can still scroll parked windows).
+        let mut unfocused = base.clone();
+        unfocused.foreground = false;
+        assert!(!member_is_current(&base, &unfocused, false));
+        assert!(member_is_current(&base, &unfocused, true));
     }
 }

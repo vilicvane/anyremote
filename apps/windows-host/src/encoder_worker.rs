@@ -52,6 +52,7 @@ const BACKGROUND_ADAPTIVE_FLOOR_PEAK: u32 = 2_000_000;
 
 pub(crate) const MIN_RATE_SCALE_PCT: u8 = 35;
 
+#[cfg(test)]
 fn bitrate_for_size(size: [u32; 2], focused: bool) -> (u32, u32) {
     bitrate_for_size_scaled(size, focused, 100)
 }

@@ -285,7 +285,9 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
             attachment: 1,
             delivered: false,
         },
+        Command::RefreshFrame { attachment: 1 },
         Command::Keyframe { attachment: 1 },
+        Command::SetBitrateScale { scale_pct: 65 },
         Command::Shutdown { operation: 11 },
     ];
     let mut wire = Vec::new();

@@ -530,21 +530,15 @@ fn map_scan_code_to_vk(flags: isize) -> Option<u16> {
         .filter(|&code| code != 0 && code <= 0xfe && code != VK_PROCESSKEY.0)
 }
 
-/// Resolve the real virtual key behind a Win32 key message, handling Windows 11
-/// TSF/CUAS IMEs where `wParam == VK_PROCESSKEY` and `ImmGetVirtualKey` may
-/// return `0`, `0xE5`, or a stale key from the previous message.
-fn resolve_real_vk(hwnd: HWND, raw_vk: u16, flags: isize) -> Option<u16> {
+fn resolve_vk_from_parts(raw_vk: u16, scan_vk: Option<u16>, imm_vk: u16) -> Option<u16> {
     if raw_vk != VK_PROCESSKEY.0 {
         return (raw_vk != 0 && raw_vk <= 0xfe).then_some(raw_vk);
     }
-    let scan_vk = map_scan_code_to_vk(flags);
     if let Some(vk) = scan_vk
         && is_layout_invariant_vk(vk)
     {
         return Some(vk);
     }
-    // SAFETY: read-only IMM query on this thread's surface HWND.
-    let imm_vk = unsafe { ImmGetVirtualKey(hwnd) } as u16;
     let valid_imm = (imm_vk != 0 && imm_vk <= 0xfe && imm_vk != VK_PROCESSKEY.0).then_some(imm_vk);
     // Reject a stale layout-invariant ImmGetVirtualKey when the hardware scan
     // code belongs to a different printable/layout key (for example Backspace
@@ -555,6 +549,24 @@ fn resolve_real_vk(hwnd: HWND, raw_vk: u16, flags: isize) -> Option<u16> {
         (None, Some(imm)) => Some(imm),
         (None, None) => None,
     }
+}
+
+/// Resolve the real virtual key behind a Win32 key message, handling Windows 11
+/// TSF/CUAS IMEs where `wParam == VK_PROCESSKEY` and `ImmGetVirtualKey` may
+/// return `0`, `0xE5`, or a stale key from the previous message.
+fn resolve_real_vk(hwnd: HWND, raw_vk: u16, flags: isize) -> Option<u16> {
+    if raw_vk != VK_PROCESSKEY.0 {
+        return resolve_vk_from_parts(raw_vk, None, 0);
+    }
+    let scan_vk = map_scan_code_to_vk(flags);
+    if let Some(vk) = scan_vk
+        && is_layout_invariant_vk(vk)
+    {
+        return Some(vk);
+    }
+    // SAFETY: read-only IMM query on this thread's surface HWND.
+    let imm_vk = unsafe { ImmGetVirtualKey(hwnd) } as u16;
+    resolve_vk_from_parts(raw_vk, scan_vk, imm_vk)
 }
 
 fn modifier_state() -> (bool, bool, bool) {

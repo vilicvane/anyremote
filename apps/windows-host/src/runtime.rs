@@ -3531,3 +3531,131 @@ mod timeout_tests {
         assert_eq!(timeout_ms_until(now + Duration::from_micros(1_001), now), 2);
     }
 }
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use anyremote_session::WindowRole;
+    use anyremote_windows_control::WindowTracker;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        },
+        core::w,
+    };
+
+    #[test]
+    fn interactive_input_targets_excludes_click_through_no_activate_popups_only() {
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                // SAFETY: destroys the private hidden window owned by this test.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        let create_hidden = || {
+            // SAFETY: private hidden STATIC window with no visibility or activation.
+            HiddenWindow(unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    80,
+                    80,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        };
+
+        let stable_snapshot = |target: &TrackedWindow| {
+            for _ in 0..32 {
+                match target.snapshot() {
+                    Ok(snap) => return snap,
+                    Err(anyremote_windows_control::Error::StateChanged) => std::thread::yield_now(),
+                    Err(err) => panic!("unexpected snapshot error: {err:?}"),
+                }
+            }
+            panic!("snapshot did not stabilize");
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        let w_root = create_hidden();
+        let w_dialog = create_hidden();
+        let w_dropdown = create_hidden();
+        let w_tooltip = create_hidden();
+
+        let root = tracker.track(w_root.0).unwrap();
+        let dialog = tracker.track(w_dialog.0).unwrap();
+        let dropdown = tracker.track(w_dropdown.0).unwrap();
+        let tooltip = tracker.track(w_tooltip.0).unwrap();
+
+        let make_member = |target: &TrackedWindow,
+                           role: WindowRole,
+                           parent: Option<u64>,
+                           no_activate: bool,
+                           click_through: bool,
+                           z_order: u32| crate::family::Member {
+            target: target.clone(),
+            snapshot: stable_snapshot(target),
+            app_id: 1,
+            app_name: None,
+            app_group_id: None,
+            parent,
+            role,
+            no_activate,
+            click_through,
+            transient_popup: false,
+            z_order,
+        };
+
+        let members = vec![
+            // Primary root is always authorized, even if flagged no_activate + click_through.
+            make_member(&root, WindowRole::Independent, None, true, true, 0),
+            // Activating owned dialog/menu remains authorized.
+            make_member(
+                &dialog,
+                WindowRole::Owned,
+                Some(root.id().value()),
+                false,
+                false,
+                1,
+            ),
+            // Interactive WS_EX_NOACTIVATE popup (e.g. Terminal dropdown, WeChat emoji panel)
+            // has click_through == false and must remain authorized.
+            make_member(
+                &dropdown,
+                WindowRole::Owned,
+                Some(root.id().value()),
+                true,
+                false,
+                2,
+            ),
+            // Click-through tooltip / hover card (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)
+            // must be excluded so its churn cannot revoke input ownership.
+            make_member(
+                &tooltip,
+                WindowRole::Owned,
+                Some(root.id().value()),
+                true,
+                true,
+                3,
+            ),
+        ];
+
+        let authorized_ids: Vec<_> = interactive_input_targets(root.id(), &members)
+            .into_iter()
+            .map(|target| target.id())
+            .collect();
+        assert_eq!(authorized_ids, [root.id(), dialog.id(), dropdown.id()]);
+    }
+}
