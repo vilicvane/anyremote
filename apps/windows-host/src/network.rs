@@ -24,6 +24,15 @@ use tokio::{
 
 pub(crate) mod outbox;
 
+/// Must accommodate a full focused-attachment pipeline burst plus concurrent
+/// background views so `Routes::take()` is not stalled onto `slot.pending`.
+const VIDEO_DELIVERY_CHANNEL_CAPACITY: usize =
+    crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize + anyremote_session::MAX_MAPPED_WINDOWS;
+
+const _: () = assert!(
+    VIDEO_DELIVERY_CHANNEL_CAPACITY > crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize
+);
+
 /// Lock-free per-connection transport/media counters sampled only on freeze or
 /// recovery diagnostics.
 pub(crate) struct HostNetTelemetry {
@@ -312,7 +321,8 @@ async fn client(
     let (events, control_output, input_output) = outbox::channel();
     let mut feedback = events.feedback();
     let feedback_sender = media_sender.clone();
-    let (media, mut media_receiver) = mpsc::channel::<crate::runtime::VideoDelivery>(4);
+    let (media, mut media_receiver) =
+        mpsc::channel::<crate::runtime::VideoDelivery>(VIDEO_DELIVERY_CHANNEL_CAPACITY);
     let telemetry = Arc::new(HostNetTelemetry::new(connection.clone()));
     let (reply, response) = oneshot::channel();
     bridge

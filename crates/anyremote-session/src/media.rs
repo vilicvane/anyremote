@@ -11,6 +11,10 @@ pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Bounded number of native surfaces represented by one composed picture.
 pub const MAX_SURFACES: usize = 16;
+/// Maximum concurrent pipelined video frames a host may keep in flight for a
+/// single focused attachment. Host IPC/transport queue bounds and client
+/// out-of-order reorder tolerances derive from this constant.
+pub const MAX_ACTIVE_VIDEO_IN_FLIGHT: u8 = 5;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const MAGIC: [u8; 4] = *b"ARV1";
 

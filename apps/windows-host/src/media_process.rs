@@ -43,10 +43,22 @@ use windows::{
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
-const COMMAND_CAPACITY: usize = 16;
-const NOTICE_CAPACITY: usize = 32;
-const FRAME_CAPACITY: usize = 4;
+const COMMAND_CAPACITY: usize = crate::media_ipc::COMMAND_CAPACITY;
+const ACTIVE_FRAMES: usize = crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize;
+/// Hold more than two full active-window in-flight bursts so pipelined frames
+/// across transient backpressure or scene transitions never trip a false
+/// overflow, while still bounding frame payload memory against a runaway worker.
+const FRAME_CAPACITY: usize = ACTIVE_FRAMES * 2 + 2;
+/// Each pipelined frame can emit interleaved Busy/Encoding/Encoded/Frame
+/// notices alongside parent command-write completions before `Runtime` polls.
+const NOTICE_CAPACITY: usize = FRAME_CAPACITY * 8 + COMMAND_CAPACITY;
 const MAX_LOG_LINE: usize = 64 * 1024;
+
+const _: () = {
+    assert!(FRAME_CAPACITY > ACTIVE_FRAMES);
+    assert!(NOTICE_CAPACITY >= FRAME_CAPACITY * 8 + COMMAND_CAPACITY);
+    assert!(COMMAND_CAPACITY >= ACTIVE_FRAMES * 2);
+};
 
 pub(crate) enum Output {
     Feedback(u64, anyremote_session::drag_feedback::Packet),
@@ -1188,6 +1200,89 @@ pub(crate) mod tests {
             inbox.notices[2].notice,
             Notice::Event(Event::Busy { active: false })
         ));
+    }
+
+    fn test_frame(sequence: u64) -> Box<VideoFrame> {
+        Box::new(VideoFrame {
+            header: anyremote_session::media::VideoHeader {
+                attachment: 1,
+                mapping_id: sequence,
+                mapping: anyremote_session::media::ViewMapping::Desktop {
+                    display_id: 1,
+                    revision: 1,
+                    bounds: [0, 0, 16, 16],
+                    dpi: 96,
+                },
+                stream_id: 1,
+                generation: 1,
+                sequence,
+                size: [16, 16],
+                frame_rate: [60, 1],
+                timestamp_100ns: sequence as i64,
+                capture_timestamp_100ns: sequence as i64,
+                duration_100ns: 1,
+                keyframe: sequence == 1,
+            },
+            h264: vec![0, 0, 1, 0x65],
+            alpha: None,
+        })
+    }
+
+    #[test]
+    fn active_pipeline_burst_with_interleaved_notices_fits_inbox_and_overflow_still_faults() {
+        let mut inbox = Inbox::default();
+        let started = Instant::now();
+
+        for index in 0..ACTIVE_FRAMES {
+            let seq = (index + 1) as u64;
+            let at = started + Duration::from_millis(seq);
+            for notice in [
+                Notice::Event(Event::Busy { active: true }),
+                Notice::Event(Event::Encoding { attachment: 1 }),
+                Notice::Event(Event::Busy { active: false }),
+                Notice::Event(Event::Encoded { attachment: 1 }),
+                Notice::Event(Event::Busy { active: true }),
+                Notice::Event(Event::Frame {
+                    revision: 1,
+                    frame: test_frame(seq),
+                }),
+                Notice::Event(Event::Busy { active: false }),
+                Notice::Written(seq),
+            ] {
+                inbox.push(notice, at, OPERATION_TIMEOUT);
+            }
+        }
+        assert!(
+            inbox.failure.is_none(),
+            "full active in-flight burst must not overflow inbox: {:?}",
+            inbox.failure
+        );
+        assert_eq!(inbox.frames, ACTIVE_FRAMES);
+
+        // Filling up to FRAME_CAPACITY succeeds; exceeding FRAME_CAPACITY faults.
+        for extra in (ACTIVE_FRAMES + 1)..=FRAME_CAPACITY {
+            inbox.push(
+                Notice::Event(Event::Frame {
+                    revision: 1,
+                    frame: test_frame(extra as u64),
+                }),
+                started + Duration::from_millis(extra as u64),
+                OPERATION_TIMEOUT,
+            );
+            assert!(inbox.failure.is_none());
+        }
+        inbox.push(
+            Notice::Event(Event::Frame {
+                revision: 1,
+                frame: test_frame((FRAME_CAPACITY + 1) as u64),
+            }),
+            started + Duration::from_millis((FRAME_CAPACITY + 1) as u64),
+            OPERATION_TIMEOUT,
+        );
+        assert_eq!(
+            inbox.failure.as_deref(),
+            Some("media worker event queue overflow")
+        );
     }
 
     fn scene(revision: u64) -> SceneSpec {

@@ -22,8 +22,10 @@ use tokio::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ABANDONED: u32 = 1;
 const UNAUTHORIZED: u32 = 2;
-const VIDEO_STREAMS: usize = 8;
+const VIDEO_STREAMS: usize = 16;
 const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
+
+const _: () = assert!(VIDEO_STREAMS > crate::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize);
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 
 /// Format compact, lock-free QUIC transport statistics for freeze/stall forensics.

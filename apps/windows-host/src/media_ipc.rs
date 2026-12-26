@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
 
 const MAX_METADATA: usize = 64 * 1024;
+/// Shared bounded command channel depth between `MediaProcess` and `media_worker`.
+pub(crate) const COMMAND_CAPACITY: usize = 32;
 
 #[cfg(test)]
 #[path = "media_ipc_tests.rs"]

@@ -5,11 +5,11 @@ use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
 
-/// Pipeline up to five encoded frames in flight for an active/focused
-/// attachment so 60 fps scrolling stays smooth across 30–65 ms Wi-Fi/Tailscale
-/// RTTs without building a deep buffer. Parked background attachments stay at
-/// one frame in flight.
-pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = 5;
+/// Pipeline up to `MAX_ACTIVE_VIDEO_IN_FLIGHT` encoded frames in flight for an
+/// active/focused attachment so 60 fps scrolling stays smooth across 30–65 ms
+/// Wi-Fi/Tailscale RTTs without building a deep buffer. Parked background
+/// attachments stay at one frame in flight.
+pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT;
 pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
 /// Bound in-flight video frames dynamically by focus and congestion state so

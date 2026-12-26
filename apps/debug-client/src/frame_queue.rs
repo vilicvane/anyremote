@@ -3,10 +3,17 @@
 use anyremote_session::media::VideoFrame;
 use std::collections::{BTreeMap, VecDeque};
 
-const CAPACITY: usize = 12;
 /// Maximum out-of-order delta frames buffered while waiting for an earlier
 /// pipelined QUIC unidirectional video stream before declaring real frame loss.
-const MAX_REORDER_LAG: usize = 3;
+/// Must stay strictly above the host's per-attachment pipeline depth so
+/// concurrent QUIC streams completing out of order never trigger spurious IDR resets.
+const MAX_REORDER_LAG: usize = anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize + 1;
+const CAPACITY: usize = MAX_REORDER_LAG * 2 + 4;
+
+const _: () = {
+    assert!(MAX_REORDER_LAG > anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize);
+    assert!(CAPACITY > MAX_REORDER_LAG * 2);
+};
 
 /// Routes media only to locally authorized, live attachments. Control and media
 /// can race at open; a newly bound decoder explicitly requests its first IDR.
@@ -360,15 +367,16 @@ mod tests {
         let mut queue = FrameQueue::new();
         queue.push(frame(1, true));
         assert!(queue.pop().unwrap().reset_decoder);
-        for seq in 2..=14 {
+        let overflow_end = (CAPACITY as u64) + 2;
+        for seq in 2..=overflow_end {
             queue.push(frame(seq, false));
         }
         assert!(queue.pop().is_none());
-        assert_eq!(queue.notice(), Some((13, true, 2)));
-        queue.push(frame(15, true));
-        queue.push(frame(16, false));
+        assert_eq!(queue.notice(), Some(((CAPACITY as u64) + 1, true, 2)));
+        queue.push(frame(overflow_end + 1, true));
+        queue.push(frame(overflow_end + 2, false));
         let recovered = queue.pop().unwrap();
-        assert_eq!(recovered.frame.header.sequence, 15);
+        assert_eq!(recovered.frame.header.sequence, overflow_end + 1);
         assert!(recovered.reset_decoder);
         assert!(!queue.pop().unwrap().reset_decoder);
     }
@@ -379,12 +387,13 @@ mod tests {
         queue.push(frame(1, false));
         assert_eq!(queue.notice(), Some((1, true, 1)));
         queue.push(frame(2, true));
-        for sequence in 3..=14 {
+        let overflow_end = (CAPACITY as u64) + 2;
+        for sequence in 3..=overflow_end {
             queue.push(frame(sequence, false));
         }
-        assert_eq!(queue.notice(), Some((14, true, 2)));
-        queue.push(frame(15, false));
-        assert_eq!(queue.notice(), Some((15, true, 2)));
+        assert_eq!(queue.notice(), Some((overflow_end, true, 2)));
+        queue.push(frame(overflow_end + 1, false));
+        assert_eq!(queue.notice(), Some((overflow_end + 1, true, 2)));
     }
 
     #[test]
@@ -406,7 +415,7 @@ mod tests {
         };
         assert!(routes.push(for_view(1, 1, true)));
         assert!(routes.push(for_view(2, 1, true)));
-        for seq in 2..=13 {
+        for seq in 2..=((CAPACITY as u64) + 1) {
             routes.push(for_view(1, seq, false));
         }
         assert!(first.lock().unwrap().pop().is_none());
@@ -433,26 +442,34 @@ mod tests {
         queue.push(frame(1, true));
         assert!(queue.pop().unwrap().reset_decoder);
 
-        // Delta frame 3 arrives before delta frame 2 across concurrent QUIC uni streams.
-        queue.push(frame(3, false));
-        assert!(queue.pop().is_none());
+        // A full host MAX_ACTIVE_VIDEO_IN_FLIGHT burst arriving in reverse order
+        // across concurrent QUIC uni streams must reorder without dropping or resetting.
+        let burst = u64::from(anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT);
+        for seq in (2..=(1 + burst)).rev() {
+            queue.push(frame(seq, false));
+            if seq > 2 {
+                assert!(queue.pop().is_none());
+                assert!(queue.notice().is_none());
+            }
+        }
+        for seq in 2..=(1 + burst) {
+            let queued = queue.pop().unwrap();
+            assert_eq!((queued.frame.header.sequence, queued.reset_decoder), (seq, false));
+        }
         assert!(queue.notice().is_none());
+        assert_eq!(queue.dropped(), 0);
 
-        // Frame 2 arrives next -> both 2 and 3 become ready in exact order, no decoder reset.
-        queue.push(frame(2, false));
-        let f2 = queue.pop().unwrap();
-        let f3 = queue.pop().unwrap();
-        assert_eq!((f2.frame.header.sequence, f2.reset_decoder), (2, false));
-        assert_eq!((f3.frame.header.sequence, f3.reset_decoder), (3, false));
-        assert!(queue.notice().is_none());
-
-        // Genuine loss of frame 4: once frame 8 exceeds MAX_REORDER_LAG (3), recover cleanly.
-        queue.push(frame(5, false));
-        queue.push(frame(6, false));
-        queue.push(frame(7, false));
-        assert!(queue.notice().is_none());
-        queue.push(frame(8, false));
-        assert_eq!(queue.notice(), Some((4, true, 2)));
+        // Genuine loss of the next frame: once arrival lag exceeds MAX_REORDER_LAG, recover cleanly.
+        let missing = 2 + burst;
+        for offset in 1..=(MAX_REORDER_LAG as u64) {
+            queue.push(frame(missing + offset, false));
+            assert!(queue.notice().is_none());
+        }
+        queue.push(frame(missing + (MAX_REORDER_LAG as u64) + 1, false));
+        assert_eq!(
+            queue.notice(),
+            Some(((MAX_REORDER_LAG as u64) + 1, true, 2))
+        );
         assert!(queue.waiting_keyframe());
     }
 

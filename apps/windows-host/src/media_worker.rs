@@ -27,7 +27,7 @@ use windows::Win32::{
 };
 
 const WAKE: u32 = WM_APP + 42;
-const COMMAND_CAPACITY: usize = 16;
+const COMMAND_CAPACITY: usize = media_ipc::COMMAND_CAPACITY;
 
 #[derive(Clone)]
 struct Output(Arc<Mutex<Stdout>>);
