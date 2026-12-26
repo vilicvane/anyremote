@@ -563,3 +563,59 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
         assert!(!grant_with_normal.overlays.contains(&ssh_id));
     });
 }
+
+#[test]
+fn remote_ime_candidate_and_status_overlays_are_never_admitted() {
+    for ime_class in [
+        "WeType.NativeCandidate.Decoration.v2",
+        "WeType.NativeCandidate.Direct2D.v2",
+        "wetype.statusbar.window",
+        "WeType.NativeVMode.Direct2D",
+        "Sogou_IME_Candidate",
+        "WeaselCandidateWindow",
+        "BaiduIME_Candidate",
+        "MSIME.Candidate",
+        "IME",
+        "MSCTFIME UI",
+        "Shell_InputSwitchTopLevelWindow",
+    ] {
+        assert!(
+            is_ime_overlay_class(ime_class),
+            "expected IME overlay class to be excluded: {ime_class}"
+        );
+    }
+    for app_class in [
+        "Tauri Window",
+        "Chrome_WidgetWin_0",
+        "Chrome_WidgetWin_1",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "STATIC",
+    ] {
+        assert!(
+            !is_ime_overlay_class(app_class),
+            "legitimate app class must not be excluded as IME: {app_class}"
+        );
+    }
+
+    for ime_proc in [
+        "wetype_renderer",
+        "wetype_update",
+        "wetype_server",
+        "TextInputHost",
+        "ctfmon",
+        "WeaselServer",
+        "SogouCloud",
+        "ChsIME",
+    ] {
+        assert!(
+            is_ime_overlay_process(ime_proc),
+            "expected IME process to be excluded from overlays: {ime_proc}"
+        );
+    }
+    for app_proc in ["monoid-ssh-agent-ui", "1Password", "WindowsTerminal", "chrome"] {
+        assert!(
+            !is_ime_overlay_process(app_proc),
+            "legitimate overlay process must not be excluded: {app_proc}"
+        );
+    }
+}

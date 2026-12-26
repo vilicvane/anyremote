@@ -92,6 +92,8 @@ struct Owner {
     state: Option<Rc<State>>,
     observer_mode: bool,
     observer_epoch: u64,
+    observer_reason: Option<String>,
+    observer_retries_left: u8,
     transition: Rc<Cell<bool>>,
     profile_touched: bool,
     cleanup: Option<Rc<DetachWork>>,
@@ -1745,25 +1747,77 @@ fn request(mapping: Mapping, op: Option<Operation>) -> anyhow::Result<()> {
             .borrow()
             .as_ref()
             .filter(|owner| owner.observer_mode)
-            .map(|owner| owner.observer_epoch)
+            .map(|owner| {
+                (
+                    owner.lease,
+                    owner.observer_epoch,
+                    owner.observer_reason.clone(),
+                    owner.observer_retries_left,
+                )
+            })
     });
-    if let Some(epoch) = observer {
-        let context = observer_context(
-            epoch,
-            "in-process IMM32/caret observation active; committed Unicode input",
-        );
-        if matches!(op, Some(Operation::Snapshot)) {
-            mapping.write(&Reply::accepted(context))?;
-        } else {
-            mapping.write(&Reply::rejected(
-                Failure::new(
-                    FailureKind::Unavailable,
-                    "TSF native composition unavailable in observer mode",
-                ),
-                context,
-            ))?;
+    if let Some((lease_id, epoch, mut reason, retries_left)) = observer {
+        let mut upgraded = false;
+        if matches!(op, Some(Operation::Snapshot))
+            && retries_left > 0
+            && owner_valid(lease_id, true)
+        {
+            OWNER.with(|owner| {
+                if let Some(owner) = owner
+                    .borrow_mut()
+                    .as_mut()
+                    .filter(|owner| owner.lease == lease_id)
+                {
+                    owner.observer_retries_left = owner.observer_retries_left.saturating_sub(1);
+                }
+            });
+            match activate_owned_proxy() {
+                Ok(()) => {
+                    adopt_active_proxy()?;
+                    upgraded = true;
+                }
+                Err(error)
+                    if matches!(
+                        classify(&error).kind,
+                        FailureKind::Unavailable | FailureKind::Native { .. }
+                    ) =>
+                {
+                    rollback_touched_profile(lease_id)?;
+                    let detail = error.to_string();
+                    let permanent = is_cached_tip_dll_error(&error);
+                    OWNER.with(|owner| {
+                        if let Some(owner) = owner
+                            .borrow_mut()
+                            .as_mut()
+                            .filter(|owner| owner.lease == lease_id)
+                        {
+                            owner.observer_reason = Some(detail.clone());
+                            if permanent {
+                                owner.observer_retries_left = 0;
+                            }
+                        }
+                    });
+                    reason = Some(detail);
+                }
+                Err(_) => {}
+            }
         }
-        return Ok(());
+        if !upgraded {
+            let detail = observer_detail(reason.as_deref());
+            let context = observer_context(epoch, &detail);
+            if matches!(op, Some(Operation::Snapshot)) {
+                mapping.write(&Reply::accepted(context))?;
+            } else {
+                mapping.write(&Reply::rejected(
+                    Failure::new(
+                        FailureKind::Unavailable,
+                        "TSF native composition unavailable in observer mode",
+                    ),
+                    context,
+                ))?;
+            }
+            return Ok(());
+        }
     }
     if active().is_err() && matches!(op, Some(Operation::Snapshot)) {
         // Windows may deactivate a thread's TIP when focus or the session's
@@ -2539,6 +2593,8 @@ fn attach(
                 state: None,
                 observer_mode: false,
                 observer_epoch: 0,
+                observer_reason: None,
+                observer_retries_left: 0,
                 transition: Rc::default(),
                 profile_touched: false,
                 cleanup: None,
@@ -2579,25 +2635,7 @@ fn attach(
             debug_assert!(old.is_none(), "attach transition must prevent replacement");
             drop(old);
             match activate_owned_proxy() {
-                Ok(()) => {
-                    let s = active()?;
-                    // A selected TIP can outlive its connection. The next connection
-                    // has its own transaction IDs; retire the old context and counters
-                    // even when Windows reuses this service object without Activate.
-                    s.epoch.set(next_epoch());
-                    s.revision.set(0);
-                    *s.transaction.borrow_mut() = Transactions::default();
-                    s.poisoned.set(false);
-                    let old = OWNER.with(|owner| {
-                        owner
-                            .borrow_mut()
-                            .as_mut()
-                            .and_then(|owner| owner.state.replace(s.clone()))
-                    });
-                    drop(old);
-                    RETIRED.with(|retired| retired.borrow_mut().take());
-                    Ok(s.base())
-                }
+                Ok(()) => Ok(adopt_active_proxy()?.base()),
                 Err(error)
                     if matches!(
                         classify(&error).kind,
@@ -2606,12 +2644,20 @@ fn attach(
                 {
                     // When COM TSF activation cannot complete (for example a
                     // long-running app retains a cached pre-upgrade TIP DLL
-                    // instance), immediately restore the user's original input
-                    // profile and stay attached in non-mutating observer mode
-                    // so in-process IMM32 caret queries and WM_IME_NOTIFY
-                    // wakeups remain accurate without any TSF profile change.
+                    // instance, or ctfmon has not finished broadcasting a
+                    // freshly-enabled transient profile), immediately restore
+                    // the user's original input profile and stay attached in
+                    // non-mutating observer mode. Transient failures keep a
+                    // bounded retry budget so the next Snapshot upgrades
+                    // seamlessly without trapping the user on remote IME.
                     rollback_touched_profile(lease_id)?;
                     let epoch = next_epoch();
+                    let reason = error.to_string();
+                    let retries = if is_cached_tip_dll_error(&error) {
+                        0
+                    } else {
+                        OBSERVER_UPGRADE_RETRIES
+                    };
                     OWNER.with(|owner| {
                         if let Some(owner) = owner
                             .borrow_mut()
@@ -2620,15 +2666,12 @@ fn attach(
                         {
                             owner.observer_mode = true;
                             owner.observer_epoch = epoch;
+                            owner.observer_reason = Some(reason.clone());
+                            owner.observer_retries_left = retries;
                         }
                     });
                     RETIRED.with(|retired| retired.borrow_mut().take());
-                    Ok(observer_context(
-                        epoch,
-                        &format!(
-                            "in-process IMM32/caret observation active (TSF unavailable: {error})"
-                        ),
-                    ))
+                    Ok(observer_context(epoch, &observer_detail(Some(&reason))))
                 }
                 Err(error) => Err(error.into()),
             }
@@ -2720,6 +2763,48 @@ fn select_enabled_profile_language(
     None
 }
 
+const OBSERVER_UPGRADE_RETRIES: u8 = 3;
+const CACHED_TIP_DLL_REASON: &str = "target process retains another cached TIP DLL instance";
+
+fn is_cached_tip_dll_error(error: &windows::core::Error) -> bool {
+    error.message().contains(CACHED_TIP_DLL_REASON)
+}
+
+fn is_profile_cache_stale_status(status: HRESULT) -> bool {
+    status == S_FALSE || status == E_INVALIDARG
+}
+
+fn observer_detail(reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) if !reason.is_empty() => {
+            format!("in-process IMM32/caret observation active (TSF unavailable: {reason})")
+        }
+        _ => "in-process IMM32/caret observation active; committed Unicode input".into(),
+    }
+}
+
+fn adopt_active_proxy() -> WinResult<Rc<State>> {
+    let s = active()?;
+    // A selected TIP can outlive its connection. The next connection
+    // has its own transaction IDs; retire the old context and counters
+    // even when Windows reuses this service object without Activate.
+    s.epoch.set(next_epoch());
+    s.revision.set(0);
+    *s.transaction.borrow_mut() = Transactions::default();
+    s.poisoned.set(false);
+    let old = OWNER.with(|owner| {
+        owner.borrow_mut().as_mut().and_then(|owner| {
+            owner.observer_mode = false;
+            owner.observer_reason = None;
+            owner.observer_retries_left = 0;
+            owner.state.replace(s.clone())
+        })
+    });
+    drop(old);
+    RETIRED.with(|retired| retired.borrow_mut().take());
+    Ok(s)
+}
+
 fn activate_owned_proxy() -> WinResult<()> {
     // SAFETY: Profile activation is confined to this owning UI thread and a still-live owner lease.
     unsafe {
@@ -2769,17 +2854,33 @@ fn activate_owned_proxy() -> WinResult<()> {
         if language != current_lang {
             enabled.ChangeCurrentLanguage(language)?;
         }
-        activate_profile_with_flags(
-            &profiles,
-            &TF_INPUTPROCESSORPROFILE {
-                dwProfileType: TF_PROFILETYPE_INPUTPROCESSOR,
-                langid: language,
-                clsid: CLSID,
-                guidProfile: PROFILE,
-                ..Default::default()
-            },
-            0,
-        )?;
+        let target = TF_INPUTPROCESSORPROFILE {
+            dwProfileType: TF_PROFILETYPE_INPUTPROCESSOR,
+            langid: language,
+            clsid: CLSID,
+            guidProfile: PROFILE,
+            ..Default::default()
+        };
+        if let Err(first_error) = activate_profile_with_flags(&profiles, &target, 0) {
+            if is_profile_cache_stale_status(first_error.code()) {
+                if !owner_matches(lease, true, true) {
+                    return Err(domain(
+                        FailureKind::FocusLost,
+                        "text target changed before profile cache refresh",
+                    ));
+                }
+                // `select_enabled_profile_language` already verified that this
+                // exact `(CLSID, language, PROFILE)` is enabled for this user.
+                // Re-affirming it in-process with thread-local
+                // `TF_IPPMF_ENABLEPROFILE` (never FORPROCESS/FORSESSION) forces
+                // msctf.dll's per-process assembly cache to sync immediately
+                // even when ctfmon's cross-process broadcast is still in flight.
+                let _ = enabled.EnableLanguageProfile(&CLSID, language, &PROFILE, true);
+                activate_profile_with_flags(&profiles, &target, TF_IPPMF_ENABLEPROFILE)?;
+            } else {
+                return Err(first_error);
+            }
+        }
         if !owner_matches(lease, true, true) {
             return Err(domain(
                 FailureKind::FocusLost,
@@ -2791,10 +2892,7 @@ fn activate_owned_proxy() -> WinResult<()> {
             // DLL inside this process (for example after reinstalling/upgrading
             // the DLL while this application stayed running). Return Unavailable
             // so attach() rolls back the profile cleanly and enters observer mode.
-            return Err(domain(
-                FailureKind::Unavailable,
-                "target process retains another cached TIP DLL instance",
-            ));
+            return Err(domain(FailureKind::Unavailable, CACHED_TIP_DLL_REASON));
         }
         Ok(())
     }
@@ -3232,5 +3330,24 @@ mod tests {
         assert!(!valid_imm_client_point(root, root, POINT { x: 0, y: 0 }));
         assert!(valid_imm_client_point(child, root, POINT { x: 0, y: 0 }));
         assert!(valid_imm_client_point(root, root, POINT { x: 120, y: 800 }));
+    }
+
+    #[test]
+    fn profile_cache_stale_and_observer_retry_classification() {
+        assert!(is_profile_cache_stale_status(S_FALSE));
+        assert!(is_profile_cache_stale_status(E_INVALIDARG));
+        assert!(!is_profile_cache_stale_status(E_ACCESSDENIED));
+        assert!(!is_profile_cache_stale_status(S_OK));
+
+        let cached = domain(FailureKind::Unavailable, CACHED_TIP_DLL_REASON);
+        assert!(is_cached_tip_dll_error(&cached));
+        let transient = domain(
+            FailureKind::Unavailable,
+            "text profile must be explicitly enabled for this user",
+        );
+        assert!(!is_cached_tip_dll_error(&transient));
+
+        assert!(observer_detail(Some("ActivateProfile S_FALSE")).contains("(TSF unavailable:"));
+        assert!(observer_detail(None).contains("committed Unicode input"));
     }
 }

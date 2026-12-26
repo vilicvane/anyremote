@@ -55,6 +55,7 @@ pub(crate) struct NativeState {
     pub(super) transient_popup: Cell<bool>,
     pub(super) floating_overlay: Cell<bool>,
     pub(super) floating_frameless: Cell<bool>,
+    pub(super) alpha_composed: Cell<bool>,
     pub(super) no_activate_overlay: Cell<bool>,
     pub(super) app_fullscreen: Cell<Option<super::fullscreen::AppFullscreen>>,
     pub ime: native_ime::SurfaceState,

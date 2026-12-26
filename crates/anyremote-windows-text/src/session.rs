@@ -1273,6 +1273,21 @@ fn can_fallback_from_reply(reply: &Reply) -> bool {
     })
 }
 
+fn is_retryable_observer_detail(detail: &str) -> bool {
+    detail.contains("(TSF unavailable:")
+        && !detail.contains("target process retains another cached TIP DLL instance")
+}
+
+fn is_still_observer_detail(detail: &str) -> bool {
+    detail.starts_with("in-process IMM32/caret observation active")
+        && !detail.contains("target process retains another cached TIP DLL instance")
+}
+
+fn wait_revocable(shared: &Shared, delay_ms: u32) -> bool {
+    // SAFETY: shared retains revoke.0 for this worker's lifetime.
+    unsafe { WaitForSingleObject(shared.revoke.0, delay_ms) != WAIT_OBJECT_0 }
+}
+
 fn run_session(
     shared: Arc<Shared>,
     target: TrackedWindow,
@@ -1301,9 +1316,129 @@ fn run_session(
                 options.deadline,
                 &dispatched,
             ) {
-                Ok((bridge, mut reply)) if reply.accepted => {
+                Ok((mut bridge, mut reply)) if reply.accepted => {
                     let mut ready_before = before;
-                    if !shared.revoked.load(Ordering::Acquire) {
+                    let initial_retryable = is_retryable_observer_detail(&reply.context.detail);
+                    if initial_retryable
+                        && !shared.revoked.load(Ordering::Acquire)
+                        && wait_revocable(&shared, 60)
+                    {
+                        let snap_before = target.snapshot().ok();
+                        if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
+                            && snap_reply.accepted
+                        {
+                            reply = snap_reply;
+                            if snap_before.is_some() {
+                                ready_before = snap_before;
+                            }
+                        }
+                        if is_still_observer_detail(&reply.context.detail)
+                            && !shared.revoked.load(Ordering::Acquire)
+                        {
+                            // Either ctfmon needed another beat or the target
+                            // process still has a pre-upgrade DLL loaded whose
+                            // Snapshot does not retry TSF activation in-place.
+                            // Cleanly detach and re-attach once while keeping
+                            // the transient profile guard live.
+                            let deadline = Instant::now() + options.deadline;
+                            let detach = bridge.detach();
+                            drop(bridge);
+                            let wait = if detach.is_err() {
+                                deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .as_millis() as u32
+                            } else {
+                                0
+                            };
+                            let released = detach
+                                .as_ref()
+                                .is_ok_and(|r| r.accepted && r.context.composition.is_none())
+                                || shared.observe_release(wait);
+                            if !released {
+                                drop(profile_guard);
+                                return cleanup_result(&shared, detach, false);
+                            }
+                            if shared.revoked.load(Ordering::Acquire)
+                                || !wait_revocable(&shared, 100)
+                            {
+                                drop(profile_guard);
+                                return Cleanup::Complete;
+                            }
+                            shared.released.reset();
+                            let retry_dispatched = AtomicBool::new(false);
+                            match Bridge::attach(
+                                target.clone(),
+                                &options.tip_dll,
+                                lease,
+                                &notice,
+                                &shared,
+                                options.deadline,
+                                &retry_dispatched,
+                            ) {
+                                Ok((next_bridge, next_reply)) if next_reply.accepted => {
+                                    bridge = next_bridge;
+                                    reply = next_reply;
+                                    let snap_before = target.snapshot().ok();
+                                    if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
+                                        && snap_reply.accepted
+                                    {
+                                        reply = snap_reply;
+                                        if snap_before.is_some() {
+                                            ready_before = snap_before;
+                                        }
+                                    }
+                                }
+                                Ok((next_bridge, next_reply)) => {
+                                    drop(next_bridge);
+                                    let cleanup = if next_reply.failure.as_ref().is_some_and(|f| {
+                                        matches!(
+                                            f.kind,
+                                            FailureKind::CleanupPending
+                                                | FailureKind::OutcomeUnknown
+                                        )
+                                    }) {
+                                        Cleanup::Pending
+                                    } else {
+                                        Cleanup::Complete
+                                    };
+                                    shared.emit(Event::Failed {
+                                        failure: next_reply.failure.unwrap_or_else(|| {
+                                            Failure::new(
+                                                FailureKind::Unavailable,
+                                                "retry attach rejected",
+                                            )
+                                        }),
+                                        detail: next_reply.detail,
+                                    });
+                                    shared.revoke();
+                                    drop(profile_guard);
+                                    return cleanup;
+                                }
+                                Err(error) => {
+                                    let uncertain = retry_dispatched.load(Ordering::Acquire);
+                                    let detail = format!("text retry attach: {error:#}");
+                                    shared.emit(Event::Failed {
+                                        failure: Failure::new(
+                                            if uncertain {
+                                                FailureKind::OutcomeUnknown
+                                            } else {
+                                                FailureKind::Unavailable
+                                            },
+                                            detail.clone(),
+                                        ),
+                                        detail,
+                                    });
+                                    shared.revoke();
+                                    drop(profile_guard);
+                                    return if uncertain {
+                                        Cleanup::Pending
+                                    } else {
+                                        Cleanup::Complete
+                                    };
+                                }
+                            }
+                        }
+                    } else if !shared.revoked.load(Ordering::Acquire) {
                         let snap_before = target.snapshot().ok();
                         if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
                             && snap_reply.accepted
@@ -2270,5 +2405,31 @@ mod tests {
                 Err(Error::Closed)
             ));
         }
+    }
+
+    #[test]
+    fn retryable_observer_detail_distinguishes_transient_race_from_cached_dll() {
+        assert!(is_retryable_observer_detail(
+            "in-process IMM32/caret observation active (TSF unavailable: ActivateProfile did not confirm success (0x00000001))"
+        ));
+        assert!(is_retryable_observer_detail(
+            "in-process IMM32/caret observation active (TSF unavailable: text profile must be explicitly enabled for this user)"
+        ));
+        assert!(!is_retryable_observer_detail(
+            "in-process IMM32/caret observation active (TSF unavailable: target process retains another cached TIP DLL instance)"
+        ));
+        assert!(!is_retryable_observer_detail("TSF native composition"));
+        assert!(!is_retryable_observer_detail("attached"));
+
+        assert!(is_still_observer_detail(
+            "in-process IMM32/caret observation active; committed Unicode input"
+        ));
+        assert!(is_still_observer_detail(
+            "in-process IMM32/caret observation active (TSF unavailable: ActivateProfile S_FALSE)"
+        ));
+        assert!(!is_still_observer_detail(
+            "in-process IMM32/caret observation active (TSF unavailable: target process retains another cached TIP DLL instance)"
+        ));
+        assert!(!is_still_observer_detail("TSF native composition"));
     }
 }

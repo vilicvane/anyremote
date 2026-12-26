@@ -425,6 +425,20 @@ impl TextHost {
         self.lease.is_some()
     }
 
+    /// Proactively warm the session-scoped transient TSF TIP profile when a
+    /// client connects so `ctfmon.exe` propagates the enabled profile across
+    /// already-running applications before the first `TextCommand::Open`.
+    pub fn acquire_profile_lease(&mut self) {
+        if self.profile_lease.is_none()
+            && self
+                .installation
+                .as_ref()
+                .is_some_and(|dll| dll.is_file())
+        {
+            self.profile_lease = Some(TransientProfileLease::acquire_for_thread(0));
+        }
+    }
+
     pub fn release_profile_lease(&mut self) {
         if self.lease.is_none() {
             self.profile_lease = None;

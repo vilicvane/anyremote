@@ -1399,6 +1399,7 @@ impl Viewer {
         state.transient_popup.set(transient_popup);
         state.floating_overlay.set(floating_overlay);
         state.floating_frameless.set(floating_frameless);
+        state.alpha_composed.set(frameless_overlay);
         state.no_activate_overlay.set(no_activate_overlay);
         let _scope = state.enter();
         let class = WNDCLASSW {
@@ -1778,6 +1779,10 @@ impl Viewer {
 
     pub(crate) fn is_transient_popup(&self) -> bool {
         self.state.transient_popup.get()
+    }
+
+    pub(crate) fn is_alpha_composed(&self) -> bool {
+        self.state.alpha_composed.get()
     }
 
     pub(crate) fn is_floating_overlay(&self) -> bool {

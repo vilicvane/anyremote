@@ -301,7 +301,7 @@ impl UiaClient {
                 context.can_insert = false;
                 context.caret = None;
                 context.clipped = true;
-                context.detail = "read-only control".into();
+                context.detail = preserve_tsf_fallback_suffix("read-only control", &context.detail);
             }
             FocusEditability::Editable | FocusEditability::CustomCanvas => {
                 if let Some(focus) = focus {
@@ -310,7 +310,10 @@ impl UiaClient {
                 context.can_insert = true;
                 context.caret = existing_caret.or(probe.caret);
                 context.clipped = context.caret.is_none();
-                context.detail = "Unicode input available; native composition unavailable".into();
+                context.detail = preserve_tsf_fallback_suffix(
+                    "Unicode input available; native composition unavailable",
+                    &context.detail,
+                );
             }
             FocusEditability::NotEditable => {
                 if let Some(caret) = existing_caret.or(win32_caret) {
@@ -320,11 +323,21 @@ impl UiaClient {
                     context.can_insert = true;
                     context.caret = Some(caret);
                     context.clipped = false;
-                    context.detail =
-                        "Unicode input available; native composition unavailable".into();
+                    context.detail = preserve_tsf_fallback_suffix(
+                        "Unicode input available; native composition unavailable",
+                        &context.detail,
+                    );
                 }
             }
         }
+    }
+}
+
+fn preserve_tsf_fallback_suffix(base: &str, existing: &str) -> String {
+    if let Some(idx) = existing.find("(TSF unavailable:") {
+        format!("{base} {}", &existing[idx..])
+    } else {
+        base.into()
     }
 }
 
@@ -621,5 +634,23 @@ mod tests {
         assert_eq!(rect_from_uia_bounds([100.0, 200.0, 10.0, 0.0]), None);
         assert_eq!(rect_from_uia_bounds([100.0, 200.0, -1.0, 20.0]), None);
         assert_eq!(rect_from_uia_bounds([f64::NAN, 200.0, 2.0, 20.0]), None);
+    }
+
+    #[test]
+    fn preserve_tsf_fallback_suffix_retains_root_cause_diagnostic() {
+        assert_eq!(
+            preserve_tsf_fallback_suffix(
+                "Unicode input available; native composition unavailable",
+                "in-process IMM32/caret observation active (TSF unavailable: ActivateProfile S_FALSE)",
+            ),
+            "Unicode input available; native composition unavailable (TSF unavailable: ActivateProfile S_FALSE)"
+        );
+        assert_eq!(
+            preserve_tsf_fallback_suffix(
+                "Unicode input available; native composition unavailable",
+                "no editable native text context",
+            ),
+            "Unicode input available; native composition unavailable"
+        );
     }
 }

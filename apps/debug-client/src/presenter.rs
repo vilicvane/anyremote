@@ -40,7 +40,7 @@ impl Presenters {
                 false,
             )?;
         }
-        let alpha_composed = viewer.is_transient_popup();
+        let alpha_composed = viewer.is_alpha_composed();
         let root_hwnd = if alpha_composed {
             viewer.hwnd()
         } else {
@@ -376,5 +376,59 @@ mod tests {
         .unwrap();
         assert!(converter.is_some());
         assert_eq!(slot.as_ref().unwrap().size, [57, 39]);
+    }
+
+    #[test]
+    fn frameless_floating_overlay_uses_direct_composition_alpha_while_framed_does_not() {
+        let (frameless, _) = Viewer::for_mapping_with_overlay(
+            None,
+            Some(101),
+            crate::viewer::OverlayKind::FloatingOverlay {
+                frameless: true,
+                no_activate: true,
+            },
+        )
+        .unwrap();
+        assert!(frameless.is_floating_overlay());
+        assert!(frameless.is_alpha_composed());
+
+        let (framed, _) = Viewer::for_mapping_with_overlay(
+            None,
+            Some(102),
+            crate::viewer::OverlayKind::FloatingOverlay {
+                frameless: false,
+                no_activate: false,
+            },
+        )
+        .unwrap();
+        assert!(framed.is_floating_overlay());
+        assert!(!framed.is_alpha_composed());
+
+        let device = Device::new(DevicePolicy::Hardware)
+            .or_else(|_| Device::new(DevicePolicy::Warp))
+            .unwrap();
+        let bgra = device
+            .upload(
+                PixelFormat::Bgra8,
+                [64, 48],
+                &vec![0u8; 64 * 48 * 4],
+                64 * 4,
+            )
+            .unwrap();
+        let mut slot = None;
+        let mut converter = None;
+        Presenter::draw(
+            &mut slot,
+            &mut converter,
+            frameless.hwnd(),
+            &bgra,
+            Crop {
+                origin: [0, 0],
+                size: [64, 48],
+            },
+            frameless.is_alpha_composed(),
+        )
+        .unwrap();
+        assert!(slot.as_ref().unwrap().composition.is_some());
     }
 }

@@ -1070,6 +1070,9 @@ impl Runtime {
                     if self.desktop_authorized {
                         self.tray.connect(connection);
                     }
+                    if self.authority.allowed() {
+                        self.text.acquire_profile_lease();
+                    }
                     let _ = result.send(connection);
                     crate::diagnostic!(
                         "{}",

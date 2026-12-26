@@ -192,7 +192,9 @@ impl WindowStream {
         allow_translation: bool,
         video_tier: VideoTier,
     ) -> Result<Self> {
-        let preserve_alpha = members.iter().any(|m| m.transient_popup);
+        let preserve_alpha = members
+            .iter()
+            .any(|m| m.transient_popup || m.floating_overlay);
         let scene = SceneSpec {
             identity: identity.clone(),
             revision: 1,

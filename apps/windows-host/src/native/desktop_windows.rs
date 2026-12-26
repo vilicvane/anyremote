@@ -21,9 +21,13 @@ use windows::Win32::{
         TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenLinkedToken, TokenSessionId,
         TokenStatistics, TokenUIAccess, TokenUser,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
+    System::Threading::{
+        GetCurrentProcess, OpenProcessToken, PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+        WaitForSingleObject,
+    },
     UI::WindowsAndMessaging::*,
 };
+use windows::core::PWSTR;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Login {
@@ -311,6 +315,83 @@ fn owned_popup(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: 
 /// hidden helper window, and should join an admitted root on the exact same
 /// `(pid, thread_id)`. Excludes click-through/tiny helper shims (such as
 /// `Tao Thread Event Target` or `1x1` DWM thumbnail helpers).
+/// True for Win32 window classes belonging to Windows or third-party IME
+/// candidate bars, composition popups, status bars, and toolbars. Remote IME
+/// UI must never be mapped as a standalone overlay or popover because input
+/// composition is driven natively on the client.
+pub(crate) fn is_ime_overlay_class(class_name: &str) -> bool {
+    let lower = class_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ime"
+            | "msctfime ui"
+            | "shell_inputswitchtoplevelwindow"
+            | "cicloaderwndclass"
+            | "cicmarshalwndclass"
+    ) || lower.starts_with("wetype.")
+        || lower.starts_with("sogou_")
+        || lower.starts_with("sogouime")
+        || lower.starts_with("sg_ime")
+        || lower.starts_with("so_py_")
+        || lower.starts_with("qqpy")
+        || lower.starts_with("qqpinyin")
+        || lower.starts_with("baiduime")
+        || lower.starts_with("bdime")
+        || lower.starts_with("weasel")
+        || lower.starts_with("msime")
+        || lower.starts_with("chsime")
+        || lower.starts_with("chx")
+        || lower.starts_with("imjp")
+        || lower.starts_with("imkr")
+        || lower.starts_with("iflyime")
+        || lower.starts_with("ifly_")
+        || lower.starts_with("unispim")
+        || lower.starts_with("huayu")
+}
+
+/// True for process image basenames (lowercased, without `.exe`) that host
+/// Windows or third-party IME candidate/toolbar/status overlays.
+pub(crate) fn is_ime_overlay_process(image_stem: &str) -> bool {
+    let lower = image_stem.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "textinputhost"
+            | "ctfmon"
+            | "chsime"
+            | "tabtip"
+            | "imjpuex"
+            | "imkrmig"
+            | "weaselserver"
+            | "sogoucloud"
+            | "sgtool"
+            | "sgsmartassistant"
+    ) || lower.starts_with("wetype")
+        || lower.starts_with("sogouime")
+        || lower.starts_with("baiduime")
+        || lower.starts_with("qqpy")
+        || lower.starts_with("iflyime")
+}
+
+fn process_image_stem(process: &ProcessLease) -> Option<String> {
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `process` retains PROCESS_QUERY_LIMITED_INFORMATION; `buf` is
+    // writable for `len` UTF-16 code units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.handle(),
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .ok()?;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&full)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
 pub(crate) fn is_same_thread_tool_popup(
     window: &DiscoveredWindow,
     shell_pid: u32,
@@ -330,14 +411,13 @@ pub(crate) fn is_same_thread_tool_popup(
         || (window.extended_style.0 & WS_EX_APPWINDOW.0) != 0
         || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
         || is_interactive_system_dialog(&window.class_name, window.extended_style)
+        || is_ime_overlay_class(&window.class_name)
         || matches!(
             window.class_name.as_str(),
             "#32768"
                 | "Windows.UI.Core.CoreWindow"
                 | "Windows.UI.Core.CoreComponentInputSource"
                 | "tooltips_class32"
-                | "IME"
-                | "MSCTFIME UI"
         )
         || (shell_pid != 0
             && snapshot.pid == shell_pid
@@ -376,14 +456,13 @@ pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
         && (window.style.0 & FRAME_STYLES) == 0
         && (window.extended_style.0 & WS_EX_APPWINDOW.0) == 0
         && (window.extended_style.0 & WS_EX_TRANSPARENT.0) == 0
+        && !is_ime_overlay_class(&window.class_name)
         && !matches!(
             window.class_name.as_str(),
             "#32768"
                 | "Windows.UI.Core.CoreWindow"
                 | "Windows.UI.Core.CoreComponentInputSource"
                 | "tooltips_class32"
-                | "IME"
-                | "MSCTFIME UI"
         )
         && ((window.extended_style.0 & WS_EX_NOACTIVATE.0) == 0
             || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16))
@@ -412,6 +491,7 @@ pub(crate) fn is_standalone_interactive_overlay(
         || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
         || snapshot.hwnd == shell
         || snapshot.hwnd == desktop
+        || is_ime_overlay_class(&window.class_name)
         || matches!(
             window.class_name.as_str(),
             "#32768"
@@ -419,11 +499,8 @@ pub(crate) fn is_standalone_interactive_overlay(
                 | "Windows.UI.Core.CoreComponentInputSource"
                 | "ApplicationFrameWindow"
                 | "tooltips_class32"
-                | "IME"
-                | "MSCTFIME UI"
                 | "NotifyIconOverflowWindow"
                 | "TopLevelWindowForOverflowXamlIsland"
-                | "Shell_InputSwitchTopLevelWindow"
         )
         || (shell_pid != 0
             && snapshot.pid == shell_pid
@@ -715,6 +792,13 @@ fn eligible_for_login(
             }
         };
         if !live {
+            continue;
+        }
+        if is_overlay
+            && process_image_stem(process)
+                .as_deref()
+                .is_some_and(is_ime_overlay_process)
+        {
             continue;
         }
         match unchanged(window) {
