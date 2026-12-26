@@ -17,11 +17,12 @@ use windows::{
     Win32::{
         Foundation::{
             E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
-            GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
+            GetLastError, HWND, LPARAM, LRESULT, WPARAM,
         },
         Graphics::Dwm::{
-            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DwmInvalidateIconicBitmaps,
-            DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail, DwmSetWindowAttribute,
+            DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_FORCE_ICONIC_REPRESENTATION,
+            DWMWA_HAS_ICONIC_BITMAP, DwmInvalidateIconicBitmaps, DwmSetIconicThumbnail,
+            DwmSetWindowAttribute,
         },
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -34,13 +35,13 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow,
-                IsWindowVisible, RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_RESTORE,
-                SW_SHOWMINNOACTIVE, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE,
-                WM_ACTIVATE, WM_CLOSE, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
-                WM_DWMSENDICONICTHUMBNAIL, WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN,
-                WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+                GWLP_USERDATA, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
+                RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_RESTORE, SW_SHOWMINNOACTIVE,
+                SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
+                WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION,
+                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
+                WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -131,7 +132,12 @@ fn ensure_anchor(app: &tauri::AppHandle) -> Result<HWND> {
             (*stored)._icon.set_on(hwnd);
         }
         let yes = BOOL(1);
-        for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
+        for attribute in [
+            DWMWA_FORCE_ICONIC_REPRESENTATION,
+            DWMWA_HAS_ICONIC_BITMAP,
+            DWMWA_DISALLOW_PEEK,
+            DWMWA_EXCLUDED_FROM_PEEK,
+        ] {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 attribute,
@@ -182,22 +188,17 @@ unsafe extern "system" fn anchor_proc(
             }
             WM_CLOSE => return LRESULT(0),
             WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
-            WM_DWMSENDICONICTHUMBNAIL | WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
-                let thumbnail = message == WM_DWMSENDICONICTHUMBNAIL;
-                let (width, height) = if thumbnail {
-                    (((long.0 >> 16) & 0xffff) as u32, (long.0 & 0xffff) as u32)
-                } else {
-                    (640, 400)
-                };
+            WM_DWMSENDICONICTHUMBNAIL => {
+                let width = ((long.0 >> 16) & 0xffff) as u32;
+                let height = (long.0 & 0xffff) as u32;
                 if let Ok(bitmap) = Bitmap::from_icon(&icons::brand(), width, height) {
-                    let _ = if thumbnail {
-                        DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0)
-                    } else {
-                        DwmSetIconicLivePreviewBitmap(hwnd, bitmap.handle(), None, 0)
-                    };
+                    let _ = DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0);
                 }
                 return LRESULT(0);
             }
+            // Keep taskbar thumbnail previews only; suppress desktop Aero Peek
+            // floating live-preview frames.
+            WM_DWMSENDICONICLIVEPREVIEWBITMAP => return LRESULT(0),
             WM_NCDESTROY => {
                 if ANCHOR_HWND.get() == hwnd {
                     ANCHOR_HWND.set(HWND::default());
@@ -254,7 +255,6 @@ fn entries(directory: &Directory) -> Vec<Entry> {
 }
 
 struct Target {
-    parent: HWND,
     preview_requested: Cell<bool>,
     entry: Entry,
     icon: Icon,
@@ -474,7 +474,6 @@ impl Group {
     fn create_proxy(&self, index: usize, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
         let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
         let target = Rc::new(Target {
-            parent: self.parent,
             preview_requested: Cell::new(false),
             icon: Icon::from_image(&icons::application(&entry.application_id))?,
             remote: self.reader.clone().map(RemoteArtwork::new),
@@ -516,6 +515,16 @@ impl Group {
                     (&yes as *const BOOL).cast(),
                     size_of::<BOOL>() as u32,
                 )?;
+            }
+            // Disable desktop Aero Peek floating frames while preserving the
+            // taskbar thumbnail strip.
+            for attribute in [DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK] {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    attribute,
+                    (&yes as *const BOOL).cast(),
+                    size_of::<BOOL>() as u32,
+                );
             }
             Ok(proxy)
         }
@@ -801,7 +810,7 @@ unsafe extern "system" fn proxy_proc(
             // application or destroy its independent mapped window.
             WM_CLOSE => return LRESULT(0),
             WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
-            WM_DWMSENDICONICTHUMBNAIL | WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+            WM_DWMSENDICONICTHUMBNAIL => {
                 if let Some(remote) = &target.remote {
                     remote.request(&target, WindowAssetKind::Icon);
                     remote.request(&target, WindowAssetKind::Thumbnail);
@@ -809,41 +818,32 @@ unsafe extern "system" fn proxy_proc(
                 if !target.preview_requested.replace(true) {
                     diagnostic!("Launcher preview requested: {}", target.entry.window_id);
                 }
-                let thumbnail = message == WM_DWMSENDICONICTHUMBNAIL;
-                let bounds = if thumbnail {
-                    Ok((((long.0 >> 16) & 0xffff) as u32, (long.0 & 0xffff) as u32))
-                } else {
-                    preview_bounds(hwnd, target.parent)
-                };
-                let result = bounds
-                    .and_then(|(width, height)| {
-                        if let Some(remote) = &target.remote {
-                            if let Some(bitmap) = remote.thumbnail(width, height)? {
-                                return Ok(bitmap);
-                            }
-                            if let Some(image) = remote.icon_image() {
-                                return Bitmap::from_icon(&image, width, height).map(Rc::new);
-                            }
+                let width = ((long.0 >> 16) & 0xffff) as u32;
+                let height = (long.0 & 0xffff) as u32;
+                let result = (|| {
+                    if let Some(remote) = &target.remote {
+                        if let Some(bitmap) = remote.thumbnail(width, height)? {
+                            return Ok(bitmap);
                         }
-                        Bitmap::from_icon(
-                            &icons::application(&target.entry.application_id),
-                            width,
-                            height,
-                        )
-                        .map(Rc::new)
-                    })
-                    .and_then(|bitmap| {
-                        if thumbnail {
-                            DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0)
-                        } else {
-                            DwmSetIconicLivePreviewBitmap(hwnd, bitmap.handle(), None, 0)
+                        if let Some(image) = remote.icon_image() {
+                            return Bitmap::from_icon(&image, width, height).map(Rc::new);
                         }
-                    });
+                    }
+                    Bitmap::from_icon(
+                        &icons::application(&target.entry.application_id),
+                        width,
+                        height,
+                    )
+                    .map(Rc::new)
+                })()
+                .and_then(|bitmap| DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0));
                 if let Err(error) = result {
                     diagnostic!("Cannot render launcher preview: {error}");
                 }
                 return LRESULT(0);
             }
+            // Keep taskbar thumbnails only; suppress desktop Aero Peek live preview.
+            WM_DWMSENDICONICLIVEPREVIEWBITMAP => return LRESULT(0),
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(data));
@@ -852,31 +852,6 @@ unsafe extern "system" fn proxy_proc(
         }
         DefWindowProcW(hwnd, message, word, long)
     }
-}
-
-fn preview_bounds(proxy: HWND, parent: HWND) -> Result<(u32, u32)> {
-    let mut proxy_rect = RECT::default();
-    let mut parent_rect = RECT::default();
-    // SAFETY: DWM requests are dispatched synchronously on the owning UI thread.
-    // Fit within both client areas, falling back to the proxy extent when the
-    // resident taskbar anchor parent is minimized (0x0 client area).
-    unsafe {
-        GetClientRect(proxy, &mut proxy_rect)?;
-        let _ = GetClientRect(parent, &mut parent_rect);
-    }
-    let width = if parent_rect.right > 0 {
-        proxy_rect.right.min(parent_rect.right)
-    } else {
-        proxy_rect.right
-    }
-    .max(0) as u32;
-    let height = if parent_rect.bottom > 0 {
-        proxy_rect.bottom.min(parent_rect.bottom)
-    } else {
-        proxy_rect.bottom
-    }
-    .max(0) as u32;
-    Ok((width, height))
 }
 
 #[cfg(test)]

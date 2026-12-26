@@ -468,8 +468,13 @@ async fn client(
         let mut persistent_tasks: JoinSet<()> = JoinSet::new();
         let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<PersistentAck>();
         let mut persistent_in_flight: usize = 0;
-        let mut rate = AdaptiveRateController::new(Instant::now());
+        let now_start = Instant::now();
+        let mut rate = AdaptiveRateController::new(now_start);
+        rate.seed_min_rtt(video_conn.stats().path.rtt.as_millis() as u64, now_start);
         let mut closed = false;
+        let mut stats_window_start = Instant::now();
+        let mut stats_window_frames: u64 = 0;
+        let mut stats_window_bytes: u64 = 0;
         let sample_rate = async |rate: &mut AdaptiveRateController,
                                  conn: &anyremote_session::passkey::Connection,
                                  telemetry: &HostNetTelemetry,
@@ -510,6 +515,20 @@ async fn client(
                         PersistentAck::Retired => {
                             persistent_in_flight = persistent_in_flight.saturating_sub(1);
                             video_telemetry.on_video_finish(true);
+                        }
+                        PersistentAck::Superseded(attachment) => {
+                            // The replacement keyframe is already being sent on a
+                            // fresh stream; return pipeline credit without forcing
+                            // a redundant second IDR or cliff-dropping bitrate.
+                            persistent_in_flight = persistent_in_flight.saturating_sub(1);
+                            video_telemetry.on_video_finish(false);
+                            bridge
+                                .send(Message::MediaSent {
+                                    connection: id,
+                                    attachment,
+                                    delivered: true,
+                                })
+                                .await?;
                         }
                         PersistentAck::Delivered(attachment) => {
                             persistent_in_flight = persistent_in_flight.saturating_sub(1);
@@ -595,7 +614,7 @@ async fn client(
                 _ = tokio::time::sleep(AdaptiveRateController::SAMPLE_INTERVAL), if total_in_flight > 0 => {
                     sample_rate(&mut rate, &video_conn, &video_telemetry, &bridge, id).await;
                 }
-                maybe_tx = media_receiver.recv(), if !closed && in_flight.len() < media_sender.video_capacity() => {
+                maybe_tx = media_receiver.recv(), if !closed && total_in_flight < media_sender.video_capacity() => {
                     let Some(tx) = maybe_tx else {
                         closed = true;
                         for (_, sender) in persistent_streams.drain() {
@@ -615,13 +634,36 @@ async fn client(
                         }
                         crate::runtime::VideoTx::Frame(delivery) => *delivery,
                     };
-                    if rate.is_sample_due(Instant::now()) {
+                    let now = Instant::now();
+                    if rate.is_sample_due(now) {
                         // Sample periodically while frames arrive and across
                         // idle gaps without running a standing idle timer.
                         sample_rate(&mut rate, &video_conn, &video_telemetry, &bridge, id).await;
                     }
+                    stats_window_frames += 1;
+                    stats_window_bytes += delivery.frame.h264.len() as u64;
+                    let window_elapsed = now.saturating_duration_since(stats_window_start);
+                    if window_elapsed >= Duration::from_secs(10) && stats_window_frames > 0 {
+                        let secs = window_elapsed.as_secs_f64().max(0.001);
+                        let fps = stats_window_frames as f64 / secs;
+                        let avg_kb = (stats_window_bytes as f64 / stats_window_frames as f64) / 1024.0;
+                        let mbps = (stats_window_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+                        crate::diagnostic!(
+                            "host_stream_stats conn={id} win={secs:.1}s frames={stats_window_frames} fps={fps:.1} avg_kb={avg_kb:.1} mbps={mbps:.2} {}",
+                            video_telemetry.summary(),
+                        );
+                        stats_window_start = now;
+                        stats_window_frames = 0;
+                        stats_window_bytes = 0;
+                    }
                     let attachment = delivery.frame.header.attachment;
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let rtt_ms = video_conn.stats().path.rtt.as_millis() as u64;
+                    let timeout_ms = if delivery.frame.header.keyframe {
+                        rtt_ms.saturating_mul(12).clamp(800, 2_000)
+                    } else {
+                        rtt_ms.saturating_mul(10).clamp(500, 1_500)
+                    };
+                    let deadline = now + Duration::from_millis(timeout_ms);
                     if video_persistent.load(Ordering::Acquire) {
                         let sender = persistent_streams
                             .entry(attachment)
@@ -905,8 +947,64 @@ enum PersistentVideoCmd {
 
 enum PersistentAck {
     Delivered(u64),
+    Superseded(u64),
     Failed(u64, anyhow::Error),
     Retired,
+}
+
+struct ActivePersistentStream {
+    writer: Option<anyremote_session::VideoStreamWriter>,
+    ack_task: tokio::task::JoinHandle<()>,
+}
+
+impl ActivePersistentStream {
+    fn from_sender(
+        sender: anyremote_session::VideoStreamSender,
+    ) -> (Self, mpsc::UnboundedReceiver<Result<Option<u64>>>) {
+        let (writer, mut acks) = sender.split();
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+        // Dedicated reverse-ACK reader task guarantees ACK reception is never
+        // starved when `writer.write_frame(...)` awaits QUIC flow control.
+        let ack_task = tokio::spawn(async move {
+            loop {
+                match acks.recv_ack().await {
+                    Ok(Some(mapping_id)) => {
+                        if ack_tx.send(Ok(Some(mapping_id))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = ack_tx.send(Ok(None));
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = ack_tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        (
+            Self {
+                writer: Some(writer),
+                ack_task,
+            },
+            ack_rx,
+        )
+    }
+
+    fn finish_cleanly(mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.finish();
+        }
+        self.ack_task.abort();
+    }
+}
+
+impl Drop for ActivePersistentStream {
+    fn drop(&mut self) {
+        self.ack_task.abort();
+    }
 }
 
 async fn run_persistent_video_stream(
@@ -915,19 +1013,53 @@ async fn run_persistent_video_stream(
     mut rx: mpsc::Receiver<PersistentVideoCmd>,
     ack_tx: mpsc::UnboundedSender<PersistentAck>,
 ) {
-    let mut stream: Option<(
-        anyremote_session::VideoStreamWriter,
-        anyremote_session::VideoStreamAckReader,
-    )> = None;
+    let mut stream: Option<ActivePersistentStream> = None;
+    let mut stream_ack_rx: Option<mpsc::UnboundedReceiver<Result<Option<u64>>>> = None;
+    let mut write_task: Option<tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>> =
+        None;
     let mut pending: VecDeque<(u64, Instant)> = VecDeque::new();
+
+    let abort_stream = |stream: &mut Option<ActivePersistentStream>,
+                        stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
+                        write_task: &mut Option<
+        tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
+    >| {
+        if let Some(task) = write_task.take() {
+            task.abort();
+        }
+        stream_ack_rx.take();
+        stream.take();
+    };
+
+    let reset_stream = |stream: &mut Option<ActivePersistentStream>,
+                        stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
+                        write_task: &mut Option<
+        tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
+    >,
+                        pending: &mut VecDeque<(u64, Instant)>,
+                        reason: &str| {
+        abort_stream(stream, stream_ack_rx, write_task);
+        while pending.pop_front().is_some() {
+            let _ = ack_tx.send(PersistentAck::Failed(
+                attachment,
+                anyhow::anyhow!("{reason}"),
+            ));
+        }
+    };
 
     loop {
         let next_deadline = pending.front().map(|(_, dl)| *dl);
+        let can_accept_cmd =
+            write_task.is_none() && stream.as_ref().is_none_or(|s| s.writer.is_some());
+        let has_write_task = write_task.is_some();
         tokio::select! {
             biased;
             ack_res = async {
-                match stream.as_mut() {
-                    Some((_, acks)) => acks.recv_ack().await,
+                match stream_ack_rx.as_mut() {
+                    Some(ack_rx) => match ack_rx.recv().await {
+                        Some(res) => res,
+                        None => Ok(None),
+                    },
                     None => std::future::pending().await,
                 }
             } => {
@@ -938,43 +1070,71 @@ async fn run_persistent_video_stream(
                                 let _ = ack_tx.send(PersistentAck::Delivered(attachment));
                             }
                             Some((expected, _)) => {
-                                stream.take();
-                                let _ = ack_tx.send(PersistentAck::Failed(
-                                    attachment,
-                                    anyhow::anyhow!(
+                                reset_stream(
+                                    &mut stream,
+                                    &mut stream_ack_rx,
+                                    &mut write_task,
+                                    &mut pending,
+                                    &format!(
                                         "persistent video ACK mismatch: expected {expected}, got {mapping_id}"
                                     ),
-                                ));
-                                while pending.pop_front().is_some() {
-                                    let _ = ack_tx.send(PersistentAck::Failed(
-                                        attachment,
-                                        anyhow::anyhow!("persistent video stream reset"),
-                                    ));
-                                }
+                                );
                             }
                             None => {
-                                stream.take();
+                                abort_stream(&mut stream, &mut stream_ack_rx, &mut write_task);
                             }
                         }
                     }
                     Ok(None) => {
-                        stream.take();
-                        while pending.pop_front().is_some() {
-                            let _ = ack_tx.send(PersistentAck::Failed(
-                                attachment,
-                                anyhow::anyhow!("receiver closed persistent video stream"),
-                            ));
-                        }
+                        reset_stream(
+                            &mut stream,
+                            &mut stream_ack_rx,
+                            &mut write_task,
+                            &mut pending,
+                            "receiver closed persistent video stream",
+                        );
                     }
                     Err(err) => {
-                        stream.take();
-                        let msg = format!("{err:#}");
-                        while pending.pop_front().is_some() {
-                            let _ = ack_tx.send(PersistentAck::Failed(
-                                attachment,
-                                anyhow::anyhow!("persistent video ack error: {msg}"),
-                            ));
+                        reset_stream(
+                            &mut stream,
+                            &mut stream_ack_rx,
+                            &mut write_task,
+                            &mut pending,
+                            &format!("persistent video ack error: {err:#}"),
+                        );
+                    }
+                }
+            }
+            write_done = async {
+                match write_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            }, if has_write_task => {
+                write_task = None;
+                match write_done {
+                    Ok(Ok(writer)) => {
+                        if let Some(active) = stream.as_mut() {
+                            active.writer = Some(writer);
                         }
+                    }
+                    Ok(Err(err)) => {
+                        reset_stream(
+                            &mut stream,
+                            &mut stream_ack_rx,
+                            &mut write_task,
+                            &mut pending,
+                            &format!("persistent video write failed: {err:#}"),
+                        );
+                    }
+                    Err(join_err) => {
+                        reset_stream(
+                            &mut stream,
+                            &mut stream_ack_rx,
+                            &mut write_task,
+                            &mut pending,
+                            &format!("persistent video writer task ended: {join_err}"),
+                        );
                     }
                 }
             }
@@ -984,22 +1144,25 @@ async fn run_persistent_video_stream(
                     None => std::future::pending().await,
                 }
             } => {
-                stream.take();
-                while pending.pop_front().is_some() {
-                    let _ = ack_tx.send(PersistentAck::Failed(
-                        attachment,
-                        anyhow::anyhow!("media transmission deadline expired"),
-                    ));
-                }
+                reset_stream(
+                    &mut stream,
+                    &mut stream_ack_rx,
+                    &mut write_task,
+                    &mut pending,
+                    "media transmission deadline expired",
+                );
             }
-            cmd = rx.recv() => {
+            cmd = rx.recv(), if can_accept_cmd => {
                 match cmd {
                     None | Some(PersistentVideoCmd::Retire) => {
-                        if let Some((writer, acks)) = stream.take()
+                        if let Some(task) = write_task.take() {
+                            task.abort();
+                        }
+                        stream_ack_rx.take();
+                        if let Some(active) = stream.take()
                             && pending.is_empty()
                         {
-                            writer.finish();
-                            acks.finish();
+                            active.finish_cleanly();
                         }
                         while pending.pop_front().is_some() {
                             let _ = ack_tx.send(PersistentAck::Retired);
@@ -1016,15 +1179,15 @@ async fn run_persistent_video_stream(
                         if is_keyframe
                             && let Some((_, oldest_dl)) = pending.front()
                             && oldest_dl.saturating_duration_since(Instant::now())
-                                < Duration::from_millis(1_800)
+                                < Duration::from_millis(350)
                         {
-                            stream.take();
+                            abort_stream(&mut stream, &mut stream_ack_rx, &mut write_task);
                             while pending.pop_front().is_some() {
-                                let _ = ack_tx.send(PersistentAck::Failed(
-                                    attachment,
-                                    anyhow::anyhow!("stalled video epoch superseded by keyframe"),
-                                ));
+                                let _ = ack_tx.send(PersistentAck::Superseded(attachment));
                             }
+                            crate::diagnostic!(
+                                "stalled video epoch superseded by incoming keyframe: attachment={attachment}"
+                            );
                         }
                         if stream.is_none() {
                             match anyremote_session::VideoStreamSender::open(
@@ -1034,7 +1197,12 @@ async fn run_persistent_video_stream(
                             )
                             .await
                             {
-                                Ok(opened) => stream = Some(opened.split()),
+                                Ok(opened) => {
+                                    let (active, ack_rx) =
+                                        ActivePersistentStream::from_sender(opened);
+                                    stream = Some(active);
+                                    stream_ack_rx = Some(ack_rx);
+                                }
                                 Err(err) => {
                                     let _ = ack_tx.send(PersistentAck::Failed(attachment, err));
                                     continue;
@@ -1044,24 +1212,14 @@ async fn run_persistent_video_stream(
                         let write_deadline = pending
                             .front()
                             .map_or(deadline, |(_, oldest)| deadline.min(*oldest));
-                        let (writer, _) = stream.as_mut().expect("opened above");
+                        pending.push_back((mapping_id, deadline));
+                        let active = stream.as_mut().expect("opened above");
+                        let mut writer = active.writer.take().expect("writer idle");
                         writer.set_priority(high_priority);
-                        match writer.write_frame(*frame, write_deadline).await {
-                            Ok(()) => {
-                                pending.push_back((mapping_id, deadline));
-                            }
-                            Err(err) => {
-                                let msg = format!("{err:#}");
-                                stream.take();
-                                let _ = ack_tx.send(PersistentAck::Failed(attachment, err));
-                                while pending.pop_front().is_some() {
-                                    let _ = ack_tx.send(PersistentAck::Failed(
-                                        attachment,
-                                        anyhow::anyhow!("persistent video write failed: {msg}"),
-                                    ));
-                                }
-                            }
-                        }
+                        write_task = Some(tokio::spawn(async move {
+                            writer.write_frame(*frame, write_deadline).await?;
+                            Ok(writer)
+                        }));
                     }
                 }
             }
@@ -1159,33 +1317,33 @@ mod rate_tests {
             rate.sample(t0 + Duration::from_millis(250), 65, ample_cwnd, 200, 1, 1),
             None
         );
-        // Sustained queueing delay (>= 110 ms across 3 consecutive samples) backs off -25% (100 -> 75).
+        // Sustained queueing delay (>= RTT-aware threshold across 2 consecutive samples) backs off -25% (100 -> 75).
         assert_eq!(
             rate.sample(t0 + Duration::from_millis(500), 125, ample_cwnd, 300, 1, 1),
-            None
-        );
-        assert_eq!(
-            rate.sample(t0 + Duration::from_millis(750), 125, ample_cwnd, 400, 1, 1),
-            None
-        );
-        assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_000), 125, ample_cwnd, 500, 1, 1),
             Some(75)
         );
-        // A single-sample BBR ProbeRTT cwnd dip (< 160 KiB) must NOT trigger a
-        // cliff drop, whereas two consecutive low-cwnd congestion samples back
-        // off cleanly while respecting the cwnd pacing cap (80 KB @ 35 ms -> 48%).
+        // A single-sample cwnd dip + queue delay must NOT trigger a cliff drop,
+        // whereas two consecutive low-capacity congestion samples back off
+        // cleanly while respecting the cwnd pacing cap (80 KB @ 35 ms -> 48%).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_250), 35, 80_000, 600, 3, 2),
+            rate.sample(t0 + Duration::from_millis(750), 35, 80_000, 400, 3, 2),
             None
         );
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_500), 35, 80_000, 700, 5, 3),
+            rate.sample(t0 + Duration::from_millis(1_000), 35, 80_000, 500, 5, 3),
             Some(48)
         );
-        // Delivery failure cuts -25% (48 -> 36) and arms a 3 s recovery holdoff.
-        let t_fail = t0 + Duration::from_millis(1_550);
+        // Delivery failure cuts -25% (48 -> 36), arms a 3 s recovery holdoff,
+        // and deduplicates cascaded cancellations from the same stream reset.
+        let t_fail = t0 + Duration::from_millis(1_050);
         assert_eq!(rate.on_delivery_failure(t_fail), Some(36));
+        for extra in 1..=5u64 {
+            assert_eq!(
+                rate.on_delivery_failure(t_fail + Duration::from_millis(extra)),
+                None,
+                "cascaded reset failures must not cliff-drop bitrate"
+            );
+        }
 
         // Clean samples during the 3 s holdoff must NOT ramp back up prematurely.
         assert_eq!(
@@ -1219,6 +1377,36 @@ mod rate_tests {
                 3
             ),
             Some(56)
+        );
+    }
+
+    #[test]
+    fn low_rtt_lan_cwnd_does_not_deadlock_recovery_or_false_backoff() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        assert_eq!(rate.sample(t0, 6, 192 * 1024, 100, 0, 0), None);
+        // 131 KiB cwnd at 12 ms RTT = 87 Mbps: healthy LAN cwnd with lone
+        // wireless micro-loss (qd = 6 ms < clean_qdelay) must never back off.
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(250), 12, 131_072, 300, 1, 1),
+            None
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(500), 12, 131_072, 500, 2, 2),
+            None
+        );
+        assert_eq!(rate.scale_pct, 100);
+
+        // After a real failure, idle recovery at 131 KiB cwnd must NOT deadlock!
+        let t_fail = t0 + Duration::from_millis(600);
+        assert_eq!(rate.on_delivery_failure(t_fail), Some(75));
+        assert_eq!(
+            rate.sample(t_fail + Duration::from_secs(3), 6, 131_072, 500, 2, 2),
+            Some(85)
+        );
+        assert_eq!(
+            rate.sample(t_fail + Duration::from_secs(4), 6, 131_072, 500, 2, 2),
+            Some(95)
         );
     }
 

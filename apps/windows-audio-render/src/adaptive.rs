@@ -46,6 +46,7 @@ const URGENT_COMPRESS_ABOVE_MS: u32 = 110;
 const OVERLAP_FRAMES: usize = 216;
 const MIN_LAG_FRAMES: usize = OVERLAP_FRAMES;
 const MAX_LAG_FRAMES: usize = 672;
+const HISTORY_CAPACITY_FRAMES: usize = MAX_LAG_FRAMES + OVERLAP_FRAMES;
 const SILENCE_SPLICE_FRAMES: usize = 384; // 8 ms
 const COARSE_STEP: usize = 4;
 const SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 25;
@@ -100,6 +101,10 @@ pub(super) struct AdaptivePacer {
     splice_cooldown: usize,
     /// Consecutive transient defers when NCC was below `TRANSIENT_NCC_FLOOR`.
     transient_defers: u8,
+    /// Caps emergency history-only WSOLA extrapolation to one pitch period per
+    /// active arrival so brief late-packet dips stay click-free while real
+    /// stream pauses still stop cleanly.
+    tail_bridge_used: bool,
     /// Scratch buffer reused across WSOLA searches (zero per-splice allocation).
     wsola_buf: Vec<[i16; 2]>,
     /// Precomputed raised-cosine Hann fade weights (`0..OVERLAP_FRAMES`).
@@ -126,11 +131,12 @@ impl Default for AdaptivePacer {
             silent_tail_frames: SILENT_TAIL_FRAMES,
             fade_in_pos: FADE_IN_FRAMES,
             last_arrival: None,
-            history: VecDeque::with_capacity(MAX_LAG_FRAMES + 64),
+            history: VecDeque::with_capacity(HISTORY_CAPACITY_FRAMES + 64),
             pending_splice: VecDeque::with_capacity(MAX_LAG_FRAMES + 64),
             splice_cooldown: 0,
             transient_defers: 0,
-            wsola_buf: Vec::with_capacity(MAX_LAG_FRAMES + OVERLAP_FRAMES),
+            tail_bridge_used: false,
+            wsola_buf: Vec::with_capacity(HISTORY_CAPACITY_FRAMES),
             hann,
         }
     }
@@ -263,6 +269,7 @@ impl AdaptivePacer {
         self.pending_splice.clear();
         self.splice_cooldown = 0;
         self.transient_defers = 0;
+        self.tail_bridge_used = false;
         true
     }
 
@@ -279,6 +286,7 @@ impl AdaptivePacer {
         self.pending_splice.clear();
         self.splice_cooldown = 0;
         self.transient_defers = 0;
+        self.tail_bridge_used = false;
     }
 
     fn update_mode(&mut self, level_ms: u32) -> RegulationMode {
@@ -362,11 +370,14 @@ impl AdaptivePacer {
         }
 
         let fast_path = self.pending_splice.is_empty() && self.fade_in_pos >= FADE_IN_FRAMES;
-        let produced = if fast_path {
+        let mut produced = if fast_path {
             let frames = max_out_frames.min(queue.frames());
             out.resize(frames * FRAME_BYTES, 0);
             queue.fill(out);
             self.observe_bytes_and_history(out);
+            if frames > 0 {
+                self.tail_bridge_used = false;
+            }
             self.splice_cooldown = self.splice_cooldown.saturating_sub(frames);
             frames
         } else {
@@ -376,6 +387,7 @@ impl AdaptivePacer {
                 let (frame, from_source) = if let Some(f) = self.pending_splice.pop_front() {
                     (f, false)
                 } else if let Some(f) = queue.pop_frame() {
+                    self.tail_bridge_used = false;
                     (f, true)
                 } else {
                     break;
@@ -401,6 +413,33 @@ impl AdaptivePacer {
             }
             written
         };
+
+        // Only bridge if total hardware audio (`wasapi_padding + produced`) is
+        // genuinely about to hit digital zero on this 10 ms quantum (< 10 ms
+        // left). Always emit one FULL stereo pitch period (`best_lag` frames)
+        // so both the start and the end of the bridge remain phase-locked with
+        // the arriving stream (zero click, zero pitch shift).
+        let hardware_after = wasapi_padding_frames as usize + produced;
+        if produced < max_out_frames
+            && hardware_after < FRAMES_PER_MS as usize * 10
+            && queue.frames() == 0
+            && self.pending_splice.is_empty()
+            && !self.tail_bridge_used
+            && self.silent_tail_frames < SILENT_TAIL_FRAMES
+            && self.try_stage_tail_bridge()
+        {
+            self.tail_bridge_used = true;
+            while produced < max_out_frames {
+                let Some(frame) = self.pending_splice.pop_front() else {
+                    break;
+                };
+                self.push_history_frame(frame);
+                self.observe_silence_frame(frame);
+                out.extend_from_slice(&frame[0].to_le_bytes());
+                out.extend_from_slice(&frame[1].to_le_bytes());
+                produced += 1;
+            }
+        }
 
         if produced > 0 {
             self.since_last_bump_frames =
@@ -545,8 +584,64 @@ impl AdaptivePacer {
         };
     }
 
+    /// Emergency one-shot full-period pitch extrapolation from `self.history`
+    /// when hardware audio is genuinely about to underrun (< 10 ms remaining).
+    /// Staging the complete `best_lag` pitch cycle keeps BOTH the leading edge
+    /// and trailing edge phase-locked to `history.back()`, eliminating hard
+    /// zero-fill clicks and phase jumps when the delayed packet arrives.
+    fn try_stage_tail_bridge(&mut self) -> bool {
+        if self.history.len() < HISTORY_CAPACITY_FRAMES {
+            return false;
+        }
+        self.wsola_buf.clear();
+        let skip = self.history.len() - HISTORY_CAPACITY_FRAMES;
+        self.wsola_buf.extend(self.history.iter().skip(skip).copied());
+        let tail_start = HISTORY_CAPACITY_FRAMES - OVERLAP_FRAMES;
+        let template = &self.wsola_buf[tail_start..HISTORY_CAPACITY_FRAMES];
+        let quiet = template.iter().all(|f| {
+            f[0].unsigned_abs() <= QUIET_SPLICE_PEAK && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
+        });
+        if quiet {
+            return false;
+        }
+        let mut best_lag = MIN_LAG_FRAMES;
+        let mut best_ncc = f64::NEG_INFINITY;
+        let mut lag = MIN_LAG_FRAMES;
+        while lag <= MAX_LAG_FRAMES {
+            let start = tail_start - lag;
+            let ncc = stereo_ncc(
+                template,
+                &self.wsola_buf[start..start + OVERLAP_FRAMES],
+                COARSE_STEP,
+            );
+            if ncc > best_ncc {
+                best_ncc = ncc;
+                best_lag = lag;
+            }
+            lag += COARSE_STEP;
+        }
+        let lo = best_lag.saturating_sub(COARSE_STEP).max(MIN_LAG_FRAMES);
+        let hi = (best_lag + COARSE_STEP).min(MAX_LAG_FRAMES);
+        best_ncc = f64::NEG_INFINITY;
+        for cand in lo..=hi {
+            let start = tail_start - cand;
+            let ncc = stereo_ncc(template, &self.wsola_buf[start..start + OVERLAP_FRAMES], 1);
+            if ncc > best_ncc {
+                best_ncc = ncc;
+                best_lag = cand;
+            }
+        }
+        // Copy one COMPLETE pitch cycle `wsola_buf[HISTORY_CAPACITY - best_lag .. HISTORY_CAPACITY]`
+        // so both ends are phase-matched to `history.back()`.
+        let cont_start = HISTORY_CAPACITY_FRAMES - best_lag;
+        for i in 0..best_lag {
+            self.pending_splice.push_back(self.wsola_buf[cont_start + i]);
+        }
+        true
+    }
+
     fn push_history_frame(&mut self, frame: [i16; 2]) {
-        if self.history.len() == MAX_LAG_FRAMES {
+        if self.history.len() == HISTORY_CAPACITY_FRAMES {
             self.history.pop_front();
         }
         self.history.push_back(frame);

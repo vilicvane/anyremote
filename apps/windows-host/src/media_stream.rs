@@ -42,7 +42,7 @@ const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
 /// Wait after the last active motion frame before emitting one low-QP static
 /// settle refinement pass (zero standing timer once settled).
-const IDLE_SETTLE_DELAY: Duration = Duration::from_millis(120);
+const IDLE_SETTLE_DELAY: Duration = Duration::from_millis(180);
 
 fn target_fps(tier: VideoTier) -> u16 {
     match tier {
@@ -287,8 +287,10 @@ pub(crate) struct MediaStream {
     /// Actual tier & settle flag of the currently in-flight `EncoderWorker` job
     /// so tier promotions arriving mid-encode never miss requesting a crisp IDR.
     in_flight_job: Option<(VideoTier, bool)>,
-    /// One-shot deadline for emitting a crisp low-QP settle frame after motion
-    /// stops on an `Active` view; cleared immediately once settled.
+    /// Wall-clock time when the last non-settle active frame finished encoding,
+    /// paired with the one-shot deadline for emitting a crisp low-QP settle
+    /// refinement pass after motion stops (cleared immediately once settled).
+    last_motion_at: Option<Instant>,
     idle_settle_at: Option<Instant>,
     video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
@@ -341,6 +343,7 @@ impl MediaStream {
             video_tier: options.video_tier,
             degraded_reference: false,
             in_flight_job: None,
+            last_motion_at: None,
             idle_settle_at: None,
             video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
@@ -652,11 +655,17 @@ impl MediaStream {
             .chain(feedback.map(|(frame, _, _)| frame.timestamp_100ns()))
             .max()
             .context("empty capture scene")?;
-        // Advance NVENC timestamp by the real 120 ms idle pause on settle frames
-        // so the encoder's VBV leaky bucket drains and allocates fresh bits to
-        // refine post-scroll static text/photos instead of skipping macroblocks.
+        // Advance NVENC timestamp only by the actual wall-clock pause elapsed
+        // since the last active motion frame (never ahead of real WGC QPC time)
+        // so resuming scrolling immediately after settle never compresses frame
+        // deltas to 100 ns ticks while still letting NVENC's VBV drain cleanly.
         let captured = if idle_settle {
-            base_captured.saturating_add(1_200_000)
+            let elapsed_100ns = self
+                .last_motion_at
+                .map_or(0i64, |at| {
+                    (at.elapsed().as_nanos() / 100).min(2_500_000) as i64
+                });
+            base_captured.saturating_add(elapsed_100ns)
         } else {
             base_captured
         };
@@ -730,8 +739,10 @@ impl MediaStream {
                 }
                 if was_settle {
                     self.idle_settle_at = None;
-                } else if self.video_tier == VideoTier::Active && self.rate_scale_pct >= 75 {
-                    self.idle_settle_at = Some(Instant::now() + IDLE_SETTLE_DELAY);
+                } else if self.video_tier == VideoTier::Active && self.rate_scale_pct >= 80 {
+                    let now = Instant::now();
+                    self.last_motion_at = Some(now);
+                    self.idle_settle_at = Some(now + IDLE_SETTLE_DELAY);
                 }
             }
         }

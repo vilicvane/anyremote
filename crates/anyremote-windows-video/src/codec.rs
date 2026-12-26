@@ -83,18 +83,19 @@ fn vbv_buffer_bytes(bitrate: u32, peak_bitrate: Option<u32>) -> u32 {
 fn max_qp_for_bitrate(coded_size: [u32; 2], bitrate: u32) -> u32 {
     let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
     let bps = u64::from(bitrate);
-    // Bits per pixel per second: >= 4.0 bps/px (~21 Mbps at 2880x1824) caps at
-    // QP 34 for sharp motion text; 2..4 bps/px relaxes to QP 36 so dense photo
-    // scrolling obeys CBR cleanly without flooding Wi-Fi; congested links relax
-    // to 40/44. Static idle settle explicitly tightens MaxQP to 20 after motion.
+    // Bits per pixel per second: keep high-bitrate motion sharp (QP 36),
+    // while relaxing to 42/46/50 as adaptive rate control steps down so dense
+    // high-DPI photo scrolling obeys CBR cleanly on 15-25 Mbps Wi-Fi instead
+    // of overflowing the wireless pipe. Static idle settle explicitly tightens
+    // MaxQP to 20 once motion stops.
     if bps >= pixels.saturating_mul(4) {
-        34
-    } else if bps >= pixels.saturating_mul(2) {
         36
+    } else if bps >= pixels.saturating_mul(2) {
+        42
     } else if bps >= pixels {
-        40
+        46
     } else {
-        44
+        50
     }
 }
 

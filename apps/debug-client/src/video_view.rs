@@ -49,6 +49,13 @@ pub(crate) struct VideoView {
     recovery_requested: Option<(u64, Instant)>,
     rendered: u64,
     last_present: Option<Instant>,
+    stats_window_start: Option<Instant>,
+    stats_frames: u64,
+    stats_decode_us_sum: u128,
+    stats_decode_us_max: u128,
+    stats_present_us_max: u128,
+    stats_gap_ms_max: u64,
+    stats_bytes_sum: u64,
     update: VideoUpdate,
 }
 impl VideoView {
@@ -75,6 +82,13 @@ impl VideoView {
             recovery_requested: None,
             rendered: 0,
             last_present: None,
+            stats_window_start: None,
+            stats_frames: 0,
+            stats_decode_us_sum: 0,
+            stats_decode_us_max: 0,
+            stats_present_us_max: 0,
+            stats_gap_ms_max: 0,
+            stats_bytes_sum: 0,
             update: VideoUpdate::default(),
         })
     }
@@ -180,6 +194,13 @@ impl VideoView {
         self.decoder.clear()?;
         self.recovery_requested = None;
         self.last_present = None;
+        self.stats_window_start = None;
+        self.stats_frames = 0;
+        self.stats_decode_us_sum = 0;
+        self.stats_decode_us_max = 0;
+        self.stats_present_us_max = 0;
+        self.stats_gap_ms_max = 0;
+        self.stats_bytes_sum = 0;
         if clear_queue {
             self.frames.lock().expect("frame queue poisoned").clear();
         }
@@ -312,11 +333,50 @@ impl VideoView {
         } = decoded;
         let present_start = Instant::now();
         self.presenters.present(viewer, &header, &image)?;
+        let present_us = present_start.elapsed().as_micros();
+        let now = Instant::now();
+        if let Some(prev) = self.last_present {
+            let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
+            if gap_ms < 500 {
+                self.stats_gap_ms_max = self.stats_gap_ms_max.max(gap_ms);
+            }
+        }
         self.update.presented = true;
         self.image = Some(image);
         self.header = Some(header.clone());
         self.rendered += 1;
-        self.last_present = Some(Instant::now());
+        self.last_present = Some(now);
+        let window_start = *self.stats_window_start.get_or_insert(now);
+        self.stats_frames += 1;
+        self.stats_decode_us_sum += decode_us;
+        self.stats_decode_us_max = self.stats_decode_us_max.max(decode_us);
+        self.stats_present_us_max = self.stats_present_us_max.max(present_us);
+        self.stats_bytes_sum += (h264_bytes + alpha_bytes) as u64;
+        let window_elapsed = now.saturating_duration_since(window_start);
+        if window_elapsed >= Duration::from_secs(10) && self.stats_frames > 0 {
+            let secs = window_elapsed.as_secs_f64().max(0.001);
+            let fps = self.stats_frames as f64 / secs;
+            let avg_dec_ms =
+                (self.stats_decode_us_sum as f64 / self.stats_frames as f64) / 1000.0;
+            let max_dec_ms = self.stats_decode_us_max as f64 / 1000.0;
+            let max_pres_ms = self.stats_present_us_max as f64 / 1000.0;
+            let avg_kb = (self.stats_bytes_sum as f64 / self.stats_frames as f64) / 1024.0;
+            let (queued, dropped) = {
+                let queue = self.frames.lock().expect("frame queue poisoned");
+                (queue.len(), queue.dropped())
+            };
+            crate::log_diagnostic(&format!(
+                "client_stream_stats att={} win={secs:.1}s frames={} fps={fps:.1} dec_avg={avg_dec_ms:.2}ms dec_max={max_dec_ms:.2}ms pres_max={max_pres_ms:.2}ms gap_max={}ms avg_kb={avg_kb:.1} q={queued} drop={dropped}",
+                header.attachment, self.stats_frames, self.stats_gap_ms_max
+            ));
+            self.stats_window_start = Some(now);
+            self.stats_frames = 0;
+            self.stats_decode_us_sum = 0;
+            self.stats_decode_us_max = 0;
+            self.stats_present_us_max = 0;
+            self.stats_gap_ms_max = 0;
+            self.stats_bytes_sum = 0;
+        }
         if header.keyframe {
             self.recovery_requested = None;
         }
@@ -326,7 +386,7 @@ impl VideoView {
                 (queue.len(), queue.dropped())
             };
             self.record(
-                json!({"event":"frame","attachment":header.attachment,"mapping":header.mapping,"generation":header.generation,"sequence":header.sequence,"mapping_id":header.mapping_id,"size":header.size,"timing":{"timestamp_100ns":header.timestamp_100ns,"capture_timestamp_100ns":header.capture_timestamp_100ns,"duration_100ns":header.duration_100ns},"presented":true,"decode_us":decode_us,"present_us":present_start.elapsed().as_micros(),"h264_bytes":h264_bytes,"alpha_bytes":alpha_bytes,"queued":queued,"dropped":dropped}),
+                json!({"event":"frame","attachment":header.attachment,"mapping":header.mapping,"generation":header.generation,"sequence":header.sequence,"mapping_id":header.mapping_id,"size":header.size,"timing":{"timestamp_100ns":header.timestamp_100ns,"capture_timestamp_100ns":header.capture_timestamp_100ns,"duration_100ns":header.duration_100ns},"presented":true,"decode_us":decode_us,"present_us":present_us,"h264_bytes":h264_bytes,"alpha_bytes":alpha_bytes,"queued":queued,"dropped":dropped}),
             )?;
         }
         Ok(())

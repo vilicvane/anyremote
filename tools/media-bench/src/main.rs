@@ -610,8 +610,8 @@ async fn run_concurrent_av(
     )?;
 
     let total_video_frames = seconds * 60;
-    let total_audio_packets = seconds * 100;
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let audio_tx_stop = Arc::new(AtomicBool::new(false));
     let capture_times: Arc<Mutex<HashMap<u64, (Instant, usize)>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -795,6 +795,7 @@ async fn run_concurrent_av(
     let mut audio_sender = server_link.audio_sender();
     let audio_tx_packets = Arc::new(AtomicU64::new(0));
     let audio_tx_counter = Arc::clone(&audio_tx_packets);
+    let audio_tx_stop_worker = Arc::clone(&audio_tx_stop);
     let server_audio_task = tokio::spawn(async move {
         let mut encoder = AppEncoder::new(1, 1, AudioProfile::Opus10)?;
         let mut ticker = tokio::time::interval(Duration::from_millis(10));
@@ -802,8 +803,11 @@ async fn run_concurrent_av(
         let mut sample_pos = 0u64;
         let mut reliable_in_flight = JoinSet::new();
 
-        for _ in 0..total_audio_packets {
+        while !audio_tx_stop_worker.load(Ordering::Relaxed) {
             ticker.tick().await;
+            if audio_tx_stop_worker.load(Ordering::Relaxed) {
+                break;
+            }
             while reliable_in_flight.try_join_next().is_some() {}
             let raw = audio_tone_packet(sample_pos, 480);
             sample_pos += 480;
@@ -923,6 +927,7 @@ async fn run_concurrent_av(
     let run_start = Instant::now();
     let run_end = run_start + Duration::from_secs(seconds);
     let mut rate = AdaptiveRateController::new(run_start);
+    rate.seed_min_rtt(server_conn.stats().path.rtt.as_millis() as u64, run_start);
     let mut frames_generated = 0u64;
     let mut dropped_frames = 0u64;
     let mut idr_count = 0u64;
@@ -1170,9 +1175,12 @@ async fn run_concurrent_av(
         w.finish();
         a.finish();
     }
-    // Wait for audio sender to finish, then stop the headless audio sink
-    // immediately so teardown silence is never miscounted as an active underrun.
+    // Stop the audio sender first, allow the last in-flight datagram to cross
+    // netem while the receiver still has ~90+ ms buffered, then stop the sink.
+    audio_tx_stop.store(true, Ordering::Release);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_audio_task).await;
+    let drain_ms = (profile.base_one_way_ms + profile.jitter_ms + 25).min(60);
+    tokio::time::sleep(Duration::from_millis(drain_ms)).await;
     stop_flag.store(true, Ordering::Release);
 
     let quic_stats = server_conn.stats();
@@ -1256,6 +1264,8 @@ async fn run_concurrent_av(
         quic_rtt_ms: quic_stats.path.rtt.as_millis() as u64,
         quic_cwnd_kb: quic_stats.path.cwnd / 1024,
         quic_lost_pct,
+        quic_stream_data_blocked: quic_stats.frame_tx.stream_data_blocked,
+        quic_reset_streams: quic_stats.frame_tx.reset_stream,
     };
 
     // Compute audio statistics.
@@ -1381,6 +1391,12 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
         if run.video.codec_fallbacks > 0 {
             failures.push(format!("[{tag}] codec decode fallbacks = {}", run.video.codec_fallbacks));
         }
+        if run.video.quic_stream_data_blocked > 0 {
+            failures.push(format!(
+                "[{tag}] QUIC STREAM_DATA_BLOCKED = {} > 0",
+                run.video.quic_stream_data_blocked
+            ));
+        }
         let is_photo = run.workload == "photo-scroll";
         match run.profile.as_str() {
             "lan-clean" => {
@@ -1464,6 +1480,39 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                 if run.audio.max_pitch_error_cents > 4.0 {
                     failures.push(format!(
                         "[{tag}] Wi-Fi audio pitch error {:.2} cents > 4.0 cents",
+                        run.audio.max_pitch_error_cents
+                    ));
+                }
+            }
+            "tailscale-wifi-airtime-cap" => {
+                let min_fps = if is_photo { 26.0 } else { 42.0 };
+                if run.video.delivered_fps < min_fps {
+                    failures.push(format!(
+                        "[{tag}] Airtime-cap FPS {:.1} < {min_fps:.1}",
+                        run.video.delivered_fps
+                    ));
+                }
+                if run.netem.downlink_dropped_queue > 0 {
+                    failures.push(format!(
+                        "[{tag}] Airtime-cap router queue drops = {} > 0",
+                        run.netem.downlink_dropped_queue
+                    ));
+                }
+                if run.video.quic_rtt_ms > 55 {
+                    failures.push(format!(
+                        "[{tag}] Airtime-cap standing-queue RTT {}ms > 55ms (cwnd={} KiB)",
+                        run.video.quic_rtt_ms, run.video.quic_cwnd_kb
+                    ));
+                }
+                if run.audio.underruns > 1 {
+                    failures.push(format!(
+                        "[{tag}] Airtime-cap audio underruns={} > 1",
+                        run.audio.underruns
+                    ));
+                }
+                if run.audio.max_pitch_error_cents > 4.5 {
+                    failures.push(format!(
+                        "[{tag}] Airtime-cap audio pitch error {:.2} cents > 4.5 cents",
                         run.audio.max_pitch_error_cents
                     ));
                 }

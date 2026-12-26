@@ -86,17 +86,18 @@ impl PendingWheel {
         *slot = slot.saturating_add(i32::from(delta));
     }
 
-    fn take_chunk(&mut self) -> Option<([i32; 2], i16, bool)> {
-        let (horizontal, slot) = if self.vertical != 0 {
-            (false, &mut self.vertical)
-        } else if self.horizontal != 0 {
-            (true, &mut self.horizontal)
-        } else {
-            return None;
+    fn take_axes(&mut self) -> ([i32; 2], Option<i16>, Option<i16>) {
+        let take_slot = |slot: &mut i32| -> Option<i16> {
+            if *slot == 0 {
+                return None;
+            }
+            let chunk = (*slot).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            *slot -= i32::from(chunk);
+            Some(chunk)
         };
-        let chunk = (*slot).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        *slot -= i32::from(chunk);
-        Some((self.point, chunk, horizontal))
+        let vertical = take_slot(&mut self.vertical);
+        let horizontal = take_slot(&mut self.horizontal);
+        (self.point, vertical, horizontal)
     }
 
     fn is_empty(&self) -> bool {
@@ -511,21 +512,27 @@ impl Client {
         {
             return Ok(());
         }
-        let Some((point, delta, horizontal)) = pending.wheel.take_chunk() else {
-            return Ok(());
-        };
+        let (point, vertical, horizontal) = pending.wheel.take_axes();
         if !pending.wheel.is_empty() {
             self.pending_hover_wheel = Some(pending);
         }
-        if let Some(wire) = self.core.send_hover_wheel(
-            pending.attachment,
-            pending.mapping_id,
-            point,
-            delta,
-            horizontal,
-            now,
-        )? {
-            self.hover_wheel_lane.record_sent(wire.get(), now);
+        // Flush both vertical and horizontal touchpad axes in the same 8 ms
+        // coalesced turn instead of halving diagonal scroll cadence.
+        for (delta, is_horizontal) in [
+            (vertical, false),
+            (horizontal, true),
+        ] {
+            let Some(delta) = delta else { continue };
+            if let Some(wire) = self.core.send_hover_wheel(
+                pending.attachment,
+                pending.mapping_id,
+                point,
+                delta,
+                is_horizontal,
+                now,
+            )? {
+                self.hover_wheel_lane.record_sent(wire.get(), now);
+            }
         }
         Ok(())
     }
@@ -558,26 +565,30 @@ impl Client {
         {
             return Ok(());
         }
-        let Some((point, delta, horizontal)) = pending.take_chunk() else {
-            return Ok(());
-        };
+        let (point, vertical, horizontal) = pending.take_axes();
         if !pending.is_empty() {
             self.pending_focused_wheel = Some(pending);
         }
         let Ok(mapping) = self.pointer_context(point, false) else {
             return Ok(());
         };
-        if let Some(wire) = self.core.send_pointer(
-            vec![0],
-            mapping,
-            Pointer::Wheel {
-                point,
-                delta,
-                horizontal,
-            },
-            now,
-        )? {
-            self.focused_wheel_lane.record_sent(wire.get(), now);
+        for (delta, is_horizontal) in [
+            (vertical, false),
+            (horizontal, true),
+        ] {
+            let Some(delta) = delta else { continue };
+            if let Some(wire) = self.core.send_pointer(
+                vec![0],
+                mapping.clone(),
+                Pointer::Wheel {
+                    point,
+                    delta,
+                    horizontal: is_horizontal,
+                },
+                now,
+            )? {
+                self.focused_wheel_lane.record_sent(wire.get(), now);
+            }
         }
         Ok(())
     }
@@ -2255,17 +2266,17 @@ mod tests {
         wheel.add([14, 24], 6, true);
         wheel.add([16, 26], -10, false);
 
-        assert_eq!(wheel.take_chunk(), Some(([16, 26], -40, false)));
-        assert!(!wheel.is_empty());
-        assert_eq!(wheel.take_chunk(), Some(([16, 26], 6, true)));
+        // Both vertical and horizontal axes flush together in one 8 ms tick
+        // instead of halving diagonal touchpad scroll cadence.
+        assert_eq!(wheel.take_axes(), ([16, 26], Some(-40), Some(6)));
         assert!(wheel.is_empty());
-        assert_eq!(wheel.take_chunk(), None);
+        assert_eq!(wheel.take_axes(), ([16, 26], None, None));
 
         // Large accumulated delta splits cleanly across i16 bounds without loss.
         let mut big = PendingWheel::new([1, 2], i16::MAX, false);
         big.add([3, 4], 120, false);
-        assert_eq!(big.take_chunk(), Some(([3, 4], i16::MAX, false)));
-        assert_eq!(big.take_chunk(), Some(([3, 4], 120, false)));
+        assert_eq!(big.take_axes(), ([3, 4], Some(i16::MAX), None));
+        assert_eq!(big.take_axes(), ([3, 4], Some(120), None));
         assert!(big.is_empty());
     }
 

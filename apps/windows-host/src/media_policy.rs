@@ -188,6 +188,7 @@ pub struct AdaptiveRateController {
     pub scale_pct: u8,
     last_sample: Instant,
     last_change: Instant,
+    last_failure_backoff: Option<Instant>,
     recovery_holdoff_until: Option<Instant>,
     /// Drift-protected minimum observed RTT baseline in milliseconds.
     pub min_rtt_ms: Option<u64>,
@@ -208,13 +209,13 @@ impl AdaptiveRateController {
     pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
     const INCREASE_COOLDOWN: Duration = Duration::from_millis(1_000);
     const RECOVERY_HOLDOFF: Duration = Duration::from_secs(3);
+    /// Deduplicate cascaded cancellations when a single persistent ARV2 stream
+    /// reset drops all pipelined in-flight frames together.
+    const FAILURE_BACKOFF_COOLDOWN: Duration = Duration::from_millis(400);
     const MIN_RTT_WINDOW: Duration = Duration::from_secs(60);
     const HIGH_RTT_MS: u64 = 200;
-    const QUEUE_DELAY_MS: u64 = 90;
     const CLEAN_RTT_MS: u64 = 120;
-    const CLEAN_QDELAY_MS: u64 = 45;
-    const DELAY_STREAK_LIMIT: u8 = 3;
-    const AMPLE_CWND_BYTES: u64 = 140 * 1024;
+    const DELAY_STREAK_LIMIT: u8 = 2;
 
     /// Create a fresh controller initialized at 100% scale.
     pub fn new(now: Instant) -> Self {
@@ -222,6 +223,7 @@ impl AdaptiveRateController {
             scale_pct: 100,
             last_sample: now,
             last_change: now,
+            last_failure_backoff: None,
             recovery_holdoff_until: None,
             min_rtt_ms: None,
             min_rtt_updated: now,
@@ -234,6 +236,34 @@ impl AdaptiveRateController {
             prev_cong: 0,
             initialized: false,
         }
+    }
+
+    /// Seed the empty-pipe `min_rtt_ms` baseline from the post-handshake QUIC
+    /// RTT before the first large IDR frame inflates queue delay.
+    pub fn seed_min_rtt(&mut self, rtt_ms: u64, now: Instant) {
+        if rtt_ms > 0 && self.min_rtt_ms.is_none_or(|prev| rtt_ms < prev) {
+            self.min_rtt_ms = Some(rtt_ms);
+            self.min_rtt_updated = now;
+        }
+    }
+
+    fn warn_qdelay_ms(min_rtt_ms: u64) -> u64 {
+        min_rtt_ms
+            .max(6)
+            .saturating_mul(2)
+            .saturating_add(12)
+            .clamp(24, 65)
+    }
+
+    fn clean_qdelay_ms(min_rtt_ms: u64) -> u64 {
+        min_rtt_ms.max(6).saturating_add(6).clamp(14, 35)
+    }
+
+    fn cwnd_capacity_bps(cwnd_bytes: u64, rtt_ms: u64) -> u64 {
+        if cwnd_bytes == 0 {
+            return u64::from(ACTIVE_MAX_MEAN_BITRATE);
+        }
+        cwnd_bytes.saturating_mul(8_000) / rtt_ms.max(5)
     }
 
     /// True when the next telemetry sample should be fed.
@@ -253,13 +283,22 @@ impl AdaptiveRateController {
     }
 
     /// Record a video transmission deadline expiration or stream reset.
+    /// Cascaded failures from the same stream reset within `400 ms` are
+    /// deduplicated into a single `-25%` backoff step.
     pub fn on_delivery_failure(&mut self, now: Instant) -> Option<u8> {
-        let next = ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
+        if self
+            .last_failure_backoff
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Self::FAILURE_BACKOFF_COOLDOWN)
+        {
+            return None;
+        }
         self.last_sample = now;
         self.high_rtt_streak = 0;
         self.high_delay_streak = 0;
         self.loss_or_cwnd_streak = 0;
         self.recovery_holdoff_until = Some(now + Self::RECOVERY_HOLDOFF);
+        self.last_failure_backoff = Some(now);
+        let next = ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
         if next != self.scale_pct {
             self.scale_pct = next;
             self.last_change = now;
@@ -283,9 +322,15 @@ impl AdaptiveRateController {
             self.initialized = true;
             self.last_sample = now;
             self.last_change = now;
-            self.min_rtt_ms = Some(rtt_ms);
-            self.min_rtt_updated = now;
-            self.last_qdelay_ms = 0;
+            let seeded = match self.min_rtt_ms {
+                Some(prev) if prev < rtt_ms => prev,
+                _ => {
+                    self.min_rtt_ms = Some(rtt_ms);
+                    self.min_rtt_updated = now;
+                    rtt_ms
+                }
+            };
+            self.last_qdelay_ms = rtt_ms.saturating_sub(seeded);
             self.prev_sent = sent_packets;
             self.prev_lost = lost_packets;
             self.prev_cong = congestion_events;
@@ -327,24 +372,33 @@ impl AdaptiveRateController {
         };
         let queue_delay_ms = rtt_ms.saturating_sub(min_rtt);
         self.last_qdelay_ms = queue_delay_ms;
+        let warn_qdelay = Self::warn_qdelay_ms(min_rtt);
+        let clean_qdelay = Self::clean_qdelay_ms(min_rtt);
+        let cwnd_bps = Self::cwnd_capacity_bps(cwnd_bytes, rtt_ms);
+        let active_target_bps = u64::from(ACTIVE_MAX_MEAN_BITRATE)
+            .saturating_mul(u64::from(self.scale_pct))
+            / 100;
 
         if rtt_ms >= Self::HIGH_RTT_MS {
             self.high_rtt_streak = self.high_rtt_streak.saturating_add(1);
         } else {
             self.high_rtt_streak = 0;
         }
-        if queue_delay_ms >= Self::QUEUE_DELAY_MS {
+        if queue_delay_ms >= warn_qdelay {
             self.high_delay_streak = self.high_delay_streak.saturating_add(1);
         } else {
             self.high_delay_streak = 0;
         }
 
-        // Require 2 consecutive impaired samples (500 ms) for loss/cwnd/high-RTT
-        // triggers and 3 consecutive samples (750 ms) for queueing delay so
-        // isolated Wi-Fi scan spikes never trigger spurious bitrate cliff-drops,
-        // while genuine bottleneck saturation backs off smoothly (-25% per step).
+        // Require 2 consecutive impaired samples (500 ms) so isolated Wi-Fi
+        // scan spikes never trigger spurious bitrate cliff-drops, while
+        // throughput-aware checks prevent healthy low-RTT cwnds (e.g. 64-138
+        // KiB @ 6-13 ms = 80+ Mbps) from falsely tripping loss backoff or
+        // deadlocking scale recovery.
         let high_loss = delta_sent >= 30 && delta_lost.saturating_mul(100) >= delta_sent * 4;
-        let low_cwnd_loss = delta_cong >= 1 && cwnd_bytes < Self::AMPLE_CWND_BYTES;
+        let low_cwnd_loss = delta_cong >= 1
+            && queue_delay_ms >= clean_qdelay
+            && cwnd_bps < u64::from(ACTIVE_MAX_MEAN_BITRATE);
         if high_loss || low_cwnd_loss {
             self.loss_or_cwnd_streak = self.loss_or_cwnd_streak.saturating_add(1);
         } else {
@@ -354,20 +408,21 @@ impl AdaptiveRateController {
             || self.high_rtt_streak >= 2
             || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT;
         let holdoff_elapsed = self.recovery_holdoff_until.is_none_or(|until| now >= until);
+        let can_recover_bandwidth = delta_sent < 10 || cwnd_bps >= active_target_bps;
         let next = if congested {
             self.high_rtt_streak = 0;
             self.high_delay_streak = 0;
             self.loss_or_cwnd_streak = 0;
             let stepped =
                 ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
-            // Never let a transient ProbeRTT cwnd sample cliff-drop scale from
+            // Never let a transient cwnd sample cliff-drop scale from
             // 100% -> 15% in one step; bound cwnd cap to at most a 50% step.
             let floor_step = (u32::from(self.scale_pct) / 2).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
             stepped.min(Self::cwnd_backoff_cap_pct(cwnd_bytes, rtt_ms).max(floor_step))
         } else if !high_loss
-            && cwnd_bytes >= Self::AMPLE_CWND_BYTES
+            && can_recover_bandwidth
             && rtt_ms <= Self::CLEAN_RTT_MS
-            && queue_delay_ms < Self::CLEAN_QDELAY_MS
+            && queue_delay_ms < clean_qdelay
             && holdoff_elapsed
             && now.saturating_duration_since(self.last_change) >= Self::INCREASE_COOLDOWN
         {

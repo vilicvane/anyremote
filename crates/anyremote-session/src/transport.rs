@@ -62,11 +62,11 @@ pub fn format_connection_stats(conn: &Connection) -> String {
 
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
     let mut cc = congestion::RealtimeMediaControllerConfig::default();
-    // 256 KiB initial window delivers a high-DPI IDR cleanly while our
-    // RTT-windowed delay-gradient controller keeps cwnd <= 512 KiB (driving
-    // Quinn's built-in pacer with smooth micro-bursts instead of upstream
-    // quinn-proto BBR's 56 MB cwnd runaway and 315 KiB unpaced dumps).
-    cc.initial_window(256 * 1024);
+    // 192 KiB initial window delivers a high-DPI IDR cleanly while our
+    // BDP-proportional delay-gradient controller keeps cwnd tight to true
+    // wireless BDP (<= 384 KiB on LAN/Wi-Fi, draining to 32 KiB on 5 ms
+    // airtime-capped links instead of building 96 ms standing queues).
+    cc.initial_window(192 * 1024);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     // Cap peer delayed-ACK holdoff to 5 ms (down from RFC 9000's 25 ms default)
     // so video stream credit acks and interactive input acks return promptly.
@@ -80,12 +80,13 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
         // video streams, WebAuthn dynamic channels, and clipboard exchanges.
         .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
-        // Hard-cap total unacked bytes in flight to 512 KiB (>1 Gbps on 4 ms LAN,
-        // >200 Mbps on 20 ms Wi-Fi) so bursty photo-scroll frames cannot build
-        // 100+ ms standing queues inside Tailscale / Wi-Fi buffers.
-        .send_window(512 * 1024)
-        .stream_receive_window((512u32 * 1024).into())
-        .receive_window((2u32 * 1024 * 1024).into())
+        // Keep flow-control windows generously above 5 pipelined 2880x1824
+        // frames (2 MiB stream / 4 MiB connection) so STREAM_DATA_BLOCKED
+        // never stalls persistent ARV2 writes; actual wire in-flight bytes are
+        // bounded tightly by RealtimeMediaController's BDP-scaled cwnd.
+        .send_window(2 * 1024 * 1024)
+        .stream_receive_window((2u32 * 1024 * 1024).into())
+        .receive_window((4u32 * 1024 * 1024).into())
         // Tolerate minor Wi-Fi / WireGuard packet reordering without triggering
         // spurious RFC 9002 packet-threshold loss events.
         .packet_threshold(6)

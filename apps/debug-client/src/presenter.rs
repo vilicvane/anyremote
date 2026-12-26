@@ -99,27 +99,12 @@ impl Presenter {
         // SAFETY: the device and live viewer HWND outlive this swapchain.
         let (swap, flags, allow_tearing) = unsafe {
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let mut tearing = 0u32;
-            let allow_tearing = factory
-                .cast::<IDXGIFactory5>()
-                .ok()
-                .is_some_and(|f5| {
-                    f5.CheckFeatureSupport(
-                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                        (&raw mut tearing).cast(),
-                        std::mem::size_of::<u32>() as u32,
-                    )
-                    .is_ok()
-                        && tearing != 0
-                });
-            // Triple-buffered FLIP_DISCARD without the unused
-            // FRAME_LATENCY_WAITABLE_OBJECT flag prevents DWM buffer-recycle
-            // stalls when presenting rapid 60 fps updates on mobile/iGPU devices.
-            let flags = if allow_tearing {
-                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-            } else {
-                DXGI_SWAP_CHAIN_FLAG(0)
-            };
+            // Triple-buffered FLIP_DISCARD without ALLOW_TEARING lets DWM latch
+            // each presented frame cleanly on the exact next VBlank (zero
+            // tearing and zero 1:3 VBlank cadence judder on 120 Hz displays)
+            // while `Present(0, 0)` returns immediately without blocking GUI input.
+            let allow_tearing = false;
+            let flags = DXGI_SWAP_CHAIN_FLAG(0);
             let make_swap = |swap_flags: DXGI_SWAP_CHAIN_FLAG| {
                 factory.CreateSwapChainForHwnd(
                     device.raw(),

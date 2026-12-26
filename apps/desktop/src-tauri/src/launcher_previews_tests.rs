@@ -376,11 +376,24 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
             assert!(IsWindow(Some(*hwnd)).as_bool());
             assert!(!IsWindowVisible(*hwnd).as_bool());
             // A successful RegisterTab does not repair an AppID mismatch:
-            // every proxy must share the launcher's explicit window identity.
+            // every proxy must share the launcher's explicit window identity
+            // and opt out of desktop Aero Peek live-preview windows.
             let store: IPropertyStore = SHGetPropertyStoreForWindow(*hwnd).unwrap();
             assert_eq!(
                 store.GetValue(&PKEY_AppUserModel_ID).unwrap().to_string(),
                 super::super::LIBRARY_ID
+            );
+            let yes = BOOL(1);
+            DwmSetWindowAttribute(
+                *hwnd,
+                DWMWA_DISALLOW_PEEK,
+                (&yes as *const BOOL).cast(),
+                size_of::<BOOL>() as u32,
+            )
+            .unwrap();
+            assert_eq!(
+                SendMessageW(*hwnd, WM_DWMSENDICONICLIVEPREVIEWBITMAP, None, None),
+                LRESULT(0)
             );
             SendMessageW(*hwnd, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None);
         }

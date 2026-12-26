@@ -8,7 +8,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, SetLastError, WIN32_ERROR,
+            ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM,
+            SetLastError, WIN32_ERROR,
         },
         System::StationsAndDesktops::{EnumDesktopWindows, HDESK},
         UI::WindowsAndMessaging::*,
@@ -220,6 +221,7 @@ pub(crate) fn discover(
     tracker: &WindowTracker,
     shared: &Arc<Shared>,
     retained: &mut HashMap<usize, TrackedWindow>,
+    inaccessible: &mut HashMap<usize, (u32, u32)>,
 ) -> Result<DesktopSnapshot, Error> {
     shared.check()?;
     let revision = tracker.revision();
@@ -237,25 +239,65 @@ pub(crate) fn discover(
     };
     let present: HashSet<_> = handles.iter().map(|hwnd| hwnd.0 as usize).collect();
     retained.retain(|hwnd, _| present.contains(hwnd));
+    inaccessible.retain(|hwnd, _| present.contains(hwnd));
     let mut result = DesktopSnapshot {
         revision,
-        windows: Vec::new(),
+        windows: Vec::with_capacity(handles.len()),
         unavailable: Vec::new(),
     };
     for (index, hwnd) in handles.into_iter().enumerate() {
         let z_order = index as u32;
+        let key = hwnd.0 as usize;
+        if let Some(&(cached_pid, cached_tid)) = inaccessible.get(&key) {
+            let mut pid = 0;
+            // SAFETY: Querying a possibly stale HWND is supported; mismatch invalidates cache.
+            let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != 0 && tid != 0 && pid == cached_pid && tid == cached_tid {
+                result.unavailable.push(UnavailableWindow {
+                    hwnd,
+                    z_order,
+                    error: Error::native(
+                        "cached inaccessible window",
+                        windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()),
+                    ),
+                });
+                continue;
+            }
+            inaccessible.remove(&key);
+        }
         let entry = (|| {
-            let target = tracker.track(hwnd)?;
-            retained.insert(hwnd.0 as usize, target.clone());
-            read(target, z_order)
+            let target = tracker.track_discovered(hwnd)?;
+            match read(target.clone(), z_order) {
+                Ok(window) => {
+                    retained.insert(key, target);
+                    Ok(window)
+                }
+                Err(Error::StaleTarget) => {
+                    let fresh = tracker.track_discovered_fresh(hwnd)?;
+                    let window = read(fresh.clone(), z_order)?;
+                    retained.insert(key, fresh);
+                    Ok(window)
+                }
+                Err(err) => Err(err),
+            }
         })();
         match entry {
             Ok(window) => result.windows.push(window),
-            Err(error) => result.unavailable.push(UnavailableWindow {
-                hwnd,
-                z_order,
-                error,
-            }),
+            Err(error) => {
+                if WindowTracker::is_access_denied_error(&error) {
+                    let mut pid = 0;
+                    // SAFETY: Read-only PID/TID lookup for negative-cache key validation.
+                    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                    if pid != 0 && tid != 0 {
+                        inaccessible.insert(key, (pid, tid));
+                    }
+                }
+                result.unavailable.push(UnavailableWindow {
+                    hwnd,
+                    z_order,
+                    error,
+                });
+            }
         }
     }
     shared.check()?;
@@ -278,7 +320,7 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32, Error> {
 }
 
 fn read(target: TrackedWindow, z_order: u32) -> Result<DiscoveredWindow, Error> {
-    let before = target.snapshot()?;
+    let events_before = target.event_count();
     let hwnd = target.hwnd();
     let mut class = [0u16; 256];
     // SAFETY: The class buffer is valid. Ancestor/class queries do not send messages.
@@ -299,7 +341,7 @@ fn read(target: TrackedWindow, z_order: u32) -> Result<DiscoveredWindow, Error> 
     let style = WINDOW_STYLE(style(hwnd, GWL_STYLE)?);
     let extended_style = WINDOW_EX_STYLE(self::style(hwnd, GWL_EXSTYLE)?);
     let snapshot = target.snapshot()?;
-    if before.input_revision != snapshot.input_revision || before.owner != snapshot.owner {
+    if events_before != target.event_count() {
         return Err(Error::StateChanged);
     }
     Ok(DiscoveredWindow {
@@ -385,5 +427,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res, vec![h1, h2]);
+    }
+
+    #[test]
+    fn repeated_live_discover_stays_fast_with_negative_uipi_cache() {
+        let tracker = WindowTracker::new().expect("create live WindowTracker");
+        // Warmup sweep populates retained leases + UIPI negative cache.
+        let first = tracker.discover().expect("initial discover");
+        let start = std::time::Instant::now();
+        let mut worst = std::time::Duration::ZERO;
+        let mut last_windows = first.windows.len();
+        let mut last_unavail = first.unavailable.len();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            if let Ok(snap) = tracker.discover() {
+                last_windows = snap.windows.len();
+                last_unavail = snap.unavailable.len();
+            }
+            worst = worst.max(t0.elapsed());
+        }
+        eprintln!(
+            "live discover: total_5={:?} worst={:?} windows={last_windows} unavailable={last_unavail}",
+            start.elapsed(),
+            worst
+        );
+        assert!(
+            worst < std::time::Duration::from_millis(80),
+            "warm discover() regressed to {:?} (windows={last_windows}, unavailable={last_unavail})",
+            worst
+        );
     }
 }

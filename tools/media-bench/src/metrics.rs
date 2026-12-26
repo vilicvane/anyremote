@@ -80,6 +80,8 @@ pub struct VideoRunReport {
     pub quic_rtt_ms: u64,
     pub quic_cwnd_kb: u64,
     pub quic_lost_pct: f64,
+    pub quic_stream_data_blocked: u64,
+    pub quic_reset_streams: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -172,15 +174,20 @@ pub fn analyze_rendered_audio(pcm: &[i16]) -> (u64, f64, f64) {
         let mut block_peak = 0i16;
         let mut block_len = 0usize;
         for f in (wstart + 1)..(wstart + win) {
-            let a = f64::from(pcm[(f - 1) * 2]);
+            let prev_raw = pcm[(f - 1) * 2];
             let b_raw = pcm[f * 2];
+            if (i32::from(b_raw) - i32::from(prev_raw)).abs() > GLITCH_DELTA {
+                has_dropout = true;
+                break;
+            }
+            let a = f64::from(prev_raw);
             let b = f64::from(b_raw);
             block_peak = block_peak.max(b_raw.saturating_abs());
             block_len += 1;
-            if block_len == 192 {
-                // Any 4 ms block below -24 dBFS inside a steady 12,000-amp tone
+            if block_len == 96 {
+                // Any 2 ms block below -20 dBFS inside a steady 12,000-amp tone
                 // indicates an underrun dropout or fade-in ramp edge.
-                if block_peak < 1_500 {
+                if block_peak < 2_000 {
                     has_dropout = true;
                     break;
                 }

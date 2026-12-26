@@ -12,8 +12,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_INVALID_WINDOW_HANDLE, FILETIME, GetLastError, HANDLE, HWND, LPARAM,
-            SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, FILETIME, GetLastError,
+            HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
         System::{
             StationsAndDesktops::*,
@@ -385,6 +385,10 @@ pub struct WindowTracker {
     shared: Arc<Shared>,
     observer: Option<Observer>,
     discovered: Mutex<HashMap<usize, TrackedWindow>>,
+    /// Negative cache of `(pid, thread_id)` for elevated/UIPI/system HWNDs
+    /// whose `OpenProcess` or `SetPropW` returned `ERROR_ACCESS_DENIED`.
+    /// Pruned against live enumerated handles and invalidated on PID/TID reuse.
+    inaccessible: Mutex<HashMap<usize, (u32, u32)>>,
 }
 
 impl WindowTracker {
@@ -451,6 +455,7 @@ impl WindowTracker {
             shared,
             observer: Some(observer),
             discovered: Mutex::new(HashMap::new()),
+            inaccessible: Mutex::new(HashMap::new()),
         })
     }
 
@@ -469,7 +474,7 @@ impl WindowTracker {
     /// process handle, thread ID, desktop containment, and `WinEvent` tracking,
     /// and are rejected if passed to [`crate::InputController`] or input capture.
     pub fn track_read_only(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
-        Self::track_shared_mode(&self.shared, hwnd, false)
+        Self::track_shared_mode(&self.shared, hwnd, false, false)
     }
 
     /// Enumerate top-level windows on the original desktop, without APP filtering.
@@ -481,7 +486,38 @@ impl WindowTracker {
     /// Call once initially, then after the existing revision/event notification.
     pub fn discover(&self) -> Result<crate::DesktopSnapshot, Error> {
         let mut retained = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
-        crate::discovery::discover(self, &self.shared, &mut retained)
+        let mut inaccessible = self.inaccessible.lock().unwrap_or_else(|e| e.into_inner());
+        crate::discovery::discover(self, &self.shared, &mut retained, &mut inaccessible)
+    }
+
+    /// Fast-path lookup for a handle just enumerated from `self.shared.desktop`:
+    /// skips the redundant `O(N)` `EnumDesktopWindows` containment check and
+    /// defers validation of already-cached leases to the caller's `snapshot()`.
+    pub(crate) fn track_discovered(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
+        let existing = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows
+            .get(&(hwnd.0 as usize))
+            .and_then(|entry| entry.lease.upgrade());
+        if let Some(lease) = existing
+            && lease.marked
+            && !lease.retired.load(Ordering::Acquire)
+        {
+            return Ok(TrackedWindow(lease));
+        }
+        Self::track_shared_mode(&self.shared, hwnd, true, true)
+    }
+
+    pub(crate) fn track_discovered_fresh(&self, hwnd: HWND) -> Result<TrackedWindow, Error> {
+        Self::track_shared_mode(&self.shared, hwnd, true, true)
+    }
+
+    pub(crate) fn is_access_denied_error(error: &Error) -> bool {
+        let denied = ERROR_ACCESS_DENIED.to_hresult();
+        matches!(error, Error::Native { source, .. } if source.code() == denied)
     }
 
     pub(crate) fn input_registry(&self) -> Arc<Shared> {
@@ -489,13 +525,14 @@ impl WindowTracker {
     }
 
     pub(crate) fn track_shared(shared: &Arc<Shared>, hwnd: HWND) -> Result<TrackedWindow, Error> {
-        Self::track_shared_mode(shared, hwnd, true)
+        Self::track_shared_mode(shared, hwnd, true, false)
     }
 
     fn track_shared_mode(
         shared: &Arc<Shared>,
         hwnd: HWND,
         marked: bool,
+        already_on_desktop: bool,
     ) -> Result<TrackedWindow, Error> {
         let _registration = shared
             .registration
@@ -520,7 +557,7 @@ impl WindowTracker {
                 return Ok(existing);
             }
         }
-        if !desktop_contains(shared.desktop.0, hwnd)? {
+        if !already_on_desktop && !desktop_contains(shared.desktop.0, hwnd)? {
             return Err(Error::InvalidTarget(
                 "window is not a top-level window on this desktop",
             ));
@@ -1071,6 +1108,10 @@ impl TrackedWindow {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn event_count(&self) -> u64 {
+        self.0.events.load(Ordering::Acquire)
     }
 
     /// Read live physical geometry and state, rejecting a concurrent native invalidation.

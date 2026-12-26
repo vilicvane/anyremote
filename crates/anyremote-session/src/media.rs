@@ -470,25 +470,41 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &VideoFra
     Ok(())
 }
 
-/// Write an owned frame onto a Quinn `SendStream` using a single vectored
-/// `write_all_chunks` call so the compressed bitstream transfers zero-copy.
+/// Maximum slice size fed into `quinn::SendStream::write_all_chunks`.
+/// `quinn-proto`'s `SendBuffer::buffered()` counts `unacked_len + front_trimmed`
+/// until the entire `Bytes` chunk is ACKed; slicing large 250-450 KiB video
+/// frames into zero-copy 16 KiB sub-slices releases `send_window` incrementally
+/// as prefixes are ACKed instead of pinning whole frames on a single tail loss.
+const QUINN_SEND_CHUNK_BYTES: usize = 16 * 1024;
+
+fn push_sliced_chunks(out: &mut Vec<Bytes>, bytes: Bytes) {
+    let mut offset = 0;
+    let total = bytes.len();
+    while offset < total {
+        let end = (offset + QUINN_SEND_CHUNK_BYTES).min(total);
+        out.push(bytes.slice(offset..end));
+        offset = end;
+    }
+}
+
+/// Write an owned frame onto a Quinn `SendStream` using zero-copy sliced
+/// `write_all_chunks` so large frames release `SendBuffer` credit incrementally.
 pub(crate) async fn write_frame_quinn(
     stream: &mut quinn::SendStream,
     frame: VideoFrame,
     include_magic: bool,
 ) -> Result<()> {
     let (prefix, alpha) = encode_frame_prefix(&frame, include_magic)?;
-    if alpha.is_empty() {
-        let mut chunks = [Bytes::from(prefix), Bytes::from(frame.h264)];
-        stream.write_all_chunks(&mut chunks).await?;
-    } else {
-        let mut chunks = [
-            Bytes::from(prefix),
-            Bytes::from(frame.h264),
-            Bytes::from(alpha),
-        ];
-        stream.write_all_chunks(&mut chunks).await?;
+    let extra_chunks =
+        frame.h264.len().div_ceil(QUINN_SEND_CHUNK_BYTES)
+            + alpha.len().div_ceil(QUINN_SEND_CHUNK_BYTES);
+    let mut chunks = Vec::with_capacity(1 + extra_chunks);
+    chunks.push(Bytes::from(prefix));
+    push_sliced_chunks(&mut chunks, Bytes::from(frame.h264));
+    if !alpha.is_empty() {
+        push_sliced_chunks(&mut chunks, Bytes::from(alpha));
     }
+    stream.write_all_chunks(&mut chunks).await?;
     Ok(())
 }
 

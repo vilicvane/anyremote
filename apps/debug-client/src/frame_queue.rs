@@ -284,9 +284,14 @@ impl FrameQueue {
         self.frames.pop_front()
     }
 
-    /// Drain all currently ready frames matching `(attachment, target)` in
-    /// exact sequence order so the decoder can decode-ahead through a burst
-    /// and present only the newest frame without queued replay lag.
+    /// Drain queued frames matching `(attachment, target)` for decoding.
+    ///
+    /// Normal wireless jitter often delivers 2 adjacent 60 FPS frames within
+    /// a few milliseconds; when only `<= 2` sequential delta frames are queued
+    /// (and no newer keyframe supersedes the first), decode & present them one
+    /// at a time so 60 FPS scrolling does not drop to jerky 30 FPS skips.
+    /// Once backlog reaches `>= 3` frames (or a newer keyframe is waiting),
+    /// drain the full burst so the decoder catches up immediately without lag.
     pub fn drain_matching(
         &mut self,
         attachment: u64,
@@ -299,6 +304,12 @@ impl FrameQueue {
             {
                 batch.push(queued);
             }
+        }
+        if batch.len() == 2 && !batch[1].frame.header.keyframe {
+            // Keep the second frame at the front of the queue so `DecodeWorker`
+            // presents frame N cleanly and decodes frame N+1 immediately after.
+            let second = batch.pop().expect("two frames");
+            self.frames.push_front(second);
         }
         batch
     }
@@ -564,5 +575,38 @@ mod tests {
             ),
             (2, 1, true)
         );
+    }
+
+    #[test]
+    fn two_frame_jitter_burst_preserves_both_frames_while_deep_backlog_catches_up() {
+        let mut queue = FrameQueue::new();
+        let target = anyremote_session::ViewTarget::Window {
+            app_id: 9,
+            window_id: 1,
+        };
+        queue.push(frame(1, true));
+        let first = queue.drain_matching(1, target);
+        assert_eq!(first.len(), 1);
+
+        // A 2-frame wireless arrival jitter burst decodes one frame at a time
+        // so 60 FPS scrolling does not discard every alternate frame.
+        queue.push(frame(2, false));
+        queue.push(frame(3, false));
+        let step1 = queue.drain_matching(1, target);
+        assert_eq!(step1.len(), 1);
+        assert_eq!(step1[0].frame.header.sequence, 2);
+        let step2 = queue.drain_matching(1, target);
+        assert_eq!(step2.len(), 1);
+        assert_eq!(step2[0].frame.header.sequence, 3);
+
+        // A 3+ frame backlog drains the whole batch so DecodeWorker catches up
+        // immediately via decode_discard without accumulating replay latency.
+        queue.push(frame(4, false));
+        queue.push(frame(5, false));
+        queue.push(frame(6, false));
+        let catchup = queue.drain_matching(1, target);
+        assert_eq!(catchup.len(), 3);
+        assert_eq!(catchup[2].frame.header.sequence, 6);
+        assert_eq!(queue.len(), 0);
     }
 }

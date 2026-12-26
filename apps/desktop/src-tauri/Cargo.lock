@@ -111,6 +111,7 @@ dependencies = [
  "bytes",
  "lz4_flex",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "ring",
  "serde",

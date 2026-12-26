@@ -55,6 +55,7 @@ impl NetworkProfile {
         match name {
             "lan-clean" => Some(Self::lan_clean()),
             "tailscale-wifi" => Some(Self::tailscale_wifi()),
+            "tailscale-wifi-airtime-cap" => Some(Self::tailscale_wifi_airtime_cap()),
             "tailscale-congested" => Some(Self::tailscale_congested()),
             "wan-lossy" => Some(Self::wan_lossy()),
             _ => None,
@@ -65,6 +66,7 @@ impl NetworkProfile {
         vec![
             Self::lan_clean(),
             Self::tailscale_wifi(),
+            Self::tailscale_wifi_airtime_cap(),
             Self::tailscale_congested(),
             Self::wan_lossy(),
         ]
@@ -104,6 +106,27 @@ impl NetworkProfile {
             avg_burst_packets: 2.5,
             reorder_prob: 0.003,
             reorder_delay_ms: 10,
+        }
+    }
+
+    /// Low-RTT (6 ms), near-zero-loss (0.02%), deep-buffer (384 KiB) direct
+    /// Tailscale Wi-Fi link airtime-capped at 15 Mbps (below NVENC's 28-42 Mbps
+    /// active target) — reproduces the exact standing-queue bufferbloat regime
+    /// observed in live Surface ARM64 scrolling logs (`run-1798309239407`).
+    pub fn tailscale_wifi_airtime_cap() -> Self {
+        Self {
+            name: "tailscale-wifi-airtime-cap",
+            base_one_way_ms: 3,
+            jitter_ms: 3,
+            spike_interval_ms: 2_500,
+            spike_duration_ms: 70,
+            downlink_mbps: 15.0,
+            uplink_mbps: 15.0,
+            queue_limit_bytes: 384 * 1024,
+            loss_rate: 0.0002,
+            avg_burst_packets: 1.5,
+            reorder_prob: 0.002,
+            reorder_delay_ms: 8,
         }
     }
 
