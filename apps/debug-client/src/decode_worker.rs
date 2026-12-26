@@ -1,8 +1,8 @@
 //! One decoder on its own MTA. The viewer only submits when the prior result
 //! has been consumed. Attachment changes invalidate both queued and running work.
-use crate::frame_queue::QueuedFrame;
+use crate::frame_queue::{FrameQueue, QueuedFrame};
 use anyhow::{Context, Result, ensure};
-use anyremote_session::media::VideoHeader;
+use anyremote_session::{ViewTarget, media::VideoHeader};
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{
     AlphaPlane, Cancellation, DecodedFrame, Decoder, DecoderBackend, DecoderOptions, EncodedFrame,
@@ -46,6 +46,9 @@ struct State {
     cancellation: Cancellation,
     busy: bool,
     busy_since: Option<Instant>,
+    route: Option<(u64, ViewTarget)>,
+    paused: bool,
+    frame_signal: u64,
     jobs: Vec<QueuedFrame>,
     result: Option<Result<Decoded>>,
     stopped: bool,
@@ -63,9 +66,19 @@ pub(crate) struct DecodeWorker {
 }
 
 impl DecodeWorker {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         device: Arc<Device>,
         options: DecoderOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        Self::new_with_queue(device, options, None, wake)
+    }
+
+    pub fn new_with_queue(
+        device: Arc<Device>,
+        options: DecoderOptions,
+        frames: Option<Arc<Mutex<FrameQueue>>>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
@@ -74,6 +87,9 @@ impl DecodeWorker {
                 cancellation: Cancellation::new()?,
                 busy: false,
                 busy_since: None,
+                route: None,
+                paused: false,
+                frame_signal: 0,
                 jobs: Vec::new(),
                 result: None,
                 stopped: false,
@@ -86,7 +102,7 @@ impl DecodeWorker {
             .name("anyremote-video-decode".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Self::run(&queue, device, options, &*wake)
+                    Self::run(&queue, device, options, frames, &*wake)
                 }));
                 let failure = match result {
                     Ok(Ok(())) => return,
@@ -102,10 +118,58 @@ impl DecodeWorker {
         })
     }
 
+    /// Direct lock-free-compatible trigger invoked by the network media reader
+    /// thread so incoming video frames start decoding without hopping through
+    /// the GUI message loop first.
+    pub fn trigger(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move || {
+            let mut state = shared.state.lock().expect("decoder queue poisoned");
+            state.frame_signal = state.frame_signal.wrapping_add(1);
+            shared.work.notify_one();
+        })
+    }
+
+    pub fn set_route(&self, attachment: u64, target: ViewTarget) {
+        let mut state = self.shared.state.lock().expect("decoder queue poisoned");
+        let next = Some((attachment, target));
+        if state.route != next {
+            state.route = next;
+            state.frame_signal = state.frame_signal.wrapping_add(1);
+            self.shared.work.notify_one();
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let mut state = self.shared.state.lock().expect("decoder queue poisoned");
+        if state.paused != paused {
+            state.paused = paused;
+            if !paused {
+                state.frame_signal = state.frame_signal.wrapping_add(1);
+                self.shared.work.notify_one();
+            }
+        }
+    }
+
+    pub fn has_result(&self) -> bool {
+        let state = self.shared.state.lock().expect("decoder queue poisoned");
+        state.result.is_some() || state.failure.is_some()
+    }
+
+    pub fn is_routed(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .expect("decoder queue poisoned")
+            .route
+            .is_some()
+    }
+
     fn run(
         shared: &Shared,
         device: Arc<Device>,
         options: DecoderOptions,
+        frames: Option<Arc<Mutex<FrameQueue>>>,
         wake: &dyn Fn(),
     ) -> Result<()> {
         // SAFETY: the new worker owns this MTA and drops all its MF objects first.
@@ -134,20 +198,35 @@ impl DecodeWorker {
         let mut logged_backend = false;
         let mut decoder = PlaybackDecoder::new(device, options.clone());
         let mut generation = 0;
+        let mut seen_signal = 0u64;
         loop {
             let state = shared.state.lock().expect("decoder queue poisoned");
             let mut state = shared
                 .work
                 .wait_while(state, |s| {
-                    !s.stopped && s.generation == generation && s.jobs.is_empty()
+                    let can_pull = frames.is_some()
+                        && s.result.is_none()
+                        && !s.paused
+                        && s.route.is_some()
+                        && s.frame_signal != seen_signal;
+                    !s.stopped && s.generation == generation && s.jobs.is_empty() && !can_pull
                 })
                 .expect("decoder queue poisoned");
             if state.stopped {
                 return Ok(());
             }
             let next = state.generation;
-            let jobs = std::mem::take(&mut state.jobs);
+            let mut jobs = std::mem::take(&mut state.jobs);
             let cancellation = state.cancellation.clone();
+            let route = state.route;
+            let can_pull = frames.is_some()
+                && jobs.is_empty()
+                && state.result.is_none()
+                && !state.paused
+                && route.is_some();
+            if can_pull {
+                seen_signal = state.frame_signal;
+            }
             drop(state);
             if next != generation {
                 // A fresh attachment may reuse the old stream's sequence numbers.
@@ -155,6 +234,23 @@ impl DecodeWorker {
                 decoder.options.backend = options.backend;
                 logged_backend = false;
                 generation = next;
+            }
+            if can_pull
+                && let Some(queue) = &frames
+                && let Some((attachment, target)) = route
+            {
+                jobs = queue
+                    .lock()
+                    .expect("frame queue poisoned")
+                    .drain_matching(attachment, target);
+                if !jobs.is_empty() {
+                    let mut state = shared.state.lock().expect("decoder queue poisoned");
+                    if state.stopped || state.generation != generation {
+                        continue;
+                    }
+                    state.busy = true;
+                    state.busy_since = Some(Instant::now());
+                }
             }
             if jobs.is_empty() {
                 continue;
@@ -180,7 +276,7 @@ impl DecodeWorker {
                     }
                     continue;
                 }
-                let res = decode(&mut decoder, job, &cancellation);
+                let res = decode(&mut decoder, job, &cancellation, monitor.is_none());
                 let is_err = res.is_err();
                 latest_result = Some((res, keyframe_bytes, reset_decoder));
                 if is_err {
@@ -227,6 +323,8 @@ impl DecodeWorker {
             let mut state = shared.state.lock().expect("decoder queue poisoned");
             if state.generation == generation && !state.stopped {
                 state.result = Some(result);
+                state.busy = false;
+                state.busy_since = None;
                 drop(state);
                 wake();
             }
@@ -234,12 +332,8 @@ impl DecodeWorker {
     }
 
     pub fn available(&self) -> bool {
-        !self
-            .shared
-            .state
-            .lock()
-            .expect("decoder queue poisoned")
-            .busy
+        let state = self.shared.state.lock().expect("decoder queue poisoned");
+        !state.busy && state.result.is_none()
     }
 
     pub fn busy_ms(&self) -> Option<u64> {
@@ -259,7 +353,10 @@ impl DecodeWorker {
     pub fn submit_batch(&self, jobs: Vec<QueuedFrame>) -> Result<()> {
         ensure!(!jobs.is_empty(), "empty video decode batch");
         let mut state = self.shared.state.lock().expect("decoder queue poisoned");
-        ensure!(!state.busy && !state.stopped, "video decoder unavailable");
+        ensure!(
+            !state.busy && state.result.is_none() && !state.stopped,
+            "video decoder unavailable"
+        );
         state.jobs = jobs;
         state.busy = true;
         state.busy_since = Some(Instant::now());
@@ -274,8 +371,12 @@ impl DecodeWorker {
         }
         let result = state.result.take();
         if result.is_some() {
-            state.busy = false;
-            state.busy_since = None;
+            // Immediately wake the decoder thread so Decode(N+1) overlaps with
+            // Present(N) on the GUI thread.
+            if state.route.is_some() && !state.paused {
+                state.frame_signal = state.frame_signal.wrapping_add(1);
+                self.shared.work.notify_one();
+            }
         }
         Ok(result)
     }
@@ -288,6 +389,8 @@ impl DecodeWorker {
         state.cancellation = next;
         state.busy = false;
         state.busy_since = None;
+        state.route = None;
+        state.paused = false;
         state.jobs.clear();
         state.result = None;
         self.shared.work.notify_one();
@@ -336,14 +439,20 @@ impl PlaybackDecoder {
         packet: &EncodedFrame,
         wait: Wait<'_>,
         reset: bool,
+        preserve_nv12: bool,
     ) -> Result<DecodedFrame> {
         let decoder = self.codec()?;
         if reset {
             decoder.reset();
         }
-        match decoder.decode(packet, wait) {
+        let outcome = if preserve_nv12 {
+            decoder.decode_native(packet, wait)
+        } else {
+            decoder.decode(packet, wait)
+        };
+        match outcome {
             Ok(frame) => Ok(frame),
-            Err(error) => self.try_software(error, packet, wait),
+            Err(error) => self.try_software(error, packet, wait, preserve_nv12),
         }
     }
 
@@ -394,6 +503,7 @@ impl PlaybackDecoder {
         error: VideoError,
         packet: &EncodedFrame,
         wait: Wait<'_>,
+        preserve_nv12: bool,
     ) -> Result<DecodedFrame> {
         if self.options.backend != DecoderBackend::D3d11
             || !unsupported_surface(&error)
@@ -413,7 +523,13 @@ impl PlaybackDecoder {
             // Recovery requests a fresh IDR before the new reference chain starts.
             return Err(error.into());
         }
-        self.codec()?.decode(packet, wait).with_context(|| {
+        let codec = self.codec()?;
+        let outcome = if preserve_nv12 {
+            codec.decode_native(packet, wait)
+        } else {
+            codec.decode(packet, wait)
+        };
+        outcome.with_context(|| {
             format!("software H.264 fallback after D3D11 decoding failed ({error})")
         })
     }
@@ -470,6 +586,7 @@ fn decode(
     decoder: &mut PlaybackDecoder,
     queued: QueuedFrame,
     cancellation: &Cancellation,
+    preserve_nv12: bool,
 ) -> Result<Decoded> {
     let frame = queued.frame;
     let header = frame.header;
@@ -498,6 +615,7 @@ fn decode(
             cancellation,
         },
         queued.reset_decoder,
+        preserve_nv12,
     )?;
     Ok(Decoded {
         header,
@@ -850,7 +968,7 @@ mod tests {
         let denied = VideoError::from(anyhow::Error::from(windows::core::Error::from_hresult(
             windows::Win32::Foundation::E_ACCESSDENIED,
         )));
-        assert!(decoder.try_software(denied, &idr, wait).is_err());
+        assert!(decoder.try_software(denied, &idr, wait, false).is_err());
         assert_eq!(decoder.options.backend, DecoderBackend::D3d11);
         let cancelled = Cancellation::new()?;
         cancelled.cancel()?;
@@ -862,13 +980,14 @@ mod tests {
                     Wait {
                         cancellation: &cancelled,
                         ..wait
-                    }
+                    },
+                    false,
                 )
                 .is_err()
         );
         assert_eq!(decoder.options.backend, DecoderBackend::D3d11);
 
-        let decoded = decoder.try_software(unsupported(), &idr, wait)?;
+        let decoded = decoder.try_software(unsupported(), &idr, wait, false)?;
         assert_eq!(decoder.options.backend, DecoderBackend::Software);
         assert!(Arc::ptr_eq(decoded.image().device(), &device));
         for (actual, expected) in decoded.image().readback()?[..4]
@@ -878,9 +997,13 @@ mod tests {
             assert!(actual.abs_diff(expected) <= 6);
         }
         // A native error on an already software decoder cannot trigger another fallback.
-        assert!(decoder.try_software(unsupported(), &idr, wait).is_err());
+        assert!(
+            decoder
+                .try_software(unsupported(), &idr, wait, false)
+                .is_err()
+        );
         assert_eq!(
-            decoder.decode(&delta, wait, false)?.sequence(),
+            decoder.decode(&delta, wait, false, false)?.sequence(),
             delta.sequence()
         );
 
@@ -894,12 +1017,12 @@ mod tests {
         );
         assert!(
             interrupted
-                .try_software(unsupported(), &delta, wait)
+                .try_software(unsupported(), &delta, wait, false)
                 .is_err()
         );
         assert!(interrupted.codec.is_none());
         assert_eq!(
-            interrupted.decode(&idr, wait, true)?.sequence(),
+            interrupted.decode(&idr, wait, true, false)?.sequence(),
             idr.sequence()
         );
         Ok(())
@@ -968,7 +1091,14 @@ mod tests {
         assert!(worker.available());
         assert_eq!(decoded.header.attachment, 2);
         assert!(Arc::ptr_eq(decoded.image.device(), &device));
-        let pixels = decoded.image.readback()?;
+        let bgra = if decoded.image.format() == PixelFormat::Nv12 {
+            anyremote_windows_graphics::ColorConverter::new(device.clone())?
+                .to_bgra(&decoded.image)?
+                .crop([0, 0], decoded.header.size)?
+        } else {
+            decoded.image.clone()
+        };
+        let pixels = bgra.readback()?;
         for (actual, expected) in pixels[..4].iter().zip([32, 64, 96, 255]) {
             assert!(actual.abs_diff(expected) <= 6);
         }
@@ -1035,11 +1165,85 @@ mod tests {
         // its reference chain decoded cleanly through the preceding IDR.
         assert_eq!(decoded.header.mapping_id, 2);
         assert_eq!(decoded.header.sequence, delta.sequence());
-        let pixels = decoded.image.readback()?;
+        let bgra = if decoded.image.format() == PixelFormat::Nv12 {
+            anyremote_windows_graphics::ColorConverter::new(device.clone())?
+                .to_bgra(&decoded.image)?
+                .crop([0, 0], decoded.header.size)?
+        } else {
+            decoded.image.clone()
+        };
+        let pixels = bgra.readback()?;
         for (actual, expected) in pixels[..4].iter().zip([32, 64, 96, 255]) {
             assert!(actual.abs_diff(expected) <= 6);
         }
         assert_eq!(completed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_queue_route_wakes_decoder_without_gui_hop_and_pipelines_next_frame() -> Result<()> {
+        let device = Device::new(DevicePolicy::Warp)?;
+        let source = device.clone();
+        let [idr, delta] = thread::spawn(move || fixture_frames(source))
+            .join()
+            .expect("fixture encoder panicked")?;
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let routes = crate::frame_queue::FrameRoutes::default();
+        let (wake, completed) = mpsc::channel();
+        let worker = DecodeWorker::new_with_queue(
+            device.clone(),
+            DecoderOptions {
+                backend: DecoderBackend::Software,
+                ..Default::default()
+            },
+            Some(frames.clone()),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )?;
+        let target = ViewTarget::Window {
+            app_id: 1,
+            window_id: 20,
+        };
+        worker.set_route(1, target);
+        routes.bind_with_trigger(1, target, frames.clone(), Some(worker.trigger()));
+        // Drain the initial bind recovery notice (normally consumed by VideoView::frame).
+        let _ = frames.lock().unwrap().notice();
+
+        let to_frame = |packet: &EncodedFrame, mapping_id: u64| {
+            let mut header = crate::test_support::header(mapping_id, 1);
+            header.attachment = 1;
+            header.stream_id = packet.description().stream_id;
+            header.generation = packet.description().generation;
+            header.size = packet.description().size;
+            header.sequence = packet.sequence();
+            header.frame_rate = packet.frame_rate();
+            header.timestamp_100ns = packet.timing().timestamp_100ns;
+            header.duration_100ns = packet.timing().duration_100ns;
+            header.keyframe = packet.is_keyframe();
+            VideoFrame {
+                header,
+                h264: packet.data().to_vec(),
+                alpha: None,
+            }
+        };
+
+        // Pushing a normal IDR wakes DecodeWorker directly; GUI does NOT need
+        // an intermediate wakeup before decode completes.
+        assert!(!routes.push(to_frame(&idr, 1)));
+        completed.recv_timeout(Duration::from_secs(10))?;
+
+        // Push frame 2 while frame 1 is still unconsumed, then take frame 1:
+        // take() must immediately trigger decoding of frame 2 in parallel.
+        assert!(!routes.push(to_frame(&delta, 2)));
+        let first = worker.take()?.expect("first decoded frame")?;
+        assert_eq!(first.header.mapping_id, 1);
+        assert_eq!(first.image.format(), PixelFormat::Nv12);
+
+        completed.recv_timeout(Duration::from_secs(10))?;
+        let second = worker.take()?.expect("pipelined second decoded frame")?;
+        assert_eq!(second.header.mapping_id, 2);
+        assert_eq!(second.image.format(), PixelFormat::Nv12);
         Ok(())
     }
 }

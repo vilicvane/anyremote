@@ -1,5 +1,6 @@
 use crate::{
     Device, Error, ErrorKind,
+    device::PooledTexture,
     error::{NativeResult, output},
 };
 use std::sync::Arc;
@@ -69,6 +70,7 @@ impl PixelFormat {
 pub struct Image {
     pub(crate) device: Arc<Device>,
     pub(crate) texture: ID3D11Texture2D,
+    _lease: Option<Arc<PooledTexture>>,
     format: PixelFormat,
     pub(crate) size: [u32; 2],
     pub(crate) origin: [u32; 2],
@@ -84,6 +86,24 @@ impl Image {
         Self {
             device,
             texture,
+            _lease: None,
+            format,
+            size,
+            origin: [0, 0],
+        }
+    }
+
+    pub(crate) fn owned_pooled(
+        device: Arc<Device>,
+        texture: ID3D11Texture2D,
+        lease: Arc<PooledTexture>,
+        format: PixelFormat,
+        size: [u32; 2],
+    ) -> Self {
+        Self {
+            device,
+            texture,
+            _lease: Some(lease),
             format,
             size,
             origin: [0, 0],
@@ -146,7 +166,7 @@ impl Image {
                 "source texture slice, sample count or visible bounds are invalid",
             ));
         }
-        let owned = device.texture(
+        let (owned, lease) = device.acquire_texture(
             [desc.Width, desc.Height],
             format,
             D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -156,7 +176,7 @@ impl Image {
             unsafe { c.CopySubresourceRegion(&owned, 0, 0, 0, 0, texture, subresource, None) };
         });
         device.check_status()?;
-        Ok(Self::owned(device, owned, format, size))
+        Ok(Self::owned_pooled(device, owned, lease, format, size))
     }
 
     /// Share an in-bounds crop without copying pixels. NV12 crops must align
@@ -189,9 +209,11 @@ impl Image {
 
     /// Copy this crop into a new tightly sized texture with origin `[0, 0]`.
     pub fn copy_owned(&self) -> Result<Self, Error> {
-        let texture =
-            self.device
-                .texture(self.size, self.format, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+        let (texture, lease) = self.device.acquire_texture(
+            self.size,
+            self.format,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        )?;
         self.device.with_context(|c| {
             // SAFETY: crop invariants guarantee aligned, in-bounds same-format copies.
             unsafe {
@@ -208,9 +230,10 @@ impl Image {
             };
         });
         self.device.check_status()?;
-        Ok(Self::owned(
+        Ok(Self::owned_pooled(
             self.device.clone(),
             texture,
+            lease,
             self.format,
             self.size,
         ))

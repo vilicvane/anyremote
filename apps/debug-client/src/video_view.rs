@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use anyremote_session::media::VideoHeader;
 use anyremote_windows_capture::{Capture, Options as CaptureOptions, Target};
-use anyremote_windows_graphics::{Device, Image};
+use anyremote_windows_graphics::{ColorConverter, Device, Image, PixelFormat};
 use anyremote_windows_video::DecoderOptions;
 use serde_json::{Value, json};
 use std::{
@@ -58,7 +58,12 @@ impl VideoView {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         Ok(Self {
-            decoder: DecodeWorker::new(device.clone(), decoder_options, wake)?,
+            decoder: DecodeWorker::new_with_queue(
+                device.clone(),
+                decoder_options,
+                Some(frames.clone()),
+                wake,
+            )?,
             latest: None,
             presenters: Presenters::default(),
             image: None,
@@ -71,6 +76,12 @@ impl VideoView {
             last_present: None,
             update: VideoUpdate::default(),
         })
+    }
+    pub fn decode_trigger(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.decoder.trigger()
+    }
+    pub fn bind_route(&self, attachment: u64, target: anyremote_session::ViewTarget) {
+        self.decoder.set_route(attachment, target);
     }
     pub fn header(&self) -> Option<&VideoHeader> {
         self.header.as_ref()
@@ -127,7 +138,16 @@ impl VideoView {
         self.recovery_requested = Some((revision, Instant::now()));
     }
     pub fn can_submit(&self) -> bool {
-        self.sample.is_none() && self.decoder.available()
+        if self.sample.is_some() {
+            return false;
+        }
+        if self.decoder.has_result() {
+            return true;
+        }
+        !self.decoder.is_routed() && self.decoder.available()
+    }
+    pub fn has_decoded_result(&self) -> bool {
+        self.sample.is_none() && self.decoder.has_result()
     }
     pub fn take_update(&mut self) -> VideoUpdate {
         std::mem::take(&mut self.update)
@@ -143,6 +163,7 @@ impl VideoView {
     }
     pub fn cancel_sample(&mut self, code: &str, reason: impl std::fmt::Display) {
         if let Some(sample) = self.sample.take() {
+            self.decoder.set_paused(false);
             self.record_error(sample.id, code, reason);
         }
     }
@@ -175,6 +196,7 @@ impl VideoView {
         let sample_id = self.sample_id();
         if let Err(error) = self.poll_sample(viewer) {
             self.sample = None;
+            self.decoder.set_paused(false);
             self.record_error(
                 sample_id.unwrap_or(0),
                 "viewer_capture",
@@ -216,6 +238,7 @@ impl VideoView {
         if self.sample.is_some() {
             return Ok(());
         }
+        self.decoder.set_route(attachment.id, attachment.target);
         let (notice, waiting_now, revision_now) = {
             let mut queue = self.frames.lock().expect("frame queue poisoned");
             (
@@ -261,7 +284,7 @@ impl VideoView {
         if let Some(decoded) = presentation.take_ready(&mut self.latest, |frame| &frame.header) {
             self.present(decoded, viewer)?;
         }
-        if self.decoder.available() {
+        if !self.decoder.is_routed() && self.decoder.available() {
             let batch = self
                 .frames
                 .lock()
@@ -306,10 +329,18 @@ impl VideoView {
 
     pub fn sample_decoded(&mut self, id: u64, points: &[[u32; 2]]) -> Result<()> {
         let image = self.image.as_ref().context("no decoded image")?;
-        let pixels = image.readback()?;
-        let samples = sample_pixels(&pixels, image.size(), points)?;
+        let header = self.header.as_ref().context("no decoded header")?;
+        let bgra = if image.format() == PixelFormat::Nv12 {
+            ColorConverter::new(self.device.clone())?
+                .to_bgra(image)?
+                .crop([0, 0], header.size)?
+        } else {
+            image.clone()
+        };
+        let pixels = bgra.readback()?;
+        let samples = sample_pixels(&pixels, bgra.size(), points)?;
         self.record(
-            json!({"event":"sample","id":id,"source":"decoded","header":self.header,"size":image.size(),"points":samples}),
+            json!({"event":"sample","id":id,"source":"decoded","header":self.header,"size":bgra.size(),"points":samples}),
         )
     }
 
@@ -341,6 +372,7 @@ impl VideoView {
             CaptureOptions::default(),
             move || viewer::wake(thread_id),
         )?;
+        self.decoder.set_paused(true);
         self.sample = Some(Sample {
             id,
             points,
@@ -358,6 +390,7 @@ impl VideoView {
         let frame = sample.capture.try_frame()?;
         if let Some(frame) = frame {
             let sample = self.sample.take().expect("sample exists");
+            self.decoder.set_paused(false);
             let pixels = frame.image().readback()?;
             let client = viewer.size()?;
             let origin = viewer.capture_client_origin()?;
@@ -390,6 +423,7 @@ impl VideoView {
         } else if Instant::now() >= sample.deadline {
             let id = sample.id;
             self.sample = None;
+            self.decoder.set_paused(false);
             self.record_error(
                 id,
                 "capture_timeout",

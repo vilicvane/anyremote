@@ -238,8 +238,13 @@ impl Views {
             frames.clone(),
             self.wake.clone(),
         )?;
-        self.routes
-            .bind(attachment.id, attachment.target, frames.clone());
+        video.bind_route(attachment.id, attachment.target);
+        self.routes.bind_with_trigger(
+            attachment.id,
+            attachment.target,
+            frames.clone(),
+            Some(video.decode_trigger()),
+        );
         Ok(ViewSlot {
             video,
             frames,
@@ -859,9 +864,13 @@ impl Client {
                     .expect("frame queue poisoned")
                     .clear();
                 if let Some(a) = selected {
-                    self.views
-                        .routes
-                        .bind(a.id, a.target, self.view.frames.clone());
+                    self.view.video.bind_route(a.id, a.target);
+                    self.views.routes.bind_with_trigger(
+                        a.id,
+                        a.target,
+                        self.view.frames.clone(),
+                        Some(self.view.video.decode_trigger()),
+                    );
                 }
                 self.view.attachment = next;
             }
@@ -1555,8 +1564,9 @@ impl Client {
                 self.core.request_view_keyframe(*id, Instant::now())?;
                 view.video.mark_keyframe_requested(revision);
             }
-            ready |= view.video.can_submit()
-                && view.frames.lock().expect("frame queue poisoned").len() != 0;
+            ready |= view.video.has_decoded_result()
+                || (view.video.can_submit()
+                    && view.frames.lock().expect("frame queue poisoned").len() != 0);
         }
         if defer_foreground_follow {
             self.views.follow.changed = true;

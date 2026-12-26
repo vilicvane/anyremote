@@ -458,3 +458,93 @@ fn one_converter_serializes_constants_for_concurrent_operations() {
         thread.join().unwrap();
     }
 }
+
+#[test]
+fn render_nv12_to_bgra_matches_to_bgra_crop_bit_for_bit_including_odd_origin() {
+    use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+
+    let device = warp();
+    let converter = ColorConverter::new(device.clone()).unwrap();
+    let mut bgra = Vec::with_capacity(20 * 16 * 4);
+    for y in 0..16u32 {
+        for x in 0..20u32 {
+            bgra.extend_from_slice(&[
+                ((x * 13 + y * 5) & 0xff) as u8,
+                ((x * 7 + y * 17) & 0xff) as u8,
+                ((x * 19 + y * 11) & 0xff) as u8,
+                255,
+            ]);
+        }
+    }
+    let src = device
+        .upload(PixelFormat::Bgra8, [20, 16], &bgra, 20 * 4)
+        .unwrap();
+    let nv12 = converter.to_nv12(&src, [20, 16]).unwrap();
+
+    // Reference two-pass path: full `to_bgra` then crop an odd-origin, odd-size rect.
+    let origin = [3, 5];
+    let crop_size = [13, 9];
+    let expected = converter
+        .to_bgra(&nv12)
+        .unwrap()
+        .crop(origin, crop_size)
+        .unwrap()
+        .readback()
+        .unwrap();
+
+    // Direct single-pass path into an external BGRA8 render-target texture.
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: crop_size[0],
+        Height: crop_size[1],
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+        ..Default::default()
+    };
+    let mut target = None;
+    // SAFETY: valid descriptor on live WARP device.
+    unsafe {
+        device
+            .raw()
+            .CreateTexture2D(&desc, None, Some(&mut target))
+            .unwrap();
+    }
+    let target = target.unwrap();
+    converter
+        .render_nv12_to_bgra(&nv12, origin, &target, crop_size)
+        .unwrap();
+
+    let actual = Image::copy_from(device, &target, 0, crop_size)
+        .unwrap()
+        .readback()
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn texture_pool_reuses_dropped_textures_without_aliasing_live_images() {
+    use windows::core::Interface;
+
+    let device = warp();
+    let src = device
+        .upload(PixelFormat::Bgra8, [8, 8], &[42u8; 8 * 8 * 4], 8 * 4)
+        .unwrap();
+    let first = Image::copy_from(device.clone(), src.texture(), 0, [8, 8]).unwrap();
+    let first_raw = first.texture().as_raw();
+
+    // While `first` is alive, another copy must allocate a distinct texture.
+    let second = Image::copy_from(device.clone(), src.texture(), 0, [8, 8]).unwrap();
+    assert_ne!(second.texture().as_raw(), first_raw);
+
+    // Dropping `first` returns its texture to the pool; the next copy reuses it.
+    drop(first);
+    let third = Image::copy_from(device, src.texture(), 0, [8, 8]).unwrap();
+    assert_eq!(third.texture().as_raw(), first_raw);
+    assert_ne!(third.texture().as_raw(), second.texture().as_raw());
+}

@@ -8,6 +8,9 @@
 //!   observation activates so historical notifications never flood the client.
 //! - Ignores AnyRemote's own AUMID (`AnyRemote.*`) to prevent feedback loops.
 
+#[path = "notifications_activator.rs"]
+mod activator;
+
 use crate::app_identity::{sanitize_app_name, taskbar_group_id};
 use anyhow::{Context, Result};
 use anyremote_session::{RequestId, SystemNotification};
@@ -50,6 +53,7 @@ pub(crate) struct ActivatedNotificationMeta {
     pub aumid: Option<String>,
     pub app_name: Option<String>,
     pub app_group_id: Option<String>,
+    launch: Option<activator::ToastLaunchInfo>,
 }
 
 pub(crate) enum NotificationOutcome {
@@ -72,6 +76,7 @@ pub(crate) enum NotificationOutcome {
         request_id: RequestId,
         notification_id: u32,
         meta: Option<ActivatedNotificationMeta>,
+        activated_by_callback: bool,
         error: Option<String>,
     },
     Dismissed {
@@ -273,6 +278,7 @@ struct WorkerState {
     baseline_ids: HashSet<u32>,
     live: HashMap<u32, ActivatedNotificationMeta>,
     icon_cache: HashMap<String, Option<Vec<u8>>>,
+    activator_resolver: activator::ToastActivatorResolver,
     session: Option<ListenerSession>,
     access_checked: bool,
 }
@@ -442,6 +448,7 @@ fn run_worker(
         baseline_ids: HashSet::new(),
         live: HashMap::new(),
         icon_cache: HashMap::new(),
+        activator_resolver: activator::ToastActivatorResolver::default(),
         session: None,
         access_checked: false,
     };
@@ -493,22 +500,49 @@ fn run_worker(
                     connection,
                     request_id,
                     notification_id,
-                } => match state.remove_on_host(notification_id) {
-                    Ok(meta) => outcomes.push(NotificationOutcome::Activated {
-                        connection,
-                        request_id,
-                        notification_id,
-                        meta,
-                        error: None,
-                    }),
-                    Err(error) => outcomes.push(NotificationOutcome::Activated {
-                        connection,
-                        request_id,
-                        notification_id,
-                        meta: None,
-                        error: Some(error),
-                    }),
-                },
+                } => {
+                    // Try invoking the source app's registered Toast
+                    // `CustomActivator` (or protocol URI) BEFORE removing the
+                    // notification from Action Center so browsers/Electron/
+                    // modern Win32 apps receive their original launch args and
+                    // navigate straight to the exact tab or item.
+                    let mut meta_preview = state.live.get(&notification_id).cloned();
+                    if let Some(meta) = meta_preview.as_mut()
+                        && meta.launch.is_none()
+                    {
+                        meta.launch = activator::read_wpn_toast_payload(notification_id);
+                    }
+                    let activated_by_callback = meta_preview
+                        .as_ref()
+                        .and_then(|meta| {
+                            meta.aumid.as_deref().map(|aumid| {
+                                activator::invoke_toast_activation(
+                                    aumid,
+                                    meta.launch.as_ref(),
+                                    &mut state.activator_resolver,
+                                )
+                            })
+                        })
+                        .unwrap_or(false);
+                    match state.remove_on_host(notification_id) {
+                        Ok(removed_meta) => outcomes.push(NotificationOutcome::Activated {
+                            connection,
+                            request_id,
+                            notification_id,
+                            meta: meta_preview.or(removed_meta),
+                            activated_by_callback,
+                            error: None,
+                        }),
+                        Err(error) => outcomes.push(NotificationOutcome::Activated {
+                            connection,
+                            request_id,
+                            notification_id,
+                            meta: meta_preview,
+                            activated_by_callback,
+                            error: (!activated_by_callback).then_some(error),
+                        }),
+                    }
+                }
                 WorkerCommand::Dismiss {
                     connection,
                     request_id,
@@ -617,6 +651,7 @@ fn extract_notification(
         fetched
     });
 
+    let launch = activator::read_wpn_toast_payload(id);
     let wire = SystemNotification {
         notification_id: id,
         app_name: app_name.clone(),
@@ -630,6 +665,7 @@ fn extract_notification(
         aumid,
         app_name,
         app_group_id,
+        launch,
     };
     Some((wire, meta))
 }

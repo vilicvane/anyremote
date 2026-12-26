@@ -35,6 +35,7 @@ winvd = "=0.0.49"
 # winvd's desktop-ID API uses the 0.58 GUID type. HWND operations use the
 # product's normal Windows bindings and the documented IVirtualDesktopManager.
 winvd-core = { package = "windows-core", version = "0.58" }
+windows-core = "0.62.2"
 windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "Foundation",

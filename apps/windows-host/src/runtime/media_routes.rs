@@ -7,6 +7,28 @@ use tokio::sync::mpsc::error::TrySendError;
 
 pub(super) const MAX_VIEWS: usize = anyremote_session::MAX_MAPPED_WINDOWS;
 
+#[derive(PartialEq, Eq)]
+struct MappingSignature {
+    mapping: anyremote_session::media::ViewMapping,
+    size: [u32; 2],
+}
+
+fn mapping_signature(
+    mapping: &anyremote_session::media::ViewMapping,
+    size: [u32; 2],
+) -> MappingSignature {
+    let mut normalized = mapping.clone();
+    if let anyremote_session::media::ViewMapping::Window { surfaces, .. } = &mut normalized {
+        for surface in surfaces {
+            surface.capture_timestamp_100ns = 0;
+        }
+    }
+    MappingSignature {
+        mapping: normalized,
+        size,
+    }
+}
+
 struct Pending {
     connection: u64,
     mapping: ServerEvent,
@@ -17,6 +39,7 @@ struct Slot {
     attachment: Option<u64>,
     failed: bool,
     pending: Option<Pending>,
+    last_control_mapping: Option<MappingSignature>,
 }
 
 pub(super) struct Routes {
@@ -38,6 +61,7 @@ impl Routes {
             attachment: None,
             failed: false,
             pending: None,
+            last_control_mapping: None,
         });
     }
     pub(super) fn new(
@@ -53,6 +77,7 @@ impl Routes {
                 attachment: None,
                 failed: false,
                 pending: None,
+                last_control_mapping: None,
             }],
             cursor: 0,
             software,
@@ -100,6 +125,7 @@ impl Routes {
             attachment: None,
             failed: false,
             pending: None,
+            last_control_mapping: None,
         });
         Ok(worker)
     }
@@ -127,6 +153,7 @@ impl Routes {
         );
         slot.attachment = Some(attachment);
         slot.pending = None;
+        slot.last_control_mapping = None;
         Ok(())
     }
 
@@ -138,6 +165,7 @@ impl Routes {
         {
             slot.attachment = None;
             slot.pending = None;
+            slot.last_control_mapping = None;
         }
     }
 
@@ -188,6 +216,7 @@ impl Routes {
         // This is only route-held credit; a frame already sent to the network
         // still owns its ordinary MediaSent acknowledgement.
         let discarded = slot.pending.take().is_some();
+        slot.last_control_mapping = None;
         let refreshed = update();
         let credited = if discarded {
             slot.worker.borrow_mut().sent(attachment, false)
@@ -294,22 +323,53 @@ impl Routes {
             match client.media.try_reserve() {
                 Ok(permit) => {
                     let pending = slot.pending.take().expect("pending frame checked");
-                    // The mapping goes first on the reliable control channel;
-                    // the frame owns a distinct bounded video-channel permit.
-                    if client
-                        .events
-                        .try_send(Outbound::Control(pending.mapping))
-                        .is_ok()
-                    {
+                    // Emit `ServerEvent::Mapping` on the reliable control
+                    // stream only when a frame is a keyframe, follows a scene
+                    // barrier, carries a drag/resize mark, or changes window/
+                    // surface geometry or size. Steady-state delta frames
+                    // already carry their exact `mapping_id` and `ViewMapping`
+                    // inside `VideoFrame.header`, avoiding ~96 redundant JSON
+                    // control messages and GUI wakes per second.
+                    let control_update = match &pending.mapping {
+                        ServerEvent::Mapping {
+                            root_drag,
+                            root_resize,
+                            mapping,
+                            size,
+                            ..
+                        } => {
+                            let sig = mapping_signature(mapping, *size);
+                            let emit = pending.frame.header.keyframe
+                                || root_drag.is_some()
+                                || root_resize.is_some()
+                                || slot.last_control_mapping.as_ref() != Some(&sig);
+                            emit.then_some(sig)
+                        }
+                        _ => None,
+                    };
+                    if let Some(sig) = control_update {
+                        if client
+                            .events
+                            .try_send(Outbound::Control(pending.mapping))
+                            .is_ok()
+                        {
+                            slot.last_control_mapping = Some(sig);
+                            permit.send(VideoDelivery {
+                                frame: pending.frame,
+                                high_priority,
+                            });
+                            true
+                        } else {
+                            let _ = client.cancellation.cancel();
+                            failed.push(connection);
+                            false
+                        }
+                    } else {
                         permit.send(VideoDelivery {
                             frame: pending.frame,
                             high_priority,
                         });
                         true
-                    } else {
-                        let _ = client.cancellation.cancel();
-                        failed.push(connection);
-                        false
                     }
                 }
                 Err(TrySendError::Full(_)) => false,

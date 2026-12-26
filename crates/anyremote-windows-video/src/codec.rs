@@ -156,54 +156,76 @@ impl SharedDxgiManager {
         Ok(shared)
     }
 
+    /// Open a persistent DXGI device handle owned by one codec thread so
+    /// per-frame `LockDevice`/`UnlockDevice` avoids repeated `OpenDeviceHandle`
+    /// and `CloseDeviceHandle` COM/kernel round-trips.
+    fn open_handle(self: &Arc<Self>) -> Result<DxgiDeviceHandle> {
+        // SAFETY: `self.manager` is live and associated with `_device`.
+        let handle = unsafe { self.manager.OpenDeviceHandle() }
+            .context("open DXGI device manager handle")?;
+        Ok(DxgiDeviceHandle {
+            manager: Arc::clone(self),
+            handle,
+        })
+    }
+}
+
+/// Thread-owned persistent handle into [`SharedDxgiManager`].
+struct DxgiDeviceHandle {
+    manager: Arc<SharedDxgiManager>,
+    handle: HANDLE,
+}
+
+impl DxgiDeviceHandle {
     /// Serialize D3D11 context work on DXVA/MFT-managed surfaces with Media
     /// Foundation's own `IMFDXGIDeviceManager::LockDevice` critical section.
     /// Always acquires `LockDevice` BEFORE any `ID3D10Multithread` context lock
     /// to match Media Foundation's internal lock order and prevent deadlock.
     fn with_device_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        // SAFETY: `self.manager` is live and associated with `_device`.
-        let handle = unsafe { self.manager.OpenDeviceHandle() }
-            .context("open DXGI device manager handle")?;
-        struct HandleGuard<'a> {
+        struct LockGuard<'a> {
             manager: &'a IMFDXGIDeviceManager,
             handle: HANDLE,
-            locked: bool,
         }
-        impl Drop for HandleGuard<'_> {
+        impl Drop for LockGuard<'_> {
             fn drop(&mut self) {
-                // SAFETY: balances LockDevice and OpenDeviceHandle on the live manager.
+                // SAFETY: balances a successful `LockDevice` on the live manager and handle.
                 unsafe {
-                    if self.locked {
-                        let _ = self.manager.UnlockDevice(self.handle, false);
-                    }
-                    let _ = self.manager.CloseDeviceHandle(self.handle);
+                    let _ = self.manager.UnlockDevice(self.handle, false);
                 }
             }
         }
-        let mut guard = HandleGuard {
-            manager: &self.manager,
-            handle,
-            locked: false,
-        };
         let mut raw = std::ptr::null_mut();
         // SAFETY: blocking LockDevice returns an owned ID3D11Device reference in `raw`.
         unsafe {
             self.manager
-                .LockDevice(handle, &ID3D11Device::IID, &mut raw, true)
+                .manager
+                .LockDevice(self.handle, &ID3D11Device::IID, &mut raw, true)
                 .context("lock DXGI device manager")?;
         }
-        guard.locked = true;
+        let _lock = LockGuard {
+            manager: &self.manager.manager,
+            handle: self.handle,
+        };
         let _locked_device = if !raw.is_null() {
             // SAFETY: `LockDevice` transferred one refcount in `raw`; drop it before UnlockDevice.
-            let device = unsafe { ID3D11Device::from_raw(raw) };
-            Some(device)
+            Some(unsafe { ID3D11Device::from_raw(raw) })
         } else {
             None
         };
         let outcome = f();
         drop(_locked_device);
-        drop(guard);
+        drop(_lock);
         outcome
+    }
+}
+
+impl Drop for DxgiDeviceHandle {
+    fn drop(&mut self) {
+        // SAFETY: closes the handle opened by `SharedDxgiManager::open_handle`
+        // while `self.manager` is still alive.
+        unsafe {
+            let _ = self.manager.manager.CloseDeviceHandle(self.handle);
+        }
     }
 }
 
@@ -226,6 +248,7 @@ struct Core {
     transform: IMFTransform,
     activation: Option<IMFActivate>,
     events: Option<Events>,
+    device_handle: Option<DxgiDeviceHandle>,
     manager: Option<Arc<SharedDxgiManager>>,
     device: Option<Arc<Device>>,
     input: u32,
@@ -238,6 +261,7 @@ impl Core {
             transform,
             activation,
             events: None,
+            device_handle: None,
             manager: None,
             device: None,
             input: 0,
@@ -266,6 +290,7 @@ impl Core {
                 );
             }
             let shared = SharedDxgiManager::acquire(device.clone())?;
+            let device_handle = shared.open_handle()?;
             // SAFETY: `shared.manager` outlives this transform via `self.manager`.
             unsafe {
                 self.transform
@@ -275,6 +300,7 @@ impl Core {
                     )
                     .context("set transform D3D manager")?;
             }
+            self.device_handle = Some(device_handle);
             self.manager = Some(shared);
             self.device = Some(device);
         }
@@ -899,8 +925,8 @@ impl Decoder {
             device.flush();
             Ok(image)
         };
-        let image = if let Some(manager) = &self.core.manager {
-            manager.with_device_lock(copy_and_flush)?
+        let image = if let Some(handle) = &self.core.device_handle {
+            handle.with_device_lock(copy_and_flush)?
         } else {
             copy_and_flush()?
         };

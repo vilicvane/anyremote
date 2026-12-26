@@ -1,7 +1,7 @@
 use crate::{viewer::Viewer, viewport::Crop};
 use anyhow::{Result, ensure};
 use anyremote_session::media::VideoHeader;
-use anyremote_windows_graphics::{Device, Image, PixelFormat};
+use anyremote_windows_graphics::{ColorConverter, Device, Image, PixelFormat};
 use std::sync::Arc;
 use windows::{
     Win32::{
@@ -22,6 +22,7 @@ use windows::{
 pub(crate) struct Presenters {
     root: Option<Presenter>,
     popup: Option<Presenter>,
+    converter: Option<ColorConverter>,
 }
 
 impl Presenters {
@@ -30,7 +31,14 @@ impl Presenters {
         viewer.sync_remote_driven_frame(header, root);
         let popup = viewer.popup_window(header, root)?;
         if let Some((hwnd, layout)) = &popup {
-            Presenter::draw(&mut self.popup, *hwnd, image, layout.crop, false)?;
+            Presenter::draw(
+                &mut self.popup,
+                &mut self.converter,
+                *hwnd,
+                image,
+                layout.crop,
+                false,
+            )?;
         }
         let alpha_composed = viewer.is_transient_popup();
         let root_hwnd = if alpha_composed {
@@ -38,7 +46,14 @@ impl Presenters {
         } else {
             viewer.surface_hwnd()
         };
-        Presenter::draw(&mut self.root, root_hwnd, image, root, alpha_composed)?;
+        Presenter::draw(
+            &mut self.root,
+            &mut self.converter,
+            root_hwnd,
+            image,
+            root,
+            alpha_composed,
+        )?;
         viewer.set_picture(header, root, popup.map(|(_, layout)| layout))
     }
 }
@@ -49,7 +64,7 @@ struct CompositionTarget {
     _visual: IDCompositionVisual,
 }
 
-/// A view of one decoded BGRA image on its original device.
+/// A view of one decoded NV12 or BGRA8 image on its original device.
 struct Presenter {
     device: Arc<Device>,
     swap: IDXGISwapChain1,
@@ -62,6 +77,7 @@ struct Presenter {
 impl Presenter {
     fn draw(
         slot: &mut Option<Self>,
+        converter: &mut Option<ColorConverter>,
         hwnd: HWND,
         image: &Image,
         crop: Crop,
@@ -75,7 +91,7 @@ impl Presenter {
                 Self::new_hwnd(image.device().clone(), hwnd, crop.size)?
             }),
         };
-        output.present(image, crop)
+        output.present(image, crop, converter)
     }
 
     fn new_hwnd(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
@@ -96,10 +112,14 @@ impl Presenter {
                     .is_ok()
                         && tearing != 0
                 });
-            let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-            if allow_tearing {
-                flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-            }
+            // Triple-buffered FLIP_DISCARD without the unused
+            // FRAME_LATENCY_WAITABLE_OBJECT flag prevents DWM buffer-recycle
+            // stalls when presenting rapid 60 fps updates on mobile/iGPU devices.
+            let flags = if allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             let make_swap = |swap_flags: DXGI_SWAP_CHAIN_FLAG| {
                 factory.CreateSwapChainForHwnd(
                     device.raw(),
@@ -113,7 +133,7 @@ impl Presenter {
                             Quality: 0,
                         },
                         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                        BufferCount: 2,
+                        BufferCount: 3,
                         Scaling: DXGI_SCALING_STRETCH,
                         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -132,11 +152,6 @@ impl Presenter {
                     false,
                 ),
             };
-            if used_flags.contains(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
-                && let Ok(swap2) = swap.cast::<IDXGISwapChain2>()
-            {
-                let _ = swap2.SetMaximumFrameLatency(1);
-            }
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             (swap, used_flags, used_tearing)
         };
@@ -203,9 +218,15 @@ impl Presenter {
         })
     }
 
-    fn present(&mut self, image: &Image, crop: Crop) -> Result<()> {
+    fn present(
+        &mut self,
+        image: &Image,
+        crop: Crop,
+        converter: &mut Option<ColorConverter>,
+    ) -> Result<()> {
         ensure!(
-            image.format() == PixelFormat::Bgra8 && image.device().raw() == self.device.raw(),
+            matches!(image.format(), PixelFormat::Bgra8 | PixelFormat::Nv12)
+                && image.device().raw() == self.device.raw(),
             "presenter device/format mismatch"
         );
         // SAFETY: no buffer reference escapes this method; resize occurs before GetBuffer.
@@ -222,30 +243,42 @@ impl Presenter {
                 self.size = crop.size;
             }
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let origin = [
-                image.origin()[0] + crop.origin[0],
-                image.origin()[1] + crop.origin[1],
-            ];
-            let region = D3D11_BOX {
-                left: origin[0],
-                top: origin[1],
-                right: origin[0] + self.size[0],
-                bottom: origin[1] + self.size[1],
-                back: 1,
-                ..Default::default()
-            };
-            self.device.with_context(|context| {
-                context.CopySubresourceRegion(
-                    &buffer,
-                    0,
-                    0,
-                    0,
-                    0,
-                    image.texture(),
-                    image.subresource(),
-                    Some(&region),
-                )
-            });
+            match image.format() {
+                PixelFormat::Nv12 => {
+                    let conv = match converter {
+                        Some(existing) => existing,
+                        None => converter.insert(ColorConverter::new(self.device.clone())?),
+                    };
+                    conv.render_nv12_to_bgra(image, crop.origin, &buffer, self.size)?;
+                }
+                PixelFormat::Bgra8 => {
+                    let origin = [
+                        image.origin()[0] + crop.origin[0],
+                        image.origin()[1] + crop.origin[1],
+                    ];
+                    let region = D3D11_BOX {
+                        left: origin[0],
+                        top: origin[1],
+                        right: origin[0] + self.size[0],
+                        bottom: origin[1] + self.size[1],
+                        back: 1,
+                        ..Default::default()
+                    };
+                    self.device.with_context(|context| {
+                        context.CopySubresourceRegion(
+                            &buffer,
+                            0,
+                            0,
+                            0,
+                            0,
+                            image.texture(),
+                            image.subresource(),
+                            Some(&region),
+                        )
+                    });
+                }
+                PixelFormat::R8 => unreachable!("validated format above"),
+            }
             let present_flags = if self.allow_tearing && self.composition.is_none() {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
@@ -293,8 +326,10 @@ mod tests {
             .upload(PixelFormat::Bgra8, [64, 48], &pixels, 64 * 4)
             .unwrap();
         let mut slot = None;
+        let mut converter = None;
         Presenter::draw(
             &mut slot,
+            &mut converter,
             viewer.hwnd(),
             &img1,
             Crop {
@@ -316,6 +351,7 @@ mod tests {
             .unwrap();
         Presenter::draw(
             &mut slot,
+            &mut converter,
             viewer.hwnd(),
             &img2,
             Crop {
@@ -326,5 +362,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(slot.as_ref().unwrap().size, [80, 60]);
+    }
+
+    #[test]
+    fn hwnd_presenter_renders_nv12_directly_to_swapchain_with_odd_crop() {
+        let (viewer, _) = Viewer::for_mapping(None, Some(100)).unwrap();
+        let device = Device::new(DevicePolicy::Hardware)
+            .or_else(|_| Device::new(DevicePolicy::Warp))
+            .unwrap();
+        let mut nv12_bytes = vec![128u8; 64 * 48 * 3 / 2];
+        nv12_bytes[..64 * 48].fill(200);
+        let nv12 = device
+            .upload(PixelFormat::Nv12, [64, 48], &nv12_bytes, 64)
+            .unwrap();
+        let mut slot = None;
+        let mut converter = None;
+        Presenter::draw(
+            &mut slot,
+            &mut converter,
+            viewer.surface_hwnd(),
+            &nv12,
+            Crop {
+                origin: [3, 5],
+                size: [57, 39],
+            },
+            false,
+        )
+        .unwrap();
+        assert!(converter.is_some());
+        assert_eq!(slot.as_ref().unwrap().size, [57, 39]);
     }
 }

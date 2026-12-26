@@ -24,19 +24,39 @@ pub(crate) struct FrameRoutes(
 struct Route {
     target: anyremote_session::ViewTarget,
     frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
+    decoder_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 impl FrameRoutes {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn bind(
         &self,
         id: u64,
         target: anyremote_session::ViewTarget,
         frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
     ) {
+        self.bind_with_trigger(id, target, frames, None);
+    }
+
+    /// Bind an attachment's frame queue with an optional direct decoder wakeup.
+    /// When `decoder_wake` is supplied, incoming video frames wake the
+    /// `DecodeWorker` directly from the network thread without an extra GUI
+    /// message-loop hop; the GUI is only woken immediately on drop/IDR notices.
+    pub fn bind_with_trigger(
+        &self,
+        id: u64,
+        target: anyremote_session::ViewTarget,
+        frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
+        decoder_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
         frames.lock().expect("frame queue poisoned").recover();
-        self.0
-            .lock()
-            .expect("frame routes poisoned")
-            .insert(id, Route { target, frames });
+        self.0.lock().expect("frame routes poisoned").insert(
+            id,
+            Route {
+                target,
+                frames,
+                decoder_wake,
+            },
+        );
     }
 
     pub fn retain(&self, mut live: impl FnMut(u64) -> bool) {
@@ -46,16 +66,29 @@ impl FrameRoutes {
             .retain(|id, _| live(*id));
     }
 
+    /// Push a received video frame into its matching route queue.
+    ///
+    /// Returns `true` when the GUI thread itself should be woken immediately
+    /// (either because no direct decoder trigger is bound, or because the queue
+    /// recorded a drop/keyframe-recovery notice that requires a control request).
     pub fn push(&self, frame: VideoFrame) -> bool {
-        let frames = self
+        let route = self
             .0
             .lock()
             .expect("frame routes poisoned")
             .get(&frame.header.attachment)
             .filter(|route| frame.header.mapping.matches_target(route.target))
-            .map(|route| route.frames.clone());
-        if let Some(frames) = frames {
-            frames.lock().expect("frame queue poisoned").push(frame);
+            .map(|route| (route.frames.clone(), route.decoder_wake.clone()));
+        if let Some((frames, decoder_wake)) = route {
+            let needs_gui = {
+                let mut queue = frames.lock().expect("frame queue poisoned");
+                queue.push(frame);
+                queue.has_pending_notice()
+            };
+            if let Some(wake_decoder) = decoder_wake {
+                wake_decoder();
+                return needs_gui;
+            }
             return true;
         }
         false
@@ -240,6 +273,10 @@ impl FrameQueue {
                 self.recover();
             }
         }
+    }
+
+    pub fn has_pending_notice(&self) -> bool {
+        self.notice || self.waiting_keyframe
     }
 
     #[cfg(test)]

@@ -1827,6 +1827,7 @@ impl Runtime {
                     request_id,
                     notification_id,
                     meta,
+                    activated_by_callback,
                     error,
                 } => {
                     if let Some(err) = error {
@@ -1840,9 +1841,14 @@ impl Runtime {
                         );
                         continue;
                     }
-                    let activated_window = meta
-                        .as_ref()
-                        .and_then(|m| self.activate_notification_source(m));
+                    let activated_window = if activated_by_callback {
+                        self.observed = 0;
+                        meta.as_ref()
+                            .and_then(|m| self.foreground_window_matching_notification(m))
+                    } else {
+                        meta.as_ref()
+                            .and_then(|m| self.activate_notification_source(m))
+                    };
                     self.control_event(
                         connection,
                         ServerEvent::NotificationActivated {
@@ -1879,6 +1885,56 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// When the target app's own Toast `CustomActivator` (e.g. Chrome's
+    /// `notification_helper.exe`) already handled the activation, check whether
+    /// the current host foreground window already belongs to that app (e.g. the
+    /// browser was already foreground and switched tabs in-place, or raised its
+    /// target window synchronously). Returning `None` otherwise lets the client's
+    /// activation-intent window pick whichever window the app raises next.
+    fn foreground_window_matching_notification(
+        &self,
+        meta: &crate::notifications::ActivatedNotificationMeta,
+    ) -> Option<u64> {
+        // SAFETY: read-only Win32 foreground HWND query.
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if fg.0.is_null() {
+            return None;
+        }
+        let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
+        self.catalog
+            .members
+            .values()
+            .find(|m| {
+                m.target.hwnd() == fg
+                    && m.role == anyremote_session::WindowRole::Independent
+                    && !m.transient_popup
+                    && (m.snapshot.visible || m.snapshot.minimized)
+                    && m.snapshot.enabled
+                    && {
+                        let group_match = meta.app_group_id.is_some()
+                            && m.app_group_id.as_deref() == meta.app_group_id.as_deref();
+                        let name_match = meta
+                            .app_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|name| {
+                                m.app_name
+                                    .as_deref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                            });
+                        let exe_match = aumid_exe.is_some_and(|exe| {
+                            m.app_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(exe))
+                                || process_exe_filename(m.snapshot.pid)
+                                    .is_some_and(|file| file.eq_ignore_ascii_case(exe))
+                        });
+                        group_match || name_match || exe_match
+                    }
+            })
+            .map(|m| m.target.id().value())
     }
 
     /// Three-tier activation when the user clicks a mirrored remote Toast:

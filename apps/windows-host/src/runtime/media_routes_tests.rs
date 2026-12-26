@@ -356,3 +356,123 @@ fn verify_barrier(drag: bool) {
         other.borrow_mut().shutdown().unwrap();
     });
 }
+
+#[test]
+fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
+    let first = Rc::new(RefCell::new(MediaProcess::idle_test_worker()));
+    let mut routes = Routes::new(first.clone(), true, false, 0);
+    routes.bind(1, &first).unwrap();
+
+    let (events, mut event_rx) = mpsc::channel(16);
+    let (media, mut media_rx) = mpsc::channel(8);
+    let clients = HashMap::from([(
+        1,
+        Client {
+            peer: String::new(),
+            events: events.into(),
+            media,
+            audio: mpsc::channel(4).0,
+            microphone: tokio::sync::watch::channel(None).0,
+            cancellation: Cancellation::new().unwrap(),
+            telemetry: None,
+        },
+    )]);
+
+    let make_window_frame = |mapping_id: u64,
+                             seq: u64,
+                             keyframe: bool,
+                             ts: i64,
+                             win_right: i32,
+                             root_drag: Option<RequestId>| {
+        let geometry = anyremote_session::Geometry {
+            position_revision: 1,
+            layout_revision: 1,
+            input_revision: 1,
+            window: [0, 0, win_right, 100],
+            client: [0, 0, win_right, 100],
+            capture_origin: [0, 0],
+        };
+        let mapping = ViewMapping::Window {
+            window_id: 7,
+            geometry: geometry.clone(),
+            surfaces: vec![anyremote_session::media::SurfaceMapping {
+                window_id: 7,
+                geometry,
+                enabled: true,
+                foreground: true,
+                capture_timestamp_100ns: ts,
+            }],
+        };
+        (
+            ServerEvent::Mapping {
+                root_drag,
+                root_resize: None,
+                attachment: 1,
+                mapping_id,
+                mapping: mapping.clone(),
+                size: [win_right as u32, 100],
+            },
+            VideoFrame {
+                header: VideoHeader {
+                    attachment: 1,
+                    mapping_id,
+                    mapping,
+                    stream_id: 1,
+                    generation: 1,
+                    sequence: seq,
+                    size: [win_right as u32, 100],
+                    frame_rate: [60, 1],
+                    timestamp_100ns: ts,
+                    capture_timestamp_100ns: ts,
+                    duration_100ns: 166_667,
+                    keyframe,
+                },
+                h264: vec![seq as u8],
+                alpha: None,
+            },
+        )
+    };
+
+    // 1. Initial keyframe always emits ServerEvent::Mapping.
+    let (m1, f1) = make_window_frame(1, 1, true, 100, 200, None);
+    routes.queue(1, m1, f1).unwrap();
+    assert!(routes.flush(&clients, Some(1)).is_empty());
+    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 1);
+    assert!(matches!(
+        event_rx.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Mapping { mapping_id: 1, .. })
+    ));
+
+    // 2. Steady-state delta with only timestamp & mapping_id advancing skips control JSON.
+    let (m2, f2) = make_window_frame(2, 2, false, 200, 200, None);
+    routes.queue(1, m2, f2).unwrap();
+    assert!(routes.flush(&clients, Some(1)).is_empty());
+    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 2);
+    assert!(event_rx.try_recv().is_err());
+
+    // 3. Delta carrying a root_drag mark ALWAYS emits control Mapping.
+    let (m3, f3) = make_window_frame(3, 3, false, 300, 200, RequestId::new(42));
+    routes.queue(1, m3, f3).unwrap();
+    assert!(routes.flush(&clients, Some(1)).is_empty());
+    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 3);
+    assert!(matches!(
+        event_rx.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Mapping {
+            mapping_id: 3,
+            root_drag: Some(_),
+            ..
+        })
+    ));
+
+    // 4. Delta with changed window geometry ALWAYS emits control Mapping.
+    let (m4, f4) = make_window_frame(4, 4, false, 400, 240, None);
+    routes.queue(1, m4, f4).unwrap();
+    assert!(routes.flush(&clients, Some(1)).is_empty());
+    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 4);
+    assert!(matches!(
+        event_rx.try_recv().unwrap(),
+        Outbound::Control(ServerEvent::Mapping { mapping_id: 4, .. })
+    ));
+
+    routes.shutdown();
+}

@@ -2958,17 +2958,18 @@ impl ViewerPump {
         .into_iter()
         .flatten()
         .min();
-        if (client.view.video.can_submit()
-            && client.core.remote_allowed()
+        if (client.core.remote_allowed()
             && client.core.attachment.is_some()
             && !client.core.switching.busy()
-            && client
-                .view
-                .frames
-                .lock()
-                .expect("frame queue poisoned")
-                .len()
-                > 0)
+            && (client.view.video.has_decoded_result()
+                || (client.view.video.can_submit()
+                    && client
+                        .view
+                        .frames
+                        .lock()
+                        .expect("frame queue poisoned")
+                        .len()
+                        > 0)))
             || parked_ready
             || viewer::has_pending_events()
             || !self.events.is_empty()

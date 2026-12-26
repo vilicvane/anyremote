@@ -380,7 +380,24 @@ impl Decoder {
         self.state.needs_keyframe = true;
     }
     /// Decode one complete packet, preserving timing, dimensions and alpha.
+    /// Returns a premultiplied or opaque BGRA8 GPU image.
     pub fn decode(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
+        self.decode_with_mode(packet, wait, false)
+    }
+    /// Decode one complete packet in native GPU format: opaque frames stay in
+    /// `PixelFormat::Nv12` (coded extent) so callers can fuse BT.709 color
+    /// conversion directly into their swapchain backbuffer in a single GPU
+    /// pass, while frames carrying an alpha plane still return premultiplied
+    /// `PixelFormat::Bgra8` cropped to `packet.description().size`.
+    pub fn decode_native(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
+        self.decode_with_mode(packet, wait, true)
+    }
+    fn decode_with_mode(
+        &mut self,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+        preserve_nv12: bool,
+    ) -> Result<DecodedFrame> {
         validate_limits(
             packet.description(),
             packet.frame_rate(),
@@ -420,7 +437,7 @@ impl Decoder {
                 }
             }
         }
-        match self.decode_inner(packet, wait) {
+        match self.decode_inner(packet, wait, preserve_nv12) {
             Ok(frame) => {
                 self.state.accept(packet);
                 Ok(frame)
@@ -496,7 +513,12 @@ impl Decoder {
             }
         }
     }
-    fn decode_inner(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
+    fn decode_inner(
+        &mut self,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+        preserve_nv12: bool,
+    ) -> Result<DecodedFrame> {
         let codec = self
             .codec
             .as_mut()
@@ -525,13 +547,17 @@ impl Decoder {
                     .upload(PixelFormat::Nv12, size, &bytes, size[0])?
             }
         };
-        let color = self
-            .converter
-            .to_bgra(&nv12)?
-            .crop([0, 0], packet.description().size)?;
         let image = match packet.alpha() {
-            AlphaPlane::Opaque => color,
+            AlphaPlane::Opaque if preserve_nv12 => nv12,
+            AlphaPlane::Opaque => self
+                .converter
+                .to_bgra(&nv12)?
+                .crop([0, 0], packet.description().size)?,
             AlphaPlane::Full(bytes) => {
+                let color = self
+                    .converter
+                    .to_bgra(&nv12)?
+                    .crop([0, 0], packet.description().size)?;
                 let size = packet.description().size;
                 let alpha = self.device.upload(PixelFormat::R8, size, bytes, size[0])?;
                 self.converter.restore_alpha(&color, &alpha)?

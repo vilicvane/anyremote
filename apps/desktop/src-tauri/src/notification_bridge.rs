@@ -19,7 +19,11 @@ use std::{
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
 };
 use tauri::{AppHandle, Manager};
 use windows::{
@@ -28,24 +32,135 @@ use windows::{
     UI::Notifications::{
         ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager,
     },
-    Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegSetValueExW,
+    Win32::{
+        Foundation::{CLASS_E_NOAGGREGATION, E_NOINTERFACE},
+        System::{
+            Com::{
+                CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
+                CoRevokeClassObject, CoUninitialize, IClassFactory, IClassFactory_Impl,
+                REGCLS_MULTIPLEUSE,
+            },
+            Registry::{
+                HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+                RegCreateKeyExW, RegSetValueExW,
+            },
+        },
+        UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
     },
-    core::{HSTRING, IInspectable, PCWSTR},
+    core::{
+        BOOL, GUID, HRESULT, HSTRING, IInspectable, IUnknown, IUnknown_Vtbl, Interface, PCWSTR,
+        Ref, implement,
+    },
 };
 
 const TOAST_AUMID: &str = "AnyRemote.Desktop";
 const TOAST_DISPLAY_NAME: &str = "AnyRemote";
+const TOAST_ACTIVATOR_CLSID_STR: &str = "{9E4B7C2D-5A31-4F8E-8B62-1D4C7A9E3F10}";
+const TOAST_ACTIVATOR_CLSID: GUID = GUID::from_u128(0x9E4B7C2D_5A31_4F8E_8B62_1D4C7A9E3F10);
 const MAX_ACTIVE_TOASTS: usize = 64;
+
+#[repr(C)]
+struct NotificationUserInputData {
+    key: PCWSTR,
+    value: PCWSTR,
+}
+
+#[windows_core::interface("53E31837-6600-4A81-9395-75CFFE746F94")]
+unsafe trait INotificationActivationCallback: IUnknown {
+    fn activate(
+        &self,
+        app_user_model_id: PCWSTR,
+        invoked_args: PCWSTR,
+        data: *const NotificationUserInputData,
+        count: u32,
+    ) -> HRESULT;
+}
+
+#[implement(INotificationActivationCallback)]
+struct DesktopToastActivator;
+
+impl INotificationActivationCallback_Impl for DesktopToastActivator_Impl {
+    unsafe fn activate(
+        &self,
+        _app_user_model_id: PCWSTR,
+        invoked_args: PCWSTR,
+        _data: *const NotificationUserInputData,
+        _count: u32,
+    ) -> HRESULT {
+        if !invoked_args.is_null()
+            // SAFETY: COM supplies a NUL-terminated UTF-16 `invoked_args` string for the callback duration.
+            && let Ok(token) = unsafe { invoked_args.to_string() }
+            && !token.is_empty()
+        {
+            dispatch_activation(&token);
+        }
+        HRESULT(0)
+    }
+}
+
+#[implement(IClassFactory)]
+struct DesktopToastClassFactory;
+
+impl IClassFactory_Impl for DesktopToastClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        outer: Ref<'_, IUnknown>,
+        riid: *const GUID,
+        object: *mut *mut std::ffi::c_void,
+    ) -> windows::core::Result<()> {
+        if object.is_null() || riid.is_null() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_POINTER));
+        }
+        // SAFETY: caller supplied a valid out-pointer to receive the COM interface.
+        unsafe {
+            *object = std::ptr::null_mut();
+        }
+        if !outer.is_null() {
+            return Err(windows::core::Error::from(CLASS_E_NOAGGREGATION));
+        }
+        let instance: INotificationActivationCallback = DesktopToastActivator.into();
+        // SAFETY: queries the requested IID on our newly constructed COM object.
+        unsafe {
+            let hr = (Interface::vtable(&instance).base__.QueryInterface)(
+                Interface::as_raw(&instance),
+                riid,
+                object,
+            );
+            if hr.is_ok() {
+                Ok(())
+            } else {
+                Err(windows::core::Error::from(E_NOINTERFACE))
+            }
+        }
+    }
+
+    fn LockServer(&self, _lock: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct ToastActivationMeta {
+    group: String,
+    notification_id: u32,
+    app_group_id: Option<String>,
+    app_name: Option<String>,
+}
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static ICON_DIR: OnceLock<PathBuf> = OnceLock::new();
 static REGISTERED: OnceLock<()> = OnceLock::new();
+static COM_SERVER_STARTED: OnceLock<()> = OnceLock::new();
+static COM_SERVER_STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_TOASTS: OnceLock<Mutex<HashMap<(String, u32), ToastNotification>>> = OnceLock::new();
+static ACTIVE_META: OnceLock<Mutex<HashMap<String, ToastActivationMeta>>> = OnceLock::new();
 
 fn active_toasts() -> &'static Mutex<HashMap<(String, u32), ToastNotification>> {
     ACTIVE_TOASTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn active_meta() -> &'static Mutex<HashMap<String, ToastActivationMeta>> {
+    ACTIVE_META.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn init(app: &AppHandle) {
@@ -56,6 +171,95 @@ pub(crate) fn init(app: &AppHandle) {
         let _ = ICON_DIR.set(dir);
     }
     ensure_aumid_registered();
+    ensure_com_activator_registered();
+}
+
+fn ensure_com_activator_registered() {
+    COM_SERVER_STARTED.get_or_init(|| {
+        COM_SERVER_STOP.store(false, Ordering::Release);
+        let _ = thread::Builder::new()
+            .name("anyremote-toast-com".into())
+            .spawn(|| {
+                // SAFETY: dedicated MTA thread owning the in-process COM class
+                // object registration for Windows 11 Toast activation callbacks.
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
+                }
+                let factory: IClassFactory = DesktopToastClassFactory.into();
+                // SAFETY: registers our live `IClassFactory` for `TOAST_ACTIVATOR_CLSID`.
+                let cookie = unsafe {
+                    CoRegisterClassObject(
+                        &TOAST_ACTIVATOR_CLSID,
+                        &factory,
+                        CLSCTX_LOCAL_SERVER,
+                        REGCLS_MULTIPLEUSE,
+                    )
+                };
+                match cookie {
+                    Ok(cookie) => {
+                        while !COM_SERVER_STOP.load(Ordering::Acquire) {
+                            thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                        // SAFETY: revokes the COM class registration before CoUninitialize.
+                        unsafe {
+                            let _ = CoRevokeClassObject(cookie);
+                        }
+                    }
+                    Err(err) => {
+                        diagnostic!("Toast COM CustomActivator registration failed: {err}");
+                    }
+                }
+                drop(factory);
+                // SAFETY: balances CoInitializeEx on this dedicated MTA thread.
+                unsafe {
+                    CoUninitialize();
+                }
+            });
+    });
+}
+
+fn dispatch_activation(token: &str) {
+    // Deduplicate WinRT `ToastNotification::Activated` and COM
+    // `INotificationActivationCallback::Activate` so each click executes once.
+    let Some(meta) = ({
+        let mut map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(token)
+    }) else {
+        return;
+    };
+    {
+        let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&(meta.group.clone(), meta.notification_id));
+    }
+    // SAFETY: allows our process's viewer thread to foreground the mapped window
+    // while Windows Shell foreground activation rights are active from the Toast click.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some(app) = APP_HANDLE.get().cloned() {
+        let tok = token.to_owned();
+        let grp = meta.app_group_id;
+        let name = meta.app_name;
+        tauri::async_runtime::spawn(async move {
+            let window_to_open = {
+                let host = app.state::<Host>();
+                host.activate_remote_notification(&tok, grp, name).await
+            };
+            match window_to_open {
+                Ok(Some((window_token, is_popup))) => {
+                    if let Err(err) =
+                        crate::host::open_tray_window(app, window_token, is_popup).await
+                    {
+                        diagnostic!("Notification window open failed: {err}");
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    diagnostic!("Remote notification activation failed: {err}");
+                }
+            }
+        });
+    }
 }
 
 fn ensure_aumid_registered() {
@@ -66,17 +270,14 @@ fn ensure_aumid_registered() {
     });
 }
 
-fn register_hkcu_aumid(aumid: &str, display_name: &str) -> Result<(), String> {
-    let subkey: Vec<u16> = OsStr::new(&format!(r"Software\Classes\AppUserModelId\{aumid}"))
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+fn write_hkcu_reg_sz(subkey: &str, value_name: Option<&str>, value: &str) -> Result<(), String> {
+    let subkey_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(Some(0)).collect();
     let mut hkey = HKEY::default();
-    // SAFETY: creates or opens per-user HKCU AppUserModelId registration key.
+    // SAFETY: creates or opens a per-user HKCU registry subkey.
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
+            PCWSTR(subkey_w.as_ptr()),
             None,
             None,
             REG_OPTION_NON_VOLATILE,
@@ -87,31 +288,42 @@ fn register_hkcu_aumid(aumid: &str, display_name: &str) -> Result<(), String> {
         )
     };
     if status.0 != 0 {
-        return Err(format!("RegCreateKeyExW failed ({})", status.0));
+        return Err(format!("RegCreateKeyExW({subkey}) failed ({})", status.0));
     }
-
-    let value_name: Vec<u16> = OsStr::new("DisplayName")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let value_data: Vec<u16> = OsStr::new(display_name)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: `value_data` is NUL-terminated UTF-16 matching byte length passed to RegSetValueExW.
+    let name_w: Option<Vec<u16>> =
+        value_name.map(|n| OsStr::new(n).encode_wide().chain(Some(0)).collect());
+    let data_w: Vec<u16> = OsStr::new(value).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `data_w` is NUL-terminated UTF-16 matching byte length passed to RegSetValueExW.
     let write_status = unsafe {
         let bytes = std::slice::from_raw_parts(
-            value_data.as_ptr().cast::<u8>(),
-            value_data.len() * std::mem::size_of::<u16>(),
+            data_w.as_ptr().cast::<u8>(),
+            data_w.len() * std::mem::size_of::<u16>(),
         );
-        RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), None, REG_SZ, Some(bytes))
+        let name_ptr = name_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+        RegSetValueExW(hkey, name_ptr, None, REG_SZ, Some(bytes))
     };
     // SAFETY: closes the registry key opened above.
     unsafe {
         let _ = RegCloseKey(hkey);
     }
     if write_status.0 != 0 {
-        return Err(format!("RegSetValueExW failed ({})", write_status.0));
+        return Err(format!("RegSetValueExW({subkey}) failed ({})", write_status.0));
+    }
+    Ok(())
+}
+
+fn register_hkcu_aumid(aumid: &str, display_name: &str) -> Result<(), String> {
+    let aumid_key = format!(r"Software\Classes\AppUserModelId\{aumid}");
+    write_hkcu_reg_sz(&aumid_key, Some("DisplayName"), display_name)?;
+    write_hkcu_reg_sz(&aumid_key, Some("CustomActivator"), TOAST_ACTIVATOR_CLSID_STR)?;
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_str) = exe.to_str()
+    {
+        let clsid_key = format!(r"Software\Classes\CLSID\{TOAST_ACTIVATOR_CLSID_STR}\LocalServer32");
+        let cmd = format!("\"{exe_str}\" --background");
+        let _ = write_hkcu_reg_sz(&clsid_key, None, &cmd);
     }
     Ok(())
 }
@@ -175,46 +387,34 @@ pub(crate) fn post(
     let _ = toast.SetTag(&HSTRING::from(&tag));
 
     let notif_id = notification.notification_id;
-    let act_group = group.clone();
+    {
+        let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+        if meta_map.len() >= MAX_ACTIVE_TOASTS * 2
+            && let Some(oldest) = meta_map.keys().next().cloned()
+        {
+            meta_map.remove(&oldest);
+        }
+        meta_map.insert(
+            token.clone(),
+            ToastActivationMeta {
+                group: group.clone(),
+                notification_id: notif_id,
+                app_group_id: notification.app_group_id.clone(),
+                app_name: notification.app_name.clone(),
+            },
+        );
+    }
+
     let act_token = token.clone();
-    let act_app_group = notification.app_group_id.clone();
-    let act_app_name = notification.app_name.clone();
     let _ = toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_sender, _args| {
-            {
-                let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
-                map.remove(&(act_group.clone(), notif_id));
-            }
-            if let Some(app) = APP_HANDLE.get().cloned() {
-                let tok = act_token.clone();
-                let grp = act_app_group.clone();
-                let name = act_app_name.clone();
-                tauri::async_runtime::spawn(async move {
-                    let window_to_open = {
-                        let host = app.state::<Host>();
-                        host.activate_remote_notification(&tok, grp, name).await
-                    };
-                    match window_to_open {
-                        Ok(Some((window_token, is_popup))) => {
-                            if let Err(err) =
-                                crate::host::open_tray_window(app, window_token, is_popup).await
-                            {
-                                diagnostic!("Notification window open failed: {err}");
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            diagnostic!("Remote notification activation failed: {err}");
-                        }
-                    }
-                });
-            }
+            dispatch_activation(&act_token);
             Ok(())
         },
     ));
 
     let dis_group = group.clone();
-    let dis_token = token;
+    let dis_token = token.clone();
     let _ = toast.Dismissed(&TypedEventHandler::<
         ToastNotification,
         ToastDismissedEventArgs,
@@ -227,6 +427,10 @@ pub(crate) fn post(
             .as_ref()
             .and_then(|a| a.Reason().ok())
             .is_some_and(|r| r == ToastDismissalReason::UserCanceled);
+        if user_canceled {
+            let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+            meta_map.remove(&dis_token);
+        }
         if was_tracked
             && user_canceled
             && let Some(app) = APP_HANDLE.get().cloned()
@@ -258,12 +462,16 @@ pub(crate) fn post(
                 diagnostic!("ToastNotifier::Show failed: {err}");
                 let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(&(group, notif_id));
+                let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+                meta_map.remove(&token);
             }
         }
         Err(err) => {
             diagnostic!("CreateToastNotifierWithId failed: {err}");
             let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&(group, notif_id));
+            let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+            meta_map.remove(&token);
         }
     }
 }
@@ -276,6 +484,10 @@ pub(crate) fn remove(attempt: u64, notification_id: u32) {
     {
         let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&(group.clone(), notification_id));
+    }
+    {
+        let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+        meta_map.retain(|_, m| !(m.group == group && m.notification_id == notification_id));
     }
     if let Ok(history) = ToastNotificationManager::History() {
         let _ = history.RemoveGroupedTagWithId(
@@ -294,6 +506,10 @@ pub(crate) fn clear_attempt(attempt: u64) {
         let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|(g, _), _| g != &group);
     }
+    {
+        let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+        meta_map.retain(|_, m| m.group != group);
+    }
     if let Ok(history) = ToastNotificationManager::History() {
         let _ = history.RemoveGroupWithId(&HSTRING::from(&group), &HSTRING::from(TOAST_AUMID));
     }
@@ -301,9 +517,14 @@ pub(crate) fn clear_attempt(attempt: u64) {
 
 /// Clears all mirrored Toasts on desktop client exit.
 pub(crate) fn remove_all() {
+    COM_SERVER_STOP.store(true, Ordering::Release);
     {
         let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
+    }
+    {
+        let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
+        meta_map.clear();
     }
     if let Ok(history) = ToastNotificationManager::History() {
         let _ = history.ClearWithId(&HSTRING::from(TOAST_AUMID));

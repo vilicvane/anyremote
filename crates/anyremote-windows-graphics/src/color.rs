@@ -121,12 +121,18 @@ impl ColorConverter {
     }
 
     fn target(&self, size: [u32; 2], format: PixelFormat) -> Result<Image, Error> {
-        let texture = self.device.texture(
+        let (texture, lease) = self.device.acquire_texture(
             size,
             format,
             (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
         )?;
-        Ok(Image::owned(self.device.clone(), texture, format, size))
+        Ok(Image::owned_pooled(
+            self.device.clone(),
+            texture,
+            lease,
+            format,
+            size,
+        ))
     }
 
     /// Convert straight (unpremultiplied) BGRA8 to BT.709 limited-range NV12.
@@ -174,6 +180,66 @@ impl ColorConverter {
             region(input, [0; 4]),
         )?;
         Ok(result)
+    }
+
+    /// Render a cropped region of a BT.709 limited-range NV12 image directly
+    /// into an existing same-device BGRA8 render target (such as a DXGI
+    /// swapchain backbuffer) in a single GPU pass, skipping any intermediate
+    /// BGRA8 allocation and copy.
+    ///
+    /// `origin` is relative to `input.origin()` and may have odd coordinates;
+    /// chroma sampling uses exact integer `pixel / 2` matching [`Self::to_bgra`].
+    pub fn render_nv12_to_bgra(
+        &self,
+        input: &Image,
+        origin: [u32; 2],
+        target: &ID3D11Texture2D,
+        size: [u32; 2],
+    ) -> Result<(), Error> {
+        self.check(input, PixelFormat::Nv12)?;
+        PixelFormat::Bgra8.layout(size)?;
+        let src_origin = [
+            input
+                .origin
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(origin[0])
+                .ok_or_else(|| Error::invalid("NV12 render origin overflow"))?,
+            input
+                .origin
+                .get(1)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(origin[1])
+                .ok_or_else(|| Error::invalid("NV12 render origin overflow"))?,
+        ];
+        if (0..2).any(|i| u64::from(origin[i]) + u64::from(size[i]) > u64::from(input.size[i])) {
+            return Err(Error::invalid("NV12 render region lies outside the image"));
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `target` is a live caller-owned D3D11 texture.
+        unsafe { target.GetDesc(&mut desc) };
+        // SAFETY: read-only device query on live `target`.
+        if unsafe { target.GetDevice() }.graphics("query render target device")? != self.device.raw {
+            return Err(Error::mismatch());
+        }
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || desc.Width < size[0]
+            || desc.Height < size[1]
+            || desc.SampleDesc.Count != 1
+        {
+            return Err(Error::invalid(
+                "BGRA8 render target format, sample count, or extent mismatch",
+            ));
+        }
+        self.color.draw(
+            &[input],
+            target,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            size,
+            [src_origin[0], src_origin[1], size[0], size[1], 0, 0, 0, 0],
+        )
     }
 
     fn alpha_operation(

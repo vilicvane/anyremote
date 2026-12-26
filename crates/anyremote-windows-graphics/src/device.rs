@@ -1,4 +1,9 @@
-use std::{marker::PhantomData, rc::Rc, sync::Arc};
+use std::{
+    collections::VecDeque,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{Arc, Mutex, Weak},
+};
 
 use windows::{
     Win32::{
@@ -39,6 +44,64 @@ pub enum DeviceKind {
     Warp,
 }
 
+const MAX_POOLED_PER_KEY: usize = 4;
+const MAX_POOLED_TOTAL: usize = 8;
+
+type PoolKey = ([u32; 2], PixelFormat, u32);
+
+struct PoolEntry {
+    key: PoolKey,
+    texture: ID3D11Texture2D,
+}
+
+#[derive(Default)]
+pub(crate) struct TexturePool {
+    free: Mutex<VecDeque<PoolEntry>>,
+}
+
+impl std::fmt::Debug for TexturePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.free.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("TexturePool")
+            .field("idle_textures", &len)
+            .finish()
+    }
+}
+
+pub(crate) struct PooledTexture {
+    texture: Option<ID3D11Texture2D>,
+    key: PoolKey,
+    pool: Weak<TexturePool>,
+}
+
+impl std::fmt::Debug for PooledTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledTexture")
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl Drop for PooledTexture {
+    fn drop(&mut self) {
+        if let Some(texture) = self.texture.take()
+            && let Some(pool) = self.pool.upgrade()
+        {
+            let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+            let same_key = free.iter().filter(|entry| entry.key == self.key).count();
+            if same_key < MAX_POOLED_PER_KEY {
+                free.push_back(PoolEntry {
+                    key: self.key,
+                    texture,
+                });
+                while free.len() > MAX_POOLED_TOTAL {
+                    free.pop_front();
+                }
+            }
+        }
+    }
+}
+
 /// A shared D3D11 device and its serialized immediate context.
 ///
 /// Images retain an `Arc` to their device. There is no worker, COM apartment,
@@ -46,6 +109,8 @@ pub enum DeviceKind {
 /// new device and rebuilding the resources that depend on it.
 #[derive(Debug)]
 pub struct Device {
+    // Declared before `context` and `raw` so cached textures release before the device drops.
+    pool: Arc<TexturePool>,
     pub(crate) raw: ID3D11Device,
     pub(crate) context: ID3D11DeviceContext,
     multithread: ID3D10Multithread,
@@ -109,6 +174,7 @@ impl Device {
         // SAFETY: this is the newly created device's multithread interface.
         let _ = unsafe { multithread.SetMultithreadProtected(true) };
         Ok(Arc::new(Self {
+            pool: Arc::new(TexturePool::default()),
             raw,
             context,
             multithread,
@@ -223,6 +289,33 @@ impl Device {
             BindFlags: bind,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn acquire_texture(
+        &self,
+        size: [u32; 2],
+        format: PixelFormat,
+        bind: u32,
+    ) -> Result<(ID3D11Texture2D, Arc<PooledTexture>), Error> {
+        format.layout(size)?;
+        let key = (size, format, bind);
+        let reused = {
+            let mut free = self.pool.free.lock().unwrap_or_else(|e| e.into_inner());
+            free.iter()
+                .position(|entry| entry.key == key)
+                .and_then(|idx| free.remove(idx))
+                .map(|entry| entry.texture)
+        };
+        let texture = match reused {
+            Some(tex) => tex,
+            None => self.texture(size, format, bind)?,
+        };
+        let lease = Arc::new(PooledTexture {
+            texture: Some(texture.clone()),
+            key,
+            pool: Arc::downgrade(&self.pool),
+        });
+        Ok((texture, lease))
     }
 
     pub(crate) fn texture(
