@@ -41,7 +41,7 @@ impl CleanupRecovery {
         self.next
     }
 
-    fn observe_parked(&mut self, parked_complete: bool) -> bool {
+    pub(super) fn observe_parked(&mut self, parked_complete: bool) -> bool {
         let changed = self.parked_complete != parked_complete;
         self.parked_complete = parked_complete;
         changed
@@ -161,10 +161,16 @@ impl Runtime {
                     text
                 };
                 if native.is_ok()
-                    && self.parallel.parked.is_empty()
+                    && (self.parallel.parked.is_empty()
+                        || self.viewport.parked_retiring_attachment(attachment))
                     && matches!(cleanup, CleanupResult::Complete)
                 {
-                    cleanup = self.advance_parked_placements(true);
+                    let parked_cleanup = self.advance_parked_placements(true);
+                    if self.parallel.parked.is_empty() {
+                        cleanup = parked_cleanup;
+                    } else if self.viewport.parked_retiring_attachment(attachment) {
+                        cleanup = viewport::pending_restore();
+                    }
                 }
                 recover_lease(&mut self.state, attachment, cleanup, || native)
             }

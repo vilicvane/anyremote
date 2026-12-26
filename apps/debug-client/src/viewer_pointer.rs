@@ -46,15 +46,31 @@ fn is_passthrough_window(hwnd: HWND) -> bool {
 }
 
 fn resolve_non_passthrough_hit(screen: POINT, hit: HWND) -> HWND {
-    if hit.0.is_null() || !is_passthrough_window(hit) {
+    resolve_hit_excluding(screen, hit, HWND::default())
+}
+
+pub(super) fn resolve_hit_excluding(screen: POINT, hit: HWND, exclude_root: HWND) -> HWND {
+    let skip_hit = hit.0.is_null()
+        || is_passthrough_window(hit)
+        || (!exclude_root.0.is_null()
+            // SAFETY: read-only root ancestor query for hit window comparison.
+            && unsafe { GetAncestor(hit, GA_ROOT) } == exclude_root);
+    if !skip_hit {
         return hit;
     }
-    // A newly born sibling window gliding visibly above the drag source marks
-    // itself drag_passthrough so it never obscures real landing surfaces
-    // underneath (such as the source tab strip or another mapped window).
+    // A moving/newly born window marks itself drag_passthrough (or is explicitly
+    // excluded) so it never obscures real landing surfaces underneath (such as
+    // a sibling browser window's tab strip).
     // SAFETY: read-only z-order walk on this desktop starting below hit's root.
     unsafe {
-        let mut cursor = GetAncestor(hit, GA_ROOT);
+        let mut cursor = if hit.0.is_null() {
+            exclude_root
+        } else {
+            GetAncestor(hit, GA_ROOT)
+        };
+        if cursor.0.is_null() {
+            return HWND::default();
+        }
         for _ in 0..4096 {
             let Ok(next) = GetWindow(cursor, GW_HWNDNEXT) else {
                 break;
@@ -63,6 +79,9 @@ fn resolve_non_passthrough_hit(screen: POINT, hit: HWND) -> HWND {
                 break;
             }
             cursor = next;
+            if !exclude_root.0.is_null() && cursor == exclude_root {
+                continue;
+            }
             if !IsWindowVisible(cursor).as_bool() || IsIconic(cursor).as_bool() {
                 continue;
             }
@@ -253,5 +272,20 @@ impl SurfacePoint {
         (self.route == Some((frame.attachment, frame.mapping_id)))
             .then_some(self.signed)
             .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_drag_sample(
+        press: u64,
+        screen: [i32; 2],
+        landing: Option<MappedPointerPoint>,
+    ) -> Self {
+        Self {
+            press,
+            contact: press,
+            screen: Some(screen),
+            landing,
+            ..Default::default()
+        }
     }
 }

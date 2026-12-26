@@ -319,6 +319,23 @@ impl ClientCore {
         self.gesture_lease
     }
 
+    #[cfg(test)]
+    pub(crate) fn connected_for_test(&mut self, session: u64, connection: u64) {
+        self.connection = Connection::Connected;
+        self.session = Some(session);
+        self.connection_id = Some(connection);
+        self.desktop_ready_revision = Some(1);
+        self.input_desktop = Some((1, anyremote_session::InputDesktopState::DefaultActive));
+        self.authority
+            .observe(&session_tests::allowed(session, 1))
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_wire_for_test(&self) -> u64 {
+        self.wire
+    }
+
     pub fn active_input_attachment(&self) -> Option<u64> {
         self.attachment
             .as_ref()
@@ -760,7 +777,13 @@ impl ClientCore {
         landing: Option<PointerGestureSample>,
     ) -> Result<InputBinding> {
         let binding = if let Some(sample) = landing {
-            let attachment = self.attached()?;
+            let attachment = if self.gesture_lease.is_some() {
+                ensure!(!self.switching.busy(), "view switch in progress");
+                self.active_input_attachment()
+                    .context("no attachment is selected")?
+            } else {
+                self.attached()?
+            };
             let continuation = match (command, hit) {
                 (InputCommand::PointerMove { .. }, Some(query)) => query < sample.press,
                 (
@@ -2417,9 +2440,16 @@ impl ClientCore {
                             );
                         }
                     } else if self.gesture_lease.is_some()
-                        && state
+                        && (state
                             .as_ref()
                             .is_some_and(|s| !s.buttons.contains(&anyremote_session::Button::Left))
+                            || (matches!(self.lease, LeaseState::Available)
+                                && self.gesture_lease.is_some_and(|gesture| {
+                                    !self
+                                        .pending
+                                        .values()
+                                        .any(|p| p.epoch == Some(gesture.epoch))
+                                })))
                     {
                         self.gesture_lease = None;
                         self.invalidate()?;

@@ -902,3 +902,214 @@ fn attachment_retired_with_retained_press_preserves_gesture_lease_until_up_compl
     assert!(core.retained_gesture().is_none());
     assert!(core.active_input_attachment().is_none());
 }
+
+#[test]
+fn production_source_route_retained_gesture_works_without_mapped_pointer_gestures() {
+    use anyremote_session::{
+        Attachment, Button, InputCommand, InputOutcome, InputSnapshot, KeyboardState, LeaseState,
+        MappedPointerPoint, PointerGestureSample, RetirementReason, ViewTarget,
+    };
+
+    let now = Instant::now();
+    let mut core = tests::active();
+    // Production Windows host advertises mapped_pointer_gestures = false,
+    // mapped_window_layout = true, so all left-drags use PointerRoute::Source
+    // (`send_bound_input` + `send_bound_pointer`).
+    core.mapped_pointer_gestures = false;
+    core.mapped_window_layout = true;
+    let origin = core.attachment.clone().expect("active origin");
+    core.retained.insert(origin.id, origin.clone());
+    let sibling = Attachment {
+        id: origin.id + 1,
+        connection_id: origin.connection_id,
+        target: ViewTarget::Window {
+            app_id: 1,
+            window_id: 222,
+        },
+    };
+    core.retained.insert(sibling.id, sibling.clone());
+
+    core.reset_input(0, now).unwrap();
+    let reset_wire = core.wire;
+    let epoch = core.input.epoch();
+    core.take_effects();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: RequestId::new(reset_wire).unwrap(),
+            attachment: origin.id,
+            sequence: Some(1),
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: Vec::new(),
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+
+    let hit_id = RequestId::new(1).unwrap();
+    let down_id = core
+        .send_bound_pointer(
+            vec![0],
+            1,
+            crate::input_state::Pointer::Button {
+                point: [10, 10],
+                button: anyremote_input::Button::Left,
+                down: true,
+            },
+            Some(hit_id),
+            None,
+            now,
+        )
+        .unwrap()
+        .expect("down sent");
+    core.take_effects();
+    core.server(
+        ServerEvent::InputResult {
+            request_id: down_id,
+            attachment: origin.id,
+            sequence: None,
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: vec![Button::Left],
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+
+    // Origin closes mid-drag and host sends AttachmentRetired { retained_press }.
+    core.server(
+        ServerEvent::AttachmentRetired {
+            attachment: origin.id,
+            reason: RetirementReason::SourceClosed,
+            cleanup: CleanupResult::Complete,
+            retained_press: Some(down_id),
+        },
+        now,
+    )
+    .unwrap();
+    core.take_effects();
+
+    // PointerRoute::Source sends PointerMove via `send_bound_input` and UP via
+    // `send_bound_pointer` with landing targeting the surviving parked sibling.
+    let sample = PointerGestureSample {
+        press: down_id,
+        over: Some(MappedPointerPoint {
+            attachment: sibling.id,
+            mapping_id: 7,
+            point: [42, 14],
+        }),
+    };
+    let move_id = core
+        .send_bound_input(
+            vec![0],
+            InputCommand::PointerMove {
+                epoch,
+                mapping_id: 1,
+                point: [30, 14],
+            },
+            Some(hit_id),
+            Some(sample),
+            now,
+        )
+        .unwrap();
+    let up_id = core
+        .send_bound_pointer(
+            vec![0],
+            1,
+            crate::input_state::Pointer::Button {
+                point: [30, 14],
+                button: anyremote_input::Button::Left,
+                down: false,
+            },
+            None,
+            Some(sample),
+            now,
+        )
+        .unwrap()
+        .expect("up sent");
+    let effects = core.take_effects();
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Input(req)
+            if req.id == move_id
+                && req.attachment == origin.id
+                && req.observe_root_drag == Some(hit_id)
+                && req.gesture == Some(sample)
+    )));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Input(req)
+            if req.id == up_id
+                && req.attachment == origin.id
+                && req.observe_root_drag.is_none()
+                && req.gesture == Some(sample)
+                && matches!(req.command, InputCommand::Button { button: Button::Left, down: false, .. })
+    )));
+
+    // Cross-stream race: Lease(Available) arrives on Control stream BEFORE the
+    // final InputResult arrives on Input stream. Once the pending epoch drains,
+    // gesture_lease must clear deterministically.
+    core.server(
+        ServerEvent::Lease {
+            lease: LeaseState::Available,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.retained_gesture().is_some());
+    core.server(
+        ServerEvent::InputResult {
+            request_id: move_id,
+            attachment: origin.id,
+            sequence: None,
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: vec![Button::Left],
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.retained_gesture().is_some());
+    core.server(
+        ServerEvent::InputResult {
+            request_id: up_id,
+            attachment: origin.id,
+            sequence: None,
+            outcome: InputOutcome::Accepted,
+            state: Some(InputSnapshot {
+                keyboard: KeyboardState {
+                    epoch,
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+                buttons: Vec::new(),
+            }),
+            cleanup: None,
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.retained_gesture().is_none());
+    assert!(core.active_input_attachment().is_none());
+}

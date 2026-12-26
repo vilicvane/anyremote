@@ -385,8 +385,10 @@ impl Client {
         };
         if self.shown != current {
             // reconcile_views already released the departing HWND. A native
-            // press that selected the incoming HWND still owns its capture.
-            if self.view.selection_press.is_none() {
+            // press that selected the incoming HWND—or an invisible capture
+            // carrier retaining an in-flight cross-window drag—still owns its
+            // local capture and pointer route.
+            if self.view.selection_press.is_none() && self.view.gesture_carrier.is_none() {
                 self.cancel_pointer_gesture();
             }
             self.restoration = None;
@@ -549,7 +551,7 @@ impl Client {
                 if ready && self.defer_window_focus {
                     self.view.viewer.show_background_if_hidden();
                 }
-            } else if self.shown.is_some() {
+            } else if self.shown.is_some() && self.view.gesture_carrier.is_none() {
                 self.view.viewer.hide_mapping();
             }
             self.shown = current;
@@ -2173,10 +2175,15 @@ impl Client {
                         error,
                         ..
                     } = &*event
-                    && error.code == anyremote_session::ErrorCode::StaleGeometry
+                    && matches!(
+                        error.code,
+                        anyremote_session::ErrorCode::StaleGeometry
+                            | anyremote_session::ErrorCode::CleanupPending
+                            | anyremote_session::ErrorCode::Busy
+                    )
                     && self.views.native_selection == Some(*id)
                     && self.views.parked_has_input_focus(*id)
-                    && self.views.native_selection_retries < 2
+                    && self.views.native_selection_retries < 4
                 {
                     self.views.native_selection_retries += 1;
                     self.views.focus_request = Some(*id);
@@ -3030,5 +3037,410 @@ mod focus_blocker_tests {
         ] {
             assert!(should_block_focus_held_vk(kept, true), "vk=0x{kept:02x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_drag_e2e_tests {
+    use super::*;
+    use anyremote_session::{
+        Attachment, Button as WireButton, CleanupResult, InputCommand, InputOutcome, InputSnapshot,
+        KeyboardState, LeaseState, MappedPointerPoint, RequestId, RetirementReason, ServerEvent,
+        ViewTarget, WindowInfo, media::VideoHeader,
+    };
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{GetWindowRgnBox, NULLREGION},
+    };
+
+    fn test_window(window_id: u64, app_id: u64, foreground: bool) -> WindowInfo {
+        let mut w = crate::test_support::window(foreground, 1);
+        w.window_id = window_id;
+        w.app_id = app_id;
+        w.app_group_id = Some(format!("app-{app_id}"));
+        w.title = format!("window-{window_id}");
+        w.mode = Some(anyremote_session::WindowMode::Normal);
+        w.geometry.window = [0, 0, 400, 300];
+        w.geometry.client = [0, 0, 400, 300];
+        w
+    }
+
+    fn test_header(attachment: u64, window: &WindowInfo, mapping_id: u64) -> VideoHeader {
+        let mut h = crate::test_support::header(mapping_id, 1);
+        h.attachment = attachment;
+        h.stream_id = attachment;
+        h.size = [400, 300];
+        if let anyremote_session::media::ViewMapping::Window {
+            window_id,
+            geometry,
+            surfaces,
+        } = &mut h.mapping
+        {
+            *window_id = window.window_id;
+            *geometry = window.geometry.clone();
+            surfaces[0].window_id = window.window_id;
+            surfaces[0].foreground = window.foreground;
+            surfaces[0].geometry = window.geometry.clone();
+        }
+        h
+    }
+
+    #[test]
+    fn production_source_route_capture_carrier_survives_update_desktop_and_focuses_sibling() {
+        let viewer = Viewer::new(true, true).expect("idle viewer");
+        let device = Device::new(DevicePolicy::Warp).expect("warp device");
+        let decoder_options = DecoderOptions {
+            backend: DecoderBackend::Software,
+            ..DecoderOptions::default()
+        };
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (tx, mut rx) = mpsc::channel::<Outgoing>(128);
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let views = Views::new(device.clone(), decoder_options.clone(), wake.clone());
+        let video =
+            VideoView::new(device, decoder_options, frames.clone(), wake.clone()).expect("video");
+        let audio = crate::playback::Output::new(wake.clone());
+        let observer: std::rc::Rc<dyn Fn(EmbeddedEvent)> = std::rc::Rc::new(|_| {});
+
+        let mut client = Client {
+            core: ClientCore::new(None),
+            exchange: None,
+            ime: crate::ime::Ime::default(),
+            view: ViewSlot {
+                video,
+                viewer,
+                frames,
+                attachment: None,
+                gesture_carrier: None,
+                layout: None,
+                parked_presentation: viewport_state::Presentation::Unrestricted,
+                picture: Default::default(),
+                selection_press: None,
+                configured: false,
+                background_once: false,
+                reopening_background: false,
+                related_foreground_once: false,
+                related_born_foreground: false,
+                related_dragging: false,
+                focus_after_drag: false,
+                modes: Default::default(),
+            },
+            views,
+            audio,
+            microphone: Default::default(),
+            wake,
+            audio_enabled: false,
+            network: tx,
+            telemetry: Arc::new(network::NetTelemetry::new()),
+            last_user_activity: None,
+            last_freeze_dump: None,
+            // SAFETY: current thread owns the test viewer HWNDs.
+            thread_id: unsafe { GetCurrentThreadId() },
+            last_status: String::new(),
+            running: true,
+            defer_window_focus: true,
+            observer: Some(observer),
+            shown: None,
+            desktop_picture: None,
+            reported_attachment: None,
+            pointer_route: PointerRoute::Direct,
+            released_input: None,
+            recent_client_hit: None,
+            caption_snap: None,
+            caption_menu: None,
+            mapped_input: Default::default(),
+            viewport: ViewportState::default(),
+            restoration: None,
+            drag: Default::default(),
+            recovering_picture: false,
+            ime_unavailable: false,
+            pending_hover: None,
+            hover_lane: Default::default(),
+            pending_hover_wheel: None,
+            hover_wheel_lane: Default::default(),
+            pending_focused_move: None,
+            focused_move_lane: Default::default(),
+            pending_focused_wheel: None,
+            focused_wheel_lane: Default::default(),
+            transient_popup_focused: false,
+            last_media_error_log: None,
+            suppressed_media_errors: 0,
+            directory_dirty: false,
+            last_directory: None,
+        };
+
+        let now = Instant::now();
+        // Configure exact production host capabilities: mapped_pointer_gestures = false.
+        client.core.connected_for_test(1, 1);
+        client.core.mapped_pointer_gestures = false;
+        client.core.mapped_window_layout = true;
+
+        let win_chrome_main = test_window(155, 100, false);
+        let win_unrelated = test_window(182, 200, false);
+        let win_chrome_tab = test_window(826, 100, true);
+        client.core.windows = vec![
+            win_chrome_main.clone(),
+            win_unrelated.clone(),
+            win_chrome_tab.clone(),
+        ];
+
+        let att_main = Attachment {
+            id: 2,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: 100,
+                window_id: 155,
+            },
+        };
+        let att_unrelated = Attachment {
+            id: 4,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: 200,
+                window_id: 182,
+            },
+        };
+        let att_tab = Attachment {
+            id: 5,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: 100,
+                window_id: 826,
+            },
+        };
+        client.core.retained.insert(att_main.id, att_main.clone());
+        client
+            .core
+            .retained
+            .insert(att_unrelated.id, att_unrelated.clone());
+        client.core.retained.insert(att_tab.id, att_tab.clone());
+        client.core.attachment = Some(att_tab.clone());
+        client.apply_effects().expect("initial reconcile");
+        while rx.try_recv().is_ok() {}
+
+        // Seed presented video headers on all three mapped views (main=2, unrelated=4, tab=5).
+        let hdr_main = test_header(att_main.id, &win_chrome_main, 11);
+        let hdr_unrelated = test_header(att_unrelated.id, &win_unrelated, 12);
+        let hdr_tab = test_header(att_tab.id, &win_chrome_tab, 13);
+        client
+            .views
+            .set_test_parked_header(att_main.id, hdr_main.clone());
+        client
+            .views
+            .set_test_parked_header(att_unrelated.id, hdr_unrelated);
+        client.view.video.set_test_header(hdr_tab.clone());
+
+        // Establish synchronized input + accepted LMB DOWN + PointerRoute::Source on att=5.
+        client.core.input.focus(true);
+        client.core.reset_input(0, now).unwrap();
+        let reset_wire = client.core.last_wire_for_test();
+        let epoch = client.core.input.epoch();
+        client.apply_effects().unwrap();
+        while rx.try_recv().is_ok() {}
+        client
+            .core
+            .server(
+                ServerEvent::InputResult {
+                    request_id: RequestId::new(reset_wire).unwrap(),
+                    attachment: att_tab.id,
+                    sequence: Some(1),
+                    outcome: InputOutcome::Accepted,
+                    state: Some(InputSnapshot {
+                        keyboard: KeyboardState {
+                            epoch,
+                            synchronized: true,
+                            pressed: Vec::new(),
+                        },
+                        buttons: Vec::new(),
+                    }),
+                    cleanup: None,
+                },
+                now,
+            )
+            .unwrap();
+        let hit_id = RequestId::new(1).unwrap();
+        let down_id = client
+            .core
+            .send_bound_pointer(
+                vec![0],
+                hdr_tab.mapping_id,
+                crate::input_state::Pointer::Button {
+                    point: [40, 20],
+                    button: anyremote_input::Button::Left,
+                    down: true,
+                },
+                Some(hit_id),
+                None,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        client.apply_effects().unwrap();
+        while rx.try_recv().is_ok() {}
+        client
+            .core
+            .server(
+                ServerEvent::InputResult {
+                    request_id: down_id,
+                    attachment: att_tab.id,
+                    sequence: None,
+                    outcome: InputOutcome::Accepted,
+                    state: Some(InputSnapshot {
+                        keyboard: KeyboardState {
+                            epoch,
+                            synchronized: true,
+                            pressed: Vec::new(),
+                        },
+                        buttons: vec![WireButton::Left],
+                    }),
+                    cleanup: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let mut source_drag = viewer::SourceDrag::test_source_for_header(
+            hit_id,
+            7,
+            epoch,
+            [100, 100],
+            [40, 20],
+            &hdr_tab,
+        );
+        assert!(source_drag.promote(down_id, true, true, vec![2, 4, 5], true));
+        client.pointer_route = PointerRoute::Source(Box::new(source_drag));
+        client.views.carrier_origin_app_id = Some(100);
+
+        // Origin att=5 closes mid-drag with retained_press -> reconcile_views + update_desktop!
+        client
+            .core
+            .server(
+                ServerEvent::AttachmentRetired {
+                    attachment: att_tab.id,
+                    reason: RetirementReason::SourceClosed,
+                    cleanup: CleanupResult::Complete,
+                    retained_press: Some(down_id),
+                },
+                now,
+            )
+            .unwrap();
+        client
+            .core
+            .server(
+                ServerEvent::WindowClosed {
+                    window_id: win_chrome_tab.window_id,
+                },
+                now,
+            )
+            .unwrap();
+        client.apply_effects().expect("enter capture carrier");
+        while rx.try_recv().is_ok() {}
+
+        // C1 regression guard: update_desktop must NOT cancel pointer_route or hide the carrier.
+        assert_eq!(client.view.gesture_carrier, Some(att_tab.id));
+        assert!(client.view.video.header().is_none());
+        assert!(matches!(client.pointer_route, PointerRoute::Source(_)));
+        let mut rgn_rect = RECT::default();
+        // SAFETY: read-only GDI region box query on this test thread's carrier HWND.
+        let rgn_kind = unsafe { GetWindowRgnBox(client.view.viewer.hwnd(), &mut rgn_rect) };
+        assert_eq!(rgn_kind, NULLREGION);
+
+        // C2 & C3 regression guard: Move + UP over parked att=2 succeed via PointerRoute::Source
+        // even with `self.view.video.header() == None` and `mapped_pointer_gestures == false`.
+        let landing_main = MappedPointerPoint {
+            attachment: att_main.id,
+            mapping_id: hdr_main.mapping_id,
+            point: [120, 18],
+        };
+        let move_sample = viewer::SurfacePoint::test_drag_sample(7, [130, 110], Some(landing_main));
+        client
+            .native_pointer(viewer::Event::Move(move_sample))
+            .expect("retained move");
+        client.apply_effects().unwrap();
+        let mut saw_move = false;
+        while let Ok(out) = rx.try_recv() {
+            if let Outgoing::Input(req) = out
+                && req.attachment == att_tab.id
+                && req.observe_root_drag == Some(hit_id)
+                && matches!(req.command, InputCommand::PointerMove { .. })
+                && req.gesture.and_then(|g| g.over) == Some(landing_main)
+            {
+                saw_move = true;
+            }
+        }
+        assert!(saw_move, "retained drag PointerMove must reach host");
+
+        let mut up_sample = move_sample;
+        up_sample.screen = Some([135, 110]);
+        client
+            .native_pointer(viewer::Event::Button(
+                up_sample,
+                anyremote_input::Button::Left,
+                false,
+            ))
+            .expect("retained up");
+        client.apply_effects().unwrap();
+        let mut up_req_id = None;
+        while let Ok(out) = rx.try_recv() {
+            if let Outgoing::Input(req) = out
+                && req.attachment == att_tab.id
+                && matches!(
+                    req.command,
+                    InputCommand::Button {
+                        button: WireButton::Left,
+                        down: false,
+                        ..
+                    }
+                )
+                && req.gesture.and_then(|g| g.over) == Some(landing_main)
+            {
+                up_req_id = Some(req.id);
+            }
+        }
+        let up_req_id = up_req_id.expect("retained drag PrimaryUp must reach host");
+
+        // C6 regression guard: InputResult(UP) arrives BEFORE WindowChanged(att=2, fg=true)
+        // while LeaseState::Releasing is temporarily active. Must pick att=2 (NOT unrelated
+        // higher-ID att=4) and must NOT discard focus_request until LeaseState::Available!
+        client
+            .core
+            .server(
+                ServerEvent::Lease {
+                    lease: LeaseState::Releasing {
+                        attachment: att_tab.id,
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        client
+            .core
+            .server(
+                ServerEvent::InputResult {
+                    request_id: up_req_id,
+                    attachment: att_tab.id,
+                    sequence: None,
+                    outcome: InputOutcome::Accepted,
+                    state: Some(InputSnapshot {
+                        keyboard: KeyboardState {
+                            epoch,
+                            synchronized: true,
+                            pressed: Vec::new(),
+                        },
+                        buttons: Vec::new(),
+                    }),
+                    cleanup: None,
+                },
+                now,
+            )
+            .unwrap();
+        client.apply_effects().unwrap();
+        client.flush_view_requests().unwrap();
+        assert!(client.view.gesture_carrier.is_none());
+        assert_eq!(
+            client.views.focus_request,
+            Some(att_main.id),
+            "post-drag focus must pick Chrome att=2 (landing/same-app), never unrelated higher-ID att=4, and keep it pending while Releasing"
+        );
     }
 }

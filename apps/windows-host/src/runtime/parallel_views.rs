@@ -304,7 +304,10 @@ impl Runtime {
         );
         // Commit boundary. Controller/targets, worker and session attachment
         // ownership below must never be replayed after an observation error.
-        let input = if self.view_count() == 0 {
+        let input = if self.view_count() == 0
+            && self.retained_drag.is_none()
+            && self.state.snapshot().lease == LeaseState::Available
+        {
             let mut input = InputController::new(target.clone())?;
             let targets = super::interactive_input_targets(target.id(), &members);
             input.set_targets(&targets)?;
@@ -768,7 +771,8 @@ impl Runtime {
                 Ok(snapshot) => {
                     if (snapshot.client != view.previous.client
                         || snapshot.window != view.previous.window
-                        || snapshot.visible != view.previous.visible)
+                        || snapshot.visible != view.previous.visible
+                        || snapshot.foreground != view.previous.foreground)
                         && let Ok(window) = self.info(&view.target, &snapshot)
                     {
                         updates.push((id, snapshot, window));

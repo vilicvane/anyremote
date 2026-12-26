@@ -30,6 +30,13 @@ impl Viewports {
         self.parked.sources.values().any(|source| source.retiring)
     }
 
+    pub(in super::super) fn parked_retiring_attachment(&self, attachment: u64) -> bool {
+        self.parked
+            .sources
+            .get(&attachment)
+            .is_some_and(|source| source.retiring)
+    }
+
     pub(in super::super) fn park_placement(
         &mut self,
         identity: &anyremote_session::Attachment,

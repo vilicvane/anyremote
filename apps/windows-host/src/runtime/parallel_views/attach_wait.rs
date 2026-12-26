@@ -371,7 +371,9 @@ impl Runtime {
     }
 
     fn passive_sibling_attach_ready(&self) -> bool {
-        self.active.is_some() && self.catalog_fault.is_none() && self.thread_drag_active()
+        (self.active.is_some() || self.retained_drag.is_some())
+            && self.catalog_fault.is_none()
+            && self.thread_drag_active()
     }
 
     fn attach_read_error(

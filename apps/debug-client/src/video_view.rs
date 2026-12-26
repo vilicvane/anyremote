@@ -75,6 +75,10 @@ impl VideoView {
     pub fn header(&self) -> Option<&VideoHeader> {
         self.header.as_ref()
     }
+    #[cfg(test)]
+    pub fn set_test_header(&mut self, header: VideoHeader) {
+        self.header = Some(header);
+    }
     pub fn rendered(&self) -> u64 {
         self.rendered
     }

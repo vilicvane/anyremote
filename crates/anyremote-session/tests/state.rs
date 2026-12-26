@@ -297,3 +297,43 @@ fn detach_retaining_gesture_retires_view_while_holding_control_lease() -> anyhow
     session.claim_control(conn_a, target.id)?;
     Ok(())
 }
+
+#[test]
+fn attach_does_not_auto_select_while_retained_gesture_holds_lease() -> anyhow::Result<()> {
+    let mut session = SessionState::new(4)?;
+    let conn = session.connect("A".into())?;
+    let origin = session.attach(
+        conn,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 10,
+        },
+    )?;
+    session.claim_control(conn, origin.id)?;
+    session.detach_retaining_gesture(conn, origin.id)?;
+    assert!(session.snapshot().attachments.is_empty());
+    assert_eq!(session.snapshot().selected_attachment, None);
+
+    // Re-tearing out into a brand-new window while the retained gesture still
+    // holds the session lease must attach passively without auto-selecting it.
+    let sibling = session.attach(
+        conn,
+        anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 20,
+        },
+    )?;
+    assert_eq!(session.snapshot().selected_attachment, None);
+    assert_eq!(
+        session.snapshot().lease,
+        LeaseState::Held {
+            attachment: origin.id
+        }
+    );
+
+    session.begin_release(origin.id)?;
+    session.confirm_released(origin.id)?;
+    session.select(conn, sibling.id)?;
+    assert_eq!(session.snapshot().selected_attachment, Some(sibling.id));
+    Ok(())
+}

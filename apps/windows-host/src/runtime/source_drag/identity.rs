@@ -932,4 +932,225 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn retire_viewport_for_retained_drag_preserves_scene_press_pending_and_clears_vp_busy() {
+        run(|| {
+            let mut fixture = fixture();
+            let request = press(&fixture, [10, 20]);
+            fixture.runtime.hit_tests.drag.offered = Some(offer(&fixture, [10, 20]));
+            let identity = fixture
+                .runtime
+                .gesture_candidate(fixture.connection, &request)
+                .unwrap()
+                .unwrap();
+            let original = fixture.target.snapshot().unwrap();
+            let scene_before = fixture.runtime.input_scene_generation;
+
+            // Install an active press, a deferred held move, and a pending
+            // viewport request (reproducing the exact live f355c0f crash state
+            // where `retire_viewport` previously ran `advance_input_scene` and
+            // wedged `viewport.busy() == true` forever).
+            fixture.runtime.hit_tests.drag.active = Some(Press {
+                identity,
+                layout: None,
+                original,
+                anchor: [500, 400],
+                coord_ref_delta: [0, 0],
+                coord_ref_remote: [500, 400],
+                follow_root: false,
+                follow_maximized_caption: false,
+                observe_resize: false,
+                caption_origin: false,
+                motion: Motion::Undecided,
+                delivery: DeliveryLedger::default(),
+            });
+            fixture.runtime.hit_tests.drag.pending = Some(deferred::Pending::test_new(
+                deferred::Scope::test(
+                    identity,
+                    anyremote_session::InputSnapshot {
+                        keyboard: anyremote_session::KeyboardState {
+                            epoch: identity.epoch(),
+                            synchronized: true,
+                            pressed: Vec::new(),
+                        },
+                        buttons: vec![anyremote_session::Button::Left],
+                    },
+                ),
+                InputRequest {
+                    id: RequestId::new(40).unwrap(),
+                    attachment: fixture.attachment,
+                    gesture: None,
+                    observe_root_drag: Some(identity.hit()),
+                    observe_root_resize: false,
+                    command: InputCommand::PointerMove {
+                        epoch: identity.epoch(),
+                        mapping_id: identity.mapping_floor(),
+                        point: [18, 22],
+                    },
+                },
+                fixture.runtime.observation_generation,
+                Instant::now(),
+            ));
+            fixture
+                .runtime
+                .viewport
+                .await_test_frame(fixture.connection, fixture.attachment);
+            assert!(fixture.runtime.viewport.busy());
+
+            fixture
+                .runtime
+                .retire_viewport_for_retained_drag(fixture.connection, fixture.attachment);
+
+            assert_eq!(fixture.runtime.input_scene_generation, scene_before);
+            assert!(fixture.runtime.hit_tests.drag.active.is_some());
+            assert!(fixture.runtime.hit_tests.drag.pending.is_some());
+            assert!(!fixture.runtime.viewport.busy());
+            assert_eq!(
+                fixture.runtime.state.snapshot().lease,
+                LeaseState::Held {
+                    attachment: fixture.attachment
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn retained_drag_release_waits_for_pending_text_cleanup_without_reporting_input_failure() {
+        run(|| {
+            let mut fixture = fixture();
+            let request = press(&fixture, [10, 20]);
+            fixture.runtime.hit_tests.drag.offered = Some(offer(&fixture, [10, 20]));
+            let identity = fixture
+                .runtime
+                .gesture_candidate(fixture.connection, &request)
+                .unwrap()
+                .unwrap();
+
+            fixture
+                .runtime
+                .state
+                .detach_retaining_gesture(fixture.connection, fixture.attachment)
+                .unwrap();
+            let active = fixture.runtime.active.take().unwrap();
+            let ViewResources::Window(window) = active.view else {
+                unreachable!()
+            };
+            let crate::attachment::WindowView {
+                target,
+                input,
+                stream,
+                ..
+            } = *window;
+            drop(stream);
+            fixture.runtime.media_routes.retire(fixture.attachment);
+            fixture.runtime.retained_drag = Some(crate::attachment::RetainedDrag {
+                connection_id: fixture.connection,
+                origin_attachment: fixture.attachment,
+                press_id: identity.down(),
+                target,
+                input,
+                pending_thread_drag: None,
+                deadline: Instant::now() + Duration::from_secs(30),
+            });
+
+            // Simulate asynchronous TSF text cleanup still pending when UP arrives.
+            let pending_text = CleanupResult::Pending {
+                error: Runtime::failure(
+                    ErrorCode::TextCleanupInProgress,
+                    "remote text lease has not confirmed cleanup",
+                ),
+            };
+            fixture
+                .runtime
+                .text
+                .set_cleanup_observation_for_test(fixture.attachment, pending_text.clone());
+
+            let (native, cleanup) = fixture.runtime.finish_retained_drag_after_up();
+            assert!(
+                native.is_ok(),
+                "native input cleanup succeeded; accepted UP must not fail"
+            );
+            assert_eq!(cleanup, pending_text);
+            assert!(fixture.runtime.retained_drag.is_none());
+            assert!(!fixture.runtime.viewport.busy());
+            assert_eq!(
+                fixture.runtime.state.snapshot().lease,
+                LeaseState::Releasing {
+                    attachment: fixture.attachment
+                }
+            );
+
+            // Once TSF confirms cleanup, poll_cleanup transitions lease to Available.
+            fixture
+                .runtime
+                .text
+                .set_cleanup_observation_for_test(fixture.attachment, CleanupResult::Complete);
+            assert_eq!(fixture.runtime.poll_cleanup(true), CleanupResult::Complete);
+            assert_eq!(
+                fixture.runtime.state.snapshot().lease,
+                LeaseState::Available
+            );
+            assert!(!fixture.runtime.viewport.busy());
+        });
+    }
+
+    #[test]
+    fn owned_key_ups_and_drag_modifiers_preserve_active_drag_press() {
+        run(|| {
+            let mut fixture = fixture();
+            let request = press(&fixture, [10, 20]);
+            fixture.runtime.hit_tests.drag.offered = Some(offer(&fixture, [10, 20]));
+            let identity = fixture
+                .runtime
+                .gesture_candidate(fixture.connection, &request)
+                .unwrap()
+                .unwrap();
+            let original = fixture.target.snapshot().unwrap();
+            fixture.runtime.hit_tests.drag.active = Some(Press {
+                identity,
+                layout: None,
+                original,
+                anchor: [500, 400],
+                coord_ref_delta: [0, 0],
+                coord_ref_remote: [500, 400],
+                follow_root: false,
+                follow_maximized_caption: false,
+                observe_resize: false,
+                caption_origin: false,
+                motion: Motion::Undecided,
+                delivery: DeliveryLedger::default(),
+            });
+
+            // Releasing an already-owned key during drag must not clear Press.
+            let key_up = InputRequest {
+                id: RequestId::new(41).unwrap(),
+                attachment: fixture.attachment,
+                gesture: None,
+                observe_root_drag: None,
+                observe_root_resize: false,
+                command: InputCommand::Keyboard {
+                    sequence: 2,
+                    events: vec![anyremote_session::KeyboardEvent::KeyEvent {
+                        epoch: identity.epoch(),
+                        key: anyremote_session::KeyIdentity {
+                            virtual_key: 0x41,
+                            scan_code: 0x1e,
+                            extended: false,
+                        },
+                        down: false,
+                        repeat: false,
+                        repeat_count: 1,
+                        system: false,
+                    }],
+                },
+            };
+            assert!(owned_key_ups(&key_up.command, identity.epoch()));
+            fixture
+                .runtime
+                .record_drag_input(fixture.connection, &key_up, true, None)
+                .unwrap();
+            assert!(fixture.runtime.hit_tests.drag.active.is_some());
+        });
+    }
 }

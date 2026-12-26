@@ -2370,7 +2370,7 @@ impl Runtime {
                 && matches!(active.view, ViewResources::Desktop(_))
                 && active.view.owns_button(anyremote_input::Button::Left)
         });
-        let is_retained_drag = self.retained_drag.as_ref().is_some_and(|r| {
+        let mut is_retained_drag = self.retained_drag.as_ref().is_some_and(|r| {
             r.connection_id == connection && r.origin_attachment == request.attachment
         });
         let mut retained_up_snapshot: Option<anyremote_session::InputSnapshot> = None;
@@ -2458,6 +2458,12 @@ impl Runtime {
                     }
                 }
             }
+            // `self.observe()` above can discover that a dragged origin window
+            // closed and promote it from `self.active` into `self.retained_drag`
+            // within this very request; recompute before routing.
+            is_retained_drag = self.retained_drag.as_ref().is_some_and(|r| {
+                r.connection_id == connection && r.origin_attachment == request.attachment
+            });
             if is_retained_drag {
                 if matches!(request.command, InputCommand::Release) {
                     self.set_stage(
@@ -2478,6 +2484,31 @@ impl Runtime {
                 }
                 self.state
                     .require_gesture_control(connection, request.attachment)?;
+                if let InputCommand::Keyboard { sequence, events } = &request.command {
+                    let retained_epoch = self
+                        .retained_drag
+                        .as_ref()
+                        .expect("retained drag checked")
+                        .input
+                        .keyboard_state()
+                        .epoch;
+                    let allowed = crate::runtime::hit_test::owned_key_ups(
+                        &request.command,
+                        retained_epoch,
+                    ) || crate::runtime::hit_test::drag_modifiers(
+                        &request.command,
+                        retained_epoch,
+                    )
+                    .is_some();
+                    ensure!(
+                        allowed,
+                        "retained drag accepts only held motion, drag modifiers, owned key-ups, left release, or Release"
+                    );
+                    let native_events = events.iter().cloned().map(Into::into).collect::<Vec<_>>();
+                    let retained = self.retained_drag.as_mut().expect("retained drag checked");
+                    retained.input.keyboard(*sequence, &native_events)?;
+                    return Ok(Some(*sequence));
+                }
                 if request.gesture.is_some() && self.layout_control_input(connection, request)? {
                     button_changed =
                         matches!(request.command, InputCommand::Button { down: false, .. });
@@ -2520,7 +2551,7 @@ impl Runtime {
                     retained_up_completed = true;
                     return Ok(None);
                 }
-                anyhow::bail!("retained drag accepts only held motion, left release, or Release");
+                anyhow::bail!("retained drag accepts only held motion, drag modifiers, owned key-ups, left release, or Release");
             }
             self.state.attachment(connection, request.attachment)?;
             ensure!(
@@ -2856,9 +2887,11 @@ impl Runtime {
             cleanup = Some(self.release_view());
         }
         if retained_up_completed && result.is_ok() {
-            let release_cleanup = self.finish_retained_drag_after_up();
-            if !matches!(release_cleanup, CleanupResult::Complete) {
-                cleanup = Some(release_cleanup);
+            let (native_release, _) = self.finish_retained_drag_after_up();
+            if let Err(error) = native_release {
+                cleanup = Some(CleanupResult::Pending {
+                    error: Self::failure(ErrorCode::CleanupPending, error),
+                });
             }
             // Publish the updated foreground sibling state BEFORE emitting the
             // UP reply so the client immediately knows which surviving window
@@ -3443,6 +3476,42 @@ impl Runtime {
         }
     }
 
+    pub(in crate::runtime) fn retained_drag_sibling_state(
+        retained: &crate::attachment::RetainedDrag,
+        original: &anyremote_windows_control::WindowSnapshot,
+    ) -> Option<anyremote_windows_control::ThreadDragOwner> {
+        match crate::runtime::hit_test::thread_drag_owner_retry(
+            &retained.input,
+            original,
+            original,
+        ) {
+            Ok(Some(
+                owner @ (anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
+                | anyremote_windows_control::ThreadDragOwner::SiblingPending(_)),
+            )) => Some(owner),
+            Err(anyremote_windows_control::Error::StateChanged) => Some(
+                anyremote_windows_control::ThreadDragOwner::SiblingPending(HWND::default()),
+            ),
+            _ => {
+                // SAFETY: read-only foreground query during a bounded capture handoff.
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0.is_null()
+                    || (fg != retained.target.hwnd()
+                        && retained
+                            .target
+                            .owns_cleanup_thread_window(fg)
+                            .unwrap_or(false))
+                {
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(
+                        fg,
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub(in crate::runtime) fn thread_drag_retained(&self) -> bool {
         if let Some(retained) = &self.retained_drag {
             let now = Instant::now();
@@ -3450,25 +3519,13 @@ impl Runtime {
                 && retained.input.owns_button(anyremote_input::Button::Left)
                 && let Some(original) = self.active_drag_original()
             {
-                return matches!(
-                    crate::runtime::hit_test::thread_drag_owner_retry(
-                        &retained.input,
-                        original,
-                        original,
-                    ),
-                    Ok(Some(
-                        anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
-                    ))
-                ) || matches!(
-                    crate::runtime::hit_test::thread_drag_owner_retry(
-                        &retained.input,
-                        original,
-                        original,
-                    ),
-                    Ok(Some(
-                        anyremote_windows_control::ThreadDragOwner::SiblingPending(_)
-                    )) if retained.allows_pending_thread_drag(now)
-                );
+                return match Self::retained_drag_sibling_state(retained, original) {
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_)) => true,
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(_)) => {
+                        retained.allows_pending_thread_drag(now)
+                    }
+                    _ => false,
+                };
             }
             return false;
         }
@@ -3583,14 +3640,14 @@ impl Runtime {
         {
             return false;
         }
+        self.occluded_attachments.remove(&attachment);
         self.retire_view_selection(connection, attachment);
-        self.forget_view_input(attachment);
         self.cancel_audio_attachment(connection, attachment);
         self.cancel_microphone_attachment(connection, attachment);
         self.clipboard_exchange.retire(connection, attachment);
         self.reject_broker_queue(attachment);
         let _ = self.text.revoke(attachment);
-        let _ = self.retire_viewport(connection, attachment);
+        self.retire_viewport_for_retained_drag(connection, attachment);
         let active = self.active.take().expect("active checked");
         let ViewResources::Window(window) = active.view else {
             unreachable!("window view checked");
@@ -3650,73 +3707,67 @@ impl Runtime {
         true
     }
 
-    fn finish_retained_drag_after_up(&mut self) -> CleanupResult {
-        let Some(mut retained) = self.retained_drag.take() else {
-            return CleanupResult::Complete;
-        };
-        let attachment = retained.origin_attachment;
-        self.sync_drag_video_focus(None);
-        let _ = self.state.begin_release(attachment);
-        let cleanup = match retained.release_native() {
-            Ok(()) => {
-                let _ = self.state.confirm_released(attachment);
-                CleanupResult::Complete
-            }
-            Err(error) => {
-                let started = Instant::now();
-                let observed = self.tracker.revision();
-                let broker_notice = self.broker_notice();
-                let pending = CleanupResult::Pending {
-                    error: Self::failure(ErrorCode::CleanupPending, error),
-                };
-                let mut recovery =
-                    CleanupRecovery::new(attachment, started, observed, true, broker_notice);
-                recovery.pending(started, pending.clone());
-                self.cleanup_recovery = Some(recovery);
-                pending
-            }
-        };
-        drop(retained);
-        self.lease_changed();
-        cleanup
+    fn finish_retained_drag_after_up(&mut self) -> (Result<()>, CleanupResult) {
+        self.release_retained_drag_inner(false)
     }
 
     pub(super) fn release_retained_drag(&mut self) -> CleanupResult {
+        self.release_retained_drag_inner(true).1
+    }
+
+    fn release_retained_drag_inner(&mut self, cancel_queues: bool) -> (Result<()>, CleanupResult) {
         let Some(mut retained) = self.retained_drag.take() else {
-            return CleanupResult::Complete;
+            return (Ok(()), CleanupResult::Complete);
         };
         let connection = retained.connection_id;
         let attachment = retained.origin_attachment;
-        self.cancel_held_moves(
-            Some(connection),
-            Some(attachment),
-            "retained drag input is being released",
-        );
-        self.hit_tests.invalidate_drag();
+        if cancel_queues {
+            self.cancel_held_moves(
+                Some(connection),
+                Some(attachment),
+                "retained drag input is being released",
+            );
+            self.hit_tests.invalidate_drag();
+        }
+        self.forget_view_input(attachment);
         self.sync_drag_video_focus(None);
         let _ = self.state.begin_release(attachment);
-        let cleanup = match retained.release_native() {
-            Ok(()) => {
-                let _ = self.state.confirm_released(attachment);
-                CleanupResult::Complete
-            }
-            Err(error) => {
-                let started = Instant::now();
-                let observed = self.tracker.revision();
-                let broker_notice = self.broker_notice();
-                let pending = CleanupResult::Pending {
-                    error: Self::failure(ErrorCode::CleanupPending, error),
-                };
-                let mut recovery =
-                    CleanupRecovery::new(attachment, started, observed, true, broker_notice);
-                recovery.pending(started, pending.clone());
-                self.cleanup_recovery = Some(recovery);
-                pending
-            }
+        let native = retained.release_native();
+        let text = self.text.cleanup(attachment);
+        let text_complete = matches!(text, CleanupResult::Complete);
+        if self.viewport.parked_retiring_attachment(attachment) {
+            let _ = self.advance_parked_placements(true);
+        }
+        let placement_pending = self.viewport.parked_retiring_attachment(attachment);
+        let cleanup = if native.is_ok() && text_complete && !placement_pending {
+            let _ = self.state.confirm_released(attachment);
+            CleanupResult::Complete
+        } else {
+            let started = Instant::now();
+            let observed = self.tracker.revision();
+            let broker_notice = self.broker_notice();
+            let pending = match &native {
+                Err(error) => CleanupResult::Pending {
+                    error: Self::failure(ErrorCode::CleanupPending, format!("{error:#}")),
+                },
+                Ok(()) if !text_complete => text,
+                Ok(()) => viewport::pending_restore(),
+            };
+            let mut recovery = CleanupRecovery::new(
+                attachment,
+                started,
+                observed,
+                text_complete,
+                broker_notice,
+            );
+            recovery.observe_parked(!placement_pending);
+            recovery.pending(started, pending.clone());
+            self.cleanup_recovery = Some(recovery);
+            pending
         };
         drop(retained);
         self.lease_changed();
-        cleanup
+        (native, cleanup)
     }
 
     fn expire_retained_drag(&mut self) {
@@ -3734,16 +3785,12 @@ impl Runtime {
                 .as_ref()
                 .filter(|orig| orig.id == retained.target.id())
             {
-                match crate::runtime::hit_test::thread_drag_owner_retry(
-                    &retained.input,
-                    original,
-                    original,
-                ) {
-                    Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_))) => {
+                match Self::retained_drag_sibling_state(retained, original) {
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingActive(_)) => {
                         retained.pending_thread_drag = None;
                         true
                     }
-                    Ok(Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(_))) => {
+                    Some(anyremote_windows_control::ThreadDragOwner::SiblingPending(_)) => {
                         retained.retain_pending_thread_drag(now)
                     }
                     _ => false,

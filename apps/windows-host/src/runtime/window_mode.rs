@@ -232,12 +232,22 @@ impl Runtime {
     }
 
     pub(super) fn cancel_window_mode(&mut self, connection: u64, attachment: u64) {
+        self.cancel_window_mode_inner(connection, attachment, true);
+    }
+
+    pub(super) fn cancel_window_mode_preserving_scene(&mut self, connection: u64, attachment: u64) {
+        self.cancel_window_mode_inner(connection, attachment, false);
+    }
+
+    fn cancel_window_mode_inner(&mut self, connection: u64, attachment: u64, advance_scene: bool) {
         if self
             .viewport
             .mode_request
             .is_some_and(|r| (r.connection, r.attachment) == (connection, attachment))
         {
-            self.advance_input_scene("window mode cancelled");
+            if advance_scene {
+                self.advance_input_scene("window mode cancelled");
+            }
             let request = self
                 .viewport
                 .mode_request

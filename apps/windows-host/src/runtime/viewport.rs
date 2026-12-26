@@ -1505,6 +1505,39 @@ impl Runtime {
         Ok(true)
     }
 
+    /// Retires the closing origin window's viewport placement without advancing
+    /// `input_scene_generation` or touching `SessionState::lease`, so an active
+    /// `RetainedDrag` carried by a same-thread sibling continues uninterrupted.
+    /// Moving `self.viewport.source` into `self.viewport.parked.sources` clears
+    /// `self.viewport.busy()` immediately while guaranteeing placement cleanup
+    /// completes synchronously (for closed HWNDs) or via `advance_parked_placements`.
+    pub(super) fn retire_viewport_for_retained_drag(&mut self, connection: u64, attachment: u64) {
+        self.cancel_window_mode_preserving_scene(connection, attachment);
+        if let Some(request) = self.viewport.request.take()
+            && let Some(id) = request.id
+        {
+            self.control_event(
+                connection,
+                ServerEvent::Error {
+                    request_id: id,
+                    attachment: Some(attachment),
+                    error: Self::failure(ErrorCode::SourceClosed, "viewport attachment retired"),
+                },
+            );
+        }
+        let Some(mut source) = self.viewport.source.take() else {
+            return;
+        };
+        source.retiring = true;
+        if let Some(write) = &source.layout_write {
+            write.store(true, std::sync::atomic::Ordering::Release);
+        }
+        source.resize.cancel();
+        source.modes.worker.cancel();
+        self.viewport.parked.sources.insert(attachment, source);
+        let _ = self.retire_parked_placement(attachment);
+    }
+
     pub(super) fn restore_viewport(&mut self) -> CleanupResult {
         let Some(source) = self.viewport.source.as_mut() else {
             return CleanupResult::Complete;

@@ -71,7 +71,10 @@ impl Client {
 
     pub(super) fn queue_after_keys(&mut self, input: PhysicalInput) -> Result<()> {
         self.queue_mapped_step(Step::AfterKeys {
-            attachment: self.core.attached()?,
+            attachment: self
+                .core
+                .active_input_attachment()
+                .context("no active attachment")?,
             epoch: self.core.input.epoch(),
             input,
         })
@@ -237,7 +240,7 @@ impl Client {
                 input,
             } => {
                 ensure!(
-                    self.core.attached().ok() == Some(attachment)
+                    self.core.active_input_attachment() == Some(attachment)
                         && self.core.input.epoch() == epoch,
                     "pointer input changed while waiting for a drag modifier"
                 );

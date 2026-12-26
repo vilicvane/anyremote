@@ -58,7 +58,7 @@ impl SessionState {
             connection_id: connection,
             target,
         };
-        if self.attachments.is_empty() {
+        if self.attachments.is_empty() && !matches!(self.lease, LeaseState::Held { .. }) {
             self.selected_attachment = Some(value.id);
         }
         self.attachments.insert(value.id, value.clone());

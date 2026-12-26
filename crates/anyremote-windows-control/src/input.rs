@@ -642,6 +642,7 @@ impl InputController {
                 scope: scope.clone(),
                 desktop: desktop.clone(),
                 click_reset: Rc::new(Cell::new(None)),
+                sibling_drag_thread: Rc::new(Cell::new(None)),
                 foreground: RefCell::new(None),
             }),
             buttons: Buttons::default(),
@@ -1367,6 +1368,56 @@ impl InputController {
         Ok(self.keyboard.state())
     }
 
+    fn active_sibling_drag_thread(&self, events: &[KeyboardEvent]) -> Option<u32> {
+        if !self.only_left_owned() || events.is_empty() {
+            return None;
+        }
+        let all_drag_safe = events.iter().all(|event| {
+            matches!(
+                event,
+                KeyboardEvent::KeyEvent { key, down, .. }
+                    if !down || matches!(key.virtual_key, 0x10..=0x12 | 0x1B | 0xA0..=0xA5)
+            )
+        });
+        if !all_drag_safe {
+            return None;
+        }
+        let NativeTarget::Window(origin) = &self.keyboard.backend().target else {
+            return None;
+        };
+        // SAFETY: Read-only foreground, root, visibility, and thread queries.
+        let (fg, root, visible, fg_tid) = unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
+            }
+            (
+                fg,
+                GetAncestor(fg, GA_ROOT),
+                IsWindowVisible(fg).as_bool(),
+                GetWindowThreadProcessId(fg, None),
+            )
+        };
+        if fg == origin.hwnd() || root != fg || !visible || fg_tid == 0 {
+            return None;
+        }
+        let owns_sibling = match origin.validate() {
+            Ok(()) => origin.owns_thread_capture(fg).unwrap_or(false),
+            Err(Error::Closed | Error::StaleTarget) if origin.process_alive() => {
+                origin.owns_cleanup_thread_capture(fg).unwrap_or(false)
+            }
+            Err(_) => false,
+        };
+        if !owns_sibling {
+            return None;
+        }
+        let fg_gui = gui_info(0).ok()?;
+        if fg_gui.hwndCapture.0.is_null() || !belongs(fg, fg_gui.hwndCapture) {
+            return None;
+        }
+        Some(fg_tid)
+    }
+
     /// Processes an ordered batch and returns the receiver state to acknowledge.
     /// A reset also releases all pointer buttons before becoming usable.
     pub fn keyboard(
@@ -1375,6 +1426,12 @@ impl InputController {
         events: &[KeyboardEvent],
     ) -> Result<KeyboardState, ControlError> {
         let old_epoch = self.keyboard.state().epoch;
+        let _sibling_guard = self.active_sibling_drag_thread(events).map(|thread_id| {
+            SiblingDragKeyboard::new(
+                self.keyboard.backend().sibling_drag_thread.clone(),
+                thread_id,
+            )
+        });
         let result = self.keyboard.apply(sequence, events);
         match result {
             Ok(state) => {
@@ -2685,6 +2742,7 @@ struct NativeKeyboard {
     scope: Rc<RefCell<Vec<TrackedWindow>>>,
     desktop: Desktop,
     click_reset: Rc<Cell<Option<ClickTarget>>>,
+    sibling_drag_thread: Rc<Cell<Option<u32>>>,
     // Desktop mode has no fixed APP root. Retain the observed foreground
     // lifetime through native insertion, without accumulating every past window.
     foreground: RefCell<Option<TrackedWindow>>,
@@ -2873,6 +2931,18 @@ impl Drop for ClickReset {
         self.0.set(None);
     }
 }
+struct SiblingDragKeyboard(Rc<Cell<Option<u32>>>);
+impl SiblingDragKeyboard {
+    fn new(context: Rc<Cell<Option<u32>>>, thread_id: u32) -> Self {
+        context.set(Some(thread_id));
+        Self(context)
+    }
+}
+impl Drop for SiblingDragKeyboard {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
 impl KeyboardBackend for NativeKeyboard {
     type Error = Error;
     fn ensure_target(&self, owned: &[KeyIdentity]) -> Result<(), Error> {
@@ -2883,6 +2953,10 @@ impl KeyboardBackend for NativeKeyboard {
             };
             windows.check()?;
             return display.validate();
+        }
+        if let Some(thread_id) = self.sibling_drag_thread.get() {
+            self.desktop.ensure_active()?;
+            return self.check_foreign_modifiers(thread_id, owned);
         }
         self.eligible_target(&self.destination()?, owned)
     }
@@ -2896,6 +2970,9 @@ impl KeyboardBackend for NativeKeyboard {
         }
     }
     fn key_code(&self, key: KeyIdentity) -> Result<u16, Error> {
+        if let Some(thread_id) = self.sibling_drag_thread.get() {
+            return map_key(key, thread_keyboard_layout(thread_id));
+        }
         let target = self.destination()?;
         map_key(key, thread_keyboard_layout(target.thread_id))
     }

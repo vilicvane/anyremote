@@ -175,7 +175,21 @@ impl Runtime {
             original_snapshot.clone()
         } else {
             let view = self.active.as_ref().context("view ended")?.view.window()?;
-            deferred::prewrite_read(|| view.target.snapshot())?
+            match deferred::prewrite_read(|| view.target.snapshot()) {
+                Ok(snapshot) => snapshot,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<anyremote_windows_control::Error>(),
+                        Some(
+                            anyremote_windows_control::Error::Closed
+                                | anyremote_windows_control::Error::StaleTarget
+                        )
+                    ) =>
+                {
+                    original_snapshot.clone()
+                }
+                Err(error) => return Err(error),
+            }
         };
         if let Some(handled) = self.try_thread_drag_input(connection, req, &current)? {
             return Ok(handled);

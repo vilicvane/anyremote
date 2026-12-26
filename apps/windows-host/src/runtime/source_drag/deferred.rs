@@ -484,11 +484,9 @@ impl Runtime {
             {
                 return None;
             }
-            let sibling_alive = match thread_drag_owner_retry(&retained.input, original, original) {
-                Ok(Some(ThreadDragOwner::SiblingActive(_))) => true,
-                Ok(Some(ThreadDragOwner::SiblingPending(_))) => {
-                    retained.allows_pending_thread_drag(now)
-                }
+            let sibling_alive = match Self::retained_drag_sibling_state(retained, original) {
+                Some(ThreadDragOwner::SiblingActive(_)) => true,
+                Some(ThreadDragOwner::SiblingPending(_)) => retained.allows_pending_thread_drag(now),
                 _ => false,
             };
             if !sibling_alive {
@@ -858,8 +856,8 @@ impl Runtime {
                 return false;
             }
             return matches!(
-                thread_drag_owner_retry(&retained.input, &press.original, &press.original),
-                Ok(Some(ThreadDragOwner::SiblingPending(_)))
+                Self::retained_drag_sibling_state(retained, &press.original),
+                Some(ThreadDragOwner::SiblingPending(_))
             ) && retained.allows_pending_thread_drag(now);
         }
         let Some(view) = self.active.as_ref().and_then(|a| a.view.window().ok()) else {

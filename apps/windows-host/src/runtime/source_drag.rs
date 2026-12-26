@@ -63,7 +63,7 @@ mod tests;
 
 /// Only modifier transitions from this press's keyboard epoch can change the
 /// drag effect while retaining the pointer route.
-fn drag_modifiers(
+pub(in crate::runtime) fn drag_modifiers(
     command: &InputCommand,
     held: u64,
 ) -> Option<&[anyremote_session::KeyboardEvent]> {
@@ -74,6 +74,19 @@ fn drag_modifiers(
     (!events.is_empty() && events.iter().all(|e| {
         matches!(e, KeyEvent { epoch, key, system: false, .. } if *epoch == held && key.is_drag_modifier())
     })).then_some(events)
+}
+
+/// Owned key releases from this press's keyboard epoch (for example, releasing
+/// a key that was already held before the drag began) never terminate a drag.
+pub(in crate::runtime) fn owned_key_ups(command: &InputCommand, held: u64) -> bool {
+    use anyremote_session::KeyboardEvent::KeyEvent;
+    let InputCommand::Keyboard { events, .. } = command else {
+        return false;
+    };
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|e| matches!(e, KeyEvent { epoch, down: false, .. } if *epoch == held))
 }
 
 fn anchored_client_point(
@@ -1060,7 +1073,8 @@ impl Runtime {
                 && press.identity.attachment() == req.attachment
             {
                 let continues = matches!(req.command, InputCommand::PointerMove { .. })
-                    || drag_modifiers(&req.command, press.identity.epoch()).is_some();
+                    || drag_modifiers(&req.command, press.identity.epoch()).is_some()
+                    || owned_key_ups(&req.command, press.identity.epoch());
                 if !applied || !continues {
                     state.active = None;
                     if !applied || !matches!(req.command, InputCommand::Button { down: false, .. })
@@ -1718,7 +1732,21 @@ impl Runtime {
                     && view.input.owns_button(anyremote_input::Button::Left),
                 "source no longer owns the press"
             );
-            deferred::prewrite_read(|| view.target.snapshot())?
+            match deferred::prewrite_read(|| view.target.snapshot()) {
+                Ok(snapshot) => snapshot,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<anyremote_windows_control::Error>(),
+                        Some(
+                            anyremote_windows_control::Error::Closed
+                                | anyremote_windows_control::Error::StaleTarget
+                        )
+                    ) =>
+                {
+                    original_snapshot
+                }
+                Err(error) => return Err(error),
+            }
         };
         if self
             .try_thread_drag_input(connection, req, &current)?

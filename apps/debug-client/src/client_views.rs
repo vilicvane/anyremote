@@ -81,6 +81,8 @@ pub(super) struct Views {
     pub(super) focus_request: Option<u64>,
     pub(super) native_selection: Option<u64>,
     pub(super) native_selection_retries: u8,
+    pub(super) carrier_origin_app_id: Option<u64>,
+    pub(super) last_drag_landing: Option<u64>,
     follow: ForegroundFollow,
     drop_focus: Option<DropFocus>,
     pub(super) related: crate::related_windows::RelatedWindows,
@@ -99,6 +101,19 @@ impl Views {
             .is_some_and(|view| view.viewer.has_input_focus())
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_parked_header(
+        &mut self,
+        id: u64,
+        header: anyremote_session::media::VideoHeader,
+    ) {
+        self.parked
+            .get_mut(&id)
+            .expect("parked slot exists")
+            .video
+            .set_test_header(header);
+    }
+
     pub fn new(
         device: Arc<Device>,
         decoder: DecoderOptions,
@@ -115,6 +130,8 @@ impl Views {
             focus_request: None,
             native_selection: None,
             native_selection_retries: 0,
+            carrier_origin_app_id: None,
+            last_drag_landing: None,
             follow: ForegroundFollow::default(),
             drop_focus: None,
             related: Default::default(),
@@ -352,6 +369,12 @@ impl Client {
                 });
             if window.foreground && tracked_target && local.is_some() {
                 self.views.follow.update(local, true);
+            }
+            if window.foreground
+                && tracked_target
+                && (self.view.gesture_carrier.is_some() || self.view.attachment.is_none())
+            {
+                self.views.follow.changed = true;
             }
             self.views.follow.observe(local);
         }
@@ -614,34 +637,54 @@ impl Client {
     /// `SetForegroundWindow` and immediately routes subsequent input there.
     fn promote_post_drag_focus(&mut self) {
         let foreground_root = crate::window_catalog::foreground_root(&self.core.windows);
-        let target_id = self
+        let origin_app_id = self.views.carrier_origin_app_id;
+        let last_landing = self.views.last_drag_landing;
+        let best = self
             .views
             .parked
             .iter()
-            .filter(|(_, view)| {
-                view.video
+            .filter_map(|(id, view)| {
+                let presented = view
+                    .video
                     .header()
-                    .is_some_and(|h| self.core.accepts_view_frame(h))
-            })
-            .max_by_key(|(id, view)| {
-                let is_fg = self
+                    .is_some_and(|h| self.core.accepts_view_frame(h));
+                if !presented {
+                    return None;
+                }
+                let wid = self
                     .core
                     .retained
                     .get(id)
-                    .and_then(|a| a.target.window_id())
-                    .is_some_and(|wid| foreground_root == Some(wid));
-                (is_fg, view.focus_after_drag, **id)
+                    .and_then(|a| a.target.window_id());
+                let is_fg = wid.is_some_and(|w| foreground_root == Some(w));
+                let is_landing = last_landing == Some(*id);
+                let same_app = origin_app_id.is_some_and(|app| {
+                    wid.and_then(|w| self.core.windows.iter().find(|info| info.window_id == w))
+                        .is_some_and(|info| info.app_id == app)
+                });
+                let qualifies = is_fg || view.focus_after_drag || is_landing || same_app;
+                qualifies.then_some((
+                    (is_fg, view.focus_after_drag, is_landing, same_app, *id),
+                    *id,
+                    is_fg,
+                ))
             })
-            .map(|(id, _)| *id);
-        if let Some(target_id) = target_id {
-            for view in self.views.parked.values_mut() {
+            .max_by_key(|(rank, _, _)| *rank);
+        if let Some((_, target_id, matched_fg)) = best {
+            if let Some(view) = self.views.parked.get_mut(&target_id) {
                 view.focus_after_drag = false;
             }
             if let Some(view) = self.views.parked.get(&target_id) {
-                self.views.follow.changed = false;
+                // Keep foreground-follow armed if `WindowChanged(fg=true)` has
+                // not arrived on the control stream yet (e.g. fast UP or
+                // re-tear-out into a 3rd sibling), so late control state still
+                // converges focus cleanly.
+                self.views.follow.changed = !matched_fg;
                 view.viewer.show_mapping();
                 self.views.focus_request = Some(target_id);
             }
+        } else {
+            self.views.follow.changed = true;
         }
     }
 
@@ -1000,6 +1043,19 @@ impl Client {
         }
         if let Some(carrier_id) = retained_carrier_id {
             if self.view.gesture_carrier.is_none() {
+                if self.views.carrier_origin_app_id.is_none() {
+                    self.views.carrier_origin_app_id = self
+                        .pointer_route
+                        .source_header()
+                        .and_then(|h| h.mapping.window())
+                        .and_then(|(wid, _, _)| {
+                            self.core.windows.iter().find(|w| w.window_id == wid)
+                        })
+                        .map(|w| w.app_id);
+                }
+                if let Some(landing) = self.pointer_route.last_landing_attachment() {
+                    self.views.last_drag_landing = Some(landing);
+                }
                 self.view.gesture_carrier = self.view.attachment.take();
                 self.views.routes.retain(|id| id != carrier_id && live(id));
                 self.view
@@ -1021,7 +1077,8 @@ impl Client {
         let was_carrier = self.view.gesture_carrier.take().is_some();
         if was_carrier {
             self.promote_post_drag_focus();
-            self.view.viewer.exit_capture_carrier_mode();
+            self.views.carrier_origin_app_id = None;
+            self.views.last_drag_landing = None;
         }
         self.cancel_pointer_gesture();
         crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
@@ -1038,7 +1095,12 @@ impl Client {
         next_view.viewer.set_drag_passthrough(false);
         next_view.viewer.exit_capture_carrier_mode();
         let previous = std::mem::replace(&mut self.view, next_view);
-        previous.viewer.exit_capture_carrier_mode();
+        if !was_carrier {
+            // Never restore a normal GDI region on a dying capture carrier
+            // right before Drop/DestroyWindow, or DWM flashes a black frame
+            // over the surviving sibling window underneath.
+            previous.viewer.exit_capture_carrier_mode();
+        }
         self.views.native_selection_retries = 0;
         match previous.attachment {
             Some(id) if allowed && self.core.retained.contains_key(&id) => {
@@ -1380,12 +1442,15 @@ impl Client {
             .retain(|id| self.core.retained.contains_key(id));
         let action = if let Some(id) = self.views.close_requests.pop_first() {
             ViewAction::Close(id)
-        } else if let Some(id) = self.views.focus_request.take().filter(|id| {
-            self.views
-                .parked
-                .get(id)
-                .is_some_and(|v| v.viewer.has_input_focus())
-        }) {
+        } else if !self.core.releasing_view()
+            && !self.is_pointer_drag_active()
+            && let Some(id) = self.views.focus_request.take().filter(|id| {
+                self.views
+                    .parked
+                    .get(id)
+                    .is_some_and(|v| v.viewer.has_input_focus())
+            })
+        {
             self.views.native_selection = Some(id);
             ViewAction::Select(id)
         } else {

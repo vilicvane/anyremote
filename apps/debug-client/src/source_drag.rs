@@ -57,8 +57,10 @@ fn edges(g: &Geometry) -> [i64; 4] {
 
 pub(crate) struct SourceDrag {
     gesture: Gesture,
+    header: VideoHeader,
     attachment: u64,
     window: u64,
+    last_landing_attachment: Option<u64>,
     source: Geometry,
     local: [i32; 4],
     last_local: [i32; 4],
@@ -142,6 +144,20 @@ impl SourceDrag {
 
     pub fn button(&self) -> anyremote_input::Button {
         self.gesture.button()
+    }
+
+    pub fn header(&self) -> &VideoHeader {
+        &self.header
+    }
+
+    pub fn refresh_header(&mut self, header: &VideoHeader) {
+        if header.attachment == self.attachment {
+            self.header = header.clone();
+        }
+    }
+
+    pub fn last_landing_attachment(&self) -> Option<u64> {
+        self.last_landing_attachment
     }
 
     pub fn source_point(&self) -> MappedPointerPoint {
@@ -239,6 +255,9 @@ impl SourceDrag {
         screen: [i32; 2],
         over: Option<MappedPointerPoint>,
     ) -> bool {
+        if let Some(target) = over.filter(|p| p.attachment != self.attachment) {
+            self.last_landing_attachment = Some(target.attachment);
+        }
         self.gesture
             .root_motion(press, screen, over, self.release_deadline.is_none())
     }
@@ -259,6 +278,9 @@ impl SourceDrag {
         over: Option<MappedPointerPoint>,
         legacy_point: [i32; 2],
     ) -> Option<[i32; 2]> {
+        if let Some(target) = over.filter(|p| p.attachment != self.attachment) {
+            self.last_landing_attachment = Some(target.attachment);
+        }
         self.gesture.finish_root(
             press,
             screen,
@@ -657,20 +679,27 @@ impl Viewer {
                 return false;
             };
             let shift_down = GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0;
-            let other_viewer_at_top = cursor.y <= info.rcMonitor.top + 8 && {
-                let hit = WindowFromPoint(cursor);
-                let root = if hit.0.is_null() {
-                    HWND::default()
-                } else {
-                    GetAncestor(hit, GA_ROOT)
-                };
-                !root.0.is_null() && root != self.hwnd && state::registered(root).is_some()
+            // Skip `self.hwnd` and any passthrough drag surfaces so dragging a
+            // detached tab window up to a maximized sibling's top tab bar or
+            // left edge sees the sibling viewer underneath instead of triggering
+            // a local OS snap handoff that cancels the remote tab merge.
+            let underneath =
+                super::pointer::resolve_hit_excluding(cursor, WindowFromPoint(cursor), self.hwnd);
+            let root = if underneath.0.is_null() {
+                HWND::default()
+            } else {
+                GetAncestor(underneath, GA_ROOT)
             };
+            let over_other_viewer =
+                !root.0.is_null() && root != self.hwnd && state::registered(root).is_some();
+            if over_other_viewer && !shift_down {
+                return false;
+            }
             at_snap_edge(
                 info.rcMonitor,
                 [cursor.x, cursor.y],
                 shift_down,
-                other_viewer_at_top,
+                over_other_viewer && cursor.y <= info.rcMonitor.top + 8,
             )
         }
     }
@@ -1178,8 +1207,10 @@ impl Viewer {
         let was_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         Some(SourceDrag {
             gesture,
+            header: header.clone(),
             attachment: header.attachment,
             window,
+            last_landing_attachment: None,
             source: geometry.clone(),
             local,
             last_local: local,
@@ -1353,8 +1384,10 @@ impl SourceDrag {
                     point: origin.image,
                 },
             ),
+            header: sample,
             attachment: 10,
             window: 20,
+            last_landing_attachment: None,
             source,
             local: [30, 10, 194, 192],
             last_local: [30, 10, 194, 192],
@@ -1378,6 +1411,59 @@ impl SourceDrag {
 
     fn queue(&mut self, point: [i32; 2], over: Option<MappedPointerPoint>) {
         self.gesture.queue_point(point, over);
+    }
+
+    pub(crate) fn test_source_for_header(
+        hit: RequestId,
+        contact: u64,
+        epoch: u64,
+        screen: [i32; 2],
+        image: [i32; 2],
+        header: &VideoHeader,
+    ) -> Self {
+        let (window, source, _) = header.mapping.window().expect("window header");
+        let origin = crate::drag::PressOrigin {
+            screen,
+            local: image,
+            image,
+            pixels: header.size,
+            extent: header.size,
+        };
+        SourceDrag {
+            gesture: Gesture::root(
+                hit,
+                contact,
+                epoch,
+                origin,
+                MappedPointerPoint {
+                    attachment: header.attachment,
+                    mapping_id: header.mapping_id,
+                    point: image,
+                },
+            ),
+            header: header.clone(),
+            attachment: header.attachment,
+            window,
+            last_landing_attachment: None,
+            source: source.clone(),
+            local: source.window,
+            last_local: source.window,
+            monitor: HMONITOR::default(),
+            dpi: 96,
+            confirmed: BTreeMap::new(),
+            applied: header.mapping_id,
+            position_revision: source.position_revision,
+            translation: None,
+            remote_restore: None,
+            system_move_size: true,
+            was_maximized: false,
+            unmaximized_remote: false,
+            awaiting_foreground: false,
+            caption_offered: false,
+            local_caption: false,
+            follow: true,
+            release_deadline: None,
+        }
     }
 
     pub(crate) fn test_mapped(
@@ -2190,5 +2276,38 @@ mod tests {
         assert!(at_snap_edge(monitor, [1440, 4], false, false));
         // Maximized sibling mapped viewer covering top edge keeps tab merge intact.
         assert!(!at_snap_edge(monitor, [1440, 4], false, true));
+    }
+
+    #[test]
+    fn source_drag_retains_self_contained_header_and_tracks_last_landing_attachment() {
+        let mut d = SourceDrag::test_press();
+        assert_eq!(d.header().attachment, d.attachment);
+        assert_eq!(d.header().mapping_id, 1);
+        assert_eq!(d.last_landing_attachment(), None);
+
+        // Refreshing with a newer header for the same attachment updates it;
+        // a different attachment's header is ignored.
+        let mut newer = d.header().clone();
+        newer.mapping_id = 42;
+        d.refresh_header(&newer);
+        assert_eq!(d.header().mapping_id, 42);
+
+        let mut other = newer.clone();
+        other.attachment = d.attachment + 1;
+        other.mapping_id = 99;
+        d.refresh_header(&other);
+        assert_eq!(d.header().mapping_id, 42);
+
+        // Moving over another mapped window records `last_landing_attachment`,
+        // while moving back over self or empty space preserves that target.
+        let sibling_landing = MappedPointerPoint {
+            attachment: 2,
+            mapping_id: 15,
+            point: [80, 12],
+        };
+        assert!(d.move_at(d.contact(), [-540, 72], Some(sibling_landing)));
+        assert_eq!(d.last_landing_attachment(), Some(2));
+        assert!(d.move_at(d.contact(), [-530, 72], None));
+        assert_eq!(d.last_landing_attachment(), Some(2));
     }
 }
