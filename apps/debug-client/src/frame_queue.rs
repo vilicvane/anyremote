@@ -393,6 +393,7 @@ mod tests {
                 capture_timestamp_100ns: sequence as i64,
                 duration_100ns: 1,
                 keyframe,
+                codec: anyremote_session::media::VideoCodec::H264,
             },
             h264: vec![],
             alpha: None,

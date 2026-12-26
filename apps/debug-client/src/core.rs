@@ -199,6 +199,11 @@ pub(crate) struct ClientCore {
     media_controls_watching: bool,
     pub media_controls: Vec<anyremote_session::WindowMediaControls>,
     pub window_occlusion_supported: bool,
+    pub video_config_supported: bool,
+    pub host_video_codecs: Vec<anyremote_session::media::VideoCodec>,
+    pub local_hevc_decoder: bool,
+    pub active_video_codec: anyremote_session::media::VideoCodec,
+    pub persistent_video_stream: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -287,6 +292,11 @@ impl ClientCore {
             media_controls_watching: false,
             media_controls: Vec::new(),
             window_occlusion_supported: false,
+            video_config_supported: false,
+            host_video_codecs: Vec::new(),
+            local_hevc_decoder: false,
+            active_video_codec: anyremote_session::media::VideoCodec::H264,
+            persistent_video_stream: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -317,6 +327,27 @@ impl ClientCore {
     }
     pub fn retained_gesture(&self) -> Option<RetainedGestureLease> {
         self.gesture_lease
+    }
+
+    /// Downgrade the active session codec from HEVC to H.264 after a runtime
+    /// hardware decoder error without disconnecting the session.
+    pub fn downgrade_video_to_h264(&mut self, now: Instant) -> Result<()> {
+        if !self.local_hevc_decoder && self.active_video_codec == anyremote_session::media::VideoCodec::H264 {
+            return Ok(());
+        }
+        self.local_hevc_decoder = false;
+        self.active_video_codec = anyremote_session::media::VideoCodec::H264;
+        if self.connection == Connection::Connected && self.video_config_supported {
+            self.control(
+                0,
+                Command::ConfigureVideo {
+                    codec: anyremote_session::media::VideoCodec::H264,
+                    persistent_stream: self.persistent_video_stream,
+                },
+                now,
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1609,6 +1640,10 @@ impl ClientCore {
         self.media_controls_watching = false;
         self.media_controls.clear();
         self.window_occlusion_supported = false;
+        self.video_config_supported = false;
+        self.host_video_codecs.clear();
+        self.active_video_codec = anyremote_session::media::VideoCodec::H264;
+        self.persistent_video_stream = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1960,6 +1995,8 @@ impl ClientCore {
                 notifications,
                 media_controls,
                 window_occlusion,
+                video_config,
+                video_codecs,
                 desktop_text,
                 microphone,
                 ..
@@ -1986,6 +2023,10 @@ impl ClientCore {
                 self.media_controls_watching = false;
                 self.media_controls.clear();
                 self.window_occlusion_supported = *window_occlusion;
+                self.video_config_supported = *video_config;
+                self.host_video_codecs = video_codecs.clone();
+                self.active_video_codec = anyremote_session::media::VideoCodec::H264;
+                self.persistent_video_stream = false;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);
@@ -2004,6 +2045,23 @@ impl ClientCore {
                     self.log(json!({"event":"session_changed","previous":self.session,"current":session_id,"reattach_required":true}));
                 }
                 self.session = Some(*session_id);
+                if *video_config {
+                    let preferred_codec = if self.local_hevc_decoder
+                        && video_codecs.contains(&anyremote_session::media::VideoCodec::Hevc)
+                    {
+                        anyremote_session::media::VideoCodec::Hevc
+                    } else {
+                        anyremote_session::media::VideoCodec::H264
+                    };
+                    self.control(
+                        0,
+                        Command::ConfigureVideo {
+                            codec: preferred_codec,
+                            persistent_stream: true,
+                        },
+                        now,
+                    )?;
+                }
                 self.control(0, Command::WindowsSessionStatus, now)?;
                 self.control(0, Command::ListWindows, now)?;
                 self.control(0, Command::ListDisplays, now)?;
@@ -2513,6 +2571,19 @@ impl ClientCore {
                         self.send_input(vec![0], InputCommand::Release, now)?;
                     }
                 }
+            }
+            ServerEvent::VideoConfigured {
+                codec,
+                persistent_stream,
+                ..
+            } => {
+                self.active_video_codec = *codec;
+                self.persistent_video_stream = *persistent_stream;
+                self.log(json!({
+                    "event": "video_configured",
+                    "codec": codec,
+                    "persistent_stream": persistent_stream,
+                }));
             }
             ServerEvent::WindowClosed { window_id } => {
                 if self.remembered == Some(SelectionTarget::Window(*window_id)) {

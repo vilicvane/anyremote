@@ -6,6 +6,7 @@ mod contention;
 
 fn config() -> Config {
     Config {
+        codec: crate::VideoCodec::H264,
         coded_size: [64, 64],
         frame_rate: [60, 1],
         bitrate: 500_000,
@@ -18,6 +19,7 @@ fn config() -> Config {
 }
 fn decoder(size: [u32; 2]) -> Decoder {
     Decoder::new(
+        crate::VideoCodec::H264,
         size,
         [60, 1],
         DecodeSelection::Software,
@@ -86,7 +88,7 @@ fn software_frames_preserve_order_and_every_idr_restarts_a_decoder() {
         input.resize(64 * 64 * 3 / 2, 128);
         let time = index * 166_667;
         let wait = wait(&cancellation);
-        let packet = encoder
+        let (packet, _) = encoder
             .encode_nv12(&input, time, 166_667, index == 4, &wait)
             .unwrap();
         let context = format!(
@@ -144,7 +146,7 @@ fn malformed_samples_and_mismatched_sps_poison_reference_chains() {
     let cancellation = Cancellation::new().unwrap();
     let mut encoder = Encoder::new(config(), Selection::Software, None).unwrap();
     let input = vec![128; 64 * 64 * 3 / 2];
-    let first = encoder
+    let (first, _) = encoder
         .encode_nv12(&input, 0, 166_667, false, &wait(&cancellation))
         .unwrap();
     assert!(
@@ -309,6 +311,7 @@ fn d3d11_decoders_on_same_device_share_one_dxgi_manager_and_release_on_drop() {
 
     if let Ok(hw) = Device::new(DevicePolicy::Hardware) {
         let d1 = Decoder::new(
+            crate::VideoCodec::H264,
             [64, 64],
             [30, 1],
             DecodeSelection::D3d11,
@@ -317,6 +320,7 @@ fn d3d11_decoders_on_same_device_share_one_dxgi_manager_and_release_on_drop() {
             1024 * 1024,
         );
         let d2 = Decoder::new(
+            crate::VideoCodec::H264,
             [128, 64],
             [30, 1],
             DecodeSelection::D3d11,
@@ -341,6 +345,7 @@ fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
     assert!(Encoder::new(invalid, Selection::Software, None).is_err());
 
     let vbr = Config {
+        codec: crate::VideoCodec::H264,
         coded_size: [128, 128],
         frame_rate: [60, 1],
         bitrate: 4_000_000,
@@ -355,7 +360,7 @@ fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
     let mut dec = decoder(vbr.coded_size);
     let mut input = vec![180u8; 128 * 128];
     input.resize(128 * 128 * 3 / 2, 128);
-    let packet = encoder
+    let (packet, _) = encoder
         .encode_nv12(&input, 0, 166_667, false, &wait(&cancellation))
         .unwrap();
     let decoded = dec
@@ -431,4 +436,135 @@ fn vbv_buffer_bytes_bounds_burst_to_40ms_with_floor() {
     assert_eq!(vbv_buffer_bytes(12_000_000, Some(18_000_000)), 96 * 1024);
     assert_eq!(vbv_buffer_bytes(300_000, Some(600_000)), 96 * 1024);
     assert_eq!(vbv_buffer_bytes(24_000_000, None), 120_000);
+}
+
+#[test]
+fn hardware_hevc_encode_and_d3d11_decode_roundtrip_low_latency() {
+    let Ok(hw) = Device::new(anyremote_windows_graphics::DevicePolicy::Hardware) else {
+        return;
+    };
+    let enc_ok = crate::probe_hardware_encoder(hw.clone(), crate::VideoCodec::Hevc);
+    let dec_ok = crate::probe_d3d11_decoder(hw.clone(), crate::VideoCodec::Hevc);
+    eprintln!("HEVC probe on host GPU: hw_encoder={enc_ok} d3d11_decoder={dec_ok}");
+    if !enc_ok || !dec_ok {
+        return;
+    }
+
+    let cancellation = Cancellation::new().unwrap();
+    let desc = crate::StreamDescription {
+        stream_id: 77,
+        generation: 1,
+        size: [1920, 1080],
+    };
+    let mut enc = crate::Encoder::new(
+        hw.clone(),
+        desc,
+        crate::EncoderOptions {
+            backend: crate::EncoderBackend::Hardware,
+            codec: crate::VideoCodec::Hevc,
+            bitrate: 8_000_000,
+            peak_bitrate: Some(12_000_000),
+            frame_rate: [60, 1],
+            gop_frames: 65_535,
+            alpha: crate::AlphaMode::Opaque,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    eprintln!("HEVC encoder backend: {}", enc.backend_name());
+
+    let mut dec = crate::Decoder::new(
+        hw.clone(),
+        crate::DecoderOptions {
+            backend: crate::DecoderBackend::D3d11,
+            codec: crate::VideoCodec::Hevc,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for index in 0..5i64 {
+        let color: [u8; 4] = if index % 2 == 0 {
+            [40, 160, 220, 255]
+        } else {
+            [210, 80, 60, 255]
+        };
+        let mut pixels = Vec::with_capacity(1920 * 1080 * 4);
+        for _ in 0..(1920 * 1080) {
+            pixels.extend_from_slice(&color);
+        }
+        let image = hw
+            .upload(PixelFormat::Bgra8, [1920, 1080], &pixels, 1920 * 4)
+            .unwrap();
+        let wait = crate::Wait {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: &cancellation,
+        };
+        let packet = enc
+            .encode(
+                &image,
+                crate::FrameTiming {
+                    timestamp_100ns: index * 166_667,
+                    duration_100ns: 166_667,
+                },
+                wait,
+            )
+            .unwrap();
+        assert_eq!(packet.codec(), crate::VideoCodec::Hevc);
+        assert_eq!(packet.is_keyframe(), index == 0);
+        if index == 2 {
+            // Exercise decode_discard on an intermediate HEVC P-frame.
+            dec.decode_discard(&packet, wait).unwrap();
+            enc.set_bitrate(4_000_000, Some(6_000_000)).unwrap();
+        } else {
+            let decoded = dec.decode_native(&packet, wait).unwrap();
+            assert_eq!(decoded.image().format(), PixelFormat::Nv12);
+            assert_eq!(decoded.sequence(), (index + 1) as u64);
+            // Verify BT.709 color accuracy on the first IDR and final P-frame.
+            if index == 0 || index == 4 {
+                let converter =
+                    anyremote_windows_graphics::ColorConverter::new(hw.clone()).unwrap();
+                let bgra = converter.to_bgra(decoded.image()).unwrap();
+                let sample = bgra.crop([960, 540], [4, 4]).unwrap().readback().unwrap();
+                for ch in 0..3 {
+                    let diff = (i16::from(sample[ch]) - i16::from(color[ch])).abs();
+                    assert!(
+                        diff <= 8,
+                        "HEVC frame={index} channel={ch} got={} expected={}",
+                        sample[ch],
+                        color[ch]
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "HEVC frame={index} key={} bytes={} dec_backend={:?}",
+            packet.is_keyframe(),
+            packet.data().len(),
+            dec.backend_name(),
+        );
+    }
+
+    // Also probe minimum coded dimensions on hardware HEVC (e.g. small popup 128x64 vs 160x160).
+    for dim in [[64, 64], [128, 64], [160, 160], [301, 199]] {
+        let small = crate::Encoder::new(
+            hw.clone(),
+            crate::StreamDescription {
+                stream_id: 78,
+                generation: 1,
+                size: dim,
+            },
+            crate::EncoderOptions {
+                backend: crate::EncoderBackend::Hardware,
+                codec: crate::VideoCodec::Hevc,
+                bitrate: 2_000_000,
+                peak_bitrate: Some(4_000_000),
+                frame_rate: [60, 1],
+                gop_frames: 65_535,
+                alpha: crate::AlphaMode::Opaque,
+                ..Default::default()
+            },
+        );
+        eprintln!("HEVC encoder init for {dim:?}: ok={}", small.is_ok());
+    }
 }

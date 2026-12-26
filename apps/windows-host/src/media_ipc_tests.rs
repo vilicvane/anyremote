@@ -41,6 +41,7 @@ fn frame(alpha: Option<Vec<u8>>) -> VideoFrame {
             capture_timestamp_100ns: 100,
             duration_100ns: 166_667,
             keyframe: true,
+            codec: anyremote_session::media::VideoCodec::H264,
         },
         h264: vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
         alpha,
@@ -288,6 +289,9 @@ fn commands_preserve_scene_identity_and_are_individually_framed() {
         Command::RefreshFrame { attachment: 1 },
         Command::Keyframe { attachment: 1 },
         Command::SetBitrateScale { scale_pct: 65 },
+        Command::SetVideoCodec {
+            codec: anyremote_session::media::VideoCodec::Hevc,
+        },
         Command::Shutdown { operation: 11 },
     ];
     let mut wire = Vec::new();

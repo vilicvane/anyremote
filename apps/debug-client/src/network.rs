@@ -443,15 +443,20 @@ async fn connected(
         }
     });
     let server_stream_connection = connection.clone();
+    let persistent_video_frames = frames.clone();
+    let persistent_video_events = events.clone();
+    let persistent_video_telemetry = Arc::clone(telemetry);
     let passkey_acceptor = tokio::spawn(async move {
         let mut channels = JoinSet::new();
         let mut sync_channels = JoinSet::new();
+        let mut video_channels = JoinSet::new();
         let mut uac_active = false;
         let (uac_done_tx, mut uac_done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         loop {
             tokio::select! {
                 Some(_) = channels.join_next(), if !channels.is_empty() => {}
                 Some(_) = sync_channels.join_next(), if !sync_channels.is_empty() => {}
+                Some(_) = video_channels.join_next(), if !video_channels.is_empty() => {}
                 Some(()) = uac_done_rx.recv() => {
                     uac_active = false;
                 }
@@ -485,6 +490,46 @@ async fn connected(
                             if let Some(sync) = sync && sync_channels.len() < 16 {
                                 sync_channels.spawn(async move {
                                     let _ = sync.handle_incoming_stream(stream).await;
+                                });
+                            }
+                        }
+                        Ok(anyremote_session::uac::ServerStream::Video(mut stream)) => {
+                            if video_channels.len() < anyremote_session::MAX_MAPPED_WINDOWS * 2 {
+                                let frames = persistent_video_frames.clone();
+                                let events = persistent_video_events.clone();
+                                let telemetry = Arc::clone(&persistent_video_telemetry);
+                                let conn = server_stream_connection.clone();
+                                video_channels.spawn(async move {
+                                    loop {
+                                        match stream.recv_frame(Duration::from_secs(10)).await {
+                                            Ok(Some(frame)) => {
+                                                let mapping_id = frame.header.mapping_id;
+                                                telemetry.on_video();
+                                                if frames.push(frame) {
+                                                    (events.wake)();
+                                                }
+                                                if let Err(error) = stream.ack_frame(mapping_id).await {
+                                                    if conn.close_reason().is_none() {
+                                                        telemetry.on_media_error();
+                                                        let _ = events.try_send(Incoming::MediaError(
+                                                            format!("persistent video ack: {error:#}"),
+                                                        ));
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            Ok(None) => break,
+                                            Err(error) => {
+                                                if conn.close_reason().is_none() {
+                                                    telemetry.on_media_error();
+                                                    let _ = events.try_send(Incoming::MediaError(
+                                                        format!("{error:#}"),
+                                                    ));
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
                                 });
                             }
                         }

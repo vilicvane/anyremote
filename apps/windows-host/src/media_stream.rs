@@ -6,7 +6,7 @@ use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
-    media_delivery::{MediaDelivery, Picture, in_flight_limit},
+    media_delivery::{EncodeParams, MediaDelivery, Picture, in_flight_limit},
     media_ipc::{DragVisualSpec, VideoTier},
     native,
 };
@@ -113,6 +113,7 @@ struct Surface {
     device: Arc<Device>,
     wake: (u32, u32),
     capture_started_at: Instant,
+    last_observed: WindowSnapshot,
     last_layout_revision: u64,
     restarts: u8,
     wgc_frames: u64,
@@ -128,7 +129,10 @@ impl Surface {
     }
 
     fn poll(&mut self) -> Result<bool> {
-        let before = self.target.snapshot()?;
+        // Reuse the snapshot freshly captured by `media_worker::Configured::members`
+        // on this tick as the pre-WGC bracket; only re-query Win32 after `try_frame`
+        // when a candidate frame needs post-capture layout verification.
+        let before = self.last_observed.clone();
         if before.layout_revision != self.last_layout_revision {
             self.last_layout_revision = before.layout_revision;
             self.restarts = 0;
@@ -152,8 +156,10 @@ impl Surface {
                 before: before.clone(),
             });
         }
+        let mut refreshed_snapshot = None;
         let resolved = self.binding.resolve(|candidate| {
             let after = self.target.snapshot()?;
+            refreshed_snapshot = Some(after.clone());
             if !candidate.before.layout_matches(&after) {
                 return Ok(Bind::Discard);
             }
@@ -167,13 +173,16 @@ impl Surface {
                 origin,
             }))
         })?;
+        if let Some(after) = refreshed_snapshot {
+            self.last_observed = after;
+        }
         let (retry_after, max_restarts) = if self.wgc_frames == 0 {
             (INITIAL_NO_FRAME_RETRY_AFTER, MAX_NO_FRAME_RESTARTS)
         } else {
             (INITIAL_BIND_RETRY_AFTER, MAX_INITIAL_BIND_RESTARTS)
         };
         if !resolved
-            && self.needs_fresh_bind(&before)
+            && self.needs_fresh_bind(&self.last_observed)
             && self.restarts < max_restarts
             && self.capture_started_at.elapsed() >= retry_after
         {
@@ -268,6 +277,7 @@ pub(crate) struct MediaStream {
     allow_translation: bool,
     preserve_alpha: bool,
     video_tier: VideoTier,
+    video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     device: Arc<Device>,
     compositor: Compositor,
@@ -316,6 +326,7 @@ impl MediaStream {
             allow_translation: options.allow_translation,
             preserve_alpha: options.preserve_alpha,
             video_tier: options.video_tier,
+            video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
@@ -387,6 +398,7 @@ impl MediaStream {
                     surface.last_layout_revision = member.snapshot.layout_revision;
                     surface.restarts = 0;
                 }
+                surface.last_observed = member.snapshot.clone();
                 self.delivery
                     .dirty(surface.observe(&member.snapshot, self.allow_translation));
             } else {
@@ -407,6 +419,7 @@ impl MediaStream {
                         device: self.device.clone(),
                         wake,
                         capture_started_at: Instant::now(),
+                        last_observed: member.snapshot.clone(),
                         last_layout_revision: member.snapshot.layout_revision,
                         restarts: 0,
                         wgc_frames: 0,
@@ -457,6 +470,13 @@ impl MediaStream {
         self.delivery
             .set_max_in_flight(in_flight_limit(self.video_tier, self.rate_scale_pct));
     }
+
+    pub fn set_video_codec(&mut self, codec: anyremote_session::media::VideoCodec) {
+        if self.video_codec != codec {
+            self.video_codec = codec;
+            self.delivery.request_keyframe();
+        }
+    }
     pub fn diagnostic_summary(&self) -> String {
         let bound = self
             .order
@@ -497,7 +517,7 @@ impl MediaStream {
             .min()
     }
 
-    fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> Result<bool> {
+    fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> bool {
         current(
             &self.surfaces,
             &self.order,
@@ -526,23 +546,28 @@ impl MediaStream {
         if self.allow_translation {
             for bound in &mut surfaces {
                 if let Some(surface) = self.surfaces.get(&bound.snapshot.id.value())
-                    && let Ok(live) = surface.target.snapshot()
-                    && same_layout_state(&bound.snapshot, &live)
-                    && let Ok(origin) = native::capture_origin(&live, bound.image.size())
+                    && same_layout_state(&bound.snapshot, &surface.last_observed)
+                    && let Ok(origin) =
+                        native::capture_origin(&surface.last_observed, bound.image.size())
                 {
-                    bound.snapshot = live;
+                    bound.snapshot = surface.last_observed.clone();
                     bound.origin = origin;
                 }
             }
         }
+        let root = self
+            .surfaces
+            .get(&self.root.id().value())
+            .map(|surface| surface.last_observed.clone())
+            .context("missing root capture surface")?;
         let mut scene = Scene {
             revision: self.revision,
             surfaces,
             origin: [0, 0],
-            root: self.root.snapshot()?,
+            root,
             feedback: None,
         };
-        if !self.current(scene.surfaces.iter().map(|s| &s.snapshot))? {
+        if !self.current(scene.surfaces.iter().map(|s| &s.snapshot)) {
             return Ok(());
         }
         let layers: Vec<_> = scene
@@ -578,9 +603,12 @@ impl MediaStream {
                 mapping,
                 captured,
             },
-            self.preserve_alpha,
-            self.video_tier,
-            self.rate_scale_pct,
+            EncodeParams {
+                preserve_alpha: self.preserve_alpha,
+                video_tier: self.video_tier,
+                video_codec: self.video_codec,
+                rate_scale_pct: self.rate_scale_pct,
+            },
         )
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
@@ -596,12 +624,12 @@ impl MediaStream {
             {
                 return Ok(false);
             }
-            current(
+            Ok(current(
                 surfaces,
                 order,
                 scene.surfaces.iter().map(|s| &s.snapshot),
                 allow_translation,
-            )
+            ))
         })?;
         if result.is_some() {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
@@ -614,30 +642,30 @@ fn current<'a>(
     order: &[u64],
     snapshots: impl Iterator<Item = &'a WindowSnapshot>,
     allow_translation: bool,
-) -> Result<bool> {
+) -> bool {
     let snapshots: Vec<_> = snapshots.collect();
     if snapshots
         .iter()
         .map(|s| s.id.value())
         .ne(order.iter().copied())
     {
-        return Ok(false);
+        return false;
     }
     for snapshot in snapshots {
         let Some(current) = surfaces.get(&snapshot.id.value()) else {
-            return Ok(false);
+            return false;
         };
-        let live = current.target.snapshot()?;
+        let live = &current.last_observed;
         let matches = if allow_translation {
-            same_layout_state(snapshot, &live)
+            same_layout_state(snapshot, live)
         } else {
-            same_input(snapshot, &live)
+            same_input(snapshot, live)
         };
         if !matches {
-            return Ok(false);
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 fn same_layout_state(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {

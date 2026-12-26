@@ -34,6 +34,7 @@ fn picture(source: &WindowSnapshot, attachment: u64, sequence: u64) -> VideoFram
             capture_timestamp_100ns: 0,
             duration_100ns: 1,
             keyframe: false,
+            codec: anyremote_session::media::VideoCodec::H264,
         },
         h264: vec![0, 0, 1, 0x41],
         alpha: None,

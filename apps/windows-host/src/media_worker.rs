@@ -2,6 +2,7 @@
 use crate::{
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
+    media_heartbeat::MediaHeartbeat,
     media_ipc::{self, Command, Event, SceneSource, SceneSpec, SurfaceSpec},
     media_stream::{MediaStream, MediaStreamOptions, VisualWorker},
     monitor_media::{MonitorMedia, observe_capture_displays},
@@ -16,7 +17,7 @@ use anyremote_windows_control::{TrackedWindow, WindowTracker};
 use anyremote_windows_graphics::{Device, DevicePolicy};
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, Stdout},
+    io::{self, BufReader, BufWriter, Stdout},
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
@@ -28,21 +29,47 @@ use windows::Win32::{
 
 const WAKE: u32 = WM_APP + 42;
 const COMMAND_CAPACITY: usize = media_ipc::COMMAND_CAPACITY;
+const STDOUT_PIPE_BUFFER_BYTES: usize = 512 * 1024;
+const STDIN_PIPE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-struct Output(Arc<Mutex<Stdout>>);
+struct Output {
+    writer: Arc<Mutex<BufWriter<Stdout>>>,
+    heartbeat: Option<Arc<MediaHeartbeat>>,
+}
 impl Output {
+    fn new(heartbeat: Option<Arc<MediaHeartbeat>>) -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(BufWriter::with_capacity(
+                STDOUT_PIPE_BUFFER_BYTES,
+                io::stdout(),
+            ))),
+            heartbeat,
+        }
+    }
+
     fn event(&self, event: Event) -> Result<()> {
-        media_ipc::write_event(&mut *self.0.lock().expect("media output poisoned"), &event)
+        media_ipc::write_event(
+            &mut *self.writer.lock().expect("media output poisoned"),
+            &event,
+        )
     }
 
     /// The parent supervises synchronous WGC/driver calls independently from
-    /// the encoder job. An idle capture never starts a supervision deadline.
+    /// the encoder job. When a shared-memory supervision heartbeat is attached,
+    /// updates stay lock-free without per-frame JSON pipe flushes.
     fn work<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.event(Event::Busy { active: true })?;
-        let result = work();
-        self.event(Event::Busy { active: false })?;
-        result
+        if let Some(heartbeat) = &self.heartbeat {
+            let started = heartbeat.begin_busy();
+            let result = work();
+            heartbeat.end_busy(started);
+            result
+        } else {
+            self.event(Event::Busy { active: true })?;
+            let result = work();
+            self.event(Event::Busy { active: false })?;
+            result
+        }
     }
 }
 
@@ -74,6 +101,12 @@ impl WorkerStream {
         match self {
             Self::Window(s) => s.set_bitrate_scale(scale_pct),
             Self::Monitor(s) => s.set_bitrate_scale(scale_pct),
+        }
+    }
+    fn set_video_codec(&mut self, codec: anyremote_session::media::VideoCodec) {
+        match self {
+            Self::Window(s) => s.set_video_codec(codec),
+            Self::Monitor(s) => s.set_video_codec(codec),
         }
     }
     fn diagnostic_summary(&self) -> String {
@@ -237,6 +270,7 @@ struct Worker {
     output: Output,
     software: bool,
     diagnostics: bool,
+    video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     thread: u32,
 }
@@ -265,6 +299,7 @@ impl Worker {
                 }
             };
             let output = self.output.clone();
+            let encode_started = std::sync::atomic::AtomicU64::new(0);
             self.encoder = Some(EncoderWorker::new_supervised(
                 device.clone(),
                 self.software,
@@ -272,11 +307,27 @@ impl Worker {
                 WAKE,
                 self.diagnostics,
                 move |attachment, active| {
-                    output.event(if active {
-                        Event::Encoding { attachment }
+                    if let Some(heartbeat) = &output.heartbeat {
+                        if active {
+                            encode_started.store(
+                                heartbeat.begin_encoding(attachment),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        } else {
+                            let started =
+                                encode_started.swap(0, std::sync::atomic::Ordering::Relaxed);
+                            if started != 0 {
+                                heartbeat.end_encoding(started);
+                            }
+                        }
+                        Ok(())
                     } else {
-                        Event::Encoded { attachment }
-                    })
+                        output.event(if active {
+                            Event::Encoding { attachment }
+                        } else {
+                            Event::Encoded { attachment }
+                        })
+                    }
                 },
             )?);
             self.device = Some(device);
@@ -354,6 +405,7 @@ impl Worker {
                         },
                     )?;
                     stream.set_bitrate_scale(self.rate_scale_pct);
+                    stream.set_video_codec(self.video_codec);
                     configured.stream = Some(WorkerStream::Window(stream));
                 }
                 if let Some(WorkerStream::Window(stream)) = &mut configured.stream {
@@ -398,6 +450,7 @@ impl Worker {
                         (self.thread, WAKE),
                     )?;
                     stream.set_bitrate_scale(self.rate_scale_pct);
+                    stream.set_video_codec(self.video_codec);
                     configured.stream = Some(WorkerStream::Monitor(stream));
                 }
             }
@@ -557,6 +610,14 @@ impl Worker {
                     stream.set_bitrate_scale(self.rate_scale_pct);
                 }
             }
+            Command::SetVideoCodec { codec } => {
+                self.video_codec = codec;
+                if let Some(configured) = &mut self.configured
+                    && let Some(stream) = &mut configured.stream
+                {
+                    stream.set_video_codec(codec);
+                }
+            }
             Command::Shutdown { operation } => {
                 self.shutdown()?;
                 self.output.event(Event::Applied { operation })?;
@@ -587,8 +648,16 @@ fn scene_invalidated(error: &anyhow::Error) -> bool {
         })
 }
 
-pub(crate) fn run(software: bool, diagnostics: bool) -> Result<()> {
-    let output = Output(Arc::new(Mutex::new(io::stdout())));
+pub(crate) fn run(
+    software: bool,
+    diagnostics: bool,
+    heartbeat_handle: Option<usize>,
+) -> Result<()> {
+    let heartbeat = heartbeat_handle
+        .map(MediaHeartbeat::open_inherited)
+        .transpose()?
+        .map(Arc::new);
+    let output = Output::new(heartbeat);
     // The parent can place this process in its job before authorizing native work.
     output.event(Event::Ready)?;
     let result = run_inner(software, diagnostics, &output);
@@ -620,7 +689,7 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
     std::thread::Builder::new()
         .name("media-command-reader".into())
         .spawn(move || {
-            let mut input = io::stdin().lock();
+            let mut input = BufReader::with_capacity(STDIN_PIPE_BUFFER_BYTES, io::stdin().lock());
             loop {
                 let command = media_ipc::read_command(&mut input);
                 let failed = command.is_err();
@@ -642,6 +711,7 @@ fn run_inner(software: bool, diagnostics: bool, output: &Output) -> Result<()> {
         output: output.clone(),
         software,
         diagnostics,
+        video_codec: anyremote_session::media::VideoCodec::H264,
         rate_scale_pct: 100,
         thread,
     };

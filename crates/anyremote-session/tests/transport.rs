@@ -89,6 +89,7 @@ fn frame() -> VideoFrame {
             capture_timestamp_100ns: 1,
             duration_100ns: 166667,
             keyframe: true,
+            codec: anyremote_session::media::VideoCodec::H264,
         },
         h264: vec![
             0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80,
@@ -520,5 +521,54 @@ async fn start_video_owned_pipelines_multiple_frames_and_acknowledges() -> anyho
     let mut seqs = vec![r1.header.sequence, r2.header.sequence];
     seqs.sort();
     assert_eq!(seqs, vec![10, 11]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn arv2_persistent_video_stream_preserves_fifo_order_and_acks() -> anyhow::Result<()> {
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (sender, accepted) = tokio::try_join!(
+        anyremote_session::VideoStreamSender::open(&host.connection, true, deadline),
+        anyremote_session::uac::ServerStream::accept(&client.connection),
+    )?;
+    let anyremote_session::uac::ServerStream::Video(mut receiver) = accepted else {
+        anyhow::bail!("expected ARV2 video stream");
+    };
+    let (mut writer, mut acks) = sender.split();
+
+    let mut f1 = frame();
+    f1.header.mapping_id = 101;
+    f1.header.sequence = 1;
+    let mut f2 = frame();
+    f2.header.mapping_id = 102;
+    f2.header.sequence = 2;
+    f2.header.keyframe = false;
+    f2.h264 = vec![0, 0, 1, 0x41, 0x99];
+    f2.alpha = None;
+
+    let recv_task = tokio::spawn(async move {
+        let r1 = receiver.recv_frame(Duration::from_secs(3)).await?.unwrap();
+        receiver.ack_frame(r1.header.mapping_id).await?;
+        let r2 = receiver.recv_frame(Duration::from_secs(3)).await?.unwrap();
+        receiver.ack_frame(r2.header.mapping_id).await?;
+        let eof = receiver.recv_frame(Duration::from_secs(3)).await?;
+        assert!(eof.is_none());
+        Ok::<_, anyhow::Error>((r1, r2))
+    });
+
+    writer.write_frame(f1.clone(), deadline).await?;
+    writer.set_priority(false);
+    writer.write_frame(f2.clone(), deadline).await?;
+    assert_eq!(acks.recv_ack().await?, Some(101));
+    assert_eq!(acks.recv_ack().await?, Some(102));
+    writer.finish();
+    assert_eq!(acks.recv_ack().await?, None);
+
+    let (r1, r2) = recv_task.await??;
+    assert_eq!(r1, f1);
+    assert_eq!(r2, f2);
     Ok(())
 }

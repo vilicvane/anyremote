@@ -173,7 +173,7 @@ impl MediaSender {
         Ok(async move {
             let _credit = permit;
             tokio::time::timeout_at(deadline.into(), async {
-                media::write_frame(&mut guard.stream, &frame).await?;
+                media::write_frame_quinn(&mut guard.stream, frame, true).await?;
                 guard.stream.finish()?;
                 let stopped = guard.stream.stopped().await?;
                 ensure!(stopped.is_none(), "receiver cancelled media frame");
@@ -330,6 +330,191 @@ impl Drop for SendGuard {
     fn drop(&mut self) {
         if !self.complete {
             let _ = self.stream.reset(ABANDONED.into());
+        }
+    }
+}
+
+/// Persistent per-attachment bidirectional `ARV2` QUIC video stream opened by
+/// the server. Frames stream strictly FIFO on the send half while the client
+/// returns 8-byte big-endian `mapping_id` ACKs on the receive half.
+pub struct VideoStreamSender {
+    writer: VideoStreamWriter,
+    acks: VideoStreamAckReader,
+}
+
+impl VideoStreamSender {
+    pub async fn open(
+        connection: &Connection,
+        high_priority: bool,
+        deadline: Instant,
+    ) -> Result<Self> {
+        tokio::time::timeout_at(deadline.into(), async {
+            let (mut send, recv) = connection.open_bi().await?;
+            let priority = persistent_video_priority(high_priority);
+            send.set_priority(priority)?;
+            send.write_all(&media::STREAM_MAGIC).await?;
+            Ok(Self {
+                writer: VideoStreamWriter {
+                    send,
+                    priority,
+                    complete: false,
+                },
+                acks: VideoStreamAckReader {
+                    recv,
+                    complete: false,
+                },
+            })
+        })
+        .await
+        .context("persistent video stream open deadline expired")?
+    }
+
+    pub fn split(self) -> (VideoStreamWriter, VideoStreamAckReader) {
+        (self.writer, self.acks)
+    }
+}
+
+fn persistent_video_priority(high_priority: bool) -> i32 {
+    if high_priority {
+        ACTIVE_VIDEO_PRIORITY_TOP
+    } else {
+        BACKGROUND_VIDEO_PRIORITY_TOP
+    }
+}
+
+/// Send half of a persistent `ARV2` video stream. Dropping without calling
+/// [`Self::finish`] resets the QUIC stream so stale in-flight frames are dropped.
+pub struct VideoStreamWriter {
+    send: SendStream,
+    priority: i32,
+    complete: bool,
+}
+
+impl VideoStreamWriter {
+    pub fn set_priority(&mut self, high_priority: bool) {
+        let next = persistent_video_priority(high_priority);
+        if self.priority != next && self.send.set_priority(next).is_ok() {
+            self.priority = next;
+        }
+    }
+
+    pub async fn write_frame(&mut self, frame: VideoFrame, deadline: Instant) -> Result<()> {
+        tokio::time::timeout_at(
+            deadline.into(),
+            media::write_frame_quinn(&mut self.send, frame, false),
+        )
+        .await
+        .context("media transmission deadline expired")?
+    }
+
+    pub fn finish(mut self) {
+        let _ = self.send.finish();
+        self.complete = true;
+    }
+}
+
+impl Drop for VideoStreamWriter {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.send.reset(ABANDONED.into());
+        }
+    }
+}
+
+/// Receive half of a persistent `ARV2` video stream reading 8-byte client ACKs.
+pub struct VideoStreamAckReader {
+    recv: RecvStream,
+    complete: bool,
+}
+
+impl VideoStreamAckReader {
+    pub async fn recv_ack(&mut self) -> Result<Option<u64>> {
+        let mut first = [0u8; 1];
+        match self.recv.read(&mut first).await? {
+            None => {
+                self.complete = true;
+                Ok(None)
+            }
+            Some(0) => {
+                self.complete = true;
+                Ok(None)
+            }
+            Some(_) => {
+                let mut buf = [first[0], 0, 0, 0, 0, 0, 0, 0];
+                self.recv.read_exact(&mut buf[1..]).await?;
+                Ok(Some(u64::from_be_bytes(buf)))
+            }
+        }
+    }
+
+    pub fn finish(mut self) {
+        let _ = self.recv.stop(0u32.into());
+        self.complete = true;
+    }
+}
+
+impl Drop for VideoStreamAckReader {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.recv.stop(ABANDONED.into());
+        }
+    }
+}
+
+/// Client-side persistent `ARV2` video stream receiver.
+pub struct VideoStreamReceiver {
+    send: SendStream,
+    recv: RecvStream,
+    complete: bool,
+}
+
+impl VideoStreamReceiver {
+    pub(crate) fn from_accepted(send: SendStream, recv: RecvStream) -> Result<Self> {
+        // Reverse 8-byte frame ACKs stay high priority alongside control/input.
+        send.set_priority(0)?;
+        Ok(Self {
+            send,
+            recv,
+            complete: false,
+        })
+    }
+
+    /// Receive the next sequential video frame. Returns `Ok(None)` on clean
+    /// stream FIN (e.g. when the server retires the attachment).
+    pub async fn recv_frame(&mut self, frame_timeout: Duration) -> Result<Option<VideoFrame>> {
+        ensure!(!frame_timeout.is_zero(), "frame timeout must be positive");
+        let mut first = [0u8; 1];
+        let Some(read) = self.recv.read(&mut first).await? else {
+            let _ = self.send.finish();
+            self.complete = true;
+            return Ok(None);
+        };
+        if read == 0 {
+            let _ = self.send.finish();
+            self.complete = true;
+            return Ok(None);
+        }
+        let frame = tokio::time::timeout(
+            frame_timeout,
+            media::read_payload_after_first_byte(&mut self.recv, first[0]),
+        )
+        .await
+        .context("media receive deadline expired")??;
+        Ok(Some(frame))
+    }
+
+    /// Acknowledge receipt of `mapping_id` back to the host for flow control.
+    pub async fn ack_frame(&mut self, mapping_id: u64) -> Result<()> {
+        self.send.write_all(&mapping_id.to_be_bytes()).await?;
+        Ok(())
+    }
+}
+
+impl Drop for VideoStreamReceiver {
+    fn drop(&mut self) {
+        if !self.complete {
+            let _ = self.send.reset(ABANDONED.into());
+            let _ = self.recv.stop(ABANDONED.into());
         }
     }
 }

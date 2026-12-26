@@ -21,6 +21,7 @@ pub use pairing::{
 pub use protocol::*;
 pub use state::SessionState;
 pub use transport::{
-    AudioSender, Identity, Link, MediaPacket, MediaReceiver, MediaSender, Server, connect,
+    AudioSender, Identity, Link, MediaPacket, MediaReceiver, MediaSender, Server,
+    VideoStreamAckReader, VideoStreamReceiver, VideoStreamSender, VideoStreamWriter, connect,
     format_connection_stats, generate_identity_pair, read_message, write_message,
 };

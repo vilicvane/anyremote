@@ -60,6 +60,8 @@ mod media_controls;
 #[cfg(windows)]
 mod media_delivery;
 #[cfg(windows)]
+mod media_heartbeat;
+#[cfg(windows)]
 mod media_ipc;
 #[cfg(windows)]
 mod media_process;
@@ -197,14 +199,23 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         args.next();
         let mut software = false;
         let mut diagnostics = false;
-        for arg in args {
+        let mut heartbeat_handle = None;
+        while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--software" => software = true,
                 "--diagnostics" => diagnostics = true,
+                "--heartbeat-handle" => {
+                    heartbeat_handle = Some(
+                        args.next()
+                            .context("--heartbeat-handle needs a handle integer")?
+                            .parse::<usize>()
+                            .context("invalid --heartbeat-handle")?,
+                    );
+                }
                 _ => anyhow::bail!("unknown media worker argument"),
             }
         }
-        return media_worker::run(software, diagnostics);
+        return media_worker::run(software, diagnostics, heartbeat_handle);
     }
     if std::env::args().nth(1).as_deref() == Some("--uac-helper") {
         args.next();

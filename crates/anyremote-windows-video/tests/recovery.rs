@@ -41,6 +41,7 @@ fn decoder_options() -> DecoderOptions {
         backend: DecoderBackend::Software,
         max_frame_bytes: 2 * 1024 * 1024,
         max_packet_bytes: 256 * 1024,
+        ..Default::default()
     }
 }
 

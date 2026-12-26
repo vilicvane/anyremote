@@ -787,6 +787,8 @@ mod placement_tests {
                 notifications: false,
                 media_controls: false,
                 window_occlusion: false,
+                video_config: false,
+                video_codecs: Vec::new(),
                 app_audio: false,
                 app_audio_opus10: false,
                 microphone: false,

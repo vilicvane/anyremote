@@ -2,7 +2,7 @@
 use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
-    media_delivery::{MediaDelivery, Picture},
+    media_delivery::{EncodeParams, MediaDelivery, Picture},
     media_ipc::{MonitorSpec, VideoTier},
     native,
 };
@@ -28,6 +28,7 @@ pub(crate) struct MonitorMedia {
     bound: Option<Bound>,
     wgc_frames: u64,
     encoded_frames: u64,
+    video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     delivery: MediaDelivery<DisplayObservation>,
     compositor: Compositor,
@@ -71,6 +72,7 @@ impl MonitorMedia {
             bound: None,
             wgc_frames: 0,
             encoded_frames: 0,
+            video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
             delivery: MediaDelivery::new(identity.id)?,
             compositor: Compositor::new(device)?,
@@ -103,6 +105,13 @@ impl MonitorMedia {
                 VideoTier::Active,
                 self.rate_scale_pct,
             ));
+    }
+
+    pub fn set_video_codec(&mut self, codec: anyremote_session::media::VideoCodec) {
+        if self.video_codec != codec {
+            self.video_codec = codec;
+            self.delivery.request_keyframe();
+        }
     }
     pub fn diagnostic_summary(&self) -> String {
         format!(
@@ -171,9 +180,12 @@ impl MonitorMedia {
                 mapping: self.spec.mapping()?,
                 captured: bound.captured,
             },
-            false,
-            VideoTier::Active,
-            self.rate_scale_pct,
+            EncodeParams {
+                preserve_alpha: false,
+                video_tier: VideoTier::Active,
+                video_codec: self.video_codec,
+                rate_scale_pct: self.rate_scale_pct,
+            },
         )
     }
 

@@ -28,6 +28,7 @@ pub(crate) struct VideoUpdate {
     pub keyframe: Option<u64>,
     pub presented: bool,
     pub decode_failed: bool,
+    pub hevc_decode_failed: bool,
 }
 struct Sample {
     id: u64,
@@ -271,11 +272,15 @@ impl VideoView {
                 }
                 Ok(_) => {}
                 Err(error) => {
+                    let is_hevc = error
+                        .downcast_ref::<crate::decode_worker::HevcDecodeError>()
+                        .is_some();
                     crate::log_diagnostic(&format!(
-                        "video decode error: attachment={} err={error:#}",
+                        "video decode error: attachment={} hevc={is_hevc} err={error:#}",
                         attachment.id
                     ));
                     self.update.decode_failed = true;
+                    self.update.hevc_decode_failed |= is_hevc;
                     self.record_error(0, "decode", error);
                     self.recover()?;
                 }

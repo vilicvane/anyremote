@@ -66,9 +66,32 @@ mod viewport_placement;
 mod viewport_resize;
 use cleanup::CleanupRecovery;
 
+fn probe_host_video_codecs(software: bool) -> Vec<anyremote_session::media::VideoCodec> {
+    let mut codecs = Vec::new();
+    if !software
+        && let Ok(device) = anyremote_windows_graphics::Device::new(
+            anyremote_windows_graphics::DevicePolicy::Hardware,
+        )
+        && anyremote_windows_video::probe_hardware_encoder(
+            device,
+            anyremote_windows_video::VideoCodec::Hevc,
+        )
+    {
+        codecs.push(anyremote_session::media::VideoCodec::Hevc);
+    }
+    codecs.push(anyremote_session::media::VideoCodec::H264);
+    crate::diagnostic!("host video codecs advertised: {codecs:?}");
+    codecs
+}
+
 pub(crate) struct VideoDelivery {
     pub frame: VideoFrame,
     pub high_priority: bool,
+}
+
+pub(crate) enum VideoTx {
+    Frame(Box<VideoDelivery>),
+    Retire(u64),
 }
 
 pub(crate) enum Outbound {
@@ -102,7 +125,8 @@ pub(crate) enum Message {
     Connect {
         peer: String,
         events: crate::network::outbox::Sender,
-        media: mpsc::Sender<VideoDelivery>,
+        media: mpsc::Sender<VideoTx>,
+        persistent_video: std::sync::Arc<std::sync::atomic::AtomicBool>,
         audio: mpsc::Sender<crate::audio::Delivery>,
         microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
         cancellation: Cancellation,
@@ -179,7 +203,8 @@ pub(crate) struct Settings {
 struct Client {
     peer: String,
     events: crate::network::outbox::Sender,
-    media: mpsc::Sender<VideoDelivery>,
+    media: mpsc::Sender<VideoTx>,
+    persistent_video: std::sync::Arc<std::sync::atomic::AtomicBool>,
     audio: mpsc::Sender<crate::audio::Delivery>,
     microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
     cancellation: Cancellation,
@@ -229,6 +254,7 @@ struct Runtime {
     parallel: parallel_views::Views,
     pending_attaches: parallel_views::attach_wait::AttachWait,
     media_routes: media_routes::Routes,
+    video_codecs: Vec<anyremote_session::media::VideoCodec>,
     worker: Rc<RefCell<MediaProcess>>,
     worker_error: Option<Failure>,
     diagnostics: bool,
@@ -432,6 +458,7 @@ pub(crate) fn run(
                 settings.fixture,
                 thread_id,
             ),
+            video_codecs: probe_host_video_codecs(settings.software),
             worker,
             worker_error: None,
             diagnostics: settings.fixture,
@@ -950,6 +977,7 @@ impl Runtime {
                 peer,
                 events,
                 media,
+                persistent_video,
                 audio,
                 microphone,
                 cancellation,
@@ -963,12 +991,19 @@ impl Runtime {
                             peer,
                             events,
                             media,
+                            persistent_video,
                             audio,
                             microphone,
                             cancellation,
                             telemetry,
                         },
                     );
+                    if self.clients.len() == 1 {
+                        // Reset codec to H.264 until the new peer explicitly
+                        // negotiates HEVC via Command::ConfigureVideo.
+                        self.media_routes
+                            .set_video_codec(anyremote_session::media::VideoCodec::H264);
+                    }
                     let workspace_displays = self.open_workspace_displays(connection);
                     let exclusive_session = self.workspace_drag
                         || self
@@ -1001,6 +1036,8 @@ impl Runtime {
                             notifications: self.desktop_authorized,
                             media_controls: self.desktop_authorized,
                             window_occlusion: self.authority.allowed(),
+                            video_config: self.authority.allowed(),
+                            video_codecs: self.video_codecs.clone(),
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),
@@ -1575,6 +1612,37 @@ impl Runtime {
                     connection,
                     ServerEvent::WindowOcclusionSet {
                         request_id: request.id,
+                    },
+                );
+            }
+            Command::ConfigureVideo {
+                codec,
+                persistent_stream,
+            } => {
+                ensure!(
+                    self.authority.allowed(),
+                    "video configuration is unavailable"
+                );
+                let active_codec = if self.video_codecs.contains(&codec) {
+                    codec
+                } else {
+                    anyremote_session::media::VideoCodec::H264
+                };
+                if let Some(client) = self.clients.get(&connection) {
+                    client
+                        .persistent_video
+                        .store(persistent_stream, std::sync::atomic::Ordering::Release);
+                }
+                self.media_routes.set_video_codec(active_codec);
+                crate::diagnostic!(
+                    "video configured: connection={connection} codec={active_codec:?} persistent_stream={persistent_stream}"
+                );
+                self.control_event(
+                    connection,
+                    ServerEvent::VideoConfigured {
+                        request_id: request.id,
+                        codec: active_codec,
+                        persistent_stream,
                     },
                 );
             }
@@ -2178,6 +2246,9 @@ impl Runtime {
             let result = view.retire(&mut self.state)?;
             let placement = self.retire_parked_placement(attachment);
             self.media_routes.retire(attachment);
+            if let Some(client) = self.clients.get(&connection) {
+                let _ = client.media.try_send(VideoTx::Retire(attachment));
+            }
             return Ok(if result == CleanupResult::Complete {
                 placement
             } else {
@@ -2205,6 +2276,9 @@ impl Runtime {
             .expect("attachment checked")
             .retire(&mut self.state, text);
         self.media_routes.retire(attachment);
+        if let Some(client) = self.clients.get(&connection) {
+            let _ = client.media.try_send(VideoTx::Retire(attachment));
+        }
         if self.drag_boosted_attachment == Some(attachment) {
             self.drag_boosted_attachment = None;
         }
@@ -3717,6 +3791,9 @@ impl Runtime {
         } = *window;
         drop(stream);
         self.media_routes.retire(attachment);
+        if let Some(client) = self.clients.get(&connection) {
+            let _ = client.media.try_send(VideoTx::Retire(attachment));
+        }
         let now = Instant::now();
         let mut retained = crate::attachment::RetainedDrag {
             connection_id: connection,

@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+bytes = "1"
 anyremote-input = { path = "../anyremote-input" }
 anyremote-text = { path = "../anyremote-text" }
 serde.workspace = true

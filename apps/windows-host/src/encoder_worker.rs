@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{
     AlphaMode, Cancellation, EncodedFrame, Encoder, EncoderBackend, EncoderOptions, FrameTiming,
-    StreamDescription, Wait,
+    StreamDescription, VideoCodec, Wait,
 };
 use std::{
     sync::{
@@ -61,6 +61,18 @@ const OCCLUDED_ADAPTIVE_FLOOR_MEAN: u32 = 200_000;
 const OCCLUDED_ADAPTIVE_FLOOR_PEAK: u32 = 350_000;
 
 pub(crate) const MIN_RATE_SCALE_PCT: u8 = 15;
+// Hardware NVENC HEVC rejects surfaces smaller than ~144 px on either axis;
+// tiny popups and tray menus fall back seamlessly to hardware H.264.
+const MIN_HEVC_DIMENSION: u32 = 160;
+// HEVC achieves equal or better text/UI sharpness at ~30% lower bitrate than H.264.
+const HEVC_BITRATE_PCT: u64 = 70;
+
+fn to_video_codec(codec: anyremote_session::media::VideoCodec) -> VideoCodec {
+    match codec {
+        anyremote_session::media::VideoCodec::H264 => VideoCodec::H264,
+        anyremote_session::media::VideoCodec::Hevc => VideoCodec::Hevc,
+    }
+}
 
 #[cfg(test)]
 fn bitrate_for_size(size: [u32; 2], tier: VideoTier) -> (u32, u32) {
@@ -68,6 +80,15 @@ fn bitrate_for_size(size: [u32; 2], tier: VideoTier) -> (u32, u32) {
 }
 
 fn bitrate_for_size_scaled(size: [u32; 2], tier: VideoTier, scale_pct: u8) -> (u32, u32) {
+    bitrate_for_size_codec_scaled(size, tier, VideoCodec::H264, scale_pct)
+}
+
+fn bitrate_for_size_codec_scaled(
+    size: [u32; 2],
+    tier: VideoTier,
+    codec: VideoCodec,
+    scale_pct: u8,
+) -> (u32, u32) {
     let (ref_mean, ref_peak, min_mean, max_mean, min_peak, max_peak, floor_mean, floor_peak) =
         match tier {
             VideoTier::Active => (
@@ -111,28 +132,38 @@ fn bitrate_for_size_scaled(size: [u32; 2], tier: VideoTier, scale_pct: u8) -> (u
         .div_ceil(REFERENCE_PIXELS)
         .clamp(u64::from(min_peak), u64::from(max_peak))
         .max(base_mean);
+    let codec_pct = match codec {
+        VideoCodec::H264 => 100,
+        VideoCodec::Hevc => HEVC_BITRATE_PCT,
+    };
     let scale = u64::from(scale_pct.clamp(MIN_RATE_SCALE_PCT, 100));
     let mean = base_mean
+        .saturating_mul(codec_pct)
+        .div_ceil(100)
         .saturating_mul(scale)
         .div_ceil(100)
-        .max(u64::from(floor_mean)) as u32;
+        .max(u64::from(floor_mean).saturating_mul(codec_pct).div_ceil(100)) as u32;
     let peak = base_peak
+        .saturating_mul(codec_pct)
+        .div_ceil(100)
         .saturating_mul(scale)
         .div_ceil(100)
-        .max(u64::from(floor_peak))
+        .max(u64::from(floor_peak).saturating_mul(codec_pct).div_ceil(100))
         .max(u64::from(mean)) as u32;
     (mean, peak)
 }
 
 fn options_for_size(
     base: &EncoderOptions,
+    codec: VideoCodec,
     size: [u32; 2],
     alpha: AlphaMode,
     tier: VideoTier,
     rate_scale_pct: u8,
 ) -> EncoderOptions {
-    let (bitrate, peak) = bitrate_for_size_scaled(size, tier, rate_scale_pct);
+    let (bitrate, peak) = bitrate_for_size_codec_scaled(size, tier, codec, rate_scale_pct);
     EncoderOptions {
+        codec,
         bitrate,
         peak_bitrate: Some(peak),
         alpha,
@@ -147,6 +178,7 @@ pub(crate) struct Job {
     pub keyframe: bool,
     pub preserve_alpha: bool,
     pub video_tier: VideoTier,
+    pub video_codec: anyremote_session::media::VideoCodec,
     pub rate_scale_pct: u8,
     pub cancellation: Cancellation,
 }
@@ -193,6 +225,7 @@ impl EncoderWorker {
                     encoder: Encoder,
                     last_timestamp: i64,
                     alpha: AlphaMode,
+                    codec: VideoCodec,
                     bitrate: (u32, u32),
                 }
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
@@ -201,12 +234,14 @@ impl EncoderWorker {
                     .then(|| HostGreenInputMonitor::new(device.clone()))
                     .flatten();
                 let mut current: Option<ActiveEncoder> = None;
+                let mut hevc_hardware_failed = false;
                 let mut options = EncoderOptions {
                     backend: if software {
                         EncoderBackend::Software
                     } else {
                         EncoderBackend::Hardware
                     },
+                    codec: VideoCodec::H264,
                     frame_rate: FRAME_RATE,
                     bitrate: ACTIVE_MIN_MEAN_BITRATE,
                     peak_bitrate: Some(ACTIVE_MIN_PEAK_BITRATE),
@@ -236,14 +271,26 @@ impl EncoderWorker {
                             } else {
                                 AlphaMode::Opaque
                             };
+                            let desired_codec = if !hevc_hardware_failed
+                                && options.backend == EncoderBackend::Hardware
+                                && to_video_codec(job.video_codec) == VideoCodec::Hevc
+                                && size[0] >= MIN_HEVC_DIMENSION
+                                && size[1] >= MIN_HEVC_DIMENSION
+                            {
+                                VideoCodec::Hevc
+                            } else {
+                                VideoCodec::H264
+                            };
                             let sized_options = options_for_size(
                                 &options,
+                                desired_codec,
                                 size,
                                 desired_alpha,
                                 job.video_tier,
                                 job.rate_scale_pct,
                             );
-                            let target_bitrate = (
+                            let mut active_codec = desired_codec;
+                            let mut target_bitrate = (
                                 sized_options.bitrate,
                                 sized_options.peak_bitrate.unwrap_or(sized_options.bitrate),
                             );
@@ -262,6 +309,45 @@ impl EncoderWorker {
                                     sized_options.clone(),
                                 ) {
                                     Ok(enc) => enc,
+                                    Err(hevc_err) if desired_codec == VideoCodec::Hevc => {
+                                        crate::diagnostic!(
+                                            "hardware HEVC encoder unavailable for {}x{} ({hevc_err}); falling back to H.264",
+                                            size[0],
+                                            size[1]
+                                        );
+                                        hevc_hardware_failed = true;
+                                        active_codec = VideoCodec::H264;
+                                        let h264_opts = options_for_size(
+                                            &options,
+                                            VideoCodec::H264,
+                                            size,
+                                            desired_alpha,
+                                            job.video_tier,
+                                            job.rate_scale_pct,
+                                        );
+                                        target_bitrate = (
+                                            h264_opts.bitrate,
+                                            h264_opts.peak_bitrate.unwrap_or(h264_opts.bitrate),
+                                        );
+                                        match Encoder::new(device.clone(), desc, h264_opts) {
+                                            Ok(enc) => enc,
+                                            Err(hw_err) => {
+                                                crate::diagnostic!(
+                                                    "hardware H.264 encoder unavailable ({hw_err}); falling back to software encoder"
+                                                );
+                                                options.backend = EncoderBackend::Software;
+                                                let sw_opts = options_for_size(
+                                                    &options,
+                                                    VideoCodec::H264,
+                                                    size,
+                                                    desired_alpha,
+                                                    job.video_tier,
+                                                    job.rate_scale_pct,
+                                                );
+                                                Encoder::new(device.clone(), desc, sw_opts)?
+                                            }
+                                        }
+                                    }
                                     Err(hw_err) if options.backend == EncoderBackend::Hardware => {
                                         crate::diagnostic!(
                                             "hardware H.264 encoder unavailable ({hw_err}); falling back to software encoder"
@@ -269,6 +355,7 @@ impl EncoderWorker {
                                         options.backend = EncoderBackend::Software;
                                         let fallback = options_for_size(
                                             &options,
+                                            VideoCodec::H264,
                                             size,
                                             desired_alpha,
                                             job.video_tier,
@@ -279,8 +366,9 @@ impl EncoderWorker {
                                     Err(err) => return Err(err.into()),
                                 };
                                 crate::diagnostic!(
-                                    "H.264 encoder initialized: attachment={} adapter={} backend={} size={}x{} alpha={:?} tier={:?} bitrate={}..={}bps",
+                                    "video encoder initialized: attachment={} codec={:?} adapter={} backend={} size={}x{} alpha={:?} tier={:?} bitrate={}..={}bps",
                                     job.attachment,
+                                    active_codec,
                                     adapter_name(&device),
                                     next.backend_name(),
                                     size[0],
@@ -295,12 +383,14 @@ impl EncoderWorker {
                                     encoder: next,
                                     last_timestamp: 0,
                                     alpha: desired_alpha,
+                                    codec: active_codec,
                                     bitrate: target_bitrate,
                                 });
                             }
                             let active = current.as_mut().expect("encoder initialized");
                             if active.encoder.description().size != size
                                 || active.alpha != desired_alpha
+                                || active.codec != active_codec
                             {
                                 let generation = active
                                     .encoder
@@ -310,20 +400,55 @@ impl EncoderWorker {
                                     .context("video generation exhausted")?;
                                 let reconfigured = options_for_size(
                                     &options,
+                                    active_codec,
                                     size,
                                     desired_alpha,
                                     job.video_tier,
                                     job.rate_scale_pct,
                                 );
-                                active.encoder.reconfigure(
+                                let reconfig_result = active.encoder.reconfigure(
                                     StreamDescription {
                                         stream_id: job.attachment,
                                         generation,
                                         size,
                                     },
                                     reconfigured,
-                                )?;
+                                );
+                                if let Err(hevc_err) = reconfig_result {
+                                    if active_codec == VideoCodec::Hevc {
+                                        crate::diagnostic!(
+                                            "hardware HEVC reconfigure failed for {}x{} ({hevc_err}); falling back to H.264",
+                                            size[0],
+                                            size[1]
+                                        );
+                                        hevc_hardware_failed = true;
+                                        active_codec = VideoCodec::H264;
+                                        let h264_opts = options_for_size(
+                                            &options,
+                                            VideoCodec::H264,
+                                            size,
+                                            desired_alpha,
+                                            job.video_tier,
+                                            job.rate_scale_pct,
+                                        );
+                                        target_bitrate = (
+                                            h264_opts.bitrate,
+                                            h264_opts.peak_bitrate.unwrap_or(h264_opts.bitrate),
+                                        );
+                                        active.encoder.reconfigure(
+                                            StreamDescription {
+                                                stream_id: job.attachment,
+                                                generation,
+                                                size,
+                                            },
+                                            h264_opts,
+                                        )?;
+                                    } else {
+                                        return Err(hevc_err.into());
+                                    }
+                                }
                                 active.alpha = desired_alpha;
+                                active.codec = active_codec;
                                 active.bitrate = target_bitrate;
                             } else if active.bitrate != target_bitrate {
                                 // Live focus tier change updates MFT rate control in place without
@@ -743,5 +868,11 @@ mod tests {
             (floor_mean, floor_peak),
             (ACTIVE_ADAPTIVE_FLOOR_MEAN, ACTIVE_ADAPTIVE_FLOOR_PEAK)
         );
+
+        // HEVC targets ~70% of H.264 bitrate at equal perceptual quality.
+        let (hevc_mean, hevc_peak) =
+            bitrate_for_size_codec_scaled([2880, 1824], VideoTier::Active, VideoCodec::Hevc, 100);
+        assert_eq!(hevc_mean, (ACTIVE_MAX_MEAN_BITRATE as u64 * HEVC_BITRATE_PCT / 100) as u32);
+        assert_eq!(hevc_peak, (ACTIVE_MAX_PEAK_BITRATE as u64 * HEVC_BITRATE_PCT / 100) as u32);
     }
 }

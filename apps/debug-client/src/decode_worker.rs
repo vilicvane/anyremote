@@ -6,7 +6,7 @@ use anyremote_session::{ViewTarget, media::VideoHeader};
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{
     AlphaPlane, Cancellation, DecodedFrame, Decoder, DecoderBackend, DecoderOptions, EncodedFrame,
-    Error as VideoError, ErrorKind, FrameTiming, StreamDescription, Wait,
+    Error as VideoError, ErrorKind, FrameTiming, StreamDescription, VideoCodec, Wait,
 };
 use std::{
     sync::{Arc, Condvar, Mutex},
@@ -549,6 +549,26 @@ fn unsupported_surface(error: &VideoError) -> bool {
         })
 }
 
+fn to_video_codec(codec: anyremote_session::media::VideoCodec) -> VideoCodec {
+    match codec {
+        anyremote_session::media::VideoCodec::H264 => VideoCodec::H264,
+        anyremote_session::media::VideoCodec::Hevc => VideoCodec::Hevc,
+    }
+}
+
+/// Marker error indicating that an HEVC access unit failed to decode on this
+/// device so the client can transparently downgrade the session to H.264.
+#[derive(Debug)]
+pub(crate) struct HevcDecodeError;
+
+impl std::fmt::Display for HevcDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HEVC decode failed; downgrading to H.264")
+    }
+}
+
+impl std::error::Error for HevcDecodeError {}
+
 fn decode_discard(
     decoder: &mut PlaybackDecoder,
     queued: QueuedFrame,
@@ -556,12 +576,14 @@ fn decode_discard(
 ) -> Result<()> {
     let frame = queued.frame;
     let header = frame.header;
-    let packet = EncodedFrame::from_parts(
+    let codec = to_video_codec(header.codec);
+    let packet = EncodedFrame::from_parts_with_codec(
         StreamDescription {
             stream_id: header.stream_id,
             generation: header.generation,
             size: header.size,
         },
+        codec,
         header.sequence,
         FrameTiming {
             timestamp_100ns: header.timestamp_100ns,
@@ -572,14 +594,22 @@ fn decode_discard(
         frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
     )?;
     let start = Instant::now();
-    decoder.decode_discard(
-        &packet,
-        Wait {
-            deadline: start + Duration::from_secs(2),
-            cancellation,
-        },
-        queued.reset_decoder,
-    )
+    decoder
+        .decode_discard(
+            &packet,
+            Wait {
+                deadline: start + Duration::from_secs(2),
+                cancellation,
+            },
+            queued.reset_decoder,
+        )
+        .map_err(|err| {
+            if codec == VideoCodec::Hevc {
+                err.context(HevcDecodeError)
+            } else {
+                err
+            }
+        })
 }
 
 fn decode(
@@ -590,14 +620,16 @@ fn decode(
 ) -> Result<Decoded> {
     let frame = queued.frame;
     let header = frame.header;
+    let codec = to_video_codec(header.codec);
     let h264_bytes = frame.h264.len();
     let alpha_bytes = frame.alpha.as_ref().map_or(0, Vec::len);
-    let packet = EncodedFrame::from_parts(
+    let packet = EncodedFrame::from_parts_with_codec(
         StreamDescription {
             stream_id: header.stream_id,
             generation: header.generation,
             size: header.size,
         },
+        codec,
         header.sequence,
         FrameTiming {
             timestamp_100ns: header.timestamp_100ns,
@@ -608,15 +640,23 @@ fn decode(
         frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
     )?;
     let start = Instant::now();
-    let decoded = decoder.decode(
-        &packet,
-        Wait {
-            deadline: start + Duration::from_secs(2),
-            cancellation,
-        },
-        queued.reset_decoder,
-        preserve_nv12,
-    )?;
+    let decoded = decoder
+        .decode(
+            &packet,
+            Wait {
+                deadline: start + Duration::from_secs(2),
+                cancellation,
+            },
+            queued.reset_decoder,
+            preserve_nv12,
+        )
+        .map_err(|err| {
+            if codec == VideoCodec::Hevc {
+                err.context(HevcDecodeError)
+            } else {
+                err
+            }
+        })?;
     Ok(Decoded {
         header,
         image: decoded.into_image(),

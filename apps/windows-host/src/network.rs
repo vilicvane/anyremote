@@ -8,11 +8,12 @@ use anyhow::{Context, Result};
 use anyremote_session::{ControlRequest, InputRequest, Link, Server, read_message, write_message};
 use anyremote_windows_video::Cancellation;
 use std::{
+    collections::{HashMap, VecDeque},
     io::BufRead,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -322,7 +323,8 @@ async fn client(
     let mut feedback = events.feedback();
     let feedback_sender = media_sender.clone();
     let (media, mut media_receiver) =
-        mpsc::channel::<crate::runtime::VideoDelivery>(VIDEO_DELIVERY_CHANNEL_CAPACITY);
+        mpsc::channel::<crate::runtime::VideoTx>(VIDEO_DELIVERY_CHANNEL_CAPACITY);
+    let persistent_video = Arc::new(AtomicBool::new(false));
     let telemetry = Arc::new(HostNetTelemetry::new(connection.clone()));
     let (reply, response) = oneshot::channel();
     bridge
@@ -330,6 +332,7 @@ async fn client(
             peer,
             events,
             media,
+            persistent_video: Arc::clone(&persistent_video),
             audio,
             microphone,
             cancellation: cancellation.clone(),
@@ -454,11 +457,17 @@ async fn client(
     };
     let video_telemetry = Arc::clone(&telemetry);
     let video_conn = connection.clone();
+    let video_persistent = Arc::clone(&persistent_video);
     let video_writer = async {
-        // Pipeline video frame transmission across QUIC uni streams (bounded by
-        // MediaSender's semaphore and per-attachment delivery credit) so capture
-        // and encoding overlap with transport RTT instead of stop-and-wait lockstep.
+        // Pipeline video frames over either negotiated persistent ARV2
+        // bidirectional per-attachment streams (strict FIFO, zero per-frame
+        // stream churn, 8-byte reverse mapping_id ACKs) or legacy ARV1
+        // per-frame unidirectional streams.
         let mut in_flight: JoinSet<(u64, Result<()>)> = JoinSet::new();
+        let mut persistent_streams: HashMap<u64, mpsc::Sender<PersistentVideoCmd>> = HashMap::new();
+        let mut persistent_tasks: JoinSet<()> = JoinSet::new();
+        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<PersistentAck>();
+        let mut persistent_in_flight: usize = 0;
         let mut rate = AdaptiveRateController::new(Instant::now());
         let mut closed = false;
         let sample_rate = async |rate: &mut AdaptiveRateController,
@@ -492,8 +501,59 @@ async fn client(
             }
         };
         loop {
+            let total_in_flight = in_flight.len() + persistent_in_flight;
             tokio::select! {
                 biased;
+                Some(_) = persistent_tasks.join_next(), if !persistent_tasks.is_empty() => {}
+                Some(ack) = ack_rx.recv() => {
+                    match ack {
+                        PersistentAck::Retired => {
+                            persistent_in_flight = persistent_in_flight.saturating_sub(1);
+                            video_telemetry.on_video_finish(true);
+                        }
+                        PersistentAck::Delivered(attachment) => {
+                            persistent_in_flight = persistent_in_flight.saturating_sub(1);
+                            video_telemetry.on_video_finish(true);
+                            sample_rate(&mut rate, &video_conn, &video_telemetry, &bridge, id).await;
+                            bridge
+                                .send(Message::MediaSent {
+                                    connection: id,
+                                    attachment,
+                                    delivered: true,
+                                })
+                                .await?;
+                        }
+                        PersistentAck::Failed(attachment, error) => {
+                            persistent_in_flight = persistent_in_flight.saturating_sub(1);
+                            video_telemetry.on_video_finish(false);
+                            if let Some(scale_pct) = rate.on_delivery_failure(Instant::now()) {
+                                video_telemetry.on_rate_sample(
+                                    scale_pct,
+                                    rate.min_rtt_ms.unwrap_or(0),
+                                    rate.last_qdelay_ms,
+                                    true,
+                                );
+                                let _ = bridge
+                                    .send(Message::BitrateScale {
+                                        connection: id,
+                                        scale_pct,
+                                    })
+                                    .await;
+                            }
+                            bridge
+                                .send(Message::MediaSent {
+                                    connection: id,
+                                    attachment,
+                                    delivered: false,
+                                })
+                                .await?;
+                            crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
+                        }
+                    }
+                    if closed && in_flight.is_empty() && persistent_in_flight == 0 {
+                        break;
+                    }
+                }
                 Some(done) = in_flight.join_next(), if !in_flight.is_empty() => {
                     let (attachment, result) = done.context("video ack task panicked")?;
                     video_telemetry.on_video_finish(result.is_ok());
@@ -525,20 +585,35 @@ async fn client(
                     if let Err(error) = result {
                         crate::diagnostic!("media frame discarded; IDR requested: {error:#}");
                     }
+                    if closed && in_flight.is_empty() && persistent_in_flight == 0 {
+                        break;
+                    }
                 }
                 // Only armed while a video frame is actively in flight so a
                 // stalled transfer backs off bitrate within 250 ms instead of
                 // waiting for the full 2 s transmission deadline; zero idle timer.
-                _ = tokio::time::sleep(AdaptiveRateController::SAMPLE_INTERVAL), if !in_flight.is_empty() => {
+                _ = tokio::time::sleep(AdaptiveRateController::SAMPLE_INTERVAL), if total_in_flight > 0 => {
                     sample_rate(&mut rate, &video_conn, &video_telemetry, &bridge, id).await;
                 }
-                maybe_frame = media_receiver.recv(), if !closed && in_flight.len() < media_sender.video_capacity() => {
-                    let Some(delivery) = maybe_frame else {
+                maybe_tx = media_receiver.recv(), if !closed && in_flight.len() < media_sender.video_capacity() => {
+                    let Some(tx) = maybe_tx else {
                         closed = true;
-                        if in_flight.is_empty() {
+                        for (_, sender) in persistent_streams.drain() {
+                            let _ = sender.try_send(PersistentVideoCmd::Retire);
+                        }
+                        if in_flight.is_empty() && persistent_in_flight == 0 {
                             break;
                         }
                         continue;
+                    };
+                    let delivery = match tx {
+                        crate::runtime::VideoTx::Retire(attachment) => {
+                            if let Some(sender) = persistent_streams.remove(&attachment) {
+                                let _ = sender.try_send(PersistentVideoCmd::Retire);
+                            }
+                            continue;
+                        }
+                        crate::runtime::VideoTx::Frame(delivery) => *delivery,
                     };
                     if rate.is_sample_due(Instant::now()) {
                         // Sample periodically while frames arrive and across
@@ -546,11 +621,55 @@ async fn client(
                         sample_rate(&mut rate, &video_conn, &video_telemetry, &bridge, id).await;
                     }
                     let attachment = delivery.frame.header.attachment;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    if video_persistent.load(Ordering::Acquire) {
+                        let sender = persistent_streams
+                            .entry(attachment)
+                            .or_insert_with(|| {
+                                let (cmd_tx, cmd_rx) = mpsc::channel(
+                                    anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize
+                                        + 4,
+                                );
+                                persistent_tasks.spawn(run_persistent_video_stream(
+                                    attachment,
+                                    video_conn.clone(),
+                                    cmd_rx,
+                                    ack_tx.clone(),
+                                ));
+                                cmd_tx
+                            })
+                            .clone();
+                        match sender.try_send(PersistentVideoCmd::Frame {
+                            frame: Box::new(delivery.frame),
+                            high_priority: delivery.high_priority,
+                            deadline,
+                        }) {
+                            Ok(()) => {
+                                video_telemetry.on_video_start();
+                                persistent_in_flight += 1;
+                            }
+                            Err(_) => {
+                                persistent_streams.remove(&attachment);
+                                video_telemetry.on_video_start_failed();
+                                bridge
+                                    .send(Message::MediaSent {
+                                        connection: id,
+                                        attachment,
+                                        delivered: false,
+                                    })
+                                    .await?;
+                                crate::diagnostic!(
+                                    "persistent media stream queue full/closed; IDR requested"
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     match media_sender
                         .start_video_owned(
                             delivery.frame,
                             delivery.high_priority,
-                            Instant::now() + Duration::from_secs(2),
+                            deadline,
                         )
                         .await
                     {
@@ -588,6 +707,9 @@ async fn client(
                 else => break,
             }
         }
+        drop(persistent_streams);
+        persistent_tasks.abort_all();
+        while persistent_tasks.join_next().await.is_some() {}
         Ok::<(), anyhow::Error>(())
     };
     let clipboard_sync_for_streams = clipboard_sync.clone();
@@ -770,6 +892,181 @@ async fn client(
     connection.close(0_u32.into(), shutdown_close_reason(&bridge));
     bridge.send(Message::Disconnect { connection: id }).await?;
     outcome
+}
+
+enum PersistentVideoCmd {
+    Frame {
+        frame: Box<anyremote_session::media::VideoFrame>,
+        high_priority: bool,
+        deadline: Instant,
+    },
+    Retire,
+}
+
+enum PersistentAck {
+    Delivered(u64),
+    Failed(u64, anyhow::Error),
+    Retired,
+}
+
+async fn run_persistent_video_stream(
+    attachment: u64,
+    conn: anyremote_session::passkey::Connection,
+    mut rx: mpsc::Receiver<PersistentVideoCmd>,
+    ack_tx: mpsc::UnboundedSender<PersistentAck>,
+) {
+    let mut stream: Option<(
+        anyremote_session::VideoStreamWriter,
+        anyremote_session::VideoStreamAckReader,
+    )> = None;
+    let mut pending: VecDeque<(u64, Instant)> = VecDeque::new();
+
+    loop {
+        let next_deadline = pending.front().map(|(_, dl)| *dl);
+        tokio::select! {
+            biased;
+            ack_res = async {
+                match stream.as_mut() {
+                    Some((_, acks)) => acks.recv_ack().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match ack_res {
+                    Ok(Some(mapping_id)) => {
+                        match pending.pop_front() {
+                            Some((expected, _)) if expected == mapping_id => {
+                                let _ = ack_tx.send(PersistentAck::Delivered(attachment));
+                            }
+                            Some((expected, _)) => {
+                                stream.take();
+                                let _ = ack_tx.send(PersistentAck::Failed(
+                                    attachment,
+                                    anyhow::anyhow!(
+                                        "persistent video ACK mismatch: expected {expected}, got {mapping_id}"
+                                    ),
+                                ));
+                                while pending.pop_front().is_some() {
+                                    let _ = ack_tx.send(PersistentAck::Failed(
+                                        attachment,
+                                        anyhow::anyhow!("persistent video stream reset"),
+                                    ));
+                                }
+                            }
+                            None => {
+                                stream.take();
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        stream.take();
+                        while pending.pop_front().is_some() {
+                            let _ = ack_tx.send(PersistentAck::Failed(
+                                attachment,
+                                anyhow::anyhow!("receiver closed persistent video stream"),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        stream.take();
+                        let msg = format!("{err:#}");
+                        while pending.pop_front().is_some() {
+                            let _ = ack_tx.send(PersistentAck::Failed(
+                                attachment,
+                                anyhow::anyhow!("persistent video ack error: {msg}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match next_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                stream.take();
+                while pending.pop_front().is_some() {
+                    let _ = ack_tx.send(PersistentAck::Failed(
+                        attachment,
+                        anyhow::anyhow!("media transmission deadline expired"),
+                    ));
+                }
+            }
+            cmd = rx.recv() => {
+                match cmd {
+                    None | Some(PersistentVideoCmd::Retire) => {
+                        if let Some((writer, acks)) = stream.take()
+                            && pending.is_empty()
+                        {
+                            writer.finish();
+                            acks.finish();
+                        }
+                        while pending.pop_front().is_some() {
+                            let _ = ack_tx.send(PersistentAck::Retired);
+                        }
+                        return;
+                    }
+                    Some(PersistentVideoCmd::Frame {
+                        frame,
+                        high_priority,
+                        deadline,
+                    }) => {
+                        let mapping_id = frame.header.mapping_id;
+                        let is_keyframe = frame.header.keyframe;
+                        if is_keyframe
+                            && let Some((_, oldest_dl)) = pending.front()
+                            && oldest_dl.saturating_duration_since(Instant::now())
+                                < Duration::from_millis(1_800)
+                        {
+                            stream.take();
+                            while pending.pop_front().is_some() {
+                                let _ = ack_tx.send(PersistentAck::Failed(
+                                    attachment,
+                                    anyhow::anyhow!("stalled video epoch superseded by keyframe"),
+                                ));
+                            }
+                        }
+                        if stream.is_none() {
+                            match anyremote_session::VideoStreamSender::open(
+                                &conn,
+                                high_priority,
+                                deadline,
+                            )
+                            .await
+                            {
+                                Ok(opened) => stream = Some(opened.split()),
+                                Err(err) => {
+                                    let _ = ack_tx.send(PersistentAck::Failed(attachment, err));
+                                    continue;
+                                }
+                            }
+                        }
+                        let write_deadline = pending
+                            .front()
+                            .map_or(deadline, |(_, oldest)| deadline.min(*oldest));
+                        let (writer, _) = stream.as_mut().expect("opened above");
+                        writer.set_priority(high_priority);
+                        match writer.write_frame(*frame, write_deadline).await {
+                            Ok(()) => {
+                                pending.push_back((mapping_id, deadline));
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}");
+                                stream.take();
+                                let _ = ack_tx.send(PersistentAck::Failed(attachment, err));
+                                while pending.pop_front().is_some() {
+                                    let _ = ack_tx.send(PersistentAck::Failed(
+                                        attachment,
+                                        anyhow::anyhow!("persistent video write failed: {msg}"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn write_events<W: AsyncWrite + Unpin>(

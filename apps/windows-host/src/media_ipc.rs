@@ -219,9 +219,13 @@ pub(crate) enum Command {
     RefreshFrame {
         attachment: u64,
     },
-    /// Transport congestion-adaptive bitrate percentage (`35..=100`).
+    /// Transport congestion-adaptive bitrate percentage (`15..=100`).
     SetBitrateScale {
         scale_pct: u8,
+    },
+    /// Negotiated downlink video codec (`H264` or `Hevc`).
+    SetVideoCodec {
+        codec: anyremote_session::media::VideoCodec,
     },
     Shutdown {
         operation: u64,

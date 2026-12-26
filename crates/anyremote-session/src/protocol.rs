@@ -578,6 +578,13 @@ pub enum Command {
     SetWindowOcclusion {
         attachments: Vec<u64>,
     },
+    /// Configure downlink video codec and persistent `ARV2` stream framing for
+    /// this connection. Requires `Welcome.video_config`.
+    ConfigureVideo {
+        codec: crate::media::VideoCodec,
+        #[serde(default, skip_serializing_if = "is_false")]
+        persistent_stream: bool,
+    },
     Status,
 }
 
@@ -1255,6 +1262,13 @@ pub enum ServerEvent {
         /// Supports `Command::SetWindowOcclusion` hints for ultra-low occluded video bitrate/FPS.
         #[serde(default, skip_serializing_if = "is_false")]
         window_occlusion: bool,
+        /// Supports `Command::ConfigureVideo` (persistent `ARV2` video streams and codec negotiation).
+        #[serde(default, skip_serializing_if = "is_false")]
+        video_config: bool,
+        /// Ordered downlink video codecs supported by this host (preferred first).
+        /// Older hosts omit this and implicitly encode H.264 only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        video_codecs: Vec<crate::media::VideoCodec>,
     },
     /// Remote mouse cursor shape update. `request_id` is present in reply to
     /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.
@@ -1480,6 +1494,13 @@ pub enum ServerEvent {
     WindowOcclusionSet {
         request_id: RequestId,
     },
+    /// Acknowledges `Command::ConfigureVideo` with the active downlink settings.
+    VideoConfigured {
+        request_id: RequestId,
+        codec: crate::media::VideoCodec,
+        #[serde(default, skip_serializing_if = "is_false")]
+        persistent_stream: bool,
+    },
     Status {
         request_id: RequestId,
         status: SessionSnapshot,
@@ -1597,6 +1618,7 @@ impl ServerEvent {
             | Self::WindowHitTest { request_id, .. }
             | Self::KeyframeRequested { request_id, .. }
             | Self::WindowOcclusionSet { request_id }
+            | Self::VideoConfigured { request_id, .. }
             | Self::TrayIcons { request_id, .. }
             | Self::TrayIconActivated { request_id, .. }
             | Self::NotificationWatchSet { request_id, .. }

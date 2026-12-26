@@ -179,7 +179,7 @@ impl Encoder {
             .converter
             .to_nv12(&color, self.description.coded_size()?)?;
         wait.check()?;
-        let data = match self.options.backend {
+        let (data, keyframe) = match self.options.backend {
             EncoderBackend::Hardware => self.codec.encode_image(
                 &nv12,
                 timing.timestamp_100ns,
@@ -196,13 +196,15 @@ impl Encoder {
             ),
         }
         .map_err(Error::from)?;
-        let packet = EncodedFrame::from_parts(
+        let packet = EncodedFrame::from_validated_parts(
             self.description,
+            self.options.codec,
             sequence,
             timing,
             self.options.frame_rate,
             data,
             alpha,
+            keyframe,
         )?;
         if packet.payload_len() > self.options.max_packet_bytes {
             return Err(Error::invalid(
@@ -247,6 +249,7 @@ fn make_encoder(
     };
     codec::Encoder::new(
         codec::Config {
+            codec: options.codec,
             coded_size: description.coded_size()?,
             frame_rate: options.frame_rate,
             bitrate: options.bitrate,
@@ -262,9 +265,61 @@ fn make_encoder(
     .map_err(Error::from)
 }
 
+/// Probe whether this D3D11 GPU exposes a working low-latency hardware encoder
+/// MFT for `codec` (such as NVENC HEVC). Safe to call from either STA or MTA threads.
+pub fn probe_hardware_encoder(device: Arc<Device>, codec: VideoCodec) -> bool {
+    std::thread::Builder::new()
+        .name("anyremote-video-enc-probe".into())
+        .spawn(move || {
+            let desc = StreamDescription {
+                stream_id: 1,
+                generation: 1,
+                size: [256, 256],
+            };
+            let options = EncoderOptions {
+                backend: EncoderBackend::Hardware,
+                codec,
+                bitrate: 2_000_000,
+                peak_bitrate: Some(4_000_000),
+                frame_rate: [60, 1],
+                gop_frames: 60,
+                alpha: AlphaMode::Opaque,
+                ..Default::default()
+            };
+            Encoder::new(device, desc, options).is_ok()
+        })
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or(false)
+}
+
+/// Probe whether this D3D11 GPU exposes a working D3D11/DXVA low-latency
+/// decoder MFT for `codec` (such as Microsoft HEVC Video Extension). Safe to
+/// call from either STA or MTA threads.
+pub fn probe_d3d11_decoder(device: Arc<Device>, codec: VideoCodec) -> bool {
+    std::thread::Builder::new()
+        .name("anyremote-video-dec-probe".into())
+        .spawn(move || {
+            codec::Decoder::new(
+                codec,
+                [256, 256],
+                [60, 1],
+                codec::DecodeSelection::D3d11,
+                Some(device),
+                16 * 1024 * 1024,
+                4 * 1024 * 1024,
+            )
+            .is_ok()
+        })
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Copy, Default)]
 struct ReceiveState {
     description: Option<StreamDescription>,
+    codec: VideoCodec,
     rate: [u32; 2],
     sequence: u64,
     timestamp: Option<i64>,
@@ -284,7 +339,10 @@ impl ReceiveState {
                 ));
             }
             if description.generation == current.generation {
-                if description != current || packet.frame_rate() != self.rate {
+                if description != current
+                    || packet.frame_rate() != self.rate
+                    || packet.codec() != self.codec
+                {
                     return Err(Error::invalid("format changed without a new generation"));
                 }
                 if packet.sequence() <= self.sequence
@@ -308,6 +366,7 @@ impl ReceiveState {
             // Seeing a validated newer generation permanently retires the old
             // one, even if its first picture is lost or cannot be decoded.
             self.description = Some(description);
+            self.codec = packet.codec();
             self.rate = packet.frame_rate();
             self.sequence = 0;
             self.timestamp = None;
@@ -317,13 +376,14 @@ impl ReceiveState {
         if (new_generation || self.needs_keyframe || gap) && !packet.is_keyframe() {
             return Err(Error::message(
                 ErrorKind::MissingKeyframe,
-                "new, reset or discontinuous stream requires IDR with SPS/PPS",
+                "new, reset or discontinuous stream requires keyframe with parameter headers",
             ));
         }
         Ok(new_generation || self.needs_keyframe || gap)
     }
     fn accept(&mut self, packet: &EncodedFrame) {
         self.description = Some(packet.description());
+        self.codec = packet.codec();
         self.rate = packet.frame_rate();
         self.sequence = packet.sequence();
         self.timestamp = Some(packet.timing().timestamp_100ns);
@@ -423,6 +483,7 @@ impl Decoder {
                 DecoderBackend::Software => (codec::DecodeSelection::Software, None),
             };
             match codec::Decoder::new(
+                packet.codec(),
                 packet.description().coded_size()?,
                 packet.frame_rate(),
                 selection,
@@ -476,6 +537,7 @@ impl Decoder {
                 DecoderBackend::Software => (codec::DecodeSelection::Software, None),
             };
             match codec::Decoder::new(
+                packet.codec(),
                 packet.description().coded_size()?,
                 packet.frame_rate(),
                 selection,

@@ -39,6 +39,7 @@ pub fn header(mapping: u64, revision: u64) -> VideoHeader {
         capture_timestamp_100ns: mapping as i64,
         duration_100ns: 1,
         keyframe: true,
+        codec: anyremote_session::media::VideoCodec::H264,
     }
 }
 pub fn window(foreground: bool, revision: u64) -> WindowInfo {

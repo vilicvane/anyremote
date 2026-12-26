@@ -7,8 +7,12 @@ use anyremote_windows_graphics::{Device, Image, PixelFormat};
 pub use events::Cancellation;
 use events::Events;
 pub(crate) use events::Wait;
+#[cfg(test)]
 pub(crate) use media::nal_types;
-use media::{Runtime, bytes, input_sample, media_type, output_sample, set, stream_ids};
+pub(crate) use media::scan_nals;
+use media::{
+    Runtime, bytes, codec_subtype, input_sample, media_type, output_sample, set, stream_ids,
+};
 use std::{
     collections::HashMap,
     rc::Rc,
@@ -56,6 +60,7 @@ pub(crate) enum DecodeSelection {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
+    pub codec: crate::VideoCodec,
     pub coded_size: [u32; 2],
     pub frame_rate: [u32; 2],
     pub bitrate: u32,
@@ -397,16 +402,20 @@ impl Encoder {
             selection == Selection::Hardware || device.is_none(),
             Failure::Protocol("software encoder does not accept D3D11 images")
         );
+        ensure!(
+            selection == Selection::Hardware || config.codec == crate::VideoCodec::H264,
+            Failure::Protocol("software encoder only supports H.264")
+        );
         let runtime = Runtime::new()?;
         if selection == Selection::Hardware {
             let mut failures = Vec::new();
             let mut last_error = None;
-            for activation in media::activations(device.as_ref())? {
+            for activation in media::activations(device.as_ref(), config.codec)? {
                 // SAFETY: Activation occurs inside this owner's initialized MTA.
                 let transform = unsafe { activation.ActivateObject::<IMFTransform>() };
                 let result =
                     transform
-                        .context("activate hardware H.264 MFT")
+                        .with_context(|| format!("activate hardware {:?} MFT", config.codec))
                         .and_then(|transform| {
                             let core =
                                 Core::new(transform, Some(activation.clone()), runtime.clone());
@@ -425,11 +434,13 @@ impl Encoder {
                 }
             }
             let message = format!(
-                "no hardware H.264 encoder accepted this configuration: {}",
+                "no hardware {:?} encoder accepted this configuration: {}",
+                config.codec,
                 failures.join("; ")
             );
-            return Err(last_error
-                .unwrap_or_else(|| anyhow::anyhow!("no hardware H.264 encoder is installed")))
+            return Err(last_error.unwrap_or_else(|| {
+                anyhow::anyhow!("no hardware {:?} encoder is installed", config.codec)
+            }))
             .context(message);
         }
         // SAFETY: COM and MF are initialized on this MTA thread.
@@ -521,33 +532,67 @@ impl Encoder {
             VARIANT::from(0u32),
         );
         let input = media_type(&MFVideoFormat_NV12, config.coded_size, config.frame_rate)?;
-        // Prefer High (CABAC + 8x8 transforms) then Main, falling back to Base
-        // if an MFT rejects higher profiles. B-frames remain disabled above.
-        let mut last_output_error = None;
-        for profile in [
-            eAVEncH264VProfile_High,
-            eAVEncH264VProfile_Main,
-            eAVEncH264VProfile_Base,
-        ] {
-            let output = media_type(&MFVideoFormat_H264, config.coded_size, config.frame_rate)?;
-            // SAFETY: Media types and all attributes stay alive until SetOutputType returns.
-            let attempt = unsafe {
-                output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
-                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
-                transform.SetOutputType(core.output, &output, 0)
-            };
-            match attempt {
-                Ok(()) => {
-                    last_output_error = None;
-                    break;
+        match config.codec {
+            crate::VideoCodec::H264 => {
+                // Prefer High (CABAC + 8x8 transforms) then Main, falling back to Base
+                // if an MFT rejects higher profiles. B-frames remain disabled above.
+                let mut last_output_error = None;
+                for profile in [
+                    eAVEncH264VProfile_High,
+                    eAVEncH264VProfile_Main,
+                    eAVEncH264VProfile_Base,
+                ] {
+                    let output =
+                        media_type(&MFVideoFormat_H264, config.coded_size, config.frame_rate)?;
+                    // SAFETY: Media types and all attributes stay alive until SetOutputType returns.
+                    let attempt = unsafe {
+                        output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
+                        output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+                        transform.SetOutputType(core.output, &output, 0)
+                    };
+                    match attempt {
+                        Ok(()) => {
+                            last_output_error = None;
+                            break;
+                        }
+                        Err(error) => {
+                            last_output_error = Some(error);
+                        }
+                    }
                 }
-                Err(error) => {
-                    last_output_error = Some(error);
+                if let Some(error) = last_output_error {
+                    return Err(error).context("set H.264 output type");
                 }
             }
-        }
-        if let Some(error) = last_output_error {
-            return Err(error).context("set H.264 output type");
+            crate::VideoCodec::Hevc => {
+                // Prefer explicit 8-bit 4:2:0 Main profile, falling back to
+                // driver-default Main profile if an MFT rejects the profile tag.
+                let mut last_output_error = None;
+                for profile in [Some(eAVEncH265VProfile_Main_420_8.0 as u32), None] {
+                    let output =
+                        media_type(&MFVideoFormat_HEVC, config.coded_size, config.frame_rate)?;
+                    // SAFETY: Media types and all attributes stay alive until SetOutputType returns.
+                    let attempt = unsafe {
+                        output.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
+                        if let Some(profile) = profile {
+                            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+                        }
+                        transform.SetOutputType(core.output, &output, 0)
+                    };
+                    match attempt {
+                        Ok(()) => {
+                            last_output_error = None;
+                            break;
+                        }
+                        Err(error) => {
+                            last_output_error = Some(error);
+                        }
+                    }
+                }
+                if let Some(error) = last_output_error {
+                    return Err(error).context("set HEVC output type");
+                }
+            }
         }
         // SAFETY: Input media type and attributes stay alive until SetInputType returns.
         unsafe {
@@ -623,7 +668,7 @@ impl Encoder {
         duration: i64,
         force_idr: bool,
         wait: &Wait<'_>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, bool)> {
         self.encode(EncoderInput::Nv12(data), time, duration, force_idr, wait)
     }
     pub(crate) fn encode_image(
@@ -633,7 +678,7 @@ impl Encoder {
         duration: i64,
         force_idr: bool,
         wait: &Wait<'_>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, bool)> {
         self.encode(EncoderInput::Image(image), time, duration, force_idr, wait)
     }
     fn encode(
@@ -643,7 +688,7 @@ impl Encoder {
         duration: i64,
         force_idr: bool,
         wait: &Wait<'_>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, bool)> {
         ensure!(!self.poisoned, Failure::Poisoned);
         self.poisoned = true;
         let value = self.encode_inner(input, time, duration, force_idr, wait)?;
@@ -658,7 +703,7 @@ impl Encoder {
         duration: i64,
         force_idr: bool,
         wait: &Wait<'_>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, bool)> {
         wait.check()?;
         check_time(self.time, time, duration)?;
         let length = nv12_len(self.config.coded_size)?;
@@ -747,7 +792,11 @@ impl Encoder {
                         .downcast_ref::<windows::core::Error>()
                         .is_some_and(|e| e.code() == MF_E_TRANSFORM_STREAM_CHANGE) =>
                 {
-                    select_h264(&self.core.transform, self.core.output)?;
+                    select_compressed(
+                        &self.core.transform,
+                        self.core.output,
+                        codec_subtype(self.config.codec),
+                    )?;
                     if let Some(events) = &mut self.core.events {
                         events.output(wait)?;
                     }
@@ -764,17 +813,22 @@ impl Encoder {
             Failure::Protocol("encoder reordered or changed a timestamp")
         );
         let mut encoded = bytes(&output, self.config.max_packet_bytes)?;
-        let nals = nal_types(&encoded);
+        let summary = scan_nals(self.config.codec, &encoded)?;
+        let is_idr = summary.is_keyframe;
+        ensure!(
+            summary.has_picture,
+            Failure::Protocol("encoder produced no compressed picture NAL")
+        );
         if force_idr {
             ensure!(
-                nals.contains(&5),
-                Failure::Protocol("encoder did not honor IDR request")
+                is_idr,
+                Failure::Protocol("encoder did not honor keyframe request")
             );
         }
         // Every random-access point can initialize a new decoder, including
-        // naturally scheduled GOP IDRs, not only explicitly requested ones.
-        if nals.contains(&5) {
-            if !nals.contains(&7) || !nals.contains(&8) {
+        // naturally scheduled GOP keyframes, not only explicitly requested ones.
+        if is_idr {
+            if !summary.has_recovery_headers {
                 // SAFETY: Read-only blob query, with exact checked output allocation.
                 unsafe {
                     let output_type = self.core.transform.GetOutputCurrentType(self.core.output)?;
@@ -782,7 +836,7 @@ impl Encoder {
                     ensure!(
                         length > 0
                             && length <= self.config.max_packet_bytes.saturating_sub(encoded.len()),
-                        Failure::Protocol("H.264 sequence header exceeds packet limit")
+                        Failure::Protocol("sequence header exceeds packet limit")
                     );
                     let mut header = vec![0; length];
                     output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None)?;
@@ -790,23 +844,24 @@ impl Encoder {
                     encoded = header;
                 }
             }
-            let nals = nal_types(&encoded);
+            let verified = scan_nals(self.config.codec, &encoded)?;
             ensure!(
-                nals.contains(&5) && nals.contains(&7) && nals.contains(&8),
-                Failure::Protocol("IDR access unit requires Annex B SPS and PPS")
+                verified.is_keyframe && verified.has_recovery_headers,
+                Failure::Protocol("keyframe access unit requires Annex B recovery headers")
             );
         }
         ensure!(
             !encoded.is_empty(),
-            Failure::Protocol("empty H.264 access unit")
+            Failure::Protocol("empty compressed access unit")
         );
         wait.check()?;
-        Ok(encoded)
+        Ok((encoded, is_idr))
     }
 }
 
 pub(crate) struct Decoder {
     core: Core,
+    codec: crate::VideoCodec,
     size: [u32; 2],
     max_sample_bytes: usize,
     max_packet_bytes: usize,
@@ -816,6 +871,7 @@ pub(crate) struct Decoder {
 }
 impl Decoder {
     pub(crate) fn new(
+        codec: crate::VideoCodec,
         size: [u32; 2],
         rate: [u32; 2],
         selection: DecodeSelection,
@@ -831,41 +887,121 @@ impl Decoder {
             )
         );
         let runtime = Runtime::new()?;
-        // SAFETY: COM and MF are initialized on this MTA thread.
-        let transform =
-            unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)? };
-        let mut core = Core::new(transform, None, runtime);
+        match codec {
+            crate::VideoCodec::H264 => {
+                // SAFETY: COM and MF are initialized on this MTA thread.
+                let transform =
+                    unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)? };
+                let core = Core::new(transform, None, runtime);
+                Self::configure(
+                    core,
+                    codec,
+                    size,
+                    rate,
+                    selection,
+                    device,
+                    max_sample_bytes,
+                    max_packet_bytes,
+                )
+            }
+            crate::VideoCodec::Hevc => {
+                let mut failures = Vec::new();
+                let mut last_error = None;
+                for activation in media::decoder_activations(device.as_ref(), codec)? {
+                    // SAFETY: Activation occurs inside this owner's initialized MTA.
+                    let transform = unsafe { activation.ActivateObject::<IMFTransform>() };
+                    let result = transform
+                        .context("activate HEVC decoder MFT")
+                        .and_then(|transform| {
+                            let core =
+                                Core::new(transform, Some(activation.clone()), runtime.clone());
+                            Self::configure(
+                                core,
+                                codec,
+                                size,
+                                rate,
+                                selection,
+                                device.clone(),
+                                max_sample_bytes,
+                                max_packet_bytes,
+                            )
+                        });
+                    match result {
+                        Ok(decoder) => return Ok(decoder),
+                        Err(error) => {
+                            failures.push(format!("{error:#}"));
+                            last_error = Some(error);
+                            // SAFETY: Balances a partially successful ActivateObject.
+                            unsafe {
+                                let _ = activation.ShutdownObject();
+                            }
+                        }
+                    }
+                }
+                let message = format!(
+                    "no HEVC decoder accepted this configuration: {}",
+                    failures.join("; ")
+                );
+                Err(last_error
+                    .unwrap_or_else(|| anyhow::anyhow!("no HEVC decoder MFT is installed")))
+                .context(message)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn configure(
+        mut core: Core,
+        codec: crate::VideoCodec,
+        size: [u32; 2],
+        rate: [u32; 2],
+        selection: DecodeSelection,
+        device: Option<Arc<Device>>,
+        max_sample_bytes: usize,
+        max_packet_bytes: usize,
+    ) -> Result<Self> {
         let asynchronous = core.configure(device)?;
         // SAFETY: Decoder attributes are set before type negotiation and streaming.
         unsafe {
             let attributes = core.transform.GetAttributes()?;
-            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
-            attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
-            attributes.SetUINT32(
-                &CODECAPI_AVDecVideoAcceleration_H264,
-                u32::from(selection == DecodeSelection::D3d11),
-            )?;
-            attributes.SetUINT32(&CODECAPI_AVDecVideoMaxCodedWidth, size[0])?;
-            attributes.SetUINT32(&CODECAPI_AVDecVideoMaxCodedHeight, size[1])?;
+            let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+            let _ = set(
+                &core.transform,
+                &CODECAPI_AVLowLatencyMode,
+                VARIANT::from(true),
+            );
+            if codec == crate::VideoCodec::H264 {
+                attributes.SetUINT32(
+                    &CODECAPI_AVDecVideoAcceleration_H264,
+                    u32::from(selection == DecodeSelection::D3d11),
+                )?;
+            }
+            let _ = attributes.SetUINT32(&CODECAPI_AVDecVideoMaxCodedWidth, size[0]);
+            let _ = attributes.SetUINT32(&CODECAPI_AVDecVideoMaxCodedHeight, size[1]);
             core.transform.SetInputType(
                 core.input,
-                &media_type(&MFVideoFormat_H264, size, rate)?,
+                &media_type(codec_subtype(codec), size, rate)?,
                 0,
             )?;
         }
         select_nv12(&core.transform, core.output, size)?;
         core.start(asynchronous)?;
+        let codec_label = match codec {
+            crate::VideoCodec::H264 => "H.264",
+            crate::VideoCodec::Hevc => "HEVC",
+        };
         Ok(Self {
             core,
+            codec,
             size,
             max_sample_bytes,
             max_packet_bytes,
             backend: if selection == DecodeSelection::D3d11 {
-                "d3d11: acceleration requested; surface not yet confirmed"
+                format!("d3d11({codec_label}): acceleration requested; surface not yet confirmed")
             } else {
-                "software: Microsoft H.264"
-            }
-            .into(),
+                format!("software({codec_label})")
+            },
             time: None,
             poisoned: false,
         })
@@ -934,7 +1070,11 @@ impl Decoder {
             image.format() == PixelFormat::Nv12,
             Failure::Protocol("decoder output texture is not NV12")
         );
-        self.backend = "d3d11: owned NV12 surface; acceleration requested".into();
+        let codec_label = match self.codec {
+            crate::VideoCodec::H264 => "H.264",
+            crate::VideoCodec::Hevc => "HEVC",
+        };
+        self.backend = format!("d3d11({codec_label}): owned NV12 surface; acceleration requested");
         wait.check()?;
         self.time = Some(time);
         self.poisoned = false;
@@ -970,15 +1110,15 @@ impl Decoder {
         check_time(self.time, time, duration)?;
         ensure!(
             !encoded.is_empty() && encoded.len() <= self.max_packet_bytes,
-            Failure::Protocol("invalid H.264 packet length")
+            Failure::Protocol("invalid compressed packet length")
         );
-        let nals = nal_types(encoded);
-        let is_idr = nals.contains(&5);
+        let summary = scan_nals(self.codec, encoded)?;
+        let is_idr = summary.is_keyframe;
         let is_first = self.time.is_none();
         if is_first {
             ensure!(
-                is_idr && nals.contains(&7) && nals.contains(&8),
-                Failure::Protocol("new decoder requires an Annex B IDR with SPS/PPS")
+                is_idr && summary.has_recovery_headers,
+                Failure::Protocol("new decoder requires an Annex B keyframe with recovery headers")
             );
         }
         // Synchronous MFTs (including hardware DXVA MFTs on first IDR and the
@@ -1059,7 +1199,12 @@ impl Decoder {
                             let _: IMFDXGIBuffer = buffer
                                 .cast()
                                 .context("D3D11 decoder returned a CPU buffer")?;
-                            self.backend = "d3d11: NV12 surface; acceleration requested".into();
+                            let codec_label = match self.codec {
+                                crate::VideoCodec::H264 => "H.264",
+                                crate::VideoCodec::Hevc => "HEVC",
+                            };
+                            self.backend =
+                                format!("d3d11({codec_label}): NV12 surface; acceleration requested");
                         }
                     }
                     return Ok(output);
@@ -1213,19 +1358,19 @@ fn select_nv12(transform: &IMFTransform, id: u32, size: [u32; 2]) -> Result<()> 
     bail!(Failure::Protocol("decoder offers no NV12 output"))
 }
 
-fn select_h264(transform: &IMFTransform, id: u32) -> Result<()> {
+fn select_compressed(transform: &IMFTransform, id: u32, subtype: &windows::core::GUID) -> Result<()> {
     for index in 0..64 {
-        // SAFETY: Read-only enumeration of a live transform's available H.264 output type.
+        // SAFETY: Read-only enumeration of a live transform's available compressed output type.
         let media_type = unsafe { transform.GetOutputAvailableType(id, index)? };
         // SAFETY: Scalar GUID query and synchronous output type selection.
         unsafe {
-            if media_type.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264 {
+            if media_type.GetGUID(&MF_MT_SUBTYPE)? == *subtype {
                 transform.SetOutputType(id, &media_type, 0)?;
                 return Ok(());
             }
         }
     }
-    bail!(Failure::Protocol("encoder offers no H.264 output"))
+    bail!(Failure::Protocol("encoder offers no matching compressed output"))
 }
 
 #[cfg(test)]

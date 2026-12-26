@@ -3,12 +3,15 @@
 //! Terminating this worker reclaims its process, not a wedged CaptureService
 //! session. A fault is sticky: this supervisor never creates a replacement.
 
-use crate::media_ipc::{Command, Event, SceneSpec, read_event, write_command};
+use crate::{
+    media_heartbeat::MediaHeartbeat,
+    media_ipc::{Command, Event, SceneSpec, read_event, write_command},
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use anyremote_session::media::VideoFrame;
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
@@ -53,6 +56,8 @@ const FRAME_CAPACITY: usize = ACTIVE_FRAMES * 2 + 2;
 /// notices alongside parent command-write completions before `Runtime` polls.
 const NOTICE_CAPACITY: usize = FRAME_CAPACITY * 8 + COMMAND_CAPACITY;
 const MAX_LOG_LINE: usize = 64 * 1024;
+const IPC_READ_BUFFER_BYTES: usize = 512 * 1024;
+const IPC_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 const _: () = {
     assert!(FRAME_CAPACITY > ACTIVE_FRAMES);
@@ -278,6 +283,7 @@ pub(crate) struct MediaProcess {
     child: Child,
     // The last handle closes only after process-exit confirmation was attempted.
     job: OwnedHandle,
+    heartbeat: Option<Arc<MediaHeartbeat>>,
     commands: Option<SyncSender<Outbound>>,
     threads: Vec<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -289,6 +295,7 @@ pub(crate) struct MediaProcess {
     next_write: u64,
     last_bitrate_scale: u8,
     pending_bitrate_scale: Option<u8>,
+    last_video_codec: anyremote_session::media::VideoCodec,
     timeout: Duration,
     first_frame_encoded: bool,
     ready: bool,
@@ -321,6 +328,7 @@ impl MediaProcess {
         thread_id: u32,
         wake: u32,
     ) -> Result<Self> {
+        let heartbeat = Arc::new(MediaHeartbeat::create()?);
         let mut command =
             ProcessCommand::new(std::env::current_exe().context("locate media worker executable")?);
         command.arg("--media-worker");
@@ -330,6 +338,8 @@ impl MediaProcess {
         if diagnostics {
             command.arg("--diagnostics");
         }
+        command.arg("--heartbeat-handle");
+        command.arg(heartbeat.raw_handle().to_string());
         // Do not copy connection arguments, credentials, or application-specific
         // environment into the media process. These are Windows runtime paths.
         command.env_clear();
@@ -338,7 +348,9 @@ impl MediaProcess {
                 command.env(name, value);
             }
         }
-        Self::spawn(command, thread_id, wake, OPERATION_TIMEOUT)
+        let spawned = Self::spawn(command, thread_id, wake, OPERATION_TIMEOUT, Some(Arc::clone(&heartbeat)));
+        heartbeat.clear_inherit();
+        spawned
     }
 
     fn spawn(
@@ -346,6 +358,7 @@ impl MediaProcess {
         thread_id: u32,
         wake: u32,
         timeout: Duration,
+        heartbeat: Option<Arc<MediaHeartbeat>>,
     ) -> Result<Self> {
         let job = create_job()?;
         let started = Instant::now();
@@ -382,6 +395,7 @@ impl MediaProcess {
         let mut process = Self {
             child,
             job,
+            heartbeat,
             commands: Some(commands),
             threads: Vec::new(),
             shared: Arc::clone(&shared),
@@ -396,6 +410,7 @@ impl MediaProcess {
             next_write: 1,
             last_bitrate_scale: 100,
             pending_bitrate_scale: None,
+            last_video_codec: anyremote_session::media::VideoCodec::H264,
             timeout,
             first_frame_encoded: false,
             ready: false,
@@ -411,7 +426,7 @@ impl MediaProcess {
             thread::Builder::new()
                 .name("media-ipc-read".into())
                 .spawn(move || {
-                    let mut output = output;
+                    let mut output = BufReader::with_capacity(IPC_READ_BUFFER_BYTES, output);
                     while !reader.stopping.load(Ordering::Acquire) {
                         match read_event(&mut output) {
                             Ok(event) => reader.push(Notice::Event(event)),
@@ -464,7 +479,7 @@ impl MediaProcess {
             thread::Builder::new()
                 .name("media-ipc-write".into())
                 .spawn(move || {
-                    let mut input = input;
+                    let mut input = BufWriter::with_capacity(IPC_WRITE_BUFFER_BYTES, input);
                     while let Ok(outbound) = receiver.recv() {
                         if shared.stopping.load(Ordering::Acquire) {
                             break;
@@ -563,6 +578,22 @@ impl MediaProcess {
         )
     }
 
+    pub(crate) fn set_video_codec(
+        &mut self,
+        codec: anyremote_session::media::VideoCodec,
+    ) -> Result<()> {
+        if self.last_video_codec == codec {
+            return Ok(());
+        }
+        self.poll()?;
+        self.ensure_running()?;
+        self.last_video_codec = codec;
+        self.enqueue(
+            Command::SetVideoCodec { codec },
+            Instant::now() + self.timeout,
+        )
+    }
+
     pub(crate) fn take(&mut self) -> Result<Option<Output>> {
         self.poll()?;
         let output = self.output.pop_front();
@@ -574,21 +605,45 @@ impl MediaProcess {
         if self.failure.is_some() || self.exited {
             return None;
         }
-        self.progress
+        let mut earliest = self
+            .progress
             .deadline()
             .into_iter()
             .chain(self.writes.iter().map(|write| write.deadline))
-            .min()
+            .min();
+        if let Some(heartbeat) = &self.heartbeat {
+            let encode_timeout = if self.first_frame_encoded || heartbeat.has_encoded_any() {
+                self.timeout
+            } else {
+                self.timeout.max(INITIAL_ENCODE_TIMEOUT)
+            };
+            if let Some(hb_deadline) = heartbeat.deadline(self.timeout, encode_timeout) {
+                earliest = Some(earliest.map_or(hb_deadline, |cur| cur.min(hb_deadline)));
+            } else if self.desired.as_ref().is_some_and(Option::is_some) {
+                // Supervision upper bound while a scene is attached so a silent
+                // child WGC/driver hang is detected without per-frame Busy IPC.
+                let bound = Instant::now() + self.timeout;
+                earliest = Some(earliest.map_or(bound, |cur| cur.min(bound)));
+            }
+        }
+        earliest
     }
 
     pub(crate) fn status_summary(&self) -> String {
+        let busy = self.progress.busy.is_some()
+            || self.heartbeat.as_ref().is_some_and(|hb| hb.is_busy());
+        let enc = self
+            .progress
+            .encoding
+            .map(|(a, _)| a)
+            .or_else(|| self.heartbeat.as_ref().and_then(|hb| hb.encoding_attachment()));
         format!(
             "rdy={} cfg={} q={} busy={} enc={:?} wr={} out={} fail={}",
             self.ready,
             self.progress.configure.is_some(),
             self.progress.queued.is_some(),
-            self.progress.busy.is_some(),
-            self.progress.encoding.map(|(a, _)| a),
+            busy,
+            enc,
             self.writes.len(),
             self.output.len(),
             self.failure.is_some(),
@@ -753,12 +808,23 @@ impl MediaProcess {
     }
 
     fn expired(&self, now: Instant) -> Option<&'static str> {
-        self.progress.expired(now).or_else(|| {
-            self.writes
-                .iter()
-                .any(|write| now >= write.deadline)
-                .then_some("IPC write")
-        })
+        self.progress
+            .expired(now)
+            .or_else(|| {
+                self.writes
+                    .iter()
+                    .any(|write| now >= write.deadline)
+                    .then_some("IPC write")
+            })
+            .or_else(|| {
+                let heartbeat = self.heartbeat.as_ref()?;
+                let encode_timeout = if self.first_frame_encoded || heartbeat.has_encoded_any() {
+                    self.timeout
+                } else {
+                    self.timeout.max(INITIAL_ENCODE_TIMEOUT)
+                };
+                heartbeat.expired(self.timeout, encode_timeout)
+            })
     }
 
     fn apply(&mut self, stamped: Stamped) -> Result<()> {
@@ -1222,6 +1288,7 @@ pub(crate) mod tests {
                 capture_timestamp_100ns: sequence as i64,
                 duration_100ns: 1,
                 keyframe: sequence == 1,
+                codec: anyremote_session::media::VideoCodec::H264,
             },
             h264: vec![0, 0, 1, 0x65],
             alpha: None,
@@ -1413,7 +1480,7 @@ while ($null -ne ($request = Read-Command)) {
         let mut command = ProcessCommand::new(path);
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         command.env("ANYREMOTE_PRIVATE_TEST_MODE", mode);
-        let mut process = MediaProcess::spawn(command, 0, 0, OPERATION_TIMEOUT).unwrap();
+        let mut process = MediaProcess::spawn(command, 0, 0, OPERATION_TIMEOUT, None).unwrap();
         // Extend only the test fixture's initial deadline from the original
         // pre-spawn instant. No reset on wakes, and no operation/reader timeout
         // changes: production startup remains OPERATION_TIMEOUT.

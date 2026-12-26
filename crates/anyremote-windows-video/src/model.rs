@@ -182,6 +182,16 @@ impl<'a> Wait<'a> {
     }
 }
 
+/// Video bitstream codec used by an [`Encoder`], [`Decoder`], and [`EncodedFrame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+    /// ITU-T H.264 / AVC Annex B.
+    #[default]
+    H264,
+    /// ITU-T H.265 / HEVC Annex B (8-bit 4:2:0 Main profile).
+    Hevc,
+}
+
 /// Strict encoder selection. Initialization never silently switches backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncoderBackend {
@@ -214,6 +224,8 @@ pub enum AlphaMode {
 pub struct EncoderOptions {
     /// Required encoder implementation.
     pub backend: EncoderBackend,
+    /// Video bitstream codec to encode.
+    pub codec: VideoCodec,
     /// Target bits per second in CBR or Peak-Constrained VBR mode (when `qp` is absent).
     pub bitrate: u32,
     /// Optional peak bits per second (`>= bitrate`). When set and `qp` is absent,
@@ -239,6 +251,7 @@ impl Default for EncoderOptions {
     fn default() -> Self {
         Self {
             backend: EncoderBackend::Hardware,
+            codec: VideoCodec::H264,
             bitrate: 8_000_000,
             peak_bitrate: None,
             frame_rate: [60, 1],
@@ -255,15 +268,18 @@ impl Default for EncoderOptions {
 pub struct DecoderOptions {
     /// Requested decoding surface mode.
     pub backend: DecoderBackend,
+    /// Expected video bitstream codec.
+    pub codec: VideoCodec,
     /// Maximum uncompressed padded BGRA/native sample bytes.
     pub max_frame_bytes: usize,
-    /// Maximum combined H.264 and alpha bytes accepted per packet.
+    /// Maximum combined H.264/HEVC and alpha bytes accepted per packet.
     pub max_packet_bytes: usize,
 }
 impl Default for DecoderOptions {
     fn default() -> Self {
         Self {
             backend: DecoderBackend::D3d11,
+            codec: VideoCodec::H264,
             max_frame_bytes: 256 * 1024 * 1024,
             max_packet_bytes: 32 * 1024 * 1024,
         }
@@ -305,11 +321,12 @@ impl AlphaPlane {
     }
 }
 
-/// One independently owned H.264 Annex B access unit and its alpha/timing metadata.
+/// One independently owned Annex B video access unit and its alpha/timing metadata.
 /// Transport must preserve every field and the frame boundary as one unit.
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
     description: StreamDescription,
+    codec: VideoCodec,
     sequence: u64,
     timing: FrameTiming,
     frame_rate: [u32; 2],
@@ -318,11 +335,32 @@ pub struct EncodedFrame {
     keyframe: bool,
 }
 impl EncodedFrame {
-    /// Reconstruct a packet from an application-owned transport. Metadata and
-    /// elementary Annex B framing are validated; decoding validates the bitstream.
+    /// Reconstruct an H.264 packet from an application-owned transport. Metadata
+    /// and elementary Annex B framing are validated; decoding validates the bitstream.
     /// Apply transport allocation limits before allocating these vectors.
     pub fn from_parts(
         description: StreamDescription,
+        sequence: u64,
+        timing: FrameTiming,
+        frame_rate: [u32; 2],
+        data: Vec<u8>,
+        alpha: AlphaPlane,
+    ) -> Result<Self> {
+        Self::from_parts_with_codec(
+            description,
+            VideoCodec::H264,
+            sequence,
+            timing,
+            frame_rate,
+            data,
+            alpha,
+        )
+    }
+    /// Reconstruct a packet with an explicit [`VideoCodec`] from an application-owned
+    /// transport, validating Annex B picture and recovery-parameter NAL framing.
+    pub fn from_parts_with_codec(
+        description: StreamDescription,
+        codec: VideoCodec,
         sequence: u64,
         timing: FrameTiming,
         frame_rate: [u32; 2],
@@ -335,20 +373,50 @@ impl EncodedFrame {
             return Err(Error::invalid("sequence and frame rate must be nonzero"));
         }
         alpha.validate(description.size)?;
-        let nals = codec::nal_types(&data);
-        if nals.is_empty() || !nals.iter().any(|&n| matches!(n, 1 | 5)) {
-            return Err(Error::invalid(
-                "packet must contain an Annex B H.264 picture",
-            ));
+        let summary = codec::scan_nals(codec, &data).map_err(|_| {
+            Error::invalid("packet has malformed Annex B NAL headers")
+        })?;
+        if !summary.has_picture {
+            return Err(Error::invalid("packet must contain an Annex B picture"));
         }
-        let keyframe = nals.contains(&5);
-        if keyframe && !(nals.contains(&7) && nals.contains(&8)) {
+        if summary.is_keyframe && !summary.has_recovery_headers {
             return Err(Error::invalid(
-                "IDR packets must include SPS and PPS for independent recovery",
+                "keyframe packets must include sequence parameter headers for independent recovery",
             ));
         }
         Ok(Self {
             description,
+            codec,
+            sequence,
+            timing,
+            frame_rate,
+            data,
+            alpha,
+            keyframe: summary.is_keyframe,
+        })
+    }
+    /// Construct an encoded frame whose bitstream NAL structure was already
+    /// verified by the local encoder. Still validates metadata and alpha size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_parts(
+        description: StreamDescription,
+        codec: VideoCodec,
+        sequence: u64,
+        timing: FrameTiming,
+        frame_rate: [u32; 2],
+        data: Vec<u8>,
+        alpha: AlphaPlane,
+        keyframe: bool,
+    ) -> Result<Self> {
+        description.coded_size()?;
+        timing.validate()?;
+        if sequence == 0 || frame_rate.contains(&0) {
+            return Err(Error::invalid("sequence and frame rate must be nonzero"));
+        }
+        alpha.validate(description.size)?;
+        Ok(Self {
+            description,
+            codec,
             sequence,
             timing,
             frame_rate,
@@ -360,6 +428,10 @@ impl EncodedFrame {
     /// Application-assigned stream identity, generation and visible extent.
     pub fn description(&self) -> StreamDescription {
         self.description
+    }
+    /// Bitstream codec of this access unit.
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
     }
     /// Monotonically increasing, nonzero sequence within this generation.
     pub fn sequence(&self) -> u64 {
@@ -384,6 +456,10 @@ impl EncodedFrame {
     /// Lossless visible alpha plane.
     pub fn alpha(&self) -> &AlphaPlane {
         &self.alpha
+    }
+    /// Move ownership of the compressed bitstream and alpha plane without copying.
+    pub fn into_parts(self) -> (Vec<u8>, AlphaPlane) {
+        (self.data, self.alpha)
     }
     /// Combined compressed color and uncompressed alpha payload length.
     pub fn payload_len(&self) -> usize {

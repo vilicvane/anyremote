@@ -100,6 +100,7 @@ dependencies = [
  "anyremote-input",
  "anyremote-text",
  "base64",
+ "bytes",
  "lz4_flex",
  "quinn",
  "rcgen",

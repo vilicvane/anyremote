@@ -48,6 +48,7 @@ pub(super) struct Routes {
     cursor: usize,
     software: bool,
     diagnostics: bool,
+    video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     thread_id: u32,
 }
@@ -82,6 +83,7 @@ impl Routes {
             cursor: 0,
             software,
             diagnostics,
+            video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
             thread_id,
         }
@@ -95,6 +97,17 @@ impl Routes {
                 && let Err(error) = slot.worker.borrow_mut().set_bitrate_scale(clamped)
             {
                 crate::diagnostic!("media bitrate scale: {error:#}");
+            }
+        }
+    }
+
+    pub(super) fn set_video_codec(&mut self, codec: anyremote_session::media::VideoCodec) {
+        self.video_codec = codec;
+        for slot in &self.slots {
+            if !slot.failed
+                && let Err(error) = slot.worker.borrow_mut().set_video_codec(codec)
+            {
+                crate::diagnostic!("media video codec: {error:#}");
             }
         }
     }
@@ -119,6 +132,9 @@ impl Routes {
         )?));
         if self.rate_scale_pct != 100 {
             let _ = worker.borrow_mut().set_bitrate_scale(self.rate_scale_pct);
+        }
+        if self.video_codec != anyremote_session::media::VideoCodec::H264 {
+            let _ = worker.borrow_mut().set_video_codec(self.video_codec);
         }
         self.slots.push(Slot {
             worker: worker.clone(),
@@ -354,10 +370,10 @@ impl Routes {
                             .is_ok()
                         {
                             slot.last_control_mapping = Some(sig);
-                            permit.send(VideoDelivery {
+                            permit.send(VideoTx::Frame(Box::new(VideoDelivery {
                                 frame: pending.frame,
                                 high_priority,
-                            });
+                            })));
                             true
                         } else {
                             let _ = client.cancellation.cancel();
@@ -365,10 +381,10 @@ impl Routes {
                             false
                         }
                     } else {
-                        permit.send(VideoDelivery {
+                        permit.send(VideoTx::Frame(Box::new(VideoDelivery {
                             frame: pending.frame,
                             high_priority,
-                        });
+                        })));
                         true
                     }
                 }

@@ -919,6 +919,12 @@ impl Client {
         self.apply_video(update)
     }
     fn apply_video(&mut self, update: crate::video_view::VideoUpdate) -> Result<()> {
+        if update.hevc_decode_failed {
+            crate::log_diagnostic(
+                "HEVC runtime decode failed on client; automatically downgrading session to H.264",
+            );
+            self.core.downgrade_video_to_h264(Instant::now())?;
+        }
         if update.decode_failed {
             self.picture_error()?;
         }
@@ -2610,6 +2616,15 @@ fn run_viewer(
         wake: Arc::new(move || viewer::wake_window(window, thread_id)),
     };
     let frames = Arc::new(Mutex::new(FrameQueue::new()));
+    let local_hevc_decoder = !arguments.software
+        && decoder_options.backend == DecoderBackend::D3d11
+        && anyremote_windows_video::probe_d3d11_decoder(
+            device.clone(),
+            anyremote_windows_video::VideoCodec::Hevc,
+        );
+    crate::log_diagnostic(&format!(
+        "client HEVC D3D11 decoder probe: available={local_hevc_decoder}"
+    ));
     let views = Views::new(device.clone(), decoder_options.clone(), events.wake.clone());
     let video = VideoView::new(device, decoder_options, frames.clone(), events.wake.clone())?;
     let audio = crate::playback::Output::new(events.wake.clone());
@@ -2623,8 +2638,10 @@ fn run_viewer(
     if arguments.stdio {
         stdin(events.clone())?;
     }
+    let mut core = ClientCore::new(arguments.attach);
+    core.local_hevc_decoder = local_hevc_decoder;
     let mut client = Client {
-        core: ClientCore::new(arguments.attach),
+        core,
         exchange: None,
         ime: crate::ime::Ime::default(),
         view: ViewSlot {

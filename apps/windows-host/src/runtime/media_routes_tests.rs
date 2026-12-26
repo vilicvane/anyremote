@@ -32,6 +32,7 @@ fn frame(attachment: u64) -> (ServerEvent, VideoFrame) {
                 capture_timestamp_100ns: 0,
                 duration_100ns: 1,
                 keyframe: true,
+                codec: anyremote_session::media::VideoCodec::H264,
             },
             h264: vec![attachment as u8],
             alpha: None,
@@ -67,6 +68,7 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
             peer: String::new(),
             events: events.into(),
             media,
+            persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
@@ -81,7 +83,9 @@ fn fixed_slots_keep_independent_frames_and_fair_bounded_delivery() {
         for _ in 0..3 {
             assert!(routes.flush(&clients, None).is_empty());
         }
-        let actual = media_rx.try_recv().unwrap();
+        let VideoTx::Frame(actual) = media_rx.try_recv().unwrap() else {
+            panic!("expected video frame");
+        };
         assert!(!actual.high_priority);
         let Outbound::Control(ServerEvent::Mapping { attachment, .. }) =
             event_rx.try_recv().unwrap()
@@ -128,6 +132,7 @@ fn active_attachment_preempts_parked_attachments_under_backpressure() {
             peer: String::new(),
             events: events.into(),
             media,
+            persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
@@ -135,7 +140,9 @@ fn active_attachment_preempts_parked_attachments_under_backpressure() {
         },
     )]);
     assert!(routes.flush(&clients, Some(3)).is_empty());
-    let first_delivery = media_rx.try_recv().unwrap();
+    let VideoTx::Frame(first_delivery) = media_rx.try_recv().unwrap() else {
+        panic!("expected video frame");
+    };
     assert_eq!(first_delivery.frame.header.attachment, 3);
     assert!(first_delivery.high_priority);
     assert!(matches!(
@@ -147,7 +154,9 @@ fn active_attachment_preempts_parked_attachments_under_backpressure() {
     let mut parked = Vec::new();
     for _ in 0..2 {
         assert!(routes.flush(&clients, Some(3)).is_empty());
-        let delivery = media_rx.try_recv().unwrap();
+        let VideoTx::Frame(delivery) = media_rx.try_recv().unwrap() else {
+            panic!("expected video frame");
+        };
         assert!(!delivery.high_priority);
         parked.push(delivery.frame.header.attachment);
         let _ = event_rx.try_recv().unwrap();
@@ -248,10 +257,10 @@ fn verify_barrier(drag: bool) {
         // Already-enqueued network credit must remain untouched by the barrier.
         assert!(
             media
-                .try_send(VideoDelivery {
+                .try_send(VideoTx::Frame(Box::new(VideoDelivery {
                     frame: frame(99).1,
                     high_priority: true,
-                })
+                })))
                 .is_ok()
         );
         let clients = HashMap::from([(
@@ -260,6 +269,7 @@ fn verify_barrier(drag: bool) {
                 peer: String::new(),
                 events: events.into(),
                 media,
+                persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 audio: mpsc::channel(4).0,
                 microphone: tokio::sync::watch::channel(None).0,
                 cancellation: Cancellation::new().unwrap(),
@@ -304,9 +314,15 @@ fn verify_barrier(drag: bool) {
             event_rx.try_recv().unwrap(),
             Outbound::Control(ServerEvent::WindowModeResult { .. })
         ));
-        assert_eq!(media_rx.try_recv().unwrap().frame.header.attachment, 99);
+        assert!(matches!(
+            media_rx.try_recv().unwrap(),
+            VideoTx::Frame(d) if d.frame.header.attachment == 99
+        ));
         assert!(routes.flush(&clients, Some(1)).is_empty());
-        assert_eq!(media_rx.try_recv().unwrap().frame.header.attachment, 2);
+        assert!(matches!(
+            media_rx.try_recv().unwrap(),
+            VideoTx::Frame(d) if d.frame.header.attachment == 2
+        ));
         assert!(matches!(
             event_rx.try_recv().unwrap(),
             Outbound::Control(ServerEvent::Mapping { attachment: 2, .. })
@@ -342,7 +358,10 @@ fn verify_barrier(drag: bool) {
         // Once in client.media, this frame owns the ordinary network ACK.
         // A further barrier must not issue a second false Credit for it.
         routes.viewport_barrier(1, &mut stream).unwrap();
-        assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 2);
+        assert!(matches!(
+            media_rx.try_recv().unwrap(),
+            VideoTx::Frame(d) if d.frame.header.mapping_id == 2
+        ));
         assert!(matches!(
             event_rx.try_recv().unwrap(),
             Outbound::Control(ServerEvent::Mapping {
@@ -371,6 +390,7 @@ fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
             peer: String::new(),
             events: events.into(),
             media,
+            persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio: mpsc::channel(4).0,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
@@ -426,6 +446,7 @@ fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
                     capture_timestamp_100ns: ts,
                     duration_100ns: 166_667,
                     keyframe,
+                    codec: anyremote_session::media::VideoCodec::H264,
                 },
                 h264: vec![seq as u8],
                 alpha: None,
@@ -437,7 +458,10 @@ fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
     let (m1, f1) = make_window_frame(1, 1, true, 100, 200, None);
     routes.queue(1, m1, f1).unwrap();
     assert!(routes.flush(&clients, Some(1)).is_empty());
-    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 1);
+    assert!(matches!(
+        media_rx.try_recv().unwrap(),
+        VideoTx::Frame(d) if d.frame.header.mapping_id == 1
+    ));
     assert!(matches!(
         event_rx.try_recv().unwrap(),
         Outbound::Control(ServerEvent::Mapping { mapping_id: 1, .. })
@@ -447,14 +471,20 @@ fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
     let (m2, f2) = make_window_frame(2, 2, false, 200, 200, None);
     routes.queue(1, m2, f2).unwrap();
     assert!(routes.flush(&clients, Some(1)).is_empty());
-    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 2);
+    assert!(matches!(
+        media_rx.try_recv().unwrap(),
+        VideoTx::Frame(d) if d.frame.header.mapping_id == 2
+    ));
     assert!(event_rx.try_recv().is_err());
 
     // 3. Delta carrying a root_drag mark ALWAYS emits control Mapping.
     let (m3, f3) = make_window_frame(3, 3, false, 300, 200, RequestId::new(42));
     routes.queue(1, m3, f3).unwrap();
     assert!(routes.flush(&clients, Some(1)).is_empty());
-    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 3);
+    assert!(matches!(
+        media_rx.try_recv().unwrap(),
+        VideoTx::Frame(d) if d.frame.header.mapping_id == 3
+    ));
     assert!(matches!(
         event_rx.try_recv().unwrap(),
         Outbound::Control(ServerEvent::Mapping {
@@ -468,7 +498,10 @@ fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
     let (m4, f4) = make_window_frame(4, 4, false, 400, 240, None);
     routes.queue(1, m4, f4).unwrap();
     assert!(routes.flush(&clients, Some(1)).is_empty());
-    assert_eq!(media_rx.try_recv().unwrap().frame.header.mapping_id, 4);
+    assert!(matches!(
+        media_rx.try_recv().unwrap(),
+        VideoTx::Frame(d) if d.frame.header.mapping_id == 4
+    ));
     assert!(matches!(
         event_rx.try_recv().unwrap(),
         Outbound::Control(ServerEvent::Mapping { mapping_id: 4, .. })

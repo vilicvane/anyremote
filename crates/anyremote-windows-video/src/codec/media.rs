@@ -238,13 +238,21 @@ impl Drop for BufferLock<'_> {
         }
     }
 }
+pub(super) fn codec_subtype(codec: crate::VideoCodec) -> &'static GUID {
+    match codec {
+        crate::VideoCodec::H264 => &MFVideoFormat_H264,
+        crate::VideoCodec::Hevc => &MFVideoFormat_HEVC,
+    }
+}
+
 pub(super) fn activations(
     device: Option<&std::sync::Arc<anyremote_windows_graphics::Device>>,
+    codec: crate::VideoCodec,
 ) -> Result<Vec<IMFActivate>> {
     let (mut pointer, mut count) = (ptr::null_mut(), 0);
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: *codec_subtype(codec),
     };
     // SAFETY: Valid query/output pointers. The task-allocated array is freed after
     // its owned activation references have been moved into the result vector.
@@ -277,6 +285,51 @@ pub(super) fn activations(
     Ok(result)
 }
 
+pub(super) fn decoder_activations(
+    device: Option<&std::sync::Arc<anyremote_windows_graphics::Device>>,
+    codec: crate::VideoCodec,
+) -> Result<Vec<IMFActivate>> {
+    let (mut pointer, mut count) = (ptr::null_mut(), 0);
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: *codec_subtype(codec),
+    };
+    // SAFETY: Valid query/output pointers. Microsoft's HEVC Video Extension MFT
+    // registers as SYNCMFT/ASYNCMFT and negotiates D3D11/DXVA hardware decoding
+    // via `MFT_MESSAGE_SET_D3D_MANAGER`, whereas some OEM drivers register as
+    // HARDWARE; include all three with Windows' merit sorting.
+    let mut result = unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT
+                | MFT_ENUM_FLAG_ASYNCMFT
+                | MFT_ENUM_FLAG_HARDWARE
+                | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            None,
+            &mut pointer,
+            &mut count,
+        )?;
+        ensure!(
+            count == 0 || !pointer.is_null(),
+            Failure::Protocol("null decoder activation array")
+        );
+        let mut result = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            if let Some(activation) = ptr::read(pointer.add(index)) {
+                result.push(activation);
+            }
+        }
+        CoTaskMemFree(Some(pointer.cast()));
+        result
+    };
+
+    if let Some(vendor_token) = device.and_then(|d| adapter_vendor_token(d)) {
+        result.sort_by_key(|act| usize::from(!activation_matches_vendor(act, vendor_token)));
+    }
+    Ok(result)
+}
+
 fn adapter_vendor_token(device: &anyremote_windows_graphics::Device) -> Option<&'static str> {
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     let dxgi: IDXGIDevice = device.raw().cast().ok()?;
@@ -286,6 +339,7 @@ fn adapter_vendor_token(device: &anyremote_windows_graphics::Device) -> Option<&
         0x10DE => Some("nvidia"),
         0x8086 => Some("intel"),
         0x1002 | 0x1022 => Some("amd"),
+        0x5143 | 0x4D4F => Some("qualcomm"),
         _ => None,
     }
 }
@@ -310,6 +364,101 @@ fn activation_matches_vendor(activation: &IMFActivate, vendor_token: &str) -> bo
     };
     name.contains(vendor_token) || (vendor_token == "amd" && name.contains("advanced micro"))
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NalSummary {
+    pub has_picture: bool,
+    pub is_keyframe: bool,
+    pub has_recovery_headers: bool,
+}
+
+/// Fast zero-allocation Annex B NAL header scan for H.264 and HEVC.
+pub(crate) fn scan_nals(codec: crate::VideoCodec, bytes: &[u8]) -> Result<NalSummary> {
+    match codec {
+        crate::VideoCodec::H264 => {
+            let mut has_non_idr = false;
+            let mut has_idr = false;
+            let mut has_sps = false;
+            let mut has_pps = false;
+            let mut zeros = 0u8;
+            let mut index = 0;
+            while index < bytes.len() {
+                match bytes[index] {
+                    0 => zeros = zeros.saturating_add(1),
+                    1 if zeros >= 2 => {
+                        zeros = 0;
+                        if let Some(&nal) = bytes.get(index + 1) {
+                            ensure!(
+                                nal & 0x80 == 0,
+                                Failure::Protocol("invalid H.264 forbidden bit")
+                            );
+                            match nal & 31 {
+                                1 => has_non_idr = true,
+                                5 => has_idr = true,
+                                7 => has_sps = true,
+                                8 => has_pps = true,
+                                _ => {}
+                            }
+                            index += 1;
+                        }
+                    }
+                    _ => zeros = 0,
+                }
+                index += 1;
+            }
+            Ok(NalSummary {
+                has_picture: has_non_idr || has_idr,
+                is_keyframe: has_idr,
+                has_recovery_headers: has_sps && has_pps,
+            })
+        }
+        crate::VideoCodec::Hevc => {
+            let mut has_non_irap = false;
+            let mut has_irap = false;
+            let mut has_vps = false;
+            let mut has_sps = false;
+            let mut has_pps = false;
+            let mut zeros = 0u8;
+            let mut index = 0;
+            while index < bytes.len() {
+                match bytes[index] {
+                    0 => zeros = zeros.saturating_add(1),
+                    1 if zeros >= 2 => {
+                        zeros = 0;
+                        if let Some(&b0) = bytes.get(index + 1) {
+                            ensure!(
+                                bytes.get(index + 2).is_some(),
+                                Failure::Protocol("truncated HEVC NAL header")
+                            );
+                            ensure!(
+                                b0 & 0x80 == 0,
+                                Failure::Protocol("invalid HEVC forbidden bit")
+                            );
+                            match (b0 >> 1) & 0x3F {
+                                0..=9 => has_non_irap = true,
+                                16..=21 => has_irap = true,
+                                32 => has_vps = true,
+                                33 => has_sps = true,
+                                34 => has_pps = true,
+                                _ => {}
+                            }
+                            index += 2;
+                        }
+                    }
+                    _ => zeros = 0,
+                }
+                index += 1;
+            }
+            Ok(NalSummary {
+                has_picture: has_non_irap || has_irap,
+                is_keyframe: has_irap,
+                has_recovery_headers: has_vps && has_sps && has_pps,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn nal_types(bytes: &[u8]) -> Vec<u8> {
     bytes
         .windows(4)

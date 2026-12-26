@@ -287,6 +287,7 @@ pub enum ServerStream {
     Passkey(crate::passkey::Stream),
     Uac(Stream),
     ClipboardSync(crate::clipboard_sync::Stream),
+    Video(crate::transport::VideoStreamReceiver),
 }
 
 impl ServerStream {
@@ -303,6 +304,9 @@ impl ServerStream {
             MAGIC => Ok(Self::Uac(Stream::from_accepted(send, recv)?)),
             crate::clipboard_sync::MAGIC => Ok(Self::ClipboardSync(
                 crate::clipboard_sync::Stream::from_accepted(send, recv)?,
+            )),
+            &crate::media::STREAM_MAGIC => Ok(Self::Video(
+                crate::transport::VideoStreamReceiver::from_accepted(send, recv)?,
             )),
             _ => bail!("unrecognized server stream magic"),
         }

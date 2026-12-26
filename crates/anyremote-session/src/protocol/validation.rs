@@ -628,6 +628,7 @@ impl ServerEvent {
                 connection_id,
                 app_audio,
                 app_audio_opus10,
+                video_codecs,
                 ..
             } => {
                 anyhow::ensure!(
@@ -638,6 +639,16 @@ impl ServerEvent {
                     !app_audio_opus10 || *app_audio,
                     "APP audio profile without playback capability"
                 );
+                anyhow::ensure!(
+                    video_codecs.len() <= 8,
+                    "advertised video codec count exceeds limit"
+                );
+                for (index, codec) in video_codecs.iter().enumerate() {
+                    anyhow::ensure!(
+                        !video_codecs[..index].contains(codec),
+                        "duplicate advertised video codec"
+                    );
+                }
             }
             Self::MicrophoneStarted {
                 attachment,

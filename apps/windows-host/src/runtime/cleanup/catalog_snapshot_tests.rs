@@ -90,6 +90,7 @@ fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
         peer: "catalog snapshot fixture".into(),
         events: events.into(),
         media: mpsc::channel(1).0,
+        persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         audio: mpsc::channel(1).0,
         microphone: tokio::sync::watch::channel(None).0,
         cancellation: Cancellation::new().unwrap(),

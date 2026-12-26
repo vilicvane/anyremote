@@ -40,6 +40,7 @@ fn frame(alpha: Option<Vec<u8>>) -> VideoFrame {
             capture_timestamp_100ns: 90,
             duration_100ns: 10,
             keyframe: true,
+            codec: VideoCodec::H264,
         },
         h264: vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
         alpha,
@@ -207,4 +208,37 @@ async fn desktop_mapping_roundtrip_has_no_window_identity_or_surfaces() {
         *target = bounds;
         assert!(malformed.validate().is_err());
     }
+}
+
+#[tokio::test]
+async fn hevc_irap_and_delta_frames_roundtrip_and_validate_recovery_nals() {
+    // HEVC 2-byte NAL headers: VPS(32)=0x40,0x01; SPS(33)=0x42,0x01;
+    // PPS(34)=0x44,0x01; IDR_W_RADL(19)=0x26,0x01; TRAIL_R(1)=0x02,0x01.
+    let mut idr = frame(None);
+    idr.header.codec = VideoCodec::Hevc;
+    idr.h264 = vec![
+        0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01,
+        0xc0, 0, 0, 0, 1, 0x26, 0x01, 0xaf,
+    ];
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &idr).await.unwrap();
+    assert_eq!(read_frame(&mut &wire[..]).await.unwrap(), idr);
+
+    let mut delta = idr.clone();
+    delta.header.sequence += 1;
+    delta.header.keyframe = false;
+    delta.h264 = vec![0, 0, 0, 1, 0x02, 0x01, 0xd0];
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &delta).await.unwrap();
+    assert_eq!(read_frame(&mut &wire[..]).await.unwrap(), delta);
+
+    // IRAP without VPS/SPS/PPS is rejected.
+    let mut missing_vps = idr.clone();
+    missing_vps.h264 = vec![0, 0, 0, 1, 0x26, 0x01, 0xaf];
+    assert!(missing_vps.validate().is_err());
+
+    // Mismatched keyframe hint is rejected.
+    let mut bad_hint = delta;
+    bad_hint.header.keyframe = true;
+    assert!(bad_hint.validate().is_err());
 }

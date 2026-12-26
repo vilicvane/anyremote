@@ -2,6 +2,7 @@
 
 use crate::protocol::{Geometry, ViewTarget};
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -17,6 +18,23 @@ pub const MAX_SURFACES: usize = 16;
 pub const MAX_ACTIVE_VIDEO_IN_FLIGHT: u8 = 5;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const MAGIC: [u8; 4] = *b"ARV1";
+/// Persistent per-attachment bidirectional QUIC video stream magic.
+pub const STREAM_MAGIC: [u8; 4] = *b"ARV2";
+
+/// Video bitstream codec carried inside a [`VideoFrame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub fn is_h264(&self) -> bool {
+        matches!(self, Self::H264)
+    }
+}
 
 /// One captured surface in the composed picture's top-to-bottom input order.
 /// Window/client rectangles retain their native physical screen geometry;
@@ -196,8 +214,12 @@ pub struct VideoHeader {
     pub capture_timestamp_100ns: i64,
     /// Positive duration, in 100 ns units.
     pub duration_100ns: i64,
-    /// IDR containing SPS and PPS; verified against the access unit.
+    /// IDR containing SPS and PPS (or HEVC IRAP containing VPS, SPS and PPS);
+    /// verified against the access unit.
     pub keyframe: bool,
+    /// Compressed video bitstream codec. Omitted on the wire for H.264.
+    #[serde(default, skip_serializing_if = "VideoCodec::is_h264")]
+    pub codec: VideoCodec,
 }
 
 /// A bounded, complete access unit. Alpha is raw after reading and before writing;
@@ -255,9 +277,10 @@ impl VideoHeader {
 }
 
 impl VideoFrame {
-    /// Validate payload lengths and the recovery hint against actual NAL headers.
-    /// This is elementary framing validation, not a complete H.264 parser.
-    pub fn validate(&self) -> Result<()> {
+    /// Validate header and payload lengths without re-scanning the compressed
+    /// bitstream's NAL headers. Use on trusted internal boundaries where the
+    /// access unit was already validated by the encoder or wire reader.
+    pub fn validate_envelope(&self) -> Result<()> {
         self.header.validate()?;
         let alpha_len = self.alpha.as_ref().map_or(0, Vec::len);
         validate_lengths(
@@ -266,27 +289,96 @@ impl VideoFrame {
             alpha_len,
             alpha_len,
             u8::from(self.alpha.is_some()),
-        )?;
-        let mut types = [false; 32];
-        for (index, prefix) in self.h264.windows(3).enumerate() {
-            if prefix == [0, 0, 1]
-                && let Some(&nal) = self.h264.get(index + 3)
-            {
-                ensure!(nal & 0x80 == 0, "invalid H.264 forbidden bit");
-                types[usize::from(nal & 31)] = true;
-            }
-        }
-        ensure!(types[1] || types[5], "H.264 access unit has no picture");
-        ensure!(
-            self.header.keyframe == types[5],
-            "keyframe hint differs from actual H.264 NAL"
-        );
-        ensure!(
-            !types[5] || (types[7] && types[8]),
-            "IDR lacks recovery parameters"
-        );
-        Ok(())
+        )
     }
+
+    /// Validate payload lengths and the recovery hint against actual NAL headers.
+    /// This is elementary Annex B framing validation, not a full codec parser.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_envelope()?;
+        match self.header.codec {
+            VideoCodec::H264 => validate_h264_nals(&self.h264, self.header.keyframe),
+            VideoCodec::Hevc => validate_hevc_nals(&self.h264, self.header.keyframe),
+        }
+    }
+}
+
+fn validate_h264_nals(bytes: &[u8], expected_keyframe: bool) -> Result<()> {
+    let mut types = [false; 32];
+    let mut zeros = 0u8;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            0 => zeros = zeros.saturating_add(1),
+            1 if zeros >= 2 => {
+                zeros = 0;
+                if let Some(&nal) = bytes.get(index + 1) {
+                    ensure!(nal & 0x80 == 0, "invalid H.264 forbidden bit");
+                    types[usize::from(nal & 31)] = true;
+                    index += 1;
+                }
+            }
+            _ => zeros = 0,
+        }
+        index += 1;
+    }
+    ensure!(types[1] || types[5], "H.264 access unit has no picture");
+    ensure!(
+        expected_keyframe == types[5],
+        "keyframe hint differs from actual H.264 NAL"
+    );
+    ensure!(
+        !types[5] || (types[7] && types[8]),
+        "IDR lacks recovery parameters"
+    );
+    Ok(())
+}
+
+fn validate_hevc_nals(bytes: &[u8], expected_keyframe: bool) -> Result<()> {
+    let mut has_non_irap = false;
+    let mut has_irap = false;
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut zeros = 0u8;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            0 => zeros = zeros.saturating_add(1),
+            1 if zeros >= 2 => {
+                zeros = 0;
+                if let Some(&b0) = bytes.get(index + 1) {
+                    ensure!(
+                        bytes.get(index + 2).is_some(),
+                        "truncated HEVC NAL header"
+                    );
+                    ensure!(b0 & 0x80 == 0, "invalid HEVC forbidden bit");
+                    let nal_type = (b0 >> 1) & 0x3F;
+                    match nal_type {
+                        0..=9 => has_non_irap = true,
+                        16..=21 => has_irap = true,
+                        32 => has_vps = true,
+                        33 => has_sps = true,
+                        34 => has_pps = true,
+                        _ => {}
+                    }
+                    index += 2;
+                }
+            }
+            _ => zeros = 0,
+        }
+        index += 1;
+    }
+    ensure!(has_non_irap || has_irap, "HEVC access unit has no picture");
+    ensure!(
+        expected_keyframe == has_irap,
+        "keyframe hint differs from actual HEVC NAL"
+    );
+    ensure!(
+        !has_irap || (has_vps && has_sps && has_pps),
+        "HEVC IRAP lacks VPS/SPS/PPS recovery parameters"
+    );
+    Ok(())
 }
 
 fn validate_lengths(
@@ -341,9 +433,10 @@ fn encode_alpha(alpha: &Option<Vec<u8>>) -> (u8, Vec<u8>, usize) {
     }
 }
 
-/// Write one frame to its own QUIC stream. The caller owns the transmission
-/// deadline and must reset that stream on expiry; never reuse a partial stream.
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &VideoFrame) -> Result<()> {
+fn encode_frame_prefix(
+    frame: &VideoFrame,
+    include_magic: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     frame.validate()?;
     let header = serde_json::to_vec(&frame.header)?;
     ensure!(
@@ -351,15 +444,51 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &VideoFra
         "video header exceeds limit"
     );
     let (encoding, alpha, raw_len) = encode_alpha(&frame.alpha);
-    writer.write_all(&MAGIC).await?;
-    writer.write_u32(header.len() as u32).await?;
-    writer.write_u32(frame.h264.len() as u32).await?;
-    writer.write_u32(raw_len as u32).await?;
-    writer.write_u32(alpha.len() as u32).await?;
-    writer.write_u8(encoding).await?;
-    writer.write_all(&header).await?;
+    let magic_len = if include_magic { MAGIC.len() } else { 0 };
+    let mut prefix = Vec::with_capacity(magic_len + 17 + header.len());
+    if include_magic {
+        prefix.extend_from_slice(&MAGIC);
+    }
+    prefix.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    prefix.extend_from_slice(&(frame.h264.len() as u32).to_be_bytes());
+    prefix.extend_from_slice(&(raw_len as u32).to_be_bytes());
+    prefix.extend_from_slice(&(alpha.len() as u32).to_be_bytes());
+    prefix.push(encoding);
+    prefix.extend_from_slice(&header);
+    Ok((prefix, alpha))
+}
+
+/// Write one frame to its own QUIC stream. The caller owns the transmission
+/// deadline and must reset that stream on expiry; never reuse a partial stream.
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &VideoFrame) -> Result<()> {
+    let (prefix, alpha) = encode_frame_prefix(frame, true)?;
+    writer.write_all(&prefix).await?;
     writer.write_all(&frame.h264).await?;
-    writer.write_all(&alpha).await?;
+    if !alpha.is_empty() {
+        writer.write_all(&alpha).await?;
+    }
+    Ok(())
+}
+
+/// Write an owned frame onto a Quinn `SendStream` using a single vectored
+/// `write_all_chunks` call so the compressed bitstream transfers zero-copy.
+pub(crate) async fn write_frame_quinn(
+    stream: &mut quinn::SendStream,
+    frame: VideoFrame,
+    include_magic: bool,
+) -> Result<()> {
+    let (prefix, alpha) = encode_frame_prefix(&frame, include_magic)?;
+    if alpha.is_empty() {
+        let mut chunks = [Bytes::from(prefix), Bytes::from(frame.h264)];
+        stream.write_all_chunks(&mut chunks).await?;
+    } else {
+        let mut chunks = [
+            Bytes::from(prefix),
+            Bytes::from(frame.h264),
+            Bytes::from(alpha),
+        ];
+        stream.write_all_chunks(&mut chunks).await?;
+    }
     Ok(())
 }
 
@@ -373,11 +502,30 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VideoFra
 }
 
 pub(crate) async fn read_payload<R: AsyncRead + Unpin>(reader: &mut R) -> Result<VideoFrame> {
-    let header_len = reader.read_u32().await? as usize;
-    let h264_len = reader.read_u32().await? as usize;
-    let raw_len = reader.read_u32().await? as usize;
-    let wire_len = reader.read_u32().await? as usize;
-    let encoding = reader.read_u8().await?;
+    let mut fixed = [0u8; 17];
+    reader.read_exact(&mut fixed).await?;
+    read_payload_from_fixed(reader, fixed).await
+}
+
+pub(crate) async fn read_payload_after_first_byte<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    first: u8,
+) -> Result<VideoFrame> {
+    let mut fixed = [0u8; 17];
+    fixed[0] = first;
+    reader.read_exact(&mut fixed[1..]).await?;
+    read_payload_from_fixed(reader, fixed).await
+}
+
+async fn read_payload_from_fixed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    fixed: [u8; 17],
+) -> Result<VideoFrame> {
+    let header_len = u32::from_be_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]) as usize;
+    let h264_len = u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
+    let raw_len = u32::from_be_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]) as usize;
+    let wire_len = u32::from_be_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
+    let encoding = fixed[16];
     ensure!(
         header_len > 0 && header_len <= MAX_HEADER_BYTES,
         "invalid video metadata length"
@@ -389,12 +537,16 @@ pub(crate) async fn read_payload<R: AsyncRead + Unpin>(reader: &mut R) -> Result
     validate_lengths(&header, h264_len, raw_len, wire_len, encoding)?;
     let mut h264 = vec![0; h264_len];
     reader.read_exact(&mut h264).await?;
-    let mut payload = vec![0; wire_len];
-    reader.read_exact(&mut payload).await?;
     let alpha = match encoding {
         0 => None,
-        1 => Some(payload),
+        1 => {
+            let mut payload = vec![0; wire_len];
+            reader.read_exact(&mut payload).await?;
+            Some(payload)
+        }
         2 => {
+            let mut payload = vec![0; wire_len];
+            reader.read_exact(&mut payload).await?;
             let mut raw = vec![0; raw_len];
             let count =
                 lz4_flex::block::decompress_into(&payload, &mut raw).context("decode alpha LZ4")?;

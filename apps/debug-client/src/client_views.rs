@@ -1478,6 +1478,7 @@ impl Client {
         let drag_active = self.is_pointer_drag_active();
         let defer_focus = drag_active || self.core.view_transition();
         let mut defer_foreground_follow = false;
+        let mut hevc_downgrade = false;
         let mut ready = false;
         for (id, view) in &mut self.views.parked {
             let Some(attachment) = self
@@ -1497,6 +1498,7 @@ impl Client {
                 .video
                 .tick(Some(attachment), &view.viewer, view.parked_presentation)
                 .inspect_err(|error| view.picture.fail(&error.to_string()))?;
+            hevc_downgrade |= update.hevc_decode_failed;
             if update.presented
                 && let Some(header) = view.video.header()
                 && self.core.accepts_view_frame(header)
@@ -1570,6 +1572,12 @@ impl Client {
         }
         if defer_foreground_follow {
             self.views.follow.changed = true;
+        }
+        if hevc_downgrade {
+            crate::log_diagnostic(
+                "HEVC runtime decode failed on parked view; automatically downgrading session to H.264",
+            );
+            self.core.downgrade_video_to_h264(Instant::now())?;
         }
         Ok(ready)
     }

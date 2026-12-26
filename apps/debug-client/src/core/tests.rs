@@ -1989,3 +1989,88 @@ fn unfocused_hover_sends_without_focus_and_absorbs_transient_rejections() {
     assert!(core.take_effects().is_empty());
     assert!(!core.input.focused());
 }
+
+#[test]
+fn video_config_negotiates_hevc_and_arv2_and_downgrades_cleanly_to_h264() {
+    use anyremote_session::media::VideoCodec;
+
+    let now = Instant::now();
+    let mut core = ClientCore::new(None);
+    core.local_hevc_decoder = true;
+    core.connect(1).unwrap();
+    core.on_connected();
+    core.server(
+        ServerEvent::Welcome {
+            version: anyremote_session::PROTOCOL_VERSION,
+            session_id: 1,
+            connection_id: 1,
+            window_close: true,
+            window_mode_control: true,
+            desktop_text: false,
+            mapped_pointer_gestures: false,
+            mapped_window_layout: true,
+            workspace_displays: false,
+            workspace_launch: false,
+            exclusive_session: false,
+            tray_icons: false,
+            hover_pointer: false,
+            cursor_shape: false,
+            clipboard_exchange: false,
+            clipboard_sync: false,
+            notifications: false,
+            media_controls: false,
+            window_occlusion: false,
+            video_config: true,
+            video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+            app_audio: false,
+            app_audio_opus10: false,
+            microphone: false,
+        },
+        now,
+    )
+    .unwrap();
+    let effects = core.take_effects();
+    let config_req = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Control(ControlRequest {
+                id,
+                command:
+                    Command::ConfigureVideo {
+                        codec,
+                        persistent_stream,
+                    },
+            }) => Some((*id, *codec, *persistent_stream)),
+            _ => None,
+        })
+        .expect("ConfigureVideo sent on Welcome");
+    assert_eq!((config_req.1, config_req.2), (VideoCodec::Hevc, true));
+
+    core.server(
+        ServerEvent::VideoConfigured {
+            request_id: config_req.0,
+            codec: VideoCodec::Hevc,
+            persistent_stream: true,
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(core.active_video_codec, VideoCodec::Hevc);
+    assert!(core.persistent_video_stream);
+
+    // Runtime HEVC decoder failure downgrades to H.264 while preserving ARV2.
+    core.downgrade_video_to_h264(now).unwrap();
+    assert!(!core.local_hevc_decoder);
+    assert_eq!(core.active_video_codec, VideoCodec::H264);
+    let downgrade_effects = core.take_effects();
+    assert!(downgrade_effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Control(ControlRequest {
+            command: Command::ConfigureVideo {
+                codec: VideoCodec::H264,
+                persistent_stream: true,
+            },
+            ..
+        })
+    )));
+}

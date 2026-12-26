@@ -89,7 +89,7 @@ fn pressured_decoders() {
         let mut pixels = vec![if index % 2 == 0 { 16 } else { 235 }; 64 * 64];
         pixels.resize(64 * 64 * 3 / 2, 128);
         let time = index * 166_667;
-        let packet = encoder
+        let (packet, _) = encoder
             .encode_nv12(&pixels, time, 166_667, index == 4, &wait(&cancellation))
             .unwrap();
         let pixels = reference

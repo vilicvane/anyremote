@@ -112,6 +112,13 @@ impl Delivery {
     }
 }
 
+pub(crate) struct EncodeParams {
+    pub preserve_alpha: bool,
+    pub video_tier: VideoTier,
+    pub video_codec: anyremote_session::media::VideoCodec,
+    pub rate_scale_pct: u8,
+}
+
 pub(crate) struct Picture<S> {
     pub revision: u64,
     pub snapshot: S,
@@ -178,18 +185,17 @@ impl<S> MediaDelivery<S> {
         worker: &EncoderWorker,
         image: Image,
         picture: Picture<S>,
-        preserve_alpha: bool,
-        video_tier: VideoTier,
-        rate_scale_pct: u8,
+        params: EncodeParams,
     ) -> Result<()> {
         if worker.submit(Job {
             attachment: self.attachment,
             image,
             captured: picture.captured,
             keyframe: self.state.force_keyframe,
-            preserve_alpha,
-            video_tier,
-            rate_scale_pct,
+            preserve_alpha: params.preserve_alpha,
+            video_tier: params.video_tier,
+            video_codec: params.video_codec,
+            rate_scale_pct: params.rate_scale_pct,
             cancellation: self.cancellation.clone(),
         })? {
             self.pending = Some(picture);
@@ -238,28 +244,43 @@ impl<S> MediaDelivery<S> {
             .next_mapping
             .checked_add(1)
             .context("mapping identity exhausted")?;
+        let description = packet.description();
+        let sequence = packet.sequence();
+        let frame_rate = packet.frame_rate();
+        let timing = packet.timing();
+        let keyframe = packet.is_keyframe();
+        let codec = match packet.codec() {
+            anyremote_windows_video::VideoCodec::H264 => {
+                anyremote_session::media::VideoCodec::H264
+            }
+            anyremote_windows_video::VideoCodec::Hevc => {
+                anyremote_session::media::VideoCodec::Hevc
+            }
+        };
+        let (h264, alpha_plane) = packet.into_parts();
         let frame = VideoFrame {
             header: VideoHeader {
                 attachment: self.attachment,
                 mapping_id,
                 mapping: picture.mapping,
-                stream_id: packet.description().stream_id,
-                generation: packet.description().generation,
-                sequence: packet.sequence(),
-                size: packet.description().size,
-                frame_rate: packet.frame_rate(),
-                timestamp_100ns: packet.timing().timestamp_100ns,
-                duration_100ns: packet.timing().duration_100ns,
+                stream_id: description.stream_id,
+                generation: description.generation,
+                sequence,
+                size: description.size,
+                frame_rate,
+                timestamp_100ns: timing.timestamp_100ns,
+                duration_100ns: timing.duration_100ns,
                 capture_timestamp_100ns: picture.captured,
-                keyframe: packet.is_keyframe(),
+                keyframe,
+                codec,
             },
-            h264: packet.data().to_vec(),
-            alpha: match packet.alpha() {
+            h264,
+            alpha: match alpha_plane {
                 AlphaPlane::Opaque => None,
-                AlphaPlane::Full(bytes) => Some(bytes.clone()),
+                AlphaPlane::Full(bytes) => Some(bytes),
             },
         };
-        frame.validate()?;
+        frame.validate_envelope()?;
         self.state.encoded(true, frame.header.keyframe);
         Ok(Some((picture.revision, frame)))
     }

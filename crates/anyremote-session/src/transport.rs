@@ -6,7 +6,10 @@
 
 mod media_io;
 pub(crate) mod tls;
-pub use media_io::{AudioSender, MediaPacket, MediaReceiver, MediaSender};
+pub use media_io::{
+    AudioSender, MediaPacket, MediaReceiver, MediaSender, VideoStreamAckReader,
+    VideoStreamReceiver, VideoStreamSender, VideoStreamWriter,
+};
 pub use tls::{Identity, fingerprint, generate_identity_pair};
 
 use crate::pairing::{PAIRING_ALPN, ServerTrust, serve_pairing_connection};
@@ -71,9 +74,9 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config
         .ack_frequency_config(Some(ack_freq))
-        // Control and input remain open, plus concurrent server-initiated
-        // WebAuthn dynamic channels and client-initiated clipboard exchanges.
-        .max_concurrent_bidi_streams(24u32.into())
+        // Control and input remain open, plus persistent ARV2 per-attachment
+        // video streams, WebAuthn dynamic channels, and clipboard exchanges.
+        .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
         // Cap in-flight buffering to bound worst-case interactive bufferbloat
         // while preserving >1 Gbps LAN throughput for video and file exchange.
