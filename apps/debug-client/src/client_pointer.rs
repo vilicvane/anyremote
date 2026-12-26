@@ -13,6 +13,9 @@ const MAX_STREAM_INPUT_IN_FLIGHT: usize = 8;
 /// Coalesce cadence for streaming pointer lanes (120 Hz): the first sample
 /// dispatches with 0 ms delay, while dense 250 Hz micro-ticks merge cleanly.
 const STREAM_INPUT_COALESCE: Duration = Duration::from_millis(8);
+/// Reserve headroom below `ClientCore`'s 256-request overflow limit so
+/// coalesced streaming pointer lanes never trigger a queue-overflow disconnect.
+const STREAM_INPUT_PENDING_LIMIT: usize = 240;
 
 #[derive(Default)]
 pub(super) struct StreamInputLane {
@@ -35,8 +38,12 @@ impl StreamInputLane {
         }
     }
 
-    fn can_send(&self, now: Instant) -> bool {
+    fn has_capacity(&self) -> bool {
         self.in_flight.len() < MAX_STREAM_INPUT_IN_FLIGHT
+    }
+
+    fn can_send(&self, now: Instant) -> bool {
+        self.has_capacity()
             && self
                 .last_sent
                 .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_INPUT_COALESCE)
@@ -48,7 +55,7 @@ impl StreamInputLane {
     }
 
     fn next_deadline(&self, has_pending: bool) -> Option<Instant> {
-        if !has_pending || self.in_flight.len() >= MAX_STREAM_INPUT_IN_FLIGHT {
+        if !has_pending || !self.has_capacity() {
             return None;
         }
         self.last_sent.map(|t| t + STREAM_INPUT_COALESCE)
@@ -86,17 +93,37 @@ impl PendingWheel {
         *slot = slot.saturating_add(i32::from(delta));
     }
 
-    fn take_axes(&mut self) -> ([i32; 2], Option<i16>, Option<i16>) {
-        let take_slot = |slot: &mut i32| -> Option<i16> {
-            if *slot == 0 {
-                return None;
-            }
-            let chunk = (*slot).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            *slot -= i32::from(chunk);
-            Some(chunk)
+    fn peek_axis(&self, horizontal: bool) -> Option<i16> {
+        let slot = if horizontal {
+            self.horizontal
+        } else {
+            self.vertical
         };
-        let vertical = take_slot(&mut self.vertical);
-        let horizontal = take_slot(&mut self.horizontal);
+        if slot == 0 {
+            return None;
+        }
+        Some(slot.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+    }
+
+    fn consume_axis(&mut self, delta: i16, horizontal: bool) {
+        let slot = if horizontal {
+            &mut self.horizontal
+        } else {
+            &mut self.vertical
+        };
+        *slot -= i32::from(delta);
+    }
+
+    #[cfg(test)]
+    fn take_axes(&mut self) -> ([i32; 2], Option<i16>, Option<i16>) {
+        let vertical = self.peek_axis(false);
+        if let Some(delta) = vertical {
+            self.consume_axis(delta, false);
+        }
+        let horizontal = self.peek_axis(true);
+        if let Some(delta) = horizontal {
+            self.consume_axis(delta, true);
+        }
         (self.point, vertical, horizontal)
     }
 
@@ -341,6 +368,9 @@ impl Client {
         {
             return Ok(());
         }
+        if matches!(event, viewer::Event::Button(_, _, true)) {
+            self.flush_pending_before_press()?;
+        }
         if let viewer::Event::Button(sample, Button::Right, true) = &event
             && self.try_start_caption_menu(*sample)?
         {
@@ -394,8 +424,9 @@ impl Client {
             || !self.core.remote_allowed()
             || self.core.switching.busy()
             || self.core.input.has_pressed_buttons()
-            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.pointer_route.holds_pointer_focus()
             || self.released_input.is_some()
+            || self.mapped_input.has_pending()
             || sample.buttons != 0
             || sample.contact != 0
             || header.attachment != attachment
@@ -418,6 +449,7 @@ impl Client {
         else {
             return Ok(());
         };
+        self.pending_focused_move = None;
         self.pending_hover = Some((attachment, header.mapping_id, point));
         self.flush_hover()
     }
@@ -435,8 +467,9 @@ impl Client {
             || !self.core.remote_allowed()
             || self.core.switching.busy()
             || self.core.input.has_pressed_buttons()
-            || !matches!(self.pointer_route, PointerRoute::Direct)
+            || self.pointer_route.holds_pointer_focus()
             || self.released_input.is_some()
+            || self.mapped_input.has_pending()
             || sample.buttons != 0
             || sample.contact != 0
             || header.attachment != attachment
@@ -458,6 +491,8 @@ impl Client {
         else {
             return Ok(());
         };
+        self.pending_focused_move = None;
+        self.pending_hover = None;
         match &mut self.pending_hover_wheel {
             Some(pending) if pending.attachment == attachment => {
                 pending.mapping_id = header.mapping_id;
@@ -474,15 +509,118 @@ impl Client {
         self.flush_hover_wheel()
     }
 
+    fn can_flush_focused_stream(&self) -> bool {
+        self.core.remote_allowed()
+            && self.core.connection == crate::core::Connection::Connected
+            && self.core.input.synchronized()
+            && self.core.input.focused()
+            && self.input_geometry_ready()
+            && !self.core.input.arming()
+            && (self.core.is_desktop() || self.core.foreground())
+            && !self.core.switching.busy()
+            && !self.drag.held()
+            && !self.core.input.has_pressed_buttons()
+            && !self.pointer_route.holds_pointer_focus()
+            && self.released_input.is_none()
+            && !self.mapped_input.has_pending()
+            && self.view.selection_press.is_none()
+            && self.caption_menu.is_none()
+            && self.core.pending_count() < STREAM_INPUT_PENDING_LIMIT
+            && self
+                .core
+                .attached()
+                .ok()
+                .is_some_and(|att| self.view.video.header().is_some_and(|h| h.attachment == att))
+    }
+
+    fn can_flush_hover_stream(&self, attachment: u64) -> bool {
+        self.core.remote_allowed()
+            && self.core.connection == crate::core::Connection::Connected
+            && self.core.hover_pointer
+            && !self.core.switching.busy()
+            && !self.core.input_view_changing()
+            && !self.core.input.has_pressed_buttons()
+            && !self.pointer_route.holds_pointer_focus()
+            && self.released_input.is_none()
+            && !self.mapped_input.has_pending()
+            && self.caption_menu.is_none()
+            && self.core.retained.contains_key(&attachment)
+            && self.core.pending_count() < STREAM_INPUT_PENDING_LIMIT
+    }
+
+    /// Flush any coalesced idle move or wheel immediately before a physical
+    /// button press so the remote app sees the final hover/scroll position in
+    /// exact chronological order and no pre-click sample can remain stranded
+    /// across the press or drag.
+    fn flush_pending_before_press(&mut self) -> Result<()> {
+        self.pending_hover = None;
+        if self.can_flush_focused_stream() {
+            let now = Instant::now();
+            if let Some(pending) = &self.pending_focused_wheel
+                && let Ok(mapping) = self.pointer_context(pending.point, false)
+            {
+                let point = pending.point;
+                for is_horizontal in [false, true] {
+                    if self.core.pending_count() >= STREAM_INPUT_PENDING_LIMIT {
+                        break;
+                    }
+                    let Some(delta) = self
+                        .pending_focused_wheel
+                        .as_ref()
+                        .and_then(|p| p.peek_axis(is_horizontal))
+                    else {
+                        continue;
+                    };
+                    if let Some(wire) = self.core.send_pointer(
+                        vec![0],
+                        mapping,
+                        Pointer::Wheel {
+                            point,
+                            delta,
+                            horizontal: is_horizontal,
+                        },
+                        now,
+                    )? {
+                        if let Some(p) = self.pending_focused_wheel.as_mut() {
+                            p.consume_axis(delta, is_horizontal);
+                        }
+                        self.focused_wheel_lane.record_sent(wire.get(), now);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if let Some(point) = self.pending_focused_move
+                && self.core.pending_count() < STREAM_INPUT_PENDING_LIMIT
+                && let Ok(mapping) = self.pointer_context(point, false)
+                && let Some(wire) =
+                    self.core
+                        .send_pointer(vec![0], mapping, Pointer::Move(point), now)?
+            {
+                self.focused_move_lane.record_sent(wire.get(), now);
+            }
+        }
+        self.pending_focused_move = None;
+        self.pending_focused_wheel = None;
+        Ok(())
+    }
+
     pub(super) fn stream_input_deadline(&self) -> Option<Instant> {
+        let focused_ready = self.can_flush_focused_stream();
+        let hover_ready = self
+            .pending_hover
+            .is_some_and(|(att, _, _)| self.can_flush_hover_stream(att));
+        let hover_wheel_ready = self
+            .pending_hover_wheel
+            .as_ref()
+            .is_some_and(|p| self.can_flush_hover_stream(p.attachment));
         [
-            self.hover_lane.next_deadline(self.pending_hover.is_some()),
-            self.hover_wheel_lane
-                .next_deadline(self.pending_hover_wheel.is_some()),
+            self.hover_lane.next_deadline(hover_ready),
+            self.hover_wheel_lane.next_deadline(hover_wheel_ready),
             self.focused_move_lane
-                .next_deadline(self.pending_focused_move.is_some()),
+                .next_deadline(focused_ready && self.pending_focused_move.is_some()),
             self.focused_wheel_lane
-                .next_deadline(self.pending_focused_wheel.is_some()),
+                .next_deadline(focused_ready && self.pending_focused_wheel.is_some()),
         ]
         .into_iter()
         .flatten()
@@ -492,47 +630,63 @@ impl Client {
     pub(super) fn flush_hover_wheel(&mut self) -> Result<()> {
         if !self.core.remote_allowed()
             || self.core.connection != crate::core::Connection::Connected
+            || !self.core.hover_pointer
         {
             self.hover_wheel_lane.clear();
             self.pending_hover_wheel = None;
             return Ok(());
         }
-        let now = Instant::now();
-        if !self.hover_wheel_lane.can_send(now) {
-            return Ok(());
-        }
-        let Some(mut pending) = self.pending_hover_wheel.take() else {
+        let Some(attachment) = self.pending_hover_wheel.as_ref().map(|p| p.attachment) else {
             return Ok(());
         };
-        if !self.core.hover_pointer
-            || self.core.switching.busy()
-            || self.core.input.has_pressed_buttons()
-            || !matches!(self.pointer_route, PointerRoute::Direct)
-            || self.released_input.is_some()
-        {
+        if !self.core.retained.contains_key(&attachment) {
+            self.pending_hover_wheel = None;
             return Ok(());
         }
-        let (point, vertical, horizontal) = pending.wheel.take_axes();
-        if !pending.wheel.is_empty() {
-            self.pending_hover_wheel = Some(pending);
+        let now = Instant::now();
+        if !self.can_flush_hover_stream(attachment) || !self.hover_wheel_lane.can_send(now) {
+            return Ok(());
         }
         // Flush both vertical and horizontal touchpad axes in the same 8 ms
-        // coalesced turn instead of halving diagonal scroll cadence.
-        for (delta, is_horizontal) in [
-            (vertical, false),
-            (horizontal, true),
-        ] {
-            let Some(delta) = delta else { continue };
+        // coalesced turn instead of halving diagonal scroll cadence, consuming
+        // each axis only after `send_hover_wheel` actually accepts it.
+        for is_horizontal in [false, true] {
+            if !self.hover_wheel_lane.has_capacity()
+                || self.core.pending_count() >= STREAM_INPUT_PENDING_LIMIT
+            {
+                break;
+            }
+            let Some((attachment, mapping_id, point, delta)) =
+                self.pending_hover_wheel.as_ref().and_then(|p| {
+                    p.wheel
+                        .peek_axis(is_horizontal)
+                        .map(|delta| (p.attachment, p.mapping_id, p.wheel.point, delta))
+                })
+            else {
+                continue;
+            };
             if let Some(wire) = self.core.send_hover_wheel(
-                pending.attachment,
-                pending.mapping_id,
+                attachment,
+                mapping_id,
                 point,
                 delta,
                 is_horizontal,
                 now,
             )? {
+                if let Some(pending) = self.pending_hover_wheel.as_mut() {
+                    pending.wheel.consume_axis(delta, is_horizontal);
+                }
                 self.hover_wheel_lane.record_sent(wire.get(), now);
+            } else {
+                break;
             }
+        }
+        if self
+            .pending_hover_wheel
+            .as_ref()
+            .is_some_and(|p| p.wheel.is_empty())
+        {
+            self.pending_hover_wheel = None;
         }
         Ok(())
     }
@@ -540,46 +694,52 @@ impl Client {
     pub(super) fn flush_focused_wheel(&mut self) -> Result<()> {
         if !self.core.remote_allowed()
             || self.core.connection != crate::core::Connection::Connected
-            || !self.core.input.synchronized()
             || !self.core.input.focused()
         {
             self.focused_wheel_lane.clear();
             self.pending_focused_wheel = None;
             return Ok(());
         }
-        let now = Instant::now();
-        if !self.focused_wheel_lane.can_send(now) {
+        if !self.core.input.synchronized() {
+            self.focused_wheel_lane.clear();
+            if !self.core.input.arming() {
+                self.pending_focused_wheel = None;
+            }
             return Ok(());
         }
-        let Some(mut pending) = self.pending_focused_wheel.take() else {
+        let Some(point) = self.pending_focused_wheel.as_ref().map(|p| p.point) else {
             return Ok(());
         };
-        if !self.input_geometry_ready()
-            || self.core.input.arming()
-            || (!self.core.is_desktop() && !self.core.foreground())
-            || self.core.switching.busy()
-            || self.drag.held()
-            || self.core.input.has_pressed_buttons()
-            || !matches!(self.pointer_route, PointerRoute::Direct)
-            || self.released_input.is_some()
-        {
+        let now = Instant::now();
+        if !self.can_flush_focused_stream() || !self.focused_wheel_lane.can_send(now) {
             return Ok(());
         }
-        let (point, vertical, horizontal) = pending.take_axes();
-        if !pending.is_empty() {
-            self.pending_focused_wheel = Some(pending);
+        let Some(header) = self.view.video.header() else {
+            return Ok(());
+        };
+        if !in_view(point, header.size, &header.mapping) {
+            self.pending_focused_wheel = None;
+            return Ok(());
         }
         let Ok(mapping) = self.pointer_context(point, false) else {
             return Ok(());
         };
-        for (delta, is_horizontal) in [
-            (vertical, false),
-            (horizontal, true),
-        ] {
-            let Some(delta) = delta else { continue };
+        for is_horizontal in [false, true] {
+            if !self.focused_wheel_lane.has_capacity()
+                || self.core.pending_count() >= STREAM_INPUT_PENDING_LIMIT
+            {
+                break;
+            }
+            let Some(delta) = self
+                .pending_focused_wheel
+                .as_ref()
+                .and_then(|p| p.peek_axis(is_horizontal))
+            else {
+                continue;
+            };
             if let Some(wire) = self.core.send_pointer(
                 vec![0],
-                mapping.clone(),
+                mapping,
                 Pointer::Wheel {
                     point,
                     delta,
@@ -587,8 +747,20 @@ impl Client {
                 },
                 now,
             )? {
+                if let Some(pending) = self.pending_focused_wheel.as_mut() {
+                    pending.consume_axis(delta, is_horizontal);
+                }
                 self.focused_wheel_lane.record_sent(wire.get(), now);
+            } else {
+                break;
             }
+        }
+        if self
+            .pending_focused_wheel
+            .as_ref()
+            .is_some_and(PendingWheel::is_empty)
+        {
+            self.pending_focused_wheel = None;
         }
         Ok(())
     }
@@ -596,29 +768,31 @@ impl Client {
     pub(super) fn flush_focused_move(&mut self) -> Result<()> {
         if !self.core.remote_allowed()
             || self.core.connection != crate::core::Connection::Connected
-            || !self.core.input.synchronized()
             || !self.core.input.focused()
         {
             self.focused_move_lane.clear();
             self.pending_focused_move = None;
             return Ok(());
         }
-        let now = Instant::now();
-        if !self.focused_move_lane.can_send(now) {
+        if !self.core.input.synchronized() {
+            self.focused_move_lane.clear();
+            if !self.core.input.arming() {
+                self.pending_focused_move = None;
+            }
             return Ok(());
         }
-        let Some(point) = self.pending_focused_move.take() else {
+        let Some(point) = self.pending_focused_move else {
             return Ok(());
         };
-        if !self.input_geometry_ready()
-            || self.core.input.arming()
-            || (!self.core.is_desktop() && !self.core.foreground())
-            || self.core.switching.busy()
-            || self.drag.held()
-            || self.core.input.has_pressed_buttons()
-            || !matches!(self.pointer_route, PointerRoute::Direct)
-            || self.released_input.is_some()
-        {
+        let now = Instant::now();
+        if !self.can_flush_focused_stream() || !self.focused_move_lane.can_send(now) {
+            return Ok(());
+        }
+        let Some(header) = self.view.video.header() else {
+            return Ok(());
+        };
+        if !in_view(point, header.size, &header.mapping) {
+            self.pending_focused_move = None;
             return Ok(());
         }
         let Ok(mapping) = self.pointer_context(point, false) else {
@@ -628,6 +802,7 @@ impl Client {
             .core
             .send_pointer(vec![0], mapping, Pointer::Move(point), now)?
         {
+            self.pending_focused_move = None;
             self.focused_move_lane.record_sent(wire.get(), now);
         }
         Ok(())
@@ -636,30 +811,28 @@ impl Client {
     pub(super) fn flush_hover(&mut self) -> Result<()> {
         if !self.core.remote_allowed()
             || self.core.connection != crate::core::Connection::Connected
+            || !self.core.hover_pointer
         {
             self.hover_lane.clear();
             self.pending_hover = None;
             return Ok(());
         }
-        let now = Instant::now();
-        if !self.hover_lane.can_send(now) {
-            return Ok(());
-        }
-        let Some((attachment, mapping_id, point)) = self.pending_hover.take() else {
+        let Some((attachment, mapping_id, point)) = self.pending_hover else {
             return Ok(());
         };
-        if !self.core.hover_pointer
-            || self.core.switching.busy()
-            || self.core.input.has_pressed_buttons()
-            || !matches!(self.pointer_route, PointerRoute::Direct)
-            || self.released_input.is_some()
-        {
+        if !self.core.retained.contains_key(&attachment) {
+            self.pending_hover = None;
+            return Ok(());
+        }
+        let now = Instant::now();
+        if !self.can_flush_hover_stream(attachment) || !self.hover_lane.can_send(now) {
             return Ok(());
         }
         if let Some(wire) = self
             .core
             .send_hover(attachment, mapping_id, point, now)?
         {
+            self.pending_hover = None;
             self.hover_lane.record_sent(wire.get(), now);
         }
         Ok(())
@@ -1396,6 +1569,7 @@ impl Client {
         self.caption_snap = None;
         self.released_input = None;
         self.recent_client_hit = None;
+        self.pending_hover = None;
         self.pending_focused_move = None;
         self.focused_move_lane.clear();
         self.pending_focused_wheel = None;
@@ -1775,7 +1949,7 @@ impl Client {
         }
     }
 
-    fn forward_pointer(&mut self, header: &VideoHeader, pointer: Pointer) -> Result<()> {
+    pub(super) fn forward_pointer(&mut self, header: &VideoHeader, pointer: Pointer) -> Result<()> {
         let release = matches!(pointer, Pointer::Button { down: false, .. });
         if !release
             && !self.core.input.arming()
@@ -1792,20 +1966,58 @@ impl Client {
             if matches!(pointer, Pointer::Button { down: true, .. }) && !self.core.input.arming() {
                 self.activate(0)?;
             }
-            if self.core.input.arming()
-                && let Err(error) = self.core.input.queue_pointer(header, pointer)
-            {
-                self.core.release(Instant::now())?;
-                return Err(error);
+            if self.core.input.arming() {
+                if matches!(pointer, Pointer::Button { down: true, .. }) {
+                    // A button press during arming supersedes any earlier idle
+                    // move/wheel/hover buffered before the click.
+                    self.pending_hover = None;
+                    self.pending_focused_move = None;
+                    self.pending_focused_wheel = None;
+                } else if !self.drag.held()
+                    && !self.core.input.has_pressed_buttons()
+                    && !self.core.input.click_in_progress()
+                    && !self.pointer_route.holds_pointer_focus()
+                    && self.released_input.is_none()
+                    && !self.mapped_input.has_pending()
+                {
+                    // Only buffer idle motion/wheel when no activation click is
+                    // in progress; once a click is queued in `core.input`,
+                    // `queue_pointer` owns subsequent moves in FIFO order.
+                    match pointer {
+                        Pointer::Move(point) => {
+                            self.pending_hover = None;
+                            self.pending_focused_move = Some(point);
+                        }
+                        Pointer::Wheel {
+                            point,
+                            delta,
+                            horizontal,
+                        } if delta != 0 => {
+                            self.pending_hover = None;
+                            self.pending_focused_move = None;
+                            match &mut self.pending_focused_wheel {
+                                Some(pending) => pending.add(point, delta, horizontal),
+                                slot => *slot = Some(PendingWheel::new(point, delta, horizontal)),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Err(error) = self.core.input.queue_pointer(header, pointer) {
+                    self.core.release(Instant::now())?;
+                    return Err(error);
+                }
             }
             return Ok(());
         }
         if let Pointer::Move(point) = pointer
             && !self.drag.held()
             && !self.core.input.has_pressed_buttons()
-            && matches!(self.pointer_route, PointerRoute::Direct)
+            && !self.pointer_route.holds_pointer_focus()
             && self.released_input.is_none()
+            && !self.mapped_input.has_pending()
         {
+            self.pending_hover = None;
             self.pending_focused_move = Some(point);
             return self.flush_focused_move();
         }
@@ -1816,22 +2028,29 @@ impl Client {
         } = pointer
             && !self.drag.held()
             && !self.core.input.has_pressed_buttons()
-            && matches!(self.pointer_route, PointerRoute::Direct)
+            && !self.pointer_route.holds_pointer_focus()
             && self.released_input.is_none()
+            && !self.mapped_input.has_pending()
         {
-            self.pending_focused_move = None;
             if delta == 0 {
                 return Ok(());
             }
+            self.pending_hover = None;
+            self.pending_focused_move = None;
             match &mut self.pending_focused_wheel {
                 Some(pending) => pending.add(point, delta, horizontal),
                 slot => *slot = Some(PendingWheel::new(point, delta, horizontal)),
             }
             return self.flush_focused_wheel();
         }
-        // Any click or button transition supersedes deferred idle motion/wheel.
-        self.pending_focused_move = None;
-        self.pending_focused_wheel = None;
+        // Any button press or held-button transition supersedes deferred idle
+        // motion/wheel; a delayed release (`down: false`) must not wipe a
+        // post-UP trailing move buffered while the release was settling.
+        if !release {
+            self.pending_hover = None;
+            self.pending_focused_move = None;
+            self.pending_focused_wheel = None;
+        }
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
@@ -2306,5 +2525,891 @@ mod tests {
 
         assert!(lane.acknowledge(1));
         assert!(lane.can_send(t_full));
+    }
+
+    fn make_test_window(window_id: u64, foreground: bool) -> anyremote_session::WindowInfo {
+        let mut w = crate::test_support::window(foreground, 1);
+        w.window_id = window_id;
+        w.app_id = 100;
+        w.title = format!("win-{window_id}");
+        w.mode = Some(anyremote_session::WindowMode::Normal);
+        w.geometry.window = [0, 0, 400, 300];
+        w.geometry.client = [0, 0, 400, 300];
+        w
+    }
+
+    fn make_test_header(
+        attachment: u64,
+        window: &anyremote_session::WindowInfo,
+        mapping_id: u64,
+    ) -> VideoHeader {
+        let mut h = crate::test_support::header(mapping_id, 1);
+        h.attachment = attachment;
+        h.stream_id = attachment;
+        h.size = [400, 300];
+        if let anyremote_session::media::ViewMapping::Window {
+            window_id,
+            geometry,
+            surfaces,
+        } = &mut h.mapping
+        {
+            *window_id = window.window_id;
+            *geometry = window.geometry.clone();
+            surfaces[0].window_id = window.window_id;
+            surfaces[0].foreground = window.foreground;
+            surfaces[0].geometry = window.geometry.clone();
+        }
+        h
+    }
+
+    fn make_surface_point(
+        header: &VideoHeader,
+        point: [i32; 2],
+        contact: u64,
+        buttons: usize,
+    ) -> viewer::SurfacePoint {
+        viewer::SurfacePoint::test_surface_sample(header, point, contact, buttons)
+    }
+
+    fn make_ready_client(
+        mapped_gestures: bool,
+    ) -> (Client, mpsc::Receiver<Outgoing>, VideoHeader, VideoHeader) {
+        let viewer = Viewer::new(true, true).expect("test viewer");
+        let device = Device::new(DevicePolicy::Warp).expect("warp device");
+        let decoder_options = DecoderOptions {
+            backend: DecoderBackend::Software,
+            ..DecoderOptions::default()
+        };
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (tx, mut rx) = mpsc::channel::<Outgoing>(512);
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let views = Views::new(device.clone(), decoder_options.clone(), wake.clone());
+        let video =
+            VideoView::new(device, decoder_options, frames.clone(), wake.clone()).expect("video");
+        let audio = crate::playback::Output::new(wake.clone());
+
+        let mut client = Client {
+            core: ClientCore::new(None),
+            exchange: None,
+            ime: crate::ime::Ime::default(),
+            view: ViewSlot {
+                video,
+                viewer,
+                frames,
+                attachment: None,
+                gesture_carrier: None,
+                layout: None,
+                parked_presentation: viewport_state::Presentation::Unrestricted,
+                picture: Default::default(),
+                selection_press: None,
+                configured: false,
+                background_once: false,
+                reopening_background: false,
+                related_foreground_once: false,
+                related_born_foreground: false,
+                related_dragging: false,
+                focus_after_drag: false,
+                modes: Default::default(),
+            },
+            views,
+            audio,
+            microphone: Default::default(),
+            wake,
+            audio_enabled: false,
+            network: tx,
+            telemetry: Arc::new(network::NetTelemetry::new()),
+            last_user_activity: None,
+            last_freeze_dump: None,
+            // SAFETY: current thread owns the hidden test viewer HWND.
+            thread_id: unsafe { GetCurrentThreadId() },
+            last_status: String::new(),
+            running: true,
+            defer_window_focus: true,
+            observer: None,
+            shown: None,
+            desktop_picture: None,
+            reported_attachment: None,
+            pointer_route: PointerRoute::Direct,
+            released_input: None,
+            recent_client_hit: None,
+            caption_snap: None,
+            caption_menu: None,
+            mapped_input: Default::default(),
+            viewport: ViewportState::default(),
+            restoration: None,
+            drag: Default::default(),
+            recovering_picture: false,
+            ime_unavailable: false,
+            pending_hover: None,
+            hover_lane: Default::default(),
+            pending_hover_wheel: None,
+            hover_wheel_lane: Default::default(),
+            pending_focused_move: None,
+            focused_move_lane: Default::default(),
+            pending_focused_wheel: None,
+            focused_wheel_lane: Default::default(),
+            transient_popup_focused: false,
+            last_media_error_log: None,
+            suppressed_media_errors: 0,
+            directory_dirty: false,
+            last_directory: None,
+        };
+
+        let now = Instant::now();
+        client.core.connected_for_test(1, 1);
+        client.core.hover_pointer = true;
+        client.core.mapped_pointer_gestures = mapped_gestures;
+
+        let win_active = make_test_window(10, true);
+        let win_parked = make_test_window(20, false);
+        client.core.windows = vec![win_active.clone(), win_parked.clone()];
+
+        let att_active = anyremote_session::Attachment {
+            id: 1,
+            connection_id: 1,
+            target: anyremote_session::ViewTarget::Window {
+                app_id: 100,
+                window_id: 10,
+            },
+        };
+        let att_parked = anyremote_session::Attachment {
+            id: 2,
+            connection_id: 1,
+            target: anyremote_session::ViewTarget::Window {
+                app_id: 100,
+                window_id: 20,
+            },
+        };
+        client
+            .core
+            .retained
+            .insert(att_active.id, att_active.clone());
+        client
+            .core
+            .retained
+            .insert(att_parked.id, att_parked.clone());
+        client.core.attachment = Some(att_active.clone());
+        client.view.attachment = Some(att_active.id);
+
+        let hdr_active = make_test_header(att_active.id, &win_active, 11);
+        let hdr_parked = make_test_header(att_parked.id, &win_parked, 22);
+        client.view.video.set_test_header(hdr_active.clone());
+
+        client.core.input.focus(true);
+        client.core.reset_input(0, now).unwrap();
+        let reset_wire = client.core.last_wire_for_test();
+        let epoch = client.core.input.epoch();
+        client.apply_effects().unwrap();
+        while rx.try_recv().is_ok() {}
+        client
+            .core
+            .server(
+                ServerEvent::InputResult {
+                    request_id: anyremote_session::RequestId::new(reset_wire).unwrap(),
+                    attachment: att_active.id,
+                    sequence: Some(1),
+                    outcome: anyremote_session::InputOutcome::Accepted,
+                    state: Some(anyremote_session::InputSnapshot {
+                        keyboard: anyremote_session::KeyboardState {
+                            epoch,
+                            synchronized: true,
+                            pressed: Vec::new(),
+                        },
+                        buttons: Vec::new(),
+                    }),
+                    cleanup: None,
+                },
+                now,
+            )
+            .unwrap();
+        client.apply_effects().unwrap();
+        while rx.try_recv().is_ok() {}
+
+        (client, rx, hdr_active, hdr_parked)
+    }
+
+    fn drain_inputs(rx: &mut mpsc::Receiver<Outgoing>) -> Vec<anyremote_session::InputRequest> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Outgoing::Input(req) = msg {
+                out.push(req);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rapid_focused_move_burst_and_stop_always_flushes_latest_point() {
+        let (mut client, mut rx, hdr, _) = make_ready_client(false);
+
+        // First move dispatches immediately; subsequent burst points coalesce
+        // into `pending_focused_move` keeping only the latest point.
+        client
+            .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [10, 10], 0, 0)))
+            .unwrap();
+        client.apply_effects().unwrap();
+        let first = drain_inputs(&mut rx);
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            first[0].command,
+            InputCommand::PointerMove { point: [10, 10], .. }
+        ));
+
+        for x in [20, 35, 50, 95] {
+            client
+                .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [x, 40], 0, 0)))
+                .unwrap();
+        }
+        client.apply_effects().unwrap();
+        assert!(drain_inputs(&mut rx).is_empty());
+        assert_eq!(client.pending_focused_move, Some([95, 40]));
+        assert!(client.stream_input_deadline().is_some());
+
+        // Simulate coalesce window expiry: latest point [95, 40] MUST flush.
+        client.focused_move_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(1));
+        client.flush_focused_move().unwrap();
+        client.apply_effects().unwrap();
+        let flushed = drain_inputs(&mut rx);
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(
+            flushed[0].command,
+            InputCommand::PointerMove { point: [95, 40], .. }
+        ));
+        assert_eq!(client.pending_focused_move, None);
+
+        // Saturate all 8 in-flight slots, enqueue a final move, then ack one
+        // slot -> latest point MUST flush on recovery.
+        for i in 100..100 + MAX_STREAM_INPUT_IN_FLIGHT as u64 {
+            client.focused_move_lane.in_flight.push_back(i);
+        }
+        client
+            .native_pointer(viewer::Event::Move(make_surface_point(
+                &hdr,
+                [180, 120],
+                0,
+                0,
+            )))
+            .unwrap();
+        client.apply_effects().unwrap();
+        assert!(drain_inputs(&mut rx).is_empty());
+        assert_eq!(client.pending_focused_move, Some([180, 120]));
+        assert_eq!(client.stream_input_deadline(), None);
+
+        client.focused_move_lane.in_flight.clear();
+        client.focused_move_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(1));
+        client.flush_focused_move().unwrap();
+        client.apply_effects().unwrap();
+        let recovered = drain_inputs(&mut rx);
+        assert_eq!(recovered.len(), 1);
+        assert!(matches!(
+            recovered[0].command,
+            InputCommand::PointerMove {
+                point: [180, 120],
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn transient_guards_preserve_latest_move_hover_and_wheel_without_busy_spin() {
+        let (mut client, mut rx, hdr, hdr_parked) = make_ready_client(false);
+
+        // 1. Focused move & wheel blocked by transient viewport wait (`!input_geometry_ready`):
+        //    must NOT be dropped by flush_* and must NOT arm a past deadline.
+        client.pending_focused_move = Some([60, 70]);
+        client.pending_focused_wheel = Some(PendingWheel::new([60, 70], -120, false));
+        client.focused_move_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(5));
+        client.focused_wheel_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(5));
+        client.viewport.wait_for(viewport_state::FrameFloor {
+            target: viewport_state::Target {
+                attachment: hdr.attachment,
+                root: 10,
+            },
+            mapping: hdr.mapping_id + 1,
+        });
+        assert!(!client.input_geometry_ready());
+        client.flush_focused_move().unwrap();
+        client.flush_focused_wheel().unwrap();
+        assert_eq!(client.pending_focused_move, Some([60, 70]));
+        assert!(client.pending_focused_wheel.is_some());
+        assert_eq!(
+            client.stream_input_deadline(),
+            None,
+            "blocked transient lane must not busy-spin on a past coalesce deadline"
+        );
+
+        // Once viewport clears, both preserved move and wheel flush cleanly.
+        client.viewport = ViewportState::default();
+        client.flush_focused_move().unwrap();
+        client.flush_focused_wheel().unwrap();
+        client.apply_effects().unwrap();
+        let sent = drain_inputs(&mut rx);
+        assert!(sent.iter().any(|r| matches!(
+            r.command,
+            InputCommand::PointerMove { point: [60, 70], .. }
+        )));
+        assert!(sent.iter().any(|r| matches!(
+            r.command,
+            InputCommand::Wheel {
+                point: [60, 70],
+                delta: -120,
+                horizontal: false,
+                ..
+            }
+        )));
+        assert_eq!(client.pending_focused_move, None);
+        assert!(client.pending_focused_wheel.is_none());
+
+        // 2. Unfocused hover & hover-wheel blocked by transient `PointerRoute::Hit`
+        //    (and when `core.send_hover` would return `Ok(None)`): preserved and
+        //    flushed once `Direct` returns.
+        client.pending_hover = Some((hdr_parked.attachment, hdr_parked.mapping_id, [88, 99]));
+        client.pending_hover_wheel = Some(PendingHoverWheel {
+            attachment: hdr_parked.attachment,
+            mapping_id: hdr_parked.mapping_id,
+            wheel: PendingWheel::new([88, 99], 60, true),
+        });
+        client.pointer_route = PointerRoute::Hit {
+            test: HitTest::new(99, 10, [10, 10], 1, &hdr, Instant::now()),
+            source: None,
+        };
+        client.flush_hover().unwrap();
+        client.flush_hover_wheel().unwrap();
+        assert_eq!(
+            client.pending_hover,
+            Some((hdr_parked.attachment, hdr_parked.mapping_id, [88, 99]))
+        );
+        assert!(client.pending_hover_wheel.is_some());
+        assert_eq!(client.stream_input_deadline(), None);
+
+        client.pointer_route = PointerRoute::Direct;
+        client.flush_hover().unwrap();
+        client.flush_hover_wheel().unwrap();
+        client.apply_effects().unwrap();
+        let hover_sent = drain_inputs(&mut rx);
+        assert!(hover_sent.iter().any(|r| r.attachment == hdr_parked.attachment
+            && matches!(r.command, InputCommand::Hover { point: [88, 99], .. })));
+        assert!(hover_sent.iter().any(|r| r.attachment == hdr_parked.attachment
+            && matches!(
+                r.command,
+                InputCommand::HoverWheel {
+                    point: [88, 99],
+                    delta: 60,
+                    horizontal: true,
+                    ..
+                }
+            )));
+        assert_eq!(client.pending_hover, None);
+        assert!(client.pending_hover_wheel.is_none());
+    }
+
+    #[test]
+    fn post_drag_source_release_tail_does_not_drop_move_hover_or_wheel() {
+        let (mut client, mut rx, hdr, hdr_parked) = make_ready_client(false);
+
+        // Simulate the 2-second post-UP `PointerRoute::Source` geometry tail
+        // where `holds_pointer_focus()` is false.
+        let mut source = viewer::SourceDrag::test_press();
+        assert!(source.promote(
+            anyremote_session::RequestId::new(6).unwrap(),
+            true,
+            true,
+            Vec::new(),
+            true,
+        ));
+        assert!(source.move_at(10, [-540, 72], None));
+        assert!(source.release(10, Instant::now()));
+        client.pointer_route = PointerRoute::Source(Box::new(source));
+        assert!(!client.pointer_route.holds_pointer_focus());
+
+        client
+            .native_pointer(viewer::Event::Move(make_surface_point(
+                &hdr,
+                [140, 150],
+                0,
+                0,
+            )))
+            .unwrap();
+        client
+            .queue_unfocused_hover(
+                hdr_parked.attachment,
+                &hdr_parked,
+                make_surface_point(&hdr_parked, [42, 43], 0, 0),
+            )
+            .unwrap();
+        client
+            .send_unfocused_wheel(
+                hdr_parked.attachment,
+                &hdr_parked,
+                make_surface_point(&hdr_parked, [42, 43], 0, 0),
+                -120,
+                false,
+            )
+            .unwrap();
+        client.apply_effects().unwrap();
+        let sent = drain_inputs(&mut rx);
+        assert!(sent.iter().any(|r| matches!(
+            r.command,
+            InputCommand::PointerMove {
+                point: [140, 150],
+                ..
+            }
+        )));
+        assert!(sent.iter().any(|r| r.attachment == hdr_parked.attachment
+            && matches!(r.command, InputCommand::Hover { point: [42, 43], .. })));
+        assert!(sent.iter().any(|r| r.attachment == hdr_parked.attachment
+            && matches!(
+                r.command,
+                InputCommand::HoverWheel {
+                    point: [42, 43],
+                    delta: -120,
+                    horizontal: false,
+                    ..
+                }
+            )));
+    }
+
+    #[test]
+    fn move_immediately_followed_by_click_flushes_final_move_before_down_without_stranding() {
+        let (mut client, mut rx, hdr, _) = make_ready_client(false);
+
+        // Move #1 dispatches immediately; Move #2 coalesces into pending_focused_move.
+        client
+            .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [20, 20], 0, 0)))
+            .unwrap();
+        client
+            .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [80, 90], 0, 0)))
+            .unwrap();
+        client.apply_effects().unwrap();
+        let initial = drain_inputs(&mut rx);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(client.pending_focused_move, Some([80, 90]));
+
+        // Click immediately within the 8 ms coalesce window -> [80, 90] move
+        // MUST flush right BEFORE Button DOWN, and pending_focused_move MUST
+        // be cleared so it cannot strand across the press/drag.
+        client
+            .native_pointer(viewer::Event::Button(
+                make_surface_point(&hdr, [80, 90], 1, 1),
+                Button::Left,
+                true,
+            ))
+            .unwrap();
+        client.apply_effects().unwrap();
+        let sent = drain_inputs(&mut rx);
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(
+            sent[0].command,
+            InputCommand::PointerMove { point: [80, 90], .. }
+        ));
+        assert!(matches!(
+            sent[1].command,
+            InputCommand::Button {
+                point: [80, 90],
+                button: anyremote_session::Button::Left,
+                down: true,
+                ..
+            }
+        ));
+        assert_eq!(client.pending_focused_move, None);
+    }
+
+    #[test]
+    fn post_up_trailing_move_during_mapped_drain_flushes_after_up_without_overtaking() {
+        let (mut client, mut rx, hdr, _) = make_ready_client(true);
+        let mapped = viewer::SourceDrag::test_mapped(
+            anyremote_session::RequestId::new(7).unwrap(),
+            5,
+            client.core.input.epoch(),
+            crate::drag::PressOrigin {
+                screen: [10, 10],
+                local: [10, 10],
+                image: [10, 10],
+                pixels: hdr.size,
+                extent: hdr.size,
+            },
+            anyremote_session::MappedPointerPoint {
+                attachment: hdr.attachment,
+                mapping_id: hdr.mapping_id,
+                point: [10, 10],
+            },
+        );
+        client.pointer_route = PointerRoute::Mapped(Box::new(mapped));
+        // Simulate an active LMB owned by the mapped press.
+        client.core.input.commit_pointer(Pointer::Button {
+            point: [10, 10],
+            button: Button::Left,
+            down: true,
+        });
+
+        // Queue a trailing move with contact == 0 right after physical UP
+        // while `PointerRoute::Mapped` is still finishing -> must NOT be
+        // dropped and must NOT overtake the unfinished UP.
+        client
+            .mapped_pointer_event(viewer::Event::Move(make_surface_point(
+                &hdr,
+                [210, 160],
+                0,
+                0,
+            )))
+            .unwrap();
+        client.apply_effects().unwrap();
+        assert!(
+            drain_inputs(&mut rx).is_empty(),
+            "trailing move must not overtake an unfinished mapped UP"
+        );
+        assert_eq!(client.pending_focused_move, Some([210, 160]));
+
+        // Now deliver the mapped UP: UP sends first, then `drain_mapped_input`
+        // automatically flushes the buffered trailing move [210, 160] after UP!
+        let mut up = make_surface_point(&hdr, [10, 10], 5, 0);
+        up.screen = Some([10, 10]);
+        client
+            .mapped_pointer_event(viewer::Event::Button(up, Button::Left, false))
+            .unwrap();
+        client.apply_effects().unwrap();
+        let sent = drain_inputs(&mut rx);
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(
+            sent[0].command,
+            InputCommand::Button {
+                button: anyremote_session::Button::Left,
+                down: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            sent[1].command,
+            InputCommand::PointerMove {
+                point: [210, 160],
+                ..
+            }
+        ));
+        assert_eq!(client.pending_focused_move, None);
+    }
+
+    #[test]
+    fn arming_preserves_trailing_move_and_view_switch_clears_stale_hover() {
+        let (mut client, mut rx, hdr, hdr_parked) = make_ready_client(false);
+
+        // Simulate transient arming (e.g. Activate in flight while user moves).
+        client
+            .core
+            .activate(0, hdr.mapping_id, Instant::now())
+            .unwrap();
+        assert!(client.core.input.arming());
+        client
+            .forward_pointer(&hdr, Pointer::Move([111, 222]))
+            .unwrap();
+        assert_eq!(client.pending_focused_move, Some([111, 222]));
+        // `flush_focused_move` during arming must preserve the move (not clear it).
+        client.flush_focused_move().unwrap();
+        assert_eq!(client.pending_focused_move, Some([111, 222]));
+        assert_eq!(client.stream_input_deadline(), None);
+
+        // Stale pending hover must be cleared on `cancel_pointer_gesture` (view
+        // switch / focus loss) so the cursor never teleports back afterwards.
+        client.pending_hover = Some((hdr_parked.attachment, hdr_parked.mapping_id, [15, 25]));
+        client.cancel_pointer_gesture();
+        assert_eq!(client.pending_hover, None);
+        assert_eq!(client.pending_focused_move, None);
+        let _ = drain_inputs(&mut rx);
+    }
+
+    #[test]
+    fn diagonal_wheel_flush_preserves_second_axis_when_only_one_lane_slot_remains() {
+        let (mut client, mut rx, _hdr, _) = make_ready_client(false);
+
+        // Fill 7 of 8 slots so only 1 slot remains in `focused_wheel_lane`.
+        for i in 200..200 + (MAX_STREAM_INPUT_IN_FLIGHT as u64 - 1) {
+            client.focused_wheel_lane.in_flight.push_back(i);
+        }
+        client.focused_wheel_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(1));
+        let mut wheel = PendingWheel::new([120, 140], -30, false);
+        wheel.add([120, 140], 15, true);
+        client.pending_focused_wheel = Some(wheel);
+
+        client.flush_focused_wheel().unwrap();
+        client.apply_effects().unwrap();
+        let first = drain_inputs(&mut rx);
+        assert_eq!(first.len(), 1);
+        assert!(matches!(
+            first[0].command,
+            InputCommand::Wheel {
+                point: [120, 140],
+                delta: -30,
+                horizontal: false,
+                ..
+            }
+        ));
+        // Horizontal axis must remain preserved until a lane slot opens.
+        assert_eq!(
+            client.pending_focused_wheel.map(|p| (p.point, p.peek_axis(false), p.peek_axis(true))),
+            Some(([120, 140], None, Some(15)))
+        );
+
+        // Acknowledge one slot and advance past coalesce window -> horizontal flushes.
+        client.focused_wheel_lane.in_flight.pop_front();
+        client.focused_wheel_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(1));
+        client.flush_focused_wheel().unwrap();
+        client.apply_effects().unwrap();
+        let second = drain_inputs(&mut rx);
+        assert_eq!(second.len(), 1);
+        assert!(matches!(
+            second[0].command,
+            InputCommand::Wheel {
+                point: [120, 140],
+                delta: 15,
+                horizontal: true,
+                ..
+            }
+        ));
+        assert_eq!(client.pending_focused_wheel, None);
+    }
+
+    #[test]
+    fn hover_and_hover_wheel_survive_transient_view_transition_and_retire_on_close() {
+        let (mut client, mut rx, _, hdr_parked) = make_ready_client(false);
+
+        client
+            .queue_unfocused_hover(
+                hdr_parked.attachment,
+                &hdr_parked,
+                make_surface_point(&hdr_parked, [50, 60], 0, 0),
+            )
+            .unwrap();
+        client.apply_effects().unwrap();
+        assert_eq!(drain_inputs(&mut rx).len(), 1);
+
+        // Queue newer hover & wheel while request slots are transiently full
+        // (`pending_count >= STREAM_INPUT_PENDING_LIMIT` / `send_hover -> Ok(None)`):
+        // neither may be dropped or arm a busy-spin deadline.
+        client.pending_hover = Some((hdr_parked.attachment, hdr_parked.mapping_id, [75, 85]));
+        client.pending_hover_wheel = Some(PendingHoverWheel {
+            attachment: hdr_parked.attachment,
+            mapping_id: hdr_parked.mapping_id,
+            wheel: PendingWheel::new([75, 85], -40, false),
+        });
+        client.hover_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(1));
+        client.hover_wheel_lane.last_sent =
+            Some(Instant::now() - STREAM_INPUT_COALESCE - Duration::from_millis(1));
+
+        // Simulate retired attachment: pending hover/wheel must drop cleanly
+        // instead of hanging forever.
+        client.core.retained.remove(&hdr_parked.attachment);
+        client.flush_hover().unwrap();
+        client.flush_hover_wheel().unwrap();
+        assert_eq!(client.pending_hover, None);
+        assert_eq!(client.pending_hover_wheel, None);
+        assert_eq!(client.stream_input_deadline(), None);
+    }
+
+    #[test]
+    fn selection_press_replay_delivers_down_up_then_trailing_move_in_order() {
+        let (mut client, mut rx, hdr, _) = make_ready_client(false);
+        let now = Instant::now();
+        let p1 = [40, 50];
+        let p2 = [180, 190];
+
+        // Build a buffered SelectionPress containing [Down(p1), Up(p1)] plus
+        // the post-click trailing move `p2` stored in `pending_focused_move`.
+        let mut press = viewer::SelectionPress::start(
+            make_surface_point(&hdr, p1, 3, 1),
+            Button::Left,
+            false,
+            &hdr,
+            now,
+        )
+        .expect("selection press started");
+        assert!(press.observe(
+            &viewer::Event::Button(make_surface_point(&hdr, p1, 3, 0), Button::Left, false),
+            &hdr,
+            now,
+        ));
+        assert!(press.observe(
+            &viewer::Event::Move(make_surface_point(&hdr, p2, 0, 0)),
+            &hdr,
+            now,
+        ));
+        client.pending_focused_move = Some(p2);
+
+        let events = press.events(&hdr, now).expect("valid selection events");
+        client.replay_selection_events(events).unwrap();
+        client.apply_effects().unwrap();
+
+        let sent = drain_inputs(&mut rx);
+        assert_eq!(sent.len(), 3, "expected Down(p1) -> Up(p1) -> Move(p2)");
+        assert!(matches!(
+            sent[0].command,
+            InputCommand::Button {
+                point: [40, 50],
+                button: anyremote_session::Button::Left,
+                down: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            sent[1].command,
+            InputCommand::Button {
+                point: [40, 50],
+                button: anyremote_session::Button::Left,
+                down: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            sent[2].command,
+            InputCommand::PointerMove {
+                point: [180, 190],
+                ..
+            }
+        ));
+        assert_eq!(client.pending_focused_move, None);
+    }
+
+    #[test]
+    fn arming_click_clears_stale_move_and_avoids_duplicate_trailing_move() {
+        let (mut client, mut rx, hdr, _) = make_ready_client(false);
+        let now = Instant::now();
+        let p1 = [25, 30];
+        let p2 = [90, 100];
+        let p3 = [200, 210];
+
+        // Enter arming (`ActivationOutcome::NotForeground` -> `ClickMapping`).
+        client.core.activate(0, hdr.mapping_id, now).unwrap();
+        let act_wire = client.core.last_wire_for_test();
+        client.apply_effects().unwrap();
+        while rx.try_recv().is_ok() {}
+        let mut bg_win = client.core.windows[0].clone();
+        bg_win.foreground = false;
+        client
+            .core
+            .server(
+                ServerEvent::Activation {
+                    request_id: anyremote_session::RequestId::new(act_wire).unwrap(),
+                    attachment: hdr.attachment,
+                    outcome: anyremote_session::ActivationOutcome::NotForeground,
+                    window: bg_win,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(client.core.input.arming());
+
+        // Move(p1) -> Down(p2) -> Up(p2) -> Move(p3) all arrive while arming.
+        client.forward_pointer(&hdr, Pointer::Move(p1)).unwrap();
+        assert_eq!(client.pending_focused_move, Some(p1));
+
+        client
+            .forward_pointer(
+                &hdr,
+                Pointer::Button {
+                    point: p2,
+                    button: Button::Left,
+                    down: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            client.pending_focused_move, None,
+            "click during arming must clear stale pre-click move p1"
+        );
+        assert!(client.core.input.click_in_progress());
+
+        client
+            .forward_pointer(
+                &hdr,
+                Pointer::Button {
+                    point: p2,
+                    button: Button::Left,
+                    down: false,
+                },
+            )
+            .unwrap();
+        client.forward_pointer(&hdr, Pointer::Move(p3)).unwrap();
+        assert_eq!(
+            client.pending_focused_move, None,
+            "Move(p3) after queued click must stay exclusively in core.input.gesture without duplicating in pending_focused_move"
+        );
+
+        // Advance frame past mapping barrier -> poll emits BeginClick(p2).
+        let mut hdr2 = hdr.clone();
+        hdr2.mapping_id += 1;
+        client.view.video.set_test_header(hdr2.clone());
+        client.flush_pointer().unwrap();
+        let sent_click = drain_inputs(&mut rx);
+        assert_eq!(sent_click.len(), 1);
+        let InputCommand::BeginClick {
+            sequence: click_seq,
+            point: [90, 100],
+            button: anyremote_session::Button::Left,
+            ..
+        } = sent_click[0].command
+        else {
+            panic!("expected BeginClick at [90, 100], got {:?}", sent_click[0].command);
+        };
+        let click_wire = sent_click[0].id;
+        let epoch = client.core.input.epoch();
+
+        // Acknowledge BeginClick and present next foreground frame -> poll
+        // drains Up(p2) and Move(p3) ONCE, with no stale p1 and no duplicate p3.
+        client.core.windows[0].foreground = true;
+        client
+            .core
+            .server(
+                ServerEvent::InputResult {
+                    request_id: click_wire,
+                    attachment: hdr.attachment,
+                    sequence: Some(click_seq),
+                    outcome: anyremote_session::InputOutcome::Accepted,
+                    state: Some(anyremote_session::InputSnapshot {
+                        keyboard: anyremote_session::KeyboardState {
+                            epoch,
+                            synchronized: true,
+                            pressed: Vec::new(),
+                        },
+                        buttons: vec![anyremote_session::Button::Left],
+                    }),
+                    cleanup: None,
+                },
+                now,
+            )
+            .unwrap();
+        let mut hdr3 = hdr2.clone();
+        hdr3.mapping_id += 1;
+        client.view.video.set_test_header(hdr3);
+        client.flush_pointer().unwrap();
+        client.flush_focused_move().unwrap();
+        client.apply_effects().unwrap();
+
+        let tail = drain_inputs(&mut rx);
+        assert_eq!(
+            tail.len(),
+            2,
+            "expected exactly Up(p2) followed by single Move(p3), got {tail:?}"
+        );
+        assert!(matches!(
+            tail[0].command,
+            InputCommand::Button {
+                point: [90, 100],
+                button: anyremote_session::Button::Left,
+                down: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            tail[1].command,
+            InputCommand::PointerMove {
+                point: [200, 210],
+                ..
+            }
+        ));
     }
 }

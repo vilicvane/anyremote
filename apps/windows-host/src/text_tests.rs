@@ -395,3 +395,70 @@ fn idle_focus_lost_marks_focus_lost_only_while_active_edit_or_pending_cleanup_do
     poll.observe(&identity, &closed_pending);
     assert!(!poll.revoke_focus_lost_only);
 }
+
+#[test]
+fn observed_revisions_deduplicates_unrelated_desktop_events_and_tracks_target_changes() {
+    use anyremote_windows_control::WindowTracker;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        },
+        core::w,
+    };
+
+    struct HiddenWindow(windows::Win32::Foundation::HWND);
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window owned by this test.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    // SAFETY: private hidden STATIC window with no visibility or activation.
+    let window = HiddenWindow(unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(window.0).unwrap();
+    let mut base = loop {
+        match target.snapshot() {
+            Ok(snap) => break snap,
+            Err(anyremote_windows_control::Error::StateChanged) => std::thread::yield_now(),
+            Err(err) => panic!("unexpected snapshot error: {err:?}"),
+        }
+    };
+
+    let initial = observed_revisions(&base);
+    // Unrelated desktop events only advance global tracker `revision`, never
+    // the target window's own `(input, position, layout)` tuple.
+    let mut unrelated = base.clone();
+    unrelated.revision += 5;
+    assert_eq!(observed_revisions(&unrelated), initial);
+
+    base.input_revision += 1;
+    assert_ne!(observed_revisions(&base), initial);
+
+    let after_input = observed_revisions(&base);
+    base.position_revision += 1;
+    assert_ne!(observed_revisions(&base), after_input);
+
+    let after_pos = observed_revisions(&base);
+    base.layout_revision += 1;
+    assert_ne!(observed_revisions(&base), after_pos);
+}

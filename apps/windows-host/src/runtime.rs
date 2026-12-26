@@ -2553,12 +2553,17 @@ impl Runtime {
                         || (matches!(request.command, InputCommand::PointerMove { .. })
                             && self.catalog_fault.is_none()
                             && (self.thread_drag_active() || self.thread_drag_pending()));
-                    // Idle wheel input validates live Win32 target geometry,
-                    // foreground, and unobstructed WindowFromPoint directly
-                    // before SendInput; skip the synchronous full-desktop
-                    // catalog sweep per scroll tick so high-frequency scrolling
-                    // never stalls on WinEvent churn.
-                    let direct_idle_wheel = matches!(request.command, InputCommand::Wheel { .. })
+                    // Idle pointer move and wheel input validate live Win32
+                    // target geometry, foreground, and unobstructed
+                    // WindowFromPoint directly before SendInput; skip the
+                    // synchronous full-desktop catalog sweep per 120 Hz tick so
+                    // high-frequency mouse motion and scrolling never stall on
+                    // WinEvent churn.
+                    let direct_idle_pointer = matches!(
+                        request.command,
+                        InputCommand::Wheel { .. } | InputCommand::PointerMove { .. }
+                    ) && request.gesture.is_none()
+                        && request.observe_root_drag.is_none()
                         && self.catalog_fault.is_none()
                         && self.observation_recovery.is_none()
                         && self.observed_desktop_revision == self.desktop_catalog_revision()
@@ -2567,7 +2572,7 @@ impl Runtime {
                                 .into_iter()
                                 .any(|button| active.view.owns_button(button))
                         });
-                    if !active_thread_drag && !direct_idle_wheel {
+                    if !active_thread_drag && !direct_idle_pointer {
                         self.set_stage(
                             stall_watchdog::Stage::MessageInputObserve,
                             request.attachment,
@@ -3216,11 +3221,13 @@ impl Runtime {
                             view.stream.capture_ready(),
                             "waiting for the resized window's first frame"
                         );
-                        let (snapshot, client_point) = if wheel.is_some() {
-                            view.stream.wheel_pointer(mapping_id, point)?
-                        } else {
-                            view.stream.pointer(mapping_id, point)?
-                        };
+                        // `hover_pointer` and `hover_wheel` both validate exact
+                        // live geometry, visibility, and unobstructed
+                        // `WindowFromPoint` while intentionally tolerating
+                        // non-geometric `input_revision` drift and unfocused
+                        // foreground state.
+                        let (snapshot, client_point) =
+                            view.stream.wheel_pointer(mapping_id, point)?;
                         let target = self
                             .catalog
                             .members
@@ -3280,11 +3287,7 @@ impl Runtime {
                     parked.stream.capture_ready(),
                     "waiting for the parked window's first frame"
                 );
-                let (snapshot, client_point) = if wheel.is_some() {
-                    parked.stream.wheel_pointer(mapping_id, point)?
-                } else {
-                    parked.stream.pointer(mapping_id, point)?
-                };
+                let (snapshot, client_point) = parked.stream.wheel_pointer(mapping_id, point)?;
                 let target = self
                     .catalog
                     .members

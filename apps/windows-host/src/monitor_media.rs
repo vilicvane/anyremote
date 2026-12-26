@@ -19,6 +19,12 @@ struct Bound {
     captured: i64,
 }
 
+/// Active monitor WGC limit (`13.51 ms` minimum update interval) so 60 Hz,
+/// 120 Hz (2 VBlanks), and 240 Hz (4 VBlanks) displays lock cleanly to 60.0 FPS
+/// instead of skipping VBlanks when `10_000_000.div_ceil(60) = 166,667` exceeds
+/// `166,666.67` under DWM phase jitter.
+const MONITOR_WGC_MAX_FPS: u16 = 74;
+
 pub(crate) struct MonitorMedia {
     attachment: u64,
     revision: u64,
@@ -52,7 +58,7 @@ impl MonitorMedia {
             Target::Monitor(target.monitor),
             Options {
                 cursor: true,
-                max_fps: 60,
+                max_fps: MONITOR_WGC_MAX_FPS,
                 ..Default::default()
             },
             move || native::wake_thread(wake.0, wake.1),

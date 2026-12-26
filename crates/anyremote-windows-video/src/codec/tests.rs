@@ -439,6 +439,36 @@ fn vbv_buffer_bytes_bounds_burst_with_crisp_text_floor() {
 }
 
 #[test]
+fn encoder_rate_control_policy_keeps_low_latency_preset_and_caches_max_qp() {
+    use crate::VideoCodec::{H264, Hevc};
+    assert_eq!(quality_vs_speed_for_codec(H264), 33);
+    assert_eq!(quality_vs_speed_for_codec(Hevc), 66);
+    assert_eq!(min_qp_for_codec(H264), Some(26));
+    assert_eq!(min_qp_for_codec(Hevc), None);
+    assert_eq!(max_qp_for_bitrate(H264, [2880, 1824], 28_000_000), 51);
+    assert_eq!(max_qp_for_bitrate(H264, [2880, 1824], 9_000_000), 51);
+    assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 28_000_000), 34);
+    assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 14_000_000), 42);
+    assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 6_000_000), 46);
+    assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 3_000_000), 50);
+
+    let mut encoder = Encoder::new(config(), Selection::Software, None).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(51));
+    encoder.set_max_qp(None).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(51));
+    encoder.set_max_qp(Some(20)).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(20));
+    encoder.set_max_qp(Some(5)).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(12));
+    encoder.set_max_qp(Some(99)).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(51));
+    encoder.set_max_qp(Some(20)).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(20));
+    encoder.set_bitrate(1_000_000, Some(1_500_000)).unwrap();
+    assert_eq!(encoder.active_max_qp, Some(51));
+}
+
+#[test]
 fn hardware_hevc_encode_and_d3d11_decode_roundtrip_low_latency() {
     let Ok(hw) = Device::new(anyremote_windows_graphics::DevicePolicy::Hardware) else {
         return;

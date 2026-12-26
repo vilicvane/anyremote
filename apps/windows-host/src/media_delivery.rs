@@ -539,11 +539,11 @@ mod tests {
     #[test]
     fn congestion_tightens_active_in_flight_limit_and_keeps_background_at_one() {
         assert_eq!(in_flight_limit(VideoTier::Active, 100), ACTIVE_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(VideoTier::Active, 80), ACTIVE_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(VideoTier::Active, 79), 3);
-        assert_eq!(in_flight_limit(VideoTier::Active, 50), 3);
-        assert_eq!(in_flight_limit(VideoTier::Active, 49), 2);
-        assert_eq!(in_flight_limit(VideoTier::Active, 35), 2);
+        assert_eq!(in_flight_limit(VideoTier::Active, 60), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(VideoTier::Active, 59), 4);
+        assert_eq!(in_flight_limit(VideoTier::Active, 35), 4);
+        assert_eq!(in_flight_limit(VideoTier::Active, 34), 3);
+        assert_eq!(in_flight_limit(VideoTier::Active, 15), 3);
         assert_eq!(
             in_flight_limit(VideoTier::Background, 100),
             BACKGROUND_MAX_IN_FLIGHT

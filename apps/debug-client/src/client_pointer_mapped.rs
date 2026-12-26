@@ -36,7 +36,7 @@ impl MappedInput {
         self.steps.clear();
     }
 
-    pub(super) fn has_pending(&self) -> bool {
+    pub(in crate::client) fn has_pending(&self) -> bool {
         !self.steps.is_empty()
     }
 
@@ -149,7 +149,46 @@ impl Client {
             viewer::Event::Wheel(p, d, horizontal) if p.contact != 0 => {
                 Step::Wheel(p, d, horizontal)
             }
-            // An ordinary hover has no right to overtake an unfinished UP.
+            // An ordinary hover or wheel has no right to overtake an unfinished
+            // UP, but preserve its latest state so it flushes once UP finishes
+            // and routing returns to Direct.
+            viewer::Event::Move(p)
+                if !self.mapped_input.steps.is_empty()
+                    || matches!(self.pointer_route, PointerRoute::Mapped(_)) =>
+            {
+                if p.buttons == 0
+                    && p.contact == 0
+                    && let Some(header) = self.view.video.header()
+                    && let Some(point) = p
+                        .in_frame(header)
+                        .filter(|pt| in_view(*pt, header.size, &header.mapping))
+                {
+                    self.pending_hover = None;
+                    self.pending_focused_move = Some(point);
+                }
+                return Ok(());
+            }
+            viewer::Event::Wheel(p, delta, horizontal)
+                if !self.mapped_input.steps.is_empty()
+                    || matches!(self.pointer_route, PointerRoute::Mapped(_)) =>
+            {
+                if delta != 0
+                    && p.buttons == 0
+                    && p.contact == 0
+                    && let Some(header) = self.view.video.header()
+                    && let Some(point) = p
+                        .in_frame(header)
+                        .filter(|pt| in_view(*pt, header.size, &header.mapping))
+                {
+                    self.pending_hover = None;
+                    self.pending_focused_move = None;
+                    match &mut self.pending_focused_wheel {
+                        Some(pending) => pending.add(point, delta, horizontal),
+                        slot => *slot = Some(PendingWheel::new(point, delta, horizontal)),
+                    }
+                }
+                return Ok(());
+            }
             _ if !self.mapped_input.steps.is_empty()
                 || matches!(self.pointer_route, PointerRoute::Mapped(_)) =>
             {
@@ -223,6 +262,10 @@ impl Client {
             if let Err(err) = self.send_mapped_step(step) {
                 return self.abort_mapped_input(&err.to_string());
             }
+        }
+        if self.mapped_input.steps.is_empty() && !self.pointer_route.holds_pointer_focus() {
+            self.flush_focused_move()?;
+            self.flush_focused_wheel()?;
         }
         Ok(())
     }

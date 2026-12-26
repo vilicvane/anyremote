@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use anyremote_session::{ControlRequest, InputRequest, Link, Server, read_message, write_message};
 use anyremote_windows_video::Cancellation;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io::BufRead,
     path::PathBuf,
     sync::{
@@ -658,12 +658,8 @@ async fn client(
                     }
                     let attachment = delivery.frame.header.attachment;
                     let rtt_ms = video_conn.stats().path.rtt.as_millis() as u64;
-                    let timeout_ms = if delivery.frame.header.keyframe {
-                        rtt_ms.saturating_mul(12).clamp(800, 2_000)
-                    } else {
-                        rtt_ms.saturating_mul(10).clamp(500, 1_500)
-                    };
-                    let deadline = now + Duration::from_millis(timeout_ms);
+                    let deadline = now
+                        + video_frame_timeout(rtt_ms, delivery.frame.header.keyframe);
                     if video_persistent.load(Ordering::Acquire) {
                         let sender = persistent_streams
                             .entry(attachment)
@@ -1017,7 +1013,7 @@ async fn run_persistent_video_stream(
     let mut stream_ack_rx: Option<mpsc::UnboundedReceiver<Result<Option<u64>>>> = None;
     let mut write_task: Option<tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>> =
         None;
-    let mut pending: VecDeque<(u64, Instant)> = VecDeque::new();
+    let mut pending = PendingVideoQueue::default();
 
     let abort_stream = |stream: &mut Option<ActivePersistentStream>,
                         stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
@@ -1036,10 +1032,10 @@ async fn run_persistent_video_stream(
                         write_task: &mut Option<
         tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
     >,
-                        pending: &mut VecDeque<(u64, Instant)>,
+                        pending: &mut PendingVideoQueue,
                         reason: &str| {
         abort_stream(stream, stream_ack_rx, write_task);
-        while pending.pop_front().is_some() {
+        for _ in 0..pending.drain_count() {
             let _ = ack_tx.send(PersistentAck::Failed(
                 attachment,
                 anyhow::anyhow!("{reason}"),
@@ -1048,7 +1044,7 @@ async fn run_persistent_video_stream(
     };
 
     loop {
-        let next_deadline = pending.front().map(|(_, dl)| *dl);
+        let next_deadline = pending.next_deadline();
         let can_accept_cmd =
             write_task.is_none() && stream.as_ref().is_none_or(|s| s.writer.is_some());
         let has_write_task = write_task.is_some();
@@ -1065,11 +1061,11 @@ async fn run_persistent_video_stream(
             } => {
                 match ack_res {
                     Ok(Some(mapping_id)) => {
-                        match pending.pop_front() {
-                            Some((expected, _)) if expected == mapping_id => {
+                        match pending.on_ack(mapping_id, Instant::now()) {
+                            AckMatch::Delivered => {
                                 let _ = ack_tx.send(PersistentAck::Delivered(attachment));
                             }
-                            Some((expected, _)) => {
+                            AckMatch::Mismatch { expected } => {
                                 reset_stream(
                                     &mut stream,
                                     &mut stream_ack_rx,
@@ -1080,7 +1076,7 @@ async fn run_persistent_video_stream(
                                     ),
                                 );
                             }
-                            None => {
+                            AckMatch::Empty => {
                                 abort_stream(&mut stream, &mut stream_ack_rx, &mut write_task);
                             }
                         }
@@ -1164,7 +1160,7 @@ async fn run_persistent_video_stream(
                         {
                             active.finish_cleanly();
                         }
-                        while pending.pop_front().is_some() {
+                        for _ in 0..pending.drain_count() {
                             let _ = ack_tx.send(PersistentAck::Retired);
                         }
                         return;
@@ -1174,15 +1170,12 @@ async fn run_persistent_video_stream(
                         high_priority,
                         deadline,
                     }) => {
+                        let now = Instant::now();
                         let mapping_id = frame.header.mapping_id;
                         let is_keyframe = frame.header.keyframe;
-                        if is_keyframe
-                            && let Some((_, oldest_dl)) = pending.front()
-                            && oldest_dl.saturating_duration_since(Instant::now())
-                                < Duration::from_millis(350)
-                        {
+                        if is_keyframe && pending.should_supersede_for_keyframe(now) {
                             abort_stream(&mut stream, &mut stream_ack_rx, &mut write_task);
-                            while pending.pop_front().is_some() {
+                            for _ in 0..pending.drain_count() {
                                 let _ = ack_tx.send(PersistentAck::Superseded(attachment));
                             }
                             crate::diagnostic!(
@@ -1209,15 +1202,16 @@ async fn run_persistent_video_stream(
                                 }
                             }
                         }
-                        let write_deadline = pending
-                            .front()
-                            .map_or(deadline, |(_, oldest)| deadline.min(*oldest));
-                        pending.push_back((mapping_id, deadline));
+                        // Each pipelined write keeps its own deadline rather than
+                        // inheriting `pending.front()`'s expiring deadline; front
+                        // expiry is already enforced by the select loop's
+                        // `next_deadline` timer arm if the oldest frame truly stalls.
+                        pending.push(mapping_id, now, deadline);
                         let active = stream.as_mut().expect("opened above");
                         let mut writer = active.writer.take().expect("writer idle");
                         writer.set_priority(high_priority);
                         write_task = Some(tokio::spawn(async move {
-                            writer.write_frame(*frame, write_deadline).await?;
+                            writer.write_frame(*frame, deadline).await?;
                             Ok(writer)
                         }));
                     }
@@ -1298,11 +1292,16 @@ async fn send_audio(
     }
 }
 
-use anyremote_windows_host::media_policy::AdaptiveRateController;
+use anyremote_windows_host::media_policy::{
+    AckMatch, AdaptiveRateController, PendingVideoQueue, video_frame_timeout,
+};
 
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+    use anyremote_windows_host::media_policy::{
+        ACK_PROGRESS_GRACE, MAX_PIPELINED_FRAME_AGE, STALLED_EPOCH_SUPERSEDE_AGE,
+    };
 
     #[test]
     fn adaptive_rate_controller_handles_jitter_cwnd_backoff_holdoff_and_slow_recovery() {
@@ -1311,32 +1310,37 @@ mod rate_tests {
         let ample_cwnd = 512 * 1024;
         assert_eq!(rate.sample(t0, 10, ample_cwnd, 100, 0, 0), None);
 
-        // Single-sample Tailscale/Wi-Fi jitter (+55 ms) or lone wireless
-        // micro-drop while cwnd is ample must NOT reduce bitrate.
+        // Routine Tailscale/Wi-Fi jitter (1-2 samples = 250-500 ms) or lone
+        // wireless micro-drop while cwnd is ample must NOT reduce bitrate.
         assert_eq!(
             rate.sample(t0 + Duration::from_millis(250), 65, ample_cwnd, 200, 1, 1),
             None
         );
-        // Sustained queueing delay (>= RTT-aware threshold across 2 consecutive samples) backs off -25% (100 -> 75).
         assert_eq!(
             rate.sample(t0 + Duration::from_millis(500), 125, ample_cwnd, 300, 1, 1),
+            None
+        );
+        // Sustained queueing delay (>= RTT-aware threshold across 3 consecutive
+        // samples = 750 ms) backs off -25% (100 -> 75).
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(750), 125, ample_cwnd, 400, 1, 1),
             Some(75)
         );
         // A single-sample cwnd dip + queue delay must NOT trigger a cliff drop,
         // whereas two consecutive low-capacity congestion samples back off
-        // cleanly while respecting the cwnd pacing cap (80 KB @ 35 ms -> 48%).
+        // cleanly while respecting the cwnd pacing cap (80 KB @ 40 ms -> 42%).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(750), 35, 80_000, 400, 3, 2),
+            rate.sample(t0 + Duration::from_millis(1_000), 40, 80_000, 500, 3, 2),
             None
         );
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_000), 35, 80_000, 500, 5, 3),
-            Some(48)
+            rate.sample(t0 + Duration::from_millis(1_250), 40, 80_000, 600, 5, 3),
+            Some(42)
         );
-        // Delivery failure cuts -25% (48 -> 36), arms a 3 s recovery holdoff,
+        // Delivery failure cuts -25% (42 -> 31), arms a 3 s recovery holdoff,
         // and deduplicates cascaded cancellations from the same stream reset.
-        let t_fail = t0 + Duration::from_millis(1_050);
-        assert_eq!(rate.on_delivery_failure(t_fail), Some(36));
+        let t_fail = t0 + Duration::from_millis(1_300);
+        assert_eq!(rate.on_delivery_failure(t_fail), Some(31));
         for extra in 1..=5u64 {
             assert_eq!(
                 rate.on_delivery_failure(t_fail + Duration::from_millis(extra)),
@@ -1347,13 +1351,13 @@ mod rate_tests {
 
         // Clean samples during the 3 s holdoff must NOT ramp back up prematurely.
         assert_eq!(
-            rate.sample(t_fail + Duration::from_secs(2), 20, ample_cwnd, 800, 5, 3),
+            rate.sample(t_fail + Duration::from_secs(2), 20, ample_cwnd, 900, 5, 3),
             None
         );
         // Once holdoff + 1 s cooldown elapse on a clean link, recover cleanly (+10%).
         assert_eq!(
-            rate.sample(t_fail + Duration::from_secs(3), 20, ample_cwnd, 1_000, 5, 3),
-            Some(46)
+            rate.sample(t_fail + Duration::from_secs(3), 20, ample_cwnd, 1_100, 5, 3),
+            Some(41)
         );
         // Cooldown suppresses recovery before another 1 s has elapsed.
         assert_eq!(
@@ -1361,7 +1365,7 @@ mod rate_tests {
                 t_fail + Duration::from_millis(3_500),
                 20,
                 ample_cwnd,
-                1_200,
+                1_300,
                 5,
                 3
             ),
@@ -1372,11 +1376,11 @@ mod rate_tests {
                 t_fail + Duration::from_millis(4_000),
                 20,
                 ample_cwnd,
-                1_400,
+                1_500,
                 5,
                 3
             ),
-            Some(56)
+            Some(51)
         );
     }
 
@@ -1434,5 +1438,45 @@ mod rate_tests {
             3,
         );
         assert_eq!(rate.min_rtt_ms, Some(40));
+    }
+
+    #[test]
+    fn pipelined_frames_recover_without_reset_spiral_after_wifi_hiccup() {
+        let t0 = Instant::now();
+        let mut queue = PendingVideoQueue::default();
+        for i in 0..5u64 {
+            let enq = t0 + Duration::from_millis(i * 17);
+            queue.push(100 + i, enq, enq + video_frame_timeout(12, i == 0));
+        }
+        // Keyframe 100 takes 1,100 ms during a heavy Wi-Fi roam, then ACKs.
+        let ack_time = t0 + Duration::from_millis(1_100);
+        assert!(matches!(queue.on_ack(100, ack_time), AckMatch::Delivered));
+        // Next pipelined frame (101, original deadline t0 + 1217ms) receives
+        // bounded forward-progress grace (to t0 + 1700ms) so draining ACKs do
+        // not trigger a spurious stream reset.
+        let next_dl = queue.next_deadline().expect("frame 101 pending");
+        assert!(next_dl >= ack_time + ACK_PROGRESS_GRACE);
+        assert!(next_dl <= t0 + Duration::from_millis(17) + MAX_PIPELINED_FRAME_AGE);
+
+        // Remaining frames drain cleanly without resetting.
+        for i in 1..5u64 {
+            assert!(matches!(
+                queue.on_ack(100 + i, ack_time + Duration::from_millis(i * 25)),
+                AckMatch::Delivered
+            ));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn keyframe_supersede_waits_for_true_stall_age() {
+        let t0 = Instant::now();
+        let mut queue = PendingVideoQueue::default();
+        queue.push(1, t0, t0 + video_frame_timeout(10, false));
+        // Routine 250 ms Wi-Fi jitter must NOT supersede the live stream.
+        assert!(!queue.should_supersede_for_keyframe(t0 + Duration::from_millis(250)));
+        assert!(!queue.should_supersede_for_keyframe(t0 + Duration::from_millis(799)));
+        // A truly stalled epoch (>= 800 ms without ACK) yields cleanly to a keyframe.
+        assert!(queue.should_supersede_for_keyframe(t0 + STALLED_EPOCH_SUPERSEDE_AGE));
     }
 }

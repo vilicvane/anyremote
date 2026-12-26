@@ -6,7 +6,10 @@
 
 use anyremote_windows_video::VideoCodec;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// Nominal video stream frame rate (`60 fps`).
 pub const FRAME_RATE: [u32; 2] = [60, 1];
@@ -180,6 +183,125 @@ pub fn in_flight_limit(tier: VideoTier, rate_scale_pct: u8) -> u8 {
     }
 }
 
+/// Compute the per-frame transmission deadline for video frames.
+///
+/// Must absorb routine Wi-Fi contention/scan spikes (20-120 ms), 1-2 RTT QUIC
+/// loss recovery, and up to `ACTIVE_MAX_IN_FLIGHT` pipelined frames without
+/// triggering stream-reset IDR death spirals, while still bounding recovery on
+/// genuine peer stalls.
+pub fn video_frame_timeout(rtt_ms: u64, keyframe: bool) -> Duration {
+    let timeout_ms = if keyframe {
+        rtt_ms.saturating_mul(20).clamp(1_800, 3_000)
+    } else {
+        rtt_ms.saturating_mul(16).clamp(1_200, 2_500)
+    };
+    Duration::from_millis(timeout_ms)
+}
+
+/// Minimum wait age before an incoming keyframe supersedes a stalled persistent
+/// `ARV2` video epoch onto a fresh stream.
+pub const STALLED_EPOCH_SUPERSEDE_AGE: Duration = Duration::from_millis(800);
+/// Forward-progress grace granted to the next pipelined `ARV2` frame when the
+/// preceding frame is acknowledged cleanly by the client.
+pub const ACK_PROGRESS_GRACE: Duration = Duration::from_millis(600);
+/// Hard upper bound on any single pipelined `ARV2` frame's lifetime, including
+/// forward-progress grace extensions.
+pub const MAX_PIPELINED_FRAME_AGE: Duration = Duration::from_millis(2_500);
+
+struct PendingFrame {
+    mapping_id: u64,
+    enqueued_at: Instant,
+    deadline: Instant,
+}
+
+/// Result of matching a reverse `ARV2` acknowledgement against the FIFO queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckMatch {
+    /// Head frame matched and was popped; any next frame received bounded progress grace.
+    Delivered,
+    /// Reverse ACK did not match the expected head `mapping_id`.
+    Mismatch {
+        /// The `mapping_id` expected at the head of the FIFO queue.
+        expected: u64,
+    },
+    /// Reverse ACK arrived with no in-flight frames tracked.
+    Empty,
+}
+
+/// FIFO in-flight deadline tracker for a persistent `ARV2` video stream.
+#[derive(Default)]
+pub struct PendingVideoQueue {
+    frames: VecDeque<PendingFrame>,
+}
+
+impl PendingVideoQueue {
+    /// Record an in-flight frame with its enqueue time and initial delivery deadline.
+    pub fn push(&mut self, mapping_id: u64, enqueued_at: Instant, deadline: Instant) {
+        self.frames.push_back(PendingFrame {
+            mapping_id,
+            enqueued_at,
+            deadline,
+        });
+    }
+
+    /// True when no frames are awaiting acknowledgement.
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Number of frames currently awaiting acknowledgement.
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Earliest deadline at the head of the FIFO stream, if any.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.frames.front().map(|frame| frame.deadline)
+    }
+
+    /// True when the oldest unacknowledged frame has waited at least
+    /// [`STALLED_EPOCH_SUPERSEDE_AGE`] so an incoming keyframe should supersede it.
+    pub fn should_supersede_for_keyframe(&self, now: Instant) -> bool {
+        self.frames.front().is_some_and(|oldest| {
+            now.saturating_duration_since(oldest.enqueued_at) >= STALLED_EPOCH_SUPERSEDE_AGE
+        })
+    }
+
+    /// Consume a reverse `mapping_id` acknowledgement and grant bounded
+    /// forward-progress grace to the next queued frame on match. Leaves the
+    /// head frame intact on [`AckMatch::Mismatch`] so a stream reset drains
+    /// and credits every in-flight frame without leaking pipeline slots.
+    pub fn on_ack(&mut self, mapping_id: u64, now: Instant) -> AckMatch {
+        match self.frames.front() {
+            Some(frame) if frame.mapping_id == mapping_id => {
+                self.frames.pop_front();
+                // Live client ACK proves the persistent stream is draining; give
+                // the next pipelined frame bounded forward-progress grace so a
+                // transient Wi-Fi hiccup never triggers a mid-drain stream reset.
+                if let Some(next) = self.frames.front_mut() {
+                    let max_deadline = next.enqueued_at + MAX_PIPELINED_FRAME_AGE;
+                    let extended = (now + ACK_PROGRESS_GRACE).min(max_deadline);
+                    if extended > next.deadline {
+                        next.deadline = extended;
+                    }
+                }
+                AckMatch::Delivered
+            }
+            Some(frame) => AckMatch::Mismatch {
+                expected: frame.mapping_id,
+            },
+            None => AckMatch::Empty,
+        }
+    }
+
+    /// Clear all queued frames and return how many were drained.
+    pub fn drain_count(&mut self) -> usize {
+        let count = self.frames.len();
+        self.frames.clear();
+        count
+    }
+}
+
 /// Lightweight AIMD bitrate scaler driven by QUIC path telemetry (`rtt`,
 /// `cwnd`, queueing delay over drift-protected `min_rtt`, packet loss ratio,
 /// congestion events, and delivery deadline expirations).
@@ -198,6 +320,7 @@ pub struct AdaptiveRateController {
     high_rtt_streak: u8,
     high_delay_streak: u8,
     loss_or_cwnd_streak: u8,
+    cwnd_cap_streak: u8,
     prev_sent: u64,
     prev_lost: u64,
     prev_cong: u64,
@@ -207,6 +330,8 @@ pub struct AdaptiveRateController {
 impl AdaptiveRateController {
     /// Minimum sampling interval between QUIC path evaluations.
     pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+    /// Reset congestion streaks across quiet gaps so unrelated bursts never combine.
+    const IDLE_GAP_RESET: Duration = Duration::from_millis(1_000);
     const INCREASE_COOLDOWN: Duration = Duration::from_millis(1_000);
     const RECOVERY_HOLDOFF: Duration = Duration::from_secs(3);
     /// Deduplicate cascaded cancellations when a single persistent ARV2 stream
@@ -215,7 +340,14 @@ impl AdaptiveRateController {
     const MIN_RTT_WINDOW: Duration = Duration::from_secs(60);
     const HIGH_RTT_MS: u64 = 200;
     const CLEAN_RTT_MS: u64 = 120;
-    const DELAY_STREAK_LIMIT: u8 = 2;
+    const DELAY_STREAK_LIMIT: u8 = 3;
+    const CWND_CAP_STREAK_LIMIT: u8 = 3;
+    /// Minimum packet volume & rate (~1.4 Mbps at 1230 B/pkt) required before
+    /// treating elevated RTT/qdelay as self-induced video congestion rather
+    /// than idle Wi-Fi power-save sleep.
+    const ACTIVE_LOAD_MIN_PACKETS: u64 = 35;
+    const ACTIVE_LOAD_MIN_PPS: u64 = 140;
+    const CWND_CAP_MIN_QDELAY_MS: u64 = 15;
 
     /// Create a fresh controller initialized at 100% scale.
     pub fn new(now: Instant) -> Self {
@@ -231,6 +363,7 @@ impl AdaptiveRateController {
             high_rtt_streak: 0,
             high_delay_streak: 0,
             loss_or_cwnd_streak: 0,
+            cwnd_cap_streak: 0,
             prev_sent: 0,
             prev_lost: 0,
             prev_cong: 0,
@@ -249,14 +382,14 @@ impl AdaptiveRateController {
 
     fn warn_qdelay_ms(min_rtt_ms: u64) -> u64 {
         min_rtt_ms
-            .max(6)
+            .max(8)
             .saturating_mul(2)
-            .saturating_add(12)
-            .clamp(24, 65)
+            .saturating_add(24)
+            .clamp(40, 75)
     }
 
     fn clean_qdelay_ms(min_rtt_ms: u64) -> u64 {
-        min_rtt_ms.max(6).saturating_add(6).clamp(14, 35)
+        min_rtt_ms.max(8).saturating_add(16).clamp(24, 42)
     }
 
     fn cwnd_capacity_bps(cwnd_bytes: u64, rtt_ms: u64) -> u64 {
@@ -282,6 +415,13 @@ impl AdaptiveRateController {
         pct.clamp(u64::from(MIN_RATE_SCALE_PCT), 100) as u8
     }
 
+    fn clear_streaks(&mut self) {
+        self.high_rtt_streak = 0;
+        self.high_delay_streak = 0;
+        self.loss_or_cwnd_streak = 0;
+        self.cwnd_cap_streak = 0;
+    }
+
     /// Record a video transmission deadline expiration or stream reset.
     /// Cascaded failures from the same stream reset within `400 ms` are
     /// deduplicated into a single `-25%` backoff step.
@@ -293,9 +433,7 @@ impl AdaptiveRateController {
             return None;
         }
         self.last_sample = now;
-        self.high_rtt_streak = 0;
-        self.high_delay_streak = 0;
-        self.loss_or_cwnd_streak = 0;
+        self.clear_streaks();
         self.recovery_holdoff_until = Some(now + Self::RECOVERY_HOLDOFF);
         self.last_failure_backoff = Some(now);
         let next = ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
@@ -336,9 +474,15 @@ impl AdaptiveRateController {
             self.prev_cong = congestion_events;
             return None;
         }
-        if now.saturating_duration_since(self.last_sample) < Self::SAMPLE_INTERVAL {
+
+        let elapsed = now.saturating_duration_since(self.last_sample);
+        if elapsed < Self::SAMPLE_INTERVAL {
             return None;
         }
+        if elapsed >= Self::IDLE_GAP_RESET {
+            self.clear_streaks();
+        }
+
         let delta_sent = sent_packets.saturating_sub(self.prev_sent);
         let delta_lost = lost_packets.saturating_sub(self.prev_lost);
         let delta_cong = congestion_events.saturating_sub(self.prev_cong);
@@ -346,6 +490,11 @@ impl AdaptiveRateController {
         self.prev_sent = sent_packets;
         self.prev_lost = lost_packets;
         self.prev_cong = congestion_events;
+
+        let elapsed_ms = elapsed.as_millis().max(1) as u64;
+        let sent_pps = delta_sent.saturating_mul(1_000) / elapsed_ms;
+        let active_load = delta_sent >= Self::ACTIVE_LOAD_MIN_PACKETS
+            && sent_pps >= Self::ACTIVE_LOAD_MIN_PPS;
 
         let clean_for_baseline =
             delta_lost == 0 && delta_cong == 0 && rtt_ms <= Self::CLEAN_RTT_MS;
@@ -370,6 +519,7 @@ impl AdaptiveRateController {
                 rtt_ms
             }
         };
+
         let queue_delay_ms = rtt_ms.saturating_sub(min_rtt);
         self.last_qdelay_ms = queue_delay_ms;
         let warn_qdelay = Self::warn_qdelay_ms(min_rtt);
@@ -379,40 +529,53 @@ impl AdaptiveRateController {
             .saturating_mul(u64::from(self.scale_pct))
             / 100;
 
-        if rtt_ms >= Self::HIGH_RTT_MS {
+        if active_load && rtt_ms >= Self::HIGH_RTT_MS {
             self.high_rtt_streak = self.high_rtt_streak.saturating_add(1);
         } else {
             self.high_rtt_streak = 0;
         }
-        if queue_delay_ms >= warn_qdelay {
+        if active_load && queue_delay_ms >= warn_qdelay {
             self.high_delay_streak = self.high_delay_streak.saturating_add(1);
         } else {
             self.high_delay_streak = 0;
         }
 
-        // Require 2 consecutive impaired samples (500 ms) so isolated Wi-Fi
-        // scan spikes never trigger spurious bitrate cliff-drops, while
-        // throughput-aware checks prevent healthy low-RTT cwnds (e.g. 64-138
-        // KiB @ 6-13 ms = 80+ Mbps) from falsely tripping loss backoff or
-        // deadlocking scale recovery.
-        let high_loss = delta_sent >= 30 && delta_lost.saturating_mul(100) >= delta_sent * 4;
-        let low_cwnd_loss = delta_cong >= 1
+        // Gate congestion backoff on active sending load so idle Wi-Fi power-save
+        // RTT inflation never crushes bitrate, while requiring sustained streaks
+        // (500-750 ms) so routine Wi-Fi contention spikes pass untouched.
+        let high_loss = active_load && delta_lost.saturating_mul(100) >= delta_sent * 4;
+        let low_cwnd_loss = active_load
+            && delta_cong >= 1
             && queue_delay_ms >= clean_qdelay
-            && cwnd_bps < u64::from(ACTIVE_MAX_MEAN_BITRATE);
+            && cwnd_bps < active_target_bps;
         if high_loss || low_cwnd_loss {
             self.loss_or_cwnd_streak = self.loss_or_cwnd_streak.saturating_add(1);
         } else {
             self.loss_or_cwnd_streak = 0;
         }
+
+        // Cooperate with RealtimeMediaController's delay-gradient cwnd drain on
+        // zero-loss airtime-capped links: when transport pacing capacity stays
+        // below our encoder target alongside measurable queue delay, trim video
+        // bitrate to match the pipe rather than saturating in-flight frames.
+        let cwnd_capped = active_load
+            && queue_delay_ms >= Self::CWND_CAP_MIN_QDELAY_MS
+            && cwnd_bps < active_target_bps.saturating_mul(80) / 100;
+        if cwnd_capped {
+            self.cwnd_cap_streak = self.cwnd_cap_streak.saturating_add(1);
+        } else {
+            self.cwnd_cap_streak = 0;
+        }
+
         let congested = self.loss_or_cwnd_streak >= 2
             || self.high_rtt_streak >= 2
-            || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT;
+            || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT
+            || self.cwnd_cap_streak >= Self::CWND_CAP_STREAK_LIMIT;
         let holdoff_elapsed = self.recovery_holdoff_until.is_none_or(|until| now >= until);
-        let can_recover_bandwidth = delta_sent < 10 || cwnd_bps >= active_target_bps;
+        let can_recover_bandwidth = !active_load || cwnd_bps >= active_target_bps;
+
         let next = if congested {
-            self.high_rtt_streak = 0;
-            self.high_delay_streak = 0;
-            self.loss_or_cwnd_streak = 0;
+            self.clear_streaks();
             let stepped =
                 ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
             // Never let a transient cwnd sample cliff-drop scale from
@@ -430,6 +593,7 @@ impl AdaptiveRateController {
         } else {
             self.scale_pct
         };
+
         if next != self.scale_pct {
             self.scale_pct = next;
             self.last_change = now;
@@ -437,5 +601,154 @@ impl AdaptiveRateController {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_wifi_power_save_never_triggers_backoff() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        rate.seed_min_rtt(5, t0);
+        assert_eq!(rate.sample(t0, 6, 192 * 1024, 100, 0, 0), None);
+
+        // Reproduce Surface ARM64 idle Wi-Fi power-save from run-1798316478412:
+        // ~0.03-0.4 Mbps (2-15 packets per 250 ms) while Wi-Fi TIM sleep keeps
+        // RTT at 24-40 ms (qd = 19-35 ms) with occasional 32 KiB cwnd dips.
+        let mut sent = 100u64;
+        for step in 1..=120u64 {
+            let now = t0 + Duration::from_millis(step * 250);
+            sent += 4; // ~16 pkt/s (~0.16 Mbps idle)
+            let rtt = if step % 5 == 0 { 42 } else { 26 };
+            let cwnd = if step % 3 == 0 { 48 * 1024 } else { 192 * 1024 };
+            assert_eq!(
+                rate.sample(now, rtt, cwnd, sent, 0, 0),
+                None,
+                "idle Wi-Fi power-save must never back off at step {step}"
+            );
+        }
+        assert_eq!(rate.scale_pct, 100);
+    }
+
+    #[test]
+    fn routine_wifi_jitter_bursts_do_not_reduce_bitrate() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        rate.seed_min_rtt(5, t0);
+        assert_eq!(rate.sample(t0, 8, 192 * 1024, 100, 0, 0), None);
+
+        // Active 60 FPS scroll (~500 pkt/s = 125 packets per 250 ms) over a
+        // healthy 5 ms Wi-Fi link with periodic 25-55 ms contention spikes
+        // lasting 250-500 ms and healthy 192 KiB cwnd.
+        let mut sent = 100u64;
+        for step in 1..=60u64 {
+            let now = t0 + Duration::from_millis(step * 250);
+            sent += 125;
+            let rtt = match step % 8 {
+                2 => 38,
+                3 => 55,
+                6 => 32,
+                _ => 11,
+            };
+            assert_eq!(
+                rate.sample(now, rtt, 192 * 1024, sent, 0, 0),
+                None,
+                "routine Wi-Fi jitter burst must not reduce bitrate at step {step}"
+            );
+        }
+        assert_eq!(rate.scale_pct, 100);
+    }
+
+    #[test]
+    fn sustained_airtime_cap_zero_loss_backs_off_to_match_pipe() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        rate.seed_min_rtt(6, t0);
+        assert_eq!(rate.sample(t0, 6, 192 * 1024, 100, 0, 0), None);
+
+        // Zero-loss 15 Mbps airtime-capped Wi-Fi: RealtimeMediaController
+        // drained cwnd to 48 KiB, holding RTT at 28 ms (qd = 22 ms, ~13.7 Mbps
+        // capacity) while active video pushes 350 pkt/s.
+        let mut sent = 100u64;
+        let mut backoffs = 0u32;
+        for step in 1..=20u64 {
+            let now = t0 + Duration::from_millis(step * 250);
+            sent += 90;
+            if let Some(next) = rate.sample(now, 28, 48 * 1024, sent, 0, 0)
+                && next < 100
+            {
+                backoffs += 1;
+            }
+        }
+        assert!(backoffs >= 1, "sustained airtime cap must scale down encoder bitrate");
+        assert!(
+            (35..=65).contains(&rate.scale_pct),
+            "15 Mbps airtime cap should stabilize near ~14 Mbps (35-65%), got {}%",
+            rate.scale_pct
+        );
+    }
+
+    #[test]
+    fn idle_gap_resets_stale_delay_streaks() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        assert_eq!(rate.sample(t0, 8, 192 * 1024, 100, 0, 0), None);
+        // Two high-delay samples (below DELAY_STREAK_LIMIT=3), then a 2 s idle gap.
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(250), 65, 192 * 1024, 220, 0, 0),
+            None
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(500), 65, 192 * 1024, 340, 0, 0),
+            None
+        );
+        // After a 2 s idle gap, a single high-delay sample must start a fresh streak.
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(2_500), 65, 192 * 1024, 700, 0, 0),
+            None
+        );
+        assert_eq!(rate.scale_pct, 100);
+    }
+
+    #[test]
+    fn video_frame_timeout_scales_cleanly_across_lan_wifi_and_wan() {
+        assert_eq!(video_frame_timeout(5, false), Duration::from_millis(1_200));
+        assert_eq!(video_frame_timeout(5, true), Duration::from_millis(1_800));
+        assert_eq!(video_frame_timeout(50, false), Duration::from_millis(1_200));
+        assert_eq!(video_frame_timeout(50, true), Duration::from_millis(1_800));
+        assert_eq!(video_frame_timeout(120, false), Duration::from_millis(1_920));
+        assert_eq!(video_frame_timeout(120, true), Duration::from_millis(2_400));
+        assert_eq!(video_frame_timeout(300, false), Duration::from_millis(2_500));
+        assert_eq!(video_frame_timeout(300, true), Duration::from_millis(3_000));
+    }
+
+    #[test]
+    fn pending_video_queue_grants_bounded_progress_grace_and_supersedes_true_stalls() {
+        let t0 = Instant::now();
+        let mut queue = PendingVideoQueue::default();
+        for i in 0..5u64 {
+            let enq = t0 + Duration::from_millis(i * 17);
+            queue.push(100 + i, enq, enq + video_frame_timeout(12, i == 0));
+        }
+        assert_eq!(queue.len(), 5);
+        assert!(!queue.should_supersede_for_keyframe(t0 + Duration::from_millis(250)));
+        assert!(queue.should_supersede_for_keyframe(t0 + STALLED_EPOCH_SUPERSEDE_AGE));
+
+        let ack_time = t0 + Duration::from_millis(1_100);
+        assert_eq!(queue.on_ack(100, ack_time), AckMatch::Delivered);
+        let next_dl = queue.next_deadline().expect("frame 101 pending");
+        assert!(next_dl >= ack_time + ACK_PROGRESS_GRACE);
+        assert!(next_dl <= t0 + Duration::from_millis(17) + MAX_PIPELINED_FRAME_AGE);
+        assert_eq!(
+            queue.on_ack(999, ack_time + Duration::from_millis(10)),
+            AckMatch::Mismatch { expected: 101 }
+        );
+        // Mismatch must leave the head frame queued so stream reset credits all N frames.
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.drain_count(), 4);
+        assert!(queue.is_empty());
     }
 }

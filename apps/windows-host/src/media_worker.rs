@@ -535,20 +535,32 @@ impl Worker {
             self.output
                 .event(Event::Feedback(configured.spec.revision, packet))?;
         }
-        if let Some(completion) = completion
-            && let Some((revision, mut frame)) = stream.complete(completion)?
-        {
-            configured.remap(&mut frame)?;
+        let completed = match completion {
+            Some(completion) => match stream.complete(completion)? {
+                Some((revision, mut frame)) => {
+                    configured.remap(&mut frame)?;
+                    Some((revision, frame))
+                }
+                None => None,
+            },
+            None => None,
+        };
+        // Submit the next frame to the encoder thread BEFORE writing the
+        // completed frame to the stdout IPC pipe so NVENC overlaps with IPC
+        // transport. Always emit the completed frame even if `poll` observes a
+        // subsequent scene invalidation so the encoder/decoder DPB stays intact.
+        let poll_result = configured
+            .stream
+            .as_mut()
+            .expect("stream above")
+            .poll(encoder);
+        if let Some((revision, frame)) = completed {
             self.output.event(Event::Frame {
                 revision,
                 frame: Box::new(frame),
             })?;
         }
-        configured
-            .stream
-            .as_mut()
-            .expect("stream above")
-            .poll(encoder)
+        poll_result
     }
 
     fn shutdown(&mut self) -> Result<()> {

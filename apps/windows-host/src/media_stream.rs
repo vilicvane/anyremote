@@ -34,10 +34,16 @@ const MAX_NO_FRAME_RESTARTS: u8 = 3;
 /// arrived before DWM's extended-frame geometry settled.
 const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(250);
 const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
-/// Full capture cadence for the focused/active window; parked visible windows
-/// step down to 12 FPS, and completely occluded client windows stay at 2 FPS
-/// so taskbar / Alt+Tab live thumbnails remain fresh at minimal cost.
-const ACTIVE_MAX_FPS: u16 = 60;
+/// Capture producer limit for the focused/active window. WGC's
+/// `MinUpdateInterval` is a strict lower bound (`10_000_000 / max_fps` 100ns);
+/// setting `60` yields `166,667` (`16.6667 ms`), which is strictly greater than
+/// 2 VBlanks at 120 Hz (`166,666.67`) and 1 VBlank at 60 Hz and quantizes live
+/// capture down to 30-40 FPS under normal DWM jitter. `74` (`13.51 ms`) locks
+/// 60 Hz, 120 Hz (2 VBlanks), and 240 Hz (4 VBlanks) cleanly to 60.0 FPS with
+/// over 3 ms of DWM phase headroom. Parked visible windows step down to 12 FPS,
+/// and completely occluded client windows stay at 2 FPS so taskbar / Alt+Tab
+/// live thumbnails remain fresh at minimal cost.
+const ACTIVE_MAX_FPS: u16 = 74;
 const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
 /// Wait after the last active motion frame before emitting one low-QP static
@@ -239,7 +245,7 @@ impl Surface {
         let same = if allow_translation {
             same_layout_state(&raw.snapshot, snapshot)
         } else {
-            same_input(&raw.snapshot, snapshot)
+            same_visual_state(&raw.snapshot, snapshot)
         };
         let changed = !same || raw.origin != origin;
         raw.snapshot = snapshot.clone();
@@ -771,7 +777,7 @@ fn current<'a>(
         let matches = if allow_translation {
             same_layout_state(snapshot, live)
         } else {
-            same_input(snapshot, live)
+            same_visual_state(snapshot, live)
         };
         if !matches {
             return false;
@@ -787,9 +793,12 @@ fn same_layout_state(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
         && a.minimized == b.minimized
 }
 
-fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
+/// Visual/geometric/visibility/focus identity for a captured window surface.
+/// Deliberately excludes child-local `input_revision` so non-geometric WinEvents
+/// (such as tab title or accessible-state updates during Chrome scrolling) never
+/// discard a freshly encoded frame or force a spurious IDR pipeline stall.
+fn same_visual_state(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
     a.layout_matches(b)
-        && a.input_revision == b.input_revision
         && a.position_revision == b.position_revision
         && a.visible == b.visible
         && a.enabled == b.enabled
@@ -819,6 +828,19 @@ pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_wgc_interval_clears_60hz_120hz_and_240hz_vblank_cadence() {
+        let fps = target_fps(VideoTier::Active);
+        let interval_100ns = 10_000_000_u32.div_ceil(u32::from(fps));
+        // Strictly above 1 VBlank at 120 Hz (83,333) and 3 VBlanks at 240 Hz (125,000),
+        // and comfortably below 2 VBlanks at 120 Hz / 1 VBlank at 60 Hz (166,667)
+        // with >= 3 ms of DWM phase-jitter headroom.
+        assert!(interval_100ns > 125_000);
+        assert!(interval_100ns <= 136_000);
+        assert_eq!(target_fps(VideoTier::Background), BACKGROUND_MAX_FPS);
+        assert_eq!(target_fps(VideoTier::Occluded), OCCLUDED_MAX_FPS);
+    }
+
     #[test]
     fn static_candidate_survives_transient_observation() {
         let mut binding = Binding {

@@ -12,10 +12,13 @@
 //! `RealtimeMediaController` uses:
 //! - RTT-windowed (`>= max(min_rtt, 12 ms)`) delivery-rate sampling immune to
 //!   micro-burst ACK clumping,
-//! - Delay-gradient standing-queue control (`qd = conservative_rtt - min_rtt`)
-//!   that keeps Quinn's pacer active with tight `<= 512 KiB` windows on LAN/Wi-Fi,
+//! - Load-gated delay-gradient standing-queue control (`qd = srtt - min_rtt`)
+//!   that ignores idle/app-limited Wi-Fi power-save RTT inflation and decaying
+//!   jitter spikes while draining genuine bottleneck queues firmly and keeping
+//!   Quinn's pacer active with tight `<= 384 KiB` windows on LAN/Wi-Fi,
 //! - Wireless-aware loss response: ignores isolated non-congestive loss when
-//!   `qd <= 12 ms`, while draining router queues firmly when `qd > 12 ms`.
+//!   `qd <= 36 ms` (or when flight is too small to overflow router queues),
+//!   while draining router queues firmly on congestive loss.
 
 use quinn_proto::{
     RttEstimator,
@@ -28,18 +31,36 @@ use std::{
 };
 
 const INITIAL_WINDOW_BYTES: u64 = 192 * 1024;
-const HEALTHY_FLOOR_BYTES: u64 = 96 * 1024;
-const WIRELESS_LOSS_FLOOR_BYTES: u64 = 64 * 1024;
-const DRAIN_FLOOR_BYTES: u64 = 32 * 1024;
+const HEALTHY_FLOOR_BYTES: u64 = 192 * 1024;
+const WIRELESS_LOSS_FLOOR_BYTES: u64 = 112 * 1024;
+const DRAIN_FLOOR_BYTES: u64 = 44 * 1024;
 const MIN_WINDOW_BYTES: u64 = 24 * 1024;
 const MAX_WINDOW_LOW_RTT_BYTES: u64 = 384 * 1024;
 const MAX_WINDOW_WAN_BYTES: u64 = 768 * 1024;
 const WAN_MIN_RTT_THRESHOLD: Duration = Duration::from_millis(30);
 const IDLE_CWND_VALIDATION_GAP: Duration = Duration::from_millis(200);
 const MIN_BW_SAMPLE_SPAN: Duration = Duration::from_millis(12);
-const MIN_RTT_EXPIRY: Duration = Duration::from_secs(20);
+const MIN_RTT_EXPIRY: Duration = Duration::from_secs(60);
+const MIN_RTT_REFRESH_QUIET_AFTER_CONGESTION: Duration = Duration::from_secs(5);
+const POST_DRAIN_CAUTIOUS_GROWTH_WINDOW: Duration = Duration::from_millis(800);
 const MAX_PLAUSIBLE_BW_BYTES_PER_SEC: u64 = 250_000_000; // 2 Gbps ceiling
 const BW_HISTORY_LEN: usize = 8;
+
+/// Queueing delay (`srtt - min_rtt`) thresholds in milliseconds.
+///
+/// Real Wi-Fi / Tailscale paths routinely show 5-18 ms of TXOP, beacon, and
+/// WireGuard jitter even when uncongested, and periodic 25-55 ms contention
+/// bursts briefly lift smoothed RTT to ~25-36 ms before decaying. Only queueing
+/// delay sustained above `HEALTHY_QD_MS` while our sender actually has
+/// meaningful bytes in flight (and `srtt` is not already falling) triggers a
+/// congestion-window drain.
+const HEALTHY_QD_MS: u64 = 18;
+const ELEVATED_QD_MS: u64 = 38;
+const MILD_DRAIN_STREAK: u8 = 3;
+const ELEVATED_DRAIN_STREAK: u8 = 2;
+const MILD_SRTT_FALL_MARGIN: Duration = Duration::from_millis(2);
+const ELEVATED_SRTT_FALL_MARGIN: Duration = Duration::from_millis(8);
+const NON_CONGESTIVE_LOSS_MAX_QD_MS: u64 = 36;
 
 /// Factory creating [`RealtimeMediaController`] instances for QUIC connections.
 #[derive(Clone, Debug, Default)]
@@ -76,17 +97,25 @@ struct RealtimeMediaController {
     /// Circular buffer of recent RTT-windowed delivery rates (bytes/sec).
     bw_history: [u64; BW_HISTORY_LEN],
     bw_cursor: usize,
-    /// Drift-protected min_rtt estimate.
+    /// Drift-protected min_rtt estimate and last observed Quinn lifetime path_min.
     min_rtt: Option<Duration>,
     min_rtt_at: Instant,
+    last_path_min: Option<Duration>,
     /// Most recent smoothed & queuing delay observations.
     last_srtt: Duration,
     last_qd_ms: u64,
-    elevated_qd_streak: u8,
+    queue_streak: u8,
+    prev_eval_srtt: Option<Duration>,
+    /// Per-RTT load telemetry distinguishing self-induced queues from idle
+    /// Wi-Fi power-save RTT inflation.
+    eval_peak_in_flight: u64,
+    eval_saw_cwnd_limited: bool,
+    last_load_active: bool,
     /// Bytes ACKed during the current `on_ack`..`on_end_acks` batch.
     batch_acked: u64,
-    /// Rate-limiting timestamps for delay drain & loss backoff (at most once/RTT).
+    /// Rate-limiting timestamps for idle validation, queue evaluation, drain & loss.
     last_ack_at: Option<Instant>,
+    last_qd_eval_at: Option<Instant>,
     last_drain_at: Option<Instant>,
     last_loss_at: Option<Instant>,
 }
@@ -104,11 +133,17 @@ impl RealtimeMediaController {
             bw_cursor: 0,
             min_rtt: None,
             min_rtt_at: now,
+            last_path_min: None,
             last_srtt: Duration::from_millis(20),
             last_qd_ms: 0,
-            elevated_qd_streak: 0,
+            queue_streak: 0,
+            prev_eval_srtt: None,
+            eval_peak_in_flight: 0,
+            eval_saw_cwnd_limited: false,
+            last_load_active: false,
             batch_acked: 0,
             last_ack_at: None,
+            last_qd_eval_at: None,
             last_drain_at: None,
             last_loss_at: None,
         }
@@ -118,10 +153,10 @@ impl RealtimeMediaController {
         (self.mtu * 16).max(MIN_WINDOW_BYTES)
     }
 
-    /// RTT-proportional drain floor: 32 KiB on <=10 ms LAN/Wi-Fi (bounding
-    /// 15 Mbps standing queues to ~17 ms), scaling smoothly at ~2.8 KB/ms
-    /// (~22 Mbps BDP) up to 128 KiB on 45+ ms WAN so long-RTT links never
-    /// starve to 40 KiB under burst loss.
+    /// RTT-proportional drain floor: 44 KiB on <=15 ms LAN/Wi-Fi (bounding
+    /// 15 Mbps standing queues to ~17 ms while preserving burst survival across
+    /// routine Wi-Fi jitter), scaling smoothly at ~2.8 KB/ms (~22 Mbps BDP)
+    /// up to 128 KiB on 45+ ms WAN so long-RTT links never starve under loss.
     fn drain_floor(&self) -> u64 {
         let min_rtt_ms = self.min_rtt.unwrap_or(self.last_srtt).as_millis() as u64;
         min_rtt_ms
@@ -134,6 +169,10 @@ impl RealtimeMediaController {
         min_rtt_ms
             .saturating_mul(3_600)
             .clamp(WIRELESS_LOSS_FLOOR_BYTES, 160 * 1024)
+    }
+
+    fn active_flight_threshold(&self) -> u64 {
+        self.drain_floor().max(self.mtu * 24).max(self.cwnd / 3)
     }
 
     fn max_cwnd(&self) -> u64 {
@@ -192,13 +231,49 @@ impl RealtimeMediaController {
         self.sample_all_app_limited &= app_limited;
         self.last_srtt = srtt;
 
+        // Quinn's `RttEstimator::min()` starts at the synthetic `initial_rtt`
+        // (e.g. 30 ms) until the first real RTT sample replaces it (`min` jumps
+        // upward once if true path RTT > initial_rtt, then only decreases).
+        // Adopt that one-time replacement immediately so WAN links (>30 ms RTT)
+        // never suffer a permanent fake queueing-delay offset, while ignoring
+        // stale lifetime `path_min` values after a clean route-shift refresh.
+        let path_min_replaced_initial = self.last_path_min.is_some_and(|prev| path_min > prev);
+        let path_min_improved = self.last_path_min.is_none_or(|prev| path_min < prev);
+        if path_min_replaced_initial || path_min_improved {
+            self.last_path_min = Some(path_min);
+        }
+
+        let quiet_for_refresh = app_limited
+            && self.queue_streak == 0
+            && srtt <= Duration::from_millis(120)
+            && self.last_drain_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= MIN_RTT_REFRESH_QUIET_AFTER_CONGESTION
+            })
+            && self.last_loss_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= MIN_RTT_REFRESH_QUIET_AFTER_CONGESTION
+            });
+
         let min_rtt = match self.min_rtt {
-            Some(prev) if path_min < prev => {
+            Some(_) if path_min_replaced_initial => {
+                let real_init = path_min.min(srtt);
+                self.min_rtt = Some(real_init);
+                self.min_rtt_at = now;
+                real_init
+            }
+            Some(prev) if path_min_improved && path_min < prev => {
                 self.min_rtt = Some(path_min);
                 self.min_rtt_at = now;
                 path_min
             }
-            Some(_) if now.saturating_duration_since(self.min_rtt_at) >= MIN_RTT_EXPIRY => {
+            Some(prev) if srtt < prev => {
+                self.min_rtt = Some(srtt);
+                self.min_rtt_at = now;
+                srtt
+            }
+            Some(_)
+                if now.saturating_duration_since(self.min_rtt_at) >= MIN_RTT_EXPIRY
+                    && quiet_for_refresh =>
+            {
                 let refreshed = srtt.min(conservative);
                 self.min_rtt = Some(refreshed);
                 self.min_rtt_at = now;
@@ -212,6 +287,7 @@ impl RealtimeMediaController {
                 init
             }
         };
+
         // Use smoothed RTT (not noisy single-packet conservative RTT) so
         // isolated Wi-Fi contention/scan spikes never trigger false queue drains.
         self.last_qd_ms = srtt.saturating_sub(min_rtt).as_millis() as u64;
@@ -250,7 +326,7 @@ impl Controller for RealtimeMediaController {
     fn on_end_acks(
         &mut self,
         now: Instant,
-        _in_flight: u64,
+        in_flight: u64,
         app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
@@ -258,12 +334,15 @@ impl Controller for RealtimeMediaController {
         if acked == 0 {
             return;
         }
+
         let min_cwnd = self.min_cwnd();
         let max_cwnd = self.max_cwnd();
         let bdp = self.estimated_bdp();
+
         // RFC 7661 style idle validation: after a quiet gap (>200 ms), trim any
-        // stale oversized window back toward BDP so the first post-idle scroll
-        // burst does not dump an unpaced wall of packets into Wi-Fi/Tailscale.
+        // stale oversized window back toward BDP while preserving
+        // HEALTHY_FLOOR_BYTES so the first post-idle IDR or scroll burst stays
+        // crisp and smoothly paced instead of collapsing to 96 KiB.
         if self
             .last_ack_at
             .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_CWND_VALIDATION_GAP)
@@ -276,26 +355,51 @@ impl Controller for RealtimeMediaController {
                 self.initial_window.min(max_cwnd)
             };
             self.cwnd = self.cwnd.min(idle_cap);
+            self.queue_streak = 0;
+            self.prev_eval_srtt = None;
+            self.eval_peak_in_flight = 0;
+            self.eval_saw_cwnd_limited = false;
         }
         self.last_ack_at = Some(now);
-        let drain_cooldown = self.last_srtt.max(Duration::from_millis(20));
-        let can_drain = self
-            .last_drain_at
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= drain_cooldown);
 
-        if self.last_qd_ms <= 14 {
-            self.elevated_qd_streak = 0;
-            // Healthy low-queue link: keep a BDP-proportional window (floor
-            // 96 KiB for low-RTT IDR bursts, capped at 384 KiB on LAN/Wi-Fi)
-            // so Quinn's pacer stays smooth instead of dumping 76+ KiB bursts.
+        let peak_in_flight = in_flight.saturating_add(acked);
+        self.eval_peak_in_flight = self.eval_peak_in_flight.max(peak_in_flight);
+        self.eval_saw_cwnd_limited |= !app_limited;
+
+        let eval_interval = self.last_srtt.max(Duration::from_millis(25));
+        let can_eval_queue = self
+            .last_qd_eval_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= eval_interval);
+
+        if self.last_qd_ms <= HEALTHY_QD_MS {
+            self.queue_streak = 0;
+            self.prev_eval_srtt = Some(self.last_srtt);
+            if can_eval_queue {
+                self.last_load_active = self.eval_saw_cwnd_limited
+                    || self.eval_peak_in_flight >= self.active_flight_threshold();
+                self.eval_peak_in_flight = 0;
+                self.eval_saw_cwnd_limited = false;
+                self.last_qd_eval_at = Some(now);
+            }
+
+            // Healthy low-queue link: keep at least HEALTHY_FLOOR_BYTES (192 KiB
+            // for crisp 2880x1824 IDRs and 60 FPS scroll bursts, capped at 384 KiB
+            // on LAN/Wi-Fi). After a real bottleneck drain, probe upward linearly
+            // (+1 MTU/RTT) so airtime-capped links never sawtooth back into bloat.
             let bdp_target = if bdp > 0 {
                 bdp.saturating_mul(18) / 10 + self.mtu * 16
             } else {
                 self.initial_window
             };
             let target = bdp_target.max(HEALTHY_FLOOR_BYTES).min(max_cwnd);
+
             if self.cwnd < target {
-                let step = if app_limited {
+                let recently_drained = self.last_drain_at.is_some_and(|prev| {
+                    now.saturating_duration_since(prev) < POST_DRAIN_CAUTIOUS_GROWTH_WINDOW
+                });
+                let step = if recently_drained {
+                    (acked.saturating_mul(self.mtu) / self.cwnd.max(self.mtu)).max(1)
+                } else if app_limited {
                     (acked / 2).max(self.mtu)
                 } else {
                     acked
@@ -304,46 +408,76 @@ impl Controller for RealtimeMediaController {
             } else if self.cwnd > max_cwnd {
                 self.cwnd = max_cwnd;
             }
-        } else if self.last_qd_ms <= 26 {
-            self.elevated_qd_streak = 0;
-            // Mild queue forming: trim smoothly toward 1.35x BDP (allowing
-            // low-RTT airtime-capped Wi-Fi links to drain down to 32 KiB
-            // while keeping 45 ms WAN links well-fed).
-            let floor = self.drain_floor();
-            let target = if bdp > 0 {
-                (bdp.saturating_mul(135) / 100 + self.mtu * 12)
-                    .max(floor)
-                    .min(max_cwnd)
+        } else if can_eval_queue {
+            let queue_driven_by_us = self.eval_saw_cwnd_limited
+                || self.eval_peak_in_flight >= self.active_flight_threshold();
+            self.last_load_active = queue_driven_by_us;
+            self.eval_peak_in_flight = 0;
+            self.eval_saw_cwnd_limited = false;
+            self.last_qd_eval_at = Some(now);
+
+            if !queue_driven_by_us {
+                // Idle or light app-limited traffic (e.g. Wi-Fi 802.11 power-save):
+                // our flight is too small to create a standing bottleneck queue,
+                // so shrinking cwnd would only starve the next scroll burst or IDR.
+                self.queue_streak = 0;
+                self.prev_eval_srtt = Some(self.last_srtt);
             } else {
-                HEALTHY_FLOOR_BYTES.max(floor).min(max_cwnd)
-            };
-            if self.cwnd > target && can_drain {
-                self.cwnd = (self.cwnd.saturating_mul(92) / 100).max(target);
-                self.last_drain_at = Some(now);
-            }
-        } else if can_drain {
-            // Require 2 consecutive elevated-queue RTTs before draining so a
-            // single 90-110 ms Wi-Fi scan pause never starves a congested link,
-            // then drain firmly toward true BDP (down to 32 KiB on 5 ms Wi-Fi,
-            // while naturally staying ~120 KiB on 45 ms WAN).
-            self.elevated_qd_streak = self.elevated_qd_streak.saturating_add(1);
-            self.last_drain_at = Some(now);
-            if self.elevated_qd_streak >= 2 {
-                let floor = self.drain_floor();
-                let target = if bdp > 0 {
-                    (bdp.saturating_mul(110) / 100 + self.mtu * 10)
-                        .max(floor)
-                        .min(max_cwnd)
+                let elevated = self.last_qd_ms > ELEVATED_QD_MS;
+                let fall_margin = if elevated {
+                    ELEVATED_SRTT_FALL_MARGIN
                 } else {
-                    floor.min(max_cwnd)
+                    MILD_SRTT_FALL_MARGIN
                 };
-                if self.cwnd > target {
-                    self.cwnd = (self.cwnd.saturating_mul(85) / 100)
-                        .max(target)
-                        .clamp(min_cwnd, max_cwnd);
+                let srtt_falling = self
+                    .prev_eval_srtt
+                    .is_some_and(|prev| self.last_srtt.saturating_add(fall_margin) < prev);
+                self.prev_eval_srtt = Some(self.last_srtt);
+
+                if srtt_falling {
+                    // Queue or Wi-Fi contention spike is already draining on its
+                    // own; hold cwnd during the EWMA decay tail instead of
+                    // over-draining below healthy burst capacity.
+                    self.queue_streak = self.queue_streak.saturating_sub(1);
+                } else {
+                    self.queue_streak = self.queue_streak.saturating_add(1);
+                    let required_streak = if elevated {
+                        ELEVATED_DRAIN_STREAK
+                    } else {
+                        MILD_DRAIN_STREAK
+                    };
+                    if self.queue_streak >= required_streak {
+                        let floor = self.drain_floor();
+                        let (target, mul) = if elevated {
+                            let t = if bdp > 0 {
+                                (bdp.saturating_mul(115) / 100 + self.mtu * 10)
+                                    .max(floor)
+                                    .min(max_cwnd)
+                            } else {
+                                floor.min(max_cwnd)
+                            };
+                            (t, 85u64)
+                        } else {
+                            let t = if bdp > 0 {
+                                (bdp.saturating_mul(135) / 100 + self.mtu * 12)
+                                    .max(floor)
+                                    .min(max_cwnd)
+                            } else {
+                                HEALTHY_FLOOR_BYTES.max(floor).min(max_cwnd)
+                            };
+                            (t, 94u64)
+                        };
+                        if self.cwnd > target {
+                            self.cwnd = (self.cwnd.saturating_mul(mul) / 100)
+                                .max(target)
+                                .clamp(min_cwnd, max_cwnd);
+                            self.last_drain_at = Some(now);
+                        }
+                    }
                 }
             }
         }
+
         self.cwnd = self.cwnd.clamp(min_cwnd, max_cwnd);
     }
 
@@ -370,25 +504,26 @@ impl Controller for RealtimeMediaController {
         let min_cwnd = self.min_cwnd();
         let max_cwnd = self.max_cwnd();
         let bdp = self.estimated_bdp();
-        if self.last_qd_ms <= 25 {
-            // Non-congestive wireless/Tailscale burst loss: avoid CUBIC
-            // collapse while keeping the floor BDP-proportional across both
-            // 5 ms Wi-Fi and 50 ms WAN.
-            let floor = (bdp.saturating_mul(115) / 100 + self.mtu * 12)
+        if self.last_qd_ms <= NON_CONGESTIVE_LOSS_MAX_QD_MS || !self.last_load_active {
+            // Non-congestive wireless/Tailscale burst loss (empty queue or idle
+            // power-save drop): avoid CUBIC collapse while keeping the floor
+            // generous enough for 60 FPS video across both Wi-Fi and WAN.
+            let floor = (bdp.saturating_mul(120) / 100 + self.mtu * 14)
                 .max(self.wireless_loss_floor())
                 .min(max_cwnd);
             self.cwnd = (self.cwnd.saturating_mul(95) / 100)
                 .max(floor)
                 .min(max_cwnd);
         } else {
-            // Queue-induced congestion loss: drain smoothly toward true BDP
-            // without wiping the sliding bandwidth filter.
-            let bdp_floor = (bdp.saturating_mul(110) / 100 + self.mtu * 10)
+            // Queue-induced congestion loss under active load: drain smoothly
+            // toward true BDP without wiping the sliding bandwidth filter.
+            let bdp_floor = (bdp.saturating_mul(115) / 100 + self.mtu * 10)
                 .max(self.drain_floor())
                 .min(max_cwnd);
             self.cwnd = (self.cwnd.saturating_mul(85) / 100)
                 .max(bdp_floor)
                 .clamp(min_cwnd, max_cwnd);
+            self.last_drain_at = Some(now);
         }
     }
 
@@ -477,7 +612,7 @@ mod tests {
             cc.window()
         );
 
-        // Standing queue delay (qd=40 ms) on a 30 Mbps pipe must drain cwnd below 200 KiB.
+        // Standing queue delay (qd=27 ms) on a 30 Mbps pipe must drain cwnd below 200 KiB.
         let mut now = t0 + Duration::from_millis(250);
         for _ in 0..15 {
             now += Duration::from_millis(20);
@@ -523,6 +658,188 @@ mod tests {
             cc.window() <= 48 * 1024,
             "5 ms / 15 Mbps airtime-capped Wi-Fi must drain cwnd <= 48 KiB to clear queue (got {} KiB)",
             cc.window() / 1024
+        );
+    }
+
+    #[test]
+    fn idle_wifi_power_save_rtt_never_drains_cwnd() {
+        let t0 = Instant::now();
+        let mut cc = RealtimeMediaController::new(t0, 1230, INITIAL_WINDOW_BYTES);
+        // Establish 5 ms active Wi-Fi min_rtt baseline.
+        cc.on_ack_sample(
+            t0 + Duration::from_millis(15),
+            24_600,
+            true,
+            Duration::from_millis(6),
+            Duration::from_millis(6),
+            Duration::from_millis(5),
+        );
+        cc.on_end_acks(t0 + Duration::from_millis(15), 12_300, true, Some(20));
+
+        // Simulate 5 seconds of 0.04 Mbps idle traffic (1 packet every 100 ms)
+        // while Surface ARM64 Wi-Fi power-save inflates srtt to 25-35 ms (qd = 20-30 ms).
+        let mut now = t0 + Duration::from_millis(100);
+        for i in 0..50u64 {
+            now += Duration::from_millis(100);
+            let srtt = Duration::from_millis(if i % 4 == 0 { 35 } else { 26 });
+            cc.on_ack_sample(now, 500, true, srtt, srtt, Duration::from_millis(5));
+            cc.on_end_acks(now, 0, true, Some(21 + i));
+        }
+        assert!(
+            cc.window() >= HEALTHY_FLOOR_BYTES,
+            "idle Wi-Fi power-save must never collapse cwnd below {} KiB (got {} KiB)",
+            HEALTHY_FLOOR_BYTES / 1024,
+            cc.window() / 1024
+        );
+    }
+
+    #[test]
+    fn routine_wifi_jitter_bursts_preserve_healthy_cwnd() {
+        let t0 = Instant::now();
+        let mut cc = RealtimeMediaController::new(t0, 1230, INITIAL_WINDOW_BYTES);
+        // Establish 5 ms clean baseline during active 60 FPS video.
+        let mut now = t0;
+        for _ in 0..10 {
+            now += Duration::from_millis(16);
+            cc.on_ack_sample(
+                now,
+                40_000,
+                true,
+                Duration::from_millis(9),
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+            );
+            cc.on_end_acks(now, 40_000, true, None);
+        }
+
+        // Inject 5 periodic 25-50 ms Wi-Fi contention bursts whose srtt rises
+        // briefly and then decays back down as the burst clears.
+        for _ in 0..5 {
+            let spike_srtts = [18u64, 30, 42, 34, 26, 20, 14, 10, 9, 9, 9, 9];
+            for srtt_ms in spike_srtts {
+                now += Duration::from_millis(25);
+                cc.on_ack_sample(
+                    now,
+                    48_000,
+                    true,
+                    Duration::from_millis(srtt_ms),
+                    Duration::from_millis(srtt_ms + 4),
+                    Duration::from_millis(5),
+                );
+                cc.on_end_acks(now, 50_000, true, None);
+            }
+        }
+        assert!(
+            cc.window() >= HEALTHY_FLOOR_BYTES,
+            "routine Wi-Fi jitter spikes must not collapse cwnd (got {} KiB)",
+            cc.window() / 1024
+        );
+    }
+
+    #[test]
+    fn sustained_60fps_burst_maintains_high_pacing_capacity() {
+        let t0 = Instant::now();
+        let mut cc = RealtimeMediaController::new(t0, 1230, INITIAL_WINDOW_BYTES);
+        // Active 60 FPS 2880x1824 scroll (~25 Mbps = 52 KB per 16.7 ms) across
+        // an idle pause (>200 ms) followed by sustained scrolling at 5-12 ms RTT.
+        let mut now = t0 + Duration::from_millis(500);
+        for _ in 0..120 {
+            now += Duration::from_millis(17);
+            cc.on_ack_sample(
+                now,
+                52_000,
+                true,
+                Duration::from_millis(11),
+                Duration::from_millis(13),
+                Duration::from_millis(5),
+            );
+            cc.on_end_acks(now, 60_000, true, None);
+        }
+        assert!(
+            cc.window() >= 192 * 1024,
+            "healthy 60 FPS scroll must stay >= 192 KiB (not pinned at 96 KiB; got {} KiB)",
+            cc.window() / 1024
+        );
+        assert!(cc.window() <= MAX_WINDOW_LOW_RTT_BYTES);
+    }
+
+    #[test]
+    fn min_rtt_does_not_drift_upward_during_drain_and_adopts_clean_route_shift() {
+        let t0 = Instant::now();
+        let mut cc = RealtimeMediaController::new(t0, 1230, INITIAL_WINDOW_BYTES);
+        cc.on_ack_sample(
+            t0 + Duration::from_millis(20),
+            40_000,
+            false,
+            Duration::from_millis(6),
+            Duration::from_millis(6),
+            Duration::from_millis(5),
+        );
+        cc.on_end_acks(t0 + Duration::from_millis(20), 80_000, false, None);
+
+        // Sustained congestion past MIN_RTT_EXPIRY must NOT drift min_rtt upward.
+        let mut now = t0 + Duration::from_secs(65);
+        for _ in 0..6 {
+            now += Duration::from_millis(50);
+            cc.on_ack_sample(
+                now,
+                40_000,
+                false,
+                Duration::from_millis(65),
+                Duration::from_millis(70),
+                Duration::from_millis(5),
+            );
+            cc.on_end_acks(now, 80_000, false, None);
+        }
+        assert_eq!(cc.min_rtt, Some(Duration::from_millis(5)));
+
+        // After congestion clears and stays quiet past MIN_RTT_REFRESH_QUIET_AFTER_CONGESTION,
+        // a permanent route shift (e.g. direct -> DERP at 42 ms) is adopted cleanly
+        // even though Quinn's lifetime path_min remains 5 ms.
+        let clean = now + Duration::from_secs(10);
+        cc.queue_streak = 0;
+        cc.on_ack_sample(
+            clean,
+            10_000,
+            true,
+            Duration::from_millis(42),
+            Duration::from_millis(42),
+            Duration::from_millis(5),
+        );
+        assert_eq!(cc.min_rtt, Some(Duration::from_millis(42)));
+    }
+
+    #[test]
+    fn wan_replaces_synthetic_initial_rtt_on_first_real_sample() {
+        let t0 = Instant::now();
+        let mut cc = RealtimeMediaController::new(t0, 1230, INITIAL_WINDOW_BYTES);
+        // First ACK in quinn-proto fires on_ack BEFORE rtt.update(), so
+        // rtt.min() still holds synthetic initial_rtt (30 ms).
+        cc.on_ack_sample(
+            t0 + Duration::from_millis(44),
+            1230,
+            true,
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        );
+        assert_eq!(cc.min_rtt, Some(Duration::from_millis(30)));
+
+        // Next ACK reflects Quinn's first real 44 ms WAN RTT measurement.
+        cc.on_ack_sample(
+            t0 + Duration::from_millis(88),
+            12_300,
+            false,
+            Duration::from_millis(44),
+            Duration::from_millis(44),
+            Duration::from_millis(44),
+        );
+        assert_eq!(cc.min_rtt, Some(Duration::from_millis(44)));
+        assert_eq!(cc.last_qd_ms, 0);
+        assert!(
+            cc.drain_floor() >= 120 * 1024,
+            "44 ms WAN drain floor must scale to ~120 KiB, not 30 ms initial_rtt (got {} KiB)",
+            cc.drain_floor() / 1024
         );
     }
 }

@@ -368,6 +368,31 @@ impl PhotoMasonryScrollGenerator {
         }
         out
     }
+
+    /// Render a stationary frame with a small blinking caret in the top search
+    /// bar, modeling 10 FPS idle UI activity (~0.4–1.5 KB encoded P-frames)
+    /// prior to a sudden 60 FPS scroll burst.
+    pub fn render_idle_cursor(&self, scroll_y: u32, blink_on: bool) -> Vec<u8> {
+        let mut out = self.render(scroll_y);
+        let [w, _] = self.size;
+        let search_w = w.saturating_sub(self.sidebar_w + 240).min(1200);
+        let search_x = self.sidebar_w + (w.saturating_sub(self.sidebar_w + search_w)) / 2;
+        let caret_color = if blink_on {
+            [0xF2, 0xF2, 0xF2, 0xFF]
+        } else {
+            [0x26, 0x26, 0x26, 0xFF]
+        };
+        fill_rect(
+            &mut out,
+            self.size,
+            search_x + 420.min(search_w.saturating_sub(24)),
+            38,
+            3,
+            28,
+            caret_color,
+        );
+        out
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

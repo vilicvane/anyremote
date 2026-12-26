@@ -370,7 +370,14 @@ impl ActiveAttachment {
     pub fn move_pointer(&mut self, epoch: u64, mapping: u64, point: [i32; 2]) -> Result<()> {
         match &mut self.view {
             ViewResources::Window(view) => {
-                let (snapshot, point) = view.stream.pointer(mapping, point)?;
+                let idle = !anyremote_input::Button::ALL
+                    .into_iter()
+                    .any(|button| view.input.owns_button(button));
+                let (snapshot, point) = if idle {
+                    view.stream.wheel_pointer(mapping, point)?
+                } else {
+                    view.stream.pointer(mapping, point)?
+                };
                 view.input.move_pointer(epoch, &snapshot, point)?;
             }
             ViewResources::Desktop(view) => {

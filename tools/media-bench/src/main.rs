@@ -34,8 +34,9 @@ use anyremote_windows_audio_render::{AppDecoder, AppEncoder, AudioReorder, Softw
 use anyremote_windows_graphics::{ColorConverter, Device, DevicePolicy, Image, PixelFormat};
 #[cfg(windows)]
 use anyremote_windows_host::media_policy::{
-    AdaptiveRateController, FRAME_DURATION_100NS, FRAME_RATE, GOP_FRAMES, VideoTier,
-    bitrate_for_size_codec_scaled, in_flight_limit,
+    AckMatch, AdaptiveRateController, FRAME_DURATION_100NS, FRAME_RATE, GOP_FRAMES,
+    PendingVideoQueue, VideoTier, bitrate_for_size_codec_scaled, in_flight_limit,
+    video_frame_timeout,
 };
 #[cfg(windows)]
 use anyremote_windows_video::{
@@ -54,7 +55,7 @@ use netem::{NetEmSnapshot, NetworkProfile, UdpNetEm};
 use serde::Serialize;
 #[cfg(windows)]
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -99,6 +100,7 @@ enum AudioTransport {
 enum WorkloadKind {
     Motion,
     PhotoScroll,
+    IdleScrollBurst,
 }
 
 #[cfg(windows)]
@@ -107,6 +109,7 @@ impl WorkloadKind {
         match self {
             Self::Motion => "motion",
             Self::PhotoScroll => "photo-scroll",
+            Self::IdleScrollBurst => "idle-scroll-burst",
         }
     }
 }
@@ -216,11 +219,24 @@ fn parse_cli() -> Result<Cli> {
         other => anyhow::bail!("unknown --codec {other} (expected hevc|h264|both)"),
     };
 
-    let workloads = match workload_arg.to_ascii_lowercase().as_str() {
-        "motion" => vec![WorkloadKind::Motion],
-        "photo-scroll" | "photo" => vec![WorkloadKind::PhotoScroll],
-        "all" => vec![WorkloadKind::Motion, WorkloadKind::PhotoScroll],
-        other => anyhow::bail!("unknown --workload {other} (expected motion|photo-scroll|all)"),
+    let workloads = if workload_arg.eq_ignore_ascii_case("all") {
+        vec![
+            WorkloadKind::Motion,
+            WorkloadKind::PhotoScroll,
+            WorkloadKind::IdleScrollBurst,
+        ]
+    } else {
+        workload_arg
+            .split(',')
+            .map(|name| match name.trim().to_ascii_lowercase().as_str() {
+                "motion" => Ok(WorkloadKind::Motion),
+                "photo-scroll" | "photo" => Ok(WorkloadKind::PhotoScroll),
+                "idle-scroll-burst" | "idle-burst" => Ok(WorkloadKind::IdleScrollBurst),
+                other => anyhow::bail!(
+                    "unknown --workload {other} (expected motion|photo-scroll|idle-scroll-burst|all)"
+                ),
+            })
+            .collect::<Result<Vec<_>>>()?
     };
 
     Ok(Cli {
@@ -563,6 +579,29 @@ impl PrebakedVideo {
                     gpu_frames.push(img);
                 }
             }
+            WorkloadKind::IdleScrollBurst => {
+                let generator = PhotoMasonryScrollGenerator::new(size);
+                // Slots 0..2: static photo feed with blinking search caret (10 FPS idle).
+                for blink_on in [false, true] {
+                    let bgra = generator.render_idle_cursor(0, blink_on);
+                    let img = device.upload(PixelFormat::Bgra8, size, &bgra, size[0] * 4)?;
+                    let slot = gpu_frames.len();
+                    if !blink_on {
+                        cpu_refs.insert(slot, bgra);
+                    }
+                    gpu_frames.push(img);
+                }
+                // Slots 2..66: 64 sequential high-detail 60 FPS photo scroll frames.
+                for step in 0..64u32 {
+                    let bgra = generator.render(step * 64);
+                    let img = device.upload(PixelFormat::Bgra8, size, &bgra, size[0] * 4)?;
+                    let slot = gpu_frames.len();
+                    if step % 16 == 0 {
+                        cpu_refs.insert(slot, bgra);
+                    }
+                    gpu_frames.push(img);
+                }
+            }
         }
         Ok(Self {
             kind,
@@ -572,7 +611,7 @@ impl PrebakedVideo {
         })
     }
 
-    fn slot_for_frame(&self, frame_idx: u64) -> usize {
+    fn slot_for_frame(&self, frame_idx: u64, idle_ticks: u64) -> usize {
         match self.kind {
             WorkloadKind::Motion => {
                 let scene = ((frame_idx / 120) % 4) as usize;
@@ -580,8 +619,22 @@ impl PrebakedVideo {
                 scene * 15 + step
             }
             WorkloadKind::PhotoScroll => (frame_idx as usize) % self.gpu_frames.len(),
+            WorkloadKind::IdleScrollBurst => {
+                if frame_idx < idle_ticks {
+                    ((frame_idx / 6) % 2) as usize
+                } else {
+                    2 + ((frame_idx - idle_ticks) as usize % 64)
+                }
+            }
         }
     }
+}
+
+/// Compute production host ARV2 per-frame deadline using the shared
+/// `anyremote_windows_host::media_policy::video_frame_timeout` helper.
+#[cfg(windows)]
+fn arv2_frame_deadline(rtt_ms: u64, is_keyframe: bool, now: Instant) -> Instant {
+    now + video_frame_timeout(rtt_ms, is_keyframe)
 }
 
 /// Phase 2: Full Concurrent 60 FPS Video + 100 Hz Opus Audio over REAL QUIC + UdpNetEm.
@@ -610,9 +663,24 @@ async fn run_concurrent_av(
     )?;
 
     let total_video_frames = seconds * 60;
+    let idle_ticks = if video_pool.kind == WorkloadKind::IdleScrollBurst {
+        (total_video_frames * 2 / 5).max(120).min(total_video_frames.saturating_sub(60))
+    } else {
+        0
+    };
     let stop_flag = Arc::new(AtomicBool::new(false));
     let audio_tx_stop = Arc::new(AtomicBool::new(false));
-    let capture_times: Arc<Mutex<HashMap<u64, (Instant, usize)>>> =
+    // During `idle-scroll-burst`'s idle phase, keep audio quiet (matching real
+    // idle browsing in `run-1798316478412` where `a_tx` is constant) so 802.11
+    // power-save can engage; start concurrent 100 Hz audio once scrolling begins.
+    let audio_active = Arc::new(AtomicBool::new(idle_ticks == 0));
+    #[derive(Clone, Copy)]
+    struct CaptureInfo {
+        captured_at: Instant,
+        slot: usize,
+        is_active: bool,
+    }
+    let capture_times: Arc<Mutex<HashMap<u64, CaptureInfo>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     // ---- Client-side Audio Receiver + Production AudioReorder + AppDecoder + SoftwareSink ----
@@ -626,6 +694,7 @@ async fn run_concurrent_av(
     // Spawn 10 ms exact-clock headless WASAPI render loop.
     let render_state = Arc::clone(&audio_decoder_state);
     let render_stop = Arc::clone(&stop_flag);
+    let render_audio_active = Arc::clone(&audio_active);
     let audio_render_task = tokio::spawn(async move {
         let mut speaker_pcm: Vec<i16> = Vec::with_capacity(seconds as usize * 48_000 * 2);
         let mut buf_samples: Vec<u32> = Vec::with_capacity(seconds as usize * 100 + 64);
@@ -633,6 +702,9 @@ async fn run_concurrent_av(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
         while !render_stop.load(Ordering::Acquire) {
             ticker.tick().await;
+            if !render_audio_active.load(Ordering::Acquire) {
+                continue;
+            }
             let now = Instant::now();
             let mut guard = render_state.lock().unwrap();
             let tick = guard.2.render_tick(now, 480, &mut speaker_pcm);
@@ -662,6 +734,7 @@ async fn run_concurrent_av(
             let converter = ColorConverter::new(dec_device.clone())?;
             let cancel = Cancellation::new()?;
             let mut e2e_ms = Vec::new();
+            let mut dec_ms = Vec::new();
             let mut gap_ms = Vec::new();
             let mut psnrs = Vec::new();
             let mut last_present: Option<Instant> = None;
@@ -690,27 +763,37 @@ async fn run_concurrent_av(
                     deadline: Instant::now() + Duration::from_secs(2),
                     cancellation: &cancel,
                 };
+                let dec_start = Instant::now();
                 match decoder.decode_native(&packet, wait) {
                     Ok(decoded) => {
                         let presented_at = Instant::now();
-                        delivered += 1;
-                        if let Some(prev) = last_present {
-                            gap_ms.push(presented_at.duration_since(prev).as_secs_f64() * 1000.0);
-                        }
-                        last_present = Some(presented_at);
+                        let this_dec_ms =
+                            presented_at.saturating_duration_since(dec_start).as_secs_f64() * 1000.0;
                         let cap_info = dec_capture_times
                             .lock()
                             .unwrap()
                             .remove(&header.mapping_id);
-                        if let Some((captured_at, slot)) = cap_info {
+                        if let Some(info) = cap_info
+                            && info.is_active
+                        {
+                            delivered += 1;
+                            dec_ms.push(this_dec_ms);
+                            if let Some(prev) = last_present {
+                                gap_ms.push(
+                                    presented_at.duration_since(prev).as_secs_f64() * 1000.0,
+                                );
+                            }
+                            last_present = Some(presented_at);
                             e2e_ms.push(
                                 presented_at
-                                    .saturating_duration_since(captured_at)
+                                    .saturating_duration_since(info.captured_at)
                                     .as_secs_f64()
                                     * 1000.0,
                             );
-                            if (delivered == 1 || delivered.is_multiple_of(20) || header.keyframe)
-                                && let Some(ref_bgra) = dec_pool.cpu_refs.get(&slot)
+                            if (delivered == 1
+                                || delivered.is_multiple_of(20)
+                                || header.keyframe)
+                                && let Some(ref_bgra) = dec_pool.cpu_refs.get(&info.slot)
                             {
                                 let bgra = converter
                                     .to_bgra(decoded.image())?
@@ -731,6 +814,7 @@ async fn run_concurrent_av(
                 delivered,
                 codec_fallbacks,
                 e2e_ms,
+                dec_ms,
                 gap_ms,
                 psnrs,
             })
@@ -796,6 +880,7 @@ async fn run_concurrent_av(
     let audio_tx_packets = Arc::new(AtomicU64::new(0));
     let audio_tx_counter = Arc::clone(&audio_tx_packets);
     let audio_tx_stop_worker = Arc::clone(&audio_tx_stop);
+    let audio_tx_active = Arc::clone(&audio_active);
     let server_audio_task = tokio::spawn(async move {
         let mut encoder = AppEncoder::new(1, 1, AudioProfile::Opus10)?;
         let mut ticker = tokio::time::interval(Duration::from_millis(10));
@@ -807,6 +892,9 @@ async fn run_concurrent_av(
             ticker.tick().await;
             if audio_tx_stop_worker.load(Ordering::Relaxed) {
                 break;
+            }
+            if !audio_tx_active.load(Ordering::Acquire) {
+                continue;
             }
             while reliable_in_flight.try_join_next().is_some() {}
             let raw = audio_tone_packet(sample_pos, 480);
@@ -848,6 +936,8 @@ async fn run_concurrent_av(
     // Channel between real 60 FPS encoder worker thread and async QUIC sender.
     let (enc_cmd_tx, enc_cmd_rx) = std::sync::mpsc::sync_channel::<EncodeReq>(2);
     let (enc_out_tx, mut enc_out_rx) = mpsc::channel::<(VideoFrame, bool)>(8);
+    let enc_durations_ms: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+    let enc_durations_worker = Arc::clone(&enc_durations_ms);
     let enc_thread = std::thread::Builder::new()
         .name("bench-video-encoder".into())
         .spawn(move || -> Result<()> {
@@ -878,6 +968,7 @@ async fn run_concurrent_av(
                     cancellation: &cancel,
                 };
                 let image = &enc_pool.gpu_frames[req.slot];
+                let enc_start = Instant::now();
                 let pkt = encoder.encode(
                     image,
                     FrameTiming {
@@ -886,12 +977,22 @@ async fn run_concurrent_av(
                     },
                     wait,
                 )?;
+                if req.is_active {
+                    enc_durations_worker
+                        .lock()
+                        .unwrap()
+                        .push(enc_start.elapsed().as_secs_f64() * 1000.0);
+                }
                 ts += FRAME_DURATION_100NS;
                 mapping_id += 1;
-                enc_capture_times
-                    .lock()
-                    .unwrap()
-                    .insert(mapping_id, (req.captured_at, req.slot));
+                enc_capture_times.lock().unwrap().insert(
+                    mapping_id,
+                    CaptureInfo {
+                        captured_at: req.captured_at,
+                        slot: req.slot,
+                        is_active: req.is_active,
+                    },
+                );
                 let desc = pkt.description();
                 let seq = pkt.sequence();
                 let key = pkt.is_keyframe();
@@ -926,22 +1027,31 @@ async fn run_concurrent_av(
 
     let run_start = Instant::now();
     let run_end = run_start + Duration::from_secs(seconds);
+    let mut active_start = if idle_ticks == 0 {
+        Some(run_start)
+    } else {
+        None
+    };
     let mut rate = AdaptiveRateController::new(run_start);
     rate.seed_min_rtt(server_conn.stats().path.rtt.as_millis() as u64, run_start);
+    let mut ticks_emitted = 0u64;
     let mut frames_generated = 0u64;
     let mut dropped_frames = 0u64;
+    let mut video_failures = 0u64;
     let mut idr_count = 0u64;
     let mut wire_bytes = 0u64;
 
     let mut frame_ticker = tokio::time::interval(Duration::from_micros(16_667));
     frame_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Persistent ARV2 stream state or ARV1 JoinSet.
-    let mut arv2_stream: Option<(
-        anyremote_session::VideoStreamWriter,
-        anyremote_session::VideoStreamAckReader,
-    )> = None;
-    let mut arv2_pending: VecDeque<(u64, Instant)> = VecDeque::new();
+    // Persistent ARV2 stream state (mirrors `run_persistent_video_stream` in
+    // `apps/windows-host/src/network.rs`: async writer task + concurrent ACK reader).
+    let mut arv2_writer: Option<anyremote_session::VideoStreamWriter> = None;
+    let mut arv2_acks: Option<anyremote_session::VideoStreamAckReader> = None;
+    let mut arv2_write_task: Option<
+        tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
+    > = None;
+    let mut arv2_pending = PendingVideoQueue::default();
     let mut arv1_in_flight: JoinSet<Result<()>> = JoinSet::new();
     let mut in_flight_count: usize = 0;
     let mut encoder_busy = false;
@@ -953,21 +1063,34 @@ async fn run_concurrent_av(
         scale_sum: u64,
         scale_samples: u64,
         rate_backoffs: u64,
+        idle_scale_min: u8,
+        idle_rate_backoffs: u64,
+        cwnd_min_kb: u64,
+        cwnd_max_kb: u64,
     }
+    let init_cwnd_kb = server_conn.stats().path.cwnd / 1024;
     let mut tracker = RateTracker {
         scale_min: 100,
         scale_sum: 0,
         scale_samples: 0,
         rate_backoffs: 0,
+        idle_scale_min: 100,
+        idle_rate_backoffs: 0,
+        cwnd_min_kb: init_cwnd_kb,
+        cwnd_max_kb: init_cwnd_kb,
     };
     let sample_rate_fn = |rate: &mut AdaptiveRateController,
                           tracker: &mut RateTracker,
-                          conn: &anyremote_session::passkey::Connection| {
+                          conn: &anyremote_session::passkey::Connection,
+                          in_idle: bool| {
         let now = Instant::now();
         if !rate.is_sample_due(now) {
             return;
         }
         let s = conn.stats();
+        let cwnd_kb = s.path.cwnd / 1024;
+        tracker.cwnd_min_kb = tracker.cwnd_min_kb.min(cwnd_kb);
+        tracker.cwnd_max_kb = tracker.cwnd_max_kb.max(cwnd_kb);
         let prev = rate.scale_pct;
         let changed = rate.sample(
             now,
@@ -977,8 +1100,15 @@ async fn run_concurrent_av(
             s.path.lost_packets,
             s.path.congestion_events,
         );
-        if changed.is_some_and(|next| next < prev) {
+        let backed_off = changed.is_some_and(|next| next < prev);
+        if backed_off {
             tracker.rate_backoffs += 1;
+            if in_idle {
+                tracker.idle_rate_backoffs += 1;
+            }
+        }
+        if in_idle {
+            tracker.idle_scale_min = tracker.idle_scale_min.min(rate.scale_pct);
         }
         tracker.scale_min = tracker.scale_min.min(rate.scale_pct);
         tracker.scale_sum += u64::from(rate.scale_pct);
@@ -993,53 +1123,112 @@ async fn run_concurrent_av(
         {
             break;
         }
+        let in_idle = ticks_emitted < idle_ticks;
         let max_in_flight = if keyframe_in_flight {
             0
         } else {
             in_flight_limit(VideoTier::Active, rate.scale_pct) as usize
         };
-        let next_deadline = match (arv2_pending.front().map(|(_, dl)| *dl), drain_deadline) {
+        let next_deadline = match (arv2_pending.next_deadline(), drain_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let has_arv2_write = arv2_write_task.is_some();
 
         tokio::select! {
             biased;
             ack_res = async {
-                match arv2_stream.as_mut() {
-                    Some((_, acks)) => acks.recv_ack().await,
+                match arv2_acks.as_mut() {
+                    Some(acks) => acks.recv_ack().await,
                     None => std::future::pending().await,
                 }
             }, if transport == TransportMode::Arv2 => {
                 match ack_res {
                     Ok(Some(mid)) => {
-                        if arv2_pending.pop_front().is_some_and(|(e, _)| e == mid) {
-                            in_flight_count = in_flight_count.saturating_sub(1);
-                            if in_flight_count == 0 {
-                                keyframe_in_flight = false;
+                        match arv2_pending.on_ack(mid, Instant::now()) {
+                            AckMatch::Delivered => {
+                                in_flight_count = in_flight_count.saturating_sub(1);
+                                if in_flight_count == 0 {
+                                    keyframe_in_flight = false;
+                                }
+                                sample_rate_fn(&mut rate, &mut tracker, &server_conn, in_idle);
                             }
-                            sample_rate_fn(&mut rate, &mut tracker, &server_conn);
-                        } else {
-                            arv2_stream.take();
-                            let failed = arv2_pending.len() + 1;
-                            arv2_pending.clear();
-                            in_flight_count = in_flight_count.saturating_sub(failed);
-                            keyframe_in_flight = false;
-                            force_idr = true;
-                            if rate.on_delivery_failure(Instant::now()).is_some() {
-                                tracker.rate_backoffs += 1;
+                            AckMatch::Mismatch { .. } => {
+                                if let Some(task) = arv2_write_task.take() {
+                                    task.abort();
+                                }
+                                arv2_writer.take();
+                                arv2_acks.take();
+                                let failed = arv2_pending.drain_count();
+                                video_failures += failed as u64;
+                                in_flight_count = in_flight_count.saturating_sub(failed);
+                                keyframe_in_flight = false;
+                                force_idr = true;
+                                if rate.on_delivery_failure(Instant::now()).is_some() {
+                                    tracker.rate_backoffs += 1;
+                                    if in_idle {
+                                        tracker.idle_rate_backoffs += 1;
+                                        tracker.idle_scale_min = tracker.idle_scale_min.min(rate.scale_pct);
+                                    }
+                                }
+                            }
+                            AckMatch::Empty => {
+                                if let Some(task) = arv2_write_task.take() {
+                                    task.abort();
+                                }
+                                arv2_writer.take();
+                                arv2_acks.take();
                             }
                         }
                     }
                     _ => {
-                        arv2_stream.take();
-                        let failed = arv2_pending.len();
-                        arv2_pending.clear();
+                        if let Some(task) = arv2_write_task.take() {
+                            task.abort();
+                        }
+                        arv2_writer.take();
+                        arv2_acks.take();
+                        let failed = arv2_pending.drain_count();
+                        video_failures += failed as u64;
+                        in_flight_count = in_flight_count.saturating_sub(failed);
+                        keyframe_in_flight = false;
+                        force_idr = true;
+                        if failed > 0 && rate.on_delivery_failure(Instant::now()).is_some() {
+                            tracker.rate_backoffs += 1;
+                            if in_idle {
+                                tracker.idle_rate_backoffs += 1;
+                                tracker.idle_scale_min = tracker.idle_scale_min.min(rate.scale_pct);
+                            }
+                        }
+                    }
+                }
+            }
+            write_done = async {
+                match arv2_write_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            }, if transport == TransportMode::Arv2 && has_arv2_write => {
+                arv2_write_task = None;
+                match write_done {
+                    Ok(Ok(writer)) => {
+                        if arv2_acks.is_some() {
+                            arv2_writer = Some(writer);
+                        }
+                    }
+                    _ => {
+                        arv2_writer.take();
+                        arv2_acks.take();
+                        let failed = arv2_pending.drain_count();
+                        video_failures += failed as u64;
                         in_flight_count = in_flight_count.saturating_sub(failed);
                         keyframe_in_flight = false;
                         force_idr = true;
                         if rate.on_delivery_failure(Instant::now()).is_some() {
                             tracker.rate_backoffs += 1;
+                            if in_idle {
+                                tracker.idle_rate_backoffs += 1;
+                                tracker.idle_scale_min = tracker.idle_scale_min.min(rate.scale_pct);
+                            }
                         }
                     }
                 }
@@ -1050,12 +1239,17 @@ async fn run_concurrent_av(
                     keyframe_in_flight = false;
                 }
                 if done.ok().and_then(Result::ok).is_none() {
+                    video_failures += 1;
                     force_idr = true;
                     if rate.on_delivery_failure(Instant::now()).is_some() {
                         tracker.rate_backoffs += 1;
+                        if in_idle {
+                            tracker.idle_rate_backoffs += 1;
+                            tracker.idle_scale_min = tracker.idle_scale_min.min(rate.scale_pct);
+                        }
                     }
                 } else {
-                    sample_rate_fn(&mut rate, &mut tracker, &server_conn);
+                    sample_rate_fn(&mut rate, &mut tracker, &server_conn, in_idle);
                 }
             }
             _ = async {
@@ -1068,58 +1262,73 @@ async fn run_concurrent_av(
                     break;
                 }
                 if transport == TransportMode::Arv2
-                    && arv2_pending.front().is_some_and(|(_, dl)| Instant::now() >= *dl)
+                    && arv2_pending.next_deadline().is_some_and(|dl| Instant::now() >= dl)
                 {
-                    arv2_stream.take();
-                    let failed = arv2_pending.len();
-                    arv2_pending.clear();
+                    if let Some(task) = arv2_write_task.take() {
+                        task.abort();
+                    }
+                    arv2_writer.take();
+                    arv2_acks.take();
+                    let failed = arv2_pending.drain_count();
+                    video_failures += failed as u64;
                     in_flight_count = in_flight_count.saturating_sub(failed);
                     keyframe_in_flight = false;
                     force_idr = true;
                     if rate.on_delivery_failure(Instant::now()).is_some() {
                         tracker.rate_backoffs += 1;
+                        if in_idle {
+                            tracker.idle_rate_backoffs += 1;
+                            tracker.idle_scale_min = tracker.idle_scale_min.min(rate.scale_pct);
+                        }
                     }
                 }
             }
-            Some((vf, is_key)) = enc_out_rx.recv() => {
+            Some((vf, is_key)) = enc_out_rx.recv(), if transport != TransportMode::Arv2 || !has_arv2_write => {
                 encoder_busy = false;
                 wire_bytes += vf.h264.len() as u64;
                 if is_key {
                     idr_count += 1;
                     keyframe_in_flight = true;
                 }
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let now = Instant::now();
+                let rtt_ms = server_conn.stats().path.rtt.as_millis() as u64;
+                let deadline = arv2_frame_deadline(rtt_ms, is_key, now);
                 match transport {
                     TransportMode::Arv2 => {
-                        if arv2_stream.is_none() {
+                        if is_key && arv2_pending.should_supersede_for_keyframe(now) {
+                            if let Some(task) = arv2_write_task.take() {
+                                task.abort();
+                            }
+                            arv2_writer.take();
+                            arv2_acks.take();
+                            let superseded = arv2_pending.drain_count();
+                            video_failures += superseded as u64;
+                            in_flight_count = in_flight_count.saturating_sub(superseded);
+                        }
+                        if arv2_acks.is_none() {
                             if let Ok(opened) = anyremote_session::VideoStreamSender::open(
                                 &server_conn,
                                 true,
                                 deadline,
                             ).await {
-                                arv2_stream = Some(opened.split());
+                                let (w, a) = opened.split();
+                                arv2_writer = Some(w);
+                                arv2_acks = Some(a);
                             } else {
+                                video_failures += 1;
                                 force_idr = true;
                                 keyframe_in_flight = false;
                                 continue;
                             }
                         }
                         let mapping_id = vf.header.mapping_id;
-                        let (writer, _) = arv2_stream.as_mut().unwrap();
-                        if writer.write_frame(vf, deadline).await.is_ok() {
-                            arv2_pending.push_back((mapping_id, deadline));
-                            in_flight_count += 1;
-                        } else {
-                            arv2_stream.take();
-                            let failed = arv2_pending.len();
-                            arv2_pending.clear();
-                            in_flight_count = in_flight_count.saturating_sub(failed);
-                            keyframe_in_flight = false;
-                            force_idr = true;
-                            if rate.on_delivery_failure(Instant::now()).is_some() {
-                                tracker.rate_backoffs += 1;
-                            }
-                        }
+                        arv2_pending.push(mapping_id, now, deadline);
+                        in_flight_count += 1;
+                        let mut writer = arv2_writer.take().expect("writer idle");
+                        arv2_write_task = Some(tokio::spawn(async move {
+                            writer.write_frame(vf, deadline).await?;
+                            Ok(writer)
+                        }));
                     }
                     TransportMode::Arv1 => {
                         match media_sender.start_video_owned(vf, true, deadline).await {
@@ -1128,10 +1337,16 @@ async fn run_concurrent_av(
                                 arv1_in_flight.spawn(transfer);
                             }
                             Err(_) => {
+                                video_failures += 1;
                                 keyframe_in_flight = false;
                                 force_idr = true;
                                 if rate.on_delivery_failure(Instant::now()).is_some() {
                                     tracker.rate_backoffs += 1;
+                                    if in_idle {
+                                        tracker.idle_rate_backoffs += 1;
+                                        tracker.idle_scale_min =
+                                            tracker.idle_scale_min.min(rate.scale_pct);
+                                    }
                                 }
                             }
                         }
@@ -1139,27 +1354,42 @@ async fn run_concurrent_av(
                 }
             }
             _ = frame_ticker.tick(), if !generated_done => {
-                sample_rate_fn(&mut rate, &mut tracker, &server_conn);
-                let frame_idx = frames_generated;
-                frames_generated += 1;
-                if frames_generated >= total_video_frames || Instant::now() >= run_end {
+                sample_rate_fn(&mut rate, &mut tracker, &server_conn, in_idle);
+                let tick_idx = ticks_emitted;
+                ticks_emitted += 1;
+                if ticks_emitted >= total_video_frames || Instant::now() >= run_end {
                     generated_done = true;
                     drain_deadline = Some(Instant::now() + Duration::from_millis(800));
                 }
+                let tick_is_idle = tick_idx < idle_ticks;
+                // During idle phase, emit at 10 FPS (every 6th 60 Hz tick), matching
+                // real idle Chrome/Terminal telemetry in `run-1798316478412`.
+                if tick_is_idle && !tick_idx.is_multiple_of(6) {
+                    continue;
+                }
+                let is_active = !tick_is_idle;
+                if is_active {
+                    if active_start.is_none() {
+                        active_start = Some(Instant::now());
+                        audio_active.store(true, Ordering::Release);
+                    }
+                    frames_generated += 1;
+                }
                 if !encoder_busy && in_flight_count < max_in_flight {
-                    let slot = video_pool.slot_for_frame(frame_idx);
+                    let slot = video_pool.slot_for_frame(tick_idx, idle_ticks);
                     if enc_cmd_tx.try_send(EncodeReq {
                         slot,
                         scale_pct: rate.scale_pct,
                         force_idr,
                         captured_at: Instant::now(),
+                        is_active,
                     }).is_ok() {
                         encoder_busy = true;
                         force_idr = false;
-                    } else {
+                    } else if is_active {
                         dropped_frames += 1;
                     }
-                } else {
+                } else if is_active {
                     // Mirrors production WGC frame skip when encoder/wire is busy.
                     dropped_frames += 1;
                 }
@@ -1167,12 +1397,23 @@ async fn run_concurrent_av(
         }
     }
 
+    let finish_now = Instant::now();
     let elapsed = run_start.elapsed().as_secs_f64().max(0.001);
+    let active_elapsed = active_start
+        .map_or(elapsed, |start| {
+            finish_now.saturating_duration_since(start).as_secs_f64()
+        })
+        .max(0.001);
     drop(enc_cmd_tx);
     drop(enc_out_rx);
     let _ = enc_thread.join();
-    if let Some((w, a)) = arv2_stream.take() {
+    if let Some(task) = arv2_write_task.take() {
+        task.abort();
+    }
+    if let Some(w) = arv2_writer.take() {
         w.finish();
+    }
+    if let Some(a) = arv2_acks.take() {
         a.finish();
     }
     // Stop the audio sender first, allow the last in-flight datagram to cross
@@ -1212,8 +1453,17 @@ async fn run_concurrent_av(
     // Compute video statistics.
     let mut e2e_sorted = client_video.e2e_ms;
     e2e_sorted.sort_by(|a, b| a.total_cmp(b));
+    let mut dec_sorted = client_video.dec_ms;
+    dec_sorted.sort_by(|a, b| a.total_cmp(b));
+    let mut enc_sorted = std::mem::take(&mut *enc_durations_ms.lock().unwrap());
+    enc_sorted.sort_by(|a, b| a.total_cmp(b));
     let mut gap_sorted = client_video.gap_ms;
     gap_sorted.sort_by(|a, b| a.total_cmp(b));
+    let avg_frame_kb = if client_video.delivered > 0 {
+        (wire_bytes as f64 / client_video.delivered as f64) / 1024.0
+    } else {
+        0.0
+    };
     let hitches_gt_33ms = gap_sorted.iter().filter(|&&g| g > 33.5).count() as u64;
     let hitches_gt_50ms = gap_sorted.iter().filter(|&&g| g > 50.0).count() as u64;
     let stalls_gt_100ms = gap_sorted.iter().filter(|&&g| g > 100.0).count() as u64;
@@ -1238,15 +1488,23 @@ async fn run_concurrent_av(
         transport: transport.label().to_owned(),
         frames_generated,
         frames_delivered: client_video.delivered,
-        delivered_fps: client_video.delivered as f64 / elapsed,
+        delivered_fps: client_video.delivered as f64 / active_elapsed,
         dropped_frames,
+        video_failures,
         idr_count,
         codec_fallbacks: client_video.codec_fallbacks,
         e2e_p50_ms: percentile_f64(&e2e_sorted, 0.50),
         e2e_p95_ms: percentile_f64(&e2e_sorted, 0.95),
         e2e_p99_ms: percentile_f64(&e2e_sorted, 0.99),
         e2e_max_ms: e2e_sorted.last().copied().unwrap_or(0.0),
+        enc_p50_ms: percentile_f64(&enc_sorted, 0.50),
+        enc_p95_ms: percentile_f64(&enc_sorted, 0.95),
+        dec_p50_ms: percentile_f64(&dec_sorted, 0.50),
+        dec_p95_ms: percentile_f64(&dec_sorted, 0.95),
+        avg_frame_kb,
+        gap_p50_ms: percentile_f64(&gap_sorted, 0.50),
         gap_p95_ms: percentile_f64(&gap_sorted, 0.95),
+        gap_p99_ms: percentile_f64(&gap_sorted, 0.99),
         gap_max_ms: gap_sorted.last().copied().unwrap_or(0.0),
         hitches_gt_33ms,
         hitches_gt_50ms,
@@ -1261,8 +1519,12 @@ async fn run_concurrent_av(
             100.0
         },
         rate_backoffs: tracker.rate_backoffs,
+        idle_rate_scale_min_pct: tracker.idle_scale_min,
+        idle_rate_backoffs: tracker.idle_rate_backoffs,
         quic_rtt_ms: quic_stats.path.rtt.as_millis() as u64,
         quic_cwnd_kb: quic_stats.path.cwnd / 1024,
+        quic_cwnd_min_kb: tracker.cwnd_min_kb,
+        quic_cwnd_max_kb: tracker.cwnd_max_kb,
         quic_lost_pct,
         quic_stream_data_blocked: quic_stats.frame_tx.stream_data_blocked,
         quic_reset_streams: quic_stats.frame_tx.reset_stream,
@@ -1335,6 +1597,7 @@ struct EncodeReq {
     scale_pct: u8,
     force_idr: bool,
     captured_at: Instant,
+    is_active: bool,
 }
 
 #[cfg(windows)]
@@ -1342,6 +1605,7 @@ struct ClientVideoMetrics {
     delivered: u64,
     codec_fallbacks: u64,
     e2e_ms: Vec<f64>,
+    dec_ms: Vec<f64>,
     gap_ms: Vec<f64>,
     psnrs: Vec<f64>,
 }
@@ -1397,7 +1661,8 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                 run.video.quic_stream_data_blocked
             ));
         }
-        let is_photo = run.workload == "photo-scroll";
+        let is_photo = run.workload == "photo-scroll" || run.workload == "idle-scroll-burst";
+        let is_idle_burst = run.workload == "idle-scroll-burst";
         match run.profile.as_str() {
             "lan-clean" => {
                 if run.video.delivered_fps < 55.0 {
@@ -1480,6 +1745,83 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                 if run.audio.max_pitch_error_cents > 4.0 {
                     failures.push(format!(
                         "[{tag}] Wi-Fi audio pitch error {:.2} cents > 4.0 cents",
+                        run.audio.max_pitch_error_cents
+                    ));
+                }
+            }
+            "tailscale-wifi-jitter" => {
+                let min_fps = if is_photo { 52.0 } else { 55.0 };
+                let max_e2e_p95 = if is_photo { 85.0 } else { 70.0 };
+                let min_psnr = if is_photo { 32.0 } else { 40.0 };
+                if run.video.delivered_fps < min_fps {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter FPS {:.1} < {min_fps:.1}",
+                        run.video.delivered_fps
+                    ));
+                }
+                if run.video.video_failures > 0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter video_failures={} > 0",
+                        run.video.video_failures
+                    ));
+                }
+                if run.video.quic_reset_streams > 0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter QUIC reset_streams={} > 0",
+                        run.video.quic_reset_streams
+                    ));
+                }
+                if is_idle_burst && run.video.idle_rate_backoffs > 0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter idle power-save triggered spurious backoffs={} (idle_scale_min={}%)",
+                        run.video.idle_rate_backoffs, run.video.idle_rate_scale_min_pct
+                    ));
+                }
+                if is_idle_burst && run.video.idle_rate_scale_min_pct < 90 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter idle scale collapsed to {}% < 90%",
+                        run.video.idle_rate_scale_min_pct
+                    ));
+                }
+                if run.video.rate_backoffs > 2 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter spurious rate_backoffs={} > 2 (scale_min={}%)",
+                        run.video.rate_backoffs, run.video.rate_scale_min_pct
+                    ));
+                }
+                if run.video.e2e_p95_ms > max_e2e_p95 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter E2E p95 {:.1}ms > {max_e2e_p95:.1}ms",
+                        run.video.e2e_p95_ms
+                    ));
+                }
+                if run.video.gap_p99_ms > 75.0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter gap p99 {:.1}ms > 75.0ms",
+                        run.video.gap_p99_ms
+                    ));
+                }
+                if run.video.psnr_mean_db < min_psnr {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter mean PSNR {:.1} dB < {min_psnr:.1} dB",
+                        run.video.psnr_mean_db
+                    ));
+                }
+                if run.audio.underruns > 0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter audio underruns={} silence_fill={:.1}ms",
+                        run.audio.underruns, run.audio.silence_fill_ms
+                    ));
+                }
+                if run.audio.waveform_glitches > 1 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter audio waveform glitches={} > 1",
+                        run.audio.waveform_glitches
+                    ));
+                }
+                if run.audio.max_pitch_error_cents > 4.0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi-jitter audio pitch error {:.2} cents > 4.0 cents",
                         run.audio.max_pitch_error_cents
                     ));
                 }
@@ -1614,19 +1956,23 @@ async fn main() -> Result<()> {
             workload_kind.label()
         );
         println!(
-            "{:<19} {:<5} {:<4} | {:>5} {:>6} {:>6} {:>4}/{:<3} {:>7} {:>6} {:>4}/{:<2} {:>5} | {:>5} {:>4} {:>5} {:>6} {:>4} {:>6} {:>9}",
+            "{:<22} {:<5} {:<4} | {:>5} {:>6} {:>6} {:>6} {:>4}/{:<3} {:>7} {:>6} {:>4}/{:<2} {:>4}/{:<3} {:>7} {:>5} | {:>5} {:>4} {:>5} {:>6} {:>4} {:>6} {:>9}",
             "Profile",
             "Codec",
             "Tr",
             "FPS",
             "E2E50",
             "E2E95",
+            "Gap99",
             "H50",
             "S100",
             "PSNR",
             "Mbps",
             "Sc%",
             "BO",
+            "VF",
+            "Rst",
+            "CwndMin",
             "Loss%",
             "ALos%",
             "PLC",
@@ -1657,19 +2003,23 @@ async fn main() -> Result<()> {
                 let v = &res.video;
                 let a = &res.audio;
                 println!(
-                    "{:<19} {:<5} {:<4} | {:>5.1} {:>5.1}m {:>5.1}m {:>4}/{:<3} {:>5.1}dB {:>5.1}M {:>3}%/{:<2} {:>4.2}% (q:{:>3}/l:{:<3}) | {:>4.2}% {:>4} {:>5} {:>5.1}m {:>4} {:>5.2}c {:>3}m/{:<3}m",
+                    "{:<22} {:<5} {:<4} | {:>5.1} {:>5.1}m {:>5.1}m {:>5.1}m {:>4}/{:<3} {:>5.1}dB {:>5.1}M {:>3}%/{:<2} {:>4}/{:<3} {:>5}K {:>4.2}% (q:{:>3}/l:{:<3}) | {:>4.2}% {:>4} {:>5} {:>5.1}m {:>4} {:>5.2}c {:>3}m/{:<3}m",
                     res.profile,
                     v.codec,
                     v.transport,
                     v.delivered_fps,
                     v.e2e_p50_ms,
                     v.e2e_p95_ms,
+                    v.gap_p99_ms,
                     v.hitches_gt_50ms,
                     v.stalls_gt_100ms,
                     v.psnr_mean_db,
                     v.wire_mbps,
                     v.rate_scale_min_pct,
                     v.rate_backoffs,
+                    v.video_failures,
+                    v.quic_reset_streams,
+                    v.quic_cwnd_min_kb,
                     v.quic_lost_pct,
                     res.netem.downlink_dropped_queue,
                     res.netem.downlink_dropped_loss,

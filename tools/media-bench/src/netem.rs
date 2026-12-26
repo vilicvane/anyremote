@@ -48,6 +48,10 @@ pub struct NetworkProfile {
     /// Probability of delaying a packet by `reorder_delay_ms` to induce out-of-order arrival.
     pub reorder_prob: f64,
     pub reorder_delay_ms: u64,
+    /// Inter-packet gap (ms) above which an 802.11 station enters power-save (0 = disabled).
+    pub idle_gap_threshold_ms: u64,
+    /// Wake-up hold delay (ms) per direction when a packet wakes an idle Wi-Fi station.
+    pub idle_wakeup_delay_ms: u64,
 }
 
 impl NetworkProfile {
@@ -55,6 +59,7 @@ impl NetworkProfile {
         match name {
             "lan-clean" => Some(Self::lan_clean()),
             "tailscale-wifi" => Some(Self::tailscale_wifi()),
+            "tailscale-wifi-jitter" => Some(Self::tailscale_wifi_jitter()),
             "tailscale-wifi-airtime-cap" => Some(Self::tailscale_wifi_airtime_cap()),
             "tailscale-congested" => Some(Self::tailscale_congested()),
             "wan-lossy" => Some(Self::wan_lossy()),
@@ -66,6 +71,7 @@ impl NetworkProfile {
         vec![
             Self::lan_clean(),
             Self::tailscale_wifi(),
+            Self::tailscale_wifi_jitter(),
             Self::tailscale_wifi_airtime_cap(),
             Self::tailscale_congested(),
             Self::wan_lossy(),
@@ -86,6 +92,8 @@ impl NetworkProfile {
             avg_burst_packets: 1.0,
             reorder_prob: 0.0,
             reorder_delay_ms: 0,
+            idle_gap_threshold_ms: 0,
+            idle_wakeup_delay_ms: 0,
         }
     }
 
@@ -106,6 +114,32 @@ impl NetworkProfile {
             avg_burst_packets: 2.5,
             reorder_prob: 0.003,
             reorder_delay_ms: 10,
+            idle_gap_threshold_ms: 0,
+            idle_wakeup_delay_ms: 0,
+        }
+    }
+
+    /// Calibrated directly against Surface ARM64 <-> RTX 5090 live logs
+    /// (`run-1798316478412`): 5 ms base RTT with 802.11 idle power-save wake
+    /// latency (~24 ms RTT during 10 FPS idle), routine 20–55 ms Wi-Fi
+    /// contention bursts, 0.12% correlated burst loss, and 30 Mbps effective
+    /// Wi-Fi airtime.
+    pub fn tailscale_wifi_jitter() -> Self {
+        Self {
+            name: "tailscale-wifi-jitter",
+            base_one_way_ms: 2,
+            jitter_ms: 2,
+            spike_interval_ms: 850,
+            spike_duration_ms: 52,
+            downlink_mbps: 30.0,
+            uplink_mbps: 25.0,
+            queue_limit_bytes: 256 * 1024,
+            loss_rate: 0.0012,
+            avg_burst_packets: 2.0,
+            reorder_prob: 0.002,
+            reorder_delay_ms: 8,
+            idle_gap_threshold_ms: 45,
+            idle_wakeup_delay_ms: 15,
         }
     }
 
@@ -127,6 +161,8 @@ impl NetworkProfile {
             avg_burst_packets: 1.5,
             reorder_prob: 0.002,
             reorder_delay_ms: 8,
+            idle_gap_threshold_ms: 0,
+            idle_wakeup_delay_ms: 0,
         }
     }
 
@@ -146,6 +182,8 @@ impl NetworkProfile {
             avg_burst_packets: 3.0,
             reorder_prob: 0.005,
             reorder_delay_ms: 14,
+            idle_gap_threshold_ms: 0,
+            idle_wakeup_delay_ms: 0,
         }
     }
 
@@ -164,6 +202,8 @@ impl NetworkProfile {
             avg_burst_packets: 3.0,
             reorder_prob: 0.01,
             reorder_delay_ms: 18,
+            idle_gap_threshold_ms: 0,
+            idle_wakeup_delay_ms: 0,
         }
     }
 }
@@ -268,6 +308,10 @@ struct LinkImpairment {
     in_bad_state: bool,
     reorder_prob: f64,
     reorder_delay: Duration,
+    idle_gap_threshold: Duration,
+    idle_wakeup_delay: Duration,
+    last_arrival: Instant,
+    awake_at: Instant,
     drain_at: Instant,
     last_fifo_deliver: Instant,
 }
@@ -309,12 +353,27 @@ impl LinkImpairment {
             in_bad_state: false,
             reorder_prob: profile.reorder_prob,
             reorder_delay: Duration::from_millis(profile.reorder_delay_ms),
+            idle_gap_threshold: Duration::from_millis(profile.idle_gap_threshold_ms),
+            idle_wakeup_delay: Duration::from_millis(profile.idle_wakeup_delay_ms),
+            last_arrival: now,
+            awake_at: now,
             drain_at: now,
             last_fifo_deliver: now,
         }
     }
 
     fn process(&mut self, now: Instant, bytes: usize) -> ProcessOutcome {
+        // 0. 802.11 power-save wake-up delay after an idle inter-packet gap.
+        let idle_hold = if !self.idle_wakeup_delay.is_zero() && !self.idle_gap_threshold.is_zero() {
+            if now.saturating_duration_since(self.last_arrival) >= self.idle_gap_threshold {
+                self.awake_at = now + self.idle_wakeup_delay;
+            }
+            self.last_arrival = now;
+            self.awake_at.saturating_duration_since(now)
+        } else {
+            Duration::ZERO
+        };
+
         // 1. Correlated Gilbert-Elliott burst loss.
         if self.p_good_to_bad > 0.0 {
             if self.in_bad_state {
@@ -365,7 +424,7 @@ impl LinkImpairment {
         //    per-packet jitter models variable queueing without spuriously
         //    reordering every packet past QUIC's kPacketThreshold=3. Only packets
         //    selected by `reorder_prob` arrive out of order.
-        let fifo_deliver = (tx_done + self.base_one_way + jitter + spike_hold)
+        let fifo_deliver = (tx_done + self.base_one_way + jitter + spike_hold + idle_hold)
             .max(self.last_fifo_deliver);
         self.last_fifo_deliver = fifo_deliver;
 

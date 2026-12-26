@@ -288,4 +288,36 @@ impl SurfacePoint {
             ..Default::default()
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_surface_sample(
+        header: &VideoHeader,
+        point: [i32; 2],
+        contact: u64,
+        buttons: usize,
+    ) -> Self {
+        Self {
+            route: Some((header.attachment, header.mapping_id)),
+            point: Some(point),
+            signed: Some(point),
+            press: contact,
+            contact,
+            down_at: None,
+            screen: Some(point),
+            landing: Some(MappedPointerPoint {
+                attachment: header.attachment,
+                mapping_id: header.mapping_id,
+                point,
+            }),
+            origin: Some(PressOrigin {
+                screen: point,
+                local: point,
+                image: point,
+                pixels: header.size,
+                extent: header.size,
+            }),
+            buttons,
+            modified: false,
+        }
+    }
 }

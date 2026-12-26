@@ -681,13 +681,17 @@ impl InputController {
     }
 
     /// Updates the authorized family during an application interaction. A disappearing
-    /// secondary window can leave a left drag intact when the original press, current
-    /// physical cursor and native route still belong to the retained primary window.
-    /// No other buttons or keys can be held. A system drag receiver must pass the
-    /// same provenance checks as held movement. This method sends no new movement
-    /// or drop. All later input is validated against the replacement scope.
+    /// secondary window preserves the current epoch when either:
+    /// - no keys, buttons, capture, or drags are held and foreground remains on the
+    ///   retained primary window (preventing hover cards/tooltips/dropdowns closing
+    ///   from tearing down synchronization or active text leases), or
+    /// - a left drag remains intact on the retained primary window (original press,
+    ///   current physical cursor, and native route still belong to the primary window,
+    ///   with no other buttons or keys held).
     ///
-    /// Other removals use the cleanup and error semantics of [`Self::set_targets`].
+    /// This method sends no new movement or drop. All later input is validated
+    /// against the replacement scope. Other removals use the cleanup and error
+    /// semantics of [`Self::set_targets`].
     pub fn set_targets_preserving_root_drag(
         &mut self,
         targets: &[TrackedWindow],
@@ -743,7 +747,7 @@ impl InputController {
             .iter()
             .any(|old| !targets.iter().any(|target| target.id() == old.id()));
         if removed
-            && !(preserve_root_drag && self.held_on_primary())
+            && !(preserve_root_drag && (self.idle_on_primary() || self.held_on_primary()))
             && let Err(cleanup) = self.release_all()
         {
             return Err(ControlError {
@@ -753,6 +757,43 @@ impl InputController {
         }
         *self.scope.borrow_mut() = targets.to_vec();
         Ok(())
+    }
+
+    fn idle_on_primary(&self) -> bool {
+        let keys = self.keyboard.state();
+        if !keys.synchronized
+            || !keys.pressed.is_empty()
+            || !self.buttons.is_empty()
+            || !self.pointer_targets.is_empty()
+            || self.captured_control.is_some()
+            || self.system_drag.borrow().is_some()
+            || self.retiring_drag.is_some()
+        {
+            return false;
+        }
+        let mut snapshot = None;
+        for attempt in 0..4 {
+            match self.target().snapshot() {
+                Ok(sample) => {
+                    snapshot = Some(sample);
+                    break;
+                }
+                Err(Error::StateChanged) if attempt < 3 => continue,
+                Err(_) => return false,
+            }
+        }
+        let Some(current) = snapshot else {
+            return false;
+        };
+        current.foreground
+            && current.visible
+            && current.enabled
+            && !current.minimized
+            && self
+                .keyboard
+                .backend()
+                .eligible_target(&current, &keys.pressed)
+                .is_ok()
     }
 
     fn held_on_primary(&self) -> bool {
@@ -1459,6 +1500,14 @@ impl InputController {
 
     /// Moves the shared system pointer, validating the exact observed geometry.
     /// Outside-client moves require an owned button and native target capture.
+    ///
+    /// When no mouse buttons are owned (`idle`), validation tolerates
+    /// non-geometric `input_revision` drift (title, tooltip, hover-card
+    /// WinEvents) while strictly enforcing foreground/overlay eligibility,
+    /// exact live geometry/layout/position, no foreign buttons, and
+    /// unobstructed `WindowFromPoint`, and pre-injection rejection preserves
+    /// keyboard ownership without tearing down the input epoch. Held-button
+    /// moves keep strict `input_revision` and drag-capture invariants.
     pub fn move_pointer(
         &mut self,
         epoch: u64,
@@ -1466,6 +1515,26 @@ impl InputController {
         point: ClientPoint,
     ) -> Result<(), ControlError> {
         self.check_epoch(epoch)?;
+        if self.buttons.is_empty() {
+            let motion = (|| {
+                let current = self.wheel_geometry(geometry)?;
+                self.absolute_mouse(&current, point)
+            })();
+            let motion = match motion {
+                Ok(motion) => motion,
+                Err(error) => {
+                    // Pre-injection validation failed with no buttons held and
+                    // zero native input submitted; preserve keyboard ownership
+                    // so normal hover/move traffic cannot revoke the epoch.
+                    return Err(ControlError {
+                        cause: ControlFailure::Native(error),
+                        cleanup: None,
+                    });
+                }
+            };
+            self.captured_control = None;
+            return inject_mouse(motion).map_err(|error| self.fail(error));
+        }
         let result = self
             .prepare_pointer_move(
                 epoch,
@@ -2107,31 +2176,22 @@ impl InputController {
     }
 
     fn pointer_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
-        self.ensure_pointer_target(geometry)?;
-        for button in Button::ALL {
-            if !self.buttons.contains(button)
-                // SAFETY: Fixed physical button VK; cleanup never enters this guard.
-                && unsafe { GetAsyncKeyState(i32::from(button.virtual_key())) } < 0
-            {
-                return Err(Error::ForeignInput(button.virtual_key()));
-            }
-        }
-        let current = self
-            .keyboard
-            .backend()
-            .find(geometry.id)?
-            .snapshot_settled()?;
-        self.keyboard
-            .backend()
-            .eligible_target(&current, &self.keyboard.state().pressed)?;
-        check_geometry(geometry, &current)?;
-        Ok(current)
+        self.pointer_geometry_checked(geometry, false)
     }
 
-    /// Validates live geometric/layout/foreground identity for idle wheel input
-    /// without rejecting on non-geometric WinEvents (such as window title,
-    /// scrollbar, or tooltip state updates) that advance `input_revision`.
+    /// Validates live geometric/layout/foreground identity for idle pointer
+    /// move and wheel input without rejecting on non-geometric WinEvents (such
+    /// as window title, scrollbar, or tooltip state updates) that advance
+    /// `input_revision`.
     fn wheel_geometry(&self, geometry: &WindowSnapshot) -> Result<WindowSnapshot, Error> {
+        self.pointer_geometry_checked(geometry, true)
+    }
+
+    fn pointer_geometry_checked(
+        &self,
+        geometry: &WindowSnapshot,
+        idle: bool,
+    ) -> Result<WindowSnapshot, Error> {
         self.ensure_pointer_target(geometry)?;
         for button in Button::ALL {
             if !self.buttons.contains(button)
@@ -2149,7 +2209,7 @@ impl InputController {
         self.keyboard
             .backend()
             .eligible_target(&current, &self.keyboard.state().pressed)?;
-        check_wheel_geometry(geometry, &current)?;
+        check_move_geometry(geometry, &current, idle)?;
         Ok(current)
     }
 
@@ -3216,6 +3276,18 @@ fn submit_held_move<T, R>(
     prepared?.map(inject).transpose()
 }
 
+fn check_move_geometry(
+    geometry: &WindowSnapshot,
+    current: &WindowSnapshot,
+    idle: bool,
+) -> Result<(), Error> {
+    if idle {
+        check_wheel_geometry(geometry, current)
+    } else {
+        check_geometry(geometry, current)
+    }
+}
+
 fn check_geometry(geometry: &WindowSnapshot, current: &WindowSnapshot) -> Result<(), Error> {
     if geometry.id != current.id
         || geometry.input_revision != current.input_revision
@@ -3473,6 +3545,63 @@ mod tests {
             Err(Error::StaleGeometry)
         ));
         assert!(check_wheel_geometry(&base, &input_drift).is_ok());
+        // Idle move_pointer tolerates non-geometric input_revision drift while
+        // held-button moves still enforce strict input_revision equality.
+        assert!(check_move_geometry(&base, &input_drift, true).is_ok());
+        assert!(matches!(
+            check_move_geometry(&base, &input_drift, false),
+            Err(Error::StaleGeometry)
+        ));
+        // Any geometric change must still fail idle move_pointer validation.
+        let mut idle_moved = base.clone();
+        idle_moved.position_revision += 1;
+        assert!(matches!(
+            check_move_geometry(&base, &idle_moved, true),
+            Err(Error::StaleGeometry)
+        ));
+    }
+
+    #[test]
+    fn idle_move_pointer_tolerates_input_revision_drift_while_held_move_requires_strict_match() {
+        let base = crate::window::tests::snapshot();
+
+        // Non-geometric WinEvents (e.g. Chrome hover tooltip/title/status
+        // updates) only advance `input_revision`: idle moves must pass while
+        // held-button drags must still reject strictly.
+        let mut drift = base.clone();
+        drift.input_revision = base.input_revision.wrapping_add(3);
+        assert!(check_move_geometry(&base, &drift, true).is_ok());
+        assert!(matches!(
+            check_move_geometry(&base, &drift, false),
+            Err(Error::StaleGeometry)
+        ));
+
+        // Position, layout, client/window bounds, DPI, and HWND identity
+        // changes must still be rejected for BOTH idle and held moves.
+        for mutate in [
+            |s: &mut WindowSnapshot| s.position_revision += 1,
+            |s: &mut WindowSnapshot| s.layout_revision += 1,
+            |s: &mut WindowSnapshot| s.client.left += 1,
+            |s: &mut WindowSnapshot| s.window.right += 1,
+            |s: &mut WindowSnapshot| s.dpi = 144,
+            |s: &mut WindowSnapshot| s.id = crate::window::tests::window_id(99),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(matches!(
+                check_move_geometry(&base, &changed, true),
+                Err(Error::StaleGeometry)
+            ));
+            assert!(matches!(
+                check_move_geometry(&base, &changed, false),
+                Err(Error::StaleGeometry)
+            ));
+        }
+    }
+
+    #[test]
+    fn wheel_geometry_rejects_geometric_changes_after_input_drift_check() {
+        let base = crate::window::tests::snapshot();
 
         // Any geometric, layout, DPI, or identity change must still reject wheel input.
         let mut moved = base.clone();

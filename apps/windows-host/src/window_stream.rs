@@ -291,18 +291,33 @@ impl WindowStream {
         else {
             anyhow::bail!("window stream requires a window family");
         };
-        let changed = if *allow_translation {
-            previous.len() != surfaces.len()
+        let (scene_changed, input_only_changed) = if *allow_translation {
+            let changed = previous.len() != surfaces.len()
                 || previous
                     .iter()
                     .zip(&surfaces)
-                    .any(|(a, b)| !a.same_layout_as(b))
+                    .any(|(a, b)| !a.same_layout_as(b));
+            (changed, false)
         } else {
-            *previous != surfaces
+            let visual_changed = previous.len() != surfaces.len()
+                || previous
+                    .iter()
+                    .zip(&surfaces)
+                    .any(|(a, b)| !same_visual_surface_spec(a, b));
+            let input_changed = !visual_changed && *previous != surfaces;
+            (visual_changed, input_changed)
         };
-        if changed {
+        if scene_changed {
             *previous = surfaces;
             self.refresh()?;
+        } else if input_only_changed {
+            // Pure non-geometric `input_revision` advance (e.g., Chrome tab
+            // title or accessible-state WinEvent): keep the active scene
+            // revision intact so in-flight encodes are never discarded into
+            // spurious IDRs, while scheduling a lightweight delta refresh so
+            // even a static window publishes the updated `input_revision`.
+            *previous = surfaces;
+            self.refresh_frame();
         }
         Ok(())
     }
@@ -518,26 +533,40 @@ impl WindowStream {
             }
             (ok, live_snapshots)
         } else {
-            let ok = self.mapping_state(&snapshots)? == MappingState::Current
+            let members = self.visible();
+            let mut live_snapshots = Vec::with_capacity(members.len());
+            let mut ok = members.len() == snapshots.len()
                 && *window_id == self.root.id().value()
                 && wire_surfaces.len() == snapshots.len()
-                && wire_surfaces
-                    .iter()
-                    .zip(&snapshots)
-                    .all(|(wire, snapshot)| {
-                        let spec = SurfaceSpec::from_snapshot(snapshot);
-                        wire.window_id == snapshot.id.value()
-                            && wire.geometry.window == spec.geometry.window
-                            && wire.geometry.client == spec.geometry.client
-                            && wire.enabled == snapshot.enabled
-                            && wire.foreground == snapshot.foreground
-                    })
                 && specs
                     .iter()
                     .any(|s| s.window_id == self.root.id().value() && s.matches_native(&root))
                 && wire_geometry.window == SurfaceSpec::from_snapshot(&root).geometry.window
                 && wire_geometry.client == SurfaceSpec::from_snapshot(&root).geometry.client;
-            (ok, snapshots)
+            if ok {
+                for ((snapshot, member), wire) in
+                    snapshots.iter().zip(members).zip(wire_surfaces.iter())
+                {
+                    let live = if member.target.id() == self.root.id() {
+                        root.clone()
+                    } else {
+                        member.target.snapshot()?
+                    };
+                    let live_spec = SurfaceSpec::from_snapshot(&live);
+                    if !same_visual_surface(snapshot, &live)
+                        || wire.window_id != snapshot.id.value()
+                        || wire.geometry.window != live_spec.geometry.window
+                        || wire.geometry.client != live_spec.geometry.client
+                        || wire.enabled != live.enabled
+                        || wire.foreground != live.foreground
+                    {
+                        ok = false;
+                        break;
+                    }
+                    live_snapshots.push(live);
+                }
+            }
+            (ok, live_snapshots)
         };
         if !valid {
             return Ok(None);
@@ -1039,6 +1068,37 @@ fn window_point_hits_hwnd(hwnd: HWND, screen: [i32; 2]) -> bool {
     }
 }
 
+fn same_visual_surface_spec(a: &SurfaceSpec, b: &SurfaceSpec) -> bool {
+    a.window_id == b.window_id
+        && a.hwnd == b.hwnd
+        && a.pid == b.pid
+        && a.thread_id == b.thread_id
+        && a.dpi == b.dpi
+        && a.visible == b.visible
+        && a.enabled == b.enabled
+        && a.minimized == b.minimized
+        && a.foreground == b.foreground
+        && a.geometry.position_revision == b.geometry.position_revision
+        && a.geometry.layout_revision == b.geometry.layout_revision
+        && a.geometry.window == b.geometry.window
+        && a.geometry.client == b.geometry.client
+        && a.geometry.capture_origin == b.geometry.capture_origin
+}
+
+fn same_visual_surface(old: &WindowSnapshot, live: &WindowSnapshot) -> bool {
+    old.id == live.id
+        && old.owner == live.owner
+        && old.layout_matches(live)
+        && old.window == live.window
+        && old.client == live.client
+        && old.position_revision == live.position_revision
+        && old.visible == live.visible
+        && old.enabled == live.enabled
+        && old.minimized == live.minimized
+        && old.maximized == live.maximized
+        && old.foreground == live.foreground
+}
+
 fn same_input(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
     a.layout_matches(b)
         && a.input_revision == b.input_revision
@@ -1253,5 +1313,29 @@ mod tests {
         unfocused.foreground = false;
         assert!(!member_is_current(&base, &unfocused, false));
         assert!(member_is_current(&base, &unfocused, true));
+
+        // Visual surface comparison tolerates pure non-geometric input_revision
+        // drift (so in-flight frames are never discarded into spurious IDRs)
+        // while rejecting every geometry, focus, visibility, or ownership change.
+        assert!(same_visual_surface(&base, &input_drift));
+        assert!(same_visual_surface_spec(
+            &SurfaceSpec::from_snapshot(&base),
+            &SurfaceSpec::from_snapshot(&input_drift),
+        ));
+        for changed in [
+            &moved, &relayout, &resized, &hidden, &disabled, &minimized, &maximized, &other_id,
+            &unfocused,
+        ] {
+            assert!(!same_visual_surface(&base, changed));
+        }
+        assert!(!same_visual_surface(&base, &reowned));
+        assert!(!same_visual_surface_spec(
+            &SurfaceSpec::from_snapshot(&base),
+            &SurfaceSpec::from_snapshot(&moved),
+        ));
+        assert!(!same_visual_surface_spec(
+            &SurfaceSpec::from_snapshot(&base),
+            &SurfaceSpec::from_snapshot(&unfocused),
+        ));
     }
 }

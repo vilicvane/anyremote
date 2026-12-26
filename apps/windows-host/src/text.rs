@@ -279,6 +279,7 @@ struct Lease {
     generation: u64,
     keyboard_epoch: u64,
     layout_revision: u64,
+    last_observed_revisions: (u64, u64, u64),
     target: TrackedWindow,
     session: Session,
     lifecycle: Lifecycle,
@@ -533,6 +534,7 @@ impl TextHost {
             generation,
             keyboard_epoch: epoch,
             layout_revision,
+            last_observed_revisions: observed_revisions(&snapshot),
             target,
             session,
             lifecycle: Lifecycle::opening(request),
@@ -668,6 +670,25 @@ impl TextHost {
         {
             let _ = lease.session.refresh();
         }
+    }
+
+    /// Schedule a coalesced background TSF/UIA refresh only when the target
+    /// window's own revisions actually changed, avoiding redundant cross-process
+    /// probes on unrelated desktop WinEvents.
+    pub fn refresh_if_observed_changed(&mut self, snapshot: &WindowSnapshot) -> bool {
+        let Some(lease) = &mut self.lease else {
+            return false;
+        };
+        if lease.lifecycle.closing || lease.target.id() != snapshot.id {
+            return false;
+        }
+        let next = observed_revisions(snapshot);
+        if lease.last_observed_revisions == next {
+            return false;
+        }
+        lease.last_observed_revisions = next;
+        let _ = lease.session.refresh();
+        true
     }
 
     /// At most one pending operation plus a coalesced context lives in the
@@ -835,6 +856,14 @@ impl TextHost {
             },
         });
     }
+}
+
+fn observed_revisions(snapshot: &WindowSnapshot) -> (u64, u64, u64) {
+    (
+        snapshot.input_revision,
+        snapshot.position_revision,
+        snapshot.layout_revision,
+    )
 }
 
 fn geometry_matches(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {

@@ -80,22 +80,53 @@ fn vbv_buffer_bytes(bitrate: u32, peak_bitrate: Option<u32>) -> u32 {
         .max(256 * 1024)
 }
 
-fn max_qp_for_bitrate(coded_size: [u32; 2], bitrate: u32) -> u32 {
-    let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
-    let bps = u64::from(bitrate);
-    // Bits per pixel per second: keep high-bitrate motion sharp (QP 36),
-    // while relaxing to 42/46/50 as adaptive rate control steps down so dense
-    // high-DPI photo scrolling obeys CBR cleanly on 15-25 Mbps Wi-Fi instead
-    // of overflowing the wireless pipe. Static idle settle explicitly tightens
-    // MaxQP to 20 once motion stops.
-    if bps >= pixels.saturating_mul(4) {
-        36
-    } else if bps >= pixels.saturating_mul(2) {
-        42
-    } else if bps >= pixels {
-        46
-    } else {
-        50
+fn max_qp_for_bitrate(codec: crate::VideoCodec, coded_size: [u32; 2], bitrate: u32) -> u32 {
+    match codec {
+        // Keep H.264 motion MaxQP unlocked (51) so NVENC honors CBR cleanly on
+        // dense high-DPI photo scrolling and adaptive rate backoffs instead of
+        // overriding CBR with 2x-4x bitrate spikes. H.264 static text still
+        // encodes crisp IDRs (~430 KiB) at desktop bitrates, and idle settle
+        // tightens MaxQP to 20 after motion stops.
+        crate::VideoCodec::H264 => 51,
+        // NVIDIA's HEVC MFT collapses initial dense-text IDRs when MaxQP=51;
+        // scale the HEVC MaxQP ceiling with bits-per-pixel budget (34..50) so
+        // terminal sharpness (>= 30 dB scroll) and congested Wi-Fi scrolling
+        // both hold budget.
+        crate::VideoCodec::Hevc => {
+            let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
+            let bps = u64::from(bitrate);
+            if bps >= pixels.saturating_mul(4) {
+                34
+            } else if bps >= pixels.saturating_mul(2) {
+                42
+            } else if bps >= pixels {
+                46
+            } else {
+                50
+            }
+        }
+    }
+}
+
+fn min_qp_for_codec(codec: crate::VideoCodec) -> Option<u32> {
+    match codec {
+        // Prevent NVENC H.264 from burning the entire 700 KiB VBV buffer at
+        // ultra-low QP (<26) on post-idle scroll bursts (450-510 KiB single-
+        // frame spikes that saturate 30 Mbps Wi-Fi), while keeping full VBV
+        // headroom for crisp high-DPI IDRs and terminal text.
+        crate::VideoCodec::H264 => Some(26),
+        crate::VideoCodec::Hevc => None,
+    }
+}
+
+fn quality_vs_speed_for_codec(codec: crate::VideoCodec) -> u32 {
+    match codec {
+        // Keep hardware NVENC H.264 in its real-time low-latency preset tier:
+        // values >= 66 flip NVIDIA's H.264 MFT into a ~2x-3x slower high-effort
+        // pass that exceeds 16.67 ms at 2880x1824 after idle GPU downclocking.
+        // HEVC MFT already encodes in ~5 ms at 66 while preserving crisp text.
+        crate::VideoCodec::H264 => 33,
+        crate::VideoCodec::Hevc => 66,
     }
 }
 
@@ -393,6 +424,7 @@ pub(crate) struct Encoder {
     core: Core,
     config: Config,
     pub backend: String,
+    active_max_qp: Option<u32>,
     time: Option<i64>,
     poisoned: bool,
 }
@@ -475,6 +507,7 @@ impl Encoder {
         let transform = &core.transform;
         set(transform, &CODECAPI_AVLowLatencyMode, VARIANT::from(true))
             .context("enable low latency")?;
+        let mut active_max_qp = None;
         if let Some(qp) = config.qp {
             set(
                 transform,
@@ -529,26 +562,35 @@ impl Encoder {
                     VARIANT::from(config.bitrate),
                 )?;
             }
-            // Keep VBV bounded (~133 ms, floor 256 KiB) while scaling MaxQP
-            // with bits-per-pixel budget: 34 at healthy desktop bitrates for
-            // razor-sharp thin text, relaxing to 38-42 only under heavy WAN
-            // congestion so the encoder can honor low bitrate caps cleanly.
+            // Keep VBV bounded (~133 ms, floor 256 KiB) and apply codec-specific
+            // QP bounds (H.264: unlocked MaxQP=51 + MinQP=26 for CBR/burst control;
+            // HEVC: bitrate-scaled MaxQP=34..50 for crisp high-DPI text IDRs).
             let buffer_bytes = vbv_buffer_bytes(config.bitrate, config.peak_bitrate);
             let _ = set(
                 transform,
                 &CODECAPI_AVEncCommonBufferSize,
                 VARIANT::from(buffer_bytes),
             );
+            let initial_max_qp =
+                max_qp_for_bitrate(config.codec, config.coded_size, config.bitrate);
             let _ = set(
                 transform,
                 &CODECAPI_AVEncVideoMaxQP,
-                VARIANT::from(max_qp_for_bitrate(config.coded_size, config.bitrate)),
+                VARIANT::from(initial_max_qp),
             );
+            active_max_qp = Some(initial_max_qp);
+            if let Some(min_qp) = min_qp_for_codec(config.codec) {
+                let _ = set(
+                    transform,
+                    &CODECAPI_AVEncVideoMinQP,
+                    VARIANT::from(min_qp),
+                );
+            }
         }
         let _ = set(
             transform,
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            VARIANT::from(66u32),
+            VARIANT::from(quality_vs_speed_for_codec(config.codec)),
         );
         set(
             transform,
@@ -656,6 +698,7 @@ impl Encoder {
             core,
             config,
             backend,
+            active_max_qp,
             time: None,
             poisoned: false,
         })
@@ -687,25 +730,33 @@ impl Encoder {
             &CODECAPI_AVEncCommonBufferSize,
             VARIANT::from(vbv_buffer_bytes(bitrate, peak_bitrate)),
         );
-        let _ = set(
-            &self.core.transform,
-            &CODECAPI_AVEncVideoMaxQP,
-            VARIANT::from(max_qp_for_bitrate(self.config.coded_size, bitrate)),
-        );
+        let next_max_qp = max_qp_for_bitrate(self.config.codec, self.config.coded_size, bitrate);
+        if self.active_max_qp != Some(next_max_qp) {
+            let _ = set(
+                &self.core.transform,
+                &CODECAPI_AVEncVideoMaxQP,
+                VARIANT::from(next_max_qp),
+            );
+            self.active_max_qp = Some(next_max_qp);
+        }
         self.config.bitrate = bitrate;
         self.config.peak_bitrate = peak_bitrate;
         Ok(())
     }
     pub(crate) fn set_max_qp(&mut self, max_qp: Option<u32>) -> Result<()> {
         ensure!(!self.poisoned, Failure::Poisoned);
-        let qp = max_qp
-            .map(|v| v.clamp(12, 51))
-            .unwrap_or_else(|| max_qp_for_bitrate(self.config.coded_size, self.config.bitrate));
+        let qp = max_qp.map(|v| v.clamp(12, 51)).unwrap_or_else(|| {
+            max_qp_for_bitrate(self.config.codec, self.config.coded_size, self.config.bitrate)
+        });
+        if self.active_max_qp == Some(qp) {
+            return Ok(());
+        }
         let _ = set(
             &self.core.transform,
             &CODECAPI_AVEncVideoMaxQP,
             VARIANT::from(qp),
         );
+        self.active_max_qp = Some(qp);
         Ok(())
     }
     pub(crate) fn encode_nv12(

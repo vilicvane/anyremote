@@ -235,18 +235,14 @@ impl Client {
                                 surface.foreground
                                     && surface.enabled
                                     && self.core.windows.iter().any(|w| {
-                                        w.window_id == surface.window_id
-                                            && w.foreground
-                                            && w.enabled
-                                            && w.visible
-                                            && !w.minimized
-                                            && w.role != anyremote_session::WindowRole::Menu
-                                            && w.geometry.position_revision
-                                                == surface.geometry.position_revision
-                                            && w.geometry.layout_revision
-                                                == surface.geometry.layout_revision
-                                            && w.geometry.window == surface.geometry.window
-                                            && w.geometry.client == surface.geometry.client
+                                        let same_active_lease = self.ime.active_target()
+                                            == Some(crate::ime::Target {
+                                                attachment,
+                                                keyboard_epoch,
+                                                window: w.window_id,
+                                                desktop_revision: None,
+                                            });
+                                        window_ime_surface_matches(w, surface, same_active_lease)
                                     })
                             })?
                             .window_id,
@@ -3072,6 +3068,30 @@ impl ViewerPump {
     }
 }
 
+/// Whether a catalog `WindowInfo` matches a presented `SurfaceMapping` for
+/// window-mode IME lease admission. Initial `Open` strictly requires matching
+/// position/window/client geometry, while an already-active lease tolerates a
+/// 1-frame `WindowChanged` translation ahead of the matching `VideoFrame`
+/// (`ime.placement_in_image` still enforces exact geometry before exposing caret
+/// placement).
+fn window_ime_surface_matches(
+    w: &anyremote_session::WindowInfo,
+    surface: &anyremote_session::media::SurfaceMapping,
+    same_active_lease: bool,
+) -> bool {
+    w.window_id == surface.window_id
+        && w.foreground
+        && w.enabled
+        && w.visible
+        && !w.minimized
+        && w.role != anyremote_session::WindowRole::Menu
+        && w.geometry.layout_revision == surface.geometry.layout_revision
+        && (same_active_lease
+            || (w.geometry.position_revision == surface.geometry.position_revision
+                && w.geometry.window == surface.geometry.window
+                && w.geometry.client == surface.geometry.client))
+}
+
 /// Whether a physically held VK sampled on `WM_SETFOCUS` should enter
 /// `Keyboard`'s unobserved-held blocker set. Excludes generic modifier aliases
 /// (exact left/right `0xA0..=0xA5` are tracked instead), IME protocol/process
@@ -3124,6 +3144,37 @@ mod focus_blocker_tests {
         ] {
             assert!(should_block_focus_held_vk(kept, true), "vk=0x{kept:02x}");
         }
+    }
+
+    #[test]
+    fn active_ime_lease_tolerates_position_lag_while_enforcing_layout_and_initial_open_match() {
+        let mut window = crate::test_support::window(true, 1);
+        let surface = anyremote_session::media::SurfaceMapping {
+            window_id: window.window_id,
+            geometry: window.geometry.clone(),
+            enabled: true,
+            foreground: true,
+            capture_timestamp_100ns: 1,
+        };
+        assert!(window_ime_surface_matches(&window, &surface, false));
+        assert!(window_ime_surface_matches(&window, &surface, true));
+
+        // WindowChanged arrives 1 frame ahead of matching VideoFrame after translation:
+        // initial Open waits for the frame, while an already-active lease stays open.
+        window.geometry.position_revision += 1;
+        window.geometry.window[0] += 10;
+        window.geometry.client[0] += 10;
+        assert!(!window_ime_surface_matches(&window, &surface, false));
+        assert!(window_ime_surface_matches(&window, &surface, true));
+
+        // Layout, foreground, or menu changes still retire even an active lease.
+        let mut relayout = window.clone();
+        relayout.geometry.layout_revision += 1;
+        assert!(!window_ime_surface_matches(&relayout, &surface, true));
+
+        let mut unfocused = window.clone();
+        unfocused.foreground = false;
+        assert!(!window_ime_surface_matches(&unfocused, &surface, true));
     }
 }
 

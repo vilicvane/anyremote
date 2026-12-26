@@ -152,13 +152,16 @@ impl Runtime {
         if self.text.closing() {
             return;
         }
-        let eligible = self
+        let eligible_snapshot = self
             .active
             .as_ref()
-            .is_some_and(|active| active.identity == owner)
-            && owner.target.window_id().is_some_and(|window_id| {
-                self.catalog.family(window_id).is_ok_and(|family| {
-                    family.iter().any(|member| {
+            .filter(|active| active.identity == owner)
+            .and_then(|_| owner.target.window_id())
+            .and_then(|window_id| self.catalog.family(window_id).ok())
+            .and_then(|family| {
+                family
+                    .iter()
+                    .find(|member| {
                         self.text
                             .target()
                             .is_some_and(|target| target.id() == member.target.id())
@@ -169,12 +172,13 @@ impl Runtime {
                             && !member.snapshot.minimized
                             && self.text.matches_layout(&member.snapshot)
                     })
-                })
+                    .map(|member| member.snapshot.clone())
             });
-        if eligible {
-            // Native layout/focus events trigger a coalesced read. Publishing a
-            // read completion alone never schedules another read on a static APP.
-            self.text.refresh();
+        if let Some(snapshot) = eligible_snapshot {
+            // Only wake the background TSF/UIA observer when this text target's
+            // own native revisions changed; unrelated desktop WinEvents never
+            // re-probe the target APP.
+            let _ = self.text.refresh_if_observed_changed(&snapshot);
         } else if self.thread_drag_retained() {
             // A same-thread window drag (primary translation or sibling handoff)
             // remains active on this view. Revoke only the text lease so TSF

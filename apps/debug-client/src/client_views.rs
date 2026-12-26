@@ -1194,6 +1194,28 @@ impl Client {
                 if arranging && let Some(press) = &mut self.view.selection_press {
                     press.waiting_for_layout = true;
                 }
+                // `SelectionPress::observe` consumes idle moves without storing
+                // them while `held` is empty (e.g., after click UP or key press
+                // while activation is still completing). Buffer the latest
+                // coordinate so `flush_focused_move` delivers it right after
+                // `SelectionPress` replays.
+                match &event {
+                    viewer::Event::Move(sample) if sample.buttons == 0 && sample.contact == 0 => {
+                        if let Some(header) = self.view.video.header()
+                            && let Some(point) = sample
+                                .in_frame(header)
+                                .filter(|p| in_view(*p, header.size, &header.mapping))
+                        {
+                            self.pending_hover = None;
+                            self.pending_focused_move = Some(point);
+                        }
+                    }
+                    viewer::Event::Button(_, _, true) => {
+                        self.pending_hover = None;
+                        self.pending_focused_move = None;
+                    }
+                    _ => {}
+                }
                 return Ok(());
             }
             if self.observer.is_some() && matches!(event, viewer::Event::Unmap) {
@@ -1347,8 +1369,39 @@ impl Client {
             .take()
             .expect("checked pending selection");
         if let Some(events) = press.events(frame, now) {
-            for event in events {
-                self.native(event)?;
+            self.replay_selection_events(events)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn replay_selection_events(
+        &mut self,
+        events: impl IntoIterator<Item = viewer::Event>,
+    ) -> Result<()> {
+        // Hold any post-click trailing move across the replay loop so a
+        // replayed Button DOWN cannot flush it out-of-order ahead of the click
+        // or wipe it before Button UP finishes.
+        let trailing_move = self.pending_focused_move.take();
+        for event in events {
+            self.native(event)?;
+        }
+        if let Some(point) = trailing_move
+            && self.pending_focused_move.is_none()
+        {
+            if matches!(self.pointer_route, PointerRoute::Hit { .. })
+                || self.released_input.is_some()
+            {
+                self.physical_input(PhysicalInput::Pointer(Pointer::Move(point), 0, None))?;
+            } else if self.core.input.arming() && self.core.input.click_in_progress() {
+                if let Some(live) = self.view.video.header().cloned() {
+                    self.forward_pointer(&live, Pointer::Move(point))?;
+                }
+            } else if self.mapped_input.has_pending()
+                || (!self.drag.held() && !self.core.input.has_pressed_buttons())
+            {
+                self.pending_hover = None;
+                self.pending_focused_move = Some(point);
+                self.flush_focused_move()?;
             }
         }
         Ok(())
