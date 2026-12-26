@@ -229,6 +229,289 @@ impl MotionVideoGenerator {
     }
 }
 
+/// Realistic 5-column photographic masonry feed scrolling at 60 FPS (modeled on
+/// Xiaohongshu / Pinterest at 2880x1824): static dark sidebar & search header,
+/// plus 5 columns of high-detail photographic cards scrolling vertically at
+/// brisk touchpad velocity so brand-new photo content enters every frame.
+pub struct PhotoMasonryScrollGenerator {
+    pub size: [u32; 2],
+    sidebar_w: u32,
+    header_h: u32,
+    strip_h: u32,
+    strip_bgra: Vec<u8>,
+    chrome_bgra: Vec<u8>,
+}
+
+impl PhotoMasonryScrollGenerator {
+    pub fn new(size: [u32; 2]) -> Self {
+        let [w, h] = size;
+        let sidebar_w = (w * 12 / 100).clamp(160, 360);
+        let header_h = (h * 9 / 100).clamp(96, 176);
+        let strip_h = 4096u32;
+
+        // Static app chrome (left nav + top search bar).
+        let mut chrome_bgra = vec![0u8; w as usize * h as usize * 4];
+        fill_rect(&mut chrome_bgra, size, 0, 0, w, h, [0x14, 0x14, 0x14, 0xFF]);
+        // Brand pill + nav items on left sidebar.
+        fill_rect(&mut chrome_bgra, size, 28, 32, 92, 38, [0x3B, 0x24, 0xFF, 0xFF]);
+        for row in 0..8u32 {
+            let y = 128 + row * 72;
+            if y + 40 < h {
+                fill_rect(&mut chrome_bgra, size, 28, y, 28, 28, [0x60, 0x60, 0x60, 0xFF]);
+                draw_glyph_run(
+                    &mut chrome_bgra,
+                    size,
+                    72,
+                    y + 4,
+                    sidebar_w.saturating_sub(96),
+                    row * 19 + 3,
+                    [0xDC, 0xDC, 0xDC, 0xFF],
+                    false,
+                );
+            }
+        }
+        // Top search bar pill.
+        let search_w = w.saturating_sub(sidebar_w + 240).min(1200);
+        let search_x = sidebar_w + (w.saturating_sub(sidebar_w + search_w)) / 2;
+        fill_rect(
+            &mut chrome_bgra,
+            size,
+            search_x,
+            26,
+            search_w,
+            54,
+            [0x26, 0x26, 0x26, 0xFF],
+        );
+        draw_glyph_run(
+            &mut chrome_bgra,
+            size,
+            search_x + 36,
+            42,
+            search_w.saturating_sub(72).min(600),
+            91,
+            [0xB0, 0xB0, 0xB0, 0xFF],
+            false,
+        );
+
+        // Pre-render tall 5-column photographic masonry strip.
+        let strip_size = [w, strip_h];
+        let mut strip_bgra = vec![0u8; w as usize * strip_h as usize * 4];
+        fill_rect(
+            &mut strip_bgra,
+            strip_size,
+            0,
+            0,
+            w,
+            strip_h,
+            [0x14, 0x14, 0x14, 0xFF],
+        );
+
+        let feed_x0 = sidebar_w + 24;
+        let feed_w = w.saturating_sub(feed_x0 + 24);
+        let cols = 5u32;
+        let gap = 22u32;
+        let col_w = feed_w.saturating_sub(gap * (cols - 1)) / cols;
+        let card_heights: [u32; 6] = [420, 560, 480, 620, 390, 520];
+        let mut card_seed = 1u32;
+
+        for col in 0..cols {
+            let x0 = feed_x0 + col * (col_w + gap);
+            let mut y = (col * 83) % 180;
+            let mut idx = col as usize;
+            while y + 360 < strip_h {
+                let img_h = card_heights[idx % card_heights.len()];
+                let caption_h = 92u32;
+                if y + img_h + caption_h + 16 >= strip_h {
+                    break;
+                }
+                draw_photo_card(
+                    &mut strip_bgra,
+                    strip_size,
+                    x0,
+                    y,
+                    col_w,
+                    img_h,
+                    caption_h,
+                    card_seed,
+                );
+                y += img_h + caption_h + 24;
+                idx += 1;
+                card_seed = card_seed.wrapping_add(1);
+            }
+        }
+
+        Self {
+            size,
+            sidebar_w,
+            header_h,
+            strip_h,
+            strip_bgra,
+            chrome_bgra,
+        }
+    }
+
+    /// Render frame at `scroll_y` offset into the 5-column photo strip while
+    /// keeping the left navigation sidebar and top search header stationary.
+    pub fn render(&self, scroll_y: u32) -> Vec<u8> {
+        let [w, h] = self.size;
+        let row_bytes = w as usize * 4;
+        let mut out = self.chrome_bgra.clone();
+        let feed_x_byte = (self.sidebar_w as usize) * 4;
+        let strip_h = self.strip_h as usize;
+        let base_scroll = (scroll_y as usize) % strip_h;
+        for y in (self.header_h as usize)..(h as usize) {
+            let src_y = (base_scroll + y) % strip_h;
+            let dst_off = y * row_bytes + feed_x_byte;
+            let src_off = src_y * row_bytes + feed_x_byte;
+            let len = row_bytes - feed_x_byte;
+            out[dst_off..dst_off + len].copy_from_slice(&self.strip_bgra[src_off..src_off + len]);
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_photo_card(
+    bgra: &mut [u8],
+    size: [u32; 2],
+    x0: u32,
+    y0: u32,
+    w: u32,
+    img_h: u32,
+    caption_h: u32,
+    seed: u32,
+) {
+    let [sw, sh] = size;
+    let x1 = x0.saturating_add(w).min(sw);
+    let y1 = y0.saturating_add(img_h).min(sh);
+    // Natural-image multi-frequency photographic palette per card.
+    let palettes: [([u8; 3], [u8; 3], [u8; 3]); 6] = [
+        ([38, 44, 52], [180, 175, 168], [220, 140, 80]),
+        ([205, 198, 190], [65, 95, 130], [235, 190, 95]),
+        ([185, 210, 232], [55, 72, 92], [230, 105, 120]),
+        ([42, 65, 58], [215, 224, 212], [240, 200, 70]),
+        ([228, 226, 222], [48, 45, 52], [80, 165, 235]),
+        ([72, 54, 48], [230, 195, 172], [245, 115, 60]),
+    ];
+    let (c0, c1, accent) = palettes[(seed as usize) % palettes.len()];
+    let cx = (w / 2) as i32 + ((seed as i32 * 37) % 80 - 40);
+    let cy = (img_h / 2) as i32 + ((seed as i32 * 53) % 90 - 45);
+    let radius_sq = ((w.min(img_h) / 3) as i32).pow(2).max(1);
+
+    for y in y0..y1 {
+        let ly = y - y0;
+        let row_off = y as usize * sw as usize * 4;
+        let fy = (ly * 255) / img_h.max(1);
+        for x in x0..x1 {
+            let lx = x - x0;
+            let fx = (lx * 255) / w.max(1);
+            // Smooth multi-scale lighting + deterministic mid-frequency photographic texture.
+            let dx = lx as i32 - cx;
+            let dy = ly as i32 - cy;
+            let dist_sq = dx * dx + dy * dy;
+            let in_subject = dist_sq < radius_sq;
+            let ripple = ((((lx.wrapping_mul(3) + ly.wrapping_mul(5) + seed * 17) >> 3) & 31) as i32
+                - 16)
+                + ((((lx ^ (ly.wrapping_mul(2))) + seed * 11) & 15) as i32 - 8);
+            let blend = ((fx * 2 + fy * 3) / 5).min(255) as i32;
+            let mut ch = [0u8; 3];
+            for i in 0..3 {
+                let base = if in_subject {
+                    let s = (i32::from(accent[i]) * (255 - blend / 3)
+                        + i32::from(c1[i]) * (blend / 3))
+                        / 255;
+                    s + ripple
+                } else {
+                    let bg = (i32::from(c0[i]) * (255 - blend) + i32::from(c1[i]) * blend) / 255;
+                    let stripe = if ((lx + ly / 2 + seed * 13) / 14).is_multiple_of(3) {
+                        14
+                    } else {
+                        -8
+                    };
+                    bg + ripple / 2 + stripe
+                };
+                ch[i] = base.clamp(8, 248) as u8;
+            }
+            let idx = row_off + x as usize * 4;
+            bgra[idx] = ch[0];
+            bgra[idx + 1] = ch[1];
+            bgra[idx + 2] = ch[2];
+            bgra[idx + 3] = 0xFF;
+        }
+    }
+
+    // Crisp poster headline overlay inside every second card (mirrors Xiaohongshu cover titles).
+    if seed.is_multiple_of(2) {
+        let banner_y = y0 + img_h * 58 / 100;
+        fill_rect(
+            bgra,
+            size,
+            x0 + 18,
+            banner_y,
+            w.saturating_sub(36),
+            64,
+            [0x1A, 0x1A, 0x1A, 0xFF],
+        );
+        draw_glyph_run(
+            bgra,
+            size,
+            x0 + 28,
+            banner_y + 12,
+            w.saturating_sub(56),
+            seed * 23 + 9,
+            [0x40, 0xE2, 0xFF, 0xFF],
+            false,
+        );
+        draw_glyph_run(
+            bgra,
+            size,
+            x0 + 28,
+            banner_y + 38,
+            w.saturating_sub(56),
+            seed * 29 + 3,
+            [0xF2, 0xF2, 0xF2, 0xFF],
+            false,
+        );
+    }
+
+    // Caption area below photo (2 lines of high-contrast text + author row).
+    let cap_y = y0 + img_h + 12;
+    if cap_y + caption_h <= sh {
+        draw_glyph_run(
+            bgra,
+            size,
+            x0 + 8,
+            cap_y,
+            w.saturating_sub(16),
+            seed * 31 + 5,
+            [0xE6, 0xE6, 0xE6, 0xFF],
+            false,
+        );
+        draw_glyph_run(
+            bgra,
+            size,
+            x0 + 8,
+            cap_y + 28,
+            w.saturating_sub(64),
+            seed * 37 + 11,
+            [0xCC, 0xCC, 0xCC, 0xFF],
+            false,
+        );
+        // Author avatar + name.
+        fill_rect(bgra, size, x0 + 8, cap_y + 58, 22, 22, [accent[0], accent[1], accent[2], 0xFF]);
+        draw_glyph_run(
+            bgra,
+            size,
+            x0 + 38,
+            cap_y + 60,
+            w.saturating_sub(96),
+            seed * 41 + 1,
+            [0x92, 0x92, 0x92, 0xFF],
+            false,
+        );
+    }
+}
+
 /// Generate one 10 ms (480 stereo frames at 48 kHz) continuous phase-locked
 /// dual-tone test signal (`440 Hz` L, `660 Hz` R, amplitude `12_000`) for
 /// objective audio glitch/underrun/SNR verification.

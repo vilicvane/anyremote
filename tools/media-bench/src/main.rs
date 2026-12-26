@@ -66,7 +66,9 @@ use std::{
 #[cfg(windows)]
 use tokio::{sync::mpsc, task::JoinSet};
 #[cfg(windows)]
-use workload::{MotionVideoGenerator, TerminalScene, audio_tone_packet};
+use workload::{
+    MotionVideoGenerator, PhotoMasonryScrollGenerator, TerminalScene, audio_tone_packet,
+};
 
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +95,23 @@ enum AudioTransport {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkloadKind {
+    Motion,
+    PhotoScroll,
+}
+
+#[cfg(windows)]
+impl WorkloadKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Motion => "motion",
+            Self::PhotoScroll => "photo-scroll",
+        }
+    }
+}
+
+#[cfg(windows)]
 #[derive(Clone, Serialize)]
 struct FullSuiteReport {
     terminal: Vec<TerminalQualityReport>,
@@ -102,6 +121,7 @@ struct FullSuiteReport {
 #[cfg(windows)]
 #[derive(Clone, Serialize)]
 struct AvProfileResult {
+    workload: String,
     profile: String,
     video: VideoRunReport,
     audio: AudioRunReport,
@@ -112,6 +132,7 @@ struct AvProfileResult {
 struct Cli {
     profiles: Vec<NetworkProfile>,
     codecs: Vec<VideoCodec>,
+    workloads: Vec<WorkloadKind>,
     transport: TransportMode,
     audio_transport: AudioTransport,
     size: [u32; 2],
@@ -126,6 +147,7 @@ fn parse_cli() -> Result<Cli> {
     let mut args = std::env::args().skip(1);
     let mut profile_arg = "all".to_owned();
     let mut codec_arg = "both".to_owned();
+    let mut workload_arg = "all".to_owned();
     let mut transport = TransportMode::Arv2;
     let mut audio_transport = AudioTransport::Datagram;
     let mut size = [2880u32, 1824u32];
@@ -138,6 +160,7 @@ fn parse_cli() -> Result<Cli> {
         match arg.as_str() {
             "--profile" => profile_arg = args.next().context("--profile requires a value")?,
             "--codec" => codec_arg = args.next().context("--codec requires a value")?,
+            "--workload" => workload_arg = args.next().context("--workload requires a value")?,
             "--transport" => {
                 let v = args.next().context("--transport requires a value")?;
                 transport = match v.to_ascii_lowercase().as_str() {
@@ -193,9 +216,17 @@ fn parse_cli() -> Result<Cli> {
         other => anyhow::bail!("unknown --codec {other} (expected hevc|h264|both)"),
     };
 
+    let workloads = match workload_arg.to_ascii_lowercase().as_str() {
+        "motion" => vec![WorkloadKind::Motion],
+        "photo-scroll" | "photo" => vec![WorkloadKind::PhotoScroll],
+        "all" => vec![WorkloadKind::Motion, WorkloadKind::PhotoScroll],
+        other => anyhow::bail!("unknown --workload {other} (expected motion|photo-scroll|all)"),
+    };
+
     Ok(Cli {
         profiles,
         codecs,
+        workloads,
         transport,
         audio_transport,
         size,
@@ -343,8 +374,8 @@ fn run_terminal_quality_test(
     let background_static_psnr_db = psnr_bgra(&bg_ref, &bg_decoded, size, Some(scene.upper_static_roi));
 
     // 2. Promote Background -> Active: mirror `MediaStream::set_video_tier(Active)` +
-    //    `encoder_worker`'s `major_idr_upgrade` clean reconfigure so VBV expands to
-    //    full Active headroom for crisp high-DPI text.
+    //    `encoder_worker`'s `major_idr_upgrade` clean reconfigure + 120 ms idle settle
+    //    (`set_max_qp(Some(20))`) so static high-DPI text snaps near the NV12 ceiling.
     let (active_mean, active_peak) =
         bitrate_for_size_codec_scaled(size, VideoTier::Active, codec, 100);
     enc.reconfigure(
@@ -370,7 +401,13 @@ fn run_terminal_quality_test(
     let promoted_img = device.upload(PixelFormat::Bgra8, size, &promoted_ref, size[0] * 4)?;
     let pkt = enc.encode(&promoted_img, take_ts(&mut ts), wait())?;
     let active_idr_bytes = pkt.data().len();
-    let dec_nv12 = dec.decode_native(&pkt, wait())?;
+    let _ = dec.decode_native(&pkt, wait())?;
+    // Simulate the real 120 ms idle pause VBV drain + static settle pass (`MaxQP = 20`).
+    ts += 1_200_000;
+    let _ = enc.set_max_qp(Some(20));
+    let settle_pkt = enc.encode(&promoted_img, take_ts(&mut ts), wait())?;
+    let _ = enc.set_max_qp(None);
+    let dec_nv12 = dec.decode_native(&settle_pkt, wait())?;
     let promoted_decoded = converter
         .to_bgra(dec_nv12.image())?
         .crop([0, 0], size)?
@@ -481,8 +518,9 @@ fn run_terminal_quality_test(
 /// Pre-uploaded VRAM frame ring for exact 60.0 FPS zero-CPU-jitter video generation.
 #[cfg(windows)]
 struct PrebakedVideo {
+    kind: WorkloadKind,
     size: [u32; 2],
-    /// 4 scenes x 15 frames = 60 distinct high-detail GPU textures.
+    /// Distinct pre-rendered GPU textures cycled smoothly at 60 FPS.
     gpu_frames: Vec<Image>,
     /// Keep CPU reference copies for a deterministic subset of frames to compute exact PSNR.
     cpu_refs: HashMap<usize, Vec<u8>>,
@@ -490,25 +528,44 @@ struct PrebakedVideo {
 
 #[cfg(windows)]
 impl PrebakedVideo {
-    fn build(device: &Arc<Device>, size: [u32; 2]) -> Result<Self> {
-        let generator = MotionVideoGenerator::new(size);
-        let mut gpu_frames = Vec::with_capacity(60);
+    fn build(device: &Arc<Device>, size: [u32; 2], kind: WorkloadKind) -> Result<Self> {
+        let mut gpu_frames = Vec::with_capacity(64);
         let mut cpu_refs = HashMap::new();
-        // 4 visual scenes (15 motion frames each) -> scene cuts every 120 real frames (2 s)
-        // while every single 60 fps frame moves continuously without repeating adjacent frames.
-        for scene in 0..4u32 {
-            for step in 0..15u32 {
-                let frame_idx = scene * 120 + step * 4;
-                let bgra = generator.render(frame_idx);
-                let img = device.upload(PixelFormat::Bgra8, size, &bgra, size[0] * 4)?;
-                let slot = gpu_frames.len();
-                if step == 0 || step == 7 {
-                    cpu_refs.insert(slot, bgra);
+        match kind {
+            WorkloadKind::Motion => {
+                let generator = MotionVideoGenerator::new(size);
+                // 4 visual scenes (15 motion frames each) -> scene cuts every 120 real frames (2 s)
+                // while every single 60 fps frame moves continuously without repeating adjacent frames.
+                for scene in 0..4u32 {
+                    for step in 0..15u32 {
+                        let frame_idx = scene * 120 + step * 4;
+                        let bgra = generator.render(frame_idx);
+                        let img = device.upload(PixelFormat::Bgra8, size, &bgra, size[0] * 4)?;
+                        let slot = gpu_frames.len();
+                        if step == 0 || step == 7 {
+                            cpu_refs.insert(slot, bgra);
+                        }
+                        gpu_frames.push(img);
+                    }
                 }
-                gpu_frames.push(img);
+            }
+            WorkloadKind::PhotoScroll => {
+                let generator = PhotoMasonryScrollGenerator::new(size);
+                // 64 sequential scroll positions (64 px/frame = 3840 px/s continuous touchpad flick
+                // over a 4096 px tall 5-column photographic masonry feed).
+                for step in 0..64u32 {
+                    let bgra = generator.render(step * 64);
+                    let img = device.upload(PixelFormat::Bgra8, size, &bgra, size[0] * 4)?;
+                    let slot = gpu_frames.len();
+                    if step % 16 == 0 {
+                        cpu_refs.insert(slot, bgra);
+                    }
+                    gpu_frames.push(img);
+                }
             }
         }
         Ok(Self {
+            kind,
             size,
             gpu_frames,
             cpu_refs,
@@ -516,9 +573,14 @@ impl PrebakedVideo {
     }
 
     fn slot_for_frame(&self, frame_idx: u64) -> usize {
-        let scene = ((frame_idx / 120) % 4) as usize;
-        let step = (frame_idx % 15) as usize;
-        scene * 15 + step
+        match self.kind {
+            WorkloadKind::Motion => {
+                let scene = ((frame_idx / 120) % 4) as usize;
+                let step = (frame_idx % 15) as usize;
+                scene * 15 + step
+            }
+            WorkloadKind::PhotoScroll => (frame_idx as usize) % self.gpu_frames.len(),
+        }
     }
 }
 
@@ -1200,7 +1262,8 @@ async fn run_concurrent_av(
     let tx_pkts = audio_tx_packets.load(Ordering::Relaxed);
     let rx_pkts = audio_rx_seqs.lock().unwrap().len() as u64;
     let lost_pkts = tx_pkts.saturating_sub(rx_pkts);
-    let (waveform_glitches, max_silence_gap_ms) = analyze_rendered_audio(&speaker_pcm);
+    let (waveform_glitches, max_silence_gap_ms, max_pitch_error_cents) =
+        analyze_rendered_audio(&speaker_pcm);
     buf_samples.sort_unstable();
     let buf_pct = |p: f64| -> u32 {
         if buf_samples.is_empty() {
@@ -1239,6 +1302,7 @@ async fn run_concurrent_av(
         max_silence_gap_ms,
         overrun_dropped_ms: overrun_ms,
         waveform_glitches,
+        max_pitch_error_cents,
         buf_min_ms: buf_samples.first().copied().unwrap_or(0),
         buf_p50_ms: buf_pct(0.50),
         buf_p95_ms: buf_pct(0.95),
@@ -1247,6 +1311,7 @@ async fn run_concurrent_av(
     };
 
     Ok(AvProfileResult {
+        workload: video_pool.kind.label().to_owned(),
         profile: profile.name.to_owned(),
         video: video_report,
         audio: audio_report,
@@ -1309,10 +1374,14 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
         }
     }
     for run in &suite.av_runs {
-        let tag = format!("{}/{}/{}", run.profile, run.video.codec, run.video.transport);
+        let tag = format!(
+            "{}/{}/{}/{}",
+            run.workload, run.profile, run.video.codec, run.video.transport
+        );
         if run.video.codec_fallbacks > 0 {
             failures.push(format!("[{tag}] codec decode fallbacks = {}", run.video.codec_fallbacks));
         }
+        let is_photo = run.workload == "photo-scroll";
         match run.profile.as_str() {
             "lan-clean" => {
                 if run.video.delivered_fps < 55.0 {
@@ -1327,23 +1396,38 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                         run.audio.waveform_glitches, run.audio.underruns
                     ));
                 }
+                if run.video.quic_cwnd_kb > 512 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi cwnd runaway {} KiB > 512 KiB",
+                        run.video.quic_cwnd_kb
+                    ));
+                }
+                if run.audio.max_pitch_error_cents > 4.0 {
+                    failures.push(format!(
+                        "[{tag}] LAN audio pitch error {:.2} cents > 4.0 cents",
+                        run.audio.max_pitch_error_cents
+                    ));
+                }
             }
             "tailscale-wifi" => {
-                if run.video.delivered_fps < 54.0 {
-                    failures.push(format!("[{tag}] Wi-Fi FPS {:.1} < 54.0", run.video.delivered_fps));
+                let min_fps = if is_photo { 52.0 } else { 54.0 };
+                let max_e2e_p95 = if is_photo { 65.0 } else { 55.0 };
+                let min_psnr = if is_photo { 32.0 } else { 40.0 };
+                if run.video.delivered_fps < min_fps {
+                    failures.push(format!("[{tag}] Wi-Fi FPS {:.1} < {min_fps:.1}", run.video.delivered_fps));
                 }
-                if run.video.e2e_p95_ms > 55.0 {
-                    failures.push(format!("[{tag}] Wi-Fi E2E p95 {:.1}ms > 55ms", run.video.e2e_p95_ms));
+                if run.video.e2e_p95_ms > max_e2e_p95 {
+                    failures.push(format!("[{tag}] Wi-Fi E2E p95 {:.1}ms > {max_e2e_p95:.1}ms", run.video.e2e_p95_ms));
                 }
-                if run.video.rate_scale_min_pct < 85 {
+                if !is_photo && run.video.rate_scale_min_pct < 85 {
                     failures.push(format!(
                         "[{tag}] Wi-Fi rate_scale_min {}% < 85% (backoffs={})",
                         run.video.rate_scale_min_pct, run.video.rate_backoffs
                     ));
                 }
-                if run.video.psnr_mean_db < 40.0 {
+                if run.video.psnr_mean_db < min_psnr {
                     failures.push(format!(
-                        "[{tag}] Wi-Fi mean PSNR {:.1} dB < 40.0 dB",
+                        "[{tag}] Wi-Fi mean PSNR {:.1} dB < {min_psnr:.1} dB",
                         run.video.psnr_mean_db
                     ));
                 }
@@ -1371,11 +1455,24 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                         run.audio.waveform_glitches
                     ));
                 }
+                if run.video.quic_cwnd_kb > 512 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi cwnd runaway {} KiB > 512 KiB",
+                        run.video.quic_cwnd_kb
+                    ));
+                }
+                if run.audio.max_pitch_error_cents > 4.0 {
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi audio pitch error {:.2} cents > 4.0 cents",
+                        run.audio.max_pitch_error_cents
+                    ));
+                }
             }
             "tailscale-congested" => {
-                if run.video.delivered_fps < 40.0 {
+                let min_fps = if is_photo { 32.0 } else { 40.0 };
+                if run.video.delivered_fps < min_fps {
                     failures.push(format!(
-                        "[{tag}] Congested FPS {:.1} < 40.0",
+                        "[{tag}] Congested FPS {:.1} < {min_fps:.1}",
                         run.video.delivered_fps
                     ));
                 }
@@ -1389,6 +1486,12 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                     failures.push(format!(
                         "[{tag}] Congested audio underruns={} > 1 (silence={:.1}ms)",
                         run.audio.underruns, run.audio.silence_fill_ms
+                    ));
+                }
+                if run.audio.max_pitch_error_cents > 5.0 {
+                    failures.push(format!(
+                        "[{tag}] Congested audio pitch error {:.2} cents > 5.0 cents",
+                        run.audio.max_pitch_error_cents
                     ));
                 }
             }
@@ -1446,79 +1549,92 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!("\nPre-uploading {}x{} 60 FPS motion video frames to GPU VRAM...", cli.size[0], cli.size[1]);
-    let video_pool = Arc::new(PrebakedVideo::build(&device, cli.size)?);
     let (server_id, client_id) = make_identities()?;
 
-    println!("\n--- [2] Concurrent 60 FPS Video + 100 Hz Opus Audio over UdpNetEm ---");
-    println!(
-        "{:<19} {:<5} {:<4} | {:>5} {:>6} {:>6} {:>4}/{:<3} {:>7} {:>6} {:>4}/{:<2} {:>5} | {:>5} {:>4} {:>5} {:>6} {:>4} {:>9}",
-        "Profile",
-        "Codec",
-        "Tr",
-        "FPS",
-        "E2E50",
-        "E2E95",
-        "H50",
-        "S100",
-        "PSNR",
-        "Mbps",
-        "Sc%",
-        "BO",
-        "Loss%",
-        "ALos%",
-        "PLC",
-        "Undr",
-        "SilMs",
-        "Glt",
-        "Buf50/Tgt"
-    );
+    for &workload_kind in &cli.workloads {
+        println!(
+            "\nPre-uploading {}x{} 60 FPS [{}] frames to GPU VRAM...",
+            cli.size[0],
+            cli.size[1],
+            workload_kind.label()
+        );
+        let video_pool = Arc::new(PrebakedVideo::build(&device, cli.size, workload_kind)?);
 
-    for profile in &cli.profiles {
-        for &codec in &cli.codecs {
-            if codec == VideoCodec::Hevc && (!hevc_enc || !hevc_dec) {
-                continue;
+        println!(
+            "\n--- [2: {}] Concurrent 60 FPS Video + 100 Hz Opus Audio over UdpNetEm ---",
+            workload_kind.label()
+        );
+        println!(
+            "{:<19} {:<5} {:<4} | {:>5} {:>6} {:>6} {:>4}/{:<3} {:>7} {:>6} {:>4}/{:<2} {:>5} | {:>5} {:>4} {:>5} {:>6} {:>4} {:>6} {:>9}",
+            "Profile",
+            "Codec",
+            "Tr",
+            "FPS",
+            "E2E50",
+            "E2E95",
+            "H50",
+            "S100",
+            "PSNR",
+            "Mbps",
+            "Sc%",
+            "BO",
+            "Loss%",
+            "ALos%",
+            "PLC",
+            "Undr",
+            "SilMs",
+            "Glt",
+            "PitchC",
+            "Buf50/Tgt"
+        );
+
+        for profile in &cli.profiles {
+            for &codec in &cli.codecs {
+                if codec == VideoCodec::Hevc && (!hevc_enc || !hevc_dec) {
+                    continue;
+                }
+                let res = run_concurrent_av(
+                    &device,
+                    &video_pool,
+                    &server_id,
+                    &client_id,
+                    *profile,
+                    codec,
+                    cli.transport,
+                    cli.audio_transport,
+                    cli.seconds,
+                )
+                .await?;
+                let v = &res.video;
+                let a = &res.audio;
+                println!(
+                    "{:<19} {:<5} {:<4} | {:>5.1} {:>5.1}m {:>5.1}m {:>4}/{:<3} {:>5.1}dB {:>5.1}M {:>3}%/{:<2} {:>4.2}% (q:{:>3}/l:{:<3}) | {:>4.2}% {:>4} {:>5} {:>5.1}m {:>4} {:>5.2}c {:>3}m/{:<3}m",
+                    res.profile,
+                    v.codec,
+                    v.transport,
+                    v.delivered_fps,
+                    v.e2e_p50_ms,
+                    v.e2e_p95_ms,
+                    v.hitches_gt_50ms,
+                    v.stalls_gt_100ms,
+                    v.psnr_mean_db,
+                    v.wire_mbps,
+                    v.rate_scale_min_pct,
+                    v.rate_backoffs,
+                    v.quic_lost_pct,
+                    res.netem.downlink_dropped_queue,
+                    res.netem.downlink_dropped_loss,
+                    a.lost_pct,
+                    a.plc_frames,
+                    a.underruns,
+                    a.silence_fill_ms,
+                    a.waveform_glitches,
+                    a.max_pitch_error_cents,
+                    a.buf_p50_ms,
+                    a.final_target_ms,
+                );
+                suite.av_runs.push(res);
             }
-            let res = run_concurrent_av(
-                &device,
-                &video_pool,
-                &server_id,
-                &client_id,
-                *profile,
-                codec,
-                cli.transport,
-                cli.audio_transport,
-                cli.seconds,
-            )
-            .await?;
-            let v = &res.video;
-            let a = &res.audio;
-            println!(
-                "{:<19} {:<5} {:<4} | {:>5.1} {:>5.1}m {:>5.1}m {:>4}/{:<3} {:>5.1}dB {:>5.1}M {:>3}%/{:<2} {:>4.2}% (q:{:>3}/l:{:<3}) | {:>4.2}% {:>4} {:>5} {:>5.1}m {:>4} {:>3}m/{:<3}m",
-                res.profile,
-                v.codec,
-                v.transport,
-                v.delivered_fps,
-                v.e2e_p50_ms,
-                v.e2e_p95_ms,
-                v.hitches_gt_50ms,
-                v.stalls_gt_100ms,
-                v.psnr_mean_db,
-                v.wire_mbps,
-                v.rate_scale_min_pct,
-                v.rate_backoffs,
-                v.quic_lost_pct,
-                res.netem.downlink_dropped_queue,
-                res.netem.downlink_dropped_loss,
-                a.lost_pct,
-                a.plc_frames,
-                a.underruns,
-                a.silence_fill_ms,
-                a.waveform_glitches,
-                a.buf_p50_ms,
-                a.final_target_ms,
-            );
-            suite.av_runs.push(res);
         }
     }
 

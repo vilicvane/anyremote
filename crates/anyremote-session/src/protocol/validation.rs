@@ -1065,6 +1065,12 @@ impl ServerEvent {
                             .any(|other| other.window_id == item.window_id),
                         "duplicate media controls window identity"
                     );
+                    for text in [&item.title, &item.artist].into_iter().flatten() {
+                        anyhow::ensure!(
+                            text.chars().count() <= 256 && !text.contains('\0'),
+                            "invalid media control metadata text"
+                        );
+                    }
                 }
             }
             Self::MediaControlInvoked { window_id, .. } => {

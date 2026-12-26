@@ -96,6 +96,7 @@ pub struct AudioRunReport {
     pub max_silence_gap_ms: f64,
     pub overrun_dropped_ms: f64,
     pub waveform_glitches: u64,
+    pub max_pitch_error_cents: f64,
     pub buf_min_ms: u32,
     pub buf_p50_ms: u32,
     pub buf_p95_ms: u32,
@@ -104,19 +105,19 @@ pub struct AudioRunReport {
 }
 
 /// Analyze rendered 48 kHz stereo PCM (`440 Hz` L, `660 Hz` R, `amp = 12_000`)
-/// after initial startup ramp to detect every audible click/pop/phase-skip and
-/// contiguous silence dropout.
-pub fn analyze_rendered_audio(pcm: &[i16]) -> (u64, f64) {
+/// after initial startup ramp to detect every audible click/pop/phase-skip,
+/// contiguous silence dropout, and musical pitch error in cents (100 ms windows).
+pub fn analyze_rendered_audio(pcm: &[i16]) -> (u64, f64, f64) {
     // Skip first 100 ms (startup fade) and last 50 ms (teardown).
     let start_frame = 4_800usize;
     let total_frames = pcm.len() / 2;
     if total_frames <= start_frame + 2_400 {
-        return (0, 0.0);
+        return (0, 0.0, 0.0);
     }
     let end_frame = total_frames - 2_400;
     // Theoretical max adjacent delta for 660 Hz @ 48 kHz, amp=12_000 is ~1_037.
-    // Even with 1.02x micro-resampling + Opus coding error, clean audio stays
-    // well under 2_400; clicks/phase jumps/underrun edges exceed 2_600.
+    // Clean WSOLA + Opus coding error stays well under 2_400; clicks/phase
+    // jumps/underrun edges exceed 2_600.
     const GLITCH_DELTA: i32 = 2_600;
     const SILENCE_AMP: i16 = 24;
 
@@ -154,5 +155,56 @@ pub fn analyze_rendered_audio(pcm: &[i16]) -> (u64, f64) {
     } else {
         0.0
     };
-    (glitches, max_silence_ms)
+
+    // Estimate worst-case pitch deviation in cents over continuous non-silent
+    // 100 ms sliding windows on the 440 Hz left channel (zero-crossing period).
+    // Windows containing an underrun silence dropout or 2 ms fade-in ramp edge
+    // are already counted strictly by `underruns`, `silence_fill_ms`, and
+    // `waveform_glitches` and skipped here so dropout phase jumps don't masquerade
+    // as pitch drift.
+    let win = 4_800usize;
+    let hop = 2_400usize;
+    let mut max_pitch_error_cents = 0.0f64;
+    let mut wstart = start_frame;
+    while wstart + win <= end_frame {
+        let mut crossings = Vec::with_capacity(64);
+        let mut has_dropout = false;
+        let mut block_peak = 0i16;
+        let mut block_len = 0usize;
+        for f in (wstart + 1)..(wstart + win) {
+            let a = f64::from(pcm[(f - 1) * 2]);
+            let b_raw = pcm[f * 2];
+            let b = f64::from(b_raw);
+            block_peak = block_peak.max(b_raw.saturating_abs());
+            block_len += 1;
+            if block_len == 192 {
+                // Any 4 ms block below -24 dBFS inside a steady 12,000-amp tone
+                // indicates an underrun dropout or fade-in ramp edge.
+                if block_peak < 1_500 {
+                    has_dropout = true;
+                    break;
+                }
+                block_peak = 0;
+                block_len = 0;
+            }
+            if a <= 0.0 && b > 0.0 {
+                let frac = -a / (b - a);
+                crossings.push((f - wstart - 1) as f64 + frac);
+            }
+        }
+        if !has_dropout && crossings.len() >= 20 {
+            let span = crossings[crossings.len() - 1] - crossings[0];
+            let cycles = (crossings.len() - 1) as f64;
+            if span > 100.0 {
+                let est_hz = cycles * 48_000.0 / span;
+                let cents = (1200.0 * (est_hz / 440.0).log2()).abs();
+                if cents > max_pitch_error_cents {
+                    max_pitch_error_cents = cents;
+                }
+            }
+        }
+        wstart += hop;
+    }
+
+    (glitches, max_silence_ms, max_pitch_error_cents)
 }

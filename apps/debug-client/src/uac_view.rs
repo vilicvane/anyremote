@@ -839,6 +839,11 @@ unsafe extern "system" fn uac_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = (wparam.0 & 0xFFFF) as u16;
+            if matches!(vk, 0xAD..=0xB3) {
+                // Keep hardware volume and media transport keys strictly local.
+                // SAFETY: delegate unmodified message to DefWindowProcW.
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
             let alt_held = (lparam.0 & (1 << 29)) != 0;
             if down && vk == VK_F4.0 && alt_held {

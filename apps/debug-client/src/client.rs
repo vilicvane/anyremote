@@ -2732,6 +2732,80 @@ fn run_viewer(
     let modal = pump.clone();
     let handler = viewer::ModalService::install(move || modal.try_borrow_mut().ok()?.service());
     let result = (|| -> Result<()> {
+        // Reusable high-resolution waitable timer so short deadlines (such as
+        // 8 ms / 125 Hz Precision Touchpad scroll coalescing) fire accurately
+        // instead of quantizing to Windows's 15.625 ms default timer tick.
+        struct HighResTimer(Option<windows::Win32::Foundation::HANDLE>);
+        impl HighResTimer {
+            fn new() -> Self {
+                use windows::Win32::System::Threading::{
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+                    TIMER_ALL_ACCESS,
+                };
+                // SAFETY: unnamed manual-reset high-res waitable timer owned by this loop.
+                let handle = unsafe {
+                    CreateWaitableTimerExW(
+                        None,
+                        None,
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS.0,
+                    )
+                    .ok()
+                };
+                Self(handle)
+            }
+            fn wait(&self, timeout_ms: u32) -> Result<()> {
+                use windows::Win32::System::Threading::SetWaitableTimer;
+                if let Some(handle) = self.0
+                    && timeout_ms > 0
+                    && timeout_ms <= 60
+                {
+                    let due_100ns = -(i64::from(timeout_ms) * 10_000);
+                    // SAFETY: `handle` is live for the duration of this wait.
+                    let armed = unsafe {
+                        SetWaitableTimer(handle, &due_100ns, 0, None, None, false).is_ok()
+                    };
+                    if armed {
+                        let handles = [handle];
+                        // SAFETY: single owned timer handle; messages also wake immediately.
+                        ensure!(
+                            unsafe {
+                                MsgWaitForMultipleObjectsEx(
+                                    Some(&handles),
+                                    u32::MAX,
+                                    QS_ALLINPUT,
+                                    MWMO_INPUTAVAILABLE,
+                                )
+                            } != WAIT_FAILED,
+                            "viewer high-res timer message wait failed"
+                        );
+                        return Ok(());
+                    }
+                }
+                ensure!(
+                    // SAFETY: no handle array; posted messages wake the GUI thread.
+                    unsafe {
+                        MsgWaitForMultipleObjectsEx(
+                            None,
+                            timeout_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        )
+                    } != WAIT_FAILED,
+                    "viewer message wait failed"
+                );
+                Ok(())
+            }
+        }
+        impl Drop for HighResTimer {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    // SAFETY: owned handle closed once after wait loop exits.
+                    let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+                }
+            }
+        }
+        let high_res_timer = HighResTimer::new();
         loop {
             let mut message = MSG::default();
             // SAFETY: dispatch only this thread's messages. Release the state
@@ -2765,13 +2839,7 @@ fn run_viewer(
             if timeout == 0 {
                 continue;
             }
-            ensure!(
-                // SAFETY: no handle array; posted messages wake the GUI thread.
-                unsafe {
-                    MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                } != WAIT_FAILED,
-                "viewer message wait failed"
-            );
+            high_res_timer.wait(timeout)?;
         }
         Ok(())
     })();
@@ -2996,7 +3064,8 @@ impl ViewerPump {
         let timeout = deadline.map_or(u32::MAX, |deadline| {
             deadline
                 .saturating_duration_since(Instant::now())
-                .as_millis()
+                .as_nanos()
+                .div_ceil(1_000_000)
                 .min(u128::from(u32::MAX - 1)) as u32
         });
         Ok(timeout)

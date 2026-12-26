@@ -173,7 +173,10 @@ pub(crate) fn measure_occluded_attachments<'a>(
     let mut occluders = Vec::new();
 
     for (attachment, viewer) in viewers {
-        if viewer.state.drag_passthrough.get() || viewer.hwnd == foreground {
+        if viewer.state.drag_passthrough.get()
+            || viewer.hwnd == foreground
+            || viewer.state.presented.borrow().is_none()
+        {
             continue;
         }
         // SAFETY: read-only visibility/minimized checks on our owned viewer HWNDs.

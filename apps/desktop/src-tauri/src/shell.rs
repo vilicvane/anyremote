@@ -103,6 +103,17 @@ pub(crate) fn apply_remote_media_controls(
 }
 
 #[cfg(windows)]
+pub(crate) fn sync_unmapped_remote_media_controls(
+    sessions: Vec<(
+        String,
+        anyremote_session::WindowMediaControls,
+        std::sync::Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>,
+    )>,
+) {
+    mapped_assets::sync_unmapped_media_controls(sessions);
+}
+
+#[cfg(windows)]
 pub(crate) fn invalidate_remote_preview(
     app: &tauri::AppHandle,
     key: String,

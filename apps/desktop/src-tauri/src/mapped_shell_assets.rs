@@ -1,7 +1,9 @@
-//! Each native HWND owns its HICON, Explorer progress, and lazy SMTC
-//! thumbnail toolbar on the viewer STA.
+//! Each native HWND owns its HICON, Explorer progress, lazy SMTC
+//! thumbnail toolbar, and client-side Windows SMTC session on the viewer STA.
 //! Remote updates carry a connection-qualified window identity.
 use super::{taskbar, windows::Icon};
+#[path = "mapped_smtc.rs"]
+mod smtc;
 use anyremote_session::{
     MediaControlAction, TaskbarProgress, TaskbarState, WindowAsset, WindowAssetKind,
     WindowMediaControls,
@@ -42,6 +44,9 @@ pub(super) type MediaInvoker = Arc<dyn Fn(MediaControlAction) + Send + Sync>;
 
 thread_local! {
     static MAPPED: RefCell<BTreeMap<isize,Rc<Mapped>>> = const { RefCell::new(BTreeMap::new()) };
+    static UNMAPPED_SMTC: RefCell<Option<smtc::FallbackProxy>> = const { RefCell::new(None) };
+    static LAST_REMOTE_CONTROLS: RefCell<Vec<(String, WindowMediaControls, MediaInvoker)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 struct Mapped {
@@ -52,10 +57,11 @@ struct Mapped {
     icon: RefCell<Option<Rc<Icon>>>,
     taskbar: RefCell<Option<ITaskbarList3>>,
     progress: Cell<Option<TaskbarProgress>>,
-    media_controls: Cell<Option<WindowMediaControls>>,
+    media_controls: RefCell<Option<WindowMediaControls>>,
     thumbbar_added: Cell<bool>,
     media_icons: RefCell<Option<[taskbar::Icon; 4]>>,
     media_invoker: RefCell<Option<MediaInvoker>>,
+    smtc: RefCell<Option<smtc::WindowSmtc>>,
 }
 
 fn progress_value(progress: Option<TaskbarProgress>) -> (TBPFLAG, Option<(u64, u64)>) {
@@ -89,7 +95,9 @@ fn thumbbar_action(wparam: WPARAM) -> Option<MediaControlAction> {
     }
 }
 
-fn button_flags(controls: Option<WindowMediaControls>) -> [windows::Win32::UI::Shell::THUMBBUTTONFLAGS; 3] {
+fn button_flags(
+    controls: Option<&WindowMediaControls>,
+) -> [windows::Win32::UI::Shell::THUMBBUTTONFLAGS; 3] {
     let Some(c) = controls else {
         return [THBF_HIDDEN, THBF_HIDDEN, THBF_HIDDEN];
     };
@@ -109,7 +117,10 @@ impl Mapped {
         self.icon.replace(icon);
     }
 
-    fn build_thumb_buttons(&self, controls: Option<WindowMediaControls>) -> Result<[THUMBBUTTON; 3]> {
+    fn build_thumb_buttons(
+        &self,
+        controls: Option<&WindowMediaControls>,
+    ) -> Result<[THUMBBUTTON; 3]> {
         if self.media_icons.borrow().is_none() {
             let icons = [
                 taskbar::make_icon(0)?,
@@ -148,18 +159,45 @@ impl Mapped {
         }))
     }
 
+    fn update_window_smtc(&self) {
+        let controls = self.media_controls.borrow().clone();
+        let invoker = self.media_invoker.borrow().clone();
+        let mut slot = self.smtc.borrow_mut();
+        if let Some(ctrl) = controls.as_ref() {
+            if slot.is_none() {
+                match smtc::WindowSmtc::new(self.hwnd, invoker.clone()) {
+                    Ok(instance) => *slot = Some(instance),
+                    Err(error) => {
+                        diagnostic!("Cannot create mapped window SMTC bridge: {error}");
+                        return;
+                    }
+                }
+            }
+            if let Some(instance) = slot.as_mut() {
+                instance.set_invoker(invoker);
+                if let Err(error) = instance.apply(self.hwnd, Some(ctrl)) {
+                    diagnostic!("Cannot update mapped window SMTC bridge: {error}");
+                }
+            }
+        } else if let Some(instance) = slot.as_mut() {
+            instance.set_invoker(None);
+            let _ = instance.clear();
+        }
+    }
+
     fn update_media_controls(&self) -> Result<()> {
+        self.update_window_smtc();
         let Some(taskbar) = self.taskbar.borrow().clone() else {
             return Ok(());
         };
-        let controls = self.media_controls.get();
+        let controls = self.media_controls.borrow().clone();
         if !self.thumbbar_added.get() {
             // Lazy install: never reserve a thumbnail toolbar slot on non-media
             // windows until SMTC actually publishes active controls for it.
             if controls.is_none() {
                 return Ok(());
             }
-            let buttons = self.build_thumb_buttons(controls)?;
+            let buttons = self.build_thumb_buttons(controls.as_ref())?;
             // SAFETY: invoked on the owning STA after TaskbarButtonCreated;
             // ThumbBarAddButtons is called at most once per taskbar button epoch.
             unsafe {
@@ -168,7 +206,7 @@ impl Mapped {
             self.thumbbar_added.set(true);
             return Ok(());
         }
-        let buttons = self.build_thumb_buttons(controls)?;
+        let buttons = self.build_thumb_buttons(controls.as_ref())?;
         // SAFETY: toolbar was already added on this HWND with stable button IDs.
         unsafe { taskbar.ThumbBarUpdateButtons(self.hwnd, &buttons) }
     }
@@ -208,6 +246,8 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>)
     let mapped = if let Some(mapped) = existing {
         if mapped.key.borrow().as_deref() == key {
             mapped.media_invoker.replace(invoker);
+            mapped.update_window_smtc();
+            refresh_unmapped_smtc();
             return Ok(());
         }
         mapped
@@ -227,10 +267,11 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>)
             )?),
             taskbar: Default::default(),
             progress: Cell::new(None),
-            media_controls: Cell::new(None),
+            media_controls: RefCell::new(None),
             thumbbar_added: Cell::new(false),
             media_icons: Default::default(),
             media_invoker: Default::default(),
+            smtc: RefCell::new(None),
         });
         // SAFETY: the subclass uses thread-local ownership and no raw Rust pointer.
         if !unsafe { SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) }.as_bool() {
@@ -246,9 +287,11 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>)
     mapped.media_invoker.replace(invoker);
     mapped.set_icon(None);
     mapped.progress.set(None);
-    mapped.media_controls.set(None);
+    mapped.media_controls.replace(None);
     mapped.update_progress()?;
-    mapped.update_media_controls()
+    mapped.update_media_controls()?;
+    refresh_unmapped_smtc();
+    Ok(())
 }
 
 fn bound(key: &str) -> Option<Rc<Mapped>> {
@@ -291,10 +334,55 @@ pub(super) fn apply_media_controls(
     let Some(mapped) = bound(key) else {
         return Ok(());
     };
-    if mapped.media_controls.replace(controls) == controls {
+    if *mapped.media_controls.borrow() == controls {
         return Ok(());
     }
+    mapped.media_controls.replace(controls);
     mapped.update_media_controls()
+}
+
+/// Synchronize the fallback client SMTC proxy for remote media sessions whose
+/// source window is not currently mapped to any local HWND (for example in
+/// full-desktop mode or while a player is minimized to the remote tray).
+pub(super) fn sync_unmapped_media_controls(
+    sessions: Vec<(String, WindowMediaControls, MediaInvoker)>,
+) {
+    LAST_REMOTE_CONTROLS.with_borrow_mut(|slot| *slot = sessions);
+    refresh_unmapped_smtc();
+}
+
+fn refresh_unmapped_smtc() {
+    let selected = LAST_REMOTE_CONTROLS.with_borrow(|sessions| {
+        let mut unmapped = sessions
+            .iter()
+            .filter(|(key, _, _)| bound(key).is_none());
+        let mut fallback = None;
+        for (_, ctrl, invoker) in &mut unmapped {
+            if ctrl.playing {
+                return Some((ctrl.clone(), invoker.clone()));
+            }
+            if fallback.is_none() {
+                fallback = Some((ctrl.clone(), invoker.clone()));
+            }
+        }
+        fallback
+    });
+    UNMAPPED_SMTC.with_borrow_mut(|slot| {
+        if selected.is_some() && slot.is_none() {
+            match smtc::FallbackProxy::new() {
+                Ok(proxy) => *slot = Some(proxy),
+                Err(error) => {
+                    diagnostic!("Cannot create fallback SMTC proxy: {error}");
+                    return;
+                }
+            }
+        }
+        if let Some(proxy) = slot.as_mut()
+            && let Err(error) = proxy.sync(selected)
+        {
+            diagnostic!("Cannot sync fallback SMTC proxy: {error}");
+        }
+    });
 }
 
 pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
@@ -346,11 +434,13 @@ unsafe extern "system" fn proc(
         {
             invoker(action);
         } else if msg == WM_NCDESTROY {
+            mapped.smtc.borrow_mut().take();
             // SAFETY: remove this subclass before the HWND can be reused.
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(proc), id);
             }
             MAPPED.with_borrow_mut(|windows| windows.remove(&(hwnd.0 as isize)));
+            refresh_unmapped_smtc();
         }
     }
     // SAFETY: forward original arguments. The local Rc retains both HICONs
@@ -470,12 +560,14 @@ mod tests {
     fn thumbbar_flags_and_command_decoding_match_smtc_state() {
         assert_eq!(button_flags(None), [THBF_HIDDEN, THBF_HIDDEN, THBF_HIDDEN]);
         assert_eq!(
-            button_flags(Some(WindowMediaControls {
+            button_flags(Some(&WindowMediaControls {
                 window_id: 7,
                 playing: true,
                 can_previous: false,
                 can_play_pause: true,
                 can_next: true,
+                title: None,
+                artist: None,
             })),
             [THBF_DISABLED, THBF_ENABLED, THBF_ENABLED]
         );

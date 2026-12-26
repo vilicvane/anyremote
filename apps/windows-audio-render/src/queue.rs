@@ -46,6 +46,23 @@ impl Queue {
         Some(frame)
     }
 
+    pub fn peek_frames_into(&self, count: usize, dst: &mut Vec<[i16; 2]>) -> usize {
+        let available = self.frames().min(count);
+        dst.reserve(available);
+        for i in 0..available {
+            if let Some(frame) = self.peek_frame(i) {
+                dst.push(frame);
+            }
+        }
+        available
+    }
+
+    pub fn discard_frames(&mut self, count: usize) -> usize {
+        let drop_frames = self.frames().min(count);
+        self.bytes.drain(..drop_frames * FRAME_BYTES);
+        drop_frames
+    }
+
     pub fn fill(&mut self, buffer: &mut [u8]) {
         debug_assert!(buffer.len().is_multiple_of(FRAME_BYTES) && buffer.len() <= self.bytes.len());
         let (head, tail) = self.bytes.as_slices();

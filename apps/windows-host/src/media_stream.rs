@@ -40,6 +40,9 @@ const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
 const ACTIVE_MAX_FPS: u16 = 60;
 const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
+/// Wait after the last active motion frame before emitting one low-QP static
+/// settle refinement pass (zero standing timer once settled).
+const IDLE_SETTLE_DELAY: Duration = Duration::from_millis(120);
 
 fn target_fps(tier: VideoTier) -> u16 {
     match tier {
@@ -281,6 +284,12 @@ pub(crate) struct MediaStream {
     /// (`Background` or `Occluded`) so promoting back to `Active` emits one
     /// crisp Active-bitrate IDR instead of retaining low-bitrate static text.
     degraded_reference: bool,
+    /// Actual tier & settle flag of the currently in-flight `EncoderWorker` job
+    /// so tier promotions arriving mid-encode never miss requesting a crisp IDR.
+    in_flight_job: Option<(VideoTier, bool)>,
+    /// One-shot deadline for emitting a crisp low-QP settle frame after motion
+    /// stops on an `Active` view; cleared immediately once settled.
+    idle_settle_at: Option<Instant>,
     video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     device: Arc<Device>,
@@ -331,6 +340,8 @@ impl MediaStream {
             preserve_alpha: options.preserve_alpha,
             video_tier: options.video_tier,
             degraded_reference: false,
+            in_flight_job: None,
+            idle_settle_at: None,
             video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
             compositor: Compositor::new(device.clone())?,
@@ -368,8 +379,11 @@ impl MediaStream {
             // example a newly attached window whose initial IDR encoded while
             // Background) with a single crisp Active-tier IDR.
             self.degraded_reference = false;
+            self.idle_settle_at = None;
             self.delivery.request_keyframe();
-        } else if was_occluded && tier != VideoTier::Occluded {
+        } else if tier != VideoTier::Active {
+            self.idle_settle_at = None;
+        } else if was_occluded {
             self.delivery.dirty(true);
         }
     }
@@ -519,13 +533,30 @@ impl MediaStream {
         self.delivery.sent(delivered);
     }
     pub fn discard_completion(&mut self, completion: Completion) {
+        self.in_flight_job = None;
         self.delivery.discard_completion(completion);
     }
     pub fn pending_wait_ms(&self) -> Option<u32> {
-        self.order
+        let surface_wait = self
+            .order
             .iter()
             .filter_map(|id| self.surfaces.get(id)?.pending_wait_ms())
-            .min()
+            .min();
+        let settle_wait = self.idle_settle_at.and_then(|at| {
+            (self.video_tier == VideoTier::Active
+                && self.rate_scale_pct >= 75
+                && self.delivery.idle())
+            .then(|| {
+                at.saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(u128::from(u32::MAX - 1)) as u32
+            })
+        });
+        match (surface_wait, settle_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> bool {
@@ -537,11 +568,32 @@ impl MediaStream {
         )
     }
     pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
+        let mut motion_dirty = false;
         if let Some(visual) = &mut self.drag_visual {
-            self.delivery.dirty(visual.poll());
+            let changed = visual.poll();
+            motion_dirty |= changed;
+            self.delivery.dirty(changed);
         }
         for surface in self.surfaces.values_mut() {
-            self.delivery.dirty(surface.poll()?);
+            let changed = surface.poll()?;
+            motion_dirty |= changed;
+            self.delivery.dirty(changed);
+        }
+        if motion_dirty {
+            self.idle_settle_at = None;
+        }
+        let mut idle_settle = false;
+        if !self.delivery.ready()
+            && self.video_tier == VideoTier::Active
+            && self.rate_scale_pct >= 75
+            && self.delivery.idle()
+            && self
+                .idle_settle_at
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            self.idle_settle_at = None;
+            self.delivery.dirty(true);
+            idle_settle = true;
         }
         if !self.delivery.ready() || self.order.is_empty() {
             return Ok(());
@@ -593,19 +645,28 @@ impl MediaStream {
         )?;
         scene.feedback = feedback.map(|(frame, origin, spec)| (spec, origin, frame.size()));
         scene.origin = origin;
-        let captured = scene
+        let base_captured = scene
             .surfaces
             .iter()
             .map(|s| s.captured)
             .chain(feedback.map(|(frame, _, _)| frame.timestamp_100ns()))
             .max()
             .context("empty capture scene")?;
+        // Advance NVENC timestamp by the real 120 ms idle pause on settle frames
+        // so the encoder's VBV leaky bucket drains and allocates fresh bits to
+        // refine post-scroll static text/photos instead of skipping macroblocks.
+        let captured = if idle_settle {
+            base_captured.saturating_add(1_200_000)
+        } else {
+            base_captured
+        };
         let mapping = ViewMapping::Window {
             window_id: self.root.id().value(),
             geometry: geometry(&scene.root, scene.origin),
             surfaces: scene.wire(),
         };
-        self.delivery.submit(
+        self.in_flight_job = Some((self.video_tier, idle_settle));
+        let submit = self.delivery.submit(
             worker,
             image,
             Picture {
@@ -616,13 +677,22 @@ impl MediaStream {
             },
             EncodeParams {
                 preserve_alpha: self.preserve_alpha,
+                idle_settle,
                 video_tier: self.video_tier,
                 video_codec: self.video_codec,
                 rate_scale_pct: self.rate_scale_pct,
             },
-        )
+        );
+        if submit.is_err() {
+            self.in_flight_job = None;
+        }
+        submit
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
+        let (encoded_tier, was_settle) = self
+            .in_flight_job
+            .take()
+            .unwrap_or((self.video_tier, false));
         let surfaces = &self.surfaces;
         let order = &self.order;
         let visual = &self.drag_visual;
@@ -644,10 +714,25 @@ impl MediaStream {
         })?;
         if result.is_some() {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
-            if self.video_tier != VideoTier::Active {
-                self.degraded_reference = true;
-            } else if result.as_ref().is_some_and(|(_, f)| f.header.keyframe) {
-                self.degraded_reference = false;
+            if encoded_tier != VideoTier::Active {
+                if self.video_tier == VideoTier::Active {
+                    // Promoted to Active while this Background/Occluded frame was
+                    // still encoding: immediately emit one crisp Active-tier IDR.
+                    self.degraded_reference = false;
+                    self.idle_settle_at = None;
+                    self.delivery.request_keyframe();
+                } else {
+                    self.degraded_reference = true;
+                }
+            } else {
+                if result.as_ref().is_some_and(|(_, f)| f.header.keyframe) {
+                    self.degraded_reference = false;
+                }
+                if was_settle {
+                    self.idle_settle_at = None;
+                } else if self.video_tier == VideoTier::Active && self.rate_scale_pct >= 75 {
+                    self.idle_settle_at = Some(Instant::now() + IDLE_SETTLE_DELAY);
+                }
             }
         }
         Ok(result)

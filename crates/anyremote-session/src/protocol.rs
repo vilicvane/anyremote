@@ -588,23 +588,31 @@ pub enum Command {
     Status,
 }
 
-/// Playback transport action invoked from a mirrored taskbar preview toolbar.
+/// Playback transport action invoked from a mirrored taskbar preview toolbar
+/// or client-side Windows System Media Transport Controls (SMTC).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaControlAction {
     Previous,
     PlayPause,
     Next,
+    Play,
+    Pause,
+    Stop,
 }
 
 /// Live SMTC playback controls associated with one remote window.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WindowMediaControls {
     pub window_id: u64,
     pub playing: bool,
     pub can_previous: bool,
     pub can_play_pause: bool,
     pub can_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
 }
 
 /// Standard Windows system cursor identifiers synced natively without bitmaps.

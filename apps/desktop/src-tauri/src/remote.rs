@@ -907,7 +907,14 @@ impl Observer {
                 connection_id,
                 controls,
             } => {
-                let updates: Vec<(String, Option<anyremote_session::WindowMediaControls>)> = {
+                let (updates, all_sessions): (
+                    Vec<(String, Option<anyremote_session::WindowMediaControls>)>,
+                    Vec<(
+                        String,
+                        anyremote_session::WindowMediaControls,
+                        Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>,
+                    )>,
+                ) = {
                     let mut observed = self.observed.lock().unwrap();
                     let Some((session, current)) = observed
                         .connection
@@ -919,24 +926,31 @@ impl Observer {
                         controls.into_iter().map(|c| (c.window_id, c)).collect();
                     let previous = std::mem::replace(&mut observed.media_controls, next.clone());
                     let mut diff = Vec::new();
-                    for (&window_id, &ctrl) in &next {
-                        if previous.get(&window_id) != Some(&ctrl) {
-                            diff.push((
-                                self.attempt.window(session, current, window_id),
-                                Some(ctrl),
-                            ));
+                    let mut sessions = Vec::with_capacity(next.len());
+                    for (&window_id, ctrl) in &next {
+                        let key = self.attempt.window(session, current, window_id);
+                        if previous.get(&window_id) != Some(ctrl) {
+                            diff.push((key.clone(), Some(ctrl.clone())));
                         }
+                        let observer = Arc::clone(self);
+                        let invoker: Arc<
+                            dyn Fn(anyremote_session::MediaControlAction) + Send + Sync,
+                        > = Arc::new(move |action| {
+                            observer.invoke_media_control(window_id, action);
+                        });
+                        sessions.push((key, ctrl.clone(), invoker));
                     }
                     for &window_id in previous.keys() {
                         if !next.contains_key(&window_id) {
                             diff.push((self.attempt.window(session, current, window_id), None));
                         }
                     }
-                    diff
+                    (diff, sessions)
                 };
                 for (key, ctrl) in updates {
                     crate::shell::apply_remote_media_controls(&key, ctrl);
                 }
+                crate::shell::sync_unmapped_remote_media_controls(all_sessions);
             }
             EmbeddedEvent::WindowAssetChanged {
                 connection_id,
@@ -969,7 +983,7 @@ impl Observer {
                     let observed = self.observed.lock().unwrap();
                     (
                         observed.connection,
-                        observed.media_controls.get(&window_id).copied(),
+                        observed.media_controls.get(&window_id).cloned(),
                     )
                 };
                 file_drop::bind(

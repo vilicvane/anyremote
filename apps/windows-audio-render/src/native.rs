@@ -291,7 +291,12 @@ impl Playback {
             let free = capacity
                 .checked_sub(padding)
                 .context("invalid WASAPI render padding")?;
-            let queued = self.queue.lock().unwrap().frames();
+            let queued = self
+                .queue
+                .lock()
+                .unwrap()
+                .frames()
+                .saturating_add(pacer.pending_frames());
             self.buffered_ms.store(
                 padding.saturating_add(queued as u32) / FRAMES_PER_MS,
                 Ordering::Relaxed,

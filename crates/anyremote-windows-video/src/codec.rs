@@ -83,15 +83,18 @@ fn vbv_buffer_bytes(bitrate: u32, peak_bitrate: Option<u32>) -> u32 {
 fn max_qp_for_bitrate(coded_size: [u32; 2], bitrate: u32) -> u32 {
     let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
     let bps = u64::from(bitrate);
-    // Bits per pixel per second: >= 2.0 bps/px (~10.5 Mbps at 2880x1824,
-    // ~4.1 Mbps at 1080p) stays capped at QP 34 for crisp thin text; relax to
-    // 38/42 only under heavy WAN congestion so encoder obeys tight caps.
-    if bps >= pixels.saturating_mul(2) {
+    // Bits per pixel per second: >= 4.0 bps/px (~21 Mbps at 2880x1824) caps at
+    // QP 34 for sharp motion text; 2..4 bps/px relaxes to QP 36 so dense photo
+    // scrolling obeys CBR cleanly without flooding Wi-Fi; congested links relax
+    // to 40/44. Static idle settle explicitly tightens MaxQP to 20 after motion.
+    if bps >= pixels.saturating_mul(4) {
         34
+    } else if bps >= pixels.saturating_mul(2) {
+        36
     } else if bps >= pixels {
-        38
+        40
     } else {
-        42
+        44
     }
 }
 
@@ -690,6 +693,18 @@ impl Encoder {
         );
         self.config.bitrate = bitrate;
         self.config.peak_bitrate = peak_bitrate;
+        Ok(())
+    }
+    pub(crate) fn set_max_qp(&mut self, max_qp: Option<u32>) -> Result<()> {
+        ensure!(!self.poisoned, Failure::Poisoned);
+        let qp = max_qp
+            .map(|v| v.clamp(12, 51))
+            .unwrap_or_else(|| max_qp_for_bitrate(self.config.coded_size, self.config.bitrate));
+        let _ = set(
+            &self.core.transform,
+            &CODECAPI_AVEncVideoMaxQP,
+            VARIANT::from(qp),
+        );
         Ok(())
     }
     pub(crate) fn encode_nv12(

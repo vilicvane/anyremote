@@ -25,8 +25,8 @@ use windows::{
     Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus, PlaybackInfoChangedEventArgs,
-        SessionsChangedEventArgs,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+        PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
     },
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0},
@@ -48,6 +48,8 @@ pub(crate) struct RawMediaSession {
     pub can_previous: bool,
     pub can_play_pause: bool,
     pub can_next: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +405,8 @@ pub(crate) fn resolve_window_controls(
                     can_previous: session.can_previous,
                     can_play_pause: session.can_play_pause,
                     can_next: session.can_next,
+                    title: session.title.clone(),
+                    artist: session.artist.clone(),
                 });
             }
         }
@@ -421,12 +425,24 @@ fn create_auto_reset_event() -> Result<OwnedHandle> {
 struct BoundSession {
     session: GlobalSystemMediaTransportControlsSession,
     playback_token: i64,
+    media_props_token: Option<i64>,
 }
 
 impl Drop for BoundSession {
     fn drop(&mut self) {
         let _ = self.session.RemovePlaybackInfoChanged(self.playback_token);
+        if let Some(token) = self.media_props_token {
+            let _ = self.session.RemoveMediaPropertiesChanged(token);
+        }
     }
+}
+
+fn sanitize_media_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\0', "");
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(128).collect())
 }
 
 struct ManagerState {
@@ -469,9 +485,22 @@ fn read_sessions(
             Ok(())
         });
         if let Ok(token) = session.PlaybackInfoChanged(&handler) {
+            let wake_props = Arc::clone(wake);
+            let props_handler = TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                // SAFETY: wake_props retains the Win32 event handle alive for callback lifetime.
+                unsafe {
+                    let _ = SetEvent(HANDLE(wake_props.as_raw_handle()));
+                }
+                Ok(())
+            });
+            let media_props_token = session.MediaPropertiesChanged(&props_handler).ok();
             bound.push(BoundSession {
                 session: session.clone(),
                 playback_token: token,
+                media_props_token,
             });
         }
         let Ok(aumid) = session.SourceAppUserModelId() else {
@@ -504,12 +533,30 @@ fn read_sessions(
         if !can_previous && !can_play_pause && !can_next {
             continue;
         }
+        let (title, artist) = session
+            .TryGetMediaPropertiesAsync()
+            .ok()
+            .and_then(|op| op.join().ok())
+            .map(|props| {
+                let title = props
+                    .Title()
+                    .ok()
+                    .and_then(|s| sanitize_media_text(&s.to_string()));
+                let artist = props
+                    .Artist()
+                    .ok()
+                    .and_then(|s| sanitize_media_text(&s.to_string()));
+                (title, artist)
+            })
+            .unwrap_or((None, None));
         results.push(RawMediaSession {
             source_aumid: aumid_str,
             playing: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
             can_previous,
             can_play_pause,
             can_next,
+            title,
+            artist,
         });
     }
     results
@@ -548,6 +595,60 @@ fn invoke_session_action(
                     .context("request SMTC skip next")?
                     .join()
                     .context("execute SMTC skip next")?;
+            }
+            MediaControlAction::Play => {
+                let played = session
+                    .TryPlayAsync()
+                    .ok()
+                    .and_then(|op| op.join().ok())
+                    .unwrap_or(false);
+                if !played {
+                    let is_playing = session
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|info| info.PlaybackStatus().ok())
+                        .is_some_and(|s| {
+                            s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                        });
+                    if !is_playing {
+                        let _ = session
+                            .TryTogglePlayPauseAsync()
+                            .ok()
+                            .and_then(|op| op.join().ok());
+                    }
+                }
+            }
+            MediaControlAction::Pause => {
+                let paused = session
+                    .TryPauseAsync()
+                    .ok()
+                    .and_then(|op| op.join().ok())
+                    .unwrap_or(false);
+                if !paused {
+                    let is_playing = session
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|info| info.PlaybackStatus().ok())
+                        .is_some_and(|s| {
+                            s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                        });
+                    if is_playing {
+                        let _ = session
+                            .TryTogglePlayPauseAsync()
+                            .ok()
+                            .and_then(|op| op.join().ok());
+                    }
+                }
+            }
+            MediaControlAction::Stop => {
+                let stopped = session
+                    .TryStopAsync()
+                    .ok()
+                    .and_then(|op| op.join().ok())
+                    .unwrap_or(false);
+                if !stopped {
+                    let _ = session.TryPauseAsync().ok().and_then(|op| op.join().ok());
+                }
             }
             MediaControlAction::PlayPause => {
                 let toggled = session
@@ -786,6 +887,8 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: true,
+                title: Some("Song A".into()),
+                artist: Some("Singer A".into()),
             },
             RawMediaSession {
                 source_aumid: "Chrome".into(),
@@ -793,6 +896,8 @@ mod tests {
                 can_previous: false,
                 can_play_pause: true,
                 can_next: true,
+                title: None,
+                artist: None,
             },
             RawMediaSession {
                 source_aumid: spotify_aumid.into(),
@@ -800,6 +905,8 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: false,
+                title: Some("Song C".into()),
+                artist: None,
             },
         ];
         let candidates = vec![
@@ -843,6 +950,8 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: true,
+                title: Some("Song A".into()),
+                artist: Some("Singer A".into()),
             }
         );
         assert_eq!(
@@ -853,6 +962,8 @@ mod tests {
                 can_previous: false,
                 can_play_pause: true,
                 can_next: true,
+                title: None,
+                artist: None,
             }
         );
         assert_eq!(
@@ -863,6 +974,8 @@ mod tests {
                 can_previous: true,
                 can_play_pause: true,
                 can_next: false,
+                title: Some("Song C".into()),
+                artist: None,
             }
         );
         assert_eq!(aumids.get(&10).map(String::as_str), Some("QQMusic.exe"));
@@ -881,6 +994,8 @@ mod tests {
                 can_previous: false,
                 can_play_pause: true,
                 can_next: false,
+                title: None,
+                artist: None,
             },
             RawMediaSession {
                 source_aumid: "Muted.exe".into(),
@@ -888,6 +1003,8 @@ mod tests {
                 can_previous: false,
                 can_play_pause: false,
                 can_next: false,
+                title: None,
+                artist: None,
             },
         ];
         let candidates = vec![

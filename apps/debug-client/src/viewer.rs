@@ -412,6 +412,16 @@ fn release_surface_capture(hwnd: HWND) {
     }
 }
 
+/// Hardware volume (`VK_VOLUME_MUTE/DOWN/UP`, `0xAD..=0xAF`) and media
+/// transport (`VK_MEDIA_NEXT/PREV/STOP/PLAY_PAUSE`, `0xB0..=0xB3`) keys always
+/// belong to the client OS regardless of mapped-window or full-desktop mode:
+/// volume controls the client's speakers, and media keys flow through the
+/// client's native Windows SMTC arbiter (targeting local or mirrored remote
+/// media sessions automatically).
+fn is_local_media_or_volume_key(vk: u16) -> bool {
+    matches!(vk, 0xAD..=0xB3)
+}
+
 /// In independent mapped-window mode (not full remote desktop), the Windows
 /// keys (`VK_LWIN`/`VK_RWIN`) and any key chorded with them (`Win+Space` local
 /// IME switch, `Win+Arrows` snap, `Win+Tab`, `Win+V`, `Win+.`, etc.) belong to
@@ -471,9 +481,14 @@ unsafe extern "system" fn surface_proc(
     }
     match message {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let vk = wparam.0 as u16;
+            if is_local_media_or_volume_key(vk) {
+                // SAFETY: pass unmodified hardware volume/media keys to DefWindowProcW
+                // so Windows generates WM_APPCOMMAND -> HSHELL_APPCOMMAND locally.
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
             let mapped_window =
                 current().mapped_only.get() && !current().desktop.get().is_fullscreen();
-            let vk = wparam.0 as u16;
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 frame::clear_click();
                 // SAFETY: read-only live physical key query; GetKeyState can stay
@@ -3103,6 +3118,22 @@ mod tests {
             clamp_rect_to_work([100, 50, 2500, 1650], work_vr),
             Some([0, 0, 1920, 1040])
         );
+    }
+
+    #[test]
+    fn volume_and_media_transport_keys_stay_strictly_local() {
+        for vk in 0xADu16..=0xB3 {
+            assert!(
+                is_local_media_or_volume_key(vk),
+                "expected VK 0x{vk:02X} to stay local"
+            );
+        }
+        for vk in [0x20u16, 0xA6, 0xA7, 0xAC, 0xB4, 0xB5, b'A' as u16] {
+            assert!(
+                !is_local_media_or_volume_key(vk),
+                "expected VK 0x{vk:02X} not to be treated as local volume/media key"
+            );
+        }
     }
 
     #[test]

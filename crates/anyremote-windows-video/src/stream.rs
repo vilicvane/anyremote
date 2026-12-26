@@ -76,6 +76,18 @@ impl Encoder {
         self.options.peak_bitrate = peak_bitrate;
         Ok(())
     }
+    /// Temporarily override or restore (`None`) the encoder's `MaxQP` ceiling
+    /// without resetting the reference chain (used for static idle-settle
+    /// refinement passes after motion stops).
+    pub fn set_max_qp(&mut self, max_qp: Option<u32>) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::message(
+                ErrorKind::ResetRequired,
+                "encoder requires a new generation",
+            ));
+        }
+        self.codec.set_max_qp(max_qp).map_err(Error::from)
+    }
     /// Replace the reference chain atomically with a strictly newer generation.
     /// Failure to construct the replacement leaves the previous encoder intact.
     pub fn reconfigure(

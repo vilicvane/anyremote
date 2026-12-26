@@ -521,6 +521,14 @@ fn key_tag(vk: u16, flags: isize) -> u32 {
     }
 }
 
+fn is_local_hardware_media_vk(vk: u16) -> bool {
+    // Hardware volume (VK_VOLUME_MUTE/DOWN/UP) and media transport
+    // (VK_MEDIA_NEXT/PREV/STOP/PLAY_PAUSE) always belong to the client OS;
+    // bypass IME completely even during an active composition so they reach
+    // DefWindowProcW directly without disturbing composition state.
+    matches!(vk, 0xad..=0xb3)
+}
+
 fn is_ime_protocol_vk(vk: u16) -> bool {
     matches!(vk, 0x15..=0x1a | 0x1c..=0x1f | 0xe5 | 0xe7 | 0xf0..=0xf5)
 }
@@ -869,6 +877,11 @@ fn key_owner_with_modifiers(
 ) -> (KeyOwner, Option<KeyProbe>) {
     let raw_vk = vk as u16;
     let resolved_vk = resolve_real_vk(hwnd, raw_vk, flags);
+    if let Some(media_vk) = resolved_vk.filter(|&k| is_local_hardware_media_vk(k)) {
+        // Bypass TranslateMessage and IME swallowing so surface_proc hands the
+        // key straight to DefWindowProcW for client-local volume/SMTC handling.
+        return (KeyOwner::Remote(media_vk), None);
+    }
     let tag = key_tag(resolved_vk.unwrap_or(raw_vk), flags);
     let physical = viewer::surface_context()
         .ime

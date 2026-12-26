@@ -30,14 +30,17 @@ use windows::{
 };
 
 pub(crate) use anyremote_windows_host::media_policy::{
+    ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE, FRAME_DURATION_100NS, FRAME_RATE, GOP_FRAMES,
+    MIN_HEVC_DIMENSION, MIN_RATE_SCALE_PCT, bitrate_for_size_codec_scaled,
+};
+#[cfg(test)]
+use anyremote_windows_host::media_policy::{
     ACTIVE_ADAPTIVE_FLOOR_MEAN, ACTIVE_ADAPTIVE_FLOOR_PEAK, ACTIVE_MAX_MEAN_BITRATE,
-    ACTIVE_MAX_PEAK_BITRATE, ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE,
-    ACTIVE_REFERENCE_MEAN_BITRATE, ACTIVE_REFERENCE_PEAK_BITRATE, BACKGROUND_MAX_MEAN_BITRATE,
-    BACKGROUND_MAX_PEAK_BITRATE, BACKGROUND_MIN_MEAN_BITRATE, BACKGROUND_MIN_PEAK_BITRATE,
-    BACKGROUND_REFERENCE_MEAN_BITRATE, BACKGROUND_REFERENCE_PEAK_BITRATE, FRAME_DURATION_100NS,
-    FRAME_RATE, GOP_FRAMES, HEVC_BITRATE_PCT, MIN_HEVC_DIMENSION, MIN_RATE_SCALE_PCT,
-    OCCLUDED_MAX_MEAN_BITRATE, OCCLUDED_MAX_PEAK_BITRATE, OCCLUDED_MIN_MEAN_BITRATE,
-    OCCLUDED_MIN_PEAK_BITRATE, bitrate_for_size_codec_scaled,
+    ACTIVE_MAX_PEAK_BITRATE, ACTIVE_REFERENCE_MEAN_BITRATE, ACTIVE_REFERENCE_PEAK_BITRATE,
+    BACKGROUND_MAX_MEAN_BITRATE, BACKGROUND_MAX_PEAK_BITRATE, BACKGROUND_MIN_MEAN_BITRATE,
+    BACKGROUND_MIN_PEAK_BITRATE, BACKGROUND_REFERENCE_MEAN_BITRATE,
+    BACKGROUND_REFERENCE_PEAK_BITRATE, HEVC_BITRATE_PCT, OCCLUDED_MAX_MEAN_BITRATE,
+    OCCLUDED_MAX_PEAK_BITRATE, OCCLUDED_MIN_MEAN_BITRATE, OCCLUDED_MIN_PEAK_BITRATE,
 };
 
 fn to_video_codec(codec: anyremote_session::media::VideoCodec) -> VideoCodec {
@@ -80,6 +83,7 @@ pub(crate) struct Job {
     pub image: Image,
     pub captured: i64,
     pub keyframe: bool,
+    pub idle_settle: bool,
     pub preserve_alpha: bool,
     pub video_tier: VideoTier,
     pub video_codec: anyremote_session::media::VideoCodec,
@@ -373,6 +377,9 @@ impl EncoderWorker {
                             if job.keyframe {
                                 active.encoder.request_keyframe();
                             }
+                            let _ = active
+                                .encoder
+                                .set_max_qp(job.idle_settle.then_some(20));
                             let timestamp = job.captured.max(
                                 active
                                     .last_timestamp

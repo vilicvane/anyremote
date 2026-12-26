@@ -99,6 +99,7 @@ impl Delivery {
 
 pub(crate) struct EncodeParams {
     pub preserve_alpha: bool,
+    pub idle_settle: bool,
     pub video_tier: VideoTier,
     pub video_codec: anyremote_session::media::VideoCodec,
     pub rate_scale_pct: u8,
@@ -150,6 +151,9 @@ impl<S> MediaDelivery<S> {
     pub fn ready(&self) -> bool {
         self.state.ready()
     }
+    pub fn idle(&self) -> bool {
+        !self.state.dirty && !self.state.encoding && self.state.sending == 0
+    }
     pub fn sent(&mut self, delivered: bool) {
         self.state.sent(delivered);
     }
@@ -177,6 +181,7 @@ impl<S> MediaDelivery<S> {
             image,
             captured: picture.captured,
             keyframe: self.state.force_keyframe,
+            idle_settle: params.idle_settle,
             preserve_alpha: params.preserve_alpha,
             video_tier: params.video_tier,
             video_codec: params.video_codec,

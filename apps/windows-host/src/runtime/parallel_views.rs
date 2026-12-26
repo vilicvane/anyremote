@@ -566,17 +566,14 @@ impl Runtime {
             }
         }
         let drag_boosted = self.drag_boosted_attachment;
-        let has_drag = self.has_active_or_pending_drag();
         if let Some(active) = &mut self.active
             && active.identity.connection_id == connection
             && let ViewResources::Window(window) = &mut active.view
         {
-            let tier = if !has_drag && next.contains(&active.identity.id) {
-                crate::media_ipc::VideoTier::Occluded
-            } else {
-                crate::media_ipc::VideoTier::Active
-            };
-            let _ = window.stream.set_video_tier(tier);
+            // Never let a transient client occlusion report (for example while
+            // a newly attached window defers ShowWindow until frame #1) downgrade
+            // the actively selected view to 382 kbps Occluded.
+            let _ = window.stream.set_video_tier(crate::media_ipc::VideoTier::Active);
         }
         for (&id, view) in &mut self.parallel.parked {
             if view.identity.connection_id != connection {

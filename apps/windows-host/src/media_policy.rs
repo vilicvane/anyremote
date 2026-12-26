@@ -194,6 +194,7 @@ pub struct AdaptiveRateController {
     min_rtt_updated: Instant,
     /// Most recent observed queueing delay (`rtt - min_rtt`) in milliseconds.
     pub last_qdelay_ms: u64,
+    high_rtt_streak: u8,
     high_delay_streak: u8,
     loss_or_cwnd_streak: u8,
     prev_sent: u64,
@@ -209,11 +210,11 @@ impl AdaptiveRateController {
     const RECOVERY_HOLDOFF: Duration = Duration::from_secs(3);
     const MIN_RTT_WINDOW: Duration = Duration::from_secs(60);
     const HIGH_RTT_MS: u64 = 200;
-    const QUEUE_DELAY_MS: u64 = 110;
+    const QUEUE_DELAY_MS: u64 = 90;
     const CLEAN_RTT_MS: u64 = 120;
-    const CLEAN_QDELAY_MS: u64 = 55;
+    const CLEAN_QDELAY_MS: u64 = 45;
     const DELAY_STREAK_LIMIT: u8 = 3;
-    const AMPLE_CWND_BYTES: u64 = 160 * 1024;
+    const AMPLE_CWND_BYTES: u64 = 140 * 1024;
 
     /// Create a fresh controller initialized at 100% scale.
     pub fn new(now: Instant) -> Self {
@@ -225,6 +226,7 @@ impl AdaptiveRateController {
             min_rtt_ms: None,
             min_rtt_updated: now,
             last_qdelay_ms: 0,
+            high_rtt_streak: 0,
             high_delay_streak: 0,
             loss_or_cwnd_streak: 0,
             prev_sent: 0,
@@ -254,6 +256,7 @@ impl AdaptiveRateController {
     pub fn on_delivery_failure(&mut self, now: Instant) -> Option<u8> {
         let next = ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
         self.last_sample = now;
+        self.high_rtt_streak = 0;
         self.high_delay_streak = 0;
         self.loss_or_cwnd_streak = 0;
         self.recovery_holdoff_until = Some(now + Self::RECOVERY_HOLDOFF);
@@ -325,17 +328,21 @@ impl AdaptiveRateController {
         let queue_delay_ms = rtt_ms.saturating_sub(min_rtt);
         self.last_qdelay_ms = queue_delay_ms;
 
+        if rtt_ms >= Self::HIGH_RTT_MS {
+            self.high_rtt_streak = self.high_rtt_streak.saturating_add(1);
+        } else {
+            self.high_rtt_streak = 0;
+        }
         if queue_delay_ms >= Self::QUEUE_DELAY_MS {
             self.high_delay_streak = self.high_delay_streak.saturating_add(1);
         } else {
             self.high_delay_streak = 0;
         }
 
-        // Under BBR, isolated 250 ms Wi-Fi burst drops and BBR's 200 ms ProbeRTT
-        // cwnd dips last a single sample. Require 2 consecutive impaired samples
-        // (500 ms) for loss/cwnd triggers and 3 consecutive samples (750 ms) for
-        // queueing delay so healthy Tailscale Wi-Fi stays locked at 100% bitrate,
-        // while real bottleneck saturation backs off smoothly (-25% per step).
+        // Require 2 consecutive impaired samples (500 ms) for loss/cwnd/high-RTT
+        // triggers and 3 consecutive samples (750 ms) for queueing delay so
+        // isolated Wi-Fi scan spikes never trigger spurious bitrate cliff-drops,
+        // while genuine bottleneck saturation backs off smoothly (-25% per step).
         let high_loss = delta_sent >= 30 && delta_lost.saturating_mul(100) >= delta_sent * 4;
         let low_cwnd_loss = delta_cong >= 1 && cwnd_bytes < Self::AMPLE_CWND_BYTES;
         if high_loss || low_cwnd_loss {
@@ -344,10 +351,11 @@ impl AdaptiveRateController {
             self.loss_or_cwnd_streak = 0;
         }
         let congested = self.loss_or_cwnd_streak >= 2
-            || rtt_ms >= Self::HIGH_RTT_MS
+            || self.high_rtt_streak >= 2
             || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT;
         let holdoff_elapsed = self.recovery_holdoff_until.is_none_or(|until| now >= until);
         let next = if congested {
+            self.high_rtt_streak = 0;
             self.high_delay_streak = 0;
             self.loss_or_cwnd_streak = 0;
             let stepped =

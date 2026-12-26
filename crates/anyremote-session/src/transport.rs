@@ -4,6 +4,7 @@
 //! consumed JSON frame cannot be resumed with a fresh call. Each media frame
 //! uses a disposable stream; cancellation resets/stops only that stream.
 
+mod congestion;
 mod media_io;
 pub(crate) mod tls;
 pub use media_io::{
@@ -60,13 +61,12 @@ pub fn format_connection_stats(conn: &Connection) -> String {
 }
 
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    // 256 KiB initial window delivers a high-DPI IDR in ~1 RTT on LAN/Wi-Fi
-    // without slow-start stalls; BBR's rate-based pacing avoids CUBIC's
-    // severe cwnd collapse under 0.3-2.5% non-congestive Wi-Fi / Tailscale
-    // packet loss, while `send_window` and `stream_receive_window` below hard-cap
-    // in-flight bytes at 1 MiB to prevent multi-megabyte bufferbloat.
-    bbr.initial_window(256 * 1024);
+    let mut cc = congestion::RealtimeMediaControllerConfig::default();
+    // 256 KiB initial window delivers a high-DPI IDR cleanly while our
+    // RTT-windowed delay-gradient controller keeps cwnd <= 512 KiB (driving
+    // Quinn's built-in pacer with smooth micro-bursts instead of upstream
+    // quinn-proto BBR's 56 MB cwnd runaway and 315 KiB unpaced dumps).
+    cc.initial_window(256 * 1024);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     // Cap peer delayed-ACK holdoff to 5 ms (down from RFC 9000's 25 ms default)
     // so video stream credit acks and interactive input acks return promptly.
@@ -80,17 +80,18 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
         // video streams, WebAuthn dynamic channels, and clipboard exchanges.
         .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
-        // Hard-cap total unacked bytes in flight to 1 MiB to prevent BBRv1
-        // bufferbloat while preserving >800 Mbps LAN / >100 Mbps Wi-Fi throughput.
-        .send_window(1024 * 1024)
-        .stream_receive_window((1024u32 * 1024).into())
-        .receive_window((4u32 * 1024 * 1024).into())
+        // Hard-cap total unacked bytes in flight to 512 KiB (>1 Gbps on 4 ms LAN,
+        // >200 Mbps on 20 ms Wi-Fi) so bursty photo-scroll frames cannot build
+        // 100+ ms standing queues inside Tailscale / Wi-Fi buffers.
+        .send_window(512 * 1024)
+        .stream_receive_window((512u32 * 1024).into())
+        .receive_window((2u32 * 1024 * 1024).into())
         // Tolerate minor Wi-Fi / WireGuard packet reordering without triggering
         // spurious RFC 9002 packet-threshold loss events.
         .packet_threshold(6)
         .time_threshold(1.25)
         .initial_rtt(Duration::from_millis(30))
-        .congestion_controller_factory(Arc::new(bbr))
+        .congestion_controller_factory(Arc::new(cc))
         // RFC 9221 unreliable datagrams carry 10 ms Opus audio packets without
         // per-packet uni-stream open/FIN/RESET_STREAM churn or stale retries.
         .datagram_receive_buffer_size(Some(256 * 1024))

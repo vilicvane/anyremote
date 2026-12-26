@@ -1,15 +1,20 @@
-//! Adaptive jitter buffer, micro clock-drift resampling, and zero-click
-//! underrun recovery for 48 kHz stereo PCM16 playback.
+//! Adaptive jitter buffer, pitch-preserving WSOLA time-scale regulation, and
+//! zero-click underrun recovery for 48 kHz stereo PCM16 playback.
 //!
 //! Keeps WASAPI's hardware buffer modest (~40 ms) while dynamically managing
 //! total end-to-end playback cushion (`wasapi_padding + queue_frames`) between
-//! 60 ms (normal LAN/Wi-Fi, lip-sync friendly) and 160 ms (congested Wi-Fi
-//! bursts). Small level drift or partial jitter dips are silently absorbed via
-//! an inaudible ±0.8% linear micro-resampler without dropping chunks or waiting
-//! for an underrun.
+//! 85 ms (normal LAN/Wi-Fi, lip-sync friendly) and 185 ms (congested Wi-Fi
+//! bursts). Inside the wide hysteresis deadband PCM passes through bit-exact
+//! untouched; when cushion must expand or compress after a network burst or
+//! long-term clock drift, pitch-preserving Waveform Similarity Overlap-Add
+//! (WSOLA) splices at the stereo pitch period so musical pitch stays locked at
+//! exact `0 cents` with zero audible tape-drag or clicks.
 
 use crate::queue::{FRAME_BYTES, Queue};
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 pub(super) const FRAMES_PER_MS: u32 = 48;
 /// Default steady-state total cushion (WASAPI padding + queue). 85 ms stays
@@ -26,15 +31,28 @@ const DECAY_CLEAN_FRAMES: u64 = 48_000 * 30;
 const PROACTIVE_BUMP_COOLDOWN_FRAMES: u64 = 48_000 * 3;
 /// Low-water mark that triggers a proactive cushion increase before underrun.
 const LOW_WATER_MS: u32 = 30;
-/// Deadband around target depth where PCM passes through bit-exact (1.0x).
-const DEADBAND_LOW_MS: u32 = 5;
-const DEADBAND_HIGH_MS: u32 = 25;
-const EXCESS_CATCHUP_MS: u32 = 90;
 
-const SLOW_STEP: f64 = 0.990;
-const FAST_STEP: f64 = 1.008;
-const CATCHUP_STEP: f64 = 1.020;
-const PHASE_SETTLE_STEP: f64 = 0.008;
+/// Hysteresis band around `target_ms`: steady-state Wi-Fi arrival jitter stays
+/// bit-exact (`1.0x`) without triggering any time-scale modification.
+const EXPAND_BELOW_MS: u32 = 18;
+const COMPRESS_ABOVE_MS: u32 = 50;
+const COMPRESS_EXIT_ABOVE_MS: u32 = 15;
+const URGENT_COMPRESS_ABOVE_MS: u32 = 110;
+
+/// WSOLA pitch-period search and Hann crossfade parameters at 48 kHz.
+/// `OVERLAP_FRAMES = 216` (4.5 ms) and `MIN_LAG..=MAX_LAG = 216..=672`
+/// (4.5..14.0 ms, 71..222 Hz fundamental and integer harmonics of all higher
+/// musical notes, including exact common multiples of 440/660 Hz).
+const OVERLAP_FRAMES: usize = 216;
+const MIN_LAG_FRAMES: usize = OVERLAP_FRAMES;
+const MAX_LAG_FRAMES: usize = 672;
+const SILENCE_SPLICE_FRAMES: usize = 384; // 8 ms
+const COARSE_STEP: usize = 4;
+const SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 25;
+const URGENT_SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 10;
+const TRANSIENT_NCC_FLOOR: f64 = 0.50;
+const MAX_TRANSIENT_DEFERS: u8 = 3;
+const QUIET_SPLICE_PEAK: u16 = 24;
 
 /// 2 ms linear ramp on underrun resume to eliminate audible clicks.
 const FADE_IN_FRAMES: u32 = FRAMES_PER_MS * 2;
@@ -46,7 +64,7 @@ const SILENT_TAIL_FRAMES: u32 = FRAMES_PER_MS * 100;
 /// so steady state begins centered at 85 ms instead of at the deadband floor).
 const INITIAL_PREBUFFER_MS: u32 = 85;
 /// Fast resume cushion after an unavoidable extreme spike underrun so audible
-/// silence stays brief while micro-resampling rebuilds full `target_ms`.
+/// silence stays brief while WSOLA rebuilds full `target_ms` at exact pitch.
 const REBUFFER_RESUME_MS: u32 = 35;
 /// Flush a short UI burst (e.g. a 20 ms notification sound) once no new audio
 /// has entered the prebuffer for 40 ms, without prematurely cutting off an
@@ -54,8 +72,16 @@ const REBUFFER_RESUME_MS: u32 = 35;
 const COLD_START_QUIET_FLUSH_MS: u64 = 40;
 const COLD_START_MAX_WAIT_MS: u64 = 120;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegulationMode {
+    Normal,
+    Expand,
+    Compress,
+}
+
 pub(super) struct AdaptivePacer {
     target_ms: u32,
+    mode: RegulationMode,
     rebuffering: bool,
     prebuffer_since: Option<Instant>,
     prebuffer_last_growth: Option<(usize, Instant)>,
@@ -63,17 +89,34 @@ pub(super) struct AdaptivePacer {
     clean_frames: u64,
     since_last_bump_frames: u64,
     silent_tail_frames: u32,
-    prev_sample: [i16; 2],
-    has_prev: bool,
-    phase: f64,
     fade_in_pos: u32,
     last_arrival: Option<Instant>,
+    /// Most recently emitted stereo frames (up to `MAX_LAG_FRAMES`) used as
+    /// source history for phase-coherent WSOLA expansion.
+    history: VecDeque<[i16; 2]>,
+    /// Queued WSOLA-synthesized splice frames awaiting drain to the output ring.
+    pending_splice: VecDeque<[i16; 2]>,
+    /// Clean source frames remaining before another WSOLA splice may trigger.
+    splice_cooldown: usize,
+    /// Consecutive transient defers when NCC was below `TRANSIENT_NCC_FLOOR`.
+    transient_defers: u8,
+    /// Scratch buffer reused across WSOLA searches (zero per-splice allocation).
+    wsola_buf: Vec<[i16; 2]>,
+    /// Precomputed raised-cosine Hann fade weights (`0..OVERLAP_FRAMES`).
+    hann: Vec<f64>,
 }
 
 impl Default for AdaptivePacer {
     fn default() -> Self {
+        let hann = (0..OVERLAP_FRAMES)
+            .map(|i| {
+                let phase = std::f64::consts::PI * (i as f64 + 0.5) / OVERLAP_FRAMES as f64;
+                0.5 * (1.0 - phase.cos())
+            })
+            .collect();
         Self {
             target_ms: MIN_TARGET_MS,
+            mode: RegulationMode::Normal,
             rebuffering: false,
             prebuffer_since: None,
             prebuffer_last_growth: None,
@@ -81,19 +124,22 @@ impl Default for AdaptivePacer {
             clean_frames: 0,
             since_last_bump_frames: PROACTIVE_BUMP_COOLDOWN_FRAMES,
             silent_tail_frames: SILENT_TAIL_FRAMES,
-            prev_sample: [0, 0],
-            has_prev: false,
-            phase: 0.0,
             fade_in_pos: FADE_IN_FRAMES,
             last_arrival: None,
+            history: VecDeque::with_capacity(MAX_LAG_FRAMES + 64),
+            pending_splice: VecDeque::with_capacity(MAX_LAG_FRAMES + 64),
+            splice_cooldown: 0,
+            transient_defers: 0,
+            wsola_buf: Vec::with_capacity(MAX_LAG_FRAMES + OVERLAP_FRAMES),
+            hann,
         }
     }
 }
 
 impl AdaptivePacer {
     /// Observe an incoming packet arrival timestamp so sudden Wi-Fi/Tailscale
-    /// burst pauses proactively widen `target_ms` via inaudible slow-play
-    /// before the hardware ring runs dry.
+    /// burst pauses proactively widen `target_ms` via pitch-preserving WSOLA
+    /// expansion before the hardware ring runs dry.
     pub fn observe_arrival(&mut self, now: Instant) {
         if let Some(prev) = self.last_arrival {
             let gap_ms = now.saturating_duration_since(prev).as_millis() as u32;
@@ -127,6 +173,11 @@ impl AdaptivePacer {
 
     pub fn is_rebuffering(&self) -> bool {
         self.rebuffering
+    }
+
+    /// Frames currently staged inside the WSOLA splice buffer.
+    pub fn pending_frames(&self) -> usize {
+        self.pending_splice.len()
     }
 
     /// Required queued frames before starting (or resuming after an underrun).
@@ -189,9 +240,9 @@ impl AdaptivePacer {
     }
 
     /// Called when the WASAPI render ring hits zero while `started == true` and
-    /// `queue` is empty. Returns `true` if this was a genuine active-audio
-    /// underrun (and enters brief rebuffering with fade-in), or `false` if the
-    /// stream had already faded into trailing silence.
+    /// `queue` + `pending_splice` are empty. Returns `true` if this was a
+    /// genuine active-audio underrun (and enters brief rebuffering with
+    /// fade-in), or `false` if the stream had already faded into trailing silence.
     pub fn on_empty_ring(&mut self) -> bool {
         if self.rebuffering {
             return false;
@@ -207,9 +258,11 @@ impl AdaptivePacer {
         self.prebuffer_since = None;
         self.prebuffer_last_growth = None;
         self.fade_in_pos = 0;
-        self.phase = 0.0;
-        self.prev_sample = [0, 0];
-        self.has_prev = false;
+        self.mode = RegulationMode::Normal;
+        self.history.clear();
+        self.pending_splice.clear();
+        self.splice_cooldown = 0;
+        self.transient_defers = 0;
         true
     }
 
@@ -218,30 +271,50 @@ impl AdaptivePacer {
         self.rebuffering = false;
         self.prebuffer_since = None;
         self.prebuffer_last_growth = None;
-        self.phase = 0.0;
-        self.prev_sample = [0, 0];
-        self.has_prev = false;
+        self.mode = RegulationMode::Normal;
         self.fade_in_pos = FADE_IN_FRAMES;
         self.silent_tail_frames = SILENT_TAIL_FRAMES;
         self.last_arrival = None;
+        self.history.clear();
+        self.pending_splice.clear();
+        self.splice_cooldown = 0;
+        self.transient_defers = 0;
     }
 
-    /// Select playback ratio for the current total buffered depth.
-    pub fn playback_step(&self, total_buffered_frames: u32) -> f64 {
-        let level_ms = total_buffered_frames / FRAMES_PER_MS;
-        if level_ms < self.target_ms.saturating_sub(DEADBAND_LOW_MS) {
-            SLOW_STEP
-        } else if level_ms > self.target_ms + EXCESS_CATCHUP_MS {
-            CATCHUP_STEP
-        } else if level_ms > self.target_ms + DEADBAND_HIGH_MS {
-            FAST_STEP
-        } else {
-            1.0
-        }
+    fn update_mode(&mut self, level_ms: u32) -> RegulationMode {
+        self.mode = match self.mode {
+            RegulationMode::Normal => {
+                if level_ms < self.target_ms.saturating_sub(EXPAND_BELOW_MS)
+                    || level_ms < LOW_WATER_MS
+                {
+                    RegulationMode::Expand
+                } else if level_ms > self.target_ms.saturating_add(COMPRESS_ABOVE_MS) {
+                    RegulationMode::Compress
+                } else {
+                    RegulationMode::Normal
+                }
+            }
+            RegulationMode::Expand => {
+                if level_ms >= self.target_ms {
+                    RegulationMode::Normal
+                } else {
+                    RegulationMode::Expand
+                }
+            }
+            RegulationMode::Compress => {
+                if level_ms <= self.target_ms.saturating_add(COMPRESS_EXIT_ABOVE_MS) {
+                    RegulationMode::Normal
+                } else {
+                    RegulationMode::Compress
+                }
+            }
+        };
+        self.mode
     }
 
-    /// Pull up to `max_out_frames` stereo frames from `queue` into `out`,
-    /// applying adaptive micro-resampling and optional fade-in.
+    /// Pull up to `max_out_frames` stereo frames from `queue` (and any staged
+    /// WSOLA splice buffer) into `out`, applying pitch-preserving WSOLA
+    /// expansion/compression only when outside the hysteresis deadband.
     pub fn pull_into(
         &mut self,
         queue: &mut Queue,
@@ -250,13 +323,16 @@ impl AdaptivePacer {
         out: &mut Vec<u8>,
     ) -> usize {
         out.clear();
-        if max_out_frames == 0 || queue.frames() == 0 {
+        if max_out_frames == 0 || (queue.frames() == 0 && self.pending_splice.is_empty()) {
             return 0;
         }
-        let total_frames = wasapi_padding_frames.saturating_add(queue.frames() as u32);
+        let total_frames = wasapi_padding_frames
+            .saturating_add(queue.frames() as u32)
+            .saturating_add(self.pending_splice.len() as u32);
+        let level_ms = total_frames / FRAMES_PER_MS;
 
         // Proactively widen the jitter cushion if active playback dips close to empty
-        // so the 0.992x resampler refills headroom before an audible underrun occurs.
+        // so pitch-preserving WSOLA rebuilds headroom before an audible underrun occurs.
         if total_frames < LOW_WATER_MS * FRAMES_PER_MS
             && self.silent_tail_frames < SILENT_TAIL_FRAMES
             && self.since_last_bump_frames >= PROACTIVE_BUMP_COOLDOWN_FRAMES
@@ -266,80 +342,44 @@ impl AdaptivePacer {
             self.since_last_bump_frames = 0;
         }
 
-        let step = self.playback_step(total_frames);
-        let fast_path =
-            step == 1.0 && self.phase == 0.0 && self.fade_in_pos >= FADE_IN_FRAMES;
+        let mode = self.update_mode(level_ms);
+        let urgent_expand = level_ms < LOW_WATER_MS.saturating_add(10);
+        let urgent_compress = level_ms > self.target_ms.saturating_add(URGENT_COMPRESS_ABOVE_MS);
 
+        // Stage at most one WSOLA splice when outside deadband and cooldown elapsed.
+        if self.pending_splice.is_empty() && self.splice_cooldown == 0 {
+            match mode {
+                RegulationMode::Expand => {
+                    self.try_stage_expand(queue, urgent_expand);
+                }
+                RegulationMode::Compress => {
+                    self.try_stage_compress(queue, urgent_compress);
+                }
+                RegulationMode::Normal => {
+                    self.transient_defers = 0;
+                }
+            }
+        }
+
+        let fast_path = self.pending_splice.is_empty() && self.fade_in_pos >= FADE_IN_FRAMES;
         let produced = if fast_path {
             let frames = max_out_frames.min(queue.frames());
             out.resize(frames * FRAME_BYTES, 0);
             queue.fill(out);
-            if frames > 0 {
-                let tail = &out[(frames - 1) * FRAME_BYTES..];
-                self.prev_sample = [
-                    i16::from_le_bytes([tail[0], tail[1]]),
-                    i16::from_le_bytes([tail[2], tail[3]]),
-                ];
-                self.has_prev = true;
-            }
-            self.observe_silence_bytes(out);
+            self.observe_bytes_and_history(out);
+            self.splice_cooldown = self.splice_cooldown.saturating_sub(frames);
             frames
         } else {
             out.reserve(max_out_frames * FRAME_BYTES);
             let mut written = 0usize;
             while written < max_out_frames {
-                let frame = if step == 1.0 && self.phase == 0.0 {
-                    let Some(next) = queue.pop_frame() else {
-                        break;
-                    };
-                    self.prev_sample = next;
-                    self.has_prev = true;
-                    next
+                let (frame, from_source) = if let Some(f) = self.pending_splice.pop_front() {
+                    (f, false)
+                } else if let Some(f) = queue.pop_frame() {
+                    (f, true)
                 } else {
-                    if !self.has_prev {
-                        let Some(first) = queue.pop_frame() else {
-                            break;
-                        };
-                        self.prev_sample = first;
-                        self.has_prev = true;
-                    }
-                    // When back inside the deadband with residual fractional phase,
-                    // smoothly converge phase to 0.0 so we return to bit-exact 1.0x.
-                    let effective_step = if step == 1.0 {
-                        if self.phase > 0.5 {
-                            1.0 + PHASE_SETTLE_STEP.min(1.0 - self.phase)
-                        } else {
-                            1.0 - PHASE_SETTLE_STEP.min(self.phase)
-                        }
-                    } else {
-                        step
-                    };
-                    self.phase += effective_step;
-                    let mut starved = false;
-                    while self.phase >= 1.0 {
-                        let Some(next) = queue.pop_frame() else {
-                            // Undo this step so we do not invent samples past EOF.
-                            self.phase -= effective_step;
-                            starved = true;
-                            break;
-                        };
-                        self.prev_sample = next;
-                        self.phase -= 1.0;
-                    }
-                    if starved {
-                        break;
-                    }
-                    if self.phase.abs() < 1e-6 {
-                        self.phase = 0.0;
-                    }
-                    let next = queue.peek_frame(0).unwrap_or(self.prev_sample);
-                    let frac = self.phase;
-                    [
-                        interpolate(self.prev_sample[0], next[0], frac),
-                        interpolate(self.prev_sample[1], next[1], frac),
-                    ]
+                    break;
                 };
-
                 let frame = if self.fade_in_pos < FADE_IN_FRAMES {
                     let gain = f64::from(self.fade_in_pos) / f64::from(FADE_IN_FRAMES);
                     self.fade_in_pos += 1;
@@ -350,11 +390,14 @@ impl AdaptivePacer {
                 } else {
                     frame
                 };
-
+                self.push_history_frame(frame);
                 self.observe_silence_frame(frame);
                 out.extend_from_slice(&frame[0].to_le_bytes());
                 out.extend_from_slice(&frame[1].to_le_bytes());
                 written += 1;
+                if from_source {
+                    self.splice_cooldown = self.splice_cooldown.saturating_sub(1);
+                }
             }
             written
         };
@@ -376,29 +419,247 @@ impl AdaptivePacer {
         produced
     }
 
+    /// Stage one pitch-preserving WSOLA expansion splice (`+L*` frames,
+    /// `4.5..14.0 ms`) into `pending_splice` without consuming `queue`, so
+    /// buffered depth rises by `L*` frames at exact `0 cents` pitch shift.
+    fn try_stage_expand(&mut self, queue: &Queue, urgent: bool) {
+        if queue.frames() < OVERLAP_FRAMES {
+            return;
+        }
+        // Check if boundary is already quiet silence -> transparent zero-cost pad.
+        if self.history.len() >= OVERLAP_FRAMES {
+            let hist_start = self.history.len() - OVERLAP_FRAMES;
+            let hist_quiet = (hist_start..self.history.len()).all(|i| {
+                let f = self.history[i];
+                f[0].unsigned_abs() <= QUIET_SPLICE_PEAK
+                    && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
+            });
+            let queue_quiet = (0..OVERLAP_FRAMES).all(|i| {
+                queue.peek_frame(i).is_some_and(|f| {
+                    f[0].unsigned_abs() <= QUIET_SPLICE_PEAK
+                        && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
+                })
+            });
+            if hist_quiet && queue_quiet {
+                self.pending_splice
+                    .extend(std::iter::repeat_n([0i16, 0i16], SILENCE_SPLICE_FRAMES));
+                self.transient_defers = 0;
+                self.splice_cooldown = 0;
+                return;
+            }
+        }
+        if self.history.len() < MAX_LAG_FRAMES {
+            return;
+        }
+        // Build unified timeline: [history tail (MAX_LAG_FRAMES) | queue head (OVERLAP_FRAMES)].
+        self.wsola_buf.clear();
+        let skip = self.history.len() - MAX_LAG_FRAMES;
+        self.wsola_buf.extend(self.history.iter().skip(skip).copied());
+        queue.peek_frames_into(OVERLAP_FRAMES, &mut self.wsola_buf);
+        if self.wsola_buf.len() < MAX_LAG_FRAMES + OVERLAP_FRAMES {
+            return;
+        }
+
+        let template = &self.wsola_buf[MAX_LAG_FRAMES..MAX_LAG_FRAMES + OVERLAP_FRAMES];
+        let (best_lag, best_ncc) = find_best_expand_lag(&self.wsola_buf, template);
+        if best_ncc < TRANSIENT_NCC_FLOOR && !urgent && self.transient_defers < MAX_TRANSIENT_DEFERS
+        {
+            self.transient_defers += 1;
+            self.splice_cooldown = FRAMES_PER_MS as usize * 8;
+            return;
+        }
+        self.transient_defers = 0;
+
+        // Synthesize `best_lag` extra frames:
+        // - [0..OVERLAP_FRAMES]: Hann crossfade from `template` (seamless after
+        //   history.back()) into `wsola_buf[MAX_LAG - best_lag .. +OVERLAP]`.
+        // - [OVERLAP_FRAMES..best_lag]: direct copy through `wsola_buf[MAX_LAG - 1]`,
+        //   ending on the exact predecessor of `queue[0]`.
+        let src_start = MAX_LAG_FRAMES - best_lag;
+        for i in 0..OVERLAP_FRAMES {
+            let w = self.hann[i];
+            let a = self.wsola_buf[MAX_LAG_FRAMES + i];
+            let b = self.wsola_buf[src_start + i];
+            self.pending_splice.push_back(crossfade(a, b, w));
+        }
+        for i in OVERLAP_FRAMES..best_lag {
+            self.pending_splice.push_back(self.wsola_buf[src_start + i]);
+        }
+        self.splice_cooldown = if urgent {
+            URGENT_SPLICE_COOLDOWN_FRAMES
+        } else {
+            SPLICE_COOLDOWN_FRAMES
+        };
+    }
+
+    /// Stage one pitch-preserving WSOLA compression splice (`-L*` frames,
+    /// `4.5..14.0 ms`) from `queue` into `pending_splice`, draining excess
+    /// latency at exact `0 cents` pitch shift.
+    fn try_stage_compress(&mut self, queue: &mut Queue, urgent: bool) {
+        if queue.frames() < MAX_LAG_FRAMES + OVERLAP_FRAMES {
+            return;
+        }
+        self.wsola_buf.clear();
+        queue.peek_frames_into(MAX_LAG_FRAMES + OVERLAP_FRAMES, &mut self.wsola_buf);
+        if self.wsola_buf.len() < MAX_LAG_FRAMES + OVERLAP_FRAMES {
+            return;
+        }
+
+        // Fast-path silence drop.
+        let head_quiet = self.wsola_buf[..SILENCE_SPLICE_FRAMES + OVERLAP_FRAMES]
+            .iter()
+            .all(|f| {
+                f[0].unsigned_abs() <= QUIET_SPLICE_PEAK
+                    && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
+            });
+        if head_quiet {
+            queue.discard_frames(SILENCE_SPLICE_FRAMES);
+            self.transient_defers = 0;
+            self.splice_cooldown = 0;
+            return;
+        }
+
+        let template = &self.wsola_buf[..OVERLAP_FRAMES];
+        let (best_lag, best_ncc) = find_best_compress_lag(&self.wsola_buf, template);
+        if best_ncc < TRANSIENT_NCC_FLOOR && !urgent && self.transient_defers < MAX_TRANSIENT_DEFERS
+        {
+            self.transient_defers += 1;
+            self.splice_cooldown = FRAMES_PER_MS as usize * 8;
+            return;
+        }
+        self.transient_defers = 0;
+
+        // Crossfade [0..OVERLAP_FRAMES] into [best_lag..best_lag + OVERLAP_FRAMES],
+        // advancing queue by `best_lag + OVERLAP_FRAMES` while emitting `OVERLAP_FRAMES`.
+        for i in 0..OVERLAP_FRAMES {
+            let w = self.hann[i];
+            let a = self.wsola_buf[i];
+            let b = self.wsola_buf[best_lag + i];
+            self.pending_splice.push_back(crossfade(a, b, w));
+        }
+        queue.discard_frames(best_lag + OVERLAP_FRAMES);
+        self.splice_cooldown = if urgent {
+            URGENT_SPLICE_COOLDOWN_FRAMES
+        } else {
+            SPLICE_COOLDOWN_FRAMES
+        };
+    }
+
+    fn push_history_frame(&mut self, frame: [i16; 2]) {
+        if self.history.len() == MAX_LAG_FRAMES {
+            self.history.pop_front();
+        }
+        self.history.push_back(frame);
+    }
+
     fn observe_silence_frame(&mut self, frame: [i16; 2]) {
         if frame[0].unsigned_abs() <= SILENCE_PEAK_THRESHOLD
             && frame[1].unsigned_abs() <= SILENCE_PEAK_THRESHOLD
         {
-            self.silent_tail_frames = self.silent_tail_frames.saturating_add(1).min(SILENT_TAIL_FRAMES);
+            self.silent_tail_frames = self
+                .silent_tail_frames
+                .saturating_add(1)
+                .min(SILENT_TAIL_FRAMES);
         } else {
             self.silent_tail_frames = 0;
         }
     }
 
-    fn observe_silence_bytes(&mut self, bytes: &[u8]) {
+    fn observe_bytes_and_history(&mut self, bytes: &[u8]) {
         for chunk in bytes.as_chunks::<4>().0 {
-            let l = i16::from_le_bytes([chunk[0], chunk[1]]);
-            let r = i16::from_le_bytes([chunk[2], chunk[3]]);
-            self.observe_silence_frame([l, r]);
+            let frame = [
+                i16::from_le_bytes([chunk[0], chunk[1]]),
+                i16::from_le_bytes([chunk[2], chunk[3]]),
+            ];
+            self.push_history_frame(frame);
+            self.observe_silence_frame(frame);
         }
     }
 }
 
-fn interpolate(a: i16, b: i16, frac: f64) -> i16 {
-    (f64::from(a) + (f64::from(b) - f64::from(a)) * frac)
-        .round()
-        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+fn crossfade(a: [i16; 2], b: [i16; 2], weight_b: f64) -> [i16; 2] {
+    let wa = 1.0 - weight_b;
+    [
+        (f64::from(a[0]) * wa + f64::from(b[0]) * weight_b)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+        (f64::from(a[1]) * wa + f64::from(b[1]) * weight_b)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+    ]
+}
+
+fn stereo_ncc(template: &[[i16; 2]], candidate: &[[i16; 2]], stride: usize) -> f64 {
+    let mut dot = 0.0f64;
+    let mut et = 0.0f64;
+    let mut ec = 0.0f64;
+    let mut i = 0usize;
+    while i < template.len() {
+        let tl = f64::from(template[i][0]);
+        let tr = f64::from(template[i][1]);
+        let cl = f64::from(candidate[i][0]);
+        let cr = f64::from(candidate[i][1]);
+        dot += tl * cl + tr * cr;
+        et += tl * tl + tr * tr;
+        ec += cl * cl + cr * cr;
+        i += stride;
+    }
+    let denom = (et * ec).sqrt();
+    if denom <= 1e-6 { 0.0 } else { dot / denom }
+}
+
+fn find_best_expand_lag(buf: &[[i16; 2]], template: &[[i16; 2]]) -> (usize, f64) {
+    let mut best_coarse = MIN_LAG_FRAMES;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut lag = MIN_LAG_FRAMES;
+    while lag <= MAX_LAG_FRAMES {
+        let start = MAX_LAG_FRAMES - lag;
+        let score = stereo_ncc(template, &buf[start..start + OVERLAP_FRAMES], 2);
+        if score > best_score {
+            best_score = score;
+            best_coarse = lag;
+        }
+        lag += COARSE_STEP;
+    }
+    let lo = best_coarse.saturating_sub(COARSE_STEP).max(MIN_LAG_FRAMES);
+    let hi = (best_coarse + COARSE_STEP).min(MAX_LAG_FRAMES);
+    let mut best_lag = best_coarse;
+    let mut exact_score = f64::NEG_INFINITY;
+    for candidate_lag in lo..=hi {
+        let start = MAX_LAG_FRAMES - candidate_lag;
+        let score = stereo_ncc(template, &buf[start..start + OVERLAP_FRAMES], 1);
+        if score > exact_score {
+            exact_score = score;
+            best_lag = candidate_lag;
+        }
+    }
+    (best_lag, exact_score)
+}
+
+fn find_best_compress_lag(buf: &[[i16; 2]], template: &[[i16; 2]]) -> (usize, f64) {
+    let mut best_coarse = MIN_LAG_FRAMES;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut lag = MIN_LAG_FRAMES;
+    while lag <= MAX_LAG_FRAMES {
+        let score = stereo_ncc(template, &buf[lag..lag + OVERLAP_FRAMES], 2);
+        if score > best_score {
+            best_score = score;
+            best_coarse = lag;
+        }
+        lag += COARSE_STEP;
+    }
+    let lo = best_coarse.saturating_sub(COARSE_STEP).max(MIN_LAG_FRAMES);
+    let hi = (best_coarse + COARSE_STEP).min(MAX_LAG_FRAMES);
+    let mut best_lag = best_coarse;
+    let mut exact_score = f64::NEG_INFINITY;
+    for candidate_lag in lo..=hi {
+        let score = stereo_ncc(template, &buf[candidate_lag..candidate_lag + OVERLAP_FRAMES], 1);
+        if score > exact_score {
+            exact_score = score;
+            best_lag = candidate_lag;
+        }
+    }
+    (best_lag, exact_score)
 }
 
 /// Deterministic headless model of the production WASAPI render loop
@@ -409,7 +670,7 @@ pub struct SoftwareSink {
     pacer: AdaptivePacer,
     ring_capacity: u32,
     target_padding: u32,
-    ring_pcm: std::collections::VecDeque<u8>,
+    ring_pcm: VecDeque<u8>,
     started: bool,
     rendered_frames: u64,
     silence_fill_frames: u64,
@@ -447,9 +708,7 @@ impl SoftwareSink {
             pacer: AdaptivePacer::default(),
             ring_capacity,
             target_padding,
-            ring_pcm: std::collections::VecDeque::with_capacity(
-                ring_capacity as usize * FRAME_BYTES,
-            ),
+            ring_pcm: VecDeque::with_capacity(ring_capacity as usize * FRAME_BYTES),
             started: false,
             rendered_frames: 0,
             silence_fill_frames: 0,
@@ -485,7 +744,7 @@ impl SoftwareSink {
     ) -> SinkTick {
         let padding = (self.ring_pcm.len() / FRAME_BYTES) as u32;
         let free = self.ring_capacity.saturating_sub(padding);
-        let queued = self.queue.frames();
+        let queued = self.queue.frames().saturating_add(self.pacer.pending_frames());
 
         if self.started && padding == 0 && queued == 0 {
             let _ = self.pacer.on_empty_ring();
@@ -513,8 +772,9 @@ impl SoftwareSink {
             }
         }
 
-        let buffered_after =
-            ((self.ring_pcm.len() / FRAME_BYTES) as u32).saturating_add(self.queue.frames() as u32);
+        let buffered_after = ((self.ring_pcm.len() / FRAME_BYTES) as u32)
+            .saturating_add(self.queue.frames() as u32)
+            .saturating_add(self.pacer.pending_frames() as u32);
         let mut starved = false;
 
         if self.started {
@@ -581,40 +841,138 @@ impl SoftwareSink {
 mod tests {
     use super::*;
 
-    fn tone_bytes(frames: usize, amplitude: i16) -> Vec<u8> {
-        (0..frames)
+    fn dual_tone_bytes(start: usize, frames: usize, amplitude: i16) -> Vec<u8> {
+        (start..start + frames)
             .flat_map(|i| {
-                let s = ((i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin()
-                    * f64::from(amplitude)) as i16;
-                [s, s].into_iter().flat_map(i16::to_le_bytes)
+                let t = i as f64 / 48_000.0;
+                let l = ((t * 440.0 * std::f64::consts::TAU).sin() * f64::from(amplitude))
+                    .round() as i16;
+                let r = ((t * 660.0 * std::f64::consts::TAU).sin() * f64::from(amplitude))
+                    .round() as i16;
+                [l, r].into_iter().flat_map(i16::to_le_bytes)
             })
             .collect()
     }
 
+    /// Estimate max pitch error in cents over 100 ms sliding windows on a 440 Hz channel.
+    fn max_pitch_error_cents_440(interleaved_stereo: &[i16]) -> f64 {
+        let left: Vec<i16> = interleaved_stereo.iter().step_by(2).copied().collect();
+        let win = 4_800usize; // 100 ms
+        let hop = 2_400usize; // 50 ms
+        let mut max_cents = 0.0f64;
+        let mut start = 0usize;
+        while start + win <= left.len() {
+            let slice = &left[start..start + win];
+            let mut crossings = Vec::new();
+            for i in 1..slice.len() {
+                let a = f64::from(slice[i - 1]);
+                let b = f64::from(slice[i]);
+                if a <= 0.0 && b > 0.0 {
+                    let frac = -a / (b - a);
+                    crossings.push((i - 1) as f64 + frac);
+                }
+            }
+            if crossings.len() >= 10 {
+                let span = crossings[crossings.len() - 1] - crossings[0];
+                let cycles = (crossings.len() - 1) as f64;
+                let est_hz = cycles * 48_000.0 / span;
+                let cents = (1200.0 * (est_hz / 440.0).log2()).abs();
+                if cents > max_cents {
+                    max_cents = cents;
+                }
+            }
+            start += hop;
+        }
+        max_cents
+    }
+
     #[test]
-    fn deadband_passes_through_bit_exact_and_low_level_builds_cushion() {
+    fn deadband_passes_through_bit_exact_and_wsola_preserves_pitch_during_expand_and_compress() {
         let mut pacer = AdaptivePacer::default();
         let mut queue = Queue::default();
-        let pcm = tone_bytes(480 * 4, 8000);
+        let pcm = dual_tone_bytes(0, 480 * 4, 12_000);
         queue.push(&pcm).unwrap();
 
-        // Total buffered = 45 ms padding + 40 ms queue = 85 ms (inside 85ms deadband [80, 110]).
+        // Total buffered = 45 ms padding + 40 ms queue = 85 ms (inside deadband).
         let mut out = Vec::new();
         let n = pacer.pull_into(&mut queue, 480, 48 * 45, &mut out);
         assert_eq!(n, 480);
         assert_eq!(out, &pcm[..480 * FRAME_BYTES]);
 
-        // Low level (20 ms total < 80 - 8) slows slightly (0.990x) so fewer input
-        // frames are consumed than output frames produced, rebuilding cushion.
-        let mut q2 = Queue::default();
-        q2.push(&tone_bytes(480 * 3, 8000)).unwrap();
-        let before = q2.frames();
-        let produced = pacer.pull_into(&mut q2, 480 * 2, 0, &mut out);
-        assert_eq!(produced, 480 * 2);
-        let consumed = before - q2.frames();
+        // Feed a 2-second continuous 440/660 Hz tone while forcing WSOLA expansion
+        // (simulating buffer refill from 40 ms -> 85 ms) and then compression
+        // (simulating draining 160 ms -> 100 ms). Pitch must stay locked within 3 cents
+        // with zero audible waveform clicks!
+        let mut pacer = AdaptivePacer::default();
+        let mut q = Queue::default();
+        let mut rendered_i16 = Vec::new();
+        let mut pos = 0usize;
+        let mut total_consumed = 0usize;
+        let mut total_produced_expand = 0usize;
+
+        // Warm history with 20 ms bit-exact.
+        q.push(&dual_tone_bytes(pos, 960, 12_000)).unwrap();
+        pos += 960;
+        pacer.pull_into(&mut q, 960, 48 * 85, &mut out);
+        for c in out.as_chunks::<2>().0 {
+            rendered_i16.push(i16::from_le_bytes(*c));
+        }
+
+        // Expand phase: 600 ms of output while reported padding stays low (30 ms).
+        for _ in 0..60 {
+            q.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
+            pos += 480;
+            let before = q.frames();
+            let produced = pacer.pull_into(&mut q, 480, 48 * 20, &mut out);
+            total_consumed += before - q.frames();
+            total_produced_expand += produced;
+            for c in out.as_chunks::<2>().0 {
+                rendered_i16.push(i16::from_le_bytes(*c));
+            }
+        }
         assert!(
-            consumed < produced,
-            "slow micro-resampling must consume fewer source frames ({consumed}) than output ({produced})"
+            total_produced_expand > total_consumed + 48 * 25,
+            "WSOLA expand must insert >= 25 ms cushion (produced={total_produced_expand}, consumed={total_consumed})"
+        );
+
+        // Compress phase: 600 ms of output while reported padding is high (155 ms).
+        let mut compress_consumed = 0usize;
+        let mut compress_produced = 0usize;
+        for _ in 0..60 {
+            q.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
+            pos += 480;
+            let before = q.frames();
+            let produced = pacer.pull_into(&mut q, 480, 48 * 155, &mut out);
+            compress_consumed += before - q.frames();
+            compress_produced += produced;
+            for c in out.as_chunks::<2>().0 {
+                rendered_i16.push(i16::from_le_bytes(*c));
+            }
+        }
+        assert!(
+            compress_consumed > compress_produced + 48 * 25,
+            "WSOLA compress must drain >= 25 ms excess (consumed={compress_consumed}, produced={compress_produced})"
+        );
+
+        let max_cents = max_pitch_error_cents_440(&rendered_i16);
+        assert!(
+            max_cents <= 3.0,
+            "WSOLA must preserve musical pitch within 3 cents (measured {max_cents:.2} cents)"
+        );
+
+        // Verify zero clicks/pops (adjacent delta stays far below click threshold).
+        let mut max_delta = 0i32;
+        for frame in 1..(rendered_i16.len() / 2) {
+            let dl = (i32::from(rendered_i16[frame * 2]) - i32::from(rendered_i16[(frame - 1) * 2]))
+                .abs();
+            let dr = (i32::from(rendered_i16[frame * 2 + 1])
+                - i32::from(rendered_i16[(frame - 1) * 2 + 1]))
+            .abs();
+            max_delta = max_delta.max(dl).max(dr);
+        }
+        assert!(
+            max_delta < 1_600,
+            "WSOLA splice must remain click-free (max adjacent delta={max_delta})"
         );
     }
 
@@ -632,14 +990,14 @@ mod tests {
         assert_eq!(pacer.target_ms(), MIN_TARGET_MS);
 
         // Active tone hitting empty ring IS a real underrun -> bump target & rebuffer.
-        queue.push(&tone_bytes(480 * 2, 12000)).unwrap();
+        queue.push(&dual_tone_bytes(0, 480 * 2, 12_000)).unwrap();
         pacer.pull_into(&mut queue, 480 * 2, 48 * 40, &mut out);
         assert!(pacer.on_empty_ring());
         assert_eq!(pacer.underruns(), 1);
         assert_eq!(pacer.target_ms(), MIN_TARGET_MS + TARGET_STEP_UP_MS);
         assert!(pacer.is_rebuffering());
 
-        // Rebuffering resumes promptly once 35 ms is queued while micro-resampling
+        // Rebuffering resumes promptly once 35 ms is queued while WSOLA
         // rebuilds the full target cushion without a 100 ms dead-silence blackout.
         let now = Instant::now();
         assert!(pacer.check_prebuffer(48 * 20, 48 * 320, now).is_err());
@@ -660,7 +1018,7 @@ mod tests {
     fn short_cold_start_burst_flushes_after_bounded_delay() {
         let mut pacer = AdaptivePacer::default();
         let t0 = Instant::now();
-        // A 20 ms UI click sits below 80 ms cold-start prebuffer, then flushes at 45 ms.
+        // A 20 ms UI click sits below 85 ms cold-start prebuffer, then flushes after 40 ms quiet.
         assert!(pacer.check_prebuffer(48 * 20, 48 * 320, t0).is_err());
         assert!(
             pacer
@@ -679,17 +1037,17 @@ mod tests {
         let mut pacer = AdaptivePacer::default();
         let mut queue = Queue::default();
         let mut out = Vec::new();
-        queue.push(&tone_bytes(480 * 2, 8000)).unwrap();
+        queue.push(&dual_tone_bytes(0, 480 * 2, 8_000)).unwrap();
         pacer.pull_into(&mut queue, 480 * 2, 48 * 40, &mut out);
         assert!(pacer.on_empty_ring());
         assert_eq!(pacer.target_ms(), 115);
         pacer.rebuffering = false;
 
         // 30 seconds of clean 10 ms pulls decays target from 115 ms -> 105 ms.
-        let chunk = tone_bytes(480, 8000);
+        let chunk = dual_tone_bytes(0, 480, 8_000);
         for _ in 0..3_000 {
             queue.push(&chunk).unwrap();
-            pacer.pull_into(&mut queue, 480, 48 * 85, &mut out);
+            pacer.pull_into(&mut queue, 480, 48 * 105, &mut out);
         }
         assert_eq!(pacer.target_ms(), 105);
     }

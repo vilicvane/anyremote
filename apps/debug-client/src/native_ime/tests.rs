@@ -1068,6 +1068,12 @@ fn hidden_sta_surface_roundtrips_candidate_rect_and_keyboard_ownership() {
     assert!(key_route(hwnd, WM_KEYUP, 0x41, letter_flags)); // VK changed after IME.
     assert!(!key_route(hwnd, WM_KEYDOWN, 0x1b, 0x010001)); // Escape outside composition.
     write_local(|s| s.composing = true);
+    // Hardware volume/media keys bypass local IME even during active composition
+    // so surface_proc hands them straight to DefWindowProcW locally.
+    for media_vk in 0xadu16..=0xb3 {
+        assert!(!key_route(hwnd, WM_KEYDOWN, usize::from(media_vk), 1));
+        assert!(!key_route(hwnd, WM_KEYUP, usize::from(media_vk), 1));
+    }
     assert!(!key_route(hwnd, WM_KEYUP, 0x1b, 0x010001)); // Remote Escape still receives UP.
     assert!(key_route(hwnd, WM_KEYDOWN, 0x0d, enter_flags));
     write_local(|s| s.composing = false);

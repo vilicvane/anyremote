@@ -666,38 +666,49 @@ fn media_controls_protocol_roundtrips_and_validates_identities() -> anyhow::Resu
         can_previous: true,
         can_play_pause: true,
         can_next: true,
+        title: Some("Track Title".into()),
+        artist: Some("Artist Name".into()),
     };
     let watch_set = ServerEvent::MediaControlsWatchSet {
         request_id: request(),
         enabled: true,
         available: true,
-        controls: vec![item],
+        controls: vec![item.clone()],
     };
     assert_eq!(roundtrip(&watch_set)?.request_id(), Some(request()));
 
     let changed = ServerEvent::MediaControlsChanged {
-        controls: vec![item],
+        controls: vec![item.clone()],
     };
     assert_eq!(roundtrip(&changed)?.request_id(), None);
 
     let duplicate = ServerEvent::MediaControlsChanged {
-        controls: vec![item, item],
+        controls: vec![item.clone(), item.clone()],
     };
     assert!(duplicate.validate().is_err());
 
     let zero_window = ServerEvent::MediaControlsChanged {
         controls: vec![WindowMediaControls {
             window_id: 0,
-            ..item
+            ..item.clone()
         }],
     };
     assert!(zero_window.validate().is_err());
 
-    let invoked = ServerEvent::MediaControlInvoked {
-        request_id: request(),
-        window_id: 9,
-        action: MediaControlAction::Previous,
-    };
-    assert_eq!(roundtrip(&invoked)?.request_id(), Some(request()));
+    for action in [
+        MediaControlAction::Previous,
+        MediaControlAction::PlayPause,
+        MediaControlAction::Next,
+        MediaControlAction::Play,
+        MediaControlAction::Pause,
+        MediaControlAction::Stop,
+    ] {
+        let invoked = ServerEvent::MediaControlInvoked {
+            request_id: request(),
+            window_id: 9,
+            action,
+        };
+        assert_eq!(roundtrip(&invoked)?.request_id(), Some(request()));
+    }
     Ok(())
 }
