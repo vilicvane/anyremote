@@ -1,7 +1,7 @@
 //! Parent-owned presentation mappings. No WGC, GPU or encoder resource lives here.
 use crate::{
     family::Member,
-    media_ipc::{SceneSource, SceneSpec, SurfaceSpec},
+    media_ipc::{SceneSource, SceneSpec, SurfaceSpec, VideoTier},
     media_process::MediaProcess,
     native,
 };
@@ -172,7 +172,15 @@ impl WindowStream {
         media: Rc<RefCell<MediaProcess>>,
         diagnostics: bool,
     ) -> Result<Self> {
-        Self::new_with_options(identity, root, members, media, diagnostics, false, true)
+        Self::new_with_options(
+            identity,
+            root,
+            members,
+            media,
+            diagnostics,
+            false,
+            VideoTier::Active,
+        )
     }
 
     pub fn new_with_options(
@@ -182,7 +190,7 @@ impl WindowStream {
         media: Rc<RefCell<MediaProcess>>,
         diagnostics: bool,
         allow_translation: bool,
-        focused: bool,
+        video_tier: VideoTier,
     ) -> Result<Self> {
         let preserve_alpha = members.iter().any(|m| m.transient_popup);
         let scene = SceneSpec {
@@ -193,7 +201,7 @@ impl WindowStream {
                 drag_visual: None,
                 allow_translation,
                 preserve_alpha,
-                focused,
+                video_tier,
                 surfaces: members
                     .iter()
                     .map(|m| SurfaceSpec::from_snapshot(&m.snapshot))
@@ -229,32 +237,33 @@ impl WindowStream {
         Ok(())
     }
 
-    pub fn set_focused(&mut self, focused: bool) -> Result<()> {
+    pub fn set_video_tier(&mut self, tier: VideoTier) -> Result<()> {
         let SceneSource::WindowFamily {
-            focused: current, ..
-        } = &mut self.scene.source
-        else {
-            anyhow::bail!("window stream requires a window family");
-        };
-        if *current != focused {
-            *current = focused;
-            self.refresh()?;
-        }
-        Ok(())
-    }
-
-    pub fn set_active_mode(&mut self, allow: bool, focused: bool) -> Result<()> {
-        let SceneSource::WindowFamily {
-            allow_translation,
-            focused: current_focused,
+            video_tier: current,
             ..
         } = &mut self.scene.source
         else {
             anyhow::bail!("window stream requires a window family");
         };
-        if *allow_translation != allow || *current_focused != focused {
+        if *current != tier {
+            *current = tier;
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_active_mode(&mut self, allow: bool, tier: VideoTier) -> Result<()> {
+        let SceneSource::WindowFamily {
+            allow_translation,
+            video_tier: current_tier,
+            ..
+        } = &mut self.scene.source
+        else {
+            anyhow::bail!("window stream requires a window family");
+        };
+        if *allow_translation != allow || *current_tier != tier {
             *allow_translation = allow;
-            *current_focused = focused;
+            *current_tier = tier;
             self.refresh()?;
         }
         Ok(())

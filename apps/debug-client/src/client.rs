@@ -2078,6 +2078,7 @@ impl Client {
                 self.caption_menu = None;
                 self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
+                self.views.occlusion = Default::default();
                 self.views.resume = Default::default();
                 self.views.related = Default::default();
                 self.views.background_restores.clear();
@@ -2128,6 +2129,7 @@ impl Client {
                     self.restore_reply(&event);
                     self.window_mode_reply(&event)?;
                     self.views.layout.reply(&event)?;
+                    self.views.occlusion.reply(&event);
                     self.hit_reply(&event)?;
                     self.observe_pointer(&event)?;
                     if self.ime.rejected_write(&event) {
@@ -2693,6 +2695,10 @@ fn run_viewer(
     } else {
         None
     };
+    let _occlusion_hook = client
+        .observer
+        .is_some()
+        .then(viewer::occlusion::Hook::install);
     let pump = Rc::new(RefCell::new(ViewerPump {
         client,
         events: event_receiver,
@@ -2857,6 +2863,7 @@ impl ViewerPump {
             client.flush_selection_press()?;
         }
         client.sync_mapped_layout()?;
+        client.sync_window_occlusion()?;
         client.finish_caption_snap();
         client.sync_ime()?;
         client.refresh_status();
@@ -2934,6 +2941,7 @@ impl ViewerPump {
             client.ime.deadline(),
             client.pointer_route.deadline(),
             client.stream_input_deadline(),
+            client.views.occlusion.deadline(),
             client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
                 .released_input

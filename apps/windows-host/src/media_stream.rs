@@ -7,7 +7,7 @@ use crate::{
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
     media_delivery::{MediaDelivery, Picture, in_flight_limit},
-    media_ipc::DragVisualSpec,
+    media_ipc::{DragVisualSpec, VideoTier},
     native,
 };
 use anyhow::{Context, Result};
@@ -34,16 +34,18 @@ const MAX_NO_FRAME_RESTARTS: u8 = 3;
 /// arrived before DWM's extended-frame geometry settled.
 const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(250);
 const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
-/// Full capture cadence for the focused/active window; parked background
-/// windows step down to keep multi-window GPU decode and Wi-Fi bandwidth bounded.
+/// Full capture cadence for the focused/active window; parked visible windows
+/// step down to 12 FPS, and completely occluded client windows stay at 2 FPS
+/// so taskbar / Alt+Tab live thumbnails remain fresh at minimal cost.
 const ACTIVE_MAX_FPS: u16 = 60;
 const BACKGROUND_MAX_FPS: u16 = 12;
+const OCCLUDED_MAX_FPS: u16 = 2;
 
-fn target_fps(focused: bool) -> u16 {
-    if focused {
-        ACTIVE_MAX_FPS
-    } else {
-        BACKGROUND_MAX_FPS
+fn target_fps(tier: VideoTier) -> u16 {
+    match tier {
+        VideoTier::Active => ACTIVE_MAX_FPS,
+        VideoTier::Background => BACKGROUND_MAX_FPS,
+        VideoTier::Occluded => OCCLUDED_MAX_FPS,
     }
 }
 
@@ -265,7 +267,7 @@ pub(crate) struct MediaStream {
     diagnostics: bool,
     allow_translation: bool,
     preserve_alpha: bool,
-    focused: bool,
+    video_tier: VideoTier,
     rate_scale_pct: u8,
     device: Arc<Device>,
     compositor: Compositor,
@@ -288,7 +290,7 @@ pub(crate) struct MediaStreamOptions {
     pub diagnostics: bool,
     pub allow_translation: bool,
     pub preserve_alpha: bool,
-    pub focused: bool,
+    pub video_tier: VideoTier,
 }
 
 impl MediaStream {
@@ -302,7 +304,7 @@ impl MediaStream {
         options: MediaStreamOptions,
     ) -> Result<Self> {
         let mut delivery = MediaDelivery::new(identity.id)?;
-        delivery.set_max_in_flight(in_flight_limit(options.focused, 100));
+        delivery.set_max_in_flight(in_flight_limit(options.video_tier, 100));
         let mut stream = Self {
             identity: identity.clone(),
             revision,
@@ -313,7 +315,7 @@ impl MediaStream {
             diagnostics: options.diagnostics,
             allow_translation: options.allow_translation,
             preserve_alpha: options.preserve_alpha,
-            focused: options.focused,
+            video_tier: options.video_tier,
             rate_scale_pct: 100,
             compositor: Compositor::new(device.clone())?,
             drag_visual: None,
@@ -333,16 +335,20 @@ impl MediaStream {
         }
     }
 
-    pub fn set_focused(&mut self, focused: bool) {
-        if self.focused == focused {
+    pub fn set_video_tier(&mut self, tier: VideoTier) {
+        if self.video_tier == tier {
             return;
         }
-        self.focused = focused;
+        let was_occluded = self.video_tier == VideoTier::Occluded;
+        self.video_tier = tier;
         self.delivery
-            .set_max_in_flight(in_flight_limit(focused, self.rate_scale_pct));
-        let max_fps = target_fps(focused);
+            .set_max_in_flight(in_flight_limit(tier, self.rate_scale_pct));
+        let max_fps = target_fps(tier);
         for surface in self.surfaces.values_mut() {
             surface.set_max_fps(max_fps);
+        }
+        if was_occluded && tier != VideoTier::Occluded {
+            self.delivery.dirty(true);
         }
     }
     pub fn trace(&self, stage: &str) {
@@ -385,7 +391,7 @@ impl MediaStream {
                     .dirty(surface.observe(&member.snapshot, self.allow_translation));
             } else {
                 let wake = (self.thread, self.wake);
-                let max_fps = target_fps(self.focused);
+                let max_fps = target_fps(self.video_tier);
                 let capture = start_surface_capture(
                     self.device.clone(),
                     member.target.hwnd(),
@@ -449,7 +455,7 @@ impl MediaStream {
     pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
         self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
         self.delivery
-            .set_max_in_flight(in_flight_limit(self.focused, self.rate_scale_pct));
+            .set_max_in_flight(in_flight_limit(self.video_tier, self.rate_scale_pct));
     }
     pub fn diagnostic_summary(&self) -> String {
         let bound = self
@@ -467,10 +473,10 @@ impl MediaStream {
             .map(|surface| surface.wgc_frames)
             .sum();
         format!(
-            "kind=window att={} rev={} foc={} bound={}/{} wgc={} enc_ok={} {}",
+            "kind=window att={} rev={} tier={:?} bound={}/{} wgc={} enc_ok={} {}",
             self.identity.id,
             self.revision,
-            self.focused,
+            self.video_tier,
             bound,
             self.order.len(),
             wgc,
@@ -573,7 +579,7 @@ impl MediaStream {
                 captured,
             },
             self.preserve_alpha,
-            self.focused,
+            self.video_tier,
             self.rate_scale_pct,
         )
     }

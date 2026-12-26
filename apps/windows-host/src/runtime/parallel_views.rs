@@ -321,6 +321,11 @@ impl Runtime {
             },
         )?;
         let selected = self.state.snapshot().selected_attachment == Some(identity.id);
+        let initial_tier = if selected {
+            crate::media_ipc::VideoTier::Active
+        } else {
+            crate::media_ipc::VideoTier::Background
+        };
         let stream = match WindowStream::new_with_options(
             identity.clone(),
             &target,
@@ -328,7 +333,7 @@ impl Runtime {
             worker.clone(),
             self.diagnostics,
             !selected,
-            selected,
+            initial_tier,
         ) {
             Ok(stream) => stream,
             Err(error) => {
@@ -452,9 +457,11 @@ impl Runtime {
         }
         self.state.clear_selection(connection)?;
         if let Some(previous) = self.active.take() {
+            let previous_id = previous.identity.id;
             let mut parked = Passive::park(previous);
-            let _ = parked.stream.set_focused(false);
-            self.parallel.parked.insert(parked.identity.id, parked);
+            let tier = self.parked_video_tier(previous_id);
+            let _ = parked.stream.set_video_tier(tier);
+            self.parallel.parked.insert(previous_id, parked);
         }
         let prepared = (|| -> Result<_> {
             let target = self
@@ -494,8 +501,11 @@ impl Runtime {
         if self.drag_boosted_attachment == Some(attachment) {
             self.drag_boosted_attachment = None;
         }
+        self.occluded_attachments.remove(&attachment);
         if let ViewResources::Window(window) = &mut next.view {
-            let _ = window.stream.set_active_mode(false, true);
+            let _ = window
+                .stream
+                .set_active_mode(false, crate::media_ipc::VideoTier::Active);
         }
         // A fresh mapping frame plus the caller's new KeyboardReset/BeginClick
         // is still required; selection never synthesizes an epoch or native
@@ -515,6 +525,88 @@ impl Runtime {
             },
         );
         Ok(())
+    }
+
+    pub(super) fn parked_video_tier(&self, attachment: u64) -> crate::media_ipc::VideoTier {
+        if self.drag_boosted_attachment == Some(attachment) {
+            crate::media_ipc::VideoTier::Active
+        } else if self.occluded_attachments.contains(&attachment) {
+            crate::media_ipc::VideoTier::Occluded
+        } else {
+            crate::media_ipc::VideoTier::Background
+        }
+    }
+
+    pub(super) fn apply_window_occlusion(&mut self, connection: u64, attachments: &[u64]) {
+        let mut owned: HashSet<u64> = self
+            .parallel
+            .parked
+            .iter()
+            .filter(|(_, view)| view.identity.connection_id == connection)
+            .map(|(&id, _)| id)
+            .collect();
+        if let Some(active) = &self.active
+            && active.identity.connection_id == connection
+        {
+            owned.insert(active.identity.id);
+        }
+        let next: HashSet<u64> = attachments
+            .iter()
+            .copied()
+            .filter(|id| owned.contains(id))
+            .collect();
+        for id in &owned {
+            if next.contains(id) {
+                self.occluded_attachments.insert(*id);
+            } else {
+                self.occluded_attachments.remove(id);
+            }
+        }
+        let drag_boosted = self.drag_boosted_attachment;
+        let has_drag = self.has_active_or_pending_drag();
+        if let Some(active) = &mut self.active
+            && active.identity.connection_id == connection
+            && let ViewResources::Window(window) = &mut active.view
+        {
+            let tier = if !has_drag && next.contains(&active.identity.id) {
+                crate::media_ipc::VideoTier::Occluded
+            } else {
+                crate::media_ipc::VideoTier::Active
+            };
+            let _ = window.stream.set_video_tier(tier);
+        }
+        for (&id, view) in &mut self.parallel.parked {
+            if view.identity.connection_id != connection {
+                continue;
+            }
+            let tier = if drag_boosted == Some(id) {
+                crate::media_ipc::VideoTier::Active
+            } else if next.contains(&id) {
+                crate::media_ipc::VideoTier::Occluded
+            } else {
+                crate::media_ipc::VideoTier::Background
+            };
+            let _ = view.stream.set_video_tier(tier);
+        }
+    }
+
+    pub(super) fn clear_connection_occlusion(&mut self, connection: u64) {
+        let owned: HashSet<u64> = self
+            .parallel
+            .parked
+            .iter()
+            .filter(|(_, view)| view.identity.connection_id == connection)
+            .map(|(&id, _)| id)
+            .chain(
+                self.active
+                    .iter()
+                    .filter(|view| view.identity.connection_id == connection)
+                    .map(|view| view.identity.id),
+            )
+            .collect();
+        for id in owned {
+            self.occluded_attachments.remove(&id);
+        }
     }
 
     pub(super) fn refresh_parallel_families(&mut self) -> Result<()> {

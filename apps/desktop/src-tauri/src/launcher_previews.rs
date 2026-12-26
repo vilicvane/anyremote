@@ -34,11 +34,13 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsWindowVisible, RegisterClassW,
-                RegisterWindowMessageW, SC_CLOSE, SetWindowLongPtrW, SetWindowTextW, WA_INACTIVE,
+                GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow,
+                IsWindowVisible, RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_RESTORE,
+                SW_SHOWMINNOACTIVE, SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE,
                 WM_ACTIVATE, WM_CLOSE, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
-                WM_DWMSENDICONICTHUMBNAIL, WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_SYSCOMMAND,
-                WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                WM_DWMSENDICONICTHUMBNAIL, WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN,
+                WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -48,7 +50,168 @@ use windows::{
 const SUBCLASS_ID: usize = 0x4154;
 const SHELL_WATCH_ID: usize = 0x4155;
 const CLASS_NAME: PCWSTR = w!("AnyRemote.LauncherPreview");
+const ANCHOR_CLASS_NAME: PCWSTR = w!("AnyRemote.TaskbarAnchor");
 type Activate = Rc<dyn Fn(String, Arc<AtomicBool>)>;
+
+thread_local! {
+    static ANCHOR_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+struct AnchorData {
+    app: tauri::AppHandle,
+    _icon: Icon,
+}
+
+pub(super) fn anchor_hwnd() -> Option<HWND> {
+    let hwnd = ANCHOR_HWND.get();
+    // SAFETY: read-only liveness check for our UI-thread-owned taskbar anchor HWND.
+    (!hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() }).then_some(hwnd)
+}
+
+pub(in crate::shell) fn shutdown() {
+    let hwnd = ANCHOR_HWND.replace(HWND::default());
+    // SAFETY: checks liveness and destroys our UI-thread-owned anchor HWND on exit.
+    if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        // SAFETY: hwnd is owned by this UI thread and confirmed live above.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn ensure_anchor(app: &tauri::AppHandle) -> Result<HWND> {
+    if let Some(existing) = anchor_hwnd() {
+        return Ok(existing);
+    }
+    let icon = Icon::from_image(&icons::brand())?;
+    let title: Vec<_> = "AnyRemote".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: registers our private UI-thread class and creates a resident
+    // minimized taskbar anchor HWND whose AppUserModelID and iconic thumbnail
+    // attributes are installed before showing it without activation.
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            style: CS_NOCLOSE,
+            lpfnWndProc: Some(anchor_proc),
+            hInstance: instance.into(),
+            lpszClassName: ANCHOR_CLASS_NAME,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(Error::from_thread());
+        }
+        let data = Box::new(AnchorData {
+            app: app.clone(),
+            _icon: icon,
+        });
+        let raw = Box::into_raw(data);
+        let hwnd = match CreateWindowExW(
+            WS_EX_APPWINDOW | WS_EX_NOACTIVATE,
+            ANCHOR_CLASS_NAME,
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            0,
+            0,
+            640,
+            400,
+            None,
+            None,
+            Some(instance.into()),
+            Some(raw.cast()),
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                drop(Box::from_raw(raw));
+                return Err(error);
+            }
+        };
+        super::windows::install(hwnd, super::LIBRARY_ID, false)?;
+        let stored = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AnchorData;
+        if !stored.is_null() {
+            (*stored)._icon.set_on(hwnd);
+        }
+        let yes = BOOL(1);
+        for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                (&yes as *const BOOL).cast(),
+                size_of::<BOOL>() as u32,
+            );
+        }
+        ANCHOR_HWND.set(hwnd);
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn anchor_proc(
+    hwnd: HWND,
+    message: u32,
+    word: WPARAM,
+    long: LPARAM,
+) -> LRESULT {
+    // SAFETY: WM_NCCREATE stores our heap-allocated AnchorData in GWLP_USERDATA
+    // and WM_NCDESTROY clears the slot before freeing it on this same UI thread.
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(long.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AnchorData;
+        match message {
+            WM_QUERYOPEN => {
+                if !data.is_null() {
+                    crate::launcher::show_or_report(&(*data).app);
+                }
+                return LRESULT(0);
+            }
+            WM_SYSCOMMAND if word.0 & 0xfff0 == SC_RESTORE as usize => {
+                if !data.is_null() {
+                    crate::launcher::show_or_report(&(*data).app);
+                }
+                return LRESULT(0);
+            }
+            WM_ACTIVATE if word.0 & 0xffff != WA_INACTIVE as usize => {
+                if !IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                }
+                if !data.is_null() {
+                    crate::launcher::show_or_report(&(*data).app);
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => return LRESULT(0),
+            WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
+            WM_DWMSENDICONICTHUMBNAIL | WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+                let thumbnail = message == WM_DWMSENDICONICTHUMBNAIL;
+                let (width, height) = if thumbnail {
+                    (((long.0 >> 16) & 0xffff) as u32, (long.0 & 0xffff) as u32)
+                } else {
+                    (640, 400)
+                };
+                if let Ok(bitmap) = Bitmap::from_icon(&icons::brand(), width, height) {
+                    let _ = if thumbnail {
+                        DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0)
+                    } else {
+                        DwmSetIconicLivePreviewBitmap(hwnd, bitmap.handle(), None, 0)
+                    };
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                if ANCHOR_HWND.get() == hwnd {
+                    ANCHOR_HWND.set(HWND::default());
+                }
+                if !data.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(data));
+                }
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, message, word, long)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Entry {
@@ -417,11 +580,12 @@ impl ShellWatch {
     }
 }
 
-/// The launcher is initially hidden. Only TaskbarButtonCreated establishes
-/// that this HWND actually has an Explorer button on its desktop.
+/// Keep AnyRemote resident on the Windows taskbar via a dedicated minimized
+/// anchor HWND so hovering AnyRemote always shows remote app preview thumbnails
+/// even while the floating search palette is dismissed.
 pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
     let app = window.app_handle().clone();
-    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let hwnd = ensure_anchor(&app).map_err(|e| e.to_string())?;
     let activation_app = app.clone();
     let reader = Reader::new(app.clone());
     let activate: Activate = Rc::new(move |window_id, alive| {
@@ -435,7 +599,7 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
             }
         });
     });
-    // SAFETY: setup runs on the launcher's owning thread, before it is shown.
+    // SAFETY: setup runs on the launcher's owning thread before showing anchor.
     unsafe {
         if GetWindowSubclass(hwnd, Some(shell_proc), SHELL_WATCH_ID, None).as_bool() {
             return Ok(());
@@ -465,12 +629,16 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
             drop(Rc::from_raw(data));
             return Err("Cannot monitor the launcher taskbar button".into());
         }
+        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
         Ok(())
     }
 }
 
 pub(super) fn refresh(window: &WebviewWindow) -> std::result::Result<(), String> {
-    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let hwnd = match anchor_hwnd() {
+        Some(anchor) => anchor,
+        None => window.hwnd().map_err(|e| e.to_string())?,
+    };
     let mut data = 0;
     // SAFETY: the subclass owns a strong count. Retain another across COM calls
     // that can synchronously reenter User32 and destroy the parent window.
@@ -684,15 +852,25 @@ fn preview_bounds(proxy: HWND, parent: HWND) -> Result<(u32, u32)> {
     let mut proxy_rect = RECT::default();
     let mut parent_rect = RECT::default();
     // SAFETY: DWM requests are dispatched synchronously on the owning UI thread.
-    // Fit within both client areas, including a resized or DPI-scaled launcher.
+    // Fit within both client areas, falling back to the proxy extent when the
+    // resident taskbar anchor parent is minimized (0x0 client area).
     unsafe {
         GetClientRect(proxy, &mut proxy_rect)?;
-        GetClientRect(parent, &mut parent_rect)?;
+        let _ = GetClientRect(parent, &mut parent_rect);
     }
-    Ok((
-        proxy_rect.right.min(parent_rect.right).max(0) as u32,
-        proxy_rect.bottom.min(parent_rect.bottom).max(0) as u32,
-    ))
+    let width = if parent_rect.right > 0 {
+        proxy_rect.right.min(parent_rect.right)
+    } else {
+        proxy_rect.right
+    }
+    .max(0) as u32;
+    let height = if parent_rect.bottom > 0 {
+        proxy_rect.bottom.min(parent_rect.bottom)
+    } else {
+        proxy_rect.bottom
+    }
+    .max(0) as u32;
+    Ok((width, height))
 }
 
 #[cfg(test)]

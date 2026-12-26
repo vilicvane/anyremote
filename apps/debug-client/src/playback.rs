@@ -26,18 +26,49 @@ struct Binding {
     generation: u64,
 }
 
-/// Maximum out-of-order packets held while waiting for an earlier QUIC
-/// unidirectional audio stream (~80 ms at 10 ms/packet). Bounds jitter recovery
-/// without causing unbounded head-of-line delay on genuine packet loss.
-const MAX_REORDER_PACKETS: usize = 8;
+/// Maximum out-of-order packets held for reliable QUIC unidirectional audio
+/// streams (~80 ms at 10 ms/packet) where lost packets may be retransmitted.
+const STREAM_MAX_REORDER_PACKETS: usize = 8;
+/// Maximum out-of-order packets held for unreliable QUIC datagram Opus audio
+/// (~20 ms at 10 ms/packet). Lost datagrams are never retransmitted, so holding
+/// back more than 2 packets only drains WASAPI and causes audible dropouts
+/// instead of letting Opus PLC conceal the gap immediately.
+const DATAGRAM_MAX_REORDER_PACKETS: usize = 2;
 
-#[derive(Default)]
 struct AudioReorder {
+    max_reorder_packets: usize,
     next_expected: Option<u64>,
     buffered: BTreeMap<u64, AudioPacket>,
+    skipped_packets: u64,
+}
+
+impl Default for AudioReorder {
+    fn default() -> Self {
+        Self::new(STREAM_MAX_REORDER_PACKETS)
+    }
 }
 
 impl AudioReorder {
+    fn new(max_reorder_packets: usize) -> Self {
+        Self {
+            max_reorder_packets: max_reorder_packets.max(1),
+            next_expected: None,
+            buffered: BTreeMap::new(),
+            skipped_packets: 0,
+        }
+    }
+
+    fn for_profile(profile: AudioProfile) -> Self {
+        match profile {
+            AudioProfile::Opus10 => Self::new(DATAGRAM_MAX_REORDER_PACKETS),
+            AudioProfile::Pcm => Self::new(STREAM_MAX_REORDER_PACKETS),
+        }
+    }
+
+    fn skipped_packets(&self) -> u64 {
+        self.skipped_packets
+    }
+
     /// Insert a received packet and return all ready packets in strict sequence order.
     fn push(&mut self, packet: AudioPacket) -> Vec<AudioPacket> {
         let seq = packet.header().sequence;
@@ -57,24 +88,34 @@ impl AudioReorder {
             self.next_expected = seq.checked_add(1);
         } else {
             self.buffered.insert(seq, packet);
+            let limit = self.max_reorder_packets;
             // If the gap exceeded our bounded reorder window, skip the missing
             // sequence(s) cleanly and advance to the oldest buffered packet.
-            while self.buffered.len() > MAX_REORDER_PACKETS
-                || self.buffered.keys().next_back().is_some_and(|&max_seq| {
-                    max_seq.saturating_sub(expected) >= MAX_REORDER_PACKETS as u64
-                })
+            while self.buffered.len() > limit
+                || self
+                    .buffered
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&max_seq| {
+                        self.next_expected
+                            .is_some_and(|next| max_seq.saturating_sub(next) >= limit as u64)
+                    })
             {
                 let Some((&first_seq, _)) = self.buffered.first_key_value() else {
                     break;
                 };
+                if let Some(next) = self.next_expected {
+                    self.skipped_packets = self
+                        .skipped_packets
+                        .saturating_add(first_seq.saturating_sub(next));
+                }
                 if let Some(pkt) = self.buffered.remove(&first_seq) {
                     ready.push(pkt);
                     self.next_expected = first_seq.checked_add(1);
                 }
                 if self.buffered.keys().next_back().is_none_or(|&max_seq| {
-                    self.next_expected.is_some_and(|next| {
-                        max_seq.saturating_sub(next) < MAX_REORDER_PACKETS as u64
-                    })
+                    self.next_expected
+                        .is_some_and(|next| max_seq.saturating_sub(next) < limit as u64)
                 }) {
                     break;
                 }
@@ -299,24 +340,28 @@ impl Output {
         }
         let mut entries: Vec<_> = streams.values().collect();
         entries.sort_by_key(|s| s.binding.attachment);
-        if entries.len() == 1 {
-            let stream = entries[0];
-            return serde_json::json!({
+        let stream_diag = |stream: &Stream| {
+            let stats = stream.output.stats();
+            let guard = stream.decoder.lock().unwrap();
+            serde_json::json!({
                 "attachment": stream.binding.attachment,
                 "generation": stream.binding.generation,
                 "profile": stream.profile,
-                "last_sequence": stream.decoder.lock().unwrap().1.sequence(),
-                "rendered_frames": stream.output.rendered_frames(),
-            });
+                "last_sequence": guard.1.sequence(),
+                "rendered_frames": stats.rendered_frames,
+                "underruns": stats.underruns,
+                "target_ms": stats.target_ms,
+                "buffered_ms": stats.buffered_ms,
+                "plc_frames": guard.1.plc_frames(),
+                "gap_resets": guard.1.gap_resets(),
+                "reorder_skips": guard.0.skipped_packets(),
+            })
+        };
+        if entries.len() == 1 {
+            return stream_diag(entries[0]);
         }
         serde_json::json!({
-            "streams": entries.into_iter().map(|stream| serde_json::json!({
-                "attachment": stream.binding.attachment,
-                "generation": stream.binding.generation,
-                "profile": stream.profile,
-                "last_sequence": stream.decoder.lock().unwrap().1.sequence(),
-                "rendered_frames": stream.output.rendered_frames(),
-            })).collect::<Vec<_>>()
+            "streams": entries.into_iter().map(|s| stream_diag(s)).collect::<Vec<_>>()
         })
     }
 
@@ -638,7 +683,7 @@ impl Output {
             binding,
             output,
             profile,
-            decoder: Mutex::new((AudioReorder::default(), decoder)),
+            decoder: Mutex::new((AudioReorder::for_profile(profile), decoder)),
             wake: self.wake.clone(),
             error: Default::default(),
         });

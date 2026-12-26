@@ -270,6 +270,76 @@ impl Client {
         state.retry_busy = false;
         Ok(())
     }
+
+    pub(in crate::client) fn sync_window_occlusion(&mut self) -> Result<()> {
+        if self.observer.is_none()
+            || !self.core.window_occlusion_supported
+            || !self.core.remote_allowed()
+            || self.core.is_desktop()
+            || self.views.occlusion.wire.is_some()
+        {
+            return Ok(());
+        }
+        let mut viewers = Vec::new();
+        let mut members = Vec::new();
+        for slot in std::iter::once(&self.view).chain(self.views.parked.values()) {
+            let Some(id) = slot.attachment else { continue };
+            let Some(attached) = self.core.retained.get(&id) else {
+                continue;
+            };
+            if attached.target.window_id().is_some_and(|root| {
+                self.core.windows.iter().any(|w| {
+                    w.window_id == root
+                        && w.role == WindowRole::Independent
+                        && !w.transient_popup
+                        && !w.floating_overlay
+                })
+            }) {
+                viewers.push((id, &slot.viewer));
+                members.push(id);
+            }
+        }
+        members.sort_unstable();
+
+        let now = Instant::now();
+        let layout_rev = viewer::layout::revision();
+        let foreign_rev = viewer::occlusion::revision();
+        let state = &mut self.views.occlusion;
+        let own_changed =
+            state.last_layout_rev != Some(layout_rev) || state.last_members != members;
+        let foreign_changed = state.last_foreign_rev != Some(foreign_rev);
+        let deferred_due = state.deferred_until.is_some_and(|due| now >= due);
+        if !own_changed && !foreign_changed && !deferred_due {
+            return Ok(());
+        }
+        const FOREIGN_COALESCE: std::time::Duration = std::time::Duration::from_millis(150);
+        if !own_changed
+            && let Some(last) = state.last_sample
+            && now.saturating_duration_since(last) < FOREIGN_COALESCE
+        {
+            state.deferred_until = Some(last + FOREIGN_COALESCE);
+            return Ok(());
+        }
+
+        state.deferred_until = None;
+        state.last_sample = Some(now);
+        state.last_layout_rev = Some(layout_rev);
+        state.last_foreign_rev = Some(foreign_rev);
+        state.last_members = members;
+
+        let occluded = viewer::occlusion::measure_occluded_attachments(viewers.into_iter());
+        if occluded == state.sent {
+            return Ok(());
+        }
+        let command = Control::SetWindowOcclusion {
+            attachments: occluded.clone(),
+        };
+        let req = self.core.control(0, command, now)?;
+        let state = &mut self.views.occlusion;
+        state.wire = Some(req);
+        state.sent = occluded;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

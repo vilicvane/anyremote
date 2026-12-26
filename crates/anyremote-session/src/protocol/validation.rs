@@ -277,6 +277,19 @@ impl ControlRequest {
             Command::InvokeMediaControl { window_id, .. } => {
                 anyhow::ensure!(window_id != 0, "media control window ID must be nonzero");
             }
+            Command::SetWindowOcclusion { ref attachments } => {
+                anyhow::ensure!(
+                    attachments.len() <= super::MAX_MAPPED_WINDOWS,
+                    "occluded attachment count exceeds limit"
+                );
+                for (index, &attachment) in attachments.iter().enumerate() {
+                    anyhow::ensure!(
+                        attachment != 0
+                            && !attachments[..index].contains(&attachment),
+                        "zero or duplicate occluded attachment identity"
+                    );
+                }
+            }
             _ => (),
         }
         Ok(())

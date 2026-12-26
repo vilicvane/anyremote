@@ -710,15 +710,29 @@ pub(crate) async fn open_taskbar_window(
     app: AppHandle,
     window_id: String,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    origin: isize,
+    _origin: isize,
 ) -> Result<(), String> {
     let host = app.state::<Host>();
     if let Some(receipt) = open_window(app.clone(), &host, window_id, Some(&alive)).await? {
-        receipt
-            .focus(&host, &app, origin, move || {
-                origin != 0 && alive.load(std::sync::atomic::Ordering::Acquire)
-            })
+        let (remote, _) = host.route(&receipt.target.target_id)?;
+        let activation = receipt.activation;
+        // Clicking a taskbar preview flyout naturally returns local foreground
+        // to the prior app before the remote window's first frame arrives; guard
+        // against newer launcher activations or retired previews instead.
+        remote
+            .focus_presented(
+                &receipt.target,
+                app.state::<std::sync::Arc<crate::task_view::TaskView>>()
+                    .inner()
+                    .clone(),
+                0,
+                move || {
+                    crate::launcher::activation() == activation
+                        && alive.load(std::sync::atomic::Ordering::Acquire)
+                },
+            )
             .await?;
+        remote.restore_parked_after_desktop().await;
     }
     Ok(())
 }

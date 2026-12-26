@@ -4,15 +4,16 @@
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-pub use native::{Endpoint, Playback};
+pub use native::{Endpoint, Playback, PlaybackStats};
 #[cfg(windows)]
 mod packets;
-#[cfg(windows)]
 pub use packets::split_capture;
 #[cfg(windows)]
 mod codec;
 #[cfg(windows)]
 pub use codec::{AppDecoder, AppEncoder};
 
+#[cfg(any(windows, test))]
+mod adaptive;
 #[cfg(any(windows, test))]
 mod queue;

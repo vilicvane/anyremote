@@ -1,5 +1,8 @@
 //! Shared bounded encoding and publication credit for window and monitor views.
-use crate::encoder_worker::{Completion, EncoderWorker, Job};
+use crate::{
+    encoder_worker::{Completion, EncoderWorker, Job},
+    media_ipc::VideoTier,
+};
 use anyhow::{Context, Result};
 use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
@@ -12,18 +15,15 @@ use anyremote_windows_video::{AlphaPlane, Cancellation};
 pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT;
 pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
-/// Bound in-flight video frames dynamically by focus and congestion state so
-/// congested paths skip intermediate WGC captures instead of queuing laggy
+/// Bound in-flight video frames dynamically by quality tier and congestion state
+/// so congested paths skip intermediate WGC captures instead of queuing laggy
 /// frames on the wire, while keeping focused paths above stop-and-wait lockstep.
-pub(crate) fn in_flight_limit(focused: bool, rate_scale_pct: u8) -> u8 {
-    if !focused {
-        BACKGROUND_MAX_IN_FLIGHT
-    } else if rate_scale_pct < 50 {
-        2
-    } else if rate_scale_pct < 80 {
-        3
-    } else {
-        ACTIVE_MAX_IN_FLIGHT
+pub(crate) fn in_flight_limit(tier: VideoTier, rate_scale_pct: u8) -> u8 {
+    match tier {
+        VideoTier::Background | VideoTier::Occluded => BACKGROUND_MAX_IN_FLIGHT,
+        VideoTier::Active if rate_scale_pct < 50 => 2,
+        VideoTier::Active if rate_scale_pct < 80 => 3,
+        VideoTier::Active => ACTIVE_MAX_IN_FLIGHT,
     }
 }
 
@@ -179,7 +179,7 @@ impl<S> MediaDelivery<S> {
         image: Image,
         picture: Picture<S>,
         preserve_alpha: bool,
-        focused: bool,
+        video_tier: VideoTier,
         rate_scale_pct: u8,
     ) -> Result<()> {
         if worker.submit(Job {
@@ -188,7 +188,7 @@ impl<S> MediaDelivery<S> {
             captured: picture.captured,
             keyframe: self.state.force_keyframe,
             preserve_alpha,
-            focused,
+            video_tier,
             rate_scale_pct,
             cancellation: self.cancellation.clone(),
         })? {
@@ -527,13 +527,23 @@ mod tests {
 
     #[test]
     fn congestion_tightens_active_in_flight_limit_and_keeps_background_at_one() {
-        assert_eq!(in_flight_limit(true, 100), ACTIVE_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(true, 80), ACTIVE_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(true, 79), 3);
-        assert_eq!(in_flight_limit(true, 50), 3);
-        assert_eq!(in_flight_limit(true, 49), 2);
-        assert_eq!(in_flight_limit(true, 35), 2);
-        assert_eq!(in_flight_limit(false, 100), BACKGROUND_MAX_IN_FLIGHT);
-        assert_eq!(in_flight_limit(false, 35), BACKGROUND_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(VideoTier::Active, 100), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(VideoTier::Active, 80), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(in_flight_limit(VideoTier::Active, 79), 3);
+        assert_eq!(in_flight_limit(VideoTier::Active, 50), 3);
+        assert_eq!(in_flight_limit(VideoTier::Active, 49), 2);
+        assert_eq!(in_flight_limit(VideoTier::Active, 35), 2);
+        assert_eq!(
+            in_flight_limit(VideoTier::Background, 100),
+            BACKGROUND_MAX_IN_FLIGHT
+        );
+        assert_eq!(
+            in_flight_limit(VideoTier::Background, 35),
+            BACKGROUND_MAX_IN_FLIGHT
+        );
+        assert_eq!(
+            in_flight_limit(VideoTier::Occluded, 100),
+            BACKGROUND_MAX_IN_FLIGHT
+        );
     }
 }

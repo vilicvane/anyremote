@@ -109,8 +109,17 @@ pub(crate) struct SceneSpec {
     pub source: SceneSource,
 }
 
-fn default_focused() -> bool {
-    true
+/// Host-side video capture/encode quality tier for a mapped window attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum VideoTier {
+    /// Focused / active view (or drag-boosted sibling): full 60 FPS & high bitrate.
+    #[default]
+    Active,
+    /// Unfocused but visible view on the client desktop: 12 FPS & moderate bitrate.
+    Background,
+    /// Completely occluded (or minimized) on the client desktop: ultra-low 2 FPS
+    /// and minimal bitrate so live thumbnails stay fresh at negligible cost.
+    Occluded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,8 +132,8 @@ pub(crate) enum SceneSource {
         allow_translation: bool,
         #[serde(default)]
         preserve_alpha: bool,
-        #[serde(default = "default_focused")]
-        focused: bool,
+        #[serde(default)]
+        video_tier: VideoTier,
     },
     Monitor {
         spec: MonitorSpec,

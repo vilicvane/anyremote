@@ -1,10 +1,13 @@
-use crate::queue::{FRAME_BYTES, Queue};
+use crate::{
+    adaptive::{AdaptivePacer, FRAMES_PER_MS, MIN_TARGET_MS},
+    queue::{CAPACITY_FRAMES, FRAME_BYTES, Queue},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -19,14 +22,26 @@ use windows::{
 
 /// 150 ms shared-mode WASAPI render buffer (in 100 ns units).
 const RENDER_BUFFER_100NS: i64 = 1_500_000;
-/// Jitter pre-roll accumulated before starting WASAPI from idle (~50 ms at 48 kHz).
-const PREBUFFER_FRAMES: usize = 48 * 50;
-/// Cap how far ahead we fill WASAPI's own hardware padding (~80 ms at 48 kHz)
-/// so playback stays responsive while absorbing 60–80 ms Wi-Fi/Tailscale jitter bursts.
-const TARGET_PADDING_FRAMES: u32 = 48 * 80;
-/// Keep WASAPI running briefly across transient network jitter instead of
-/// Stop/Reset thrashing on every 10 ms underrun; stop only after sustained idle.
+/// Keep WASAPI's own hardware ring compact (~40 ms at 48 kHz) while holding the
+/// adaptive jitter cushion inside `Queue` where the micro-resampler regulates
+/// total buffered depth (`wasapi_padding + queue_frames`) without clicks.
+const TARGET_PADDING_FRAMES: u32 = FRAMES_PER_MS * 40;
+/// Keep WASAPI running briefly across transient silence instead of Stop/Reset
+/// thrashing; stop only after sustained idle silence.
 const IDLE_STOP_DELAY: Duration = Duration::from_millis(500);
+
+/// Lock-free runtime playback telemetry for client diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackStats {
+    /// Total stereo PCM frames written to the WASAPI render ring.
+    pub rendered_frames: u64,
+    /// Active-audio underruns observed while playback was running.
+    pub underruns: u64,
+    /// Current adaptive jitter-buffer target depth in milliseconds.
+    pub target_ms: u32,
+    /// Most recent observed total buffered depth (WASAPI padding + queue) in ms.
+    pub buffered_ms: u32,
+}
 
 mod watch;
 
@@ -66,6 +81,9 @@ pub struct Playback {
     stopped: AtomicBool,
     claimed: AtomicBool,
     rendered: AtomicU64,
+    underruns: AtomicU64,
+    target_ms: AtomicU32,
+    buffered_ms: AtomicU32,
 }
 
 impl Playback {
@@ -78,6 +96,9 @@ impl Playback {
             stopped: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
             rendered: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            target_ms: AtomicU32::new(MIN_TARGET_MS),
+            buffered_ms: AtomicU32::new(0),
         })
     }
     /// Queue whole stereo frames. After stop, packets are rejected; allocate a
@@ -105,6 +126,17 @@ impl Playback {
         self.rendered.load(Ordering::Relaxed)
     }
 
+    /// Snapshot of adaptive jitter-buffer counters for diagnostics.
+    pub fn stats(&self) -> PlaybackStats {
+        PlaybackStats {
+            rendered_frames: self.rendered.load(Ordering::Relaxed),
+            underruns: self.underruns.load(Ordering::Relaxed),
+            target_ms: self.target_ms.load(Ordering::Relaxed),
+            buffered_ms: self.buffered_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
     fn submit(
         &self,
         free: u32,
@@ -121,6 +153,34 @@ impl Playback {
             queue.fill(scratch);
         }
         write(scratch)?;
+        Ok(true)
+    }
+
+    fn submit_paced(
+        &self,
+        free: u32,
+        padding: u32,
+        pacer: &mut AdaptivePacer,
+        scratch: &mut Vec<u8>,
+        write: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let buffered_after = {
+            let mut queue = self.queue.lock().unwrap();
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let produced = pacer.pull_into(&mut queue, free as usize, padding, scratch);
+            if produced == 0 {
+                return Ok(false);
+            }
+            padding
+                .saturating_add(produced as u32)
+                .saturating_add(queue.frames() as u32)
+        };
+        write(scratch)?;
+        self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+        self.buffered_ms
+            .store(buffered_after / FRAMES_PER_MS, Ordering::Relaxed);
         Ok(true)
     }
     /// Open one requested render endpoint on this MTA thread. Invoke `ready`
@@ -190,6 +250,7 @@ impl Playback {
         let stream = Stream(client);
         let mut started = false;
         let mut idle_since: Option<Instant> = None;
+        let mut pacer = AdaptivePacer::default();
         let mut scratch = Vec::new();
         let events = [
             self.cancelled.handle(),
@@ -201,7 +262,6 @@ impl Playback {
             ready();
         }
         let target_padding = capacity.clamp(1, TARGET_PADDING_FRAMES);
-        let prebuffer_frames = PREBUFFER_FRAMES.min(capacity as usize).max(1);
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Ok(());
@@ -211,18 +271,29 @@ impl Playback {
             let free = capacity
                 .checked_sub(padding)
                 .context("invalid WASAPI render padding")?;
-            let desired_fill = if started {
+            let queued = self.queue.lock().unwrap().frames();
+            self.buffered_ms.store(
+                padding.saturating_add(queued as u32) / FRAMES_PER_MS,
+                Ordering::Relaxed,
+            );
+            if started && padding == 0 && queued == 0 && pacer.on_empty_ring() {
+                self.underruns.store(pacer.underruns(), Ordering::Relaxed);
+                self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+            }
+            let mut prebuffer_wait: Option<Duration> = None;
+            let desired_fill = if started && !pacer.is_rebuffering() {
                 target_padding.saturating_sub(padding).min(free)
             } else {
-                let queued = self.queue.lock().unwrap().frames();
-                if queued >= prebuffer_frames {
-                    target_padding.saturating_sub(padding).min(free)
-                } else {
-                    0
+                match pacer.check_prebuffer(queued, CAPACITY_FRAMES, Instant::now()) {
+                    Ok(()) => target_padding.saturating_sub(padding).min(free),
+                    Err(wait) => {
+                        prebuffer_wait = wait;
+                        0
+                    }
                 }
             };
             let submitted = if desired_fill > 0 {
-                self.submit(desired_fill, &mut scratch, |data| {
+                self.submit_paced(desired_fill, padding, &mut pacer, &mut scratch, |data| {
                     let frames = (data.len() / FRAME_BYTES) as u32;
                     // SAFETY: GetBuffer grants the requested whole, interleaved stereo
                     // frames. No other worker uses this stream. Release before Start.
@@ -251,7 +322,10 @@ impl Playback {
             let wait_timeout = if submitted {
                 idle_since = None;
                 INFINITE
-            } else if started && padding == 0 {
+            } else if let Some(delay) = prebuffer_wait {
+                idle_since = None;
+                delay.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+            } else if started && padding == 0 && queued == 0 {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 let elapsed = since.elapsed();
                 if elapsed >= IDLE_STOP_DELAY {
@@ -262,6 +336,7 @@ impl Playback {
                     }
                     started = false;
                     idle_since = None;
+                    pacer.on_idle_stop();
                     INFINITE
                 } else {
                     IDLE_STOP_DELAY

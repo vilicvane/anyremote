@@ -29,6 +29,11 @@ pub fn refresh_library(window: &WebviewWindow) -> Result<(), String> {
     launcher::refresh(window)
 }
 
+#[cfg(windows)]
+pub(crate) fn shutdown_library() {
+    launcher::shutdown();
+}
+
 /// Called on the native viewer thread before the borrowed HWND is shown.
 #[cfg(windows)]
 pub fn identify_remote_viewer(

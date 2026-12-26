@@ -39,8 +39,38 @@ pub(super) struct DeferredViewRequest {
     pub background_restore: bool,
 }
 
+#[derive(Default)]
+pub(super) struct WindowOcclusion {
+    pub sent: Vec<u64>,
+    pub wire: Option<u64>,
+    pub last_layout_rev: Option<u64>,
+    pub last_foreign_rev: Option<u64>,
+    pub last_members: Vec<u64>,
+    pub last_sample: Option<Instant>,
+    pub deferred_until: Option<Instant>,
+}
+
+impl WindowOcclusion {
+    pub fn reply(&mut self, event: &ServerEvent) {
+        if self.wire.is_none() || event.request_id().map(|id| id.get()) != self.wire {
+            return;
+        }
+        if matches!(
+            event,
+            ServerEvent::WindowOcclusionSet { .. } | ServerEvent::Error { .. }
+        ) {
+            self.wire = None;
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deferred_until
+    }
+}
+
 pub(super) struct Views {
     pub(super) layout: window_layout::WindowLayout,
+    pub(super) occlusion: WindowOcclusion,
     parked: BTreeMap<u64, ViewSlot>,
     // The original hidden HWND remains the network/decoder wake target even
     // if the user closes the first mapped window during a native resize loop.
@@ -77,6 +107,7 @@ impl Views {
         Self {
             parked: BTreeMap::new(),
             layout: Default::default(),
+            occlusion: Default::default(),
             idle: None,
             close_requests: Default::default(),
             background_restores: Default::default(),

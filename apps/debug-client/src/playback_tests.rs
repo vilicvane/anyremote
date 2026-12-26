@@ -428,6 +428,20 @@ fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_los
     assert_eq!(seqs(reorder.push(pkt(13))), vec![6, 7, 8, 9, 10, 11, 12, 13]);
     // Stale packet 5 arriving afterward is ignored.
     assert!(reorder.push(pkt(5)).is_empty());
+    assert_eq!(reorder.skipped_packets(), 1);
+
+    // Unreliable Opus datagrams advance within 2 packets (20 ms) instead of
+    // stalling 80 ms waiting for a retransmission that will never come.
+    let mut opus_reorder = AudioReorder::for_profile(AudioProfile::Opus10);
+    assert_eq!(seqs(opus_reorder.push(pkt(10))), vec![10]);
+    // Single-packet reorder still recovers cleanly.
+    assert!(opus_reorder.push(pkt(12)).is_empty());
+    assert_eq!(seqs(opus_reorder.push(pkt(11))), vec![11, 12]);
+    assert_eq!(opus_reorder.skipped_packets(), 0);
+    // Lost packet 13: once packet 15 arrives (20 ms later), emit 14 & 15 immediately.
+    assert!(opus_reorder.push(pkt(14)).is_empty());
+    assert_eq!(seqs(opus_reorder.push(pkt(15))), vec![14, 15]);
+    assert_eq!(opus_reorder.skipped_packets(), 1);
 }
 
 #[test]

@@ -3,7 +3,7 @@ use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
     media_delivery::{MediaDelivery, Picture},
-    media_ipc::MonitorSpec,
+    media_ipc::{MonitorSpec, VideoTier},
     native,
 };
 use anyhow::{Context, Result};
@@ -100,7 +100,7 @@ impl MonitorMedia {
         self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
         self.delivery
             .set_max_in_flight(crate::media_delivery::in_flight_limit(
-                true,
+                VideoTier::Active,
                 self.rate_scale_pct,
             ));
     }
@@ -172,7 +172,7 @@ impl MonitorMedia {
                 captured: bound.captured,
             },
             false,
-            true,
+            VideoTier::Active,
             self.rate_scale_pct,
         )
     }

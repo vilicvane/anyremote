@@ -1343,15 +1343,18 @@ impl Runtime {
         if carrier == self.drag_boosted_attachment {
             return;
         }
-        if let Some(old) = self.drag_boosted_attachment.take()
-            && let Some(view) = self.parallel.parked.get_mut(&old)
-        {
-            let _ = view.stream.set_active_mode(false, false);
+        if let Some(old) = self.drag_boosted_attachment.take() {
+            let restored = self.parked_video_tier(old);
+            if let Some(view) = self.parallel.parked.get_mut(&old) {
+                let _ = view.stream.set_active_mode(false, restored);
+            }
         }
         if let Some(new_id) = carrier
             && let Some(view) = self.parallel.parked.get_mut(&new_id)
         {
-            let _ = view.stream.set_active_mode(false, true);
+            let _ = view
+                .stream
+                .set_active_mode(false, crate::media_ipc::VideoTier::Active);
             view.stream.refresh_frame();
             self.drag_boosted_attachment = Some(new_id);
         }

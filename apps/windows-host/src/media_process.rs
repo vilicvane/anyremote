@@ -1302,7 +1302,7 @@ pub(crate) mod tests {
                 drag_visual: None,
                 allow_translation: false,
                 preserve_alpha: false,
-                focused: true,
+                video_tier: crate::media_ipc::VideoTier::Active,
             },
         }
     }

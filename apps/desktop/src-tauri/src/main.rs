@@ -169,6 +169,7 @@ fn main() {
                 if matches!(event, tauri::RunEvent::Exit) {
                     #[cfg(windows)]
                     {
+                        shell::shutdown_library();
                         shell::clear_jumplists();
                         tray_bridge::remove_all(app);
                         notification_bridge::remove_all();

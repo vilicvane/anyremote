@@ -161,11 +161,20 @@ impl AppEncoder {
     }
 }
 
+/// Maximum consecutive lost 10 ms Opus packets concealed via libopus PLC
+/// before treating the gap as a full blackout and resetting decoder state.
+const MAX_PLC_PACKETS: u64 = 5;
+/// 2 ms linear fade-in (96 stereo frames at 48 kHz) applied after a decoder
+/// state reset to eliminate boundary clicks.
+const RESET_FADE_IN_FRAMES: usize = 96;
+
 /// In-order playback state for one authenticated, negotiated APP audio stream.
 pub struct AppDecoder {
     attachment: u64,
     generation: u64,
     last: u64,
+    plc_frames: u64,
+    gap_resets: u64,
     opus: Option<opus::Decoder>,
 }
 impl AppDecoder {
@@ -179,6 +188,8 @@ impl AppDecoder {
             attachment,
             generation,
             last: 0,
+            plc_frames: 0,
+            gap_resets: 0,
             opus: if profile == AudioProfile::Opus10 {
                 Some(opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo)?)
             } else {
@@ -189,6 +200,14 @@ impl AppDecoder {
     /// The last successfully decoded packet, or zero before any playback.
     pub fn sequence(&self) -> u64 {
         self.last
+    }
+    /// Number of 10 ms frames synthesized via Opus PLC for lost packets.
+    pub fn plc_frames(&self) -> u64 {
+        self.plc_frames
+    }
+    /// Number of decoder state resets caused by gaps exceeding the PLC window.
+    pub fn gap_resets(&self) -> u64 {
+        self.gap_resets
     }
     /// Skip late packets and stale identities before touching the decoder.
     /// Gaps reset prediction and go straight to the latest sound; no PLC queue.
@@ -215,23 +234,29 @@ impl AppDecoder {
                     "invalid negotiated Opus packet"
                 );
                 let mut pcm = Vec::with_capacity(OPUS_FRAMES as usize * FRAME_BYTES);
+                let mut fade_in_reset = false;
                 if header.discontinuity {
                     decoder.reset_state()?;
+                    fade_in_reset = self.last > 0;
                 } else if self.last > 0 && self.last.checked_add(1) != Some(sequence) {
                     let gap = sequence.saturating_sub(self.last).saturating_sub(1);
-                    if (1..=2).contains(&gap) {
-                        // Use Opus PLC for isolated 1-2 packet Wi-Fi losses so
-                        // MDCT overlap-add stays continuous without audible clicks.
+                    if (1..=MAX_PLC_PACKETS).contains(&gap) {
+                        // Use Opus PLC across 1–5 lost 10 ms packets (up to 50 ms)
+                        // so Wi-Fi congestion bursts fade smoothly without clicks
+                        // and without draining 30–50 ms out of the render buffer.
                         let mut plc = [0i16; OPUS_FRAMES as usize * 2];
                         for _ in 0..gap {
                             ensure!(
                                 decoder.decode(&[], &mut plc, false)? == OPUS_FRAMES as usize,
                                 "unexpected Opus PLC duration"
                             );
+                            self.plc_frames = self.plc_frames.saturating_add(1);
                             pcm.extend(plc.into_iter().flat_map(i16::to_le_bytes));
                         }
                     } else {
                         decoder.reset_state()?;
+                        self.gap_resets = self.gap_resets.saturating_add(1);
+                        fade_in_reset = true;
                     }
                 }
                 let mut samples = [0i16; OPUS_FRAMES as usize * 2];
@@ -241,6 +266,13 @@ impl AppDecoder {
                 );
                 if header.silent {
                     samples.fill(0);
+                } else if fade_in_reset {
+                    for frame in 0..RESET_FADE_IN_FRAMES.min(OPUS_FRAMES as usize) {
+                        let gain = frame as f64 / RESET_FADE_IN_FRAMES as f64;
+                        let idx = frame * 2;
+                        samples[idx] = (f64::from(samples[idx]) * gain).round() as i16;
+                        samples[idx + 1] = (f64::from(samples[idx + 1]) * gain).round() as i16;
+                    }
                 }
                 pcm.extend(samples.into_iter().flat_map(i16::to_le_bytes));
                 pcm
@@ -420,5 +452,35 @@ mod tests {
         }
         assert_eq!(total_bytes, 8 * OPUS_FRAMES as usize * FRAME_BYTES);
         assert_eq!(dec.sequence(), 8);
+        assert_eq!(dec.plc_frames(), 1);
+        assert_eq!(dec.gap_resets(), 0);
+    }
+
+    #[test]
+    fn burst_opus_loss_uses_plc_up_to_five_packets_and_long_gap_fades_in() {
+        let mut enc = AppEncoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let mut dec = AppDecoder::new(3, 7, AudioProfile::Opus10).unwrap();
+        let now = Instant::now();
+        let mut encoded = Vec::new();
+        for idx in 0..20u64 {
+            let mut pkt = packet(idx * 480, 480);
+            pkt.device_position = 0;
+            encoded.extend(enc.encode(&pkt, now).unwrap().into_iter().map(|(_, p)| p));
+        }
+
+        // Feed packets 0..3, drop 4..7 (4-packet burst -> concealed with 4 PLC frames).
+        for frame in &encoded[0..4] {
+            assert!(dec.decode(frame.clone()).unwrap().is_some());
+        }
+        let resumed = dec.decode(encoded[8].clone()).unwrap().unwrap();
+        assert_eq!(resumed.len(), OPUS_FRAMES as usize * FRAME_BYTES * 5);
+        assert_eq!(dec.plc_frames(), 4);
+        assert_eq!(dec.gap_resets(), 0);
+
+        // Drop packets 9..16 (8-packet blackout > 5 -> resets cleanly with fade-in).
+        let blackout_resume = dec.decode(encoded[17].clone()).unwrap().unwrap();
+        assert_eq!(blackout_resume.len(), OPUS_FRAMES as usize * FRAME_BYTES);
+        assert_eq!(dec.gap_resets(), 1);
+        assert_eq!(i16::from_le_bytes([blackout_resume[0], blackout_resume[1]]), 0);
     }
 }

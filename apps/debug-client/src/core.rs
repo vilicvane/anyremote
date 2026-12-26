@@ -198,6 +198,7 @@ pub(crate) struct ClientCore {
     pub media_controls_supported: bool,
     media_controls_watching: bool,
     pub media_controls: Vec<anyremote_session::WindowMediaControls>,
+    pub window_occlusion_supported: bool,
     pub desktop_text: bool,
     pub microphone: bool,
     pub attachment: Option<Attachment>,
@@ -285,6 +286,7 @@ impl ClientCore {
             media_controls_supported: false,
             media_controls_watching: false,
             media_controls: Vec::new(),
+            window_occlusion_supported: false,
             desktop_text: false,
             microphone: false,
             attachment: None,
@@ -619,8 +621,15 @@ impl ClientCore {
                 | Command::DismissNotification { .. }
                 | Command::SetMediaControlsWatch { .. }
                 | Command::InvokeMediaControl { .. }
+                | Command::SetWindowOcclusion { .. }
         ) {
             self.require_remote()?;
+        }
+        if matches!(command, Command::SetWindowOcclusion { .. }) {
+            ensure!(
+                self.window_occlusion_supported,
+                "remote does not support window occlusion hints"
+            );
         }
         if matches!(
             command,
@@ -1576,6 +1585,7 @@ impl ClientCore {
         self.media_controls_supported = false;
         self.media_controls_watching = false;
         self.media_controls.clear();
+        self.window_occlusion_supported = false;
         self.desktop_text = false;
         self.microphone = false;
         self.connection = Connection::Disconnected;
@@ -1926,6 +1936,7 @@ impl ClientCore {
                 cursor_shape,
                 notifications,
                 media_controls,
+                window_occlusion,
                 desktop_text,
                 microphone,
                 ..
@@ -1951,6 +1962,7 @@ impl ClientCore {
                 self.media_controls_supported = *media_controls;
                 self.media_controls_watching = false;
                 self.media_controls.clear();
+                self.window_occlusion_supported = *window_occlusion;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
                 self.connection_id = Some(*connection_id);

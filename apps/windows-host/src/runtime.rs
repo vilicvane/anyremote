@@ -24,7 +24,7 @@ use anyremote_windows_control::{
 use anyremote_windows_video::Cancellation;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -261,6 +261,7 @@ struct Runtime {
     tray: crate::tray::TrayHost,
     notifications: crate::notifications::NotificationHost,
     media_controls: crate::media_controls::MediaControlsHost,
+    occluded_attachments: HashSet<u64>,
     pending_tray_popup: Option<PendingTrayPopup>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
@@ -471,6 +472,7 @@ pub(crate) fn run(
             tray,
             notifications,
             media_controls,
+            occluded_attachments: HashSet::new(),
             pending_tray_popup: None,
             cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
@@ -998,6 +1000,7 @@ impl Runtime {
                             clipboard_sync: self.clipboard_exchange.enabled && !self.diagnostics,
                             notifications: self.desktop_authorized,
                             media_controls: self.desktop_authorized,
+                            window_occlusion: self.authority.allowed(),
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),
@@ -1562,6 +1565,19 @@ impl Runtime {
                     },
                 );
             }
+            Command::SetWindowOcclusion { attachments } => {
+                ensure!(
+                    self.authority.allowed(),
+                    "window occlusion control is unavailable"
+                );
+                self.apply_window_occlusion(connection, &attachments);
+                self.control_event(
+                    connection,
+                    ServerEvent::WindowOcclusionSet {
+                        request_id: request.id,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -2091,6 +2107,7 @@ impl Runtime {
 
     fn retire(&mut self, connection: u64, attachment: u64) -> Result<CleanupResult> {
         self.state.attachment(connection, attachment)?;
+        self.occluded_attachments.remove(&attachment);
         let is_parked = self.parallel.parked.contains_key(&attachment);
         if !is_parked || !self.has_active_or_pending_drag() {
             self.advance_input_scene("attachment retired");
@@ -2220,6 +2237,7 @@ impl Runtime {
         self.notifications.disconnect(connection);
         self.media_controls.disconnect(connection);
         self.cursor.disconnect(connection);
+        self.clear_connection_occlusion(connection);
         self.cancel_audio_connection(connection);
         self.cancel_microphone_connection(connection);
         self.cancel_broker_bind(connection);

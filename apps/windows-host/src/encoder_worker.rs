@@ -1,5 +1,5 @@
 //! One bounded encoder thread. Native window/input ownership never crosses it.
-use crate::native;
+use crate::{media_ipc::VideoTier, native};
 use anyhow::{Context, Result, ensure};
 use anyremote_windows_graphics::{Device, Image};
 use anyremote_windows_video::{
@@ -49,18 +49,26 @@ const BACKGROUND_MIN_PEAK_BITRATE: u32 = 3_000_000;
 const BACKGROUND_MAX_PEAK_BITRATE: u32 = 5_500_000;
 const BACKGROUND_ADAPTIVE_FLOOR_MEAN: u32 = 1_000_000;
 const BACKGROUND_ADAPTIVE_FLOOR_PEAK: u32 = 2_000_000;
+const OCCLUDED_REFERENCE_MEAN_BITRATE: u64 = 300_000;
+const OCCLUDED_REFERENCE_PEAK_BITRATE: u64 = 600_000;
+const OCCLUDED_MIN_MEAN_BITRATE: u32 = 250_000;
+const OCCLUDED_MAX_MEAN_BITRATE: u32 = 450_000;
+const OCCLUDED_MIN_PEAK_BITRATE: u32 = 450_000;
+const OCCLUDED_MAX_PEAK_BITRATE: u32 = 800_000;
+const OCCLUDED_ADAPTIVE_FLOOR_MEAN: u32 = 200_000;
+const OCCLUDED_ADAPTIVE_FLOOR_PEAK: u32 = 350_000;
 
 pub(crate) const MIN_RATE_SCALE_PCT: u8 = 35;
 
 #[cfg(test)]
-fn bitrate_for_size(size: [u32; 2], focused: bool) -> (u32, u32) {
-    bitrate_for_size_scaled(size, focused, 100)
+fn bitrate_for_size(size: [u32; 2], tier: VideoTier) -> (u32, u32) {
+    bitrate_for_size_scaled(size, tier, 100)
 }
 
-fn bitrate_for_size_scaled(size: [u32; 2], focused: bool, scale_pct: u8) -> (u32, u32) {
+fn bitrate_for_size_scaled(size: [u32; 2], tier: VideoTier, scale_pct: u8) -> (u32, u32) {
     let (ref_mean, ref_peak, min_mean, max_mean, min_peak, max_peak, floor_mean, floor_peak) =
-        if focused {
-            (
+        match tier {
+            VideoTier::Active => (
                 ACTIVE_REFERENCE_MEAN_BITRATE,
                 ACTIVE_REFERENCE_PEAK_BITRATE,
                 ACTIVE_MIN_MEAN_BITRATE,
@@ -69,9 +77,8 @@ fn bitrate_for_size_scaled(size: [u32; 2], focused: bool, scale_pct: u8) -> (u32
                 ACTIVE_MAX_PEAK_BITRATE,
                 ACTIVE_ADAPTIVE_FLOOR_MEAN,
                 ACTIVE_ADAPTIVE_FLOOR_PEAK,
-            )
-        } else {
-            (
+            ),
+            VideoTier::Background => (
                 BACKGROUND_REFERENCE_MEAN_BITRATE,
                 BACKGROUND_REFERENCE_PEAK_BITRATE,
                 BACKGROUND_MIN_MEAN_BITRATE,
@@ -80,7 +87,17 @@ fn bitrate_for_size_scaled(size: [u32; 2], focused: bool, scale_pct: u8) -> (u32
                 BACKGROUND_MAX_PEAK_BITRATE,
                 BACKGROUND_ADAPTIVE_FLOOR_MEAN,
                 BACKGROUND_ADAPTIVE_FLOOR_PEAK,
-            )
+            ),
+            VideoTier::Occluded => (
+                OCCLUDED_REFERENCE_MEAN_BITRATE,
+                OCCLUDED_REFERENCE_PEAK_BITRATE,
+                OCCLUDED_MIN_MEAN_BITRATE,
+                OCCLUDED_MAX_MEAN_BITRATE,
+                OCCLUDED_MIN_PEAK_BITRATE,
+                OCCLUDED_MAX_PEAK_BITRATE,
+                OCCLUDED_ADAPTIVE_FLOOR_MEAN,
+                OCCLUDED_ADAPTIVE_FLOOR_PEAK,
+            ),
         };
     let pixels = u64::from(size[0]).saturating_mul(u64::from(size[1]));
     let base_mean = pixels
@@ -109,10 +126,10 @@ fn options_for_size(
     base: &EncoderOptions,
     size: [u32; 2],
     alpha: AlphaMode,
-    focused: bool,
+    tier: VideoTier,
     rate_scale_pct: u8,
 ) -> EncoderOptions {
-    let (bitrate, peak) = bitrate_for_size_scaled(size, focused, rate_scale_pct);
+    let (bitrate, peak) = bitrate_for_size_scaled(size, tier, rate_scale_pct);
     EncoderOptions {
         bitrate,
         peak_bitrate: Some(peak),
@@ -127,7 +144,7 @@ pub(crate) struct Job {
     pub captured: i64,
     pub keyframe: bool,
     pub preserve_alpha: bool,
-    pub focused: bool,
+    pub video_tier: VideoTier,
     pub rate_scale_pct: u8,
     pub cancellation: Cancellation,
 }
@@ -219,7 +236,7 @@ impl EncoderWorker {
                                 &options,
                                 size,
                                 desired_alpha,
-                                job.focused,
+                                job.video_tier,
                                 job.rate_scale_pct,
                             );
                             let target_bitrate = (
@@ -250,7 +267,7 @@ impl EncoderWorker {
                                             &options,
                                             size,
                                             desired_alpha,
-                                            job.focused,
+                                            job.video_tier,
                                             job.rate_scale_pct,
                                         );
                                         Encoder::new(device.clone(), desc, fallback)?
@@ -258,14 +275,14 @@ impl EncoderWorker {
                                     Err(err) => return Err(err.into()),
                                 };
                                 crate::diagnostic!(
-                                    "H.264 encoder initialized: attachment={} adapter={} backend={} size={}x{} alpha={:?} focused={} bitrate={}..={}bps",
+                                    "H.264 encoder initialized: attachment={} adapter={} backend={} size={}x{} alpha={:?} tier={:?} bitrate={}..={}bps",
                                     job.attachment,
                                     adapter_name(&device),
                                     next.backend_name(),
                                     size[0],
                                     size[1],
                                     desired_alpha,
-                                    job.focused,
+                                    job.video_tier,
                                     target_bitrate.0,
                                     target_bitrate.1,
                                 );
@@ -291,7 +308,7 @@ impl EncoderWorker {
                                     &options,
                                     size,
                                     desired_alpha,
-                                    job.focused,
+                                    job.video_tier,
                                     job.rate_scale_pct,
                                 );
                                 active.encoder.reconfigure(
@@ -661,50 +678,63 @@ mod tests {
     #[test]
     fn bitrate_scales_with_window_area_and_focus_tier_within_bounds() {
         assert_eq!(
-            bitrate_for_size([400, 300], true),
+            bitrate_for_size([400, 300], VideoTier::Active),
             (ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE)
         );
         assert_eq!(
-            bitrate_for_size([1920, 1080], true),
+            bitrate_for_size([1920, 1080], VideoTier::Active),
             (
                 ACTIVE_REFERENCE_MEAN_BITRATE as u32,
                 ACTIVE_REFERENCE_PEAK_BITRATE as u32
             )
         );
-        let (surface_mean, surface_peak) = bitrate_for_size([2880, 1824], true);
+        let (surface_mean, surface_peak) = bitrate_for_size([2880, 1824], VideoTier::Active);
         assert_eq!(
             (surface_mean, surface_peak),
             (ACTIVE_MAX_MEAN_BITRATE, ACTIVE_MAX_PEAK_BITRATE)
         );
         assert_eq!(
-            bitrate_for_size([3840, 2160], true),
+            bitrate_for_size([3840, 2160], VideoTier::Active),
             (ACTIVE_MAX_MEAN_BITRATE, ACTIVE_MAX_PEAK_BITRATE)
         );
 
         assert_eq!(
-            bitrate_for_size([400, 300], false),
+            bitrate_for_size([400, 300], VideoTier::Background),
             (BACKGROUND_MIN_MEAN_BITRATE, BACKGROUND_MIN_PEAK_BITRATE)
         );
         assert_eq!(
-            bitrate_for_size([1920, 1080], false),
+            bitrate_for_size([1920, 1080], VideoTier::Background),
             (
                 BACKGROUND_REFERENCE_MEAN_BITRATE as u32,
                 BACKGROUND_REFERENCE_PEAK_BITRATE as u32
             )
         );
-        let (bg_mean, bg_peak) = bitrate_for_size([2880, 1824], false);
+        let (bg_mean, bg_peak) = bitrate_for_size([2880, 1824], VideoTier::Background);
         assert_eq!(
             (bg_mean, bg_peak),
             (BACKGROUND_MAX_MEAN_BITRATE, BACKGROUND_MAX_PEAK_BITRATE)
         );
         assert!(bg_mean < surface_mean / 4);
 
+        // Occluded tier keeps completely covered windows at ultra-low preview bitrate.
+        let (occ_mean, occ_peak) = bitrate_for_size([2880, 1824], VideoTier::Occluded);
+        assert_eq!(
+            (occ_mean, occ_peak),
+            (OCCLUDED_MAX_MEAN_BITRATE, OCCLUDED_MAX_PEAK_BITRATE)
+        );
+        assert!(occ_mean <= 500_000 && occ_mean < bg_mean / 5);
+        assert_eq!(
+            bitrate_for_size([400, 300], VideoTier::Occluded),
+            (OCCLUDED_MIN_MEAN_BITRATE, OCCLUDED_MIN_PEAK_BITRATE)
+        );
+
         // Adaptive congestion scaling steps down smoothly while respecting floors.
-        let (scaled_mean, scaled_peak) = bitrate_for_size_scaled([2880, 1824], true, 50);
+        let (scaled_mean, scaled_peak) =
+            bitrate_for_size_scaled([2880, 1824], VideoTier::Active, 50);
         assert_eq!(scaled_mean, ACTIVE_MAX_MEAN_BITRATE / 2);
         assert_eq!(scaled_peak, ACTIVE_MAX_PEAK_BITRATE / 2);
         let (floor_mean, floor_peak) =
-            bitrate_for_size_scaled([400, 300], true, MIN_RATE_SCALE_PCT);
+            bitrate_for_size_scaled([400, 300], VideoTier::Active, MIN_RATE_SCALE_PCT);
         assert_eq!(
             (floor_mean, floor_peak),
             (ACTIVE_ADAPTIVE_FLOOR_MEAN, ACTIVE_ADAPTIVE_FLOOR_PEAK)

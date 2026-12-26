@@ -572,6 +572,12 @@ pub enum Command {
     SetCursorWatch {
         enabled: bool,
     },
+    /// Advisory hint listing currently attached APP views that are completely
+    /// occluded (or minimized) on the client desktop so the host can drop them
+    /// to an ultra-low preview bitrate/FPS tier. Requires `Welcome.window_occlusion`.
+    SetWindowOcclusion {
+        attachments: Vec<u64>,
+    },
     Status,
 }
 
@@ -1246,6 +1252,9 @@ pub enum ServerEvent {
         /// Supports `Command::SetMediaControlsWatch`, `InvokeMediaControl`, and `ServerEvent::MediaControlsChanged`.
         #[serde(default, skip_serializing_if = "is_false")]
         media_controls: bool,
+        /// Supports `Command::SetWindowOcclusion` hints for ultra-low occluded video bitrate/FPS.
+        #[serde(default, skip_serializing_if = "is_false")]
+        window_occlusion: bool,
     },
     /// Remote mouse cursor shape update. `request_id` is present in reply to
     /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.
@@ -1467,6 +1476,10 @@ pub enum ServerEvent {
         request_id: RequestId,
         attachment: u64,
     },
+    /// Acknowledges `Command::SetWindowOcclusion`.
+    WindowOcclusionSet {
+        request_id: RequestId,
+    },
     Status {
         request_id: RequestId,
         status: SessionSnapshot,
@@ -1583,6 +1596,7 @@ impl ServerEvent {
             | Self::MappedWindowLayout { request_id, .. }
             | Self::WindowHitTest { request_id, .. }
             | Self::KeyframeRequested { request_id, .. }
+            | Self::WindowOcclusionSet { request_id }
             | Self::TrayIcons { request_id, .. }
             | Self::TrayIconActivated { request_id, .. }
             | Self::NotificationWatchSet { request_id, .. }

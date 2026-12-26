@@ -2,9 +2,10 @@ use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
 pub(super) const FRAME_BYTES: usize = 4;
-// 240 ms of stereo PCM absorbs Wi-Fi/Tailscale jitter bursts without
-// letting a stalled endpoint accumulate unbounded interactive latency.
-const CAPACITY: usize = 48 * 240 * FRAME_BYTES;
+// 320 ms of stereo PCM gives the adaptive jitter buffer (60–160 ms target)
+// ample headroom for Wi-Fi/Tailscale arrival bursts without hard-dropping audio.
+pub(super) const CAPACITY_FRAMES: usize = 48 * 320;
+const CAPACITY: usize = CAPACITY_FRAMES * FRAME_BYTES;
 
 #[derive(Default)]
 pub(super) struct Queue {
@@ -27,6 +28,24 @@ impl Queue {
     pub fn frames(&self) -> usize {
         self.bytes.len() / FRAME_BYTES
     }
+
+    pub fn peek_frame(&self, frame_index: usize) -> Option<[i16; 2]> {
+        let offset = frame_index.checked_mul(FRAME_BYTES)?;
+        if offset + FRAME_BYTES > self.bytes.len() {
+            return None;
+        }
+        Some([
+            i16::from_le_bytes([self.bytes[offset], self.bytes[offset + 1]]),
+            i16::from_le_bytes([self.bytes[offset + 2], self.bytes[offset + 3]]),
+        ])
+    }
+
+    pub fn pop_frame(&mut self) -> Option<[i16; 2]> {
+        let frame = self.peek_frame(0)?;
+        self.bytes.drain(..FRAME_BYTES);
+        Some(frame)
+    }
+
     pub fn fill(&mut self, buffer: &mut [u8]) {
         debug_assert!(buffer.len().is_multiple_of(FRAME_BYTES) && buffer.len() <= self.bytes.len());
         let (head, tail) = self.bytes.as_slices();

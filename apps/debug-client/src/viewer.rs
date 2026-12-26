@@ -245,6 +245,8 @@ pub fn mapped_window_client_point(hwnd: isize, screen: [i32; 2]) -> Option<(u64,
 }
 #[path = "viewer_layout.rs"]
 pub(crate) mod layout;
+#[path = "viewer_occlusion.rs"]
+pub(crate) mod occlusion;
 
 fn client_extent(hwnd: HWND) -> Result<[u32; 2]> {
     let mut rect = RECT::default();

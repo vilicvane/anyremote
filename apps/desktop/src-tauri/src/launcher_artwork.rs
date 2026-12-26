@@ -270,7 +270,8 @@ pub(super) fn decode_thumbnail_png(
 }
 
 fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
-    let parent = app.get_webview_window("main")?.hwnd().ok()?;
+    let parent = super::anchor_hwnd()
+        .or_else(|| app.get_webview_window("main")?.hwnd().ok())?;
     let mut data = 0;
     // SAFETY: only called by run_on_main_thread. The live parent owns this
     // subclass's Box<Rc<Group>>. No native call occurs while borrowing it.
