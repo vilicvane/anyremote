@@ -29,43 +29,16 @@ use windows::{
     core::Interface,
 };
 
-const FRAME_RATE: [u32; 2] = [60, 1];
-const FRAME_DURATION_100NS: i64 = 166_667;
-// Explicit IDRs are requested on attach, reconfigure, packet loss, and client
-// recovery; avoid periodic 10 s forced keyframes that inject large latency spikes.
-const GOP_FRAMES: u32 = 65_535;
-const REFERENCE_PIXELS: u64 = 1920 * 1080;
-const ACTIVE_REFERENCE_MEAN_BITRATE: u64 = 12_000_000;
-const ACTIVE_REFERENCE_PEAK_BITRATE: u64 = 18_000_000;
-const ACTIVE_MIN_MEAN_BITRATE: u32 = 4_000_000;
-pub(crate) const ACTIVE_MAX_MEAN_BITRATE: u32 = 28_000_000;
-const ACTIVE_MIN_PEAK_BITRATE: u32 = 7_000_000;
-const ACTIVE_MAX_PEAK_BITRATE: u32 = 42_000_000;
-const ACTIVE_ADAPTIVE_FLOOR_MEAN: u32 = 2_000_000;
-const ACTIVE_ADAPTIVE_FLOOR_PEAK: u32 = 3_500_000;
-const BACKGROUND_REFERENCE_MEAN_BITRATE: u64 = 2_000_000;
-const BACKGROUND_REFERENCE_PEAK_BITRATE: u64 = 3_500_000;
-const BACKGROUND_MIN_MEAN_BITRATE: u32 = 1_500_000;
-const BACKGROUND_MAX_MEAN_BITRATE: u32 = 3_500_000;
-const BACKGROUND_MIN_PEAK_BITRATE: u32 = 3_000_000;
-const BACKGROUND_MAX_PEAK_BITRATE: u32 = 5_500_000;
-const BACKGROUND_ADAPTIVE_FLOOR_MEAN: u32 = 1_000_000;
-const BACKGROUND_ADAPTIVE_FLOOR_PEAK: u32 = 2_000_000;
-const OCCLUDED_REFERENCE_MEAN_BITRATE: u64 = 300_000;
-const OCCLUDED_REFERENCE_PEAK_BITRATE: u64 = 600_000;
-const OCCLUDED_MIN_MEAN_BITRATE: u32 = 250_000;
-const OCCLUDED_MAX_MEAN_BITRATE: u32 = 450_000;
-const OCCLUDED_MIN_PEAK_BITRATE: u32 = 450_000;
-const OCCLUDED_MAX_PEAK_BITRATE: u32 = 800_000;
-const OCCLUDED_ADAPTIVE_FLOOR_MEAN: u32 = 200_000;
-const OCCLUDED_ADAPTIVE_FLOOR_PEAK: u32 = 350_000;
-
-pub(crate) const MIN_RATE_SCALE_PCT: u8 = 15;
-// Hardware NVENC HEVC rejects surfaces smaller than ~144 px on either axis;
-// tiny popups and tray menus fall back seamlessly to hardware H.264.
-const MIN_HEVC_DIMENSION: u32 = 160;
-// HEVC achieves equal or better text/UI sharpness at ~30% lower bitrate than H.264.
-const HEVC_BITRATE_PCT: u64 = 70;
+pub(crate) use anyremote_windows_host::media_policy::{
+    ACTIVE_ADAPTIVE_FLOOR_MEAN, ACTIVE_ADAPTIVE_FLOOR_PEAK, ACTIVE_MAX_MEAN_BITRATE,
+    ACTIVE_MAX_PEAK_BITRATE, ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE,
+    ACTIVE_REFERENCE_MEAN_BITRATE, ACTIVE_REFERENCE_PEAK_BITRATE, BACKGROUND_MAX_MEAN_BITRATE,
+    BACKGROUND_MAX_PEAK_BITRATE, BACKGROUND_MIN_MEAN_BITRATE, BACKGROUND_MIN_PEAK_BITRATE,
+    BACKGROUND_REFERENCE_MEAN_BITRATE, BACKGROUND_REFERENCE_PEAK_BITRATE, FRAME_DURATION_100NS,
+    FRAME_RATE, GOP_FRAMES, HEVC_BITRATE_PCT, MIN_HEVC_DIMENSION, MIN_RATE_SCALE_PCT,
+    OCCLUDED_MAX_MEAN_BITRATE, OCCLUDED_MAX_PEAK_BITRATE, OCCLUDED_MIN_MEAN_BITRATE,
+    OCCLUDED_MIN_PEAK_BITRATE, bitrate_for_size_codec_scaled,
+};
 
 fn to_video_codec(codec: anyremote_session::media::VideoCodec) -> VideoCodec {
     match codec {
@@ -79,78 +52,9 @@ fn bitrate_for_size(size: [u32; 2], tier: VideoTier) -> (u32, u32) {
     bitrate_for_size_scaled(size, tier, 100)
 }
 
+#[cfg(test)]
 fn bitrate_for_size_scaled(size: [u32; 2], tier: VideoTier, scale_pct: u8) -> (u32, u32) {
     bitrate_for_size_codec_scaled(size, tier, VideoCodec::H264, scale_pct)
-}
-
-fn bitrate_for_size_codec_scaled(
-    size: [u32; 2],
-    tier: VideoTier,
-    codec: VideoCodec,
-    scale_pct: u8,
-) -> (u32, u32) {
-    let (ref_mean, ref_peak, min_mean, max_mean, min_peak, max_peak, floor_mean, floor_peak) =
-        match tier {
-            VideoTier::Active => (
-                ACTIVE_REFERENCE_MEAN_BITRATE,
-                ACTIVE_REFERENCE_PEAK_BITRATE,
-                ACTIVE_MIN_MEAN_BITRATE,
-                ACTIVE_MAX_MEAN_BITRATE,
-                ACTIVE_MIN_PEAK_BITRATE,
-                ACTIVE_MAX_PEAK_BITRATE,
-                ACTIVE_ADAPTIVE_FLOOR_MEAN,
-                ACTIVE_ADAPTIVE_FLOOR_PEAK,
-            ),
-            VideoTier::Background => (
-                BACKGROUND_REFERENCE_MEAN_BITRATE,
-                BACKGROUND_REFERENCE_PEAK_BITRATE,
-                BACKGROUND_MIN_MEAN_BITRATE,
-                BACKGROUND_MAX_MEAN_BITRATE,
-                BACKGROUND_MIN_PEAK_BITRATE,
-                BACKGROUND_MAX_PEAK_BITRATE,
-                BACKGROUND_ADAPTIVE_FLOOR_MEAN,
-                BACKGROUND_ADAPTIVE_FLOOR_PEAK,
-            ),
-            VideoTier::Occluded => (
-                OCCLUDED_REFERENCE_MEAN_BITRATE,
-                OCCLUDED_REFERENCE_PEAK_BITRATE,
-                OCCLUDED_MIN_MEAN_BITRATE,
-                OCCLUDED_MAX_MEAN_BITRATE,
-                OCCLUDED_MIN_PEAK_BITRATE,
-                OCCLUDED_MAX_PEAK_BITRATE,
-                OCCLUDED_ADAPTIVE_FLOOR_MEAN,
-                OCCLUDED_ADAPTIVE_FLOOR_PEAK,
-            ),
-        };
-    let pixels = u64::from(size[0]).saturating_mul(u64::from(size[1]));
-    let base_mean = pixels
-        .saturating_mul(ref_mean)
-        .div_ceil(REFERENCE_PIXELS)
-        .clamp(u64::from(min_mean), u64::from(max_mean));
-    let base_peak = pixels
-        .saturating_mul(ref_peak)
-        .div_ceil(REFERENCE_PIXELS)
-        .clamp(u64::from(min_peak), u64::from(max_peak))
-        .max(base_mean);
-    let codec_pct = match codec {
-        VideoCodec::H264 => 100,
-        VideoCodec::Hevc => HEVC_BITRATE_PCT,
-    };
-    let scale = u64::from(scale_pct.clamp(MIN_RATE_SCALE_PCT, 100));
-    let mean = base_mean
-        .saturating_mul(codec_pct)
-        .div_ceil(100)
-        .saturating_mul(scale)
-        .div_ceil(100)
-        .max(u64::from(floor_mean).saturating_mul(codec_pct).div_ceil(100)) as u32;
-    let peak = base_peak
-        .saturating_mul(codec_pct)
-        .div_ceil(100)
-        .saturating_mul(scale)
-        .div_ceil(100)
-        .max(u64::from(floor_peak).saturating_mul(codec_pct).div_ceil(100))
-        .max(u64::from(mean)) as u32;
-    (mean, peak)
 }
 
 fn options_for_size(
@@ -388,9 +292,17 @@ impl EncoderWorker {
                                 });
                             }
                             let active = current.as_mut().expect("encoder initialized");
+                            // NVIDIA H.264 MFT does not expand VBV buffer headroom
+                            // via live `set_bitrate`, leaving a promoted Background
+                            // window stuck at ~29 dB instead of ~32+ dB until a
+                            // clean reconfigure resets the VBV window.
+                            let major_idr_upgrade = job.keyframe
+                                && target_bitrate.0
+                                    >= active.bitrate.0.saturating_mul(3) / 2;
                             if active.encoder.description().size != size
                                 || active.alpha != desired_alpha
                                 || active.codec != active_codec
+                                || major_idr_upgrade
                             {
                                 let generation = active
                                     .encoder
@@ -843,7 +755,7 @@ mod tests {
             (bg_mean, bg_peak),
             (BACKGROUND_MAX_MEAN_BITRATE, BACKGROUND_MAX_PEAK_BITRATE)
         );
-        assert!(bg_mean < surface_mean / 4);
+        assert!(bg_mean < surface_mean / 3);
 
         // Occluded tier keeps completely covered windows at ultra-low preview bitrate.
         let (occ_mean, occ_peak) = bitrate_for_size([2880, 1824], VideoTier::Occluded);

@@ -1140,190 +1140,7 @@ async fn send_audio(
     }
 }
 
-/// Lightweight AIMD bitrate scaler driven by QUIC path telemetry (`rtt`,
-/// `cwnd`, queueing delay over drift-protected `min_rtt`, packet loss ratio,
-/// congestion events, and delivery deadline expirations). Keeps scrolling and
-/// focus switches responsive over Wi-Fi / Tailscale instead of driving into
-/// bufferbloat or sawtooth bitrate oscillation.
-struct AdaptiveRateController {
-    scale_pct: u8,
-    last_sample: Instant,
-    last_change: Instant,
-    recovery_holdoff_until: Option<Instant>,
-    min_rtt_ms: Option<u64>,
-    min_rtt_updated: Instant,
-    last_qdelay_ms: u64,
-    high_delay_streak: u8,
-    prev_sent: u64,
-    prev_lost: u64,
-    prev_cong: u64,
-    initialized: bool,
-}
-
-impl AdaptiveRateController {
-    const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
-    const INCREASE_COOLDOWN: Duration = Duration::from_millis(1_500);
-    const RECOVERY_HOLDOFF: Duration = Duration::from_secs(3);
-    const MIN_RTT_WINDOW: Duration = Duration::from_secs(60);
-    const HIGH_RTT_MS: u64 = 150;
-    const QUEUE_DELAY_MS: u64 = 80;
-    const CLEAN_RTT_MS: u64 = 100;
-    const CLEAN_QDELAY_MS: u64 = 50;
-    const DELAY_STREAK_LIMIT: u8 = 2;
-    const MIN_CONGESTION_EVENTS: u64 = 1;
-
-    fn new(now: Instant) -> Self {
-        Self {
-            scale_pct: 100,
-            last_sample: now,
-            last_change: now,
-            recovery_holdoff_until: None,
-            min_rtt_ms: None,
-            min_rtt_updated: now,
-            last_qdelay_ms: 0,
-            high_delay_streak: 0,
-            prev_sent: 0,
-            prev_lost: 0,
-            prev_cong: 0,
-            initialized: false,
-        }
-    }
-
-    fn is_sample_due(&self, now: Instant) -> bool {
-        !self.initialized || now.saturating_duration_since(self.last_sample) >= Self::SAMPLE_INTERVAL
-    }
-
-    fn cwnd_backoff_cap_pct(cwnd_bytes: u64, rtt_ms: u64) -> u8 {
-        if cwnd_bytes == 0 {
-            return 100;
-        }
-        // Target 75% of cwnd-implied delivery rate (`cwnd * 8_000 / rtt_ms`)
-        // relative to the high-DPI active max mean bitrate so congestion snaps
-        // encoder output below bottleneck pacing in a single step.
-        let rtt = rtt_ms.max(5);
-        let target_bps = cwnd_bytes.saturating_mul(6_000) / rtt;
-        let reference = u64::from(crate::encoder_worker::ACTIVE_MAX_MEAN_BITRATE);
-        let pct = target_bps.saturating_mul(100) / reference;
-        pct.clamp(u64::from(crate::encoder_worker::MIN_RATE_SCALE_PCT), 100) as u8
-    }
-
-    fn on_delivery_failure(&mut self, now: Instant) -> Option<u8> {
-        let next = ((u32::from(self.scale_pct) * 3) / 4)
-            .max(u32::from(crate::encoder_worker::MIN_RATE_SCALE_PCT)) as u8;
-        self.last_sample = now;
-        self.high_delay_streak = 0;
-        self.recovery_holdoff_until = Some(now + Self::RECOVERY_HOLDOFF);
-        if next != self.scale_pct {
-            self.scale_pct = next;
-            self.last_change = now;
-            Some(next)
-        } else {
-            None
-        }
-    }
-
-    fn sample(
-        &mut self,
-        now: Instant,
-        rtt_ms: u64,
-        cwnd_bytes: u64,
-        sent_packets: u64,
-        lost_packets: u64,
-        congestion_events: u64,
-    ) -> Option<u8> {
-        if !self.initialized {
-            self.initialized = true;
-            self.last_sample = now;
-            self.last_change = now;
-            self.min_rtt_ms = Some(rtt_ms);
-            self.min_rtt_updated = now;
-            self.last_qdelay_ms = 0;
-            self.prev_sent = sent_packets;
-            self.prev_lost = lost_packets;
-            self.prev_cong = congestion_events;
-            return None;
-        }
-        if now.saturating_duration_since(self.last_sample) < Self::SAMPLE_INTERVAL {
-            return None;
-        }
-        let delta_sent = sent_packets.saturating_sub(self.prev_sent);
-        let delta_lost = lost_packets.saturating_sub(self.prev_lost);
-        let delta_cong = congestion_events.saturating_sub(self.prev_cong);
-        self.last_sample = now;
-        self.prev_sent = sent_packets;
-        self.prev_lost = lost_packets;
-        self.prev_cong = congestion_events;
-
-        // Always track lower RTT immediately, but only refresh `min_rtt` upward
-        // after MIN_RTT_WINDOW on a genuinely clean sample so sustained
-        // congestion never poisons the baseline and masks queueing delay.
-        let clean_for_baseline =
-            delta_lost == 0 && delta_cong == 0 && rtt_ms <= Self::CLEAN_RTT_MS;
-        let min_rtt = match self.min_rtt_ms {
-            Some(prev) if rtt_ms < prev => {
-                self.min_rtt_ms = Some(rtt_ms);
-                self.min_rtt_updated = now;
-                rtt_ms
-            }
-            Some(_)
-                if now.saturating_duration_since(self.min_rtt_updated) >= Self::MIN_RTT_WINDOW
-                    && clean_for_baseline =>
-            {
-                self.min_rtt_ms = Some(rtt_ms);
-                self.min_rtt_updated = now;
-                rtt_ms
-            }
-            Some(prev) => prev,
-            None => {
-                self.min_rtt_ms = Some(rtt_ms);
-                self.min_rtt_updated = now;
-                rtt_ms
-            }
-        };
-        let queue_delay_ms = rtt_ms.saturating_sub(min_rtt);
-        self.last_qdelay_ms = queue_delay_ms;
-
-        if queue_delay_ms >= Self::QUEUE_DELAY_MS {
-            self.high_delay_streak = self.high_delay_streak.saturating_add(1);
-        } else {
-            self.high_delay_streak = 0;
-        }
-
-        // Ignore transient single-sample Wi-Fi / Tailscale RTT jitter, but
-        // back off immediately on any CUBIC congestion event, meaningful loss,
-        // sustained queueing, or severe absolute RTT inflation.
-        let high_loss = delta_sent >= 20 && delta_lost.saturating_mul(100) >= delta_sent * 3;
-        let congested = delta_cong >= Self::MIN_CONGESTION_EVENTS
-            || high_loss
-            || rtt_ms >= Self::HIGH_RTT_MS
-            || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT;
-        let holdoff_elapsed = self.recovery_holdoff_until.is_none_or(|until| now >= until);
-        let next = if congested {
-            self.high_delay_streak = 0;
-            let stepped = ((u32::from(self.scale_pct) * 3) / 4)
-                .max(u32::from(crate::encoder_worker::MIN_RATE_SCALE_PCT))
-                as u8;
-            stepped.min(Self::cwnd_backoff_cap_pct(cwnd_bytes, rtt_ms))
-        } else if delta_lost == 0
-            && delta_cong == 0
-            && rtt_ms <= Self::CLEAN_RTT_MS
-            && queue_delay_ms < Self::CLEAN_QDELAY_MS
-            && holdoff_elapsed
-            && now.saturating_duration_since(self.last_change) >= Self::INCREASE_COOLDOWN
-        {
-            self.scale_pct.saturating_add(5).min(100)
-        } else {
-            self.scale_pct
-        };
-        if next != self.scale_pct {
-            self.scale_pct = next;
-            self.last_change = now;
-            Some(next)
-        } else {
-            None
-        }
-    }
-}
+use anyremote_windows_host::media_policy::AdaptiveRateController;
 
 #[cfg(test)]
 mod rate_tests {
@@ -1336,64 +1153,72 @@ mod rate_tests {
         let ample_cwnd = 512 * 1024;
         assert_eq!(rate.sample(t0, 10, ample_cwnd, 100, 0, 0), None);
 
-        // Single-sample Tailscale/Wi-Fi jitter (+55 ms) with zero loss/congestion
-        // must NOT reduce bitrate on a healthy link.
+        // Single-sample Tailscale/Wi-Fi jitter (+55 ms) or lone wireless
+        // micro-drop while cwnd is ample must NOT reduce bitrate.
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(250), 65, ample_cwnd, 200, 0, 0),
+            rate.sample(t0 + Duration::from_millis(250), 65, ample_cwnd, 200, 1, 1),
             None
         );
-        // One high-delay sample (+85 ms) arms the streak without premature backoff.
+        // Sustained queueing delay (>= 110 ms across 3 consecutive samples) backs off -25% (100 -> 75).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(500), 95, ample_cwnd, 300, 0, 0),
+            rate.sample(t0 + Duration::from_millis(500), 125, ample_cwnd, 300, 1, 1),
             None
         );
-        // Sustained queueing delay (2nd consecutive >= 80 ms) backs off -25% (100 -> 75).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(750), 95, ample_cwnd, 400, 0, 0),
+            rate.sample(t0 + Duration::from_millis(750), 125, ample_cwnd, 400, 1, 1),
+            None
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_000), 125, ample_cwnd, 500, 1, 1),
             Some(75)
         );
-        // First CUBIC congestion event reacts immediately and respects a shrunken
-        // cwnd pacing cap (80 KB @ 35 ms -> 75% * 18.3 Mbps / 28 Mbps = 48%).
+        // A single-sample BBR ProbeRTT cwnd dip (< 160 KiB) must NOT trigger a
+        // cliff drop, whereas two consecutive low-cwnd congestion samples back
+        // off cleanly while respecting the cwnd pacing cap (80 KB @ 35 ms -> 48%).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_000), 35, 80_000, 500, 2, 1),
+            rate.sample(t0 + Duration::from_millis(1_250), 35, 80_000, 600, 3, 2),
+            None
+        );
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_500), 35, 80_000, 700, 5, 3),
             Some(48)
         );
         // Delivery failure cuts -25% (48 -> 36) and arms a 3 s recovery holdoff.
-        let t_fail = t0 + Duration::from_millis(1_050);
+        let t_fail = t0 + Duration::from_millis(1_550);
         assert_eq!(rate.on_delivery_failure(t_fail), Some(36));
 
         // Clean samples during the 3 s holdoff must NOT ramp back up prematurely.
         assert_eq!(
-            rate.sample(t_fail + Duration::from_secs(2), 20, ample_cwnd, 700, 2, 1),
+            rate.sample(t_fail + Duration::from_secs(2), 20, ample_cwnd, 800, 5, 3),
             None
         );
-        // Once holdoff + 1.5 s cooldown elapse on a clean link, recover gently (+5%).
+        // Once holdoff + 1 s cooldown elapse on a clean link, recover cleanly (+10%).
         assert_eq!(
-            rate.sample(t_fail + Duration::from_secs(3), 20, ample_cwnd, 900, 2, 1),
-            Some(41)
+            rate.sample(t_fail + Duration::from_secs(3), 20, ample_cwnd, 1_000, 5, 3),
+            Some(46)
         );
-        // Cooldown suppresses recovery before another 1.5 s has elapsed.
+        // Cooldown suppresses recovery before another 1 s has elapsed.
+        assert_eq!(
+            rate.sample(
+                t_fail + Duration::from_millis(3_500),
+                20,
+                ample_cwnd,
+                1_200,
+                5,
+                3
+            ),
+            None
+        );
         assert_eq!(
             rate.sample(
                 t_fail + Duration::from_millis(4_000),
                 20,
                 ample_cwnd,
-                1_100,
-                2,
-                1
+                1_400,
+                5,
+                3
             ),
-            None
-        );
-        assert_eq!(
-            rate.sample(
-                t_fail + Duration::from_millis(4_500),
-                20,
-                ample_cwnd,
-                1_300,
-                2,
-                1
-            ),
-            Some(46)
+            Some(56)
         );
     }
 

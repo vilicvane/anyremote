@@ -12,10 +12,12 @@ use crate::queue::{FRAME_BYTES, Queue};
 use std::time::{Duration, Instant};
 
 pub(super) const FRAMES_PER_MS: u32 = 48;
-/// Default steady-state total cushion (WASAPI padding + queue).
-pub(super) const MIN_TARGET_MS: u32 = 60;
+/// Default steady-state total cushion (WASAPI padding + queue). 85 ms stays
+/// well within lip-sync tolerance while absorbing routine Wi-Fi contention
+/// spikes without a first-spike underrun.
+pub(super) const MIN_TARGET_MS: u32 = 85;
 /// Adaptive ceiling under heavy Wi-Fi / Tailscale jitter bursts.
-pub(super) const MAX_TARGET_MS: u32 = 160;
+pub(super) const MAX_TARGET_MS: u32 = 185;
 const TARGET_STEP_UP_MS: u32 = 30;
 const TARGET_STEP_DOWN_MS: u32 = 10;
 /// 30 seconds of clean rendered audio before stepping target back down.
@@ -23,13 +25,13 @@ const DECAY_CLEAN_FRAMES: u64 = 48_000 * 30;
 /// 3 seconds cooldown between proactive low-water target bumps.
 const PROACTIVE_BUMP_COOLDOWN_FRAMES: u64 = 48_000 * 3;
 /// Low-water mark that triggers a proactive cushion increase before underrun.
-const LOW_WATER_MS: u32 = 15;
+const LOW_WATER_MS: u32 = 30;
 /// Deadband around target depth where PCM passes through bit-exact (1.0x).
-const DEADBAND_LOW_MS: u32 = 15;
+const DEADBAND_LOW_MS: u32 = 5;
 const DEADBAND_HIGH_MS: u32 = 25;
 const EXCESS_CATCHUP_MS: u32 = 90;
 
-const SLOW_STEP: f64 = 0.992;
+const SLOW_STEP: f64 = 0.990;
 const FAST_STEP: f64 = 1.008;
 const CATCHUP_STEP: f64 = 1.020;
 const PHASE_SETTLE_STEP: f64 = 0.008;
@@ -40,15 +42,23 @@ const FADE_IN_FRAMES: u32 = FRAMES_PER_MS * 2;
 const SILENCE_PEAK_THRESHOLD: u16 = 4;
 /// 100 ms of trailing silence distinguishes legitimate pause/stop from real underrun.
 const SILENT_TAIL_FRAMES: u32 = FRAMES_PER_MS * 100;
-/// Initial pre-roll on cold start from idle/silence.
-const INITIAL_PREBUFFER_MS: u32 = 50;
-/// Max time to hold a short UI burst (< prebuffer) on cold start before flushing.
-const COLD_START_FLUSH_MS: u64 = 40;
+/// Initial pre-roll on cold start from idle/silence (matches `MIN_TARGET_MS`
+/// so steady state begins centered at 85 ms instead of at the deadband floor).
+const INITIAL_PREBUFFER_MS: u32 = 85;
+/// Fast resume cushion after an unavoidable extreme spike underrun so audible
+/// silence stays brief while micro-resampling rebuilds full `target_ms`.
+const REBUFFER_RESUME_MS: u32 = 35;
+/// Flush a short UI burst (e.g. a 20 ms notification sound) once no new audio
+/// has entered the prebuffer for 40 ms, without prematurely cutting off an
+/// actively filling continuous stream before it reaches `INITIAL_PREBUFFER_MS`.
+const COLD_START_QUIET_FLUSH_MS: u64 = 40;
+const COLD_START_MAX_WAIT_MS: u64 = 120;
 
 pub(super) struct AdaptivePacer {
     target_ms: u32,
     rebuffering: bool,
     prebuffer_since: Option<Instant>,
+    prebuffer_last_growth: Option<(usize, Instant)>,
     underruns: u64,
     clean_frames: u64,
     since_last_bump_frames: u64,
@@ -57,6 +67,7 @@ pub(super) struct AdaptivePacer {
     has_prev: bool,
     phase: f64,
     fade_in_pos: u32,
+    last_arrival: Option<Instant>,
 }
 
 impl Default for AdaptivePacer {
@@ -65,6 +76,7 @@ impl Default for AdaptivePacer {
             target_ms: MIN_TARGET_MS,
             rebuffering: false,
             prebuffer_since: None,
+            prebuffer_last_growth: None,
             underruns: 0,
             clean_frames: 0,
             since_last_bump_frames: PROACTIVE_BUMP_COOLDOWN_FRAMES,
@@ -73,11 +85,38 @@ impl Default for AdaptivePacer {
             has_prev: false,
             phase: 0.0,
             fade_in_pos: FADE_IN_FRAMES,
+            last_arrival: None,
         }
     }
 }
 
 impl AdaptivePacer {
+    /// Observe an incoming packet arrival timestamp so sudden Wi-Fi/Tailscale
+    /// burst pauses proactively widen `target_ms` via inaudible slow-play
+    /// before the hardware ring runs dry.
+    pub fn observe_arrival(&mut self, now: Instant) {
+        if let Some(prev) = self.last_arrival {
+            let gap_ms = now.saturating_duration_since(prev).as_millis() as u32;
+            self.observe_gap_ms(gap_ms);
+        }
+        self.last_arrival = Some(now);
+    }
+
+    /// Observe an explicit inter-arrival gap in milliseconds measured on the
+    /// packet producer thread.
+    pub fn observe_gap_ms(&mut self, gap_ms: u32) {
+        // Ignore genuine app silence pauses (>= 300 ms); react to network
+        // stall bursts (35..280 ms) by raising target above the burst peak.
+        if (35..=280).contains(&gap_ms) {
+            let desired = (gap_ms.saturating_add(35)).clamp(MIN_TARGET_MS, MAX_TARGET_MS);
+            if desired > self.target_ms {
+                self.target_ms = desired;
+                self.clean_frames = 0;
+                self.since_last_bump_frames = 0;
+            }
+        }
+    }
+
     pub fn target_ms(&self) -> u32 {
         self.target_ms
     }
@@ -93,7 +132,7 @@ impl AdaptivePacer {
     /// Required queued frames before starting (or resuming after an underrun).
     pub fn prebuffer_frames(&self, max_queue_frames: usize) -> usize {
         let ms = if self.rebuffering {
-            self.target_ms.saturating_sub(10).max(INITIAL_PREBUFFER_MS)
+            REBUFFER_RESUME_MS
         } else {
             INITIAL_PREBUFFER_MS
         };
@@ -112,27 +151,41 @@ impl AdaptivePacer {
     ) -> Result<(), Option<Duration>> {
         if queued_frames == 0 {
             self.prebuffer_since = None;
+            self.prebuffer_last_growth = None;
             return Err(None);
         }
         let needed = self.prebuffer_frames(max_queue_frames);
         if queued_frames >= needed {
             self.rebuffering = false;
             self.prebuffer_since = None;
+            self.prebuffer_last_growth = None;
             return Ok(());
         }
         let since = *self.prebuffer_since.get_or_insert(now);
-        let flush_after = Duration::from_millis(if self.rebuffering {
-            u64::from(self.target_ms) + COLD_START_FLUSH_MS
+        let last_growth = match self.prebuffer_last_growth {
+            Some((prev_frames, at)) if prev_frames == queued_frames => at,
+            _ => {
+                self.prebuffer_last_growth = Some((queued_frames, now));
+                now
+            }
+        };
+        let quiet_for = now.saturating_duration_since(last_growth);
+        let quiet_limit = Duration::from_millis(COLD_START_QUIET_FLUSH_MS);
+        let total_limit = Duration::from_millis(if self.rebuffering {
+            u64::from(REBUFFER_RESUME_MS) + COLD_START_QUIET_FLUSH_MS
         } else {
-            COLD_START_FLUSH_MS
+            COLD_START_MAX_WAIT_MS
         });
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed >= flush_after {
+        let total_elapsed = now.saturating_duration_since(since);
+        if quiet_for >= quiet_limit || total_elapsed >= total_limit {
             self.rebuffering = false;
             self.prebuffer_since = None;
+            self.prebuffer_last_growth = None;
             return Ok(());
         }
-        Err(Some(flush_after - elapsed))
+        let rem_quiet = quiet_limit.saturating_sub(quiet_for);
+        let rem_total = total_limit.saturating_sub(total_elapsed);
+        Err(Some(rem_quiet.min(rem_total)))
     }
 
     /// Called when the WASAPI render ring hits zero while `started == true` and
@@ -152,6 +205,7 @@ impl AdaptivePacer {
         self.since_last_bump_frames = 0;
         self.rebuffering = true;
         self.prebuffer_since = None;
+        self.prebuffer_last_growth = None;
         self.fade_in_pos = 0;
         self.phase = 0.0;
         self.prev_sample = [0, 0];
@@ -163,11 +217,13 @@ impl AdaptivePacer {
     pub fn on_idle_stop(&mut self) {
         self.rebuffering = false;
         self.prebuffer_since = None;
+        self.prebuffer_last_growth = None;
         self.phase = 0.0;
         self.prev_sample = [0, 0];
         self.has_prev = false;
         self.fade_in_pos = FADE_IN_FRAMES;
         self.silent_tail_frames = SILENT_TAIL_FRAMES;
+        self.last_arrival = None;
     }
 
     /// Select playback ratio for the current total buffered depth.
@@ -345,6 +401,182 @@ fn interpolate(a: i16, b: i16, frac: f64) -> i16 {
         .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
 }
 
+/// Deterministic headless model of the production WASAPI render loop
+/// (`Queue` + `AdaptivePacer` + 40 ms hardware ring) for automated network
+/// benchmarks and audio-glitch regression testing.
+pub struct SoftwareSink {
+    queue: Queue,
+    pacer: AdaptivePacer,
+    ring_capacity: u32,
+    target_padding: u32,
+    ring_pcm: std::collections::VecDeque<u8>,
+    started: bool,
+    rendered_frames: u64,
+    silence_fill_frames: u64,
+    overrun_dropped_frames: u64,
+    scratch: Vec<u8>,
+}
+
+/// Telemetry emitted by one 10 ms render tick of [`SoftwareSink`].
+#[derive(Clone, Copy, Debug)]
+pub struct SinkTick {
+    /// Total buffered depth (`wasapi_padding + queue_frames`) in milliseconds.
+    pub buffered_ms: u32,
+    /// Current adaptive jitter-buffer target in milliseconds.
+    pub target_ms: u32,
+    /// Cumulative active-audio underruns observed so far.
+    pub underruns: u64,
+    /// Whether this tick output zero-filled silence while active playback was starved.
+    pub starved: bool,
+}
+
+impl Default for SoftwareSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoftwareSink {
+    /// Create a fresh headless sink mirroring `Playback::render` (150 ms ring,
+    /// 40 ms target hardware padding, 320 ms queue capacity).
+    pub fn new() -> Self {
+        let ring_capacity = FRAMES_PER_MS * 150;
+        let target_padding = FRAMES_PER_MS * 40;
+        Self {
+            queue: Queue::default(),
+            pacer: AdaptivePacer::default(),
+            ring_capacity,
+            target_padding,
+            ring_pcm: std::collections::VecDeque::with_capacity(
+                ring_capacity as usize * FRAME_BYTES,
+            ),
+            started: false,
+            rendered_frames: 0,
+            silence_fill_frames: 0,
+            overrun_dropped_frames: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Push decoded 48 kHz stereo PCM16 bytes into the jitter queue.
+    pub fn push(&mut self, pcm: &[u8]) -> anyhow::Result<()> {
+        self.pacer.observe_arrival(Instant::now());
+        let incoming_frames = pcm.len() / FRAME_BYTES;
+        let before = self.queue.frames();
+        self.queue.push(pcm)?;
+        let after = self.queue.frames();
+        let expected = before.saturating_add(incoming_frames);
+        if expected > after {
+            self.overrun_dropped_frames = self
+                .overrun_dropped_frames
+                .saturating_add((expected - after) as u64);
+        }
+        Ok(())
+    }
+
+    /// Advance the simulated WASAPI device clock by `tick_frames` (typically
+    /// 480 frames = 10 ms at 48 kHz), pulling paced PCM into the hardware ring
+    /// and emitting the exact `tick_frames` stereo PCM16 frames heard at the speaker.
+    pub fn render_tick(
+        &mut self,
+        now: Instant,
+        tick_frames: usize,
+        speaker_out: &mut Vec<i16>,
+    ) -> SinkTick {
+        let padding = (self.ring_pcm.len() / FRAME_BYTES) as u32;
+        let free = self.ring_capacity.saturating_sub(padding);
+        let queued = self.queue.frames();
+
+        if self.started && padding == 0 && queued == 0 {
+            let _ = self.pacer.on_empty_ring();
+        }
+
+        let ready_to_pull = (self.started && !self.pacer.is_rebuffering())
+            || self
+                .pacer
+                .check_prebuffer(queued, crate::queue::CAPACITY_FRAMES, now)
+                .is_ok();
+        let desired_fill = if ready_to_pull {
+            self.target_padding.saturating_sub(padding).min(free)
+        } else {
+            0
+        };
+
+        if desired_fill > 0 {
+            let produced =
+                self.pacer
+                    .pull_into(&mut self.queue, desired_fill as usize, padding, &mut self.scratch);
+            if produced > 0 {
+                self.ring_pcm.extend(&self.scratch);
+                self.rendered_frames = self.rendered_frames.saturating_add(produced as u64);
+                self.started = true;
+            }
+        }
+
+        let buffered_after =
+            ((self.ring_pcm.len() / FRAME_BYTES) as u32).saturating_add(self.queue.frames() as u32);
+        let mut starved = false;
+
+        if self.started {
+            let available_frames = self.ring_pcm.len() / FRAME_BYTES;
+            let take_frames = available_frames.min(tick_frames);
+            for _ in 0..take_frames {
+                let l = i16::from_le_bytes([
+                    self.ring_pcm.pop_front().unwrap(),
+                    self.ring_pcm.pop_front().unwrap(),
+                ]);
+                let r = i16::from_le_bytes([
+                    self.ring_pcm.pop_front().unwrap(),
+                    self.ring_pcm.pop_front().unwrap(),
+                ]);
+                speaker_out.push(l);
+                speaker_out.push(r);
+            }
+            if take_frames < tick_frames {
+                let missing = tick_frames - take_frames;
+                starved = true;
+                self.silence_fill_frames = self.silence_fill_frames.saturating_add(missing as u64);
+                for _ in 0..missing {
+                    speaker_out.push(0);
+                    speaker_out.push(0);
+                }
+            }
+        }
+
+        SinkTick {
+            buffered_ms: buffered_after / FRAMES_PER_MS,
+            target_ms: self.pacer.target_ms(),
+            underruns: self.pacer.underruns(),
+            starved,
+        }
+    }
+
+    /// Total frames submitted to the simulated hardware ring.
+    pub fn rendered_frames(&self) -> u64 {
+        self.rendered_frames
+    }
+
+    /// Total zero-filled frames emitted due to hardware ring starvation after start.
+    pub fn silence_fill_frames(&self) -> u64 {
+        self.silence_fill_frames
+    }
+
+    /// Total frames dropped due to jitter-queue capacity overrun.
+    pub fn overrun_dropped_frames(&self) -> u64 {
+        self.overrun_dropped_frames
+    }
+
+    /// Total active-audio underruns recorded by [`AdaptivePacer`].
+    pub fn underruns(&self) -> u64 {
+        self.pacer.underruns()
+    }
+
+    /// Current adaptive target depth in milliseconds.
+    pub fn target_ms(&self) -> u32 {
+        self.pacer.target_ms()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,13 +598,13 @@ mod tests {
         let pcm = tone_bytes(480 * 4, 8000);
         queue.push(&pcm).unwrap();
 
-        // Total buffered = 30 ms padding + 40 ms queue = 70 ms (inside 60ms deadband [45, 85]).
+        // Total buffered = 45 ms padding + 40 ms queue = 85 ms (inside 85ms deadband [80, 110]).
         let mut out = Vec::new();
-        let n = pacer.pull_into(&mut queue, 480, 48 * 30, &mut out);
+        let n = pacer.pull_into(&mut queue, 480, 48 * 45, &mut out);
         assert_eq!(n, 480);
         assert_eq!(out, &pcm[..480 * FRAME_BYTES]);
 
-        // Low level (20 ms total < 60 - 15) slows slightly (0.992x) so fewer input
+        // Low level (20 ms total < 80 - 8) slows slightly (0.990x) so fewer input
         // frames are consumed than output frames produced, rebuilding cushion.
         let mut q2 = Queue::default();
         q2.push(&tone_bytes(480 * 3, 8000)).unwrap();
@@ -407,10 +639,11 @@ mod tests {
         assert_eq!(pacer.target_ms(), MIN_TARGET_MS + TARGET_STEP_UP_MS);
         assert!(pacer.is_rebuffering());
 
-        // Rebuffering waits until queue reaches target cushion (~80 ms for target=90 ms).
+        // Rebuffering resumes promptly once 35 ms is queued while micro-resampling
+        // rebuilds the full target cushion without a 100 ms dead-silence blackout.
         let now = Instant::now();
-        assert!(pacer.check_prebuffer(48 * 30, 48 * 320, now).is_err());
-        assert!(pacer.check_prebuffer(48 * 85, 48 * 320, now).is_ok());
+        assert!(pacer.check_prebuffer(48 * 20, 48 * 320, now).is_err());
+        assert!(pacer.check_prebuffer(48 * 40, 48 * 320, now).is_ok());
         assert!(!pacer.is_rebuffering());
 
         // First frame after underrun starts at zero gain (smooth 2 ms fade-in).
@@ -427,7 +660,7 @@ mod tests {
     fn short_cold_start_burst_flushes_after_bounded_delay() {
         let mut pacer = AdaptivePacer::default();
         let t0 = Instant::now();
-        // A 20 ms UI click sits below 50 ms cold-start prebuffer, then flushes at 40 ms.
+        // A 20 ms UI click sits below 80 ms cold-start prebuffer, then flushes at 45 ms.
         assert!(pacer.check_prebuffer(48 * 20, 48 * 320, t0).is_err());
         assert!(
             pacer
@@ -436,7 +669,7 @@ mod tests {
         );
         assert!(
             pacer
-                .check_prebuffer(48 * 20, 48 * 320, t0 + Duration::from_millis(45))
+                .check_prebuffer(48 * 20, 48 * 320, t0 + Duration::from_millis(50))
                 .is_ok()
         );
     }
@@ -449,15 +682,15 @@ mod tests {
         queue.push(&tone_bytes(480 * 2, 8000)).unwrap();
         pacer.pull_into(&mut queue, 480 * 2, 48 * 40, &mut out);
         assert!(pacer.on_empty_ring());
-        assert_eq!(pacer.target_ms(), 90);
+        assert_eq!(pacer.target_ms(), 115);
         pacer.rebuffering = false;
 
-        // 30 seconds of clean 10 ms pulls decays target from 90 ms -> 80 ms.
+        // 30 seconds of clean 10 ms pulls decays target from 115 ms -> 105 ms.
         let chunk = tone_bytes(480, 8000);
         for _ in 0..3_000 {
             queue.push(&chunk).unwrap();
-            pacer.pull_into(&mut queue, 480, 48 * 60, &mut out);
+            pacer.pull_into(&mut queue, 480, 48 * 85, &mut out);
         }
-        assert_eq!(pacer.target_ms(), 80);
+        assert_eq!(pacer.target_ms(), 105);
     }
 }

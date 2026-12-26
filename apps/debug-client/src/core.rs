@@ -2046,13 +2046,14 @@ impl ClientCore {
                 }
                 self.session = Some(*session_id);
                 if *video_config {
-                    let preferred_codec = if self.local_hevc_decoder
-                        && video_codecs.contains(&anyremote_session::media::VideoCodec::Hevc)
-                    {
-                        anyremote_session::media::VideoCodec::Hevc
-                    } else {
-                        anyremote_session::media::VideoCodec::H264
-                    };
+                    let preferred_codec = video_codecs
+                        .iter()
+                        .copied()
+                        .find(|&codec| match codec {
+                            anyremote_session::media::VideoCodec::H264 => true,
+                            anyremote_session::media::VideoCodec::Hevc => self.local_hevc_decoder,
+                        })
+                        .unwrap_or(anyremote_session::media::VideoCodec::H264);
                     self.control(
                         0,
                         Command::ConfigureVideo {

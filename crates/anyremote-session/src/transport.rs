@@ -60,11 +60,13 @@ pub fn format_connection_stats(conn: &Connection) -> String {
 }
 
 pub(crate) fn transport_config() -> Arc<TransportConfig> {
-    let mut cubic = quinn::congestion::CubicConfig::default();
-    // 256 KiB initial window delivers a high-DPI IDR in ~1 RTT on LAN without
-    // slow-start stalls, while RFC 8312 CUBIC backs off cleanly on loss instead
-    // of experimental BBRv1 growing cwnd to 10+ MiB over Tailscale/Wi-Fi.
-    cubic.initial_window(256 * 1024);
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    // 256 KiB initial window delivers a high-DPI IDR in ~1 RTT on LAN/Wi-Fi
+    // without slow-start stalls; BBR's rate-based pacing avoids CUBIC's
+    // severe cwnd collapse under 0.3-2.5% non-congestive Wi-Fi / Tailscale
+    // packet loss, while `send_window` and `stream_receive_window` below hard-cap
+    // in-flight bytes at 1 MiB to prevent multi-megabyte bufferbloat.
+    bbr.initial_window(256 * 1024);
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     // Cap peer delayed-ACK holdoff to 5 ms (down from RFC 9000's 25 ms default)
     // so video stream credit acks and interactive input acks return promptly.
@@ -78,13 +80,17 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
         // video streams, WebAuthn dynamic channels, and clipboard exchanges.
         .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
-        // Cap in-flight buffering to bound worst-case interactive bufferbloat
-        // while preserving >1 Gbps LAN throughput for video and file exchange.
-        .send_window(2 * 1024 * 1024)
+        // Hard-cap total unacked bytes in flight to 1 MiB to prevent BBRv1
+        // bufferbloat while preserving >800 Mbps LAN / >100 Mbps Wi-Fi throughput.
+        .send_window(1024 * 1024)
         .stream_receive_window((1024u32 * 1024).into())
         .receive_window((4u32 * 1024 * 1024).into())
+        // Tolerate minor Wi-Fi / WireGuard packet reordering without triggering
+        // spurious RFC 9002 packet-threshold loss events.
+        .packet_threshold(6)
+        .time_threshold(1.25)
         .initial_rtt(Duration::from_millis(30))
-        .congestion_controller_factory(Arc::new(cubic))
+        .congestion_controller_factory(Arc::new(bbr))
         // RFC 9221 unreliable datagrams carry 10 ms Opus audio packets without
         // per-packet uni-stream open/FIN/RESET_STREAM churn or stale retries.
         .datagram_receive_buffer_size(Some(256 * 1024))
@@ -243,10 +249,7 @@ impl Link {
     }
 
     pub fn audio_sender(&self) -> AudioSender {
-        AudioSender {
-            connection: self.connection.clone(),
-            credit: self.audio_credit.clone(),
-        }
+        AudioSender::new(self.connection.clone(), self.audio_credit.clone())
     }
 }
 

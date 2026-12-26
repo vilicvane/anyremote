@@ -1,0 +1,26 @@
+[package]
+name = "anyremote-media-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2 = "0.5"
+tokio.workspace = true
+anyremote-session = { path = "../../crates/anyremote-session" }
+anyremote-windows-graphics = { path = "../../crates/anyremote-windows-graphics" }
+anyremote-windows-video = { path = "../../crates/anyremote-windows-video" }
+anyremote-windows-audio = { path = "../../crates/anyremote-windows-audio" }
+anyremote-windows-audio-render = { path = "../../apps/windows-audio-render" }
+anyremote-windows-host = { path = "../../apps/windows-host" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

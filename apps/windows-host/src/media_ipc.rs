@@ -109,18 +109,7 @@ pub(crate) struct SceneSpec {
     pub source: SceneSource,
 }
 
-/// Host-side video capture/encode quality tier for a mapped window attachment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum VideoTier {
-    /// Focused / active view (or drag-boosted sibling): full 60 FPS & high bitrate.
-    #[default]
-    Active,
-    /// Unfocused but visible view on the client desktop: 12 FPS & moderate bitrate.
-    Background,
-    /// Completely occluded (or minimized) on the client desktop: ultra-low 2 FPS
-    /// and minimal bitrate so live thumbnails stay fresh at negligible cost.
-    Occluded,
-}
+pub(crate) use anyremote_windows_host::media_policy::VideoTier;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SceneSource {

@@ -6,6 +6,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAGIC: [u8; 4] = *b"ARA1";
 pub const OPUS_MAGIC: [u8; 4] = *b"ARO1";
+/// Compact RFC 2198-style redundant Opus datagram carrying the primary 10 ms
+/// frame plus up to 2 prior frames (`N-1`, `N-3`) in one single QUIC datagram
+/// (< 920 bytes) so 1-to-3 packet Wi-Fi bursts recover bit-exactly with zero PLC.
+pub const OPUS_RED_MAGIC: [u8; 4] = *b"ARO2";
+const MAX_REDUNDANT_COPIES: usize = 2;
 pub const OPUS_FRAMES: u32 = 480; // 10 ms at 48 kHz.
 pub const OPUS_BYTES: usize = 240; // 192 kbit/s CBR, one packet per stream.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -183,31 +188,167 @@ pub(crate) fn encode_opus_datagram(frame: &AudioPacket) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-pub(crate) fn decode_opus_datagram(bytes: &[u8]) -> Result<AudioPacket> {
+/// Compact redundant Opus copy carried inside an `ARO2` datagram alongside the
+/// primary packet. Each copy shares the primary's `(attachment, generation,
+/// frames, timestamp_valid)` and encodes only `(seq_delta, flags, 240B payload)`.
+pub(crate) struct RedundantOpusCopy<'a> {
+    pub seq_delta: u8,
+    pub discontinuity: bool,
+    pub silent: bool,
+    pub payload: &'a [u8],
+}
+
+pub(crate) fn encode_opus_datagram_redundant(
+    primary: &AudioPacket,
+    copies: &[RedundantOpusCopy<'_>],
+) -> Result<Vec<u8>> {
+    if copies.is_empty() {
+        return encode_opus_datagram(primary);
+    }
     ensure!(
-        bytes.len() >= OPUS_MAGIC.len() + 4 && bytes[..4] == OPUS_MAGIC,
+        copies.len() <= MAX_REDUNDANT_COPIES,
+        "too many redundant Opus copies"
+    );
+    let AudioPacket::Opus { header, payload } = primary else {
+        anyhow::bail!("audio datagram requires an Opus10 packet");
+    };
+    header.validate()?;
+    ensure!(
+        header.frames == OPUS_FRAMES && payload.len() == OPUS_BYTES,
+        "invalid Opus10 packet extent"
+    );
+    let header_bytes = serde_json::to_vec(header)?;
+    ensure!(
+        header_bytes.len() <= MAX_HEADER_BYTES,
+        "audio header too large"
+    );
+    let total = OPUS_RED_MAGIC.len()
+        + 1
+        + 4
+        + header_bytes.len()
+        + OPUS_BYTES
+        + copies.len() * (2 + OPUS_BYTES);
+    let mut encoded = Vec::with_capacity(total);
+    encoded.extend_from_slice(&OPUS_RED_MAGIC);
+    encoded.push(copies.len() as u8);
+    encoded.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    encoded.extend_from_slice(&header_bytes);
+    encoded.extend_from_slice(payload);
+    for copy in copies {
+        ensure!(
+            copy.seq_delta >= 1
+                && u64::from(copy.seq_delta) < header.sequence
+                && copy.payload.len() == OPUS_BYTES,
+            "invalid redundant Opus copy"
+        );
+        let flags = u8::from(copy.discontinuity) | (u8::from(copy.silent) << 1);
+        encoded.push(copy.seq_delta);
+        encoded.push(flags);
+        encoded.extend_from_slice(copy.payload);
+    }
+    Ok(encoded)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_opus_datagram(bytes: &[u8]) -> Result<AudioPacket> {
+    let mut batch = decode_opus_datagram_batch(bytes)?;
+    batch
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("empty audio datagram batch"))
+}
+
+/// Decode either a single-frame `ARO1` datagram or a redundant `ARO2` datagram,
+/// returning all contained packets sorted oldest-sequence-first so receivers
+/// recover lost bursts before advancing past the gap.
+pub(crate) fn decode_opus_datagram_batch(bytes: &[u8]) -> Result<Vec<AudioPacket>> {
+    ensure!(bytes.len() >= 8, "audio datagram truncated");
+    if bytes[..4] == OPUS_MAGIC {
+        let size =
+            u32::from_le_bytes(bytes[4..8].try_into().expect("4-byte header length")) as usize;
+        ensure!(
+            (1..=MAX_HEADER_BYTES).contains(&size),
+            "invalid audio header size"
+        );
+        let payload_start = 8 + size;
+        ensure!(
+            bytes.len() == payload_start + OPUS_BYTES,
+            "audio datagram extent differs from negotiated Opus10 packet"
+        );
+        let header: PcmHeader = serde_json::from_slice(&bytes[8..payload_start])?;
+        header.validate()?;
+        ensure!(
+            header.frames == OPUS_FRAMES,
+            "invalid negotiated Opus duration"
+        );
+        return Ok(vec![AudioPacket::Opus {
+            header,
+            payload: bytes[payload_start..].to_vec(),
+        }]);
+    }
+    ensure!(
+        bytes[..4] == OPUS_RED_MAGIC && bytes.len() >= 9,
         "unrecognized audio datagram format"
     );
-    let size = u32::from_le_bytes(bytes[4..8].try_into().expect("4-byte header length")) as usize;
+    let red_count = bytes[4] as usize;
+    ensure!(
+        (1..=MAX_REDUNDANT_COPIES).contains(&red_count),
+        "invalid redundant Opus count"
+    );
+    let size = u32::from_le_bytes(bytes[5..9].try_into().expect("4-byte header length")) as usize;
     ensure!(
         (1..=MAX_HEADER_BYTES).contains(&size),
         "invalid audio header size"
     );
-    let payload_start = 8 + size;
+    let payload_start = 9 + size;
+    let red_start = payload_start + OPUS_BYTES;
+    let expected_len = red_start + red_count * (2 + OPUS_BYTES);
     ensure!(
-        bytes.len() == payload_start + OPUS_BYTES,
-        "audio datagram extent differs from negotiated Opus10 packet"
+        bytes.len() == expected_len,
+        "redundant audio datagram extent mismatch"
     );
-    let header: PcmHeader = serde_json::from_slice(&bytes[8..payload_start])?;
-    header.validate()?;
+    let primary_header: PcmHeader = serde_json::from_slice(&bytes[9..payload_start])?;
+    primary_header.validate()?;
     ensure!(
-        header.frames == OPUS_FRAMES,
+        primary_header.frames == OPUS_FRAMES,
         "invalid negotiated Opus duration"
     );
-    Ok(AudioPacket::Opus {
-        header,
-        payload: bytes[payload_start..].to_vec(),
-    })
+    let mut packets = Vec::with_capacity(1 + red_count);
+    for i in 0..red_count {
+        let off = red_start + i * (2 + OPUS_BYTES);
+        let seq_delta = bytes[off];
+        let flags = bytes[off + 1];
+        ensure!(
+            seq_delta >= 1 && u64::from(seq_delta) < primary_header.sequence,
+            "invalid redundant Opus sequence delta"
+        );
+        let delta_u64 = u64::from(seq_delta);
+        let copy_header = PcmHeader {
+            attachment: primary_header.attachment,
+            generation: primary_header.generation,
+            sequence: primary_header.sequence - delta_u64,
+            frames: OPUS_FRAMES,
+            device_position: primary_header
+                .device_position
+                .saturating_sub(delta_u64 * u64::from(OPUS_FRAMES)),
+            qpc_100ns: primary_header
+                .qpc_100ns
+                .saturating_sub(delta_u64 * 100_000),
+            timestamp_valid: primary_header.timestamp_valid,
+            discontinuity: (flags & 1) != 0,
+            silent: (flags & 2) != 0,
+        };
+        copy_header.validate()?;
+        packets.push(AudioPacket::Opus {
+            header: copy_header,
+            payload: bytes[off + 2..off + 2 + OPUS_BYTES].to_vec(),
+        });
+    }
+    packets.push(AudioPacket::Opus {
+        header: primary_header,
+        payload: bytes[payload_start..red_start].to_vec(),
+    });
+    packets.sort_by_key(|p| p.header().sequence);
+    Ok(packets)
 }
 
 pub(crate) async fn read_opus_payload(
@@ -326,5 +467,63 @@ mod tests {
         assert!(decode_opus_datagram(&extra).is_err());
         assert!(encode_opus_datagram(&bad).is_err());
         let _ = header;
+    }
+
+    #[test]
+    fn redundant_opus_datagram_roundtrips_sorted_and_rejects_corruption() {
+        let primary = AudioPacket::Opus {
+            header: PcmHeader {
+                attachment: 7,
+                generation: 2,
+                sequence: 10,
+                frames: OPUS_FRAMES,
+                device_position: 10 * u64::from(OPUS_FRAMES),
+                qpc_100ns: 1_000_000,
+                timestamp_valid: true,
+                discontinuity: false,
+                silent: false,
+            },
+            payload: vec![0xAA; OPUS_BYTES],
+        };
+        let copy_n3 = vec![0x33; OPUS_BYTES];
+        let copy_n1 = vec![0x11; OPUS_BYTES];
+        let datagram = encode_opus_datagram_redundant(
+            &primary,
+            &[
+                RedundantOpusCopy {
+                    seq_delta: 3,
+                    discontinuity: true,
+                    silent: false,
+                    payload: &copy_n3,
+                },
+                RedundantOpusCopy {
+                    seq_delta: 1,
+                    discontinuity: false,
+                    silent: true,
+                    payload: &copy_n1,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(&datagram[..4], b"ARO2");
+        assert!(
+            datagram.len() < 1000,
+            "3-frame ARO2 datagram must fit comfortably below Tailscale 1180B MTU"
+        );
+
+        let batch = decode_opus_datagram_batch(&datagram).unwrap();
+        assert_eq!(batch.len(), 3);
+        let seqs: Vec<u64> = batch.iter().map(|p| p.header().sequence).collect();
+        assert_eq!(seqs, vec![7, 9, 10]);
+        assert!(batch[0].header().discontinuity);
+        assert_eq!(batch[0].header().device_position, 7 * u64::from(OPUS_FRAMES));
+        assert!(batch[1].header().silent);
+        assert_eq!(batch[2], primary);
+
+        // Truncated or extra trailing bytes must be rejected.
+        assert!(decode_opus_datagram_batch(&datagram[..datagram.len() - 1]).is_err());
+        let mut extra = datagram.clone();
+        extra.push(0);
+        assert!(decode_opus_datagram_batch(&extra).is_err());
     }
 }

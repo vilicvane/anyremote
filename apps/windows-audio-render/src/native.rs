@@ -84,6 +84,8 @@ pub struct Playback {
     underruns: AtomicU64,
     target_ms: AtomicU32,
     buffered_ms: AtomicU32,
+    arrival_gap_ms: AtomicU32,
+    last_push: Mutex<Option<Instant>>,
 }
 
 impl Playback {
@@ -99,11 +101,24 @@ impl Playback {
             underruns: AtomicU64::new(0),
             target_ms: AtomicU32::new(MIN_TARGET_MS),
             buffered_ms: AtomicU32::new(0),
+            arrival_gap_ms: AtomicU32::new(0),
+            last_push: Mutex::new(None),
         })
     }
     /// Queue whole stereo frames. After stop, packets are rejected; allocate a
     /// new sink for any subsequent attachment or generation.
     pub fn push(&self, pcm: &[u8]) -> Result<()> {
+        let now = Instant::now();
+        {
+            let mut last = self.last_push.lock().unwrap();
+            if let Some(prev) = *last {
+                let gap = now.saturating_duration_since(prev).as_millis() as u32;
+                if (35..=280).contains(&gap) {
+                    self.arrival_gap_ms.fetch_max(gap, Ordering::Relaxed);
+                }
+            }
+            *last = Some(now);
+        }
         let mut queue = self.queue.lock().unwrap();
         ensure!(
             !self.stopped.load(Ordering::Acquire),
@@ -265,6 +280,11 @@ impl Playback {
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Ok(());
+            }
+            let observed_gap = self.arrival_gap_ms.swap(0, Ordering::Relaxed);
+            if observed_gap > 0 {
+                pacer.observe_gap_ms(observed_gap);
+                self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
             }
             // SAFETY: read current padding from our initialized shared-mode stream.
             let padding = unsafe { stream.0.GetCurrentPadding()? };

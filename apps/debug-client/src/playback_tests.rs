@@ -430,17 +430,22 @@ fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_los
     assert!(reorder.push(pkt(5)).is_empty());
     assert_eq!(reorder.skipped_packets(), 1);
 
-    // Unreliable Opus datagrams advance within 2 packets (20 ms) instead of
-    // stalling 80 ms waiting for a retransmission that will never come.
+    // Unreliable Opus datagrams hold a 4-packet (40 ms) reorder window matching
+    // `ARO2` `N-3` redundant burst recovery so 1-to-3 packet Wi-Fi bursts
+    // recover bit-exactly before advancing past a genuine >= 4-packet loss.
     let mut opus_reorder = AudioReorder::for_profile(AudioProfile::Opus10);
     assert_eq!(seqs(opus_reorder.push(pkt(10))), vec![10]);
-    // Single-packet reorder still recovers cleanly.
-    assert!(opus_reorder.push(pkt(12)).is_empty());
-    assert_eq!(seqs(opus_reorder.push(pkt(11))), vec![11, 12]);
-    assert_eq!(opus_reorder.skipped_packets(), 0);
-    // Lost packet 13: once packet 15 arrives (20 ms later), emit 14 & 15 immediately.
+    // 3-packet burst gap (11, 12, 13) recovers cleanly when redundant copies arrive.
     assert!(opus_reorder.push(pkt(14)).is_empty());
-    assert_eq!(seqs(opus_reorder.push(pkt(15))), vec![14, 15]);
+    assert_eq!(seqs(opus_reorder.push(pkt(11))), vec![11]);
+    assert!(opus_reorder.push(pkt(13)).is_empty());
+    assert_eq!(seqs(opus_reorder.push(pkt(12))), vec![12, 13, 14]);
+    assert_eq!(opus_reorder.skipped_packets(), 0);
+    // Genuine lost packet 15: once packet 19 arrives (40 ms later), emit 16..=19.
+    assert!(opus_reorder.push(pkt(16)).is_empty());
+    assert!(opus_reorder.push(pkt(17)).is_empty());
+    assert!(opus_reorder.push(pkt(18)).is_empty());
+    assert_eq!(seqs(opus_reorder.push(pkt(19))), vec![16, 17, 18, 19]);
     assert_eq!(opus_reorder.skipped_packets(), 1);
 }
 

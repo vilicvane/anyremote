@@ -8,24 +8,9 @@ use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
 
-/// Pipeline up to `MAX_ACTIVE_VIDEO_IN_FLIGHT` encoded frames in flight for an
-/// active/focused attachment so 60 fps scrolling stays smooth across 30–65 ms
-/// Wi-Fi/Tailscale RTTs without building a deep buffer. Parked background
-/// attachments stay at one frame in flight.
-pub(crate) const ACTIVE_MAX_IN_FLIGHT: u8 = anyremote_session::media::MAX_ACTIVE_VIDEO_IN_FLIGHT;
-pub(crate) const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
-
-/// Bound in-flight video frames dynamically by quality tier and congestion state
-/// so congested paths skip intermediate WGC captures instead of queuing laggy
-/// frames on the wire, while keeping focused paths above stop-and-wait lockstep.
-pub(crate) fn in_flight_limit(tier: VideoTier, rate_scale_pct: u8) -> u8 {
-    match tier {
-        VideoTier::Background | VideoTier::Occluded => BACKGROUND_MAX_IN_FLIGHT,
-        VideoTier::Active if rate_scale_pct < 50 => 2,
-        VideoTier::Active if rate_scale_pct < 80 => 3,
-        VideoTier::Active => ACTIVE_MAX_IN_FLIGHT,
-    }
-}
+pub(crate) use anyremote_windows_host::media_policy::{
+    ACTIVE_MAX_IN_FLIGHT, BACKGROUND_MAX_IN_FLIGHT, in_flight_limit,
+};
 
 struct Delivery {
     dirty: bool,

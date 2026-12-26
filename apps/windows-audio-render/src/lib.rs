@@ -12,8 +12,14 @@ pub use packets::split_capture;
 mod codec;
 #[cfg(windows)]
 pub use codec::{AppDecoder, AppEncoder};
+#[cfg(windows)]
+mod reorder;
+#[cfg(windows)]
+pub use reorder::AudioReorder;
 
 #[cfg(any(windows, test))]
 mod adaptive;
+#[cfg(any(windows, test))]
+pub use adaptive::{SinkTick, SoftwareSink};
 #[cfg(any(windows, test))]
 mod queue;

@@ -431,11 +431,11 @@ fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
 }
 
 #[test]
-fn vbv_buffer_bytes_bounds_burst_to_40ms_with_floor() {
-    assert_eq!(vbv_buffer_bytes(28_000_000, Some(42_000_000)), 210_000);
-    assert_eq!(vbv_buffer_bytes(12_000_000, Some(18_000_000)), 96 * 1024);
-    assert_eq!(vbv_buffer_bytes(300_000, Some(600_000)), 96 * 1024);
-    assert_eq!(vbv_buffer_bytes(24_000_000, None), 120_000);
+fn vbv_buffer_bytes_bounds_burst_with_crisp_text_floor() {
+    assert_eq!(vbv_buffer_bytes(28_000_000, Some(42_000_000)), 700_000);
+    assert_eq!(vbv_buffer_bytes(12_000_000, Some(18_000_000)), 300_000);
+    assert_eq!(vbv_buffer_bytes(300_000, Some(600_000)), 256 * 1024);
+    assert_eq!(vbv_buffer_bytes(24_000_000, None), 400_000);
 }
 
 #[test]
@@ -542,6 +542,111 @@ fn hardware_hevc_encode_and_d3d11_decode_roundtrip_low_latency() {
             packet.is_keyframe(),
             packet.data().len(),
             dec.backend_name(),
+        );
+    }
+
+    // Mid-stream forced IDR on the same generation (same live decoder).
+    enc.request_keyframe();
+    {
+        let mut pixels = Vec::with_capacity(1920 * 1080 * 4);
+        for _ in 0..(1920 * 1080) {
+            pixels.extend_from_slice(&[30, 200, 90, 255]);
+        }
+        let image = hw
+            .upload(PixelFormat::Bgra8, [1920, 1080], &pixels, 1920 * 4)
+            .unwrap();
+        let wait = crate::Wait {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: &cancellation,
+        };
+        let idr = enc
+            .encode(
+                &image,
+                crate::FrameTiming {
+                    timestamp_100ns: 5 * 166_667,
+                    duration_100ns: 166_667,
+                },
+                wait,
+            )
+            .unwrap();
+        assert!(idr.is_keyframe());
+        let decoded = dec.decode_native(&idr, wait).unwrap();
+        assert_eq!(decoded.sequence(), 6);
+        let delta = enc
+            .encode(
+                &image,
+                crate::FrameTiming {
+                    timestamp_100ns: 6 * 166_667,
+                    duration_100ns: 166_667,
+                },
+                wait,
+            )
+            .unwrap();
+        assert!(!delta.is_keyframe());
+        let decoded = dec.decode_native(&delta, wait).unwrap();
+        assert_eq!(decoded.sequence(), 7);
+    }
+
+    // Reconfigure HEVC across non-64/non-32-aligned popup/resize dimensions
+    // on the same Decoder instance (matching real attachment popup transitions).
+    for (gen_idx, dim) in [(2u64, [2880u32, 1824u32]), (3, [2890, 1830]), (4, [301, 199])] {
+        enc.reconfigure(
+            crate::StreamDescription {
+                stream_id: 77,
+                generation: gen_idx,
+                size: dim,
+            },
+            crate::EncoderOptions {
+                backend: crate::EncoderBackend::Hardware,
+                codec: crate::VideoCodec::Hevc,
+                bitrate: 12_000_000,
+                peak_bitrate: Some(18_000_000),
+                frame_rate: [60, 1],
+                gop_frames: 65_535,
+                alpha: crate::AlphaMode::Opaque,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pixels = vec![120u8; dim[0] as usize * dim[1] as usize * 4];
+        let image = hw
+            .upload(PixelFormat::Bgra8, dim, &pixels, dim[0] * 4)
+            .unwrap();
+        let wait = crate::Wait {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: &cancellation,
+        };
+        let p0 = enc
+            .encode(
+                &image,
+                crate::FrameTiming {
+                    timestamp_100ns: 0,
+                    duration_100ns: 166_667,
+                },
+                wait,
+            )
+            .unwrap();
+        assert!(p0.is_keyframe());
+        let d0 = dec.decode_native(&p0, wait).unwrap();
+        assert_eq!(d0.description().size, dim);
+        let p1 = enc
+            .encode(
+                &image,
+                crate::FrameTiming {
+                    timestamp_100ns: 166_667,
+                    duration_100ns: 166_667,
+                },
+                wait,
+            )
+            .unwrap();
+        assert!(!p1.is_keyframe());
+        let d1 = dec.decode_native(&p1, wait).unwrap();
+        assert_eq!(d1.sequence(), 2);
+        eprintln!(
+            "HEVC reconfigure gen={gen_idx} size={dim:?} coded={:?} idr_bytes={} delta_bytes={}",
+            p0.description().coded_size().unwrap(),
+            p0.data().len(),
+            p1.data().len()
         );
     }
 

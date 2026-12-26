@@ -71,10 +71,28 @@ pub(crate) struct Config {
     pub max_packet_bytes: usize,
 }
 fn vbv_buffer_bytes(bitrate: u32, peak_bitrate: Option<u32>) -> u32 {
+    // ~133 ms of peak/mean budget (floor 256 KiB): large enough for a crisp
+    // high-DPI (2880x1824) dense-text IDR without letting NVENC dump multi-
+    // megabyte spikes onto Wi-Fi/Tailscale.
     peak_bitrate
         .unwrap_or(bitrate)
-        .saturating_div(200)
-        .max(96 * 1024)
+        .saturating_div(60)
+        .max(256 * 1024)
+}
+
+fn max_qp_for_bitrate(coded_size: [u32; 2], bitrate: u32) -> u32 {
+    let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
+    let bps = u64::from(bitrate);
+    // Bits per pixel per second: >= 2.0 bps/px (~10.5 Mbps at 2880x1824,
+    // ~4.1 Mbps at 1080p) stays capped at QP 34 for crisp thin text; relax to
+    // 38/42 only under heavy WAN congestion so encoder obeys tight caps.
+    if bps >= pixels.saturating_mul(2) {
+        34
+    } else if bps >= pixels {
+        38
+    } else {
+        42
+    }
 }
 
 fn nv12_len(size: [u32; 2]) -> Result<usize> {
@@ -470,26 +488,31 @@ impl Encoder {
                 VARIANT::from(u64::from(qp)),
             )?;
         } else {
-            let vbr_configured = config.peak_bitrate.is_some_and(|peak| {
-                set(
-                    transform,
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
-                )
-                .is_ok()
-                    && set(
+            // Hardware NVIDIA MFTs (both H.264 and HEVC) honor live
+            // `ICodecAPI::SetValue(MeanBitRate)` reliably in CBR mode (and HEVC
+            // MFT avoids PeakConstrainedVBR's broken 29 dB intra clamp), while
+            // software MFTs still benefit from PeakConstrainedVBR.
+            let vbr_configured = core.activation.is_none()
+                && config.peak_bitrate.is_some_and(|peak| {
+                    set(
                         transform,
-                        &CODECAPI_AVEncCommonMeanBitRate,
-                        VARIANT::from(config.bitrate),
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
                     )
                     .is_ok()
-                    && set(
-                        transform,
-                        &CODECAPI_AVEncCommonMaxBitRate,
-                        VARIANT::from(peak),
-                    )
-                    .is_ok()
-            });
+                        && set(
+                            transform,
+                            &CODECAPI_AVEncCommonMeanBitRate,
+                            VARIANT::from(config.bitrate),
+                        )
+                        .is_ok()
+                        && set(
+                            transform,
+                            &CODECAPI_AVEncCommonMaxBitRate,
+                            VARIANT::from(peak),
+                        )
+                        .is_ok()
+                });
             if !vbr_configured {
                 set(
                     transform,
@@ -502,23 +525,26 @@ impl Encoder {
                     VARIANT::from(config.bitrate),
                 )?;
             }
-            // Keep VBV bursts tight (~40 ms of peak/mean budget in bytes, floor
-            // 96 KiB) so full-screen high-DPI scrolls do not dump multi-hundred-
-            // kilobyte UDP bursts onto Wi-Fi/Tailscale, while relaxing MaxQP to
-            // 44 so rate control stays inside budget on intense motion and still
-            // converges to crisp static text immediately afterward.
+            // Keep VBV bounded (~133 ms, floor 256 KiB) while scaling MaxQP
+            // with bits-per-pixel budget: 34 at healthy desktop bitrates for
+            // razor-sharp thin text, relaxing to 38-42 only under heavy WAN
+            // congestion so the encoder can honor low bitrate caps cleanly.
             let buffer_bytes = vbv_buffer_bytes(config.bitrate, config.peak_bitrate);
             let _ = set(
                 transform,
                 &CODECAPI_AVEncCommonBufferSize,
                 VARIANT::from(buffer_bytes),
             );
-            let _ = set(transform, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(44u32));
+            let _ = set(
+                transform,
+                &CODECAPI_AVEncVideoMaxQP,
+                VARIANT::from(max_qp_for_bitrate(config.coded_size, config.bitrate)),
+            );
         }
         let _ = set(
             transform,
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            VARIANT::from(33u32),
+            VARIANT::from(66u32),
         );
         set(
             transform,
@@ -656,6 +682,11 @@ impl Encoder {
             &self.core.transform,
             &CODECAPI_AVEncCommonBufferSize,
             VARIANT::from(vbv_buffer_bytes(bitrate, peak_bitrate)),
+        );
+        let _ = set(
+            &self.core.transform,
+            &CODECAPI_AVEncVideoMaxQP,
+            VARIANT::from(max_qp_for_bitrate(self.config.coded_size, bitrate)),
         );
         self.config.bitrate = bitrate;
         self.config.peak_bitrate = peak_bitrate;
@@ -863,6 +894,7 @@ pub(crate) struct Decoder {
     core: Core,
     codec: crate::VideoCodec,
     size: [u32; 2],
+    output_size: [u32; 2],
     max_sample_bytes: usize,
     max_packet_bytes: usize,
     pub backend: String,
@@ -985,7 +1017,7 @@ impl Decoder {
                 0,
             )?;
         }
-        select_nv12(&core.transform, core.output, size)?;
+        let output_size = select_nv12(&core.transform, core.output, codec, size)?;
         core.start(asynchronous)?;
         let codec_label = match codec {
             crate::VideoCodec::H264 => "H.264",
@@ -995,6 +1027,7 @@ impl Decoder {
             core,
             codec,
             size,
+            output_size,
             max_sample_bytes,
             max_packet_bytes,
             backend: if selection == DecodeSelection::D3d11 {
@@ -1190,10 +1223,12 @@ impl Decoder {
                             Failure::Protocol("decoder changed output format")
                         );
                         let size = media_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                        let actual = [(size >> 32) as u32, size as u32];
                         ensure!(
-                            [(size >> 32) as u32, size as u32] == self.size,
+                            output_dimensions_compatible(self.codec, self.size, actual),
                             Failure::Protocol("decoder changed coded dimensions")
                         );
+                        self.output_size = actual;
                         if self.core.device.is_some() {
                             let buffer = output.GetBufferByIndex(0)?;
                             let _: IMFDXGIBuffer = buffer
@@ -1214,7 +1249,8 @@ impl Decoder {
                         .downcast_ref::<windows::core::Error>()
                         .is_some_and(|error| error.code() == MF_E_TRANSFORM_STREAM_CHANGE) =>
                 {
-                    select_nv12(&self.core.transform, self.core.output, self.size)?
+                    self.output_size =
+                        select_nv12(&self.core.transform, self.core.output, self.codec, self.size)?
                 }
                 Err(error) => {
                     let metadata = metadata.get_or_insert_with(|| {
@@ -1246,7 +1282,9 @@ impl Decoder {
         // SAFETY: Both sample and type remain live throughout the copied readback.
         let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
         let length = nv12_len(self.size)?;
-        if let Ok(two) = buffer.cast::<IMF2DBuffer>() {
+        if self.output_size == self.size
+            && let Ok(two) = buffer.cast::<IMF2DBuffer>()
+        {
             // SAFETY: The contiguous destination is exactly the queried packed NV12 size.
             unsafe {
                 ensure!(
@@ -1266,20 +1304,27 @@ impl Decoder {
                 .GetOutputCurrentType(self.core.output)?
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
         }
-        .unwrap_or(self.size[0]);
+        .unwrap_or(self.output_size[0]);
         let [width, height] = self.size.map(|value| value as usize);
+        let [output_width, output_height] = self.output_size.map(|value| value as usize);
         let stride = stride as usize;
-        let rows = height
-            .checked_add(height / 2)
+        let output_rows = output_height
+            .checked_add(output_height / 2)
             .context("NV12 row count overflow")?;
-        let required = stride.checked_mul(rows).context("NV12 stride overflow")?;
+        let required = stride
+            .checked_mul(output_rows)
+            .context("NV12 stride overflow")?;
         ensure!(
-            stride >= width && required <= data.len(),
+            stride >= output_width && required <= data.len(),
             Failure::Protocol("invalid NV12 buffer stride")
         );
         let mut packed = Vec::with_capacity(length);
-        for row in 0..rows {
+        for row in 0..height {
             packed.extend_from_slice(&data[row * stride..row * stride + width]);
+        }
+        for row in 0..(height / 2) {
+            let src_row = output_height + row;
+            packed.extend_from_slice(&data[src_row * stride..src_row * stride + width]);
         }
         Ok(packed)
     }
@@ -1336,9 +1381,36 @@ fn check_time(previous: Option<i64>, time: i64, duration: i64) -> Result<()> {
     );
     Ok(())
 }
-fn select_nv12(transform: &IMFTransform, id: u32, size: [u32; 2]) -> Result<()> {
+fn output_dimensions_compatible(
+    codec: crate::VideoCodec,
+    expected: [u32; 2],
+    actual: [u32; 2],
+) -> bool {
+    match codec {
+        crate::VideoCodec::H264 => actual == expected,
+        // Hardware HEVC encoders commonly pad SPS `pic_width/height_in_luma_samples`
+        // up to a 32- or 64-pixel CTU boundary while retaining the requested
+        // conformance window; the decoder emits the CTU-aligned NV12 surface and
+        // `Image::copy_from` exposes the exact top-left `expected` region.
+        crate::VideoCodec::Hevc => {
+            actual[0] >= expected[0]
+                && actual[1] >= expected[1]
+                && actual[0] - expected[0] < 64
+                && actual[1] - expected[1] < 64
+                && actual[0].is_multiple_of(2)
+                && actual[1].is_multiple_of(2)
+        }
+    }
+}
+
+fn select_nv12(
+    transform: &IMFTransform,
+    id: u32,
+    codec: crate::VideoCodec,
+    size: [u32; 2],
+) -> Result<[u32; 2]> {
     // A malformed transform cannot hold initialization forever by enumerating
-    // unlimited types; Windows' H.264 decoder exposes only a few pixel formats.
+    // unlimited types; Windows' H.264/HEVC decoders expose only a few pixel formats.
     for index in 0..64 {
         // SAFETY: Read-only enumeration of a live transform's output type.
         let media_type = unsafe { transform.GetOutputAvailableType(id, index)? };
@@ -1346,12 +1418,13 @@ fn select_nv12(transform: &IMFTransform, id: u32, size: [u32; 2]) -> Result<()> 
         unsafe {
             if media_type.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
                 let dimensions = media_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                let actual = [(dimensions >> 32) as u32, dimensions as u32];
                 ensure!(
-                    [(dimensions >> 32) as u32, dimensions as u32] == size,
+                    output_dimensions_compatible(codec, size, actual),
                     Failure::Protocol("decoder negotiated unexpected dimensions")
                 );
                 transform.SetOutputType(id, &media_type, 0)?;
-                return Ok(());
+                return Ok(actual);
             }
         }
     }

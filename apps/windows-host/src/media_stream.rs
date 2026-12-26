@@ -277,6 +277,10 @@ pub(crate) struct MediaStream {
     allow_translation: bool,
     preserve_alpha: bool,
     video_tier: VideoTier,
+    /// True once any picture has been encoded while in a reduced-bitrate tier
+    /// (`Background` or `Occluded`) so promoting back to `Active` emits one
+    /// crisp Active-bitrate IDR instead of retaining low-bitrate static text.
+    degraded_reference: bool,
     video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     device: Arc<Device>,
@@ -326,6 +330,7 @@ impl MediaStream {
             allow_translation: options.allow_translation,
             preserve_alpha: options.preserve_alpha,
             video_tier: options.video_tier,
+            degraded_reference: false,
             video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
             compositor: Compositor::new(device.clone())?,
@@ -358,7 +363,13 @@ impl MediaStream {
         for surface in self.surfaces.values_mut() {
             surface.set_max_fps(max_fps);
         }
-        if was_occluded && tier != VideoTier::Occluded {
+        if tier == VideoTier::Active && self.degraded_reference {
+            // Wipe out any blurred Background/Occluded reference picture (for
+            // example a newly attached window whose initial IDR encoded while
+            // Background) with a single crisp Active-tier IDR.
+            self.degraded_reference = false;
+            self.delivery.request_keyframe();
+        } else if was_occluded && tier != VideoTier::Occluded {
             self.delivery.dirty(true);
         }
     }
@@ -633,6 +644,11 @@ impl MediaStream {
         })?;
         if result.is_some() {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
+            if self.video_tier != VideoTier::Active {
+                self.degraded_reference = true;
+            } else if result.as_ref().is_some_and(|(_, f)| f.header.keyframe) {
+                self.degraded_reference = false;
+            }
         }
         Ok(result)
     }

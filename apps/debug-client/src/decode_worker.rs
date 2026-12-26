@@ -569,6 +569,22 @@ impl std::fmt::Display for HevcDecodeError {
 
 impl std::error::Error for HevcDecodeError {}
 
+/// Only downgrade HEVC -> H.264 on a genuine native MFT/DXVA codec failure
+/// while decoding a valid HEVC keyframe — never on transient stream-sync
+/// states (`MissingKeyframe`, `StaleFrame`, `Cancelled`, `Deadline`) caused by
+/// window resizes or popup topology transitions.
+fn is_hevc_platform_keyframe_failure(
+    codec: VideoCodec,
+    keyframe: bool,
+    error: &anyhow::Error,
+) -> bool {
+    codec == VideoCodec::Hevc
+        && keyframe
+        && error
+            .downcast_ref::<VideoError>()
+            .is_some_and(|err| matches!(err.kind(), ErrorKind::Platform | ErrorKind::ResetRequired))
+}
+
 fn decode_discard(
     decoder: &mut PlaybackDecoder,
     queued: QueuedFrame,
@@ -594,6 +610,7 @@ fn decode_discard(
         frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
     )?;
     let start = Instant::now();
+    let is_keyframe = packet.is_keyframe();
     decoder
         .decode_discard(
             &packet,
@@ -604,7 +621,7 @@ fn decode_discard(
             queued.reset_decoder,
         )
         .map_err(|err| {
-            if codec == VideoCodec::Hevc {
+            if is_hevc_platform_keyframe_failure(codec, is_keyframe, &err) {
                 err.context(HevcDecodeError)
             } else {
                 err
@@ -640,6 +657,7 @@ fn decode(
         frame.alpha.map_or(AlphaPlane::Opaque, AlphaPlane::Full),
     )?;
     let start = Instant::now();
+    let is_keyframe = packet.is_keyframe();
     let decoded = decoder
         .decode(
             &packet,
@@ -651,7 +669,7 @@ fn decode(
             preserve_nv12,
         )
         .map_err(|err| {
-            if codec == VideoCodec::Hevc {
+            if is_hevc_platform_keyframe_failure(codec, is_keyframe, &err) {
                 err.context(HevcDecodeError)
             } else {
                 err
@@ -1285,5 +1303,66 @@ mod tests {
         assert_eq!(second.header.mapping_id, 2);
         assert_eq!(second.image.format(), PixelFormat::Nv12);
         Ok(())
+    }
+
+    #[test]
+    fn hevc_downgrade_triggers_only_on_platform_or_reset_keyframe_failures() {
+        let missing_idr = anyhow::Error::new(
+            anyremote_windows_video::Decoder::new(
+                Device::new(anyremote_windows_graphics::DevicePolicy::Warp).unwrap(),
+                DecoderOptions {
+                    backend: DecoderBackend::Software,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .decode(
+                &EncodedFrame::from_parts(
+                    StreamDescription {
+                        stream_id: 1,
+                        generation: 1,
+                        size: [64, 64],
+                    },
+                    1,
+                    FrameTiming {
+                        timestamp_100ns: 0,
+                        duration_100ns: 166_667,
+                    },
+                    [60, 1],
+                    vec![0, 0, 1, 0x41, 1],
+                    AlphaPlane::Opaque,
+                )
+                .unwrap(),
+                Wait {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    cancellation: &Cancellation::new().unwrap(),
+                },
+            )
+            .err()
+            .expect("missing keyframe error"),
+        );
+        // Transient stream sync errors must NEVER downgrade HEVC to H.264.
+        assert!(!is_hevc_platform_keyframe_failure(
+            VideoCodec::Hevc,
+            true,
+            &missing_idr
+        ));
+        assert!(!is_hevc_platform_keyframe_failure(
+            VideoCodec::Hevc,
+            false,
+            &missing_idr
+        ));
+        // Non-VideoError or H.264 errors must never trigger HEVC downgrade.
+        let generic = anyhow::anyhow!("generic error");
+        assert!(!is_hevc_platform_keyframe_failure(
+            VideoCodec::Hevc,
+            true,
+            &generic
+        ));
+        assert!(!is_hevc_platform_keyframe_failure(
+            VideoCodec::H264,
+            true,
+            &generic
+        ));
     }
 }

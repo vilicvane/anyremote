@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -191,17 +192,93 @@ impl MediaSender {
     }
 }
 
+struct SentOpus {
+    header: audio::PcmHeader,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct AudioRedundancyHistory {
+    streams: HashMap<(u64, u64), VecDeque<SentOpus>>,
+}
+
+impl AudioRedundancyHistory {
+    fn encode_with_redundancy(&mut self, frame: &AudioPacket, max_size: usize) -> Result<Vec<u8>> {
+        let AudioPacket::Opus { header, payload } = frame else {
+            anyhow::bail!("audio datagram requires an Opus10 packet");
+        };
+        let key = (header.attachment, header.generation);
+        // Bound tracked stream keys in case generations rotate rapidly.
+        if self.streams.len() > 16 && !self.streams.contains_key(&key) {
+            self.streams.clear();
+        }
+        let history = self.streams.entry(key).or_default();
+        if header.discontinuity {
+            history.clear();
+        }
+        // Pick up to 2 prior copies (`N-3` and `N-1`) from the same contiguous
+        // device-position timeline so 1-to-3 packet Wi-Fi bursts recover
+        // bit-exactly in a single QUIC datagram with zero retransmission RTT.
+        let mut copies = Vec::with_capacity(2);
+        for delta in [3u8, 1u8] {
+            let target_seq = header.sequence.saturating_sub(u64::from(delta));
+            if target_seq == 0 {
+                continue;
+            }
+            if let Some(prev) = history.iter().find(|p| p.header.sequence == target_seq) {
+                let expected_pos = prev
+                    .header
+                    .device_position
+                    .saturating_add(u64::from(delta) * u64::from(audio::OPUS_FRAMES));
+                if expected_pos == header.device_position {
+                    copies.push(audio::RedundantOpusCopy {
+                        seq_delta: delta,
+                        discontinuity: prev.header.discontinuity,
+                        silent: prev.header.silent,
+                        payload: &prev.payload,
+                    });
+                }
+            }
+        }
+        // Gracefully shed redundancy if current path MTU shrinks below ~900 B.
+        let encoded = loop {
+            let candidate = audio::encode_opus_datagram_redundant(frame, &copies)?;
+            if candidate.len() <= max_size || copies.is_empty() {
+                break candidate;
+            }
+            copies.remove(0);
+        };
+        if history.len() >= 4 {
+            history.pop_front();
+        }
+        history.push_back(SentOpus {
+            header: header.clone(),
+            payload: payload.clone(),
+        });
+        Ok(encoded)
+    }
+}
+
 #[derive(Clone)]
 pub struct AudioSender {
     pub(super) connection: Connection,
     pub(super) credit: Arc<Semaphore>,
+    redundancy: Arc<Mutex<AudioRedundancyHistory>>,
 }
 
 impl AudioSender {
-    /// Send a negotiated 10 ms Opus packet as an unreliable QUIC datagram when
-    /// negotiated by the peer and within the current path MTU. Returns
-    /// `Ok(false)` when callers should fall back to a disposable uni-stream
-    /// (for example PCM packets, older peers, or temporary MTU shrinkage).
+    pub(super) fn new(connection: Connection, credit: Arc<Semaphore>) -> Self {
+        Self {
+            connection,
+            credit,
+            redundancy: Arc::new(Mutex::new(AudioRedundancyHistory::default())),
+        }
+    }
+
+    /// Send a negotiated 10 ms Opus packet as an unreliable QUIC datagram
+    /// (with compact RFC 2198-style `N-1`/`N-3` redundancy when MTU allows)
+    /// when negotiated by the peer. Returns `Ok(false)` when callers should
+    /// fall back to a disposable uni-stream.
     pub fn try_send_datagram(&self, frame: &AudioPacket) -> Result<bool> {
         let AudioPacket::Opus { .. } = frame else {
             return Ok(false);
@@ -209,7 +286,11 @@ impl AudioSender {
         let Some(max_size) = self.connection.max_datagram_size() else {
             return Ok(false);
         };
-        let encoded = audio::encode_opus_datagram(frame)?;
+        let encoded = self
+            .redundancy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encode_with_redundancy(frame, max_size)?;
         if encoded.len() > max_size {
             return Ok(false);
         }
@@ -524,12 +605,14 @@ impl Drop for VideoStreamReceiver {
 pub struct MediaReceiver {
     connection: Connection,
     reads: JoinSet<Result<MediaPacket>>,
+    pending_audio: VecDeque<AudioPacket>,
 }
 impl MediaReceiver {
     pub(super) fn new(connection: Connection) -> Self {
         Self {
             connection,
             reads: JoinSet::new(),
+            pending_audio: VecDeque::new(),
         }
     }
     pub async fn recv_packet(&mut self) -> Result<MediaPacket> {
@@ -549,12 +632,19 @@ impl MediaReceiver {
     }
     async fn next_packet(&mut self, timeout: Duration) -> Result<MediaPacket> {
         ensure!(!timeout.is_zero(), "frame timeout must be positive");
+        if let Some(packet) = self.pending_audio.pop_front() {
+            return Ok(MediaPacket::Audio(packet));
+        }
         loop {
             tokio::select! {
                 biased;
                 datagram = self.connection.read_datagram() => {
                     let bytes = datagram?;
-                    return Ok(MediaPacket::Audio(audio::decode_opus_datagram(&bytes)?));
+                    let mut batch = audio::decode_opus_datagram_batch(&bytes)?.into_iter();
+                    if let Some(first) = batch.next() {
+                        self.pending_audio.extend(batch);
+                        return Ok(MediaPacket::Audio(first));
+                    }
                 }
                 result = self.reads.join_next(), if !self.reads.is_empty() => {
                     return result.context("media reader ended")?.context("media reader panicked")?;

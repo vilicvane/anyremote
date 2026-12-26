@@ -68,18 +68,29 @@ use cleanup::CleanupRecovery;
 
 fn probe_host_video_codecs(software: bool) -> Vec<anyremote_session::media::VideoCodec> {
     let mut codecs = Vec::new();
-    if !software
-        && let Ok(device) = anyremote_windows_graphics::Device::new(
+    let hevc_available = !software
+        && anyremote_windows_graphics::Device::new(
             anyremote_windows_graphics::DevicePolicy::Hardware,
         )
-        && anyremote_windows_video::probe_hardware_encoder(
-            device,
-            anyremote_windows_video::VideoCodec::Hevc,
-        )
-    {
+        .ok()
+        .is_some_and(|device| {
+            anyremote_windows_video::probe_hardware_encoder(
+                device,
+                anyremote_windows_video::VideoCodec::Hevc,
+            )
+        });
+    let prefer_hevc = std::env::var_os("ANYREMOTE_PREFER_HEVC").is_some();
+    // Benchmarks on RTX hardware Media Foundation MFTs show H.264 High Profile
+    // outperforms HEVC MFT on both high-DPI text sharpness (+5.8 to +14 dB)
+    // and motion-video rate-distortion. Advertise H.264 first by default while
+    // keeping hardware HEVC ready when explicitly preferred.
+    if hevc_available && prefer_hevc {
         codecs.push(anyremote_session::media::VideoCodec::Hevc);
     }
     codecs.push(anyremote_session::media::VideoCodec::H264);
+    if hevc_available && !prefer_hevc {
+        codecs.push(anyremote_session::media::VideoCodec::Hevc);
+    }
     crate::diagnostic!("host video codecs advertised: {codecs:?}");
     codecs
 }
