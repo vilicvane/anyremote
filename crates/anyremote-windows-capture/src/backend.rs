@@ -20,6 +20,11 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         SizeInt32,
     },
+    Wdk::Graphics::Direct3D::{
+        D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
+        D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+        D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERTYPE,
+    },
     Win32::{
         Foundation::{E_INVALIDARG, ERROR_INVALID_WINDOW_HANDLE},
         Graphics::{
@@ -41,6 +46,59 @@ use windows::{
 
 const BUFFER_COUNT: i32 = 2;
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+// `D3DKMT_ADAPTERTYPE::Paravirtualized` (bit 7 in WDK `d3dkmthk.h`).
+const D3DKMT_ADAPTERTYPE_PARAVIRTUALIZED: u32 = 1 << 7;
+
+fn query_adapter_type_flags(dxgi_device: &IDXGIDevice) -> Result<u32> {
+    // SAFETY: read-only DXGI adapter descriptor query on a live device.
+    let desc = unsafe { dxgi_device.GetAdapter()?.GetDesc()? };
+    let mut open = D3DKMT_OPENADAPTERFROMLUID {
+        AdapterLuid: desc.AdapterLuid,
+        hAdapter: 0,
+    };
+    // SAFETY: `open` is valid stack storage for `D3DKMTOpenAdapterFromLuid`.
+    let open_status = unsafe { D3DKMTOpenAdapterFromLuid(&mut open) };
+    ensure!(
+        open_status.is_ok(),
+        "D3DKMTOpenAdapterFromLuid failed: 0x{:08x}",
+        open_status.0 as u32
+    );
+
+    let mut adapter_type = D3DKMT_ADAPTERTYPE::default();
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: open.hAdapter,
+        Type: KMTQAITYPE_ADAPTERTYPE,
+        pPrivateDriverData: (&mut adapter_type as *mut D3DKMT_ADAPTERTYPE).cast(),
+        PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTERTYPE>() as u32,
+    };
+    // SAFETY: `open.hAdapter` is open and `adapter_type` matches `KMTQAITYPE_ADAPTERTYPE`.
+    let query_status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+    let close = D3DKMT_CLOSEADAPTER {
+        hAdapter: open.hAdapter,
+    };
+    // SAFETY: closes the adapter handle opened above.
+    unsafe {
+        let _ = D3DKMTCloseAdapter(&close);
+    }
+    ensure!(
+        query_status.is_ok(),
+        "D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERTYPE) failed: 0x{:08x}",
+        query_status.0 as u32
+    );
+    // SAFETY: `D3DKMT_ADAPTERTYPE_0::Value` is the raw 32-bit bitfield union member.
+    Ok(unsafe { adapter_type.Anonymous.Value })
+}
+
+fn is_paravirtualized_flags(flags: u32) -> bool {
+    flags & D3DKMT_ADAPTERTYPE_PARAVIRTUALIZED != 0
+}
+
+fn requires_gpupv_shared_acquire(dxgi_device: &IDXGIDevice) -> bool {
+    // Default conservatively to `true` only if the WDDM adapter-type query fails,
+    // so bare-metal GPUs skip the synchronous staging Map while Hyper-V GPU-PV
+    // keeps its shared-surface visibility fence.
+    query_adapter_type_flags(dxgi_device).map_or(true, is_paravirtualized_flags)
+}
 
 struct Apartment;
 
@@ -79,6 +137,7 @@ pub struct WindowCapture {
     gpu_device: Arc<Device>,
     winrt_device: IDirect3DDevice,
     pool_size: SizeInt32,
+    requires_shared_acquire: bool,
     acquire_staging: Option<ID3D11Texture2D>,
     _thread_bound: PhantomData<Rc<()>>,
     _apartment: Apartment,
@@ -190,6 +249,7 @@ impl WindowCapture {
             .cast()
             .context("query IDXGIDevice")
             .map_err(crate::Error::platform)?;
+        let requires_shared_acquire = requires_gpupv_shared_acquire(&dxgi_device);
         let winrt_device: IDirect3DDevice =
             // SAFETY: dxgi_device remains alive; the API returns an owned WinRT wrapper.
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
@@ -245,6 +305,7 @@ impl WindowCapture {
             gpu_device,
             winrt_device,
             pool_size: size,
+            requires_shared_acquire,
             acquire_staging: None,
             _thread_bound: PhantomData,
             _apartment: apartment,
@@ -508,12 +569,14 @@ impl WindowCapture {
         }
         {
             // GPU-PV shared WGC surfaces can expose old pixels to an immediate
-            // GPU-to-GPU copy. Complete a source read before taking ownership.
-            // This is a GPU dependency wait, not a frame pacing delay: only one
-            // texel is staged and no color plane passes through the CPU.
-            if source_desc.MiscFlags
-                & windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_SHARED.0 as u32
-                != 0
+            // GPU-to-GPU copy. Complete a source read before taking ownership
+            // only on paravirtualized adapters; bare-metal D3D11 honors WGC
+            // shared-surface synchronization on the GPU timeline without a
+            // synchronous CPU-blocking `Map`.
+            if self.requires_shared_acquire
+                && source_desc.MiscFlags
+                    & windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_SHARED.0 as u32
+                    != 0
             {
                 if self.acquire_staging.is_none() {
                     let desc = D3D11_TEXTURE2D_DESC {
@@ -608,5 +671,22 @@ impl Drop for CaptureFrame {
         if !self.1 {
             let _ = self.0.Close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_windows_graphics::DevicePolicy;
+
+    #[test]
+    fn adapter_type_query_reports_paravirtualized_bit_cleanly() {
+        assert!(is_paravirtualized_flags(D3DKMT_ADAPTERTYPE_PARAVIRTUALIZED));
+        assert!(!is_paravirtualized_flags(0x3)); // RenderSupported | DisplaySupported
+
+        let device = Device::new(DevicePolicy::HardwareOrWarp).unwrap();
+        let dxgi: IDXGIDevice = device.raw().cast().unwrap();
+        let flags = query_adapter_type_flags(&dxgi).unwrap();
+        assert_ne!(flags & 1, 0, "expected RenderSupported bit in 0x{flags:08x}");
     }
 }

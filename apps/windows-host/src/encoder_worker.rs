@@ -31,16 +31,18 @@ use windows::{
 
 const FRAME_RATE: [u32; 2] = [60, 1];
 const FRAME_DURATION_100NS: i64 = 166_667;
-const GOP_FRAMES: u32 = 600;
+// Explicit IDRs are requested on attach, reconfigure, packet loss, and client
+// recovery; avoid periodic 10 s forced keyframes that inject large latency spikes.
+const GOP_FRAMES: u32 = 65_535;
 const REFERENCE_PIXELS: u64 = 1920 * 1080;
 const ACTIVE_REFERENCE_MEAN_BITRATE: u64 = 12_000_000;
 const ACTIVE_REFERENCE_PEAK_BITRATE: u64 = 18_000_000;
 const ACTIVE_MIN_MEAN_BITRATE: u32 = 4_000_000;
-const ACTIVE_MAX_MEAN_BITRATE: u32 = 28_000_000;
+pub(crate) const ACTIVE_MAX_MEAN_BITRATE: u32 = 28_000_000;
 const ACTIVE_MIN_PEAK_BITRATE: u32 = 7_000_000;
 const ACTIVE_MAX_PEAK_BITRATE: u32 = 42_000_000;
-const ACTIVE_ADAPTIVE_FLOOR_MEAN: u32 = 3_000_000;
-const ACTIVE_ADAPTIVE_FLOOR_PEAK: u32 = 5_000_000;
+const ACTIVE_ADAPTIVE_FLOOR_MEAN: u32 = 2_000_000;
+const ACTIVE_ADAPTIVE_FLOOR_PEAK: u32 = 3_500_000;
 const BACKGROUND_REFERENCE_MEAN_BITRATE: u64 = 2_000_000;
 const BACKGROUND_REFERENCE_PEAK_BITRATE: u64 = 3_500_000;
 const BACKGROUND_MIN_MEAN_BITRATE: u32 = 1_500_000;
@@ -58,7 +60,7 @@ const OCCLUDED_MAX_PEAK_BITRATE: u32 = 800_000;
 const OCCLUDED_ADAPTIVE_FLOOR_MEAN: u32 = 200_000;
 const OCCLUDED_ADAPTIVE_FLOOR_PEAK: u32 = 350_000;
 
-pub(crate) const MIN_RATE_SCALE_PCT: u8 = 35;
+pub(crate) const MIN_RATE_SCALE_PCT: u8 = 15;
 
 #[cfg(test)]
 fn bitrate_for_size(size: [u32; 2], tier: VideoTier) -> (u32, u32) {
@@ -195,7 +197,9 @@ impl EncoderWorker {
                 }
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
                 let _apartment = native::Apartment::new()?;
-                let mut green_input_monitor = HostGreenInputMonitor::new(device.clone());
+                let mut green_input_monitor = diagnostics
+                    .then(|| HostGreenInputMonitor::new(device.clone()))
+                    .flatten();
                 let mut current: Option<ActiveEncoder> = None;
                 let mut options = EncoderOptions {
                     backend: if software {

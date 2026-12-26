@@ -5,13 +5,60 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
+
+// Strictly decreasing per-tier QUIC stream priorities preserve FIFO completion
+// order among concurrent video frames (avoiding Quinn's equal-priority round-
+// robin splitting a frame across 8 streams) while keeping `send_fairness(true)`
+// so higher-priority control/input (`0`) and audio/drag feedback (`-1`) always
+// preempt in-flight video on the very next packet.
+const ACTIVE_VIDEO_PRIORITY_TOP: i32 = -10;
+const ACTIVE_VIDEO_PRIORITY_FLOOR: i32 = -1_000_000_000;
+const BACKGROUND_VIDEO_PRIORITY_TOP: i32 = -1_000_000_010;
+const BACKGROUND_VIDEO_PRIORITY_FLOOR: i32 = i32::MIN + 1;
+
+pub(super) struct VideoPriorities {
+    next: Mutex<(i32, i32)>,
+}
+
+impl VideoPriorities {
+    pub(super) fn new() -> Self {
+        Self {
+            next: Mutex::new((ACTIVE_VIDEO_PRIORITY_TOP, BACKGROUND_VIDEO_PRIORITY_TOP)),
+        }
+    }
+
+    fn allocate(&self, high_priority: bool, idle: bool) -> i32 {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if idle {
+            *guard = (ACTIVE_VIDEO_PRIORITY_TOP, BACKGROUND_VIDEO_PRIORITY_TOP);
+        }
+        let slot = if high_priority {
+            &mut guard.0
+        } else {
+            &mut guard.1
+        };
+        let floor = if high_priority {
+            ACTIVE_VIDEO_PRIORITY_FLOOR
+        } else {
+            BACKGROUND_VIDEO_PRIORITY_FLOOR
+        };
+        let top = if high_priority {
+            ACTIVE_VIDEO_PRIORITY_TOP
+        } else {
+            BACKGROUND_VIDEO_PRIORITY_TOP
+        };
+        let assigned = *slot;
+        *slot = if assigned <= floor { top } else { assigned - 1 };
+        assigned
+    }
+}
 
 /// One complete, validated frame from a server-initiated unidirectional stream.
 #[derive(Debug)]
@@ -35,9 +82,16 @@ enum Payload<'a> {
 pub struct MediaSender {
     pub(super) connection: Connection,
     pub(super) credit: Arc<Semaphore>,
+    pub(super) priorities: Arc<VideoPriorities>,
 }
 
 impl MediaSender {
+    /// Maximum concurrent video streams to pipeline while keeping one media
+    /// credit permit immediately available for low-latency drag feedback.
+    pub fn video_capacity(&self) -> usize {
+        super::VIDEO_STREAMS.saturating_sub(1).max(1)
+    }
+
     pub async fn send_feedback(
         &self,
         packet: &crate::drag_feedback::Packet,
@@ -74,7 +128,8 @@ impl MediaSender {
         high_priority: bool,
         deadline: Instant,
     ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
-        let priority = if high_priority { -2 } else { -4 };
+        let idle = self.credit.available_permits() == super::VIDEO_STREAMS;
+        let priority = self.priorities.allocate(high_priority, idle);
         let transfer = start(
             &self.connection,
             &self.credit,
@@ -83,6 +138,51 @@ impl MediaSender {
         )
         .await?;
         Ok(transfer.acknowledged())
+    }
+
+    /// Open and prioritize a unidirectional QUIC stream in caller order, then
+    /// return a self-contained future that writes the full video frame, finishes
+    /// the stream, and awaits transport acknowledgement.
+    ///
+    /// Opening and prioritizing inline preserves strict FIFO frame scheduling
+    /// while moving `send_window` backpressure off the caller's select loop.
+    pub async fn start_video_owned(
+        &mut self,
+        frame: VideoFrame,
+        high_priority: bool,
+        deadline: Instant,
+    ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
+        let (permit, mut guard) = tokio::time::timeout_at(deadline.into(), async {
+            let permit = self.credit.clone().acquire_owned().await?;
+            ensure!(
+                Instant::now() < deadline,
+                "media transmission deadline expired"
+            );
+            let idle = self.credit.available_permits() + 1 == super::VIDEO_STREAMS;
+            let priority = self.priorities.allocate(high_priority, idle);
+            let guard = SendGuard {
+                stream: self.connection.open_uni().await?,
+                complete: false,
+            };
+            guard.stream.set_priority(priority)?;
+            Ok::<_, anyhow::Error>((permit, guard))
+        })
+        .await
+        .context("media transmission deadline expired")??;
+
+        Ok(async move {
+            let _credit = permit;
+            tokio::time::timeout_at(deadline.into(), async {
+                media::write_frame(&mut guard.stream, &frame).await?;
+                guard.stream.finish()?;
+                let stopped = guard.stream.stopped().await?;
+                ensure!(stopped.is_none(), "receiver cancelled media frame");
+                guard.complete = true;
+                Ok(())
+            })
+            .await
+            .context("media transmission deadline expired")?
+        })
     }
 
     /// Wait for transport acknowledgement for a single video frame.
@@ -319,5 +419,29 @@ impl Drop for ReceiveGuard {
         if !self.complete {
             let _ = self.stream.stop(ABANDONED.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_priorities_preserve_fifo_order_and_tier_isolation() {
+        let priorities = VideoPriorities::new();
+        let a1 = priorities.allocate(true, true);
+        let a2 = priorities.allocate(true, false);
+        let a3 = priorities.allocate(true, false);
+        let b1 = priorities.allocate(false, false);
+        let b2 = priorities.allocate(false, false);
+
+        // Control/input = 0, audio/drag feedback = -1; all video stays strictly below -1.
+        assert!(a1 < -1);
+        assert!(a1 > a2 && a2 > a3);
+        assert!(a3 > b1 && b1 > b2);
+
+        // Idle reset restores the top of each tier cleanly.
+        assert_eq!(priorities.allocate(true, true), a1);
+        assert_eq!(priorities.allocate(false, false), b1);
     }
 }

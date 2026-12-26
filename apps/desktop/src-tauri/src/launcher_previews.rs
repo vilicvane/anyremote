@@ -233,9 +233,15 @@ fn entries(directory: &Directory) -> Vec<Entry> {
         .filter(|app| online.contains(app.backend_id.as_str()))
         .map(|app| (app.id.as_str(), app))
         .collect();
+    let mapped: HashSet<_> = directory
+        .mappings
+        .iter()
+        .map(|mapping| mapping.window_id.as_str())
+        .collect();
     directory
         .windows
         .iter()
+        .filter(|window| !mapped.contains(window.id.as_str()))
         .filter_map(|window| {
             let app = apps.get(window.application_id.as_str())?;
             Some(Entry {

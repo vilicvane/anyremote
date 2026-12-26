@@ -65,6 +65,13 @@ pub(crate) struct Config {
     pub max_sample_bytes: usize,
     pub max_packet_bytes: usize,
 }
+fn vbv_buffer_bytes(bitrate: u32, peak_bitrate: Option<u32>) -> u32 {
+    peak_bitrate
+        .unwrap_or(bitrate)
+        .saturating_div(200)
+        .max(96 * 1024)
+}
+
 fn nv12_len(size: [u32; 2]) -> Result<usize> {
     ensure!(
         size.iter().all(|value| *value != 0 && value % 2 == 0),
@@ -458,22 +465,24 @@ impl Encoder {
                     VARIANT::from(config.bitrate),
                 )?;
             }
-            // Keep VBV bursts bounded (~0.25s of peak/mean budget in bytes) so
-            // full-screen high-DPI scrolls do not dump multi-hundred-kilobyte
-            // UDP bursts onto Wi-Fi/Tailscale, while capping worst-case QP at
-            // 36 so static/slow text converges cleanly to sharp frames.
-            let buffer_bytes = config
-                .peak_bitrate
-                .unwrap_or(config.bitrate)
-                .saturating_div(32)
-                .max(256 * 1024);
+            // Keep VBV bursts tight (~40 ms of peak/mean budget in bytes, floor
+            // 96 KiB) so full-screen high-DPI scrolls do not dump multi-hundred-
+            // kilobyte UDP bursts onto Wi-Fi/Tailscale, while relaxing MaxQP to
+            // 44 so rate control stays inside budget on intense motion and still
+            // converges to crisp static text immediately afterward.
+            let buffer_bytes = vbv_buffer_bytes(config.bitrate, config.peak_bitrate);
             let _ = set(
                 transform,
                 &CODECAPI_AVEncCommonBufferSize,
                 VARIANT::from(buffer_bytes),
             );
-            let _ = set(transform, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(36u32));
+            let _ = set(transform, &CODECAPI_AVEncVideoMaxQP, VARIANT::from(44u32));
         }
+        let _ = set(
+            transform,
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            VARIANT::from(33u32),
+        );
         set(
             transform,
             &CODECAPI_AVEncMPVGOPSize,
@@ -572,6 +581,11 @@ impl Encoder {
                 VARIANT::from(peak),
             );
         }
+        let _ = set(
+            &self.core.transform,
+            &CODECAPI_AVEncCommonBufferSize,
+            VARIANT::from(vbv_buffer_bytes(bitrate, peak_bitrate)),
+        );
         self.config.bitrate = bitrate;
         self.config.peak_bitrate = peak_bitrate;
         Ok(())

@@ -11,8 +11,9 @@ pub use tls::{Identity, fingerprint, generate_identity_pair};
 
 use crate::pairing::{PAIRING_ALPN, ServerTrust, serve_pairing_connection};
 use anyhow::{Context, Result, ensure};
-use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig};
+use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
 use serde::{Serialize, de::DeserializeOwned};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -24,6 +25,11 @@ const ABANDONED: u32 = 1;
 const UNAUTHORIZED: u32 = 2;
 const VIDEO_STREAMS: usize = 16;
 const MEDIA_STREAMS: usize = VIDEO_STREAMS + AudioSender::CAPACITY;
+// Raise Windows Winsock AFD buffers well above the 64 KiB default so bursty
+// 60 fps video frames + 100 Hz Opus audio datagrams do not drop at the local
+// UDP socket and trigger spurious CUBIC congestion events.
+const UDP_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const UDP_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 const _: () = assert!(VIDEO_STREAMS > crate::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize);
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
@@ -88,6 +94,23 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
     Arc::new(config)
 }
 
+fn bind_udp_socket(address: SocketAddr) -> Result<std::net::UdpSocket> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )
+    .context("create QUIC UDP socket")?;
+    // Best-effort OS buffer sizing: honored directly by Windows Winsock AFD,
+    // and gracefully clamped on systems with lower kernel socket ceilings.
+    let _ = socket.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_SEND_BUFFER_BYTES);
+    socket
+        .bind(&address.into())
+        .with_context(|| format!("bind QUIC UDP socket on {address}"))?;
+    Ok(socket.into())
+}
+
 pub struct Server {
     endpoint: Endpoint,
     trust: Arc<ServerTrust>,
@@ -99,10 +122,16 @@ impl Server {
     }
 
     pub fn bind_with_trust(address: SocketAddr, trust: Arc<ServerTrust>) -> Result<Self> {
-        Ok(Self {
-            endpoint: Endpoint::server(tls::server_config_with_trust(trust.clone())?, address)?,
-            trust,
-        })
+        let socket = bind_udp_socket(address)?;
+        let runtime =
+            quinn::default_runtime().context("missing async runtime for QUIC server endpoint")?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(tls::server_config_with_trust(trust.clone())?),
+            socket,
+            runtime,
+        )?;
+        Ok(Self { endpoint, trust })
     }
 
     pub fn trust(&self) -> &Arc<ServerTrust> {
@@ -166,6 +195,7 @@ impl Server {
                     peer_id,
                     paired_client,
                     media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
+                    video_priorities: Arc::new(media_io::VideoPriorities::new()),
                     audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
                     _endpoint: self.endpoint.clone(),
                 }))
@@ -191,6 +221,7 @@ pub struct Link {
     pub peer_id: String,
     pub paired_client: bool,
     media_credit: Arc<Semaphore>,
+    video_priorities: Arc<media_io::VideoPriorities>,
     audio_credit: Arc<Semaphore>,
     _endpoint: Endpoint,
 }
@@ -200,6 +231,7 @@ impl Link {
         MediaSender {
             connection: self.connection.clone(),
             credit: self.media_credit.clone(),
+            priorities: self.video_priorities.clone(),
         }
     }
 
@@ -216,12 +248,16 @@ impl Link {
 }
 
 pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
-    let bind = if address.is_ipv6() {
+    let bind: SocketAddr = if address.is_ipv6() {
         "[::]:0"
     } else {
         "0.0.0.0:0"
-    };
-    let mut endpoint = Endpoint::client(bind.parse()?)?;
+    }
+    .parse()?;
+    let socket = bind_udp_socket(bind)?;
+    let runtime =
+        quinn::default_runtime().context("missing async runtime for QUIC client endpoint")?;
+    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, socket, runtime)?;
     endpoint.set_default_client_config(tls::client_config(identity)?);
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let connection = endpoint
@@ -243,6 +279,7 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
             peer_id,
             paired_client: false,
             media_credit: Arc::new(Semaphore::new(VIDEO_STREAMS)),
+            video_priorities: Arc::new(media_io::VideoPriorities::new()),
             audio_credit: Arc::new(Semaphore::new(AudioSender::CAPACITY)),
             _endpoint: endpoint,
         })
@@ -304,4 +341,32 @@ pub async fn read_message_with_timeout<R: AsyncRead + Unpin, T: DeserializeOwned
     })
     .await
     .context("session message receive deadline expired")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_udp_socket_raises_os_buffers() {
+        let sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let sock_ref = socket2::SockRef::from(&sock);
+        let recv = sock_ref.recv_buffer_size().unwrap();
+        let send = sock_ref.send_buffer_size().unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                recv >= UDP_RECV_BUFFER_BYTES,
+                "expected recv buffer >= {UDP_RECV_BUFFER_BYTES}, got {recv}"
+            );
+            assert!(
+                send >= UDP_SEND_BUFFER_BYTES,
+                "expected send buffer >= {UDP_SEND_BUFFER_BYTES}, got {send}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(recv > 0 && send > 0);
+        }
+    }
 }

@@ -118,6 +118,15 @@ fn discovery_keeps_distinct_windows_of_one_app_and_omits_offline_targets() {
     assert_eq!(discovered[1].window_id, second.id);
     assert!(discovered[0].title.ends_with(&first.title));
     assert!(discovered[1].title.ends_with(&second.title));
+
+    // Windows that are already mapped already have their own native taskbar
+    // entry and must be excluded from AnyRemote's taskbar preview group.
+    directory.mappings.push(crate::model::Mapping {
+        window_id: first.id.clone(),
+    });
+    let unmapped = entries(&directory);
+    assert_eq!(unmapped.len(), 1);
+    assert_eq!(unmapped[0].window_id, second.id);
 }
 
 #[test]

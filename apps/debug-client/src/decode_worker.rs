@@ -127,7 +127,10 @@ impl DecodeWorker {
             adapter_name(&device),
             options.backend
         ));
-        let mut monitor = GreenFrameMonitor::new(device.clone());
+        let mut monitor = std::env::var_os("ANYREMOTE_GREEN_MONITOR")
+            .is_some()
+            .then(|| GreenFrameMonitor::new(device.clone()))
+            .flatten();
         let mut logged_backend = false;
         let mut decoder = PlaybackDecoder::new(device, options.clone());
         let mut generation = 0;
@@ -167,7 +170,8 @@ impl DecodeWorker {
                     latest_result = None;
                     break;
                 }
-                let keyframe_bytes = job.frame.header.keyframe.then(|| job.frame.h264.clone());
+                let keyframe_bytes = (monitor.is_some() && job.frame.header.keyframe)
+                    .then(|| job.frame.h264.clone());
                 let reset_decoder = job.reset_decoder;
                 if idx < last_idx {
                     if let Err(error) = decode_discard(&mut decoder, job, &cancellation) {

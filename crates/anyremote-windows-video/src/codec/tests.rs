@@ -376,7 +376,7 @@ fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
                 bitrate: 16_000_000,
                 peak_bitrate: Some(28_000_000),
                 frame_rate: [60, 1],
-                gop_frames: 600,
+                gop_frames: 65_535,
                 alpha: crate::AlphaMode::Opaque,
                 ..Default::default()
             },
@@ -423,4 +423,12 @@ fn peak_constrained_vbr_roundtrips_and_rejects_invalid_peak() {
             enc.set_bitrate(16_000_000, Some(28_000_000)).unwrap();
         }
     }
+}
+
+#[test]
+fn vbv_buffer_bytes_bounds_burst_to_40ms_with_floor() {
+    assert_eq!(vbv_buffer_bytes(28_000_000, Some(42_000_000)), 210_000);
+    assert_eq!(vbv_buffer_bytes(12_000_000, Some(18_000_000)), 96 * 1024);
+    assert_eq!(vbv_buffer_bytes(300_000, Some(600_000)), 96 * 1024);
+    assert_eq!(vbv_buffer_bytes(24_000_000, None), 120_000);
 }

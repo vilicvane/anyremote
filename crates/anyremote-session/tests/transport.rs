@@ -488,3 +488,37 @@ async fn started_message_deadline_covers_an_incomplete_length_prefix() -> anyhow
     assert!(result.unwrap_err().to_string().contains("deadline"));
     Ok(())
 }
+
+#[tokio::test]
+async fn start_video_owned_pipelines_multiple_frames_and_acknowledges() -> anyhow::Result<()> {
+    let credentials = Credentials::new()?;
+    let (_server, host, client) = pair(&credentials).await?;
+    let mut sender = host.media_sender();
+    let mut receiver = client.media_receiver();
+
+    let mut f1 = frame();
+    f1.header.sequence = 10;
+    let mut f2 = frame();
+    f2.header.sequence = 11;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let t1 = sender.start_video_owned(f1.clone(), true, deadline).await?;
+    let t2 = sender.start_video_owned(f2.clone(), true, deadline).await?;
+
+    let (received, ack1, ack2) = tokio::join!(
+        async {
+            let a = receiver.recv().await?;
+            let b = receiver.recv().await?;
+            Ok::<_, anyhow::Error>((a, b))
+        },
+        t1,
+        t2,
+    );
+    ack1?;
+    ack2?;
+    let (r1, r2) = received?;
+    let mut seqs = vec![r1.header.sequence, r2.header.sequence];
+    seqs.sort();
+    assert_eq!(seqs, vec![10, 11]);
+    Ok(())
+}
