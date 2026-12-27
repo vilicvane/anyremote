@@ -41,11 +41,6 @@ const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
 /// monitor's refresh rate via `active_wgc_max_fps_for_refresh` (`0` = unlimited
 /// on `<= 65 Hz` displays so DWM never skips a VBlank due to `MinUpdateInterval`
 /// jitter; `90` on 120 Hz; `74` on >130 Hz).
-/// Sub-VBlank coalescing window for non-root owned popup `SetWindowPos` moves.
-/// Gives WGC's `FrameArrived` 5 ms to deliver the matching cross-fade texture
-/// so position and content commit atomically in one frame (like native DWM)
-/// while static sliding tooltips still move within 5 ms.
-const POPUP_MOTION_COALESCE: Duration = Duration::from_millis(5);
 const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
 
@@ -131,7 +126,6 @@ struct Surface {
     capture_started_at: Instant,
     last_observed: WindowSnapshot,
     last_layout_revision: u64,
-    pending_move_at: Option<Instant>,
     restarts: u8,
     wgc_frames: u64,
     binding: Binding<Candidate, BoundSurface>,
@@ -227,16 +221,6 @@ impl Surface {
         if let Some(after) = refreshed_snapshot {
             self.last_observed = after;
         }
-        if resolved {
-            self.pending_move_at = None;
-        } else if !self.is_root
-            && self
-                .pending_move_at
-                .is_some_and(|at| at.elapsed() >= POPUP_MOTION_COALESCE)
-        {
-            self.pending_move_at = None;
-            return Ok(true);
-        }
         let (retry_after, max_restarts) = if self.wgc_frames == 0 {
             (INITIAL_NO_FRAME_RETRY_AFTER, MAX_NO_FRAME_RESTARTS)
         } else {
@@ -269,31 +253,19 @@ impl Surface {
     }
 
     fn pending_wait_ms(&self) -> Option<u32> {
-        let move_wait = self.pending_move_at.map(|at| {
-            (at + POPUP_MOTION_COALESCE)
-                .saturating_duration_since(Instant::now())
-                .as_nanos()
-                .div_ceil(1_000_000)
-                .max(1) as u32
-        });
-        let bind_wait = if self.binding.candidate.is_some() {
-            Some(16)
-        } else {
-            let max_restarts = if self.wgc_frames == 0 {
-                MAX_NO_FRAME_RESTARTS
-            } else {
-                MAX_INITIAL_BIND_RESTARTS
-            };
-            let missing_current_layout = self.binding.bound.as_ref().is_none_or(|bound| {
-                self.is_root && bound.snapshot.layout_revision != self.last_layout_revision
-            });
-            (missing_current_layout && self.restarts < max_restarts)
-                .then_some(if self.wgc_frames == 0 { 100 } else { 32 })
-        };
-        match (move_wait, bind_wait) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        if self.binding.candidate.is_some() {
+            return Some(16);
         }
+        let max_restarts = if self.wgc_frames == 0 {
+            MAX_NO_FRAME_RESTARTS
+        } else {
+            MAX_INITIAL_BIND_RESTARTS
+        };
+        let missing_current_layout = self.binding.bound.as_ref().is_none_or(|bound| {
+            self.is_root && bound.snapshot.layout_revision != self.last_layout_revision
+        });
+        (missing_current_layout && self.restarts < max_restarts)
+            .then_some(if self.wgc_frames == 0 { 100 } else { 32 })
     }
     fn observe(&mut self, snapshot: &WindowSnapshot, allow_translation: bool) -> bool {
         let Some(raw) = &mut self.binding.bound else {
@@ -307,13 +279,11 @@ impl Surface {
                 || raw.snapshot.visible != snapshot.visible;
             raw.snapshot = snapshot.clone();
             raw.origin = origin;
-            if changed {
-                self.pending_move_at.get_or_insert_with(Instant::now);
-            }
-            // Wait up to `POPUP_MOTION_COALESCE` (5 ms) for WGC's matching
-            // texture before triggering a composite so position + content
-            // commit atomically in one frame without double-encoding.
-            return false;
+            // Commit non-root popup SetWindowPos moves immediately (0 ms) on
+            // the WinEvent wake instead of waiting on a sub-VBlank timer, which
+            // MsgWaitForMultipleObjectsEx quantizes to 15.6–31.2 ms ticks and
+            // halves 60 Hz hover-card sliding FPS.
+            return changed;
         }
         if !raw.snapshot.layout_matches(snapshot) {
             return false;
@@ -373,6 +343,10 @@ pub(crate) struct MediaStream {
     /// in-flight `EncoderWorker` job so tier promotions arriving mid-encode
     /// never miss requesting a crisp IDR when truly degraded.
     in_flight_job: Option<(VideoTier, bool, bool)>,
+    /// Last `(timestamp_100ns, Instant)` submitted to NVENC so translation-only
+    /// popup `SetWindowPos` moves carry real wall-clock inter-frame spacing
+    /// instead of collapsing to 100 ns ticks when WGC textures are unchanged.
+    last_submitted_ts: Option<(i64, Instant)>,
     /// Real wire-bandwidth token bucket for visible `Background` windows: low-
     /// change updates encode at Active-grade HD while sustained heavy video
     /// steps down to the background CBR cap.
@@ -432,6 +406,7 @@ impl MediaStream {
             video_tier: options.video_tier,
             degraded_reference: false,
             in_flight_job: None,
+            last_submitted_ts: None,
             bg_budget: BackgroundBandwidthBudget::default(),
             refinement: StaticRefinement::default(),
             video_codec: anyremote_session::media::VideoCodec::H264,
@@ -575,7 +550,6 @@ impl MediaStream {
                         capture_started_at: Instant::now(),
                         last_observed: member.snapshot.clone(),
                         last_layout_revision: member.snapshot.layout_revision,
-                        pending_move_at: None,
                         restarts: 0,
                         wgc_frames: 0,
                         binding: Binding {
@@ -835,8 +809,16 @@ impl MediaStream {
         // since the last active motion frame (never ahead of real WGC QPC time)
         // so resuming scrolling immediately after settle never compresses frame
         // deltas to 100 ns ticks while still letting NVENC's VBV drain cleanly.
+        let now = Instant::now();
         let captured = if idle_settle {
             base_captured.saturating_add(self.refinement.timestamp_advance_100ns())
+        } else if let Some((prev_ts, prev_at)) = self.last_submitted_ts
+            && base_captured <= prev_ts
+        {
+            let elapsed_100ns =
+                (now.saturating_duration_since(prev_at).as_nanos() / 100).min(i64::MAX as u128)
+                    as i64;
+            prev_ts.saturating_add(elapsed_100ns.max(1))
         } else {
             base_captured
         };
@@ -849,7 +831,7 @@ impl MediaStream {
             && !idle_settle
             && self
                 .bg_budget
-                .hd_allowed(Instant::now(), self.rate_scale_pct);
+                .hd_allowed(now, self.rate_scale_pct);
         self.in_flight_job = Some((self.video_tier, idle_settle, high_quality_background));
         let submit = self.delivery.submit(
             worker,
@@ -869,7 +851,9 @@ impl MediaStream {
                 rate_scale_pct: self.rate_scale_pct,
             },
         );
-        if submit.is_err() {
+        if submit.is_ok() {
+            self.last_submitted_ts = Some((captured, now));
+        } else {
             self.in_flight_job = None;
         }
         submit

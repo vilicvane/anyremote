@@ -1097,8 +1097,14 @@ mod tests {
                             card_h,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
-                        let _ = InvalidateRect(Some(root), None, true);
-                        let _ = InvalidateRect(Some(card), None, true);
+                        // Repaint only when crossing into a new tab (every 6
+                        // steps), leaving intermediate slide steps pure
+                        // SetWindowPos translation just like real Chrome's
+                        // hover-card animation.
+                        if step % 6 == 0 {
+                            let _ = InvalidateRect(Some(root), None, true);
+                            let _ = InvalidateRect(Some(card), None, true);
+                        }
                         next_tick = now + Duration::from_millis(16);
                     } else {
                         std::thread::sleep(Duration::from_millis(2));
@@ -1349,7 +1355,18 @@ mod tests {
                     _ => {}
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            // Wait using the real production MsgWaitForMultipleObjectsEx path
+            // (capped to 8 ms only so the test's 120 Hz pointer probe keeps firing).
+            let wait_ms = worker.pending_wait_ms().min(8);
+            // SAFETY: tracker owns its auto-reset change event for this scope.
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&[worker.tracker.change_event()]),
+                    wait_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
         }
 
         stop.store(true, Ordering::Relaxed);
