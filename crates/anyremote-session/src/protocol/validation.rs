@@ -285,9 +285,22 @@ impl ControlRequest {
                 );
                 for (index, &attachment) in attachments.iter().enumerate() {
                     anyhow::ensure!(
-                        attachment != 0
-                            && !attachments[..index].contains(&attachment),
+                        attachment != 0 && !attachments[..index].contains(&attachment),
                         "zero or duplicate occluded attachment identity"
+                    );
+                }
+            }
+            Command::ReportClientDiagnostics { ref lines } => {
+                anyhow::ensure!(
+                    !lines.is_empty() && lines.len() <= 32,
+                    "client diagnostics batch must contain 1..=32 lines"
+                );
+                for line in lines {
+                    anyhow::ensure!(
+                        !line.is_empty()
+                            && line.len() <= 1024
+                            && !line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)),
+                        "invalid client diagnostic line"
                     );
                 }
             }
@@ -633,10 +646,7 @@ fn validate_pointer_contacts(
         if let Some(rotation) = contact.rotation {
             anyhow::ensure!(rotation < 360, "pointer pen rotation out of bounds");
         }
-        anyhow::ensure!(
-            contact.pen_flags & !0x7 == 0,
-            "invalid pointer pen flags"
-        );
+        anyhow::ensure!(contact.pen_flags & !0x7 == 0, "invalid pointer pen flags");
     }
     Ok(())
 }

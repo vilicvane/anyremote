@@ -214,3 +214,51 @@ fn additive_fields_remain_tolerated_but_unknown_actions_and_modes_do_not() {
     event["WindowModeResult"]["mode"] = json!("Hidden");
     assert!(from_value::<ServerEvent>(event).is_err());
 }
+
+#[test]
+fn client_telemetry_capability_is_backwards_compatible_and_validates_batches() {
+    let legacy: ServerEvent = from_value(welcome()).unwrap();
+    assert!(matches!(
+        legacy,
+        ServerEvent::Welcome {
+            client_telemetry: false,
+            ..
+        }
+    ));
+    assert!(
+        to_value(legacy).unwrap()["Welcome"]
+            .get("client_telemetry")
+            .is_none()
+    );
+
+    let ok = ControlRequest {
+        id: RequestId::new(12).unwrap(),
+        command: Command::ReportClientDiagnostics {
+            lines: vec![
+                "video decoder active: attachment=6 backend=d3d11(H.264) size=1920x1080".into(),
+            ],
+        },
+    };
+    ok.validate().unwrap();
+    let ack = ServerEvent::ClientDiagnosticsRecorded {
+        request_id: RequestId::new(12).unwrap(),
+    };
+    assert_eq!(ack.request_id(), RequestId::new(12));
+    ack.validate().unwrap();
+
+    for bad_lines in [
+        vec![],
+        vec!["".into()],
+        vec!["a\nb".into()],
+        vec!["a\rb".into()],
+        vec!["a\0b".into()],
+        vec!["x".repeat(1025)],
+        vec!["ok".into(); 33],
+    ] {
+        let bad = ControlRequest {
+            id: RequestId::new(13).unwrap(),
+            command: Command::ReportClientDiagnostics { lines: bad_lines },
+        };
+        assert!(bad.validate().is_err());
+    }
+}

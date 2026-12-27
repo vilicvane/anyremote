@@ -767,5 +767,10 @@
 
 225. [user] 反馈 Surface 接 VR 眼镜（`3840×1080` 多窗并排）时体感卡顿明显增多，不如自带 RDP 流畅，并要求直接拉取客户端日志定位。[agent] 分析 Surface `client.log` 证实硬件 D3D11 解码正常（`dec_avg=0.54–1.82ms`），真正根因是全部 6 扇映射窗共用单一 `ID3D11Device`（共享一把 `ID3D10Multithread` 锁、`IMFDXGIDeviceManager` 与设备级 `MaximumFrameLatency=3` 队列），且 `FLIP_DISCARD` 交换链无 `FRAME_LATENCY_WAITABLE_OBJECT` / `DXGI_PRESENT_DO_NOT_WAIT` 导致 60Hz 多窗并发提交时 `Present(0, 0)` 在 GUI 线程阻塞 1–4 个 VBlank（`16–65ms`）并同步卡死所有 `DecodeWorker`（实测 `att=4 pres_max=32.89ms` 与 `att=1 dec_max=33.01ms`、`att=6 pres_max=61.61ms` 与 `dec_max=61.28ms` 锁步飙升）。现于 [client_views.rs](../../apps/debug-client/src/client_views.rs) 为每扇独立映射窗分配隔离的硬件 `Device`，于 [color.rs](../../crates/anyremote-windows-graphics/src/color.rs) 将 `ID3D10Multithread` 锁收缩至即时上下文绘制区段，于 [presenter.rs](../../apps/debug-client/src/presenter.rs)/[video_view.rs](../../apps/debug-client/src/video_view.rs)/[client.rs](../../apps/debug-client/src/client.rs) 启用 `FRAME_LATENCY_WAITABLE_OBJECT`（`MaxFrameLatency=2`）+ `DXGI_PRESENT_DO_NOT_WAIT` 与 `MsgWaitForMultipleObjectsEx` 事件驱动唤醒，并在 `client_stream_stats` 增加 `size`/`draw`/`flip`/`busy` 分段耗时遥测。
 
+--- d71f131 ---
+
+226. [user] 选择方案 A：由 AnyRemote 客户端将关键解码与渲染遥测自动汇总上报至宿主机日志。[agent] 于 [protocol.rs](../../crates/anyremote-session/src/protocol.rs)/[validation.rs](../../crates/anyremote-session/src/protocol/validation.rs) 新增向后兼容能力位 `Welcome.client_telemetry`、`Command::ReportClientDiagnostics`（1..=32 行、每行 `<= 1024B` 且禁换行/NUL）与 `ServerEvent::ClientDiagnosticsRecorded`；客户端 [lib.rs](../../apps/debug-client/src/lib.rs)/[core.rs](../../apps/debug-client/src/core.rs)/[client.rs](../../apps/debug-client/src/client.rs) 在 `log_diagnostic` 内维护 128 行有界环形缓冲（覆盖启动期 HEVC 探测、解码器初始化/降级、每 10s 分段 `client_stream_stats` 与卡顿/断连快照，紧急事件立即推送、常规统计 1.5s 合并、单批在途背压），宿主机 [runtime.rs](../../apps/windows-host/src/runtime.rs) 以 `[client conn=N] ...` 前缀直接写入本机 `host.stderr.log`。
+
+
 
 

@@ -361,11 +361,9 @@ impl Client {
     }
     pub(super) fn replay_pending_touch_pen(&mut self) -> Result<()> {
         let now = Instant::now();
-        while self
-            .pending_touch_replay
-            .front()
-            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) > Duration::from_millis(1_500))
-        {
+        while self.pending_touch_replay.front().is_some_and(|(_, _, at)| {
+            now.saturating_duration_since(*at) > Duration::from_millis(1_500)
+        }) {
             self.pending_touch_replay.pop_front();
         }
         if self.core.switching.busy() || !self.core.pointer_input {
@@ -382,7 +380,10 @@ impl Client {
             .front()
             .is_some_and(|(att, _, _)| *att == active_att)
         {
-            let (_, sample, _) = self.pending_touch_replay.pop_front().expect("checked front");
+            let (_, sample, _) = self
+                .pending_touch_replay
+                .pop_front()
+                .expect("checked front");
             self.native_touch_pen(sample)?;
         }
         Ok(())
@@ -634,11 +635,12 @@ impl Client {
             && self.view.selection_press.is_none()
             && self.caption_menu.is_none()
             && self.core.pending_count() < STREAM_INPUT_PENDING_LIMIT
-            && self
-                .core
-                .attached()
-                .ok()
-                .is_some_and(|att| self.view.video.header().is_some_and(|h| h.attachment == att))
+            && self.core.attached().ok().is_some_and(|att| {
+                self.view
+                    .video
+                    .header()
+                    .is_some_and(|h| h.attachment == att)
+            })
     }
 
     fn can_flush_hover_stream(&self, attachment: u64) -> bool {
@@ -947,7 +949,10 @@ impl Client {
         // attachment so a retried or coalesced final hover never submits a stale
         // mapping after a popup or animation frame arrives.
         let live_mapping_id = if self.view.attachment == Some(attachment) {
-            self.view.video.header().map_or(mapping_id, |h| h.mapping_id)
+            self.view
+                .video
+                .header()
+                .map_or(mapping_id, |h| h.mapping_id)
         } else {
             self.views
                 .parked_mapping_id(attachment)
@@ -2845,6 +2850,9 @@ mod tests {
             transient_popup_focused: false,
             last_media_error_log: None,
             suppressed_media_errors: 0,
+            diag_cursor: crate::diagnostic_head_seq(),
+            diag_wire: None,
+            diag_flush_at: None,
             directory_dirty: false,
             last_directory: None,
         };
@@ -2939,14 +2947,22 @@ mod tests {
         // First move dispatches immediately; subsequent burst points coalesce
         // into `pending_focused_move` keeping only the latest point.
         client
-            .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [10, 10], 0, 0)))
+            .native_pointer(viewer::Event::Move(make_surface_point(
+                &hdr,
+                [10, 10],
+                0,
+                0,
+            )))
             .unwrap();
         client.apply_effects().unwrap();
         let first = drain_inputs(&mut rx);
         assert_eq!(first.len(), 1);
         assert!(matches!(
             first[0].command,
-            InputCommand::PointerMove { point: [10, 10], .. }
+            InputCommand::PointerMove {
+                point: [10, 10],
+                ..
+            }
         ));
 
         for x in [20, 35, 50, 95] {
@@ -2968,7 +2984,10 @@ mod tests {
         assert_eq!(flushed.len(), 1);
         assert!(matches!(
             flushed[0].command,
-            InputCommand::PointerMove { point: [95, 40], .. }
+            InputCommand::PointerMove {
+                point: [95, 40],
+                ..
+            }
         ));
         assert_eq!(client.pending_focused_move, None);
 
@@ -3044,7 +3063,10 @@ mod tests {
         let sent = drain_inputs(&mut rx);
         assert!(sent.iter().any(|r| matches!(
             r.command,
-            InputCommand::PointerMove { point: [60, 70], .. }
+            InputCommand::PointerMove {
+                point: [60, 70],
+                ..
+            }
         )));
         assert!(sent.iter().any(|r| matches!(
             r.command,
@@ -3085,18 +3107,32 @@ mod tests {
         client.flush_hover_wheel().unwrap();
         client.apply_effects().unwrap();
         let hover_sent = drain_inputs(&mut rx);
-        assert!(hover_sent.iter().any(|r| r.attachment == hdr_parked.attachment
-            && matches!(r.command, InputCommand::Hover { point: [88, 99], .. })));
-        assert!(hover_sent.iter().any(|r| r.attachment == hdr_parked.attachment
-            && matches!(
-                r.command,
-                InputCommand::HoverWheel {
-                    point: [88, 99],
-                    delta: 60,
-                    horizontal: true,
-                    ..
-                }
-            )));
+        assert!(
+            hover_sent
+                .iter()
+                .any(|r| r.attachment == hdr_parked.attachment
+                    && matches!(
+                        r.command,
+                        InputCommand::Hover {
+                            point: [88, 99],
+                            ..
+                        }
+                    ))
+        );
+        assert!(
+            hover_sent
+                .iter()
+                .any(|r| r.attachment == hdr_parked.attachment
+                    && matches!(
+                        r.command,
+                        InputCommand::HoverWheel {
+                            point: [88, 99],
+                            delta: 60,
+                            horizontal: true,
+                            ..
+                        }
+                    ))
+        );
         assert_eq!(client.pending_hover, None);
         assert!(client.pending_hover_wheel.is_none());
     }
@@ -3154,7 +3190,13 @@ mod tests {
             }
         )));
         assert!(sent.iter().any(|r| r.attachment == hdr_parked.attachment
-            && matches!(r.command, InputCommand::Hover { point: [42, 43], .. })));
+            && matches!(
+                r.command,
+                InputCommand::Hover {
+                    point: [42, 43],
+                    ..
+                }
+            )));
         assert!(sent.iter().any(|r| r.attachment == hdr_parked.attachment
             && matches!(
                 r.command,
@@ -3173,10 +3215,20 @@ mod tests {
 
         // Move #1 dispatches immediately; Move #2 coalesces into pending_focused_move.
         client
-            .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [20, 20], 0, 0)))
+            .native_pointer(viewer::Event::Move(make_surface_point(
+                &hdr,
+                [20, 20],
+                0,
+                0,
+            )))
             .unwrap();
         client
-            .native_pointer(viewer::Event::Move(make_surface_point(&hdr, [80, 90], 0, 0)))
+            .native_pointer(viewer::Event::Move(make_surface_point(
+                &hdr,
+                [80, 90],
+                0,
+                0,
+            )))
             .unwrap();
         client.apply_effects().unwrap();
         let initial = drain_inputs(&mut rx);
@@ -3198,7 +3250,10 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(matches!(
             sent[0].command,
-            InputCommand::PointerMove { point: [80, 90], .. }
+            InputCommand::PointerMove {
+                point: [80, 90],
+                ..
+            }
         ));
         assert!(matches!(
             sent[1].command,
@@ -3343,7 +3398,9 @@ mod tests {
         ));
         // Horizontal axis must remain preserved until a lane slot opens.
         assert_eq!(
-            client.pending_focused_wheel.map(|p| (p.point, p.peek_axis(false), p.peek_axis(true))),
+            client
+                .pending_focused_wheel
+                .map(|p| (p.point, p.peek_axis(false), p.peek_axis(true))),
             Some(([120, 140], None, Some(15)))
         );
 
@@ -3547,7 +3604,10 @@ mod tests {
             ..
         } = sent_click[0].command
         else {
-            panic!("expected BeginClick at [90, 100], got {:?}", sent_click[0].command);
+            panic!(
+                "expected BeginClick at [90, 100], got {:?}",
+                sent_click[0].command
+            );
         };
         let click_wire = sent_click[0].id;
         let epoch = client.core.input.epoch();

@@ -702,6 +702,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "is_false")]
         persistent_stream: bool,
     },
+    /// Forward bounded client-side video/pipeline diagnostic lines so the host
+    /// log (`host.stderr.log`) captures both ends of a live session without
+    /// manual log collection. Requires `Welcome.client_telemetry`.
+    ReportClientDiagnostics {
+        lines: Vec<String>,
+    },
     Status,
 }
 
@@ -982,7 +988,10 @@ fn is_zero_u32(v: &u32) -> bool {
 pub enum InputCommand {
     /// Text edits share input authorization and ordering, but their native
     /// completion is asynchronous and never acknowledges a keyboard sequence.
-    Text { epoch: u64, command: TextCommand },
+    Text {
+        epoch: u64,
+        command: TextCommand,
+    },
     Keyboard {
         sequence: u64,
         events: Vec<KeyboardEvent>,
@@ -1007,7 +1016,10 @@ pub enum InputCommand {
     /// Unfocused hover pointer movement over an active or parked attachment.
     /// Carries no input epoch, never claims a lease, and never steals focus.
     /// Requires `hover_pointer` in `Welcome`.
-    Hover { mapping_id: u64, point: [i32; 2] },
+    Hover {
+        mapping_id: u64,
+        point: [i32; 2],
+    },
     /// Unfocused mouse wheel scroll over an active or parked attachment.
     /// Carries no input epoch, never claims a lease, and never steals focus.
     /// Requires `hover_pointer` in `Welcome`.
@@ -1456,6 +1468,10 @@ pub enum ServerEvent {
         /// for direct multi-touch (`PT_TOUCH`) and stylus/pen (`PT_PEN`) forwarding.
         #[serde(default, skip_serializing_if = "is_false")]
         pointer_input: bool,
+        /// Supports `Command::ReportClientDiagnostics` for mirroring client
+        /// decoder/present telemetry into the host diagnostic log.
+        #[serde(default, skip_serializing_if = "is_false")]
+        client_telemetry: bool,
         /// Ordered downlink video codecs supported by this host (preferred first).
         /// Older hosts omit this and implicitly encode H.264 only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1692,6 +1708,10 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "is_false")]
         persistent_stream: bool,
     },
+    /// Acknowledges `Command::ReportClientDiagnostics`.
+    ClientDiagnosticsRecorded {
+        request_id: RequestId,
+    },
     Status {
         request_id: RequestId,
         status: SessionSnapshot,
@@ -1810,6 +1830,7 @@ impl ServerEvent {
             | Self::KeyframeRequested { request_id, .. }
             | Self::WindowOcclusionSet { request_id }
             | Self::VideoConfigured { request_id, .. }
+            | Self::ClientDiagnosticsRecorded { request_id }
             | Self::TrayIcons { request_id, .. }
             | Self::TrayIconActivated { request_id, .. }
             | Self::NotificationWatchSet { request_id, .. }

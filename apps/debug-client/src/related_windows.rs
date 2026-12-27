@@ -108,7 +108,11 @@ impl RelatedWindows {
     }
 
     pub fn project_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
-        if self.workspace_displays && (!window.floating_overlay || self.born_on_twin(window) || self.twin_bounds.is_empty()) {
+        if self.workspace_displays
+            && (!window.floating_overlay
+                || self.born_on_twin(window)
+                || self.twin_bounds.is_empty())
+        {
             return Some([
                 window.geometry.client[0].saturating_sub(self.workspace_origin[0]),
                 window.geometry.client[1].saturating_sub(self.workspace_origin[1]),
@@ -155,8 +159,12 @@ impl RelatedWindows {
             project_overlay_origin(rect, host_bounds, local_work, local_size)
         } else {
             let [wl, wt, wr, wb] = local_work;
-            let w = i32::try_from(local_size[0]).unwrap_or(wr - wl).clamp(1, (wr - wl).max(1));
-            let h = i32::try_from(local_size[1]).unwrap_or(wb - wt).clamp(1, (wb - wt).max(1));
+            let w = i32::try_from(local_size[0])
+                .unwrap_or(wr - wl)
+                .clamp(1, (wr - wl).max(1));
+            let h = i32::try_from(local_size[1])
+                .unwrap_or(wb - wt)
+                .clamp(1, (wb - wt).max(1));
             [wl + (wr - wl - w) / 2, wt + (wb - wt - h) / 2]
         }
     }
@@ -675,11 +683,7 @@ impl RelatedWindows {
             {
                 return false;
             }
-            if next.is_none()
-                && w.visible
-                && !w.minimized
-                && (!drag_active || watched)
-            {
+            if next.is_none() && w.visible && !w.minimized && (!drag_active || watched) {
                 next = Some(id);
                 return false;
             }
@@ -726,7 +730,13 @@ pub(crate) fn project_overlay_origin(
     let hh = (i64::from(host_display[3]) - i64::from(host_display[1])).max(1);
     let ow = (i64::from(window_rect[2]) - i64::from(window_rect[0])).clamp(1, hw);
     let oh = (i64::from(window_rect[3]) - i64::from(window_rect[1])).clamp(1, hh);
-    let map_axis = |win_start: i32, win_span: i64, host_start: i32, host_span: i64, loc_start: i32, loc_span: i32, loc_size: i32| {
+    let map_axis = |win_start: i32,
+                    win_span: i64,
+                    host_start: i32,
+                    host_span: i64,
+                    loc_start: i32,
+                    loc_span: i32,
+                    loc_size: i32| {
         let host_slack = (host_span - win_span).max(0);
         let loc_slack = i64::from((loc_span - loc_size).max(0));
         if host_slack == 0 || loc_slack == 0 {
@@ -736,10 +746,10 @@ pub(crate) fn project_overlay_origin(
         let mapped = (offset * loc_slack + host_slack / 2) / host_slack;
         loc_start.saturating_add(mapped as i32)
     };
-    let x = map_axis(window_rect[0], ow, host_display[0], hw, wl, lw, w)
-        .clamp(wl, (wr - w).max(wl));
-    let y = map_axis(window_rect[1], oh, host_display[1], hh, wt, lh, h)
-        .clamp(wt, (wb - h).max(wt));
+    let x =
+        map_axis(window_rect[0], ow, host_display[0], hw, wl, lw, w).clamp(wl, (wr - w).max(wl));
+    let y =
+        map_axis(window_rect[1], oh, host_display[1], hh, wt, lh, h).clamp(wt, (wb - h).max(wt));
     [x, y]
 }
 
@@ -772,11 +782,27 @@ mod placement_tests {
     #[test]
     fn overlay_origin_preserves_corner_and_center_anchoring_across_resolutions() {
         // Bottom-right SSH prompt on 1920x1080 projected onto 2880x1860 work area.
-        let br = project_overlay_origin([1544, 875, 1904, 1016], [0, 0, 1920, 1080], [0, 0, 2880, 1860], [540, 212]);
-        assert!(br[0] > 2280 && br[0] + 540 <= 2880, "expected bottom-right X, got {br:?}");
-        assert!(br[1] > 1520 && br[1] + 212 <= 1860, "expected bottom-right Y, got {br:?}");
+        let br = project_overlay_origin(
+            [1544, 875, 1904, 1016],
+            [0, 0, 1920, 1080],
+            [0, 0, 2880, 1860],
+            [540, 212],
+        );
+        assert!(
+            br[0] > 2280 && br[0] + 540 <= 2880,
+            "expected bottom-right X, got {br:?}"
+        );
+        assert!(
+            br[1] > 1520 && br[1] + 212 <= 1860,
+            "expected bottom-right Y, got {br:?}"
+        );
         // Centered password prompt stays centered.
-        let center = project_overlay_origin([760, 390, 1160, 690], [0, 0, 1920, 1080], [0, 0, 2880, 1860], [600, 450]);
+        let center = project_overlay_origin(
+            [760, 390, 1160, 690],
+            [0, 0, 1920, 1080],
+            [0, 0, 2880, 1860],
+            [600, 450],
+        );
         assert_eq!(center, [1140, 705]);
     }
 
@@ -810,6 +836,7 @@ mod placement_tests {
                 video_config: false,
                 tray_audio: false,
                 pointer_input: false,
+                client_telemetry: false,
                 video_codecs: Vec::new(),
                 app_audio: false,
                 app_audio_opus10: false,
@@ -856,7 +883,10 @@ mod placement_tests {
         };
         related.observe(&core, &initial_list);
         core.server(initial_list, now).unwrap();
-        assert!(!related.expects(101), "pre-existing overlay must not ambush on connect");
+        assert!(
+            !related.expects(101),
+            "pre-existing overlay must not ambush on connect"
+        );
 
         // Newly appearing Monoid-style overlay auto-maps without setting foreground_born.
         let mut ssh_overlay = crate::test_support::window(false, 2);
@@ -914,6 +944,7 @@ mod placement_tests {
                 video_config: false,
                 tray_audio: false,
                 pointer_input: false,
+                client_telemetry: false,
                 video_codecs: Vec::new(),
                 app_audio: false,
                 app_audio_opus10: false,
@@ -1006,8 +1037,17 @@ mod placement_tests {
         core.windows = vec![mapped, bg1, bg2, elevated];
         related.on_desktop_ready(&core, true, now);
 
-        assert!(!related.expects(20), "background window 20 must be absorbed, not burst-mapped");
-        assert!(!related.expects(30), "background window 30 must be absorbed, not burst-mapped");
-        assert!(related.expects(40), "newly elevated foreground window 40 must auto-map");
+        assert!(
+            !related.expects(20),
+            "background window 20 must be absorbed, not burst-mapped"
+        );
+        assert!(
+            !related.expects(30),
+            "background window 30 must be absorbed, not burst-mapped"
+        );
+        assert!(
+            related.expects(40),
+            "newly elevated foreground window 40 must auto-map"
+        );
     }
 }

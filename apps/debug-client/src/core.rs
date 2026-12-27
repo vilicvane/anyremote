@@ -201,6 +201,7 @@ pub(crate) struct ClientCore {
     media_controls_watching: bool,
     pub media_controls: Vec<anyremote_session::WindowMediaControls>,
     pub window_occlusion_supported: bool,
+    pub client_telemetry_supported: bool,
     pub video_config_supported: bool,
     pub pointer_input: bool,
     pub host_video_codecs: Vec<anyremote_session::media::VideoCodec>,
@@ -297,6 +298,7 @@ impl ClientCore {
             media_controls_watching: false,
             media_controls: Vec::new(),
             window_occlusion_supported: false,
+            client_telemetry_supported: false,
             video_config_supported: false,
             pointer_input: false,
             host_video_codecs: Vec::new(),
@@ -338,7 +340,9 @@ impl ClientCore {
     /// Downgrade the active session codec from HEVC to H.264 after a runtime
     /// hardware decoder error without disconnecting the session.
     pub fn downgrade_video_to_h264(&mut self, now: Instant) -> Result<()> {
-        if !self.local_hevc_decoder && self.active_video_codec == anyremote_session::media::VideoCodec::H264 {
+        if !self.local_hevc_decoder
+            && self.active_video_codec == anyremote_session::media::VideoCodec::H264
+        {
             return Ok(());
         }
         self.local_hevc_decoder = false;
@@ -684,6 +688,12 @@ impl ClientCore {
             ensure!(
                 self.window_occlusion_supported,
                 "remote does not support window occlusion hints"
+            );
+        }
+        if matches!(command, Command::ReportClientDiagnostics { .. }) {
+            ensure!(
+                self.client_telemetry_supported,
+                "remote does not support client telemetry reporting"
             );
         }
         if matches!(
@@ -1743,6 +1753,7 @@ impl ClientCore {
         self.media_controls_watching = false;
         self.media_controls.clear();
         self.window_occlusion_supported = false;
+        self.client_telemetry_supported = false;
         self.video_config_supported = false;
         self.host_video_codecs.clear();
         self.active_video_codec = anyremote_session::media::VideoCodec::H264;
@@ -2063,8 +2074,10 @@ impl ClientCore {
             return Ok(());
         }
         let current = |attachment| self.attachment.as_ref().is_some_and(|a| a.id == attachment);
-        let retained_gesture_match =
-            |attachment| self.gesture_lease.is_some_and(|g| g.attachment == attachment);
+        let retained_gesture_match = |attachment| {
+            self.gesture_lease
+                .is_some_and(|g| g.attachment == attachment)
+        };
         let relevant_input = match &event {
             ServerEvent::InputResult { attachment, .. }
             | ServerEvent::InputState { attachment, .. } => {
@@ -2098,6 +2111,7 @@ impl ClientCore {
                 window_occlusion,
                 video_config,
                 pointer_input,
+                client_telemetry,
                 video_codecs,
                 desktop_text,
                 microphone,
@@ -2118,7 +2132,7 @@ impl ClientCore {
                 self.client_workspace_monitors.clear();
                 self.tray_icons_supported = *tray_icons;
                 self.tray_icons = None;
-        self.watched_tray_icons.clear();
+                self.watched_tray_icons.clear();
                 self.hover_pointer = *hover_pointer;
                 self.cursor_shape = *cursor_shape;
                 self.notifications_supported = *notifications;
@@ -2127,6 +2141,7 @@ impl ClientCore {
                 self.media_controls_watching = false;
                 self.media_controls.clear();
                 self.window_occlusion_supported = *window_occlusion;
+                self.client_telemetry_supported = *client_telemetry;
                 self.video_config_supported = *video_config;
                 self.pointer_input = *pointer_input;
                 self.host_video_codecs = video_codecs.clone();
@@ -2489,7 +2504,10 @@ impl ClientCore {
                 self.lease = lease.clone();
                 if matches!(self.lease, LeaseState::Available)
                     && let Some(gesture) = self.gesture_lease
-                    && !self.pending.values().any(|p| p.epoch == Some(gesture.epoch))
+                    && !self
+                        .pending
+                        .values()
+                        .any(|p| p.epoch == Some(gesture.epoch))
                 {
                     self.gesture_lease = None;
                     self.invalidate()?;

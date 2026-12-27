@@ -165,6 +165,9 @@ struct Client {
     transient_popup_focused: bool,
     last_media_error_log: Option<Instant>,
     suppressed_media_errors: u64,
+    diag_cursor: u64,
+    diag_wire: Option<u64>,
+    diag_flush_at: Option<Instant>,
 }
 
 #[path = "client_pointer.rs"]
@@ -323,6 +326,41 @@ impl Client {
                 "Mapped viewer {}: {}",
                 value["code"], value["message"]
             ));
+        }
+        Ok(())
+    }
+
+    fn flush_client_diagnostics(&mut self) -> Result<()> {
+        if !self.core.client_telemetry_supported
+            || !self.core.connected()
+            || self.diag_wire.is_some()
+        {
+            return Ok(());
+        }
+        let (count, urgent) = crate::peek_diagnostics_since(self.diag_cursor);
+        if count == 0 {
+            self.diag_flush_at = None;
+            return Ok(());
+        }
+        const COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+        let now = Instant::now();
+        if !urgent && count < 8 {
+            let due = *self.diag_flush_at.get_or_insert(now + COALESCE_WINDOW);
+            if now < due {
+                return Ok(());
+            }
+        }
+        self.diag_flush_at = None;
+        let lines = crate::drain_diagnostics_since(&mut self.diag_cursor, 32);
+        if lines.is_empty() {
+            return Ok(());
+        }
+        match self
+            .core
+            .control(0, Control::ReportClientDiagnostics { lines }, now)
+        {
+            Ok(wire) => self.diag_wire = Some(wire),
+            Err(_) => self.diag_wire = None,
         }
         Ok(())
     }
@@ -2095,6 +2133,8 @@ impl Client {
                 self.focused_wheel_lane.clear();
                 self.transient_popup_focused = false;
                 self.caption_menu = None;
+                self.diag_wire = None;
+                self.diag_flush_at = None;
                 self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
                 self.views.occlusion = Default::default();
@@ -2188,6 +2228,15 @@ impl Client {
                 );
                 let is_welcome = matches!(&*event, ServerEvent::Welcome { .. });
                 let is_desktop_ready = matches!(&*event, InputDesktopReady { .. });
+                if self.diag_wire.is_some()
+                    && event.request_id().map(|id| id.get()) == self.diag_wire
+                    && matches!(
+                        &*event,
+                        ServerEvent::ClientDiagnosticsRecorded { .. } | ServerEvent::Error { .. }
+                    )
+                {
+                    self.diag_wire = None;
+                }
                 if embedded
                     && let ServerEvent::Error {
                         attachment: Some(id),
@@ -2633,6 +2682,7 @@ fn run_viewer(
         wake: Arc::new(move || viewer::wake_window(window, thread_id)),
     };
     let frames = Arc::new(Mutex::new(FrameQueue::new()));
+    let diag_cursor = crate::diagnostic_head_seq();
     let local_hevc_decoder = !arguments.software
         && decoder_options.backend == DecoderBackend::D3d11
         && anyremote_windows_video::probe_d3d11_decoder(
@@ -2722,6 +2772,9 @@ fn run_viewer(
         transient_popup_focused: false,
         last_media_error_log: None,
         suppressed_media_errors: 0,
+        diag_cursor,
+        diag_wire: None,
+        diag_flush_at: None,
         directory_dirty: true,
         last_directory: None,
     };
@@ -3099,6 +3152,7 @@ impl ViewerPump {
                 )?;
             }
         }
+        client.flush_client_diagnostics()?;
         client.core.timeout(Instant::now())?;
         client.apply_effects()?;
         let deadline = [
@@ -3113,6 +3167,7 @@ impl ViewerPump {
             client.pointer_route.deadline(),
             client.stream_input_deadline(),
             client.views.occlusion.deadline(),
+            client.diag_flush_at,
             client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
                 .released_input
@@ -3389,6 +3444,9 @@ mod retained_drag_e2e_tests {
             transient_popup_focused: false,
             last_media_error_log: None,
             suppressed_media_errors: 0,
+            diag_cursor: crate::diagnostic_head_seq(),
+            diag_wire: None,
+            diag_flush_at: None,
             directory_dirty: false,
             last_directory: None,
         };

@@ -247,7 +247,10 @@ impl DesktopResume {
 #[cfg(test)]
 mod tests {
     use super::DesktopResume;
-    use crate::{attachment_switch::SelectionTarget, core::{ClientCore, ViewAction}};
+    use crate::{
+        attachment_switch::SelectionTarget,
+        core::{ClientCore, ViewAction},
+    };
     use anyremote_session::{
         Attachment, CleanupResult, InputDesktopState, RequestId, ServerEvent, ViewTarget,
         WindowsSessionInfo, WindowsSessionState,
@@ -284,6 +287,7 @@ mod tests {
                 video_config: false,
                 tray_audio: false,
                 pointer_input: false,
+                client_telemetry: false,
                 video_codecs: Vec::new(),
                 app_audio: false,
                 app_audio_opus10: false,

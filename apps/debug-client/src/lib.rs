@@ -83,6 +83,106 @@ type DiagnosticSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(windows)]
 static DIAGNOSTIC_SINK: std::sync::OnceLock<DiagnosticSink> = std::sync::OnceLock::new();
 
+#[cfg(windows)]
+struct DiagnosticRing {
+    next_seq: u64,
+    entries: std::collections::VecDeque<(u64, String, bool)>,
+}
+
+#[cfg(windows)]
+static DIAGNOSTIC_RING: std::sync::OnceLock<std::sync::Mutex<DiagnosticRing>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+const MAX_DIAGNOSTIC_RING_ENTRIES: usize = 128;
+#[cfg(windows)]
+const MAX_DIAGNOSTIC_WIRE_BYTES: usize = 1024;
+
+#[cfg(windows)]
+fn diagnostic_ring() -> &'static std::sync::Mutex<DiagnosticRing> {
+    DIAGNOSTIC_RING.get_or_init(|| {
+        std::sync::Mutex::new(DiagnosticRing {
+            next_seq: 1,
+            entries: std::collections::VecDeque::with_capacity(MAX_DIAGNOSTIC_RING_ENTRIES),
+        })
+    })
+}
+
+#[cfg(windows)]
+fn sanitize_diagnostic_line(message: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(message.len().min(MAX_DIAGNOSTIC_WIRE_BYTES));
+    for ch in message.chars() {
+        let out = match ch {
+            '\r' | '\n' | '\0' => ' ',
+            other => other,
+        };
+        if cleaned.len() + out.len_utf8() > MAX_DIAGNOSTIC_WIRE_BYTES {
+            break;
+        }
+        cleaned.push(out);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == cleaned.len() {
+        Some(cleaned)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn is_urgent_diagnostic(line: &str) -> bool {
+    line.starts_with("client_pipeline_snapshot ")
+        || line.starts_with("video decoder active:")
+        || line.starts_with("video decoder worker started:")
+        || line.starts_with("client HEVC D3D11 decoder probe:")
+        || line.starts_with("Mapped video uses software")
+        || line.starts_with("video decode error:")
+        || line.starts_with("HEVC runtime decode failed")
+        || line.starts_with("Mapped viewport ")
+        || line.starts_with("dedicated D3D11 device ")
+        || line.starts_with("viewer pump fatal error:")
+}
+
+#[cfg(windows)]
+pub(crate) fn diagnostic_head_seq() -> u64 {
+    diagnostic_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .next_seq
+}
+
+#[cfg(windows)]
+pub(crate) fn peek_diagnostics_since(cursor: u64) -> (usize, bool) {
+    let ring = diagnostic_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0usize;
+    let mut urgent = false;
+    for (seq, _, is_urgent) in &ring.entries {
+        if *seq >= cursor {
+            count += 1;
+            urgent |= *is_urgent;
+        }
+    }
+    (count, urgent)
+}
+
+#[cfg(windows)]
+pub(crate) fn drain_diagnostics_since(cursor: &mut u64, max_lines: usize) -> Vec<String> {
+    let ring = diagnostic_ring().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (seq, line, _) in &ring.entries {
+        if *seq >= *cursor {
+            out.push(line.clone());
+            *cursor = seq.saturating_add(1);
+            if out.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Registers an optional sink receiving diagnostic lines (decoder fallbacks,
 /// mapped viewer errors, video anomalies) when embedded in a GUI application
 /// whose `stderr` is detached.
@@ -93,10 +193,55 @@ pub fn set_diagnostic_sink(sink: DiagnosticSink) {
 
 #[cfg(windows)]
 pub(crate) fn log_diagnostic(message: &str) {
+    if let Some(clean) = sanitize_diagnostic_line(message) {
+        let urgent = is_urgent_diagnostic(&clean);
+        let mut ring = diagnostic_ring().lock().unwrap_or_else(|e| e.into_inner());
+        let seq = ring.next_seq;
+        ring.next_seq = ring.next_seq.saturating_add(1);
+        if ring.entries.len() >= MAX_DIAGNOSTIC_RING_ENTRIES {
+            ring.entries.pop_front();
+        }
+        ring.entries.push_back((seq, clean, urgent));
+    }
     if let Some(sink) = DIAGNOSTIC_SINK.get() {
         sink(message);
     } else {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod diagnostic_ring_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_sanitization_strips_newlines_and_truncates_utf8_cleanly() {
+        assert_eq!(sanitize_diagnostic_line("  \r\n\0  "), None);
+        assert_eq!(
+            sanitize_diagnostic_line("line1\r\nline2\0end").as_deref(),
+            Some("line1  line2 end")
+        );
+        let long_utf8 = "中".repeat(500);
+        let sanitized = sanitize_diagnostic_line(&long_utf8).unwrap();
+        assert!(sanitized.len() <= MAX_DIAGNOSTIC_WIRE_BYTES);
+        assert!(sanitized.chars().all(|c| c == '中'));
+    }
+
+    #[test]
+    fn diagnostic_ring_tracks_cursor_and_urgency() {
+        let mut cursor = diagnostic_head_seq();
+        log_diagnostic("client_stream_stats att=6 fps=30.0");
+        log_diagnostic("video decoder active: attachment=6 backend=d3d11(H.264) size=1920x1080");
+        let (count, urgent) = peek_diagnostics_since(cursor);
+        assert!(count >= 2);
+        assert!(urgent);
+        let drained = drain_diagnostics_since(&mut cursor, 32);
+        assert!(
+            drained
+                .iter()
+                .any(|l| l.contains("video decoder active: attachment=6"))
+        );
+        assert_eq!(peek_diagnostics_since(cursor).0, 0);
     }
 }

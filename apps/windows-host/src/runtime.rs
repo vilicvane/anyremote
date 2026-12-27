@@ -1062,6 +1062,7 @@ impl Runtime {
                             video_config: self.authority.allowed(),
                             tray_audio: self.app_audio && self.desktop_authorized,
                             pointer_input: self.authority.allowed(),
+                            client_telemetry: true,
                             video_codecs: self.video_codecs.clone(),
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1572,7 +1573,8 @@ impl Runtime {
                         && self.ordinary_desktop_ready(),
                     "system notification observation is unavailable"
                 );
-                self.notifications.set_watch(connection, request.id, enabled);
+                self.notifications
+                    .set_watch(connection, request.id, enabled);
             }
             Command::ActivateNotification { notification_id } => {
                 ensure!(
@@ -1601,7 +1603,8 @@ impl Runtime {
                         && self.ordinary_desktop_ready(),
                     "media controls observation is unavailable"
                 );
-                self.media_controls.set_watch(connection, request.id, enabled);
+                self.media_controls
+                    .set_watch(connection, request.id, enabled);
             }
             Command::InvokeMediaControl { window_id, action } => {
                 ensure!(
@@ -1640,6 +1643,17 @@ impl Runtime {
                 self.control_event(
                     connection,
                     ServerEvent::WindowOcclusionSet {
+                        request_id: request.id,
+                    },
+                );
+            }
+            Command::ReportClientDiagnostics { lines } => {
+                for line in lines {
+                    crate::diagnostic!("[client conn={connection}] {line}");
+                }
+                self.control_event(
+                    connection,
+                    ServerEvent::ClientDiagnosticsRecorded {
                         request_id: request.id,
                     },
                 );
@@ -2655,14 +2669,13 @@ impl Runtime {
                         .input
                         .keyboard_state()
                         .epoch;
-                    let allowed = crate::runtime::hit_test::owned_key_ups(
-                        &request.command,
-                        retained_epoch,
-                    ) || crate::runtime::hit_test::drag_modifiers(
-                        &request.command,
-                        retained_epoch,
-                    )
-                    .is_some();
+                    let allowed =
+                        crate::runtime::hit_test::owned_key_ups(&request.command, retained_epoch)
+                            || crate::runtime::hit_test::drag_modifiers(
+                                &request.command,
+                                retained_epoch,
+                            )
+                            .is_some();
                     ensure!(
                         allowed,
                         "retained drag accepts only held motion, drag modifiers, owned key-ups, left release, or Release"
@@ -2714,7 +2727,9 @@ impl Runtime {
                     retained_up_completed = true;
                     return Ok(None);
                 }
-                anyhow::bail!("retained drag accepts only held motion, drag modifiers, owned key-ups, left release, or Release");
+                anyhow::bail!(
+                    "retained drag accepts only held motion, drag modifiers, owned key-ups, left release, or Release"
+                );
             }
             self.state.attachment(connection, request.attachment)?;
             ensure!(
@@ -3432,8 +3447,7 @@ impl Runtime {
         // SAFETY: read-only foreground query on the active input desktop.
         let fg = unsafe { GetForegroundWindow() };
         !fg.0.is_null()
-            && (fg == view.target.hwnd()
-                || view.target.owns_thread_window(fg).unwrap_or(false))
+            && (fg == view.target.hwnd() || view.target.owns_thread_window(fg).unwrap_or(false))
     }
 
     fn observe_background(&mut self) {
@@ -3798,11 +3812,8 @@ impl Runtime {
         retained: &crate::attachment::RetainedDrag,
         original: &anyremote_windows_control::WindowSnapshot,
     ) -> Option<anyremote_windows_control::ThreadDragOwner> {
-        match crate::runtime::hit_test::thread_drag_owner_retry(
-            &retained.input,
-            original,
-            original,
-        ) {
+        match crate::runtime::hit_test::thread_drag_owner_retry(&retained.input, original, original)
+        {
             Ok(Some(
                 owner @ (anyremote_windows_control::ThreadDragOwner::SiblingActive(_)
                 | anyremote_windows_control::ThreadDragOwner::SiblingPending(_)),
@@ -4074,13 +4085,8 @@ impl Runtime {
                 Ok(()) if !text_complete => text,
                 Ok(()) => viewport::pending_restore(),
             };
-            let mut recovery = CleanupRecovery::new(
-                attachment,
-                started,
-                observed,
-                text_complete,
-                broker_notice,
-            );
+            let mut recovery =
+                CleanupRecovery::new(attachment, started, observed, text_complete, broker_notice);
             recovery.observe_parked(!placement_pending);
             recovery.pending(started, pending.clone());
             self.cleanup_recovery = Some(recovery);
@@ -5031,8 +5037,8 @@ mod target_tests {
                     UI::WindowsAndMessaging::{
                         DefWindowProcW, DispatchMessageW, GetWindowLongPtrW, IsWindowVisible, MSG,
                         PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SetForegroundWindow,
-                        ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_KEYDOWN,
-                        WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE,
+                        ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_KEYDOWN, WNDCLASSW,
+                        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE,
                     },
                 },
                 core::w,
