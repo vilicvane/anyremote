@@ -46,14 +46,6 @@ const WTS_FRAGMENT_BYTES: usize = 1600;
 const CHANNEL_FLAG_FIRST: u32 = 1;
 const CHANNEL_FLAG_LAST: u32 = 2;
 const MAX_WEBAUTHN_MESSAGE_BYTES: usize = 256 * 1024;
-/// Steady-state `[MS-RDPEGFX]` ACK cadence (~30 fps cap during active motion,
-/// 0 fps when idle) so `rdpcorets`/`RDPUDD`/`dwm.exe` never hit their unacked
-/// frame stall threshold while keeping loopback RDP overhead minimal.
-const GFX_PACED_ACK_DELAY: Duration = Duration::from_millis(33);
-/// Immediate (0 ms) `[MS-RDPEGFX]` ACK window following connect,
-/// `MS-RDPEDISP` layout changes, and `RDPGFX_RESET_GRAPHICS_PDU`.
-const GFX_IMMEDIATE_WINDOW: Duration = Duration::from_secs(2);
-const MAX_PENDING_GFX_ACKS: usize = 64;
 
 /// Configuration for a loopback RDP connection from Session 0 to `127.0.0.1`.
 pub(crate) struct LoopbackRdpConfig {
@@ -469,9 +461,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut disp_caps_ready = false;
     let mut gfx_dvc_id: Option<u32> = None;
     let mut gfx_sink = RdpGfxSink::default();
-    let mut pending_gfx_acks: VecDeque<(u32, Instant)> = VecDeque::new();
     let mut total_gfx_frames_decoded: u32 = 0;
-    let mut gfx_immediate_until = Instant::now() + GFX_IMMEDIATE_WINDOW;
     let mut audio_dvc_id: Option<u32> = None;
     let mut rdpsnd_dvc_sink = protocol::RdpSndSink::default();
     let mut pending_monitors: Option<Vec<DisplayMonitorSpec>> = None;
@@ -483,41 +473,8 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut fontmap_at: Option<Instant> = None;
     let mut rdpsnd_sink = protocol::RdpSndSink::default();
 
-    let flush_gfx_acks = |stream: &mut CredSspStream,
-                          drdynvc_chan: Option<u16>,
-                          gfx_dvc_id: Option<u32>,
-                          pending: &mut VecDeque<(u32, Instant)>,
-                          total_decoded: &mut u32,
-                          force_all: bool,
-                          now: Instant|
-     -> Result<()> {
-        let (Some(drdynvc), Some(gid)) = (drdynvc_chan, gfx_dvc_id) else {
-            pending.clear();
-            return Ok(());
-        };
-        while let Some(&(frame_id, due)) = pending.front() {
-            if !force_all && now < due {
-                break;
-            }
-            pending.pop_front();
-            *total_decoded = total_decoded.wrapping_add(1);
-            let ack = rdpgfx::build_rdpgfx_frame_ack(gid, frame_id, *total_decoded, 0);
-            stream.write_all_encrypted(&protocol::encode_mcs_send_data(user_id, drdynvc, &ack))?;
-        }
-        Ok(())
-    };
-
     loop {
         if is_event_set(shared.stop_event.0) {
-            let _ = flush_gfx_acks(
-                &mut stream,
-                drdynvc_chan,
-                gfx_dvc_id,
-                &mut pending_gfx_acks,
-                &mut total_gfx_frames_decoded,
-                true,
-                Instant::now(),
-            );
             return Ok(DisconnectReason::Stopped);
         }
 
@@ -535,17 +492,6 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
             };
             match cmd {
                 Command::ApplyMonitors(monitors) => {
-                    let now = Instant::now();
-                    gfx_immediate_until = now + GFX_IMMEDIATE_WINDOW;
-                    flush_gfx_acks(
-                        &mut stream,
-                        drdynvc_chan,
-                        gfx_dvc_id,
-                        &mut pending_gfx_acks,
-                        &mut total_gfx_frames_decoded,
-                        true,
-                        now,
-                    )?;
                     applied_monitors = Some(monitors.clone());
                     if disp_caps_ready
                         && let (Some(drdynvc), Some(did)) = (drdynvc_chan, disp_dvc_id)
@@ -760,11 +706,10 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                         if is_gfx {
                             gfx_dvc_id = Some(ch_id);
                             gfx_sink = RdpGfxSink::default();
-                            pending_gfx_acks.clear();
                             total_gfx_frames_decoded = 0;
-                            gfx_immediate_until = Instant::now() + GFX_IMMEDIATE_WINDOW;
-                            // Advertise RDPGFX capabilities and keep the pipeline
-                            // healthy via paced RDPGFX_FRAME_ACKNOWLEDGE_PDU replies.
+                            // Advertise RDPGFX capabilities; every received END_FRAME
+                            // is acknowledged immediately (0 ms) so rdpcorets/RDPUDD/dwm
+                            // never throttle session composition or WGC below 60 FPS.
                             let caps_pkt = protocol::build_rdpgfx_caps_advertise(ch_id);
                             stream.write_all_encrypted(&protocol::encode_mcs_send_data(
                                 user_id, chan, &caps_pkt,
@@ -807,31 +752,22 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                         } else if Some(ch_id) == gfx_dvc_id {
                             let batch =
                                 gfx_sink.handle_dvc_chunk(cmd == 0x02, first_total_len, data);
-                            let now = Instant::now();
-                            if batch.reset_graphics {
-                                gfx_immediate_until = now + GFX_IMMEDIATE_WINDOW;
-                            }
-                            let immediate = now <= gfx_immediate_until;
+                            // Acknowledge every completed `[MS-RDPEGFX]` frame immediately
+                            // (0 ms, queueDepth = 0) just like native `mstsc.exe`. Holding
+                            // ACKs (even by 33 ms) causes Windows `rdpcorets`/`RDPUDD` to
+                            // backpressure `dwm.exe` and cap live WGC capture at ~32-37 FPS.
                             for frame_id in batch.end_frame_ids {
-                                if pending_gfx_acks.len() >= MAX_PENDING_GFX_ACKS {
-                                    pending_gfx_acks.pop_front();
-                                }
-                                let due = if immediate {
-                                    now
-                                } else {
-                                    now + GFX_PACED_ACK_DELAY
-                                };
-                                pending_gfx_acks.push_back((frame_id, due));
+                                total_gfx_frames_decoded = total_gfx_frames_decoded.wrapping_add(1);
+                                let ack = rdpgfx::build_rdpgfx_frame_ack(
+                                    ch_id,
+                                    frame_id,
+                                    total_gfx_frames_decoded,
+                                    0,
+                                );
+                                stream.write_all_encrypted(&protocol::encode_mcs_send_data(
+                                    user_id, chan, &ack,
+                                ))?;
                             }
-                            flush_gfx_acks(
-                                &mut stream,
-                                drdynvc_chan,
-                                gfx_dvc_id,
-                                &mut pending_gfx_acks,
-                                &mut total_gfx_frames_decoded,
-                                immediate,
-                                now,
-                            )?;
                         } else if Some(ch_id) == audio_dvc_id {
                             for raw in
                                 rdpsnd_dvc_sink.handle_dvc_chunk(cmd == 0x02, first_total_len, data)
@@ -877,7 +813,6 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                             if gfx_dvc_id == Some(ch_id) {
                                 gfx_dvc_id = None;
                                 gfx_sink = RdpGfxSink::default();
-                                pending_gfx_acks.clear();
                             }
                             if audio_dvc_id == Some(ch_id) {
                                 audio_dvc_id = None;
@@ -901,31 +836,14 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
             return Ok(classify_disconnect(last_error_info));
         }
 
-        let now = Instant::now();
-        flush_gfx_acks(
-            &mut stream,
-            drdynvc_chan,
-            gfx_dvc_id,
-            &mut pending_gfx_acks,
-            &mut total_gfx_frames_decoded,
-            now <= gfx_immediate_until,
-            now,
-        )?;
-
-        let wait_ms = pending_gfx_acks.front().map_or(INFINITE, |&(_, due)| {
-            due.saturating_duration_since(now)
-                .as_millis()
-                .clamp(1, u32::MAX as u128) as u32
-        });
-
-        // Pure event-driven wait (INFINITE when idle) until stop, command, socket, or paced ACK.
+        // Pure event-driven wait (INFINITE) until stop, command, or socket activity.
         let handles = [
             shared.stop_event.0,
             shared.cmd_event.0,
             sock_event.as_handle(),
         ];
         // SAFETY: waits on three owned valid event handles.
-        let _ = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+        let _ = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
     }
 }
 

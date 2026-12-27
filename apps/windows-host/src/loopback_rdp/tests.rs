@@ -383,3 +383,24 @@ fn rdpgfx_sink_parses_fragmented_uncompressed_and_zgfx_compressed_frames() {
         }
     );
 }
+
+#[test]
+fn dwm_frame_interval_targets_60hz_and_gfx_sink_reuses_scratch_across_60fps_bursts() {
+    assert_eq!(super::TARGET_DWM_FRAME_INTERVAL_MS, 15);
+
+    let mut sink = RdpGfxSink::default();
+    for frame_id in 1..=120u32 {
+        let mut payload = Vec::new();
+        push_rdpgfx_pdu(&mut payload, 0x000B, &[0, 0, 0, 0, 0, 0, 0, 0]);
+        push_rdpgfx_pdu(&mut payload, 0x000C, &frame_id.to_le_bytes());
+
+        let mut single = Vec::with_capacity(2 + payload.len());
+        single.push(0xE0); // ZGFX_SEGMENTED_SINGLE
+        single.push(0x04); // uncompressed RDP8
+        single.extend_from_slice(&payload);
+
+        let batch = sink.handle_dvc_chunk(true, Some(single.len()), &single);
+        assert_eq!(batch.end_frame_ids, vec![frame_id]);
+        assert!(!batch.reset_graphics);
+    }
+}

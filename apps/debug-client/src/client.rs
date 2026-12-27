@@ -273,12 +273,22 @@ impl Client {
         if self.core.is_desktop() && placement.is_none() {
             self.ime.lost_placement();
         }
+        let previous_active = self.ime.active_target();
         if let Some(command) = self.ime.next_at(
             target,
             authority,
             frame.map(|h| h.mapping_id),
             Instant::now(),
         ) {
+            if matches!(command, anyremote_session::TextCommand::Close { .. }) {
+                crate::log_diagnostic(&format!(
+                    "ime closing lease: active={previous_active:?} desired={target:?} policy={policy:?} foc={} sync={} arm={} geo={}",
+                    self.core.input.focused(),
+                    self.core.input.synchronized(),
+                    self.core.input.arming(),
+                    self.input_geometry_ready(),
+                ));
+            }
             match self.core.text_request(0, command.clone(), Instant::now()) {
                 Ok(wire) => self.ime.sent(wire, &command),
                 Err(error) => {

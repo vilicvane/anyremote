@@ -196,6 +196,57 @@ pub(crate) fn monitor_dpi(target: &TrackedWindow) -> Result<u32> {
     Ok(x)
 }
 
+/// Read the current nominal refresh rate in Hz of a Win32 `HMONITOR` via
+/// `GetMonitorInfoW` + `EnumDisplaySettingsW`. Returns `None` if unavailable
+/// or reported as the Win32 "default" sentinel (`<= 1`).
+pub(crate) fn monitor_refresh_hz(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITORINFOEXW,
+    };
+    use windows::core::PCWSTR;
+
+    if monitor.is_invalid() {
+        return None;
+    }
+
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: read-only monitor info query with initialized cbSize.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        return None;
+    }
+
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `info.szDevice` is NUL-terminated by `GetMonitorInfoW` and `mode.dmSize` is initialized.
+    if !unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(info.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    }
+    .as_bool()
+    {
+        return None;
+    }
+
+    (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+}
+
+/// Read the current nominal refresh rate in Hz of the monitor hosting `hwnd`.
+pub(crate) fn window_refresh_hz(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+
+    // SAFETY: read-only monitor lookup for a window handle.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_refresh_hz(monitor)
+}
+
 fn classify_monitor_fullscreen(
     window: anyremote_windows_control::Rect,
     client: anyremote_windows_control::Rect,

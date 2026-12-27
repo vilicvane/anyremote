@@ -6,13 +6,12 @@
 //! without custom WRDS Session Providers, custom IDD drivers, or `TermService`
 //! restarts.
 //!
-//! Graphics overhead is minimized via paced `[MS-RDPEGFX]` frame
-//! acknowledgements (immediate during startup, `MS-RDPEDISP` layout changes,
-//! `RESET_GRAPHICS`, and teardown; 200 ms paced during steady state), keeping
-//! `RDPUDD`, `dwm.exe`, and hardware D3D11 WGC completely unblocked while
-//! avoiding full-rate RDP bitmap re-encoding overhead. Dynamic multi-monitor
-//! mixed-DPI layouts are driven live through `MS-RDPEDISP`
-//! (`Microsoft::Windows::RDS::DisplayControl`).
+//! Graphics overhead is kept zero when idle and unthrottled when active via
+//! immediate `[MS-RDPEGFX]` frame acknowledgements (`0 ms`), keeping
+//! `RDPUDD`, `dwm.exe`, and hardware D3D11 WGC running at full 60 FPS during
+//! active motion while sleeping on `INFINITE` (`0%` CPU) whenever the desktop
+//! is static. Dynamic multi-monitor mixed-DPI layouts are driven live through
+//! `MS-RDPEDISP` (`Microsoft::Windows::RDS::DisplayControl`).
 
 mod client;
 mod protocol;
@@ -41,13 +40,13 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-/// Default RDP frame interval (17 ms ~= 58.8 Hz) written under
-/// `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\DWMFRAMEINTERVAL`.
+/// Default RDP frame interval (15 ms = Microsoft's documented 60 Hz setting)
+/// written under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\DWMFRAMEINTERVAL`.
 ///
-/// 17 ms avoids harmonic half-rate aliasing against both `max_fps = 60`
-/// (16.67 ms interval -> captures every vblank at ~59 FPS) and `max_fps = 30`
-/// (33.33 ms interval -> captures every 2nd vblank at ~29.4 FPS).
-const TARGET_DWM_FRAME_INTERVAL_MS: u32 = 17;
+/// Setting `15` unlocks a clean `60.00 Hz` (`16.67 ms`) virtual display cadence
+/// that divides evenly into 60 Hz and 120 Hz client panels (2:2:2) without the
+/// 4 Hz beat judder produced by `17` (`58.00 Hz`, `17.24 ms`).
+const TARGET_DWM_FRAME_INTERVAL_MS: u32 = 15;
 
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -112,11 +111,12 @@ pub(crate) fn read_rdp_listen_port() -> u16 {
     3389
 }
 
-/// Ensure `WinStations\DWMFRAMEINTERVAL` is configured to at most 17 ms (~59-60 Hz)
-/// so RDP virtual displays are not capped at the 32 Hz default.
+/// Ensure `WinStations\DWMFRAMEINTERVAL` is configured to at most 15 ms (60 Hz)
+/// so RDP virtual displays are not capped at the 32 Hz default or the legacy
+/// 17 ms (58 Hz) value.
 ///
 /// Takes effect on the next RDP connection without restarting `TermService`.
-/// Preserves any existing user value that is already `<= 17` (for example `15`).
+/// Preserves any existing user value that is already `<= 15`.
 pub(crate) fn ensure_dwm_frame_interval() -> Result<()> {
     let subkey = wide_nul(r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations");
     let value_name = wide_nul("DWMFRAMEINTERVAL");

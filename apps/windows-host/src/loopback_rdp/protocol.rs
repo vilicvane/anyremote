@@ -728,9 +728,12 @@ pub(crate) fn build_dvc_close(dvc_channel_id: u32) -> Vec<u8> {
 
 /// Build `RDPGFX_CAPS_ADVERTISE_PDU` for `Microsoft::Windows::RDS::Graphics`.
 ///
-/// Advertising `VERSION10` + `VERSION8` with `SMALL_CACHE | AVC_DISABLED` and
-/// then withholding `RDPGFX_FRAME_ACKNOWLEDGE_PDU` activates Windows 11's
-/// modern WDDM RDPGFX pipeline while backpressuring server encoding to `0 B/s`.
+/// Advertising `VERSION10` + `VERSION8` with `SMALL_CACHE | AVC_DISABLED`
+/// activates Windows 11's modern WDDM RDPGFX pipeline without competing with
+/// AnyRemote for hardware NVENC sessions; `client.rs` acknowledges every
+/// `RDPGFX_END_FRAME_PDU` immediately (`0 ms`) so `RDPUDD`/`dwm.exe` never
+/// throttle WGC below 60 FPS during active motion while staying idle at 0 FPS
+/// when the desktop is static.
 pub(crate) fn build_rdpgfx_caps_advertise(dvc_channel_id: u32) -> Vec<u8> {
     let mut pdu = Vec::with_capacity(34);
     let total_len: u32 = 8 + 2 + 12 * 2;

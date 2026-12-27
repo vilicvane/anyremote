@@ -575,6 +575,11 @@ impl TextHost {
             ));
         }
         if matches!(command, TextCommand::Close { .. }) {
+            crate::diagnostic!(
+                "text lease close requested: attachment={} generation={}",
+                attachment,
+                generation
+            );
             lease.lifecycle.begin_close(request)?;
             lease.session.close();
             return Ok(());

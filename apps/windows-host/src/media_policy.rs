@@ -86,6 +86,25 @@ pub const ACTIVE_MAX_IN_FLIGHT: u8 = anyremote_session::media::MAX_ACTIVE_VIDEO_
 /// Parked/occluded attachment in-flight frame pipeline ceiling.
 pub const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
+/// Choose WGC's `MinUpdateInterval` producer cap (`max_fps`) for an active
+/// capture given its display's refresh rate in Hz.
+///
+/// - `1..=65 Hz` (including 58-60 Hz `LoopbackRdp` virtual displays and
+///   60 Hz monitors): return `0` (unlimited) so WGC delivers every DWM VBlank
+///   with zero `MinUpdateInterval` aliasing skips.
+/// - `66..=130 Hz` (e.g., 120 Hz): return `90` (`11.11 ms`, centered between
+///   1 VBlank `8.33 ms` and 2 VBlanks `16.67 ms`) for clean 60 FPS with >5.5 ms
+///   of DWM phase-jitter headroom.
+/// - `> 130 Hz` or unknown (e.g., 144/165/240 Hz): return `74` (`13.51 ms`,
+///   above 3 VBlanks at 240 Hz and below 4 VBlanks).
+pub const fn active_wgc_max_fps_for_refresh(refresh_hz: Option<u32>) -> u16 {
+    match refresh_hz {
+        Some(1..=65) => 0,
+        Some(66..=130) => 90,
+        _ => 74,
+    }
+}
+
 /// Host-side video capture/encode quality tier for a mapped window attachment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoTier {
@@ -750,5 +769,24 @@ mod tests {
         assert_eq!(queue.len(), 4);
         assert_eq!(queue.drain_count(), 4);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn active_wgc_max_fps_matches_display_refresh_without_vblank_aliasing() {
+        for hz in [50, 58, 59, 60, 65] {
+            assert_eq!(
+                active_wgc_max_fps_for_refresh(Some(hz)),
+                0,
+                "<=65 Hz display ({hz} Hz) must use unlimited WGC to avoid aliasing skips"
+            );
+        }
+        for hz in [75, 90, 120, 130] {
+            assert_eq!(active_wgc_max_fps_for_refresh(Some(hz)), 90);
+        }
+        for hz in [144, 165, 240] {
+            assert_eq!(active_wgc_max_fps_for_refresh(Some(hz)), 74);
+        }
+        assert_eq!(active_wgc_max_fps_for_refresh(None), 74);
+        assert_eq!(active_wgc_max_fps_for_refresh(Some(0)), 74);
     }
 }

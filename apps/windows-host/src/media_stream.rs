@@ -34,28 +34,31 @@ const MAX_NO_FRAME_RESTARTS: u8 = 3;
 /// arrived before DWM's extended-frame geometry settled.
 const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(250);
 const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
-/// Capture producer limit for the focused/active window. WGC's
-/// `MinUpdateInterval` is a strict lower bound (`10_000_000 / max_fps` 100ns);
-/// setting `60` yields `166,667` (`16.6667 ms`), which is strictly greater than
-/// 2 VBlanks at 120 Hz (`166,666.67`) and 1 VBlank at 60 Hz and quantizes live
-/// capture down to 30-40 FPS under normal DWM jitter. `74` (`13.51 ms`) locks
-/// 60 Hz, 120 Hz (2 VBlanks), and 240 Hz (4 VBlanks) cleanly to 60.0 FPS with
-/// over 3 ms of DWM phase headroom. Parked visible windows step down to 12 FPS,
-/// and completely occluded client windows stay at 2 FPS so taskbar / Alt+Tab
-/// live thumbnails remain fresh at minimal cost.
-const ACTIVE_MAX_FPS: u16 = 74;
+/// Parked visible windows step down to 12 FPS, and completely occluded client
+/// windows stay at 2 FPS so taskbar / Alt+Tab live thumbnails remain fresh at
+/// minimal cost. Active windows select their WGC producer limit from the host
+/// monitor's refresh rate via `active_wgc_max_fps_for_refresh` (`0` = unlimited
+/// on `<= 65 Hz` displays so DWM never skips a VBlank due to `MinUpdateInterval`
+/// jitter; `90` on 120 Hz; `74` on >130 Hz).
 const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
 /// Wait after the last active motion frame before emitting one low-QP static
 /// settle refinement pass (zero standing timer once settled).
 const IDLE_SETTLE_DELAY: Duration = Duration::from_millis(180);
 
-fn target_fps(tier: VideoTier) -> u16 {
+fn target_fps(tier: VideoTier, refresh_hz: Option<u32>) -> u16 {
     match tier {
-        VideoTier::Active => ACTIVE_MAX_FPS,
+        VideoTier::Active => {
+            anyremote_windows_host::media_policy::active_wgc_max_fps_for_refresh(refresh_hz)
+        }
         VideoTier::Background => BACKGROUND_MAX_FPS,
         VideoTier::Occluded => OCCLUDED_MAX_FPS,
     }
+}
+
+fn target_fps_for_hwnd(tier: VideoTier, hwnd: HWND) -> u16 {
+    let refresh_hz = (tier == VideoTier::Active).then(|| native::window_refresh_hz(hwnd)).flatten();
+    target_fps(tier, refresh_hz)
 }
 
 fn start_surface_capture(
@@ -379,8 +382,8 @@ impl MediaStream {
         self.video_tier = tier;
         self.delivery
             .set_max_in_flight(in_flight_limit(tier, self.rate_scale_pct));
-        let max_fps = target_fps(tier);
         for surface in self.surfaces.values_mut() {
+            let max_fps = target_fps_for_hwnd(tier, surface.target.hwnd());
             surface.set_max_fps(max_fps);
         }
         if tier == VideoTier::Active && self.degraded_reference {
@@ -428,16 +431,26 @@ impl MediaStream {
         for member in members {
             let id = member.target.id().value();
             if let Some(surface) = self.surfaces.get_mut(&id) {
+                let moved_or_resized = surface.last_layout_revision
+                    != member.snapshot.layout_revision
+                    || surface.last_observed.position_revision
+                        != member.snapshot.position_revision;
                 if surface.last_layout_revision != member.snapshot.layout_revision {
                     surface.last_layout_revision = member.snapshot.layout_revision;
                     surface.restarts = 0;
                 }
                 surface.last_observed = member.snapshot.clone();
+                if moved_or_resized && self.video_tier == VideoTier::Active {
+                    surface.set_max_fps(target_fps_for_hwnd(
+                        self.video_tier,
+                        surface.target.hwnd(),
+                    ));
+                }
                 self.delivery
                     .dirty(surface.observe(&member.snapshot, self.allow_translation));
             } else {
                 let wake = (self.thread, self.wake);
-                let max_fps = target_fps(self.video_tier);
+                let max_fps = target_fps_for_hwnd(self.video_tier, member.target.hwnd());
                 let capture = start_surface_capture(
                     self.device.clone(),
                     member.target.hwnd(),
@@ -830,15 +843,25 @@ mod tests {
     use super::*;
     #[test]
     fn active_wgc_interval_clears_60hz_120hz_and_240hz_vblank_cadence() {
-        let fps = target_fps(VideoTier::Active);
-        let interval_100ns = 10_000_000_u32.div_ceil(u32::from(fps));
-        // Strictly above 1 VBlank at 120 Hz (83,333) and 3 VBlanks at 240 Hz (125,000),
-        // and comfortably below 2 VBlanks at 120 Hz / 1 VBlank at 60 Hz (166,667)
-        // with >= 3 ms of DWM phase-jitter headroom.
-        assert!(interval_100ns > 125_000);
-        assert!(interval_100ns <= 136_000);
-        assert_eq!(target_fps(VideoTier::Background), BACKGROUND_MAX_FPS);
-        assert_eq!(target_fps(VideoTier::Occluded), OCCLUDED_MAX_FPS);
+        // 58-60 Hz displays (including LoopbackRdp) use unlimited (0) so DWM
+        // delivers every VBlank with zero MinUpdateInterval aliasing skips.
+        assert_eq!(target_fps(VideoTier::Active, Some(58)), 0);
+        assert_eq!(target_fps(VideoTier::Active, Some(60)), 0);
+        assert_eq!(target_fps(VideoTier::Active, Some(65)), 0);
+
+        // 120 Hz sits centered between 1 VBlank (83,333) and 2 VBlanks (166,667).
+        let fps_120 = target_fps(VideoTier::Active, Some(120));
+        let interval_120 = 10_000_000_u32.div_ceil(u32::from(fps_120));
+        assert!(interval_120 > 100_000 && interval_120 < 120_000);
+
+        // 240 Hz / unknown clears 3 VBlanks (125,000) and stays below 4 VBlanks (166,667).
+        let fps_240 = target_fps(VideoTier::Active, Some(240));
+        let interval_240 = 10_000_000_u32.div_ceil(u32::from(fps_240));
+        assert!(interval_240 > 125_000 && interval_240 <= 136_000);
+        assert_eq!(target_fps(VideoTier::Active, None), fps_240);
+
+        assert_eq!(target_fps(VideoTier::Background, Some(60)), BACKGROUND_MAX_FPS);
+        assert_eq!(target_fps(VideoTier::Occluded, Some(60)), OCCLUDED_MAX_FPS);
     }
 
     #[test]
