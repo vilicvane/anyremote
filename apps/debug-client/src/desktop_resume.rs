@@ -46,6 +46,29 @@ impl DesktopResume {
         self.opening.is_some() || !self.saved.is_empty()
     }
 
+    pub fn target_for_old_attachment(&self, attachment: u64) -> Option<SelectionTarget> {
+        self.opening
+            .iter()
+            .chain(self.saved.iter())
+            .find(|saved| saved.old.id == attachment)
+            .map(|saved| SelectionTarget::from(saved.old.target))
+    }
+
+    pub fn drop_target(&mut self, target: SelectionTarget) {
+        self.saved
+            .retain(|s| SelectionTarget::from(s.old.target) != target);
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|s| SelectionTarget::from(s.old.target) == target)
+        {
+            self.opening = None;
+        }
+        if self.saved.is_empty() && self.opening.is_none() {
+            *self = Self::default();
+        }
+    }
+
     pub fn apply_view_action(&mut self, action: ViewAction, core: &ClientCore) {
         match action {
             ViewAction::OpenWindow(window_id) => {
@@ -96,12 +119,11 @@ impl DesktopResume {
                 let session = (connection, grant.generation, grant.session_identity.clone());
                 // A second interruption may happen midway through a restore.
                 // Keep the remaining retired sources, but require new retirement
-                // evidence for every attachment that actually reopened.
+                // evidence for every attachment that actually reopened. Always
+                // snapshot live `core.retained` views even if a focus/view
+                // transition happened to be in flight when UAC popped up.
                 if self.session.as_ref() != Some(&session) {
                     *self = Self::default();
-                    if core.switching.busy() || core.view_transition() {
-                        return;
-                    }
                 }
                 self.session = Some(session);
                 if let Some(in_flight) = self.opening.take() {
@@ -219,5 +241,135 @@ impl DesktopResume {
         }
         *self = Self::default();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DesktopResume;
+    use crate::{attachment_switch::SelectionTarget, core::{ClientCore, ViewAction}};
+    use anyremote_session::{
+        Attachment, CleanupResult, InputDesktopState, RequestId, ServerEvent, ViewTarget,
+        WindowsSessionInfo, WindowsSessionState,
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn observe_preserves_retained_views_even_when_uac_interrupts_active_view_transition() {
+        let now = Instant::now();
+        let mut core = ClientCore::new(None);
+        core.connect(1).unwrap();
+        core.on_connected();
+        core.server(
+            ServerEvent::Welcome {
+                version: anyremote_session::PROTOCOL_VERSION,
+                session_id: 1,
+                connection_id: 1,
+                window_close: true,
+                window_mode_control: true,
+                desktop_text: false,
+                mapped_pointer_gestures: false,
+                mapped_window_layout: true,
+                workspace_displays: false,
+                workspace_launch: false,
+                exclusive_session: true,
+                tray_icons: true,
+                hover_pointer: true,
+                cursor_shape: true,
+                clipboard_exchange: false,
+                clipboard_sync: false,
+                notifications: false,
+                media_controls: false,
+                window_occlusion: false,
+                video_config: false,
+                video_codecs: Vec::new(),
+                app_audio: false,
+                app_audio_opus10: false,
+                microphone: false,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::WindowsSessionChanged {
+                status: WindowsSessionInfo {
+                    windows_session_id: 1,
+                    session_identity: "0".repeat(64),
+                    state: WindowsSessionState::RemoteAllowed,
+                    revision: 1,
+                    generation: 1,
+                    reason: None,
+                    cleanup: CleanupResult::Complete,
+                },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::InputDesktopChanged {
+                revision: 1,
+                state: InputDesktopState::DefaultActive,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::InputDesktopReady { revision: 1 }, now)
+            .unwrap();
+        let mut w1 = crate::test_support::window(true, 1);
+        w1.window_id = 101;
+        let mut w2 = crate::test_support::window(false, 2);
+        w2.window_id = 202;
+        core.server(
+            ServerEvent::Windows {
+                request_id: RequestId::new(1).unwrap(),
+                windows: vec![w1, w2],
+            },
+            now,
+        )
+        .unwrap();
+        let att1 = Attachment {
+            id: 10,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: 1,
+                window_id: 101,
+            },
+        };
+        let att2 = Attachment {
+            id: 11,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: 2,
+                window_id: 202,
+            },
+        };
+        core.retained.insert(att1.id, att1.clone());
+        core.retained.insert(att2.id, att2.clone());
+        core.attachment = Some(att1.clone());
+
+        // Start a view transition right before UAC arrives.
+        core.request_native_view(ViewAction::Select(att2.id), now)
+            .unwrap();
+        assert!(core.view_transition());
+
+        let mut resume = DesktopResume::default();
+        resume.observe(
+            &core,
+            &ServerEvent::InputDesktopChanged {
+                revision: 2,
+                state: InputDesktopState::WinlogonDesktop,
+            },
+            |_| None,
+        );
+
+        assert!(resume.has_pending());
+        assert_eq!(
+            resume.target_for_old_attachment(10),
+            Some(SelectionTarget::Window(101))
+        );
+        assert_eq!(
+            resume.target_for_old_attachment(11),
+            Some(SelectionTarget::Window(202))
+        );
     }
 }

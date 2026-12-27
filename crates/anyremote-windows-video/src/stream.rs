@@ -808,4 +808,149 @@ mod tests {
         assert_eq!(p.description().coded_size().unwrap(), [304, 208]);
         assert!(validate_limits(p.description(), [60, 1], 1024, 512).is_err());
     }
+
+    #[test]
+    fn progressive_static_refinement_improves_low_bitrate_scene_psnr() {
+        use crate::Cancellation;
+        use anyremote_windows_graphics::DevicePolicy;
+        use std::time::{Duration, Instant};
+
+        let Ok(device) = Device::new(DevicePolicy::Hardware) else {
+            return;
+        };
+        let size = [1920u32, 1080u32];
+        let mut bgra = vec![0u8; (size[0] * size[1] * 4) as usize];
+        // High-frequency crisp text/grid pattern that blurs noticeably at low bitrate.
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let idx = ((y * size[0] + x) * 4) as usize;
+                let cell = ((x / 7) ^ (y / 9)) & 1;
+                let glyph = ((x % 7 == 1 || y % 9 == 1) && ((x / 14 + y / 18) % 3 != 0)) as u8;
+                let v = if glyph != 0 {
+                    235u8
+                } else if cell != 0 {
+                    32u8
+                } else {
+                    18u8
+                };
+                bgra[idx] = v;
+                bgra[idx + 1] = if glyph != 0 { 245 } else { v };
+                bgra[idx + 2] = if glyph != 0 && (x / 28) % 2 == 0 {
+                    180
+                } else {
+                    v
+                };
+                bgra[idx + 3] = 255;
+            }
+        }
+        let image = device
+            .upload(PixelFormat::Bgra8, size, &bgra, size[0] * 4)
+            .unwrap();
+        let luma_psnr = |decoded: &[u8]| -> f64 {
+            let mut mse = 0.0f64;
+            let count = (size[0] * size[1]) as usize;
+            for i in 0..count {
+                let r0 = f64::from(bgra[i * 4 + 2]);
+                let g0 = f64::from(bgra[i * 4 + 1]);
+                let b0 = f64::from(bgra[i * 4]);
+                let y0 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+                let r1 = f64::from(decoded[i * 4 + 2]);
+                let g1 = f64::from(decoded[i * 4 + 1]);
+                let b1 = f64::from(decoded[i * 4]);
+                let y1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1;
+                let d = y0 - y1;
+                mse += d * d;
+            }
+            mse /= count as f64;
+            if mse <= 1e-9 {
+                99.0
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            }
+        };
+
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let desc = StreamDescription {
+                stream_id: 1,
+                generation: 1,
+                size,
+            };
+            let opts = EncoderOptions {
+                backend: EncoderBackend::Hardware,
+                codec,
+                frame_rate: [60, 1],
+                bitrate: 1_500_000,
+                peak_bitrate: Some(2_250_000),
+                gop_frames: 600,
+                ..Default::default()
+            };
+            let Ok(mut enc) = Encoder::new(device.clone(), desc, opts) else {
+                continue;
+            };
+            let mut dec = Decoder::new(
+                device.clone(),
+                DecoderOptions {
+                    backend: DecoderBackend::D3d11,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let cancel = Cancellation::new().unwrap();
+            let wait = || Wait {
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancellation: &cancel,
+            };
+
+            // Frame 0: blurry low-bitrate initial scene switch (IDR at 1.5 Mbps).
+            let f0 = enc
+                .encode(
+                    &image,
+                    FrameTiming {
+                        timestamp_100ns: 1_000_000,
+                        duration_100ns: 166_667,
+                    },
+                    wait(),
+                )
+                .unwrap();
+            let d0 = dec.decode(&f0, wait()).unwrap().image().readback().unwrap();
+            let psnr0 = luma_psnr(&d0);
+
+            // Now temporarily bump bitrate to 28 Mbps (static settle boost) and encode 8 P-frames.
+            enc.set_bitrate(28_000_000, Some(42_000_000)).unwrap();
+            enc.set_max_qp(Some(16)).unwrap();
+            let mut trace_boost = String::new();
+            let mut psnrs = Vec::new();
+            for step in 1..=8i64 {
+                let fp = enc
+                    .encode(
+                        &image,
+                        FrameTiming {
+                            timestamp_100ns: 1_000_000 + step * 166_667,
+                            duration_100ns: 166_667,
+                        },
+                        wait(),
+                    )
+                    .unwrap();
+                let dp = dec.decode(&fp, wait()).unwrap().image().readback().unwrap();
+                let psnr = luma_psnr(&dp);
+                psnrs.push(psnr);
+                trace_boost.push_str(&format!(
+                    " p{step}={psnr:.1}dB/{:.1}KB",
+                    fp.data().len() as f64 / 1024.0
+                ));
+            }
+            // Restore bitrate back to 1.5 Mbps and MaxQP back to default.
+            enc.set_bitrate(1_500_000, Some(2_250_000)).unwrap();
+            enc.set_max_qp(None).unwrap();
+
+            eprintln!(
+                "{codec:?} BOOST(1.5M->28M P-frames): f0={psnr0:.1}dB/{:.1}KB{trace_boost}",
+                f0.data().len() as f64 / 1024.0
+            );
+            assert!(
+                *psnrs.last().unwrap() > psnr0 + 8.0,
+                "{codec:?} progressive static refinement did not sharpen enough: f0={psnr0:.1} -> {psnrs:?}"
+            );
+        }
+    }
 }

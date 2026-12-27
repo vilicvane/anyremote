@@ -25,7 +25,18 @@ use windows::Win32::{
 };
 
 pub(crate) mod native;
-const MAX_CAPTURES: usize = 8;
+const MAX_CAPTURES: usize = anyremote_session::MAX_MAPPED_WINDOWS;
+
+#[derive(Debug)]
+pub(crate) struct AudioBusy(&'static str);
+
+impl std::fmt::Display for AudioBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AudioBusy {}
 const QUEUED_PACKETS: usize = 24;
 pub(crate) const PACKET_AGE: Duration = Duration::from_millis(300);
 /// Trailing silence kept after sound stops (200 ms at 48 kHz) so the remote
@@ -200,17 +211,16 @@ impl Audio {
     }
 
     pub(crate) fn check_start(&self, connection: u64, attachment: u64) -> Result<()> {
-        ensure!(
-            self.slots.len() < MAX_CAPTURES,
-            "APP audio capture limit reached"
-        );
-        ensure!(
-            !self
-                .slots
-                .values()
-                .any(|s| s.scope.connection == connection && s.scope.attachment == attachment),
-            "previous APP audio for this attachment has not stopped"
-        );
+        if self.slots.len() >= MAX_CAPTURES {
+            return Err(AudioBusy("APP audio capture limit reached").into());
+        }
+        if self
+            .slots
+            .values()
+            .any(|s| s.scope.connection == connection && s.scope.attachment == attachment)
+        {
+            return Err(AudioBusy("previous APP audio for this attachment has not stopped").into());
+        }
         Ok(())
     }
 

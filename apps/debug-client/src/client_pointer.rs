@@ -450,6 +450,8 @@ impl Client {
             return Ok(());
         };
         self.pending_focused_move = None;
+        self.last_sent_focused_move = None;
+        self.last_sent_hover = None;
         self.pending_hover = Some((attachment, header.mapping_id, point));
         self.flush_hover()
     }
@@ -802,7 +804,12 @@ impl Client {
             .core
             .send_pointer(vec![0], mapping, Pointer::Move(point), now)?
         {
+            let retries = self
+                .last_sent_focused_move
+                .filter(|&(_, prev, _)| prev == point)
+                .map_or(0, |(_, _, r)| r);
             self.pending_focused_move = None;
+            self.last_sent_focused_move = Some((wire.get(), point, retries));
             self.focused_move_lane.record_sent(wire.get(), now);
         }
         Ok(())
@@ -815,6 +822,7 @@ impl Client {
         {
             self.hover_lane.clear();
             self.pending_hover = None;
+            self.last_sent_hover = None;
             return Ok(());
         }
         let Some((attachment, mapping_id, point)) = self.pending_hover else {
@@ -822,17 +830,33 @@ impl Client {
         };
         if !self.core.retained.contains_key(&attachment) {
             self.pending_hover = None;
+            self.last_sent_hover = None;
             return Ok(());
         }
         let now = Instant::now();
         if !self.can_flush_hover_stream(attachment) || !self.hover_lane.can_send(now) {
             return Ok(());
         }
+        // Always refresh `mapping_id` from the latest presented frame of this
+        // attachment so a retried or coalesced final hover never submits a stale
+        // mapping after a popup or animation frame arrives.
+        let live_mapping_id = if self.view.attachment == Some(attachment) {
+            self.view.video.header().map_or(mapping_id, |h| h.mapping_id)
+        } else {
+            self.views
+                .parked_mapping_id(attachment)
+                .unwrap_or(mapping_id)
+        };
         if let Some(wire) = self
             .core
-            .send_hover(attachment, mapping_id, point, now)?
+            .send_hover(attachment, live_mapping_id, point, now)?
         {
+            let retries = self
+                .last_sent_hover
+                .filter(|&(_, prev_att, prev_pt, _)| prev_att == attachment && prev_pt == point)
+                .map_or(0, |(_, _, _, r)| r);
             self.pending_hover = None;
+            self.last_sent_hover = Some((wire.get(), attachment, point, retries));
             self.hover_lane.record_sent(wire.get(), now);
         }
         Ok(())
@@ -1094,13 +1118,20 @@ impl Client {
             // active retained left-drag moves/UP above may route through it.
             return Ok(());
         }
+        let idle_move_or_wheel = match &event {
+            viewer::Event::Move(s) | viewer::Event::Wheel(s, ..) => {
+                s.buttons == 0 && s.contact == 0
+            }
+            _ => false,
+        };
+        let needs_hover_fallback = idle_move_or_wheel
+            && ((!self.core.is_desktop() && !self.core.foreground())
+                || (!self.core.input.synchronized() && !self.core.input.arming()));
         if !self.input_geometry_ready()
             || !self.core.remote_allowed()
             || !self.core.input.focused()
             || self.core.switching.busy()
-            || (matches!(&event, viewer::Event::Move(s) if s.buttons == 0 && s.contact == 0)
-                && !self.core.is_desktop()
-                && !self.core.foreground())
+            || needs_hover_fallback
         {
             if let viewer::Event::Move(sample) = event
                 && let (Some(attachment), Some(header)) =
@@ -1570,7 +1601,9 @@ impl Client {
         self.released_input = None;
         self.recent_client_hit = None;
         self.pending_hover = None;
+        self.last_sent_hover = None;
         self.pending_focused_move = None;
+        self.last_sent_focused_move = None;
         self.focused_move_lane.clear();
         self.pending_focused_wheel = None;
         self.focused_wheel_lane.clear();
@@ -2018,6 +2051,8 @@ impl Client {
             && !self.mapped_input.has_pending()
         {
             self.pending_hover = None;
+            self.last_sent_hover = None;
+            self.last_sent_focused_move = None;
             self.pending_focused_move = Some(point);
             return self.flush_focused_move();
         }
@@ -2054,6 +2089,56 @@ impl Client {
         self.pointer(0, pointer)
     }
     pub(super) fn observe_pointer(&mut self, event: &ServerEvent) -> Result<()> {
+        if let ServerEvent::InputResult {
+            request_id,
+            outcome,
+            ..
+        } = event
+        {
+            let wire = request_id.get();
+            if let Some((sent_wire, point, retries)) = self.last_sent_focused_move
+                && sent_wire == wire
+            {
+                if matches!(outcome, anyremote_session::InputOutcome::Accepted) {
+                    self.last_sent_focused_move = None;
+                } else if self.pending_focused_move.is_none()
+                    && retries < 2
+                    && self.can_flush_focused_stream()
+                {
+                    // Re-queue the final resting cursor position once a stale
+                    // mapping rejection arrives so Chrome tab hover cards never
+                    // freeze on a previous tab after the mouse stops moving.
+                    self.last_sent_focused_move = Some((0, point, retries + 1));
+                    self.pending_focused_move = Some(point);
+                } else {
+                    self.last_sent_focused_move = None;
+                }
+            }
+            if let Some((sent_wire, attachment, point, retries)) = self.last_sent_hover
+                && sent_wire == wire
+            {
+                if matches!(outcome, anyremote_session::InputOutcome::Accepted) {
+                    self.last_sent_hover = None;
+                } else if self.pending_hover.is_none()
+                    && retries < 2
+                    && self.can_flush_hover_stream(attachment)
+                {
+                    let live_mapping_id = if self.view.attachment == Some(attachment) {
+                        self.view.video.header().map(|h| h.mapping_id)
+                    } else {
+                        self.views.parked_mapping_id(attachment)
+                    };
+                    if let Some(mapping_id) = live_mapping_id {
+                        self.last_sent_hover = Some((0, attachment, point, retries + 1));
+                        self.pending_hover = Some((attachment, mapping_id, point));
+                    } else {
+                        self.last_sent_hover = None;
+                    }
+                } else {
+                    self.last_sent_hover = None;
+                }
+            }
+        }
         if let ServerEvent::InputResult {
             request_id,
             attachment,
@@ -2642,10 +2727,12 @@ mod tests {
             ime_unavailable: false,
             pending_hover: None,
             hover_lane: Default::default(),
+            last_sent_hover: None,
             pending_hover_wheel: None,
             hover_wheel_lane: Default::default(),
             pending_focused_move: None,
             focused_move_lane: Default::default(),
+            last_sent_focused_move: None,
             pending_focused_wheel: None,
             focused_wheel_lane: Default::default(),
             transient_popup_focused: false,

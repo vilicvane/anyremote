@@ -223,7 +223,7 @@ pub enum WindowHit {
 }
 
 /// Locally authorized source of a view. IDs never expose native handles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ViewTarget {
     Window { app_id: u64, window_id: u64 },
     Desktop { display_id: u64 },

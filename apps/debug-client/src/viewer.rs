@@ -2652,6 +2652,44 @@ impl Viewer {
         Ok(())
     }
 
+    /// Suspends a mapped HWND across a temporary UAC / secure-desktop
+    /// interruption: drops capture, modal loops, and stale hit-test metadata
+    /// while keeping the top-level HWND, taskbar entry, and last DXGI frame
+    /// visibly frozen on screen.
+    pub(crate) fn suspend_mapping(&self) {
+        self.end_feedback();
+        let _scope = self.state.enter();
+        popup::clear();
+        self.state.last_frame_click.set(None);
+        self.state.resize_anchor.set(None);
+        self.state.mapped_view.set(None);
+        self.state.presented.take();
+        layout::changed();
+        // SAFETY: cancels capture/modal state only on this GUI thread's owned HWND.
+        unsafe {
+            if self.state.modal_depth.get() != 0 {
+                let _ = PostMessageW(Some(self.hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            }
+            let capture = GetCapture();
+            if capture == self.surface || capture == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    /// Re-binds a suspended mapped HWND in-place to its resumed host attachment
+    /// without destroying or recreating the local window or flickering the taskbar.
+    pub(crate) fn rebind_mapping(&self, attachment: u64, is_window: bool) {
+        let _scope = self.state.enter();
+        // SAFETY: query live DPI of this GUI thread's owned top-level HWND.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
+        self.state.mapped_view.set(is_window.then_some(MappedView {
+            attachment,
+            dpi,
+            last_viewport: None,
+        }));
+    }
+
     pub fn clear_surface(&self) {
         self.end_feedback();
         let _scope = self.state.enter();

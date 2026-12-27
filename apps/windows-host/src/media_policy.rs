@@ -89,18 +89,18 @@ pub const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 /// Choose WGC's `MinUpdateInterval` producer cap (`max_fps`) for an active
 /// capture given its display's refresh rate in Hz.
 ///
-/// - `1..=65 Hz` (including 58-60 Hz `LoopbackRdp` virtual displays and
-///   60 Hz monitors): return `0` (unlimited) so WGC delivers every DWM VBlank
-///   with zero `MinUpdateInterval` aliasing skips.
-/// - `66..=130 Hz` (e.g., 120 Hz): return `90` (`11.11 ms`, centered between
+/// - `1..=70 Hz` (including 58–66 Hz `LoopbackRdp` virtual displays with
+///   `DWMFRAMEINTERVAL=15..=17` and 60 Hz monitors): return `0` (unlimited) so
+///   WGC delivers every DWM VBlank with zero `MinUpdateInterval` aliasing skips.
+/// - `71..=130 Hz` (e.g., 120 Hz): return `90` (`11.11 ms`, centered between
 ///   1 VBlank `8.33 ms` and 2 VBlanks `16.67 ms`) for clean 60 FPS with >5.5 ms
 ///   of DWM phase-jitter headroom.
 /// - `> 130 Hz` or unknown (e.g., 144/165/240 Hz): return `74` (`13.51 ms`,
 ///   above 3 VBlanks at 240 Hz and below 4 VBlanks).
 pub const fn active_wgc_max_fps_for_refresh(refresh_hz: Option<u32>) -> u16 {
     match refresh_hz {
-        Some(1..=65) => 0,
-        Some(66..=130) => 90,
+        Some(1..=70) => 0,
+        Some(71..=130) => 90,
         _ => 74,
     }
 }
@@ -773,14 +773,14 @@ mod tests {
 
     #[test]
     fn active_wgc_max_fps_matches_display_refresh_without_vblank_aliasing() {
-        for hz in [50, 58, 59, 60, 65] {
+        for hz in [50, 58, 59, 60, 65, 66, 70] {
             assert_eq!(
                 active_wgc_max_fps_for_refresh(Some(hz)),
                 0,
-                "<=65 Hz display ({hz} Hz) must use unlimited WGC to avoid aliasing skips"
+                "<=70 Hz display ({hz} Hz) must use unlimited WGC to avoid aliasing skips"
             );
         }
-        for hz in [75, 90, 120, 130] {
+        for hz in [71, 75, 90, 120, 130] {
             assert_eq!(active_wgc_max_fps_for_refresh(Some(hz)), 90);
         }
         for hz in [144, 165, 240] {

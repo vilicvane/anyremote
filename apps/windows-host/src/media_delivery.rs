@@ -7,10 +7,102 @@ use anyhow::{Context, Result};
 use anyremote_session::media::{VideoFrame, VideoHeader, ViewMapping};
 use anyremote_windows_graphics::Image;
 use anyremote_windows_video::{AlphaPlane, Cancellation};
+use std::time::{Duration, Instant};
 
 pub(crate) use anyremote_windows_host::media_policy::{
     ACTIVE_MAX_IN_FLIGHT, BACKGROUND_MAX_IN_FLIGHT, in_flight_limit,
 };
+
+const ACTIVE_SETTLE_DELAYS_MS: &[u64] = &[90, 90, 110, 130, 160, 200];
+const BACKGROUND_SETTLE_DELAYS_MS: &[u64] = &[180, 220, 260, 300];
+/// Once VBV has had two passes to drain and sharpen, a tiny skip-MB P-frame
+/// (< 1 KiB) indicates the static scene has already converged cleanly.
+const SETTLE_CONVERGED_BYTES: usize = 1024;
+
+/// Bounded progressive static refinement scheduler shared by window and monitor
+/// streams. Emits a short sequence of low-QP refinement P-frames only while the
+/// wire is completely idle (`sending == 0`), immediately cancels on new motion,
+/// and leaves zero standing timers once converged or finished.
+#[derive(Default)]
+pub(crate) struct StaticRefinement {
+    last_motion_at: Option<Instant>,
+    next_at: Option<Instant>,
+    stage: usize,
+}
+
+impl StaticRefinement {
+    fn schedule_for(tier: VideoTier) -> &'static [u64] {
+        match tier {
+            VideoTier::Active => ACTIVE_SETTLE_DELAYS_MS,
+            VideoTier::Background => BACKGROUND_SETTLE_DELAYS_MS,
+            VideoTier::Occluded => &[],
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.next_at = None;
+        self.stage = 0;
+    }
+
+    pub fn on_motion(&mut self) {
+        self.next_at = None;
+        self.stage = 0;
+    }
+
+    pub fn arm(&mut self, tier: VideoTier, now: Instant) {
+        self.last_motion_at = Some(now);
+        let schedule = Self::schedule_for(tier);
+        if let Some(&delay_ms) = schedule.first() {
+            self.stage = 0;
+            self.next_at = Some(now + Duration::from_millis(delay_ms));
+        } else {
+            self.cancel();
+        }
+    }
+
+    pub fn on_settle_completed(&mut self, tier: VideoTier, encoded_bytes: usize, now: Instant) {
+        let next_stage = self.stage.saturating_add(1);
+        let schedule = Self::schedule_for(tier);
+        if (next_stage >= 3 && encoded_bytes < SETTLE_CONVERGED_BYTES)
+            || next_stage >= schedule.len()
+        {
+            self.cancel();
+            return;
+        }
+        self.stage = next_stage;
+        self.next_at = Some(now + Duration::from_millis(schedule[next_stage]));
+    }
+
+    pub fn take_due(&mut self, tier: VideoTier, delivery_idle: bool, now: Instant) -> bool {
+        if tier == VideoTier::Occluded || !delivery_idle {
+            return false;
+        }
+        if self.next_at.is_some_and(|at| now >= at) {
+            self.next_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wait_ms(&self, tier: VideoTier, delivery_idle: bool, now: Instant) -> Option<u32> {
+        if tier == VideoTier::Occluded || !delivery_idle {
+            return None;
+        }
+        self.next_at.map(|at| {
+            at.saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(u32::MAX - 1)) as u32
+        })
+    }
+
+    pub fn timestamp_advance_100ns(&self) -> i64 {
+        self.last_motion_at.map_or(0, |at| {
+            (at.elapsed().as_nanos() / 100).min(10_000_000) as i64
+        })
+    }
+}
 
 struct Delivery {
     dirty: bool,
@@ -556,5 +648,46 @@ mod tests {
             in_flight_limit(VideoTier::Occluded, 100),
             BACKGROUND_MAX_IN_FLIGHT
         );
+    }
+
+    #[test]
+    fn static_refinement_progresses_converges_and_cancels_on_motion() {
+        let mut refine = StaticRefinement::default();
+        let t0 = Instant::now();
+
+        // Occluded tier never schedules refinement timers.
+        refine.arm(VideoTier::Occluded, t0);
+        assert_eq!(refine.wait_ms(VideoTier::Occluded, true, t0), None);
+        assert!(!refine.take_due(VideoTier::Occluded, true, t0 + Duration::from_secs(1)));
+
+        // Active tier arms first pass at 90ms and respects delivery_idle gating.
+        refine.arm(VideoTier::Active, t0);
+        assert_eq!(refine.wait_ms(VideoTier::Active, false, t0), None);
+        assert!(!refine.take_due(VideoTier::Active, false, t0 + Duration::from_millis(200)));
+        assert_eq!(refine.wait_ms(VideoTier::Active, true, t0), Some(90));
+        assert!(!refine.take_due(VideoTier::Active, true, t0 + Duration::from_millis(89)));
+        assert!(refine.take_due(VideoTier::Active, true, t0 + Duration::from_millis(90)));
+
+        // First two passes still advance even on small frames (NVENC VBV drain phase).
+        let t1 = t0 + Duration::from_millis(90);
+        refine.on_settle_completed(VideoTier::Active, 128, t1);
+        assert_eq!(refine.wait_ms(VideoTier::Active, true, t1), Some(90));
+        assert!(refine.take_due(VideoTier::Active, true, t1 + Duration::from_millis(90)));
+
+        let t2 = t1 + Duration::from_millis(90);
+        refine.on_settle_completed(VideoTier::Active, 128, t2);
+        assert_eq!(refine.wait_ms(VideoTier::Active, true, t2), Some(110));
+        assert!(refine.take_due(VideoTier::Active, true, t2 + Duration::from_millis(110)));
+
+        // From stage 3 onward, a tiny converged residual (< 1 KiB) stops cleanly.
+        let t3 = t2 + Duration::from_millis(110);
+        refine.on_settle_completed(VideoTier::Active, 512, t3);
+        assert_eq!(refine.wait_ms(VideoTier::Active, true, t3), None);
+
+        // New motion cancels any pending pass immediately.
+        refine.arm(VideoTier::Active, t3);
+        assert!(refine.wait_ms(VideoTier::Active, true, t3).is_some());
+        refine.on_motion();
+        assert_eq!(refine.wait_ms(VideoTier::Active, true, t3), None);
     }
 }

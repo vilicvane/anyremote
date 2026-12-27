@@ -153,10 +153,12 @@ struct Client {
     ime_unavailable: bool,
     pending_hover: Option<(u64, u64, [i32; 2])>,
     hover_lane: pointer::StreamInputLane,
+    last_sent_hover: Option<(u64, u64, [i32; 2], u8)>,
     pending_hover_wheel: Option<pointer::PendingHoverWheel>,
     hover_wheel_lane: pointer::StreamInputLane,
     pending_focused_move: Option<[i32; 2]>,
     focused_move_lane: pointer::StreamInputLane,
+    last_sent_focused_move: Option<(u64, [i32; 2], u8)>,
     pending_focused_wheel: Option<pointer::PendingWheel>,
     focused_wheel_lane: pointer::StreamInputLane,
     transient_popup_focused: bool,
@@ -1836,6 +1838,7 @@ impl Client {
                 ..
             } => {
                 self.views.resume = Default::default();
+                self.views.suspended.clear();
                 self.forget_selection_presses();
             }
             Incoming::View { action, .. } => {
@@ -2082,10 +2085,12 @@ impl Client {
                 self.views.reset_remote_cursor();
                 self.pending_hover = None;
                 self.hover_lane.clear();
+                self.last_sent_hover = None;
                 self.pending_hover_wheel = None;
                 self.hover_wheel_lane.clear();
                 self.pending_focused_move = None;
                 self.focused_move_lane.clear();
+                self.last_sent_focused_move = None;
                 self.pending_focused_wheel = None;
                 self.focused_wheel_lane.clear();
                 self.transient_popup_focused = false;
@@ -2094,6 +2099,7 @@ impl Client {
                 self.views.layout = Default::default();
                 self.views.occlusion = Default::default();
                 self.views.resume = Default::default();
+                self.views.suspended.clear();
                 self.views.related = Default::default();
                 self.views.background_restores.clear();
                 self.ime = crate::ime::Ime::default();
@@ -2699,10 +2705,12 @@ fn run_viewer(
         ime_unavailable: false,
         pending_hover: None,
         hover_lane: Default::default(),
+        last_sent_hover: None,
         pending_hover_wheel: None,
         hover_wheel_lane: Default::default(),
         pending_focused_move: None,
         focused_move_lane: Default::default(),
+        last_sent_focused_move: None,
         pending_focused_wheel: None,
         focused_wheel_lane: Default::default(),
         transient_popup_focused: false,
@@ -3003,6 +3011,9 @@ impl ViewerPump {
                 .views
                 .resume
                 .advance(&mut client.core, viewport_pending)?;
+            if !client.views.resume.has_pending() && !client.views.suspended.is_empty() {
+                client.views.suspended.clear();
+            }
             let drag_active = client.is_pointer_drag_active();
             let related_blocked = if drag_active {
                 client.viewport.has_pending_work()
@@ -3304,10 +3315,12 @@ mod retained_drag_e2e_tests {
             ime_unavailable: false,
             pending_hover: None,
             hover_lane: Default::default(),
+            last_sent_hover: None,
             pending_hover_wheel: None,
             hover_wheel_lane: Default::default(),
             pending_focused_move: None,
             focused_move_lane: Default::default(),
+            last_sent_focused_move: None,
             pending_focused_wheel: None,
             focused_wheel_lane: Default::default(),
             transient_popup_focused: false,

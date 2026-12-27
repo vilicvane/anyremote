@@ -424,6 +424,7 @@ pub(crate) struct Encoder {
     core: Core,
     config: Config,
     pub backend: String,
+    active_min_qp: Option<u32>,
     active_max_qp: Option<u32>,
     time: Option<i64>,
     poisoned: bool,
@@ -507,6 +508,7 @@ impl Encoder {
         let transform = &core.transform;
         set(transform, &CODECAPI_AVLowLatencyMode, VARIANT::from(true))
             .context("enable low latency")?;
+        let mut active_min_qp = None;
         let mut active_max_qp = None;
         if let Some(qp) = config.qp {
             set(
@@ -585,6 +587,7 @@ impl Encoder {
                     &CODECAPI_AVEncVideoMinQP,
                     VARIANT::from(min_qp),
                 );
+                active_min_qp = Some(min_qp);
             }
         }
         let _ = set(
@@ -698,6 +701,7 @@ impl Encoder {
             core,
             config,
             backend,
+            active_min_qp,
             active_max_qp,
             time: None,
             poisoned: false,
@@ -731,32 +735,71 @@ impl Encoder {
             VARIANT::from(vbv_buffer_bytes(bitrate, peak_bitrate)),
         );
         let next_max_qp = max_qp_for_bitrate(self.config.codec, self.config.coded_size, bitrate);
-        if self.active_max_qp != Some(next_max_qp) {
-            let _ = set(
-                &self.core.transform,
-                &CODECAPI_AVEncVideoMaxQP,
-                VARIANT::from(next_max_qp),
-            );
-            self.active_max_qp = Some(next_max_qp);
-        }
+        let next_min_qp = min_qp_for_codec(self.config.codec).map(|qp| qp.min(next_max_qp));
+        self.apply_qp_bounds(next_min_qp, next_max_qp);
         self.config.bitrate = bitrate;
         self.config.peak_bitrate = peak_bitrate;
         Ok(())
     }
+    fn apply_qp_bounds(&mut self, target_min_qp: Option<u32>, target_max_qp: u32) {
+        let desired_min = target_min_qp.unwrap_or(0).min(target_max_qp);
+        let current_min = self.active_min_qp.unwrap_or(0);
+        let current_max = self.active_max_qp.unwrap_or(51);
+
+        // Preserve `MinQP <= MaxQP` across every `ICodecAPI::SetValue` call so
+        // hardware MFTs never silently reject or clamp a lowered static `MaxQP`
+        // (e.g., H.264 default `MinQP=26` blocking `MaxQP=20` during settle).
+        if desired_min < current_min
+            && set(
+                &self.core.transform,
+                &CODECAPI_AVEncVideoMinQP,
+                VARIANT::from(desired_min),
+            )
+            .is_ok()
+        {
+            self.active_min_qp = Some(desired_min);
+        }
+        if (target_max_qp != current_max || self.active_max_qp.is_none())
+            && set(
+                &self.core.transform,
+                &CODECAPI_AVEncVideoMaxQP,
+                VARIANT::from(target_max_qp),
+            )
+            .is_ok()
+        {
+            self.active_max_qp = Some(target_max_qp);
+        }
+        if (desired_min > self.active_min_qp.unwrap_or(0)
+            || (target_min_qp.is_some() && self.active_min_qp.is_none()))
+            && set(
+                &self.core.transform,
+                &CODECAPI_AVEncVideoMinQP,
+                VARIANT::from(desired_min),
+            )
+            .is_ok()
+        {
+            self.active_min_qp = Some(desired_min);
+        }
+    }
     pub(crate) fn set_max_qp(&mut self, max_qp: Option<u32>) -> Result<()> {
         ensure!(!self.poisoned, Failure::Poisoned);
-        let qp = max_qp.map(|v| v.clamp(12, 51)).unwrap_or_else(|| {
-            max_qp_for_bitrate(self.config.codec, self.config.coded_size, self.config.bitrate)
-        });
-        if self.active_max_qp == Some(qp) {
-            return Ok(());
-        }
-        let _ = set(
-            &self.core.transform,
-            &CODECAPI_AVEncVideoMaxQP,
-            VARIANT::from(qp),
-        );
-        self.active_max_qp = Some(qp);
+        let (target_min, target_max) = match max_qp {
+            Some(v) => {
+                let cap = v.clamp(12, 51);
+                let floor = min_qp_for_codec(self.config.codec).map(|base| base.min(cap.min(12)));
+                (floor, cap)
+            }
+            None => {
+                let default_max = max_qp_for_bitrate(
+                    self.config.codec,
+                    self.config.coded_size,
+                    self.config.bitrate,
+                );
+                let default_min = min_qp_for_codec(self.config.codec).map(|qp| qp.min(default_max));
+                (default_min, default_max)
+            }
+        };
+        self.apply_qp_bounds(target_min, target_max);
         Ok(())
     }
     pub(crate) fn encode_nv12(

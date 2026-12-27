@@ -366,20 +366,39 @@ impl EncoderWorker {
                                 active.alpha = desired_alpha;
                                 active.codec = active_codec;
                                 active.bitrate = target_bitrate;
-                            } else if active.bitrate != target_bitrate {
-                                // Live focus tier change updates MFT rate control in place without
-                                // tearing down the reference chain or forcing a keyframe.
+                            }
+                            let effective_bitrate = if job.idle_settle {
+                                // Progressive static refinement only fires when
+                                // the wire is completely idle (`sending == 0`).
+                                // Grant temporary unthrottled Active CBR
+                                // headroom so NVENC immediately drains VBV debt
+                                // from low-bitrate/congested scene switches and
+                                // refines residual text sharply in ~15-25 KB P-frames;
+                                // the next motion frame restores `target_bitrate`.
+                                bitrate_for_size_codec_scaled(
+                                    size,
+                                    VideoTier::Active,
+                                    active.codec,
+                                    100,
+                                )
+                            } else {
+                                target_bitrate
+                            };
+                            if active.bitrate != effective_bitrate {
+                                // Live focus tier or static-settle bitrate change
+                                // updates MFT rate control in place without
+                                // tearing down the reference chain or forcing an IDR.
                                 let _ = active
                                     .encoder
-                                    .set_bitrate(target_bitrate.0, Some(target_bitrate.1));
-                                active.bitrate = target_bitrate;
+                                    .set_bitrate(effective_bitrate.0, Some(effective_bitrate.1));
+                                active.bitrate = effective_bitrate;
                             }
                             if job.keyframe {
                                 active.encoder.request_keyframe();
                             }
                             let _ = active
                                 .encoder
-                                .set_max_qp(job.idle_settle.then_some(20));
+                                .set_max_qp(job.idle_settle.then_some(16));
                             let timestamp = job.captured.max(
                                 active
                                     .last_timestamp

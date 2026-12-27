@@ -72,6 +72,10 @@ pub(super) struct Views {
     pub(super) layout: window_layout::WindowLayout,
     pub(super) occlusion: WindowOcclusion,
     parked: BTreeMap<u64, ViewSlot>,
+    /// Mapped viewer HWNDs preserved frozen in-place across a temporary
+    /// secure-desktop interruption (such as UAC) and rebound as `DesktopResume`
+    /// reattaches each source, avoiding destroy/recreate and taskbar flicker.
+    pub(super) suspended: std::collections::HashMap<SelectionTarget, ViewSlot>,
     // The original hidden HWND remains the network/decoder wake target even
     // if the user closes the first mapped window during a native resize loop.
     idle: Option<ViewSlot>,
@@ -101,6 +105,13 @@ impl Views {
             .is_some_and(|view| view.viewer.has_input_focus())
     }
 
+    pub(super) fn parked_mapping_id(&self, id: u64) -> Option<u64> {
+        self.parked
+            .get(&id)
+            .and_then(|view| view.video.header())
+            .map(|header| header.mapping_id)
+    }
+
     #[cfg(test)]
     pub(super) fn set_test_parked_header(
         &mut self,
@@ -121,6 +132,7 @@ impl Views {
     ) -> Self {
         Self {
             parked: BTreeMap::new(),
+            suspended: std::collections::HashMap::new(),
             layout: Default::default(),
             occlusion: Default::default(),
             idle: None,
@@ -881,8 +893,40 @@ impl Client {
             return Ok(false);
         }
         let live = |id: u64| allowed && self.core.retained.contains_key(&id);
+        let uac_suspending = !allowed
+            && self.views.resume.has_pending()
+            && self.core.connected()
+            && self.core.windows_session().is_some_and(|s| {
+                s.state == anyremote_session::WindowsSessionState::RemoteAllowed
+            });
         self.views.routes.retain(live);
-        self.views.parked.retain(|id, _| live(*id));
+        if uac_suspending {
+            let dead: Vec<u64> = self
+                .views
+                .parked
+                .keys()
+                .copied()
+                .filter(|id| !live(*id))
+                .collect();
+            for id in dead {
+                if let Some(mut slot) = self.views.parked.remove(&id)
+                    && let Some(target) = self.views.resume.target_for_old_attachment(id)
+                {
+                    slot.attachment = None;
+                    slot.selection_press = None;
+                    slot.layout = None;
+                    slot.parked_presentation = viewport_state::Presentation::Unrestricted;
+                    let _ = slot.video.suspend();
+                    slot.viewer.suspend_mapping();
+                    self.views.suspended.insert(target, slot);
+                }
+            }
+        } else {
+            self.views.parked.retain(|id, _| live(*id));
+            if !self.views.resume.has_pending() {
+                self.views.suspended.clear();
+            }
+        }
         for attachment in self.core.retained.values().filter(|a| live(a.id)) {
             if self.view.attachment == Some(attachment.id) {
                 continue;
@@ -942,7 +986,36 @@ impl Client {
                 .iter()
                 .find(|w| Some(w.window_id) == attachment.target.window_id())
                 .map_or(viewer::OverlayKind::None, viewer::OverlayKind::for_window);
-            let mut view = self.views.create(attachment, picture, overlay)?;
+            let mut reused_suspended = false;
+            let mut view = if let Some(mut suspended) = self
+                .views
+                .suspended
+                .remove(&SelectionTarget::from(attachment.target))
+            {
+                reused_suspended = true;
+                suspended.attachment = Some(attachment.id);
+                suspended.picture = picture;
+                suspended.selection_press = None;
+                suspended.layout = None;
+                suspended.parked_presentation = viewport_state::Presentation::Unrestricted;
+                suspended
+                    .viewer
+                    .rebind_mapping(attachment.id, attachment.target.window_id().is_some());
+                if let Some(shape) = &self.views.remote_cursor {
+                    suspended.viewer.set_remote_cursor(shape);
+                }
+                suspended.video.bind_route(attachment.id, attachment.target);
+                self.views.routes.bind_with_trigger(
+                    attachment.id,
+                    attachment.target,
+                    suspended.frames.clone(),
+                    Some(suspended.video.decode_trigger()),
+                );
+                suspended.configured = true;
+                suspended
+            } else {
+                self.views.create(attachment, picture, overlay)?
+            };
             let reopening = self.views.resume.is_reopening(attachment.target)
                 || attachment
                     .target
@@ -986,8 +1059,8 @@ impl Client {
                     .related
                     .attached_with_resume(&self.core, window, reopening);
             }
-            view.background_once = reopening || related_opening;
-            view.reopening_background = reopening && Some(attachment.id) != next;
+            view.background_once = (reopening && !reused_suspended) || related_opening;
+            view.reopening_background = reopening && !reused_suspended && Some(attachment.id) != next;
             view.related_foreground_once = related_opening;
             view.related_born_foreground = related_born_fg;
             if related_opening
@@ -1103,7 +1176,7 @@ impl Client {
         next_view.focus_after_drag = false;
         next_view.viewer.set_drag_passthrough(false);
         next_view.viewer.exit_capture_carrier_mode();
-        let previous = std::mem::replace(&mut self.view, next_view);
+        let mut previous = std::mem::replace(&mut self.view, next_view);
         if !was_carrier {
             // Never restore a normal GDI region on a dying capture carrier
             // right before Drop/DestroyWindow, or DWM flashes a black frame
@@ -1117,6 +1190,17 @@ impl Client {
                     self.views.close_requests.insert(id);
                 }
                 self.views.parked.insert(id, previous);
+            }
+            Some(id) if uac_suspending => {
+                if let Some(target) = self.views.resume.target_for_old_attachment(id) {
+                    previous.attachment = None;
+                    previous.selection_press = None;
+                    previous.layout = None;
+                    previous.parked_presentation = viewport_state::Presentation::Unrestricted;
+                    let _ = previous.video.suspend();
+                    previous.viewer.suspend_mapping();
+                    self.views.suspended.insert(target, previous);
+                }
             }
             Some(_) => {}
             None if was_carrier => {}
@@ -1149,6 +1233,16 @@ impl Client {
             return Ok(());
         }
         if self.observer.is_some() && matches!(event, viewer::Event::Close) {
+            if let Some(target) = self
+                .views
+                .suspended
+                .iter()
+                .find_map(|(&target, slot)| (slot.viewer.id() == owner).then_some(target))
+            {
+                self.views.suspended.remove(&target);
+                self.views.resume.drop_target(target);
+                return Ok(());
+            }
             let slot = std::iter::once(&self.view)
                 .chain(self.views.parked.values())
                 .find(|slot| slot.viewer.id() == owner);

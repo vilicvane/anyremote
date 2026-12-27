@@ -2,7 +2,7 @@
 use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
-    media_delivery::{EncodeParams, MediaDelivery, Picture},
+    media_delivery::{EncodeParams, MediaDelivery, Picture, StaticRefinement},
     media_ipc::{MonitorSpec, VideoTier},
     native,
 };
@@ -11,7 +11,7 @@ use anyremote_session::{Attachment, media::VideoFrame};
 use anyremote_windows_capture::{Capture, Options, Target};
 use anyremote_windows_control::{DisplayObservation, observe_displays};
 use anyremote_windows_graphics::{Device, Image};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 struct Bound {
     snapshot: DisplayObservation,
@@ -36,6 +36,8 @@ pub(crate) struct MonitorMedia {
     encoded_frames: u64,
     video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
+    in_flight_settle: bool,
+    refinement: StaticRefinement,
     delivery: MediaDelivery<DisplayObservation>,
     compositor: Compositor,
 }
@@ -80,6 +82,8 @@ impl MonitorMedia {
             encoded_frames: 0,
             video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
+            in_flight_settle: false,
+            refinement: StaticRefinement::default(),
             delivery: MediaDelivery::new(identity.id)?,
             compositor: Compositor::new(device)?,
         })
@@ -105,12 +109,17 @@ impl MonitorMedia {
     }
 
     pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
-        self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        let next = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        let recovered = next > self.rate_scale_pct && self.encoded_frames > 0;
+        self.rate_scale_pct = next;
         self.delivery
             .set_max_in_flight(crate::media_delivery::in_flight_limit(
                 VideoTier::Active,
                 self.rate_scale_pct,
             ));
+        if recovered {
+            self.refinement.arm(VideoTier::Active, Instant::now());
+        }
     }
 
     pub fn set_video_codec(&mut self, codec: anyremote_session::media::VideoCodec) {
@@ -134,7 +143,13 @@ impl MonitorMedia {
         self.delivery.sent(delivered);
     }
     pub fn discard_completion(&mut self, completion: Completion) {
+        self.in_flight_settle = false;
         self.delivery.discard_completion(completion);
+    }
+
+    pub fn pending_wait_ms(&self) -> Option<u32> {
+        self.refinement
+            .wait_ms(VideoTier::Active, self.delivery.idle(), Instant::now())
     }
 
     pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
@@ -145,6 +160,7 @@ impl MonitorMedia {
                 observe_target(&self.target).map(|current| current == before),
             )
         })?;
+        let mut motion_dirty = false;
         if let Some(frame) = frame {
             self.wgc_frames = self.wgc_frames.saturating_add(1);
             let after = observe_target(&self.target)?;
@@ -159,8 +175,21 @@ impl MonitorMedia {
                     image: frame.image().clone(),
                     captured: frame.timestamp_100ns(),
                 });
+                motion_dirty = true;
                 self.delivery.dirty(true);
             }
+        }
+        if motion_dirty {
+            self.refinement.on_motion();
+        }
+        let mut idle_settle = false;
+        if !self.delivery.ready()
+            && self
+                .refinement
+                .take_due(VideoTier::Active, self.delivery.idle(), Instant::now())
+        {
+            self.delivery.dirty(true);
+            idle_settle = true;
         }
         if !self.delivery.ready() {
             return Ok(());
@@ -177,34 +206,54 @@ impl MonitorMedia {
             bound.image.clone(),
             [bound.snapshot.bounds.left, bound.snapshot.bounds.top],
         )])?;
-        self.delivery.submit(
+        let captured = if idle_settle {
+            bound
+                .captured
+                .saturating_add(self.refinement.timestamp_advance_100ns())
+        } else {
+            bound.captured
+        };
+        self.in_flight_settle = idle_settle;
+        let submit = self.delivery.submit(
             worker,
             image,
             Picture {
                 revision: self.revision,
                 snapshot: bound.snapshot.clone(),
                 mapping: self.spec.mapping()?,
-                captured: bound.captured,
+                captured,
             },
             EncodeParams {
                 preserve_alpha: false,
-                idle_settle: false,
+                idle_settle,
                 video_tier: VideoTier::Active,
                 video_codec: self.video_codec,
                 rate_scale_pct: self.rate_scale_pct,
             },
-        )
+        );
+        if submit.is_err() {
+            self.in_flight_settle = false;
+        }
+        submit
     }
 
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
+        let was_settle = std::mem::replace(&mut self.in_flight_settle, false);
         let target = &self.target;
         let result = self
             .delivery
             .complete(completion, self.revision, |snapshot| {
                 Ok(*snapshot == observe_target(target)?)
             })?;
-        if result.is_some() {
+        if let Some((_, frame)) = &result {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
+            let now = Instant::now();
+            if was_settle {
+                self.refinement
+                    .on_settle_completed(VideoTier::Active, frame.h264.len(), now);
+            } else {
+                self.refinement.arm(VideoTier::Active, now);
+            }
         }
         Ok(result)
     }

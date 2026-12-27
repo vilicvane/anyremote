@@ -182,6 +182,28 @@ impl VideoView {
             self.record_error(sample.id, code, reason);
         }
     }
+    pub fn suspend(&mut self) -> Result<()> {
+        self.cancel_sample(
+            "desktop_suspended",
+            "pixel sample cancelled by temporary desktop switch",
+        );
+        self.header = None;
+        self.image = None;
+        self.latest = None;
+        self.decoder.clear()?;
+        self.recovery_requested = None;
+        self.last_present = None;
+        self.stats_window_start = None;
+        self.stats_frames = 0;
+        self.stats_decode_us_sum = 0;
+        self.stats_decode_us_max = 0;
+        self.stats_present_us_max = 0;
+        self.stats_gap_ms_max = 0;
+        self.stats_bytes_sum = 0;
+        self.frames.lock().expect("frame queue poisoned").clear();
+        Ok(())
+    }
+
     pub fn clear(&mut self, clear_queue: bool) -> Result<()> {
         self.cancel_sample(
             "attachment_changed",

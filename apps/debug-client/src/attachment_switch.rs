@@ -2,7 +2,7 @@
 use anyremote_session::ViewTarget;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) enum SelectionTarget {
     Window(u64),
     Desktop(u64),

@@ -395,6 +395,42 @@ fn ensure_no_physical_buttons_held() -> Result<(), Error> {
     Ok(())
 }
 
+fn can_unmask_hover_occluder(target: HWND, hit: HWND) -> bool {
+    if hit.0.is_null() {
+        return false;
+    }
+    // SAFETY: read-only Win32 Z-order, menu-mode, style, and class queries.
+    unsafe {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gui).is_ok() && gui.flags.contains(GUI_INMENUMODE) {
+            return false;
+        }
+        let hit_root = {
+            let root = GetAncestor(hit, GA_ROOT);
+            if root.0.is_null() { hit } else { root }
+        };
+        if hit_root == target {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hit_root, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOPMOST.0) != 0 {
+            return false;
+        }
+        if GetWindow(hit_root, GW_OWNER).ok() == Some(target) {
+            return false;
+        }
+        let mut class_buf = [0u16; 32];
+        let len = GetClassNameW(hit_root, &mut class_buf);
+        if len > 0 && String::from_utf16_lossy(&class_buf[..len as usize]) == "#32768" {
+            return false;
+        }
+        true
+    }
+}
+
 fn validate_hover_window(
     target: &TrackedWindow,
     geometry: &WindowSnapshot,
@@ -423,6 +459,30 @@ fn validate_hover_window(
     // SAFETY: Read-only hit test of a physical screen coordinate; sends no messages.
     let hit = unsafe { WindowFromPoint(screen) };
     if !belongs(current.hwnd, hit) {
+        // On a shared single-monitor virtual desktop, multiple full-size mapped
+        // windows stack at the same coordinates even when arranged side-by-side
+        // on the client. Raise the hovered mapped window without activating it
+        // (preserving foreground and keyboard focus) when occluded only by an
+        // ordinary non-topmost window, then re-verify live hit ownership.
+        if can_unmask_hover_occluder(current.hwnd, hit) {
+            // SAFETY: Z-order-only non-activating raise on an authorized tracked HWND.
+            let _ = unsafe {
+                SetWindowPos(
+                    current.hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+            // SAFETY: Read-only hit test verification after non-activating raise.
+            let hit_after = unsafe { WindowFromPoint(screen) };
+            if belongs(current.hwnd, hit_after) {
+                return Ok(screen);
+            }
+        }
         return Err(Error::OutsideTarget);
     }
     Ok(screen)

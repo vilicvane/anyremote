@@ -136,7 +136,7 @@ impl WorkerStream {
     fn pending_wait_ms(&self) -> Option<u32> {
         match self {
             Self::Window(s) => s.pending_wait_ms(),
-            Self::Monitor(_) => None,
+            Self::Monitor(s) => s.pending_wait_ms(),
         }
     }
 }
@@ -240,16 +240,29 @@ fn remap_frame(frame: &mut VideoFrame, by_child: &HashMap<u64, &SurfaceSpec>) ->
     else {
         anyhow::bail!("window capture returned desktop mapping")
     };
-    let root = by_child.get(window_id).context("unknown capture root")?;
+    let root_child_id = *window_id;
+    let root = by_child
+        .get(&root_child_id)
+        .context("unknown capture root")?;
     *window_id = root.window_id;
     parent_revisions(geometry, root);
-    for surface in surfaces {
-        let spec = by_child
-            .get(&surface.window_id)
-            .context("unknown capture surface")?;
-        surface.window_id = spec.window_id;
-        parent_revisions(&mut surface.geometry, spec);
-    }
+    let mut kept_root = false;
+    surfaces.retain_mut(|surface| {
+        if let Some(spec) = by_child.get(&surface.window_id) {
+            if surface.window_id == root_child_id {
+                kept_root = true;
+            }
+            surface.window_id = spec.window_id;
+            parent_revisions(&mut surface.geometry, spec);
+            true
+        } else {
+            // A transient owned popup (such as a browser hover card) that
+            // closed while this P-frame was encoding drops cleanly from the
+            // wire surface list instead of invalidating the frame into an IDR.
+            false
+        }
+    });
+    ensure!(kept_root, "capture root missing from surface mapping");
     Ok(())
 }
 

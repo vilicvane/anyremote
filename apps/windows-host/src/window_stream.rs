@@ -291,25 +291,45 @@ impl WindowStream {
         else {
             anyhow::bail!("window stream requires a window family");
         };
-        let (scene_changed, input_only_changed) = if *allow_translation {
+        let root_id = self.root.id().value();
+        let prev_root = previous.iter().find(|s| s.window_id == root_id);
+        let next_root = surfaces.iter().find(|s| s.window_id == root_id);
+        let (scene_changed, root_changed, input_only_changed) = if *allow_translation {
             let changed = previous.len() != surfaces.len()
                 || previous
                     .iter()
                     .zip(&surfaces)
                     .any(|(a, b)| !a.same_layout_as(b));
-            (changed, false)
+            let root_layout_changed = match (prev_root, next_root) {
+                (Some(a), Some(b)) => !a.same_layout_as(b),
+                _ => true,
+            };
+            (changed, root_layout_changed, false)
         } else {
             let visual_changed = previous.len() != surfaces.len()
                 || previous
                     .iter()
                     .zip(&surfaces)
                     .any(|(a, b)| !same_visual_surface_spec(a, b));
+            let root_visual_changed = match (prev_root, next_root) {
+                (Some(a), Some(b)) => !same_visual_surface_spec(a, b),
+                _ => true,
+            };
             let input_changed = !visual_changed && *previous != surfaces;
-            (visual_changed, input_changed)
+            (visual_changed, root_visual_changed, input_changed)
         };
         if scene_changed {
             *previous = surfaces;
-            self.refresh()?;
+            if root_changed {
+                self.refresh()?;
+            } else {
+                // Only owned popups/hover cards appeared, moved, resized, or
+                // closed while the root surface remained unchanged. Push the
+                // updated family list to the media worker WITHOUT bumping
+                // `scene.revision` so in-flight P-frames finish and publish
+                // cleanly instead of being discarded into forced IDRs.
+                self.media.borrow_mut().set_scene(Some(self.scene.clone()))?;
+            }
         } else if input_only_changed {
             // Pure non-geometric `input_revision` advance (e.g., Chrome tab
             // title or accessible-state WinEvent): keep the active scene
@@ -471,7 +491,6 @@ impl WindowStream {
         if revision != self.scene.revision {
             return Ok(None);
         }
-        let snapshots: Vec<_> = self.visible().iter().map(|m| m.snapshot.clone()).collect();
         let root = self.root.snapshot()?;
         let ViewMapping::Window {
             window_id,
@@ -491,87 +510,108 @@ impl WindowStream {
         };
         let allow_translation = *allow_translation;
         let rect_size = |r: [i32; 4]| (r[2].saturating_sub(r[0]), r[3].saturating_sub(r[1]));
-        let (valid, bound_snapshots) = if allow_translation {
-            let members = self.visible();
-            let mut live_snapshots = Vec::with_capacity(members.len());
-            let mut ok = members.len() == snapshots.len()
-                && *window_id == self.root.id().value()
-                && wire_surfaces.len() == snapshots.len()
-                && specs.iter().any(|s| {
-                    s.window_id == self.root.id().value() && s.matches_native_layout(&root)
-                })
-                && rect_size(wire_geometry.window)
-                    == rect_size(SurfaceSpec::from_snapshot(&root).geometry.window)
-                && rect_size(wire_geometry.client)
-                    == rect_size(SurfaceSpec::from_snapshot(&root).geometry.client);
-            if ok {
-                for ((snapshot, member), wire) in
-                    snapshots.iter().zip(members).zip(wire_surfaces.iter())
-                {
-                    let live = if member.target.id() == self.root.id() {
-                        root.clone()
-                    } else {
-                        member.target.snapshot()?
-                    };
-                    let live_spec = SurfaceSpec::from_snapshot(&live);
-                    if snapshot.id != member.target.id()
-                        || snapshot.owner != live.owner
-                        || snapshot.visible != live.visible
-                        || snapshot.enabled != live.enabled
-                        || snapshot.minimized != live.minimized
-                        || snapshot.maximized != live.maximized
-                        || !snapshot.layout_matches(&live)
-                        || wire.window_id != snapshot.id.value()
-                        || rect_size(wire.geometry.window) != rect_size(live_spec.geometry.window)
-                        || rect_size(wire.geometry.client) != rect_size(live_spec.geometry.client)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    live_snapshots.push(live);
-                }
-            }
-            (ok, live_snapshots)
-        } else {
-            let members = self.visible();
-            let mut live_snapshots = Vec::with_capacity(members.len());
-            let mut ok = members.len() == snapshots.len()
-                && *window_id == self.root.id().value()
-                && wire_surfaces.len() == snapshots.len()
-                && specs
+        let members = self.visible();
+        let root_id = self.root.id().value();
+        let root_member = members.iter().find(|m| m.target.id() == self.root.id());
+        let root_live_spec = SurfaceSpec::from_snapshot(&root);
+        let root_ok = root_member.is_some()
+            && *window_id == root_id
+            && wire_surfaces.iter().any(|w| w.window_id == root_id)
+            && if allow_translation {
+                specs
                     .iter()
-                    .any(|s| s.window_id == self.root.id().value() && s.matches_native(&root))
-                && wire_geometry.window == SurfaceSpec::from_snapshot(&root).geometry.window
-                && wire_geometry.client == SurfaceSpec::from_snapshot(&root).geometry.client;
-            if ok {
-                for ((snapshot, member), wire) in
-                    snapshots.iter().zip(members).zip(wire_surfaces.iter())
+                    .any(|s| s.window_id == root_id && s.matches_native_layout(&root))
+                    && rect_size(wire_geometry.window) == rect_size(root_live_spec.geometry.window)
+                    && rect_size(wire_geometry.client) == rect_size(root_live_spec.geometry.client)
+                    && root_member.is_some_and(|m| {
+                        m.snapshot.id == root.id
+                            && m.snapshot.owner == root.owner
+                            && m.snapshot.visible == root.visible
+                            && m.snapshot.enabled == root.enabled
+                            && m.snapshot.minimized == root.minimized
+                            && m.snapshot.maximized == root.maximized
+                            && m.snapshot.layout_matches(&root)
+                    })
+            } else {
+                specs
+                    .iter()
+                    .any(|s| s.window_id == root_id && s.matches_native(&root))
+                    && wire_geometry.window == root_live_spec.geometry.window
+                    && wire_geometry.client == root_live_spec.geometry.client
+                    && root_member.is_some_and(|m| same_visual_surface(&m.snapshot, &root))
+            };
+        if !root_ok {
+            return Ok(None);
+        }
+        let mut live_snapshots = Vec::with_capacity(wire_surfaces.len());
+        let mut valid = true;
+        for wire in wire_surfaces.iter() {
+            if wire.window_id == root_id {
+                if !allow_translation
+                    && (wire.geometry.window != root_live_spec.geometry.window
+                        || wire.geometry.client != root_live_spec.geometry.client
+                        || wire.enabled != root.enabled
+                        || wire.foreground != root.foreground)
                 {
-                    let live = if member.target.id() == self.root.id() {
-                        root.clone()
-                    } else {
-                        member.target.snapshot()?
-                    };
-                    let live_spec = SurfaceSpec::from_snapshot(&live);
-                    if !same_visual_surface(snapshot, &live)
-                        || wire.window_id != snapshot.id.value()
-                        || wire.geometry.window != live_spec.geometry.window
-                        || wire.geometry.client != live_spec.geometry.client
-                        || wire.enabled != live.enabled
-                        || wire.foreground != live.foreground
-                    {
-                        ok = false;
-                        break;
+                    valid = false;
+                    break;
+                }
+                live_snapshots.push(root.clone());
+                continue;
+            }
+            if let Some(member) = members
+                .iter()
+                .find(|m| m.target.id().value() == wire.window_id)
+            {
+                match member.target.snapshot() {
+                    Ok(live) => {
+                        let live_spec = SurfaceSpec::from_snapshot(&live);
+                        let exact_match = if allow_translation {
+                            member.snapshot.layout_matches(&live)
+                                && rect_size(wire.geometry.window)
+                                    == rect_size(live_spec.geometry.window)
+                                && rect_size(wire.geometry.client)
+                                    == rect_size(live_spec.geometry.client)
+                        } else {
+                            same_visual_surface(&member.snapshot, &live)
+                                && wire.geometry.window == live_spec.geometry.window
+                                && wire.geometry.client == live_spec.geometry.client
+                                && wire.enabled == live.enabled
+                                && wire.foreground == live.foreground
+                        };
+                        if exact_match {
+                            live_snapshots.push(live);
+                        } else if !member.no_activate {
+                            // Activating owned dialogs/menus still require exact
+                            // geometry lockstep. Non-activating popups (e.g.
+                            // sliding browser tab hover cards) publish their
+                            // honest captured pixels without discarding the
+                            // P-frame into a forced IDR.
+                            valid = false;
+                            break;
+                        }
                     }
-                    live_snapshots.push(live);
+                    Err(
+                        anyremote_windows_control::Error::Closed
+                        | anyremote_windows_control::Error::StaleTarget,
+                    ) => {
+                        if !member.no_activate {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
-            (ok, live_snapshots)
-        };
+            // A non-activating hover card or tooltip that closed during the
+            // 3 ms encode may already be absent from `members`; keep its wire
+            // surface honest for the rendered pixels while omitting it from
+            // `live_snapshots` (root input validation still re-checks live).
+        }
         if !valid {
             return Ok(None);
         }
-        let snapshots = bound_snapshots;
+        let snapshots = live_snapshots;
         let origin = if allow_translation {
             [
                 wire_geometry.capture_origin[0]
@@ -589,8 +629,10 @@ impl WindowStream {
             .context("mapping identity exhausted")?;
         frame.header.mapping_id = mapping_id;
         *wire_geometry = geometry(&root, origin);
-        for (surface, snapshot) in wire_surfaces.iter_mut().zip(&snapshots) {
-            surface.geometry = geometry(snapshot, origin);
+        for surface in wire_surfaces.iter_mut() {
+            if let Some(snapshot) = snapshots.iter().find(|s| s.id.value() == surface.window_id) {
+                surface.geometry = geometry(snapshot, origin);
+            }
         }
         frame.validate()?;
         self.mappings.push_back(Mapping {

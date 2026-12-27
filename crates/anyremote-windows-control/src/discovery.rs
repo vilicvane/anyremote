@@ -267,19 +267,29 @@ pub(crate) fn discover(
         }
         let entry = (|| {
             let target = tracker.track_discovered(hwnd)?;
-            match read(target.clone(), z_order) {
-                Ok(window) => {
-                    retained.insert(key, target);
-                    Ok(window)
+            let mut last_err = None;
+            for attempt in 0..3 {
+                match read(target.clone(), z_order) {
+                    Ok(window) => {
+                        retained.insert(key, target);
+                        return Ok(window);
+                    }
+                    Err(Error::StaleTarget) => {
+                        let fresh = tracker.track_discovered_fresh(hwnd)?;
+                        let window = read(fresh.clone(), z_order)?;
+                        retained.insert(key, fresh);
+                        return Ok(window);
+                    }
+                    Err(Error::StateChanged) if attempt < 2 => {
+                        // A rapidly animating popup (such as a browser tab hover
+                        // card) can emit a WinEvent mid-read; retry immediately
+                        // rather than failing the whole desktop discovery sweep.
+                        last_err = Some(Error::StateChanged);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(Error::StaleTarget) => {
-                    let fresh = tracker.track_discovered_fresh(hwnd)?;
-                    let window = read(fresh.clone(), z_order)?;
-                    retained.insert(key, fresh);
-                    Ok(window)
-                }
-                Err(err) => Err(err),
             }
+            Err(last_err.unwrap_or(Error::StateChanged))
         })();
         match entry {
             Ok(window) => result.windows.push(window),

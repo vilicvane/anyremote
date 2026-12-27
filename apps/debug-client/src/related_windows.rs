@@ -444,7 +444,27 @@ impl RelatedWindows {
         let desktop_following = self.desktop_following(core, resume_pending, now);
         let twin_following = self.twin_following(core, resume_pending, now);
         for w in &core.windows {
-            self.observe_root(w, desktop_following, twin_following, false);
+            // After a temporary desktop interruption (such as UAC), only auto-map
+            // genuinely new foreground elevated windows, watched app windows, or
+            // new floating overlays. Absorb all other non-foreground background
+            // windows into the seen baseline so pre-existing unmapped desktop
+            // windows can never burst open all at once after UAC closes.
+            let watched = self.watches.iter().any(|watch| watch.instance.includes(w));
+            let new_foreground = w.foreground
+                && w.visible
+                && !w.minimized
+                && w.role == WindowRole::Independent
+                && !w.transient_popup;
+            if w.floating_overlay || watched || new_foreground {
+                self.observe_root(w, desktop_following, twin_following, false);
+            } else {
+                if desktop_following {
+                    self.desktop_seen.insert(w.window_id);
+                }
+                if twin_following {
+                    self.twin_seen.insert(w.window_id);
+                }
+            }
         }
     }
 
@@ -860,5 +880,130 @@ mod placement_tests {
         };
         related.observe(&core, &reopen_ssh);
         assert!(related.expects(202));
+    }
+
+    #[test]
+    fn on_desktop_ready_absorbs_unmapped_background_windows_while_mapping_new_foreground() {
+        let now = Instant::now();
+        let mut core = ClientCore::new(None);
+        core.connect(1).unwrap();
+        core.on_connected();
+        core.server(
+            ServerEvent::Welcome {
+                version: anyremote_session::PROTOCOL_VERSION,
+                session_id: 1,
+                connection_id: 1,
+                window_close: true,
+                window_mode_control: true,
+                desktop_text: false,
+                mapped_pointer_gestures: false,
+                mapped_window_layout: true,
+                workspace_displays: false,
+                workspace_launch: false,
+                exclusive_session: true,
+                tray_icons: true,
+                hover_pointer: true,
+                cursor_shape: true,
+                clipboard_exchange: false,
+                clipboard_sync: false,
+                notifications: false,
+                media_controls: false,
+                window_occlusion: false,
+                video_config: false,
+                video_codecs: Vec::new(),
+                app_audio: false,
+                app_audio_opus10: false,
+                microphone: false,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::WindowsSessionChanged {
+                status: WindowsSessionInfo {
+                    windows_session_id: 1,
+                    session_identity: "0".repeat(64),
+                    state: WindowsSessionState::RemoteAllowed,
+                    revision: 1,
+                    generation: 1,
+                    reason: None,
+                    cleanup: anyremote_session::CleanupResult::Complete,
+                },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::Displays {
+                request_id: RequestId::new(1).unwrap(),
+                displays: vec![anyremote_session::DisplayInfo {
+                    display_id: 1,
+                    name: "primary".into(),
+                    revision: 1,
+                    bounds: [0, 0, 1920, 1080],
+                    dpi: 96,
+                    primary: true,
+                }],
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::InputDesktopChanged {
+                revision: 1,
+                state: InputDesktopState::DefaultActive,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::InputDesktopReady { revision: 1 }, now)
+            .unwrap();
+
+        let mut mapped = crate::test_support::window(true, 1);
+        mapped.window_id = 10;
+        mapped.app_id = 1;
+        core.server(
+            ServerEvent::Windows {
+                request_id: RequestId::new(2).unwrap(),
+                windows: vec![mapped.clone()],
+            },
+            now,
+        )
+        .unwrap();
+        core.retained.insert(
+            1,
+            anyremote_session::Attachment {
+                id: 1,
+                connection_id: 1,
+                target: anyremote_session::ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 10,
+                },
+            },
+        );
+        let mut related = RelatedWindows::default();
+        related.attached(&core, &mapped);
+
+        // Simulate post-UAC catalog containing 2 unmapped background windows plus
+        // 1 newly elevated foreground window.
+        let mut bg1 = crate::test_support::window(false, 2);
+        bg1.window_id = 20;
+        bg1.app_id = 2;
+        bg1.foreground = false;
+        let mut bg2 = crate::test_support::window(false, 3);
+        bg2.window_id = 30;
+        bg2.app_id = 3;
+        bg2.foreground = false;
+        let mut elevated = crate::test_support::window(true, 4);
+        elevated.window_id = 40;
+        elevated.app_id = 4;
+        elevated.foreground = true;
+
+        core.windows = vec![mapped, bg1, bg2, elevated];
+        related.on_desktop_ready(&core, true, now);
+
+        assert!(!related.expects(20), "background window 20 must be absorbed, not burst-mapped");
+        assert!(!related.expects(30), "background window 30 must be absorbed, not burst-mapped");
+        assert!(related.expects(40), "newly elevated foreground window 40 must auto-map");
     }
 }

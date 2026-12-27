@@ -621,7 +621,7 @@ pub(crate) fn run(
                 runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
                 runtime.observe_authority()?;
                 runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
-                runtime.observe_input_desktop(true)?;
+                runtime.observe_input_desktop(false)?;
                 if matches!(message, Message::Listening) {
                     runtime.authority.mark_ready()?;
                 }
@@ -3343,7 +3343,48 @@ impl Runtime {
         &mut self,
         discover: impl FnOnce(&WindowTracker) -> Result<anyremote_windows_control::DesktopSnapshot>,
     ) {
-        self.observe_with_gesture(discover, Self::can_preserve_root_gesture_during_observation);
+        self.observe_with_gesture(discover, Self::can_preserve_view_during_observation);
+    }
+
+    fn can_preserve_view_during_observation(&self, now: Instant) -> bool {
+        if self.can_preserve_root_gesture_during_observation(now) {
+            return true;
+        }
+        // When ZERO keys or mouse buttons are held and the active window root
+        // is still native foreground, preserve the idle keyboard & TSF text
+        // lease across a brief (< 150 ms) transient `StateChanged` WinEvent
+        // burst (such as a browser tab hover preview card sliding across tabs).
+        // Releasing the view immediately on every hover-card WinEvent tears
+        // down TSF 60+ times and drops trailing mouse moves.
+        const IDLE_OBSERVATION_GRACE: Duration = Duration::from_millis(150);
+        let within_grace = self
+            .observation_recovery
+            .as_ref()
+            .is_some_and(|r| now.saturating_duration_since(r.started) < IDLE_OBSERVATION_GRACE);
+        if !within_grace {
+            return false;
+        }
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let Ok(view) = active.view.window() else {
+            return false;
+        };
+        let kb = view.input.keyboard_state();
+        if !view.family_foreground
+            || !kb.synchronized
+            || !kb.pressed.is_empty()
+            || anyremote_input::Button::ALL
+                .into_iter()
+                .any(|button| view.input.owns_button(button))
+        {
+            return false;
+        }
+        // SAFETY: read-only foreground query on the active input desktop.
+        let fg = unsafe { GetForegroundWindow() };
+        !fg.0.is_null()
+            && (fg == view.target.hwnd()
+                || view.target.owns_thread_window(fg).unwrap_or(false))
     }
 
     fn observe_with_gesture(
@@ -3352,6 +3393,25 @@ impl Runtime {
         preserve_gesture: impl FnOnce(&Self, Instant) -> bool,
     ) {
         let desktop_revision = self.desktop_catalog_revision();
+        if self.desktop_authorized
+            && self.authority.allowed()
+            && desktop_revision.is_none()
+            && matches!(
+                self.input_desktop.current().state,
+                anyremote_session::InputDesktopState::WinlogonDesktop
+                    | anyremote_session::InputDesktopState::OtherDesktop
+                    | anyremote_session::InputDesktopState::DefaultActive
+            )
+        {
+            // During a temporary secure-desktop interruption (such as UAC)
+            // while session authority remains RemoteAllowed, freeze the
+            // Default-desktop catalog instead of publishing synthetic
+            // WindowClosed events for every surviving app window. This
+            // preserves WindowIds and prevents post-UAC RelatedWindows storms
+            // while ListWindows/check_observed still block behind the
+            // observed_desktop_revision != desktop_catalog_revision fence.
+            return;
+        }
         if self
             .pending_tray_popup
             .as_ref()
@@ -4588,7 +4648,7 @@ fn control_error_code(error: &anyhow::Error) -> ErrorCode {
     if error.is::<parallel_views::CleanupPending>() {
         return ErrorCode::CleanupPending;
     }
-    if error.is::<viewport::ViewportBusy>() {
+    if error.is::<viewport::ViewportBusy>() || error.is::<crate::audio::AudioBusy>() {
         return ErrorCode::Busy;
     }
     use anyremote_windows_control::Error;

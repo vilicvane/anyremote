@@ -6,7 +6,7 @@ use crate::{
     compositor::Compositor,
     encoder_worker::{Completion, EncoderWorker},
     family::Member,
-    media_delivery::{EncodeParams, MediaDelivery, Picture, in_flight_limit},
+    media_delivery::{EncodeParams, MediaDelivery, Picture, StaticRefinement, in_flight_limit},
     media_ipc::{DragVisualSpec, VideoTier},
     native,
 };
@@ -42,9 +42,6 @@ const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
 /// jitter; `90` on 120 Hz; `74` on >130 Hz).
 const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
-/// Wait after the last active motion frame before emitting one low-QP static
-/// settle refinement pass (zero standing timer once settled).
-const IDLE_SETTLE_DELAY: Duration = Duration::from_millis(180);
 
 fn target_fps(tier: VideoTier, refresh_hz: Option<u32>) -> u16 {
     match tier {
@@ -296,11 +293,10 @@ pub(crate) struct MediaStream {
     /// Actual tier & settle flag of the currently in-flight `EncoderWorker` job
     /// so tier promotions arriving mid-encode never miss requesting a crisp IDR.
     in_flight_job: Option<(VideoTier, bool)>,
-    /// Wall-clock time when the last non-settle active frame finished encoding,
-    /// paired with the one-shot deadline for emitting a crisp low-QP settle
-    /// refinement pass after motion stops (cleared immediately once settled).
-    last_motion_at: Option<Instant>,
-    idle_settle_at: Option<Instant>,
+    /// Bounded progressive static refinement scheduler so low-bitrate /
+    /// congested / scene-switch static images progressively sharpen to crisp
+    /// text with zero standing timers once converged.
+    refinement: StaticRefinement,
     video_codec: anyremote_session::media::VideoCodec,
     rate_scale_pct: u8,
     device: Arc<Device>,
@@ -352,8 +348,7 @@ impl MediaStream {
             video_tier: options.video_tier,
             degraded_reference: false,
             in_flight_job: None,
-            last_motion_at: None,
-            idle_settle_at: None,
+            refinement: StaticRefinement::default(),
             video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
             compositor: Compositor::new(device.clone())?,
@@ -391,12 +386,15 @@ impl MediaStream {
             // example a newly attached window whose initial IDR encoded while
             // Background) with a single crisp Active-tier IDR.
             self.degraded_reference = false;
-            self.idle_settle_at = None;
+            self.refinement.cancel();
             self.delivery.request_keyframe();
-        } else if tier != VideoTier::Active {
-            self.idle_settle_at = None;
+        } else if tier == VideoTier::Occluded {
+            self.refinement.cancel();
         } else if was_occluded {
+            // Unoccluding into either Active or visible Background immediately
+            // schedules progressive refinement so 382 kbps blur clears quickly.
             self.delivery.dirty(true);
+            self.refinement.arm(tier, Instant::now());
         }
     }
     pub fn trace(&self, stage: &str) {
@@ -513,9 +511,14 @@ impl MediaStream {
     }
 
     pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
-        self.rate_scale_pct = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        let next = scale_pct.clamp(crate::encoder_worker::MIN_RATE_SCALE_PCT, 100);
+        let recovered = next > self.rate_scale_pct && self.encoded_frames > 0;
+        self.rate_scale_pct = next;
         self.delivery
             .set_max_in_flight(in_flight_limit(self.video_tier, self.rate_scale_pct));
+        if recovered && self.video_tier != VideoTier::Occluded {
+            self.refinement.arm(self.video_tier, Instant::now());
+        }
     }
 
     pub fn set_video_codec(&mut self, codec: anyremote_session::media::VideoCodec) {
@@ -564,17 +567,9 @@ impl MediaStream {
             .iter()
             .filter_map(|id| self.surfaces.get(id)?.pending_wait_ms())
             .min();
-        let settle_wait = self.idle_settle_at.and_then(|at| {
-            (self.video_tier == VideoTier::Active
-                && self.rate_scale_pct >= 75
-                && self.delivery.idle())
-            .then(|| {
-                at.saturating_duration_since(Instant::now())
-                    .as_nanos()
-                    .div_ceil(1_000_000)
-                    .min(u128::from(u32::MAX - 1)) as u32
-            })
-        });
+        let settle_wait = self
+            .refinement
+            .wait_ms(self.video_tier, self.delivery.idle(), Instant::now());
         match (surface_wait, settle_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -583,6 +578,7 @@ impl MediaStream {
 
     fn current<'a>(&self, snapshots: impl Iterator<Item = &'a WindowSnapshot>) -> bool {
         current(
+            self.root.id().value(),
             &self.surfaces,
             &self.order,
             snapshots,
@@ -602,32 +598,41 @@ impl MediaStream {
             self.delivery.dirty(changed);
         }
         if motion_dirty {
-            self.idle_settle_at = None;
+            self.refinement.on_motion();
         }
         let mut idle_settle = false;
         if !self.delivery.ready()
-            && self.video_tier == VideoTier::Active
-            && self.rate_scale_pct >= 75
-            && self.delivery.idle()
             && self
-                .idle_settle_at
-                .is_some_and(|at| Instant::now() >= at)
+                .refinement
+                .take_due(self.video_tier, self.delivery.idle(), Instant::now())
         {
-            self.idle_settle_at = None;
             self.delivery.dirty(true);
             idle_settle = true;
         }
         if !self.delivery.ready() || self.order.is_empty() {
             return Ok(());
         }
-        let Some(mut surfaces) = self
+        let root_id = self.root.id().value();
+        // Always require the primary root surface to be bound, but NEVER freeze
+        // the root stream while a newly opened owned popup/hover card is still
+        // warming up its first WGC frame: composite the ready surfaces now and
+        // include the popup automatically on the frame its WGC bind completes.
+        if self
+            .surfaces
+            .get(&root_id)
+            .and_then(|s| s.binding.bound.as_ref())
+            .is_none()
+        {
+            return Ok(());
+        }
+        let mut surfaces: Vec<BoundSurface> = self
             .order
             .iter()
-            .map(|id| self.surfaces[id].binding.bound.clone())
-            .collect::<Option<Vec<_>>>()
-        else {
+            .filter_map(|id| self.surfaces.get(id)?.binding.bound.clone())
+            .collect();
+        if surfaces.is_empty() {
             return Ok(());
-        };
+        }
         if self.allow_translation {
             for bound in &mut surfaces {
                 if let Some(surface) = self.surfaces.get(&bound.snapshot.id.value())
@@ -679,12 +684,7 @@ impl MediaStream {
         // so resuming scrolling immediately after settle never compresses frame
         // deltas to 100 ns ticks while still letting NVENC's VBV drain cleanly.
         let captured = if idle_settle {
-            let elapsed_100ns = self
-                .last_motion_at
-                .map_or(0i64, |at| {
-                    (at.elapsed().as_nanos() / 100).min(2_500_000) as i64
-                });
-            base_captured.saturating_add(elapsed_100ns)
+            base_captured.saturating_add(self.refinement.timestamp_advance_100ns())
         } else {
             base_captured
         };
@@ -721,6 +721,7 @@ impl MediaStream {
             .in_flight_job
             .take()
             .unwrap_or((self.video_tier, false));
+        let root_id = self.root.id().value();
         let surfaces = &self.surfaces;
         let order = &self.order;
         let visual = &self.drag_visual;
@@ -734,34 +735,41 @@ impl MediaStream {
                 return Ok(false);
             }
             Ok(current(
+                root_id,
                 surfaces,
                 order,
                 scene.surfaces.iter().map(|s| &s.snapshot),
                 allow_translation,
             ))
         })?;
-        if result.is_some() {
+        if let Some((_, frame)) = &result {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
+            let now = Instant::now();
             if encoded_tier != VideoTier::Active {
                 if self.video_tier == VideoTier::Active {
                     // Promoted to Active while this Background/Occluded frame was
                     // still encoding: immediately emit one crisp Active-tier IDR.
                     self.degraded_reference = false;
-                    self.idle_settle_at = None;
+                    self.refinement.cancel();
                     self.delivery.request_keyframe();
                 } else {
                     self.degraded_reference = true;
+                    if was_settle {
+                        self.refinement
+                            .on_settle_completed(self.video_tier, frame.h264.len(), now);
+                    } else if self.video_tier == VideoTier::Background {
+                        self.refinement.arm(VideoTier::Background, now);
+                    }
                 }
             } else {
-                if result.as_ref().is_some_and(|(_, f)| f.header.keyframe) {
+                if frame.header.keyframe {
                     self.degraded_reference = false;
                 }
                 if was_settle {
-                    self.idle_settle_at = None;
-                } else if self.video_tier == VideoTier::Active && self.rate_scale_pct >= 80 {
-                    let now = Instant::now();
-                    self.last_motion_at = Some(now);
-                    self.idle_settle_at = Some(now + IDLE_SETTLE_DELAY);
+                    self.refinement
+                        .on_settle_completed(self.video_tier, frame.h264.len(), now);
+                } else if self.video_tier == VideoTier::Active {
+                    self.refinement.arm(VideoTier::Active, now);
                 }
             }
         }
@@ -769,34 +777,38 @@ impl MediaStream {
     }
 }
 fn current<'a>(
+    root_id: u64,
     surfaces: &HashMap<u64, Surface>,
     order: &[u64],
     snapshots: impl Iterator<Item = &'a WindowSnapshot>,
     allow_translation: bool,
 ) -> bool {
-    let snapshots: Vec<_> = snapshots.collect();
-    if snapshots
-        .iter()
-        .map(|s| s.id.value())
-        .ne(order.iter().copied())
-    {
+    if !order.contains(&root_id) {
         return false;
     }
+    let Some(root_surface) = surfaces.get(&root_id) else {
+        return false;
+    };
+    let mut saw_root = false;
     for snapshot in snapshots {
-        let Some(current) = surfaces.get(&snapshot.id.value()) else {
-            return false;
-        };
-        let live = &current.last_observed;
-        let matches = if allow_translation {
-            same_layout_state(snapshot, live)
-        } else {
-            same_visual_state(snapshot, live)
-        };
-        if !matches {
-            return false;
+        if snapshot.id.value() == root_id {
+            saw_root = true;
+            let live = &root_surface.last_observed;
+            let matches = if allow_translation {
+                same_layout_state(snapshot, live)
+            } else {
+                same_visual_state(snapshot, live)
+            };
+            if !matches {
+                return false;
+            }
         }
+        // Non-root owned surfaces (such as sliding Chrome tab hover cards or
+        // tooltips) may translate, resize, or disappear during the ~3 ms NVENC
+        // encode without invalidating the encoded P-frame into a forced IDR.
+        // The `dirty` flag schedules the very next P-frame at the new position.
     }
-    true
+    saw_root
 }
 
 fn same_layout_state(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
@@ -843,11 +855,13 @@ mod tests {
     use super::*;
     #[test]
     fn active_wgc_interval_clears_60hz_120hz_and_240hz_vblank_cadence() {
-        // 58-60 Hz displays (including LoopbackRdp) use unlimited (0) so DWM
-        // delivers every VBlank with zero MinUpdateInterval aliasing skips.
+        // 58-70 Hz displays (including LoopbackRdp at DWMFRAMEINTERVAL=15..=17,
+        // i.e. 58-66 Hz) use unlimited (0) so DWM delivers every VBlank with
+        // zero MinUpdateInterval aliasing skips.
         assert_eq!(target_fps(VideoTier::Active, Some(58)), 0);
         assert_eq!(target_fps(VideoTier::Active, Some(60)), 0);
-        assert_eq!(target_fps(VideoTier::Active, Some(65)), 0);
+        assert_eq!(target_fps(VideoTier::Active, Some(66)), 0);
+        assert_eq!(target_fps(VideoTier::Active, Some(70)), 0);
 
         // 120 Hz sits centered between 1 VBlank (83,333) and 2 VBlanks (166,667).
         let fps_120 = target_fps(VideoTier::Active, Some(120));
