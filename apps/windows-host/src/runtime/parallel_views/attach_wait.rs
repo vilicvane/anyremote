@@ -26,7 +26,6 @@ impl AttachWait {
         self.queue.len()
     }
 
-    #[cfg(test)]
     pub(in crate::runtime) fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
