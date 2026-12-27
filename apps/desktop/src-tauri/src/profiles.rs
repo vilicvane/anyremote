@@ -6,7 +6,7 @@ mod picker;
 mod tests;
 
 #[cfg(windows)]
-pub(crate) use picker::{pick_icon_file, pick_identity_file, save_pairing_bundle_file};
+pub(crate) use picker::{pick_identity_file, save_pairing_bundle_file};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,14 +31,7 @@ pub(crate) const PRESET_COLORS: &[(&str, &str)] = &[
     ("magenta", "#D02670"),
 ];
 
-pub(crate) const PRESET_ICONS: &[&str] = &[
-    "grid",
-    "desktop",
-    "laptop",
-    "server",
-    "terminal",
-    "spark",
-];
+pub(crate) const DEFAULT_REMOTE_ICON: &str = "anyremote";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +48,7 @@ impl Default for RemoteAppearance {
     fn default() -> Self {
         Self {
             color: PRESET_COLORS[0].0.to_owned(),
-            icon: PRESET_ICONS[0].to_owned(),
+            icon: DEFAULT_REMOTE_ICON.to_owned(),
             custom_icon_path: None,
         }
     }
@@ -66,7 +59,7 @@ impl RemoteAppearance {
         let (color, _) = PRESET_COLORS[index % PRESET_COLORS.len()];
         Self {
             color: color.to_owned(),
-            icon: PRESET_ICONS[0].to_owned(),
+            icon: DEFAULT_REMOTE_ICON.to_owned(),
             custom_icon_path: None,
         }
     }
@@ -81,19 +74,12 @@ impl RemoteAppearance {
     }
 
     pub(crate) fn to_view(&self) -> crate::model::RemoteAppearanceView {
-        let icon_url = self
-            .custom_icon_path
-            .as_deref()
-            .and_then(crate::icons::custom_icon_data_url);
         crate::model::RemoteAppearanceView {
             color: self.color.clone(),
             color_hex: self.color_hex(),
-            icon: self.icon.clone(),
-            custom_icon_path: self
-                .custom_icon_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            icon_url,
+            icon: DEFAULT_REMOTE_ICON.to_owned(),
+            custom_icon_path: None,
+            icon_url: None,
         }
     }
 }
@@ -148,55 +134,16 @@ fn normalize_color_key(raw: &str, fallback_color: &str) -> String {
     fallback_color.to_owned()
 }
 
-fn normalize_icon_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    PRESET_ICONS
-        .iter()
-        .find(|key| key.eq_ignore_ascii_case(trimmed))
-        .copied()
-        .unwrap_or(PRESET_ICONS[0])
-        .to_owned()
-}
-
-fn validate_custom_icon_path(path: &Path) -> Result<(), String> {
-    let valid_ext = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "png" | "ico" | "jpg" | "jpeg" | "webp"
-        )
-    });
-    if !path.is_absolute() || !valid_ext {
-        return Err("请选择本机的 PNG、ICO、JPG 或 WebP 图标文件。".into());
-    }
-    Ok(())
-}
-
 fn normalize_appearance(
     raw: RemoteAppearance,
     fallback_color: &str,
-    strict_custom_path: bool,
+    _strict_custom_path: bool,
 ) -> Result<RemoteAppearance, String> {
     let color = normalize_color_key(&raw.color, fallback_color);
-    let icon = normalize_icon_key(&raw.icon);
-    let custom_icon_path = match raw.custom_icon_path {
-        Some(path) if !path.as_os_str().is_empty() => {
-            if strict_custom_path {
-                validate_custom_icon_path(&path)?;
-            } else if validate_custom_icon_path(&path).is_err() {
-                return Ok(RemoteAppearance {
-                    color,
-                    icon,
-                    custom_icon_path: None,
-                });
-            }
-            Some(path)
-        }
-        _ => None,
-    };
     Ok(RemoteAppearance {
         color,
-        icon,
-        custom_icon_path,
+        icon: DEFAULT_REMOTE_ICON.to_owned(),
+        custom_icon_path: None,
     })
 }
 
@@ -431,7 +378,7 @@ impl ProfileStore {
             Some(i) => profiles[i].appearance.clone(),
             None => RemoteAppearance {
                 color: next_unused_preset_color(&profiles).to_owned(),
-                icon: PRESET_ICONS[0].to_owned(),
+                icon: DEFAULT_REMOTE_ICON.to_owned(),
                 custom_icon_path: None,
             },
         };
@@ -444,14 +391,6 @@ impl ProfileStore {
             profile
                 .mapped_tray_icons
                 .clone_from(&profiles[i].mapped_tray_icons);
-        }
-        let same_custom_icon = index
-            .is_some_and(|i| profiles[i].appearance.custom_icon_path == profile.appearance.custom_icon_path);
-        if !same_custom_icon
-            && let Some(icon_path) = &profile.appearance.custom_icon_path
-            && !fs::metadata(icon_path).is_ok_and(|file| file.is_file())
-        {
-            return Err("所选图标文件不可用，请重新选择。".into());
         }
         // An unavailable credential can still be renamed or have auto-connect
         // switched off. A newly selected credential must be a real file.

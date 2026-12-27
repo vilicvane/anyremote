@@ -1375,7 +1375,11 @@ impl Client {
                 current,
             } if self.core.window_mode_control && id == attachment => {
                 view.modes.local(previous, current);
-                if view.viewer.has_input_focus() && !selecting {
+                if (view.viewer.has_input_focus()
+                    || (current == anyremote_session::WindowMode::Normal
+                        && view.viewer.is_foreground()))
+                    && !selecting
+                {
                     self.views.focus_request = Some(id);
                 }
             }

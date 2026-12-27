@@ -1,10 +1,10 @@
-//! Native app artwork, crisp Lanczos3 resizing, and per-Remote procedural or
-//! custom icon rendering. Only presented remote windows carry a Remote badge.
+//! Native app artwork, crisp Lanczos3 resizing, and color-tinted AnyRemote
+//! brand mark & corner badge rendering. Only presented remote windows carry a
+//! Remote corner badge.
 use crate::profiles::RemoteAppearance;
 use image::{Rgba, RgbaImage, imageops};
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{OnceLock, RwLock},
 };
 use tauri::image::Image;
@@ -120,401 +120,167 @@ fn fit_square_lanczos3(source: &Image<'_>, edge: u32) -> Option<Image<'static>> 
     Some(Image::new_owned(canvas, edge, edge))
 }
 
-fn load_custom_icon_image(path: &Path) -> Option<Image<'static>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    let decoded = image::open(path).ok()?.into_rgba8();
-    let (w, h) = decoded.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    if w <= 1024 && h <= 1024 {
-        return Some(Image::new_owned(decoded.into_raw(), w, h));
-    }
-    let max_dim = w.max(h);
-    let nw = ((u64::from(w) * 256) / u64::from(max_dim)).clamp(1, 256) as u32;
-    let nh = ((u64::from(h) * 256) / u64::from(max_dim)).clamp(1, 256) as u32;
-    let shrunk = imageops::resize(&decoded, nw, nh, imageops::FilterType::Lanczos3);
-    Some(Image::new_owned(shrunk.into_raw(), nw, nh))
-}
-
-/// Encodes a user-selected custom icon image as a compact 64x64 PNG data URL
-/// for immediate display inside the React launcher UI.
-#[cfg(windows)]
-pub(crate) fn custom_icon_data_url(path: &Path) -> Option<String> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-
-    let source = load_custom_icon_image(path)?;
-    let fitted = fit_square_lanczos3(&source, 64)?;
-    let mut encoded = Vec::new();
-    let mut encoder = png::Encoder::new(&mut encoded, fitted.width(), fitted.height());
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(fitted.rgba()).ok()?;
-    writer.finish().ok()?;
-    Some(format!("data:image/png;base64,{}", STANDARD.encode(encoded)))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn custom_icon_data_url(_path: &Path) -> Option<String> {
-    None
-}
-
-/// Renders a crisp, anti-aliased Remote icon for taskbar anchors and desktop
-/// views. If the user configured a custom PNG/ICO/JPG/WebP image, it is fitted
-/// cleanly at the requested edge; otherwise renders the colored rounded tile
-/// with the chosen geometric glyph.
+/// Renders the color-tinted AnyRemote brand icon for taskbar anchors and
+/// desktop views at exact DPI pixel dimensions.
 pub(crate) fn render_remote_mark(appearance: &RemoteAppearance, edge: u32) -> Image<'static> {
     let edge = edge.clamp(8, 256);
-    if let Some(path) = appearance.custom_icon_path.as_deref()
-        && let Some(custom) = load_custom_icon_image(path)
-        && let Some(fitted) = fit_square_lanczos3(&custom, edge)
-    {
-        return fitted;
-    }
-    render_procedural_tile(appearance.color_rgb(), &appearance.icon, edge, false)
+    render_anyremote_mark(appearance.color_rgb(), edge, false)
 }
 
-/// Renders a compact, high-contrast corner badge stamped onto mapped windows of
-/// a Remote. Adds a subtle outer contrast rim so the badge remains legible over
-/// any light, dark, or colorful application icon.
+/// Renders a compact, high-contrast AnyRemote corner badge stamped onto mapped
+/// windows of a Remote. Adds a crisp 1px outer dark rim so the badge remains
+/// legible over any light, dark, or vivid application icon.
 pub(crate) fn render_remote_badge(appearance: &RemoteAppearance, edge: u32) -> Image<'static> {
     let edge = edge.clamp(6, 128);
-    if let Some(path) = appearance.custom_icon_path.as_deref()
-        && let Some(custom) = load_custom_icon_image(path)
-    {
-        return render_custom_badge(&custom, appearance.color_rgb(), edge);
-    }
-    render_procedural_tile(appearance.color_rgb(), &appearance.icon, edge, true)
+    render_anyremote_mark(appearance.color_rgb(), edge, true)
 }
 
-fn render_custom_badge(source: &Image<'_>, rgb: [u8; 3], edge: u32) -> Image<'static> {
-    let mut canvas = render_rounded_tile_backdrop(rgb, edge, true);
-    let inset = (edge / 7).max(2);
-    let inner_edge = edge.saturating_sub(inset * 2).max(4);
-    if let Some(fitted) = fit_square_lanczos3(source, inner_edge)
-        && let Some(overlay) = RgbaImage::from_raw(inner_edge, inner_edge, fitted.rgba().to_vec())
-    {
-        imageops::overlay(&mut canvas, &overlay, i64::from(inset), i64::from(inset));
-    }
-    Image::new_owned(canvas.into_raw(), edge, edge)
-}
-
-fn render_rounded_tile_backdrop(rgb: [u8; 3], edge: u32, with_contrast_rim: bool) -> RgbaImage {
-    let mut img = RgbaImage::new(edge, edge);
-    let size = edge as f32;
-    let margin = if with_contrast_rim {
-        0.0
-    } else {
-        (size * 0.04).round()
-    };
-    let half = size * 0.5 - margin;
-    let radius = if with_contrast_rim {
-        (size * 0.25).clamp(2.0, 6.0)
-    } else {
-        (half * 0.48).max(2.0)
-    };
-    let border_w = if with_contrast_rim { 1.0f32 } else { 0.0 };
-
-    for y in 0..edge {
-        for x in 0..edge {
-            let px = x as f32 + 0.5 - size * 0.5;
-            let py = y as f32 + 0.5 - size * 0.5;
-            let d = sd_rounded_box(px, py, half, half, radius);
-            let outer_cov = smoothstep(0.45, -0.45, d);
-            if outer_cov <= 0.001 {
-                continue;
-            }
-            let t = (y as f32 / size.max(1.0)).clamp(0.0, 1.0);
-            let shade = if with_contrast_rim {
-                1.04 - 0.08 * t
-            } else {
-                1.08 - 0.16 * t
-            };
-            let mut r = (f32::from(rgb[0]) * shade).clamp(0.0, 255.0);
-            let mut g = (f32::from(rgb[1]) * shade).clamp(0.0, 255.0);
-            let mut b = (f32::from(rgb[2]) * shade).clamp(0.0, 255.0);
-
-            if with_contrast_rim {
-                // Crisp 1px dark outer rim keeps the badge sharply separated
-                // over light, dark, or vivid app icons without eating the interior.
-                let rim_t = smoothstep(-border_w - 0.35, -border_w + 0.35, d);
-                let rim_c = 16.0f32;
-                r = r * (1.0 - rim_t * 0.72) + rim_c * (rim_t * 0.72);
-                g = g * (1.0 - rim_t * 0.72) + rim_c * (rim_t * 0.72);
-                b = b * (1.0 - rim_t * 0.72) + rim_c * (rim_t * 0.72);
-            } else {
-                // Delicate top-edge inner highlight on full-size taskbar tiles.
-                let hi_t = smoothstep(-1.6, -0.35, d) * (1.0 - t).powf(2.0) * 0.22;
-                r = r + (255.0 - r) * hi_t;
-                g = g + (255.0 - g) * hi_t;
-                b = b + (255.0 - b) * hi_t;
-            }
-            img.put_pixel(
-                x,
-                y,
-                Rgba([
-                    r.round() as u8,
-                    g.round() as u8,
-                    b.round() as u8,
-                    (outer_cov * 255.0).round() as u8,
-                ]),
-            );
-        }
-    }
-    img
-}
-
-/// 4x4 supersampled SDF renderer with pixel-aligned optical sizing for small
-/// corner badges so both full-size taskbar icons and 16-24px badges render
-/// razor-sharp without SDF halo blur. Shares exact 24x24 design geometry with
-/// `apps/desktop/src/ui/remote-mark.tsx` (`RemoteGlyph`).
-fn render_procedural_tile(
-    rgb: [u8; 3],
-    icon_key: &str,
-    edge: u32,
-    with_contrast_rim: bool,
-) -> Image<'static> {
-    let mut canvas = render_rounded_tile_backdrop(rgb, edge, with_contrast_rim);
-    let size = edge as f32;
-    let margin = if with_contrast_rim { 1.0 } else { size * 0.04 };
-    let tile_span = (size - 2.0 * margin).max(4.0);
-    let glyph_span = tile_span * if with_contrast_rim { 0.74 } else { 0.62 };
-    let ink = if is_light_rgb(rgb) { 20.0f32 } else { 255.0f32 };
-    let badge_optical = with_contrast_rim && edge <= 28;
-
-    // 4x4 subpixel grid (samples at 0.125..0.875) provides 16-level AA on
-    // curves/diagonals; keeping aa_px < 0.125 guarantees exact integer-aligned
-    // horizontal/vertical edges hit 100% opaque ink with zero halo bleed.
-    const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
-    let aa_px = if badge_optical { 0.08 } else { 0.12 };
-    let aa_svg = (aa_px * 24.0 / glyph_span.max(6.0)).clamp(0.06, 0.55);
-
-    for y in 0..edge {
-        for x in 0..edge {
-            let dst = canvas.get_pixel(x, y).0;
-            if dst[3] == 0 {
-                continue;
-            }
-            let mut glyph_cov = 0.0f32;
-            for &oy in &SUB {
-                let py = y as f32 + oy;
-                let sy = 12.0 + ((py - size * 0.5) / glyph_span) * 24.0;
-                for &ox in &SUB {
-                    let px = x as f32 + ox;
-                    let sx = 12.0 + ((px - size * 0.5) / glyph_span) * 24.0;
-                    let d = if badge_optical {
-                        badge_glyph_sdf(icon_key, px, py, size)
-                    } else {
-                        glyph_sdf(icon_key, sx, sy)
-                    };
-                    let aa = if badge_optical { aa_px } else { aa_svg };
-                    glyph_cov += smoothstep(aa, -aa, d);
-                }
-            }
-            glyph_cov *= 1.0 / 16.0;
-            if glyph_cov <= 0.002 {
-                continue;
-            }
-            let r = (f32::from(dst[0]) * (1.0 - glyph_cov) + ink * glyph_cov).round() as u8;
-            let g = (f32::from(dst[1]) * (1.0 - glyph_cov) + ink * glyph_cov).round() as u8;
-            let b = (f32::from(dst[2]) * (1.0 - glyph_cov) + ink * glyph_cov).round() as u8;
-            canvas.put_pixel(x, y, Rgba([r, g, b, dst[3]]));
-        }
-    }
-    Image::new_owned(canvas.into_raw(), edge, edge)
-}
-
-/// Pixel-aligned solid-silhouette SDF in physical badge pixel coordinates
-/// (`0..size`) for tiny `<= 28px` corner badges. All 6 icons share a cohesive
-/// filled silhouette language with symmetric integer pixel snapping so every
-/// badge reads sharply at 100%-250% DPI without heavy stroke-width clashes.
-fn badge_glyph_sdf(icon_key: &str, px: f32, py: f32, size: f32) -> f32 {
-    let cx = size * 0.5;
-    let cy = size * 0.5;
-    let u = size / 20.0; // 1.0 at the native 20px badge on 200% DPI (48px taskbar icon)
-
-    match icon_key {
-        "desktop" => {
-            // Solid monitor screen + slim centered neck + horizontal base foot.
-            let x0 = (cx - 6.0 * u).round();
-            let x1 = size - x0;
-            let y0 = (cy - 6.0 * u).round();
-            let y1 = (cy + 2.0 * u).round().max(y0 + 3.0);
-            let screen = rect_sdf(px, py, x0, y0, x1, y1, (1.6 * u).max(0.9));
-
-            let fy1 = size - y0;
-            let foot_h = if size >= 18.0 {
-                (1.5 * u).max(1.25)
-            } else {
-                1.0
-            };
-            let fy0 = (fy1 - foot_h).max(y1 + 1.0);
-            let stem_x0 = (cx - 1.0 * u).round();
-            let stem_x1 = size - stem_x0;
-            let stem = rect_sdf(px, py, stem_x0, y1 - 0.5, stem_x1, fy0 + 0.5, 0.0);
-            let foot_x0 = (cx - 3.0 * u).round();
-            let foot_x1 = size - foot_x0;
-            let foot = rect_sdf(
-                px,
-                py,
-                foot_x0,
-                fy0,
-                foot_x1,
-                fy1,
-                (0.7 * u).min(foot_h * 0.45),
-            );
-            screen.min(stem).min(foot)
-        }
-        "laptop" => {
-            let x0 = (cx - 5.0 * u).round();
-            let x1 = size - x0;
-            let y0 = (cy - 6.0 * u).round();
-            let y1 = (cy + 2.0 * u).round().max(y0 + 3.0);
-            let screen = rect_sdf(px, py, x0, y0, x1, y1, (1.5 * u).max(0.8));
-
-            let gap = (1.0 * u).round().max(1.0);
-            let deck_h = if size >= 18.0 {
-                (2.0 * u).round().max(2.0)
-            } else {
-                1.0
-            };
-            let dy0 = y1 + gap;
-            let dy1 = (dy0 + deck_h).min(size - 2.0);
-            let dx0 = (cx - 7.0 * u).round().max(2.0);
-            let dx1 = size - dx0;
-            let deck = rect_sdf(
-                px,
-                py,
-                dx0,
-                dy0,
-                dx1,
-                dy1,
-                (0.85 * u).min((dy1 - dy0) * 0.45),
-            );
-            screen.min(deck)
-        }
-        "server" => {
-            // Two crisp pixel-aligned solid rack bars with a symmetric gap and punched LEDs.
-            let x0 = (cx - 6.0 * u).round();
-            let x1 = size - x0;
-            let y0 = (cy - 6.0 * u).round();
-            let y3 = size - y0;
-            let top_y1 = (cy - 1.0 * u).round().max(y0 + 2.0);
-            let bot_y0 = size - top_y1;
-            let r = (1.25 * u).clamp(0.75, (top_y1 - y0) * 0.4);
-            let led_x = x0 + (2.5 * u).max(1.8);
-            let led_r = (0.95 * u).max(0.65);
-            let top_cy = (y0 + top_y1) * 0.5;
-            let bot_cy = (bot_y0 + y3) * 0.5;
-            let top = rect_sdf(px, py, x0, y0, x1, top_y1, r)
-                .max(-sd_circle(px - led_x, py - top_cy, led_r));
-            let bot = rect_sdf(px, py, x0, bot_y0, x1, y3, r)
-                .max(-sd_circle(px - led_x, py - bot_cy, led_r));
-            top.min(bot)
-        }
-        "terminal" => {
-            // Solid rounded terminal body with crisp punched-out `>_` prompt.
-            let x0 = (cx - 6.0 * u).round();
-            let x1 = size - x0;
-            let y0 = (cy - 5.0 * u).round();
-            let y1 = size - y0;
-            let body = rect_sdf(px, py, x0, y0, x1, y1, (1.8 * u).max(1.0));
-            let sr = (0.72 * u).max(0.5);
-            let upper = sd_segment(px, py, 5.8 * u, 7.7 * u, 8.6 * u, 10.0 * u) - sr;
-            let lower = sd_segment(px, py, 8.6 * u, 10.0 * u, 5.8 * u, 12.3 * u) - sr;
-            let underscore = rect_sdf(
-                px,
-                py,
-                10.0 * u,
-                11.4 * u,
-                14.2 * u,
-                12.7 * u,
-                (0.5 * u).max(0.25),
-            );
-            body.max(-upper.min(lower).min(underscore))
-        }
-        "spark" => {
-            let r = (6.5 * u).max(3.5);
-            let ax = (px - cx).abs();
-            let ay = (py - cy).abs();
-            sd_box(ax, ay, r, r).max(r - (ax - r).hypot(ay - r))
-        }
-        _ => {
-            // "grid": four symmetric integer-snapped solid rounded squares.
-            let x0 = (cx - 6.0 * u).round();
-            let x1 = size - x0;
-            let mid0 = (cx - 1.0 * u).round().max(x0 + 2.0);
-            let mid1 = size - mid0;
-            let r = (1.15 * u).clamp(0.5, (mid0 - x0) * 0.35);
-            let tl = rect_sdf(px, py, x0, x0, mid0, mid0, r);
-            let tr = rect_sdf(px, py, mid1, x0, x1, mid0, r);
-            let bl = rect_sdf(px, py, x0, mid1, mid0, x1, r);
-            let br = rect_sdf(px, py, mid1, mid1, x1, x1, r);
-            tl.min(tr).min(bl).min(br)
-        }
-    }
-}
-
-fn rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
-    let cx = (x0 + x1) * 0.5;
-    let cy = (y0 + y1) * 0.5;
-    let hx = ((x1 - x0) * 0.5).max(0.1);
-    let hy = ((y1 - y0) * 0.5).max(0.1);
-    sd_rounded_box(px - cx, py - cy, hx, hy, r)
+fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] * (1.0 - t) + b[0] * t,
+        a[1] * (1.0 - t) + b[1] * t,
+        a[2] * (1.0 - t) + b[2] * t,
+    ]
 }
 
 fn is_light_rgb(rgb: [u8; 3]) -> bool {
     0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2]) > 186.0
 }
 
-fn glyph_sdf(icon_key: &str, sx: f32, sy: f32) -> f32 {
-    match icon_key {
-        "desktop" => {
-            let screen = sd_rounded_box(sx - 12.0, sy - 9.5, 9.0, 5.75, 2.2);
-            let stem = sd_box(sx - 12.0, sy - 17.2, 1.3, 2.4);
-            let foot = sd_rounded_box(sx - 12.0, sy - 19.6, 4.4, 1.0, 0.9);
-            screen.min(stem).min(foot)
-        }
-        "laptop" => {
-            let screen = sd_rounded_box(sx - 12.0, sy - 9.75, 7.6, 5.25, 2.0);
-            let deck = sd_rounded_box(sx - 12.0, sy - 18.0, 9.8, 1.2, 1.0);
-            screen.min(deck)
-        }
-        "server" => {
-            let top = sd_rounded_box(sx - 12.0, sy - 7.25, 8.6, 3.35, 1.9)
-                .max(-sd_circle(sx - 7.25, sy - 7.25, 1.35));
-            let bot = sd_rounded_box(sx - 12.0, sy - 16.75, 8.6, 3.35, 1.9)
-                .max(-sd_circle(sx - 7.25, sy - 16.75, 1.35));
-            top.min(bot)
-        }
-        "terminal" => {
-            let body = sd_rounded_box(sx - 12.0, sy - 12.0, 9.0, 7.2, 2.4);
-            let sr = 1.05;
-            let upper = sd_segment(sx, sy, 6.4, 9.0, 10.0, 12.0) - sr;
-            let lower = sd_segment(sx, sy, 10.0, 12.0, 6.4, 15.0) - sr;
-            let underscore = sd_segment(sx, sy, 12.2, 15.0, 17.2, 15.0) - sr;
-            body.max(-upper.min(lower).min(underscore))
-        }
-        "spark" => {
-            // Exact 4-arc concave 4-point star matching `RemoteGlyph` SVG path.
-            let ax = (sx - 12.0).abs();
-            let ay = (sy - 12.0).abs();
-            sd_box(ax, ay, 8.6, 8.6).max(8.6 - (ax - 8.6).hypot(ay - 8.6))
-        }
-        _ => {
-            // "grid": four equal rounded squares in a 2x2 grid with clean 3-unit gap.
-            let tl = sd_rounded_box(sx - 7.0, sy - 7.0, 3.5, 3.5, 1.8);
-            let tr = sd_rounded_box(sx - 17.0, sy - 7.0, 3.5, 3.5, 1.8);
-            let bl = sd_rounded_box(sx - 7.0, sy - 17.0, 3.5, 3.5, 1.8);
-            let br = sd_rounded_box(sx - 17.0, sy - 17.0, 3.5, 3.5, 1.8);
-            tl.min(tr).min(bl).min(br)
+/// 4x4 supersampled SDF renderer for the unified AnyRemote brand mark
+/// (`apps/desktop/public/mark.svg`), dynamically tinted to any Remote color.
+/// Full-size icons follow the exact 64x64 `mark.svg` geometry; small `<= 28px`
+/// corner badges snap the outer frame, titlebar divider, and sidebar divider
+/// onto exact integer pixel boundaries for razor-sharp 1px lines at 100%-250% DPI.
+fn render_anyremote_mark(rgb: [u8; 3], edge: u32, with_contrast_rim: bool) -> Image<'static> {
+    let mut canvas = RgbaImage::new(edge, edge);
+    let size = edge as f32;
+    let margin = if with_contrast_rim {
+        0.0
+    } else {
+        (size * (2.0 / 64.0)).round()
+    };
+    let half = size * 0.5 - margin;
+    let radius = if with_contrast_rim {
+        (size * 0.25).clamp(2.0, 6.0)
+    } else {
+        ((size - 2.0 * margin) * (14.0 / 60.0)).max(2.0)
+    };
+    let border_w = if with_contrast_rim { 1.0f32 } else { 0.0 };
+
+    let base = [f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2])];
+    let light_bg = is_light_rgb(rgb);
+    let ink = if light_bg {
+        [24.0f32, 26.0, 30.0]
+    } else {
+        [255.0f32, 255.0, 255.0]
+    };
+    let top_rgb = mix_rgb(base, [255.0, 255.0, 255.0], if light_bg { 0.08 } else { 0.18 });
+    let bot_rgb = mix_rgb(base, [0.0, 0.0, 0.0], if light_bg { 0.16 } else { 0.22 });
+    let title_rgb = mix_rgb(base, ink, if light_bg { 0.22 } else { 0.70 });
+    let side_rgb = mix_rgb(base, ink, if light_bg { 0.12 } else { 0.45 });
+
+    let badge_optical = with_contrast_rim && edge <= 28;
+    const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    let aa = 0.08f32;
+
+    // Precompute integer-aligned badge window grid when `badge_optical` is active.
+    let u = size / 20.0;
+    let bx0 = (size * 0.5 - 6.5 * u).round().max(1.0);
+    let bx1 = size - bx0;
+    let by0 = (size * 0.5 - 6.5 * u).round().max(1.0);
+    let by1 = size - by0;
+    let bar = if size >= 26.0 { 2.0f32 } else { 1.0f32 };
+    let bix0 = bx0 + bar;
+    let bix1 = (bx1 - bar).max(bix0 + 2.0);
+    let biy0 = by0 + bar;
+    let biy1 = (by1 - bar).max(biy0 + 2.0);
+    let div_y0 = (biy0 + (biy1 - biy0) * 0.24).round().clamp(biy0 + 1.0, biy1 - bar - 1.0);
+    let div_y1 = div_y0 + bar;
+    let div_x0 = (bix0 + (bix1 - bix0) * 0.26).round().clamp(bix0 + 1.0, bix1 - bar - 1.0);
+    let div_x1 = div_x0 + bar;
+    let b_outer_r = (1.8 * u).clamp(1.0, 3.0);
+    let b_inner_r = (0.2 * u).max(0.1);
+
+    for y in 0..edge {
+        for x in 0..edge {
+            let px0 = x as f32 + 0.5 - size * 0.5;
+            let py0 = y as f32 + 0.5 - size * 0.5;
+            let d_bg = sd_rounded_box(px0, py0, half, half, radius);
+            let outer_cov = smoothstep(0.45, -0.45, d_bg);
+            if outer_cov <= 0.001 {
+                continue;
+            }
+
+            // Diagonal gradient matching mark.svg (x2=0.65, y2=1.0).
+            let gx = (x as f32 + 0.5) / size.max(1.0);
+            let gy = (y as f32 + 0.5) / size.max(1.0);
+            let gt = ((gx * 0.65 + gy) / 1.4225).clamp(0.0, 1.0);
+            let mut bg = mix_rgb(top_rgb, bot_rgb, gt);
+
+            if with_contrast_rim {
+                let rim_t = smoothstep(-border_w - 0.35, -border_w + 0.35, d_bg);
+                bg = mix_rgb(bg, [16.0, 16.0, 16.0], rim_t * 0.72);
+            }
+
+            let mut acc = [0.0f32; 3];
+            for &oy in &SUB {
+                let py = y as f32 + oy;
+                for &ox in &SUB {
+                    let px = x as f32 + ox;
+                    let (d_frame, d_title, d_side) = if badge_optical {
+                        let outer = rect_sdf(px, py, bx0, by0, bx1, by1, b_outer_r);
+                        let dt = rect_sdf(px, py, bix0, biy0, bix1, div_y0, b_inner_r);
+                        let ds = rect_sdf(px, py, bix0, div_y1, div_x0, biy1, b_inner_r);
+                        let dm = rect_sdf(px, py, div_x1, div_y1, bix1, biy1, b_inner_r);
+                        let holes = dt.min(ds).min(dm);
+                        (outer.max(-holes), dt, ds)
+                    } else {
+                        let s = 64.0 / size.max(1.0);
+                        let sx = px * s;
+                        let sy = py * s;
+                        let outer = rect_sdf(sx, sy, 12.0, 13.0, 52.0, 51.0, 5.0);
+                        let dt = rect_sdf(sx, sy, 16.0, 17.0, 48.0, 23.0, 1.0);
+                        let ds = rect_sdf(sx, sy, 16.0, 27.0, 23.0, 47.0, 1.0);
+                        let dm = rect_sdf(sx, sy, 27.0, 27.0, 48.0, 47.0, 1.0);
+                        let holes = dt.min(ds).min(dm);
+                        (outer.max(-holes) / s, dt / s, ds / s)
+                    };
+
+                    let mut sample = bg;
+                    let c_title = smoothstep(aa, -aa, d_title);
+                    if c_title > 0.0 {
+                        sample = mix_rgb(sample, title_rgb, c_title);
+                    }
+                    let c_side = smoothstep(aa, -aa, d_side);
+                    if c_side > 0.0 {
+                        sample = mix_rgb(sample, side_rgb, c_side);
+                    }
+                    let c_frame = smoothstep(aa, -aa, d_frame);
+                    if c_frame > 0.0 {
+                        sample = mix_rgb(sample, ink, c_frame);
+                    }
+                    acc[0] += sample[0];
+                    acc[1] += sample[1];
+                    acc[2] += sample[2];
+                }
+            }
+            let r = (acc[0] * (1.0 / 16.0)).round().clamp(0.0, 255.0) as u8;
+            let g = (acc[1] * (1.0 / 16.0)).round().clamp(0.0, 255.0) as u8;
+            let b = (acc[2] * (1.0 / 16.0)).round().clamp(0.0, 255.0) as u8;
+            let a = (outer_cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            canvas.put_pixel(x, y, Rgba([r, g, b, a]));
         }
     }
+    Image::new_owned(canvas.into_raw(), edge, edge)
+}
+
+fn rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(0.05);
+    let hy = ((y1 - y0) * 0.5).max(0.05);
+    sd_rounded_box(px - cx, py - cy, hx, hy, r)
 }
 
 fn sd_box(px: f32, py: f32, bx: f32, by: f32) -> f32 {
@@ -526,24 +292,6 @@ fn sd_box(px: f32, py: f32, bx: f32, by: f32) -> f32 {
 fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let r = r.min(bx).min(by);
     sd_box(px, py, bx - r, by - r) - r
-}
-
-fn sd_circle(px: f32, py: f32, r: f32) -> f32 {
-    px.hypot(py) - r
-}
-
-fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax;
-    let pay = py - ay;
-    let bax = bx - ax;
-    let bay = by - ay;
-    let denom = bax * bax + bay * bay;
-    let h = if denom > 0.0 {
-        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (pax - bax * h).hypot(pay - bay * h)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -622,6 +370,7 @@ pub fn application(id: &str) -> tauri::image::Image<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profiles::PRESET_COLORS;
 
     #[test]
     fn remote_badge_preserves_pixels_outside_its_corner_and_updates_with_the_source() {
@@ -648,35 +397,33 @@ mod tests {
     }
 
     #[test]
-    fn per_remote_mark_and_badge_reflect_color_and_icon_choices() {
+    fn per_remote_mark_and_badge_reflect_color_choices() {
         let emerald = RemoteAppearance {
             color: "emerald".into(),
-            icon: "terminal".into(),
-            custom_icon_path: None,
+            ..Default::default()
         };
         let rose = RemoteAppearance {
             color: "rose".into(),
-            icon: "spark".into(),
-            custom_icon_path: None,
+            ..Default::default()
         };
-        let mark_a = render_remote_mark(&emerald, 64);
-        let mark_b = render_remote_mark(&rose, 64);
-        assert_eq!((mark_a.width(), mark_a.height()), (64, 64));
+        let mark_a = render_remote_mark(&emerald, 48);
+        let mark_b = render_remote_mark(&rose, 48);
+        assert_eq!((mark_a.width(), mark_a.height()), (48, 48));
         assert_ne!(mark_a.rgba(), mark_b.rgba());
 
         let base = [240, 240, 240, 255].repeat(128 * 128);
         let src = Image::new(&base, 128, 128);
-        let badged_a = mapped_for_remote(&src, &emerald, 64).unwrap();
-        let badged_b = mapped_for_remote(&src, &rose, 64).unwrap();
-        assert_eq!((badged_a.width(), badged_a.height()), (64, 64));
+        let badged_a = mapped_for_remote(&src, &emerald, 48).unwrap();
+        let badged_b = mapped_for_remote(&src, &rose, 48).unwrap();
+        assert_eq!((badged_a.width(), badged_a.height()), (48, 48));
         assert_ne!(badged_a.rgba(), badged_b.rgba());
         // Source app icon is gently inset (~92%) on the left, slightly above
-        // vertical center (y = margin / 3 = 1px at 64px) so the bottom-right
+        // vertical center (y = margin / 3 = 1px at 48px) so the bottom-right
         // badge hangs naturally while the app stays optically full-sized.
         let top_edge_alpha = badged_a.rgba()[3];
-        let app_top_left_alpha = badged_a.rgba()[(64 * 4) + 3];
-        let top_right_alpha = badged_a.rgba()[(63 * 4) + 3];
-        let bottom_left_alpha = badged_a.rgba()[(63 * 64 * 4) + 3];
+        let app_top_left_alpha = badged_a.rgba()[(48 * 4) + 3];
+        let top_right_alpha = badged_a.rgba()[(47 * 4) + 3];
+        let bottom_left_alpha = badged_a.rgba()[(47 * 48 * 4) + 3];
         assert_eq!(top_edge_alpha, 0);
         assert_eq!(app_top_left_alpha, 255);
         assert_eq!(top_right_alpha, 0);
@@ -684,24 +431,24 @@ mod tests {
     }
 
     #[test]
-    fn small_corner_badges_render_crisp_full_contrast_glyphs() {
-        let keys = ["desktop", "laptop", "server", "terminal", "spark", "grid"];
-        for icon in keys {
+    fn small_corner_badges_render_crisp_anyremote_mark_across_palette() {
+        for &(color, _) in PRESET_COLORS {
             let appearance = RemoteAppearance {
-                color: "blue".into(),
-                icon: icon.into(),
-                custom_icon_path: None,
+                color: color.into(),
+                ..Default::default()
             };
-            let badge = render_remote_badge(&appearance, 20);
-            let white_pixels = badge
-                .rgba()
-                .chunks_exact(4)
-                .filter(|px| px[3] == 255 && px[0] >= 250 && px[1] >= 250 && px[2] >= 250)
-                .count();
-            assert!(
-                white_pixels >= 16,
-                "badge icon {icon} at 20px should have crisp full-white strokes, got {white_pixels}"
-            );
+            for edge in [15, 20] {
+                let badge = render_remote_badge(&appearance, edge);
+                let white_pixels = badge
+                    .rgba()
+                    .chunks_exact(4)
+                    .filter(|px| px[3] == 255 && px[0] >= 250 && px[1] >= 250 && px[2] >= 250)
+                    .count();
+                assert!(
+                    white_pixels >= 24,
+                    "AnyRemote badge ({color}) at {edge}px should have crisp full-white frame lines, got {white_pixels}"
+                );
+            }
         }
     }
 }

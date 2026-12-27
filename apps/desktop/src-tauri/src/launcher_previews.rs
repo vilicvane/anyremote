@@ -160,7 +160,7 @@ impl RemoteAnchor {
         }
     }
 
-    fn set_window_progress(&self, window_id: &str, progress: Option<TaskbarProgress>) {
+    fn set_window_progress(&self, window_id: &str, progress: Option<TaskbarProgress>) -> bool {
         let normalized = progress.filter(|p| p.state != TaskbarState::None);
         let changed = {
             let mut map = self.unmapped_progress.borrow_mut();
@@ -172,6 +172,7 @@ impl RemoteAnchor {
         if changed {
             self.sync_progress();
         }
+        changed
     }
 
     fn prune_window_statuses(&self, entries: &[Entry]) {
@@ -233,10 +234,9 @@ pub(super) fn set_window_progress(
     backend_id: &str,
     window_id: &str,
     progress: Option<TaskbarProgress>,
-) {
-    if let Some(anchor) = anchor_for_backend(backend_id) {
-        anchor.set_window_progress(window_id, progress);
-    }
+) -> bool {
+    anchor_for_backend(backend_id)
+        .is_some_and(|anchor| anchor.set_window_progress(window_id, progress))
 }
 
 fn aggregate_anchor_progress(map: &HashMap<String, TaskbarProgress>) -> Option<TaskbarProgress> {
@@ -569,6 +569,17 @@ unsafe extern "system" fn anchor_proc(
                 if !data.is_null() {
                     let appearance = (*data).appearance.borrow().clone();
                     update_anchor_visual(hwnd, &appearance);
+                    let mut sub_data = 0;
+                    if GetWindowSubclass(hwnd, Some(parent_proc), SUBCLASS_ID, Some(&mut sub_data))
+                        .as_bool()
+                    {
+                        let group = Rc::clone(&*(sub_data as *const Rc<Group>));
+                        for proxy in group.proxies.borrow().clone() {
+                            if let Some(remote) = &proxy.target.remote {
+                                remote.refresh_icon_for_dpi(proxy.hwnd.get());
+                            }
+                        }
+                    }
                 }
             }
             WM_CLOSE => return LRESULT(0),

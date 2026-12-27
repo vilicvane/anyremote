@@ -271,10 +271,8 @@ fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
     let temp = tempfile::tempdir().unwrap();
     let id1 = temp.path().join("first.json");
     let id2 = temp.path().join("second.json");
-    let custom_png = temp.path().join("badge.png");
     fs::write(&id1, "{}").unwrap();
     fs::write(&id2, "{}").unwrap();
-    fs::write(&custom_png, b"fake").unwrap();
 
     let store = ProfileStore::new(temp.path().join("cfg"));
     let first = store
@@ -286,6 +284,7 @@ fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
     assert_eq!(first.appearance.color, "cobalt");
     assert_eq!(second.appearance.color, "emerald");
     assert_ne!(first.appearance.color, second.appearance.color);
+    assert_eq!(first.appearance.icon, DEFAULT_REMOTE_ICON);
 
     let customized = store
         .save(
@@ -294,7 +293,7 @@ fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
                 appearance: Some(RemoteAppearance {
                     color: "#22AA66".into(),
                     icon: "terminal".into(),
-                    custom_icon_path: Some(custom_png.clone()),
+                    custom_icon_path: Some(temp.path().join("legacy.png")),
                 }),
                 ..draft(&id2, "127.0.0.1:47991")
             },
@@ -302,6 +301,6 @@ fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
         )
         .unwrap();
     assert_eq!(customized.appearance.color, "#22AA66");
-    assert_eq!(customized.appearance.icon, "terminal");
-    assert_eq!(customized.appearance.custom_icon_path, Some(custom_png));
+    assert_eq!(customized.appearance.icon, DEFAULT_REMOTE_ICON);
+    assert_eq!(customized.appearance.custom_icon_path, None);
 }

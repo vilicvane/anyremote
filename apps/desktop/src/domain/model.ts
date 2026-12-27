@@ -31,7 +31,7 @@ export type RemoteLaunchTarget =
   { kind: 'launcher'; token: string } | { kind: 'path'; path: string };
 export const remoteAppearanceSchema = z.object({
   color: z.string().default('cobalt'),
-  icon: z.string().default('grid'),
+  icon: z.string().default('anyremote'),
   customIconPath: z.string().nullable().optional(),
 });
 export type RemoteAppearance = z.infer<typeof remoteAppearanceSchema>;
@@ -39,17 +39,11 @@ export type RemoteAppearance = z.infer<typeof remoteAppearanceSchema>;
 export const remoteAppearanceViewSchema = z.object({
   color: z.string().default('cobalt'),
   colorHex: z.string().default('#0F62FE'),
-  icon: z.string().default('grid'),
+  icon: z.string().default('anyremote'),
   customIconPath: z.string().nullable().optional(),
   iconUrl: z.string().nullable().optional(),
 });
 export type RemoteAppearanceView = z.infer<typeof remoteAppearanceViewSchema>;
-
-export const pickedRemoteIconSchema = z.object({
-  path: z.string(),
-  previewUrl: z.string().nullable().optional(),
-});
-export type PickedRemoteIcon = z.infer<typeof pickedRemoteIconSchema>;
 
 export const remoteProfileSchema = z.object({
   id,

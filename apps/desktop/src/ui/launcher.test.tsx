@@ -926,7 +926,7 @@ describe('Windows Remote launcher', () => {
       autoConnect: true,
       appearance: {
         color: 'cobalt',
-        icon: 'grid',
+        icon: 'anyremote',
       },
     });
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith(
@@ -958,7 +958,7 @@ describe('Windows Remote launcher', () => {
       autoConnect: false,
       appearance: {
         color: 'cobalt',
-        icon: 'grid',
+        icon: 'anyremote',
       },
     });
     expect(gateway.remotes.connect).not.toHaveBeenCalled();
@@ -1899,7 +1899,7 @@ describe('online pairing and unified local server panel', () => {
       autoConnect: true,
       appearance: {
         color: 'cobalt',
-        icon: 'grid',
+        icon: 'anyremote',
       },
     });
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('paired-1');
@@ -1926,7 +1926,7 @@ describe('online pairing and unified local server panel', () => {
       autoConnect: true,
       appearance: {
         color: 'cobalt',
-        icon: 'grid',
+        icon: 'anyremote',
       },
     });
   });

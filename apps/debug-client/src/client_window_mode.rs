@@ -208,19 +208,25 @@ impl Client {
             return Ok(());
         }
         for (id, slot) in &mut self.views.parked {
-            // A title-bar click can deliver WM_SIZE before SelectView returns.
-            // Keep non-minimize intents only while that exact HWND owns the
-            // pending selection, and never pop a locally minimized parked window
-            // back onto the screen.
+            // A title-bar click or external window manager (e.g. PowerToys
+            // FancyZones) can transition a parked window before SelectView
+            // completes. Preserve local Minimize and Normal/un-maximize
+            // intents so a snapped/restored window never snaps back to
+            // fullscreen on click; only discard unfocused Maximize intents.
             if let Some(change) = slot.modes.local {
                 if change.current == WindowMode::Minimized {
                     slot.modes.local = None;
                     slot.modes.reflect = None;
-                } else if !((self.views.native_selection == Some(*id)
-                    || self.views.focus_request == Some(*id))
-                    && slot.viewer.has_input_focus())
+                } else if change.action(slot.modes.actual) == WindowModeAction::Maximize
+                    && !((self.views.native_selection == Some(*id)
+                        || self.views.focus_request == Some(*id))
+                        && slot.viewer.has_input_focus())
                 {
                     slot.modes.discard_local();
+                } else if change.current == WindowMode::Normal
+                    && slot.modes.actual == Some(WindowMode::Maximized)
+                {
+                    slot.modes.reflect = None;
                 }
             }
             slot.modes.reflect(&slot.viewer);
@@ -547,5 +553,25 @@ mod tests {
             .unwrap();
         assert!(modes.reflect.is_none());
         assert!(modes.local.is_none());
+    }
+
+    #[test]
+    fn parked_unmaximize_keeps_normal_intent_instead_of_rearming_maximize() {
+        let mut modes = Modes::default();
+        modes.observe(Some(WindowMode::Maximized), false);
+        assert_eq!(modes.reflect, Some(WindowMode::Maximized));
+
+        // External window manager (e.g. PowerToys FancyZones) moves the
+        // maximized window into a Normal zone while unfocused/parked.
+        modes.local(WindowMode::Maximized, WindowMode::Normal);
+        assert!(modes.reflect.is_none());
+        assert_eq!(
+            modes.local.map(|c| c.action(modes.actual)),
+            Some(WindowModeAction::ShowNormal)
+        );
+        // Focus loss must not discard the Normal intent or re-arm Maximized.
+        modes.lost_focus();
+        assert!(modes.reflect.is_none());
+        assert_eq!(modes.local.map(|c| c.current), Some(WindowMode::Normal));
     }
 }

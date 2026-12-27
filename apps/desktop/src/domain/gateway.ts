@@ -6,7 +6,6 @@ import type {
   LocalServerSnapshot,
   MediaAction,
   PairRemoteDraft,
-  PickedRemoteIcon,
   Progress,
   RemoteProfile,
   RemoteProfileDraft,
@@ -27,8 +26,6 @@ export interface RemoteProfiles {
   connect(id: string): Promise<void>;
   disconnect(id: string): Promise<void>;
   pickIdentity(): Promise<string | null>;
-  pickIcon?(): Promise<PickedRemoteIcon | null>;
-  previewIcon?(path: string): Promise<string | null>;
 }
 
 export type LocalServerSessionAction =

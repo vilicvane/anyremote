@@ -70,6 +70,22 @@ impl RemoteArtwork {
         self.icon_image.borrow().clone()
     }
 
+    pub(super) fn refresh_icon_for_dpi(&self, hwnd: HWND) {
+        let Some(source) = self.icon_image.borrow().clone() else {
+            return;
+        };
+        let (big_edge, small_edge) = super::window_icon_edges(hwnd);
+        let built = (|| {
+            let big = icons::resize_lanczos3(&source, big_edge, big_edge)?;
+            let small = icons::resize_lanczos3(&source, small_edge, small_edge)?;
+            Icon::from_pair(&big, &small).ok()
+        })();
+        if let Some(icon) = built {
+            icon.set_on(hwnd);
+            self.installed.replace(Some(icon));
+        }
+    }
+
     fn demand(&self, kind: WindowAssetKind) -> Option<&Cell<Demand>> {
         match kind {
             WindowAssetKind::Icon => Some(&self.icon),
@@ -91,8 +107,10 @@ impl RemoteArtwork {
                 self.request(target, kind);
             }
         }
-        // Proactively mirror any active taskbar progress onto AnyRemote's
-        // taskbar icon even before the user hovers the preview strip.
+        // Proactively warm proxy tab icons (bounded by the 3-slot icon
+        // semaphore) and mirror any active taskbar progress onto the Remote's
+        // taskbar anchor before the user hovers the thumbnail strip.
+        self.request(target, WindowAssetKind::Icon);
         self.request(target, WindowAssetKind::TaskbarProgress);
     }
 
@@ -191,6 +209,7 @@ impl RemoteArtwork {
             return;
         }
         state.set(Demand::Known);
+        let mut invalidate_bitmap = true;
         match asset {
             WindowAsset::Thumbnail(encoded) => {
                 let Ok(image) = decode_thumbnail_png(&encoded) else {
@@ -232,26 +251,39 @@ impl RemoteArtwork {
                     bitmap.width,
                     bitmap.height,
                 ))));
+                // If Explorer has not yet requested a preview bitmap, updating
+                // WM_SETICON is sufficient without triggering a DWM invalidation
+                // storm across newly registered tabs.
+                invalidate_bitmap = target.preview_requested.get();
             }
             WindowAsset::Unavailable(WindowAssetKind::Icon) => {
                 target.icon.set_on(hwnd);
                 self.installed.take();
                 self.icon_image.take();
+                invalidate_bitmap = target.preview_requested.get();
             }
             WindowAsset::TaskbarProgress(progress) => {
-                super::set_window_progress(
+                let changed = super::set_window_progress(
                     &target.backend_id,
                     &target.entry.window_id,
                     Some(progress),
                 );
+                invalidate_bitmap = changed && target.preview_requested.get();
             }
             WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
-                super::set_window_progress(&target.backend_id, &target.entry.window_id, None);
+                let changed = super::set_window_progress(
+                    &target.backend_id,
+                    &target.entry.window_id,
+                    None,
+                );
+                invalidate_bitmap = changed && target.preview_requested.get();
             }
         }
-        // SAFETY: the current UI-thread group still owns this proxy HWND.
-        if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
-            diagnostic!("Cannot refresh taskbar thumbnail: {error}");
+        if invalidate_bitmap {
+            // SAFETY: the current UI-thread group still owns this proxy HWND.
+            if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
+                diagnostic!("Cannot refresh taskbar thumbnail: {error}");
+            }
         }
     }
 }

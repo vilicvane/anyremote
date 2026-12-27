@@ -140,10 +140,6 @@ fn main() {
                 #[cfg(windows)]
                 profile_commands::pick_remote_identity,
                 #[cfg(windows)]
-                profile_commands::pick_remote_icon,
-                #[cfg(windows)]
-                profile_commands::preview_remote_icon,
-                #[cfg(windows)]
                 profile_commands::pair_remote_profile,
                 #[cfg(windows)]
                 profile_commands::inspect_remote_identity,

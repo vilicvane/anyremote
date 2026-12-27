@@ -673,6 +673,13 @@ unsafe extern "system" fn surface_proc(
                         .retain(|&k| k != vk);
                 }
             } else if mapped_window {
+                // SAFETY: read-only live physical key query so key-ups from an
+                // OS shell chord (e.g. Win+Arrow snap where the shell consumed
+                // WM_KEYDOWN) never leak as stray remote WM_KEYUP events.
+                let win_down = unsafe {
+                    GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                        || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+                };
                 let was_swallowed = {
                     let state = current();
                     let mut keys = state.swallowed_win_keys.borrow_mut();
@@ -683,7 +690,7 @@ unsafe extern "system" fn surface_proc(
                         false
                     }
                 };
-                if matches!(vk, 0x5B | 0x5C) || was_swallowed {
+                if matches!(vk, 0x5B | 0x5C) || was_swallowed || win_down {
                     // SAFETY: forward unmodified local shell key-up to DefWindowProcW.
                     return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
                 }
@@ -2404,7 +2411,15 @@ impl Viewer {
         }
         // SAFETY: the current monitor and native frame belong to our own HWND.
         unsafe {
-            if IsZoomed(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+            // Never programmatically resize the local HWND while a Windows key
+            // is physically held: calling SetWindowPos right after a Win+Arrow
+            // snap breaks continuous Win+Arrow cycling in Windows Snap and
+            // PowerToys FancyZones.
+            if IsZoomed(self.hwnd).as_bool()
+                || IsIconic(self.hwnd).as_bool()
+                || GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+            {
                 return Ok(());
             }
             let work = work_area(self.hwnd)?;

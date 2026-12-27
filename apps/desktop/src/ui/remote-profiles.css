@@ -745,54 +745,6 @@
   border: 0;
   cursor: pointer;
 }
-.remote-icon-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.remote-icon-options {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.remote-icon-option {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border: 1px solid var(--launcher-line);
-  border-radius: 6px;
-  background: var(--launcher-surface);
-  color: var(--launcher-muted);
-}
-.remote-icon-option:hover {
-  background: var(--launcher-hover);
-  color: var(--launcher-text);
-}
-.remote-icon-option[aria-checked='true'] {
-  border-color: var(--launcher-accent);
-  background: var(--launcher-selected);
-  color: var(--launcher-text);
-}
-.remote-icon-option svg {
-  width: 16px;
-  height: 16px;
-}
-.remote-custom-icon-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.remote-custom-icon-btn {
-  height: 32px;
-  border: 1px solid var(--launcher-line);
-  padding: 0 9px;
-}
-.remote-custom-icon-btn svg {
-  width: 14px;
-  height: 14px;
-}
 
 @container launcher (max-width: 540px) {
   .server-mode-grid,

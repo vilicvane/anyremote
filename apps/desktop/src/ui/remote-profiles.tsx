@@ -1,12 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, FileKey2, ImagePlus, Palette, Pencil, Plus, X } from 'lucide-react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowLeft, Check, FileKey2, Palette, Pencil, Plus } from 'lucide-react';
 import type { ClientGateway } from '../domain/gateway';
 import type { Backend, RemoteProfile } from '../domain/model';
 import { errorMessage } from '../state/directory';
 import {
   REMOTE_COLOR_PRESETS,
-  REMOTE_ICON_PRESETS,
-  RemoteGlyph,
   RemoteMark,
   isLightRemoteColor,
   nextUnusedRemoteColor,
@@ -52,7 +50,6 @@ function parsePastedPairingUri(value: string): {
 function RemoteForm({
   remotes,
   profile,
-  backend,
   defaultColor,
   active,
   back,
@@ -61,7 +58,6 @@ function RemoteForm({
 }: {
   remotes: Remotes;
   profile?: RemoteProfile;
-  backend?: Backend;
   defaultColor: string;
   active: boolean;
   back: () => void;
@@ -87,13 +83,6 @@ function RemoteForm({
   const [color, setColor] = useState(
     profile?.appearance?.color ?? defaultColor,
   );
-  const [icon, setIcon] = useState(profile?.appearance?.icon ?? 'grid');
-  const [customIconPath, setCustomIconPath] = useState<string | null>(
-    profile?.appearance?.customIconPath ?? null,
-  );
-  const [customIconUrl, setCustomIconUrl] = useState<string | null>(
-    backend?.appearance?.iconUrl ?? null,
-  );
   const [working, setWorking] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const cancelRemove = useRef<HTMLButtonElement>(null);
@@ -114,28 +103,6 @@ function RemoteForm({
       live.current = false;
     };
   }, []);
-  useEffect(() => {
-    if (!customIconPath || customIconUrl || !remotes.previewIcon) return;
-    let activeLoad = true;
-    void remotes
-      .previewIcon(customIconPath)
-      .then((url) => {
-        if (activeLoad && live.current && url) setCustomIconUrl(url);
-      })
-      .catch(() => {});
-    return () => {
-      activeLoad = false;
-    };
-  }, [customIconPath, customIconUrl, remotes]);
-  async function pickCustomIcon() {
-    if (!remotes.pickIcon) return;
-    await work(async () => {
-      const picked = await remotes.pickIcon!();
-      if (!live.current || !picked) return;
-      setCustomIconPath(picked.path);
-      setCustomIconUrl(picked.previewUrl ?? null);
-    });
-  }
   async function work(action: () => Promise<void>) {
     if (busy.current) return;
     busy.current = true;
@@ -200,8 +167,7 @@ function RemoteForm({
           autoConnect: auto,
           appearance: {
             color,
-            icon,
-            ...(customIconPath ? { customIconPath } : {}),
+            icon: 'anyremote',
           },
         });
         if (live.current) await saved(result);
@@ -222,8 +188,7 @@ function RemoteForm({
         autoConnect: auto,
         appearance: {
           color,
-          icon,
-          ...(customIconPath ? { customIconPath } : {}),
+          icon: 'anyremote',
         },
       });
       if (live.current) await saved(result);
@@ -455,16 +420,14 @@ function RemoteForm({
             </>
           )}
           <div className="remote-field remote-field-appearance">
-            <label>任务栏图标</label>
+            <label>标识颜色</label>
             <div className="remote-appearance-editor">
               <div className="remote-appearance-top">
                 <RemoteMark
                   appearance={{
                     color,
                     colorHex: resolveRemoteColorHex(color),
-                    icon,
                   }}
-                  iconUrl={customIconPath ? customIconUrl : null}
                   size={34}
                 />
                 <div
@@ -532,64 +495,6 @@ function RemoteForm({
                     );
                   })()}
                 </div>
-              </div>
-              <div className="remote-icon-row">
-                <div
-                  className="remote-icon-options"
-                  role="radiogroup"
-                  aria-label="远端内置图标"
-                >
-                  {REMOTE_ICON_PRESETS.map(({ key, label }) => {
-                    const selected = !customIconPath && icon === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        aria-label={label}
-                        title={label}
-                        className="remote-icon-option"
-                        disabled={working}
-                        onClick={() => {
-                          setIcon(key);
-                          setCustomIconPath(null);
-                          setCustomIconUrl(null);
-                        }}
-                      >
-                        <RemoteGlyph icon={key} />
-                      </button>
-                    );
-                  })}
-                </div>
-                {remotes.pickIcon && (
-                  <div className="remote-custom-icon-actions">
-                    <button
-                      type="button"
-                      className="launcher-footer-button remote-custom-icon-btn"
-                      disabled={working}
-                      onClick={() => void pickCustomIcon()}
-                    >
-                      <ImagePlus aria-hidden="true" />
-                      <span>{customIconPath ? '更换图片' : '自定义图标…'}</span>
-                    </button>
-                    {customIconPath && (
-                      <button
-                        type="button"
-                        className="launcher-clear"
-                        aria-label="恢复内置图标"
-                        title="恢复内置图标"
-                        disabled={working}
-                        onClick={() => {
-                          setCustomIconPath(null);
-                          setCustomIconUrl(null);
-                        }}
-                      >
-                        <X aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
           </div>
@@ -787,7 +692,6 @@ export function RemoteProfiles({
           key={page.profile?.id ?? 'new'}
           remotes={remotes}
           profile={page.profile}
-          backend={backends.find((x) => x.id === page.profile?.id)}
           defaultColor={nextUnusedRemoteColor(
             profiles
               .map((p) => p.appearance?.color)
