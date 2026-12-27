@@ -704,21 +704,45 @@
   place-items: center;
   width: 24px;
   height: 24px;
-  border: 1px dashed var(--launcher-muted);
+  border: 1.5px dashed var(--launcher-muted);
   border-radius: 50%;
-  overflow: hidden;
+  background: transparent;
+  color: var(--launcher-muted);
   cursor: pointer;
+  transition: transform 90ms ease, border-color 90ms ease, color 90ms ease;
+}
+.remote-color-custom:hover {
+  transform: scale(1.08);
+  border-color: var(--launcher-text);
+  color: var(--launcher-text);
 }
 .remote-color-custom[data-active='true'] {
-  border-style: solid;
-  border-color: var(--launcher-text);
+  border: 2px solid transparent;
+  box-shadow:
+    0 0 0 2px var(--launcher-surface),
+    0 0 0 4px var(--launcher-text);
+}
+.remote-color-custom:has(input:focus-visible) {
+  outline: 2px solid var(--launcher-accent);
+  outline-offset: 2px;
+}
+.remote-color-custom svg {
+  width: 13px;
+  height: 13px;
+  pointer-events: none;
+}
+.remote-color-custom[data-active='true'] svg {
+  stroke-width: 2.6;
 }
 .launcher .remote-color-custom input[type='color'] {
-  width: 34px;
-  height: 34px;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
   padding: 0;
+  margin: 0;
   border: 0;
-  background: transparent;
   cursor: pointer;
 }
 .remote-icon-row {

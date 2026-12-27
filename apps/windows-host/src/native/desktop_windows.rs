@@ -468,6 +468,21 @@ pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
             || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16))
 }
 
+pub(crate) fn is_shell_overlay_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "EdgeUiInputTopWndClass"
+            | "Xaml_WindowedPopupClass"
+            | "XamlExplorerHostIslandWindow"
+            | "XamlExplorerHostIslandWindow_WASDK"
+            | "MultitaskingViewFrame"
+    )
+}
+
 /// True for a standalone visible, non-click-through interactive overlay
 /// (such as a floating password unlock prompt, SSH approval card, or quick
 /// palette) that has no explicit Win32 owner and no visible ordinary root on
@@ -504,14 +519,7 @@ pub(crate) fn is_standalone_interactive_overlay(
         )
         || (shell_pid != 0
             && snapshot.pid == shell_pid
-            && matches!(
-                window.class_name.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "EdgeUiInputTopWndClass"
-            ))
+            && is_shell_overlay_class(&window.class_name))
     {
         return false;
     }

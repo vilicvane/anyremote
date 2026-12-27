@@ -619,3 +619,25 @@ fn remote_ime_candidate_and_status_overlays_are_never_admitted() {
         );
     }
 }
+
+#[test]
+fn explorer_snap_layouts_and_xaml_shell_flyouts_are_excluded_from_overlays() {
+    for shell_cls in [
+        "Xaml_WindowedPopupClass",
+        "XamlExplorerHostIslandWindow",
+        "XamlExplorerHostIslandWindow_WASDK",
+        "MultitaskingViewFrame",
+        "Shell_TrayWnd",
+    ] {
+        assert!(
+            is_shell_overlay_class(shell_cls),
+            "expected explorer shell overlay class to be excluded: {shell_cls}"
+        );
+    }
+    for ordinary_cls in ["CabinetWClass", "OperationStatusWindow", "Chrome_WidgetWin_1"] {
+        assert!(
+            !is_shell_overlay_class(ordinary_cls),
+            "non-overlay class must not be in shell overlay exclusion list: {ordinary_cls}"
+        );
+    }
+}

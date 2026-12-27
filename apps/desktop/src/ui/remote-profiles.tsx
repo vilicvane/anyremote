@@ -1,12 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, FileKey2, ImagePlus, Pencil, Plus, X } from 'lucide-react';
+import { ArrowLeft, Check, FileKey2, ImagePlus, Palette, Pencil, Plus, X } from 'lucide-react';
 import type { ClientGateway } from '../domain/gateway';
 import type { Backend, RemoteProfile } from '../domain/model';
 import { errorMessage } from '../state/directory';
 import {
   REMOTE_COLOR_PRESETS,
   REMOTE_ICON_PRESETS,
+  RemoteGlyph,
   RemoteMark,
+  isLightRemoteColor,
   nextUnusedRemoteColor,
   resolveRemoteColorHex,
 } from './remote-mark';
@@ -491,25 +493,44 @@ function RemoteForm({
                       </button>
                     );
                   })}
-                  <label
-                    className="remote-color-custom"
-                    title="自定义颜色"
-                    data-active={
-                      !REMOTE_COLOR_PRESETS.some(
-                        (preset) =>
-                          color.toLowerCase() === preset.key ||
-                          color.toUpperCase() === preset.hex,
-                      )
-                    }
-                  >
-                    <input
-                      type="color"
-                      aria-label="自定义颜色"
-                      value={resolveRemoteColorHex(color)}
-                      disabled={working}
-                      onChange={(e) => setColor(e.target.value.toUpperCase())}
-                    />
-                  </label>
+                  {(() => {
+                    const isCustomColor = !REMOTE_COLOR_PRESETS.some(
+                      (preset) =>
+                        color.toLowerCase() === preset.key ||
+                        color.toUpperCase() === preset.hex,
+                    );
+                    const customHex = resolveRemoteColorHex(color);
+                    return (
+                      <label
+                        className="remote-color-custom"
+                        title="自定义颜色"
+                        data-active={isCustomColor}
+                        style={
+                          isCustomColor
+                            ? {
+                                backgroundColor: customHex,
+                                color: isLightRemoteColor(customHex)
+                                  ? '#161616'
+                                  : '#ffffff',
+                              }
+                            : undefined
+                        }
+                      >
+                        <input
+                          type="color"
+                          aria-label="自定义颜色"
+                          value={customHex}
+                          disabled={working}
+                          onChange={(e) => setColor(e.target.value.toUpperCase())}
+                        />
+                        {isCustomColor ? (
+                          <Check aria-hidden="true" />
+                        ) : (
+                          <Palette aria-hidden="true" />
+                        )}
+                      </label>
+                    );
+                  })()}
                 </div>
               </div>
               <div className="remote-icon-row">
@@ -518,7 +539,7 @@ function RemoteForm({
                   role="radiogroup"
                   aria-label="远端内置图标"
                 >
-                  {REMOTE_ICON_PRESETS.map(({ key, label, Icon }) => {
+                  {REMOTE_ICON_PRESETS.map(({ key, label }) => {
                     const selected = !customIconPath && icon === key;
                     return (
                       <button
@@ -536,7 +557,7 @@ function RemoteForm({
                           setCustomIconUrl(null);
                         }}
                       >
-                        <Icon aria-hidden="true" />
+                        <RemoteGlyph icon={key} />
                       </button>
                     );
                   })}

@@ -1,12 +1,4 @@
-import {
-  Laptop,
-  LayoutGrid,
-  Monitor,
-  Server,
-  Sparkles,
-  Terminal,
-  type LucideIcon,
-} from 'lucide-react';
+import type { CSSProperties } from 'react';
 import type { RemoteAppearance, RemoteAppearanceView } from '../domain/model';
 
 export const REMOTE_COLOR_PRESETS = [
@@ -23,14 +15,13 @@ export const REMOTE_COLOR_PRESETS = [
 export const REMOTE_ICON_PRESETS: ReadonlyArray<{
   key: string;
   label: string;
-  Icon: LucideIcon;
 }> = [
-  { key: 'grid', label: '窗格', Icon: LayoutGrid },
-  { key: 'desktop', label: '桌面', Icon: Monitor },
-  { key: 'laptop', label: '笔记本', Icon: Laptop },
-  { key: 'server', label: '服务器', Icon: Server },
-  { key: 'terminal', label: '终端', Icon: Terminal },
-  { key: 'spark', label: '星标', Icon: Sparkles },
+  { key: 'grid', label: '窗格' },
+  { key: 'desktop', label: '桌面' },
+  { key: 'laptop', label: '笔记本' },
+  { key: 'server', label: '服务器' },
+  { key: 'terminal', label: '终端' },
+  { key: 'spark', label: '星标' },
 ];
 
 export function resolveRemoteColorHex(color?: string): string {
@@ -44,12 +35,115 @@ export function resolveRemoteColorHex(color?: string): string {
   return REMOTE_COLOR_PRESETS[0].hex;
 }
 
+export function isLightRemoteColor(hex: string): boolean {
+  const normalized = resolveRemoteColorHex(hex);
+  const r = Number.parseInt(normalized.slice(1, 3), 16);
+  const g = Number.parseInt(normalized.slice(3, 5), 16);
+  const b = Number.parseInt(normalized.slice(5, 7), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 186;
+}
+
 export function nextUnusedRemoteColor(usedColors: ReadonlyArray<string>): string {
   const used = new Set(usedColors.map((c) => c.toLowerCase()));
   const found = REMOTE_COLOR_PRESETS.find(
     (preset) => !used.has(preset.key) && !used.has(preset.hex.toLowerCase()),
   );
-  return found?.key ?? REMOTE_COLOR_PRESETS[usedColors.length % REMOTE_COLOR_PRESETS.length]!.key;
+  return (
+    found?.key ??
+    REMOTE_COLOR_PRESETS[usedColors.length % REMOTE_COLOR_PRESETS.length]!.key
+  );
+}
+
+/**
+ * Exact 24x24 geometric glyph definitions shared 1:1 with the native Rust SDF
+ * renderer (`apps/desktop/src-tauri/src/icons.rs::glyph_sdf`) so the Settings
+ * picker, Launcher group headers, Windows taskbar anchor, and mapped-window
+ * corner badges render identically.
+ */
+export function RemoteGlyph({
+  icon,
+  style,
+}: {
+  icon?: string;
+  style?: CSSProperties;
+}) {
+  const key = icon ?? 'grid';
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      style={style}
+      aria-hidden="true"
+    >
+      {key === 'desktop' ? (
+        <g
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <line x1="12" y1="16" x2="12" y2="20" />
+          <line x1="8" y1="20" x2="16" y2="20" />
+        </g>
+      ) : key === 'laptop' ? (
+        <g
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <rect x="4.5" y="5" width="15" height="10.5" rx="1.8" />
+          <line x1="2.5" y1="19" x2="21.5" y2="19" />
+        </g>
+      ) : key === 'server' ? (
+        <g>
+          <rect
+            x="3.5"
+            y="4"
+            width="17"
+            height="6.5"
+            rx="1.8"
+            stroke="currentColor"
+            strokeWidth="2.1"
+          />
+          <rect
+            x="3.5"
+            y="13.5"
+            width="17"
+            height="6.5"
+            rx="1.8"
+            stroke="currentColor"
+            strokeWidth="2.1"
+          />
+          <circle cx="7.25" cy="7.25" r="1.15" fill="currentColor" />
+          <circle cx="7.25" cy="16.75" r="1.15" fill="currentColor" />
+        </g>
+      ) : key === 'terminal' ? (
+        <g
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <polyline points="4.5 7 10 12 4.5 17" />
+          <line x1="12.5" y1="17" x2="19.5" y2="17" />
+        </g>
+      ) : key === 'spark' ? (
+        <path
+          d="M 12 3.5 A 8.5 8.5 0 0 0 20.5 12 A 8.5 8.5 0 0 0 12 20.5 A 8.5 8.5 0 0 0 3.5 12 A 8.5 8.5 0 0 0 12 3.5 Z"
+          fill="currentColor"
+        />
+      ) : (
+        <g fill="currentColor">
+          <rect x="3.5" y="3.5" width="7" height="7" rx="1.8" />
+          <rect x="13.5" y="3.5" width="7" height="7" rx="1.8" />
+          <rect x="3.5" y="13.5" width="7" height="7" rx="1.8" />
+          <rect x="13.5" y="13.5" width="7" height="7" rx="1.8" />
+        </g>
+      )}
+    </svg>
+  );
 }
 
 export function RemoteMark({
@@ -75,12 +169,9 @@ export function RemoteMark({
   }
   const colorHex =
     appearance?.colorHex ?? resolveRemoteColorHex(appearance?.color);
-  const iconEntry =
-    REMOTE_ICON_PRESETS.find((item) => item.key === appearance?.icon) ??
-    REMOTE_ICON_PRESETS[0]!;
-  const Icon = iconEntry.Icon;
-  const glyphSize = Math.max(10, Math.round(size * 0.6));
+  const glyphSize = Math.max(10, Math.round(size * 0.62));
   const radius = Math.max(4, Math.round(size * 0.24));
+  const ink = isLightRemoteColor(colorHex) ? '#161616' : '#ffffff';
   return (
     <span
       className="remote-mark"
@@ -89,13 +180,13 @@ export function RemoteMark({
         height: size,
         borderRadius: radius,
         backgroundColor: colorHex,
+        color: ink,
       }}
       aria-hidden="true"
     >
-      <Icon
+      <RemoteGlyph
+        icon={appearance?.icon}
         style={{ width: glyphSize, height: glyphSize }}
-        strokeWidth={2.1}
-        aria-hidden="true"
       />
     </span>
   );

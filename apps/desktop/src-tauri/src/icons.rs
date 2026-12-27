@@ -263,6 +263,8 @@ fn render_rounded_tile_backdrop(rgb: [u8; 3], edge: u32, with_contrast_rim: bool
 }
 
 /// 2x2 supersampled SDF renderer for crisp geometric icons at any pixel edge.
+/// Shares exact 24x24 coordinates with `apps/desktop/src/ui/remote-mark.tsx`
+/// (`RemoteGlyph`) so Settings, Launcher, Taskbar, and corner badges match 1:1.
 fn render_procedural_tile(
     rgb: [u8; 3],
     icon_key: &str,
@@ -271,11 +273,15 @@ fn render_procedural_tile(
 ) -> Image<'static> {
     let mut canvas = render_rounded_tile_backdrop(rgb, edge, with_contrast_rim);
     let size = edge as f32;
-    let scale = if with_contrast_rim { 0.84 } else { 0.92 };
+    let margin = if with_contrast_rim { 0.75 } else { size * 0.04 };
+    let tile_span = (size - 2.0 * margin).max(4.0);
+    let glyph_span = tile_span * if with_contrast_rim { 0.68 } else { 0.62 };
+    let stroke_r = if with_contrast_rim { 1.25 } else { 1.05 };
+    let ink = if is_light_rgb(rgb) { 22.0f32 } else { 255.0f32 };
 
     // 2x2 subpixel grid gives smooth anti-aliasing even at 14px corner badges.
     const SUB: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
-    let aa_px = 1.15 / (size * scale).max(6.0);
+    let aa_svg = (1.15 * 24.0 / glyph_span.max(6.0)).clamp(0.18, 2.5);
 
     for y in 0..edge {
         for x in 0..edge {
@@ -285,74 +291,68 @@ fn render_procedural_tile(
             }
             let mut glyph_cov = 0.0f32;
             for &(ox, oy) in &SUB {
-                let nx = ((x as f32 + ox) / size * 2.0 - 1.0) / scale;
-                let ny = ((y as f32 + oy) / size * 2.0 - 1.0) / scale;
-                let d = glyph_sdf(icon_key, nx, ny);
-                glyph_cov += smoothstep(aa_px, -aa_px, d);
+                let sx = 12.0 + ((x as f32 + ox - size * 0.5) / glyph_span) * 24.0;
+                let sy = 12.0 + ((y as f32 + oy - size * 0.5) / glyph_span) * 24.0;
+                let d = glyph_sdf(icon_key, sx, sy, stroke_r);
+                glyph_cov += smoothstep(aa_svg, -aa_svg, d);
             }
             glyph_cov *= 0.25;
             if glyph_cov <= 0.002 {
                 continue;
             }
-            // Pure crisp white symbol over the colored tile.
             let alpha = glyph_cov * 0.96;
-            let r = (f32::from(dst[0]) * (1.0 - alpha) + 255.0 * alpha).round() as u8;
-            let g = (f32::from(dst[1]) * (1.0 - alpha) + 255.0 * alpha).round() as u8;
-            let b = (f32::from(dst[2]) * (1.0 - alpha) + 255.0 * alpha).round() as u8;
+            let r = (f32::from(dst[0]) * (1.0 - alpha) + ink * alpha).round() as u8;
+            let g = (f32::from(dst[1]) * (1.0 - alpha) + ink * alpha).round() as u8;
+            let b = (f32::from(dst[2]) * (1.0 - alpha) + ink * alpha).round() as u8;
             canvas.put_pixel(x, y, Rgba([r, g, b, dst[3]]));
         }
     }
     Image::new_owned(canvas.into_raw(), edge, edge)
 }
 
-fn glyph_sdf(icon_key: &str, x: f32, y: f32) -> f32 {
+fn is_light_rgb(rgb: [u8; 3]) -> bool {
+    0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2]) > 186.0
+}
+
+fn glyph_sdf(icon_key: &str, sx: f32, sy: f32, stroke_r: f32) -> f32 {
     match icon_key {
         "desktop" => {
-            // Monitor bezel (hollow rounded rect) + stand stem + base.
-            let outer = sd_rounded_box(x, y + 0.11, 0.56, 0.39, 0.08);
-            let inner = sd_rounded_box(x, y + 0.11, 0.41, 0.24, 0.03);
-            let frame = outer.max(-inner);
-            let stem = sd_box(x, y - 0.37, 0.085, 0.11);
-            let base = sd_rounded_box(x, y - 0.49, 0.28, 0.06, 0.04);
+            let frame = sd_rounded_box(sx - 12.0, sy - 10.0, 9.0, 6.0, 2.0).abs() - stroke_r;
+            let stem = sd_segment(sx, sy, 12.0, 16.0, 12.0, 20.0) - stroke_r;
+            let base = sd_segment(sx, sy, 8.0, 20.0, 16.0, 20.0) - stroke_r;
             frame.min(stem).min(base)
         }
         "laptop" => {
-            let outer = sd_rounded_box(x, y + 0.10, 0.49, 0.34, 0.07);
-            let inner = sd_rounded_box(x, y + 0.10, 0.35, 0.20, 0.03);
-            let screen = outer.max(-inner);
-            let deck = sd_rounded_box(x, y - 0.35, 0.62, 0.07, 0.04);
+            let screen = sd_rounded_box(sx - 12.0, sy - 10.25, 7.5, 5.25, 1.8).abs() - stroke_r;
+            let deck = sd_segment(sx, sy, 2.5, 19.0, 21.5, 19.0) - stroke_r;
             screen.min(deck)
         }
         "server" => {
-            // Two stacked rack units with LED cutouts on the right.
-            let top = sd_rounded_box(x, y + 0.24, 0.54, 0.18, 0.07);
-            let top_led = sd_circle(x - 0.31, y + 0.24, 0.065);
-            let bot = sd_rounded_box(x, y - 0.24, 0.54, 0.18, 0.07);
-            let bot_led = sd_circle(x - 0.31, y - 0.24, 0.065);
-            top.max(-top_led).min(bot.max(-bot_led))
+            let top = sd_rounded_box(sx - 12.0, sy - 7.25, 8.5, 3.25, 1.8).abs() - stroke_r;
+            let bot = sd_rounded_box(sx - 12.0, sy - 16.75, 8.5, 3.25, 1.8).abs() - stroke_r;
+            let top_led = sd_circle(sx - 7.25, sy - 7.25, 1.15);
+            let bot_led = sd_circle(sx - 7.25, sy - 16.75, 1.15);
+            top.min(bot).min(top_led).min(bot_led)
         }
         "terminal" => {
-            // Bold ">_" shell prompt.
-            let upper = sd_segment(x, y, -0.44, -0.26, -0.10, 0.0) - 0.085;
-            let lower = sd_segment(x, y, -0.10, 0.0, -0.44, 0.26) - 0.085;
-            let underscore = sd_rounded_box(x - 0.24, y - 0.25, 0.24, 0.075, 0.04);
+            let upper = sd_segment(sx, sy, 4.5, 7.0, 10.0, 12.0) - stroke_r;
+            let lower = sd_segment(sx, sy, 10.0, 12.0, 4.5, 17.0) - stroke_r;
+            let underscore = sd_segment(sx, sy, 12.5, 17.0, 19.5, 17.0) - stroke_r;
             upper.min(lower).min(underscore)
         }
         "spark" => {
-            // 4-point star / diamond glyph.
-            let ax = x.abs();
-            let ay = y.abs();
-            // Smooth concave diamond: |x|^0.65 + |y|^0.65 <= r^0.65
-            let p = 0.65f32;
-            let v = ax.powf(p) + ay.powf(p);
-            (v.powf(1.0 / p) - 0.58) * 0.72
+            // Exact 4-arc concave 4-point star matching `RemoteGlyph` SVG path.
+            let ax = (sx - 12.0).abs();
+            let ay = (sy - 12.0).abs();
+            sd_box(ax, ay, 8.5, 8.5).max(8.5 - (ax - 8.5).hypot(ay - 8.5))
         }
         _ => {
-            // "grid": AnyRemote's signature 2x2 window panes mark.
-            let top_bar = sd_rounded_box(x, y + 0.36, 0.52, 0.13, 0.06);
-            let left_pane = sd_rounded_box(x + 0.26, y - 0.16, 0.26, 0.30, 0.07);
-            let right_pane = sd_rounded_box(x - 0.26, y - 0.16, 0.26, 0.30, 0.07);
-            top_bar.min(left_pane).min(right_pane)
+            // "grid": four equal rounded squares in a 2x2 grid with clean 3-unit gap.
+            let tl = sd_rounded_box(sx - 7.0, sy - 7.0, 3.5, 3.5, 1.8);
+            let tr = sd_rounded_box(sx - 17.0, sy - 7.0, 3.5, 3.5, 1.8);
+            let bl = sd_rounded_box(sx - 7.0, sy - 17.0, 3.5, 3.5, 1.8);
+            let br = sd_rounded_box(sx - 17.0, sy - 17.0, 3.5, 3.5, 1.8);
+            tl.min(tr).min(bl).min(br)
         }
     }
 }
