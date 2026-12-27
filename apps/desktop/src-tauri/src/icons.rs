@@ -292,14 +292,7 @@ fn render_procedural_tile(
     // horizontal/vertical edges hit 100% opaque ink with zero halo bleed.
     const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
     let aa_px = if badge_optical { 0.08 } else { 0.12 };
-    let aa_svg = (aa_px * 24.0 / glyph_span.max(6.0)).clamp(0.08, 0.65);
-    let stroke_r = if badge_optical {
-        // Ensure strokes are at least ~1.4 physical pixels on small badges so
-        // horizontal/vertical bars hit full opaque white without grey wash.
-        (0.75 * 24.0 / glyph_span.max(6.0)).clamp(1.15, 1.85)
-    } else {
-        1.05
-    };
+    let aa_svg = (aa_px * 24.0 / glyph_span.max(6.0)).clamp(0.06, 0.55);
 
     for y in 0..edge {
         for x in 0..edge {
@@ -317,7 +310,7 @@ fn render_procedural_tile(
                     let d = if badge_optical {
                         badge_glyph_sdf(icon_key, px, py, size)
                     } else {
-                        glyph_sdf(icon_key, sx, sy, stroke_r)
+                        glyph_sdf(icon_key, sx, sy)
                     };
                     let aa = if badge_optical { aa_px } else { aa_svg };
                     glyph_cov += smoothstep(aa, -aa, d);
@@ -336,95 +329,77 @@ fn render_procedural_tile(
     Image::new_owned(canvas.into_raw(), edge, edge)
 }
 
-/// Pixel-aligned SDF in physical badge pixel coordinates (`0..size`) for tiny
-/// `<= 28px` corner badges. Snapping horizontal/vertical bars symmetrically
-/// onto exact integer pixel boundaries for both even and odd badge sizes
-/// produces crisp 100%-opaque strokes with clean interior cutouts.
+/// Pixel-aligned solid-silhouette SDF in physical badge pixel coordinates
+/// (`0..size`) for tiny `<= 28px` corner badges. All 6 icons share a cohesive
+/// filled silhouette language with symmetric integer pixel snapping so every
+/// badge reads sharply at 100%-250% DPI without heavy stroke-width clashes.
 fn badge_glyph_sdf(icon_key: &str, px: f32, py: f32, size: f32) -> f32 {
     let cx = size * 0.5;
     let cy = size * 0.5;
     let u = size / 20.0; // 1.0 at the native 20px badge on 200% DPI (48px taskbar icon)
-    // Snap stroke thickness to whole physical pixels (2px = 1dp at 200% DPI,
-    // 1px at 100%-150% DPI) so both outer and inner bar edges align to pixels.
-    let stroke = if size >= 17.0 {
-        (2.0 * u).round().max(2.0)
-    } else {
-        1.0
-    };
 
     match icon_key {
         "desktop" => {
-            // Symmetric integer-aligned monitor frame, visible centered stem,
-            // and clean horizontal base foot (12x12 centered inside 20x20).
+            // Solid monitor screen + slim centered neck + horizontal base foot.
             let x0 = (cx - 6.0 * u).round();
             let x1 = size - x0;
             let y0 = (cy - 6.0 * u).round();
-            let y1 = (cy + 2.0 * u).round().max(y0 + stroke * 2.0 + 2.0);
-            let outer = rect_sdf(px, py, x0, y0, x1, y1, (1.5 * u).max(1.0));
-            let inner = rect_sdf(
-                px,
-                py,
-                x0 + stroke,
-                y0 + stroke,
-                x1 - stroke,
-                y1 - stroke,
-                0.25,
-            );
-            let frame = outer.max(-inner);
+            let y1 = (cy + 2.0 * u).round().max(y0 + 3.0);
+            let screen = rect_sdf(px, py, x0, y0, x1, y1, (1.6 * u).max(0.9));
 
-            let base_y1 = size - y0;
-            let base_y0 = (base_y1 - stroke).max(y1 + 1.0);
-            let stem_x0 = (cx - stroke * 0.5).round();
+            let fy1 = size - y0;
+            let foot_h = if size >= 18.0 {
+                (1.5 * u).max(1.25)
+            } else {
+                1.0
+            };
+            let fy0 = (fy1 - foot_h).max(y1 + 1.0);
+            let stem_x0 = (cx - 1.0 * u).round();
             let stem_x1 = size - stem_x0;
-            let stem = rect_sdf(px, py, stem_x0, y1 - 0.5, stem_x1, base_y0 + 0.5, 0.0);
-            let base_x0 = (cx - 3.0 * u).round();
-            let base_x1 = size - base_x0;
-            let base = rect_sdf(
+            let stem = rect_sdf(px, py, stem_x0, y1 - 0.5, stem_x1, fy0 + 0.5, 0.0);
+            let foot_x0 = (cx - 3.0 * u).round();
+            let foot_x1 = size - foot_x0;
+            let foot = rect_sdf(
                 px,
                 py,
-                base_x0,
-                base_y0,
-                base_x1,
-                base_y1,
-                (0.75 * u).min(stroke * 0.45),
+                foot_x0,
+                fy0,
+                foot_x1,
+                fy1,
+                (0.7 * u).min(foot_h * 0.45),
             );
-            frame.min(stem).min(base)
+            screen.min(stem).min(foot)
         }
         "laptop" => {
             let x0 = (cx - 5.0 * u).round();
             let x1 = size - x0;
             let y0 = (cy - 6.0 * u).round();
-            let y1 = (cy + 2.0 * u).round().max(y0 + stroke * 2.0 + 2.0);
-            let outer = rect_sdf(px, py, x0, y0, x1, y1, (1.4 * u).max(1.0));
-            let inner = rect_sdf(
-                px,
-                py,
-                x0 + stroke,
-                y0 + stroke,
-                x1 - stroke,
-                y1 - stroke,
-                0.25,
-            );
-            let screen = outer.max(-inner);
+            let y1 = (cy + 2.0 * u).round().max(y0 + 3.0);
+            let screen = rect_sdf(px, py, x0, y0, x1, y1, (1.5 * u).max(0.8));
 
             let gap = (1.0 * u).round().max(1.0);
-            let deck_y0 = y1 + gap;
-            let deck_y1 = (deck_y0 + stroke).min(size - 2.0);
-            let deck_x0 = (cx - 7.0 * u).round().max(2.0);
-            let deck_x1 = size - deck_x0;
+            let deck_h = if size >= 18.0 {
+                (2.0 * u).round().max(2.0)
+            } else {
+                1.0
+            };
+            let dy0 = y1 + gap;
+            let dy1 = (dy0 + deck_h).min(size - 2.0);
+            let dx0 = (cx - 7.0 * u).round().max(2.0);
+            let dx1 = size - dx0;
             let deck = rect_sdf(
                 px,
                 py,
-                deck_x0,
-                deck_y0,
-                deck_x1,
-                deck_y1,
-                (0.75 * u).min((deck_y1 - deck_y0) * 0.45),
+                dx0,
+                dy0,
+                dx1,
+                dy1,
+                (0.85 * u).min((dy1 - dy0) * 0.45),
             );
             screen.min(deck)
         }
         "server" => {
-            // Two crisp pixel-aligned rack bars with a symmetric gap and clean LED cutouts.
+            // Two crisp pixel-aligned solid rack bars with a symmetric gap and punched LEDs.
             let x0 = (cx - 6.0 * u).round();
             let x1 = size - x0;
             let y0 = (cy - 6.0 * u).round();
@@ -443,27 +418,25 @@ fn badge_glyph_sdf(icon_key: &str, px: f32, py: f32, size: f32) -> f32 {
             top.min(bot)
         }
         "terminal" => {
-            let sr = (stroke * 0.5).max(0.65);
-            let left_x = (cx - 5.5 * u).round() + 0.5;
-            let tip_x = (cx - 0.5 * u).round() - 0.5;
-            let top_y = (cy - 4.0 * u).round();
-            let bot_y = size - top_y;
-            let upper = sd_segment(px, py, left_x, top_y, tip_x, cy) - sr;
-            let lower = sd_segment(px, py, tip_x, cy, left_x, bot_y) - sr;
-            let ul_y1 = (cy + 5.0 * u).round();
-            let ul_y0 = ul_y1 - stroke;
-            let ul_x0 = (cx + 1.0 * u).round();
-            let ul_x1 = (cx + 6.0 * u).round();
+            // Solid rounded terminal body with crisp punched-out `>_` prompt.
+            let x0 = (cx - 6.0 * u).round();
+            let x1 = size - x0;
+            let y0 = (cy - 5.0 * u).round();
+            let y1 = size - y0;
+            let body = rect_sdf(px, py, x0, y0, x1, y1, (1.8 * u).max(1.0));
+            let sr = (0.72 * u).max(0.5);
+            let upper = sd_segment(px, py, 5.8 * u, 7.7 * u, 8.6 * u, 10.0 * u) - sr;
+            let lower = sd_segment(px, py, 8.6 * u, 10.0 * u, 5.8 * u, 12.3 * u) - sr;
             let underscore = rect_sdf(
                 px,
                 py,
-                ul_x0,
-                ul_y0,
-                ul_x1,
-                ul_y1,
-                (0.65 * u).min(stroke * 0.45),
+                10.0 * u,
+                11.4 * u,
+                14.2 * u,
+                12.7 * u,
+                (0.5 * u).max(0.25),
             );
-            upper.min(lower).min(underscore)
+            body.max(-upper.min(lower).min(underscore))
         }
         "spark" => {
             let r = (6.5 * u).max(3.5);
@@ -472,7 +445,7 @@ fn badge_glyph_sdf(icon_key: &str, px: f32, py: f32, size: f32) -> f32 {
             sd_box(ax, ay, r, r).max(r - (ax - r).hypot(ay - r))
         }
         _ => {
-            // "grid": four symmetric integer-snapped rounded squares separated by a crisp cross.
+            // "grid": four symmetric integer-snapped solid rounded squares.
             let x0 = (cx - 6.0 * u).round();
             let x1 = size - x0;
             let mid0 = (cx - 1.0 * u).round().max(x0 + 2.0);
@@ -499,37 +472,39 @@ fn is_light_rgb(rgb: [u8; 3]) -> bool {
     0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2]) > 186.0
 }
 
-fn glyph_sdf(icon_key: &str, sx: f32, sy: f32, stroke_r: f32) -> f32 {
+fn glyph_sdf(icon_key: &str, sx: f32, sy: f32) -> f32 {
     match icon_key {
         "desktop" => {
-            let frame = sd_rounded_box(sx - 12.0, sy - 10.0, 9.0, 6.0, 2.0).abs() - stroke_r;
-            let stem = sd_segment(sx, sy, 12.0, 16.0, 12.0, 20.0) - stroke_r;
-            let base = sd_segment(sx, sy, 8.0, 20.0, 16.0, 20.0) - stroke_r;
-            frame.min(stem).min(base)
+            let screen = sd_rounded_box(sx - 12.0, sy - 9.5, 9.0, 5.75, 2.2);
+            let stem = sd_box(sx - 12.0, sy - 17.2, 1.3, 2.4);
+            let foot = sd_rounded_box(sx - 12.0, sy - 19.6, 4.4, 1.0, 0.9);
+            screen.min(stem).min(foot)
         }
         "laptop" => {
-            let screen = sd_rounded_box(sx - 12.0, sy - 10.25, 7.5, 5.25, 1.8).abs() - stroke_r;
-            let deck = sd_segment(sx, sy, 2.5, 19.0, 21.5, 19.0) - stroke_r;
+            let screen = sd_rounded_box(sx - 12.0, sy - 9.75, 7.6, 5.25, 2.0);
+            let deck = sd_rounded_box(sx - 12.0, sy - 18.0, 9.8, 1.2, 1.0);
             screen.min(deck)
         }
         "server" => {
-            let top = sd_rounded_box(sx - 12.0, sy - 7.25, 8.5, 3.25, 1.8).abs() - stroke_r;
-            let bot = sd_rounded_box(sx - 12.0, sy - 16.75, 8.5, 3.25, 1.8).abs() - stroke_r;
-            let top_led = sd_circle(sx - 7.25, sy - 7.25, 1.15);
-            let bot_led = sd_circle(sx - 7.25, sy - 16.75, 1.15);
-            top.min(bot).min(top_led).min(bot_led)
+            let top = sd_rounded_box(sx - 12.0, sy - 7.25, 8.6, 3.35, 1.9)
+                .max(-sd_circle(sx - 7.25, sy - 7.25, 1.35));
+            let bot = sd_rounded_box(sx - 12.0, sy - 16.75, 8.6, 3.35, 1.9)
+                .max(-sd_circle(sx - 7.25, sy - 16.75, 1.35));
+            top.min(bot)
         }
         "terminal" => {
-            let upper = sd_segment(sx, sy, 4.5, 7.0, 10.0, 12.0) - stroke_r;
-            let lower = sd_segment(sx, sy, 10.0, 12.0, 4.5, 17.0) - stroke_r;
-            let underscore = sd_segment(sx, sy, 12.5, 17.0, 19.5, 17.0) - stroke_r;
-            upper.min(lower).min(underscore)
+            let body = sd_rounded_box(sx - 12.0, sy - 12.0, 9.0, 7.2, 2.4);
+            let sr = 1.05;
+            let upper = sd_segment(sx, sy, 6.4, 9.0, 10.0, 12.0) - sr;
+            let lower = sd_segment(sx, sy, 10.0, 12.0, 6.4, 15.0) - sr;
+            let underscore = sd_segment(sx, sy, 12.2, 15.0, 17.2, 15.0) - sr;
+            body.max(-upper.min(lower).min(underscore))
         }
         "spark" => {
             // Exact 4-arc concave 4-point star matching `RemoteGlyph` SVG path.
             let ax = (sx - 12.0).abs();
             let ay = (sy - 12.0).abs();
-            sd_box(ax, ay, 8.5, 8.5).max(8.5 - (ax - 8.5).hypot(ay - 8.5))
+            sd_box(ax, ay, 8.6, 8.6).max(8.6 - (ax - 8.6).hypot(ay - 8.6))
         }
         _ => {
             // "grid": four equal rounded squares in a 2x2 grid with clean 3-unit gap.

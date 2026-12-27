@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useId, type CSSProperties } from 'react';
 import type { RemoteAppearance, RemoteAppearanceView } from '../domain/model';
 
 export const REMOTE_COLOR_PRESETS = [
@@ -55,10 +55,10 @@ export function nextUnusedRemoteColor(usedColors: ReadonlyArray<string>): string
 }
 
 /**
- * Exact 24x24 geometric glyph definitions shared 1:1 with the native Rust SDF
- * renderer (`apps/desktop/src-tauri/src/icons.rs::glyph_sdf`) so the Settings
- * picker, Launcher group headers, Windows taskbar anchor, and mapped-window
- * corner badges render identically.
+ * Exact 24x24 solid-silhouette geometric glyph definitions shared 1:1 with the
+ * native Rust SDF renderer (`apps/desktop/src-tauri/src/icons.rs::glyph_sdf`)
+ * so the Settings picker, Launcher group headers, Windows taskbar anchor, and
+ * mapped-window corner badges render consistently.
  */
 export function RemoteGlyph({
   icon,
@@ -68,70 +68,64 @@ export function RemoteGlyph({
   style?: CSSProperties;
 }) {
   const key = icon ?? 'grid';
+  const maskId = useId();
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      style={style}
-      aria-hidden="true"
-    >
+    <svg viewBox="0 0 24 24" fill="none" style={style} aria-hidden="true">
       {key === 'desktop' ? (
-        <g
-          stroke="currentColor"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="3" y="4" width="18" height="12" rx="2" />
-          <line x1="12" y1="16" x2="12" y2="20" />
-          <line x1="8" y1="20" x2="16" y2="20" />
+        <g fill="currentColor">
+          <rect x="3" y="3.75" width="18" height="11.5" rx="2.2" />
+          <rect x="10.7" y="14.8" width="2.6" height="4.8" />
+          <rect x="7.6" y="18.6" width="8.8" height="2" rx="0.9" />
         </g>
       ) : key === 'laptop' ? (
-        <g
-          stroke="currentColor"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="4.5" y="5" width="15" height="10.5" rx="1.8" />
-          <line x1="2.5" y1="19" x2="21.5" y2="19" />
+        <g fill="currentColor">
+          <rect x="4.4" y="4.5" width="15.2" height="10.5" rx="2" />
+          <rect x="2.2" y="16.8" width="19.6" height="2.4" rx="1.1" />
         </g>
       ) : key === 'server' ? (
-        <g>
-          <rect
-            x="3.5"
-            y="4"
-            width="17"
-            height="6.5"
-            rx="1.8"
-            stroke="currentColor"
-            strokeWidth="2.1"
-          />
-          <rect
-            x="3.5"
-            y="13.5"
-            width="17"
-            height="6.5"
-            rx="1.8"
-            stroke="currentColor"
-            strokeWidth="2.1"
-          />
-          <circle cx="7.25" cy="7.25" r="1.15" fill="currentColor" />
-          <circle cx="7.25" cy="16.75" r="1.15" fill="currentColor" />
-        </g>
+        <>
+          <defs>
+            <mask id={maskId}>
+              <rect x="0" y="0" width="24" height="24" fill="white" />
+              <circle cx="7.25" cy="7.25" r="1.35" fill="black" />
+              <circle cx="7.25" cy="16.75" r="1.35" fill="black" />
+            </mask>
+          </defs>
+          <g fill="currentColor" mask={`url(#${maskId})`}>
+            <rect x="3.4" y="3.9" width="17.2" height="6.7" rx="1.9" />
+            <rect x="3.4" y="13.4" width="17.2" height="6.7" rx="1.9" />
+          </g>
+        </>
       ) : key === 'terminal' ? (
-        <g
-          stroke="currentColor"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <polyline points="4.5 7 10 12 4.5 17" />
-          <line x1="12.5" y1="17" x2="19.5" y2="17" />
-        </g>
+        <>
+          <defs>
+            <mask id={maskId}>
+              <rect x="0" y="0" width="24" height="24" fill="white" />
+              <g
+                stroke="black"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                fill="none"
+              >
+                <polyline points="6.4 9 10 12 6.4 15" />
+                <line x1="12.2" y1="15" x2="17.2" y2="15" />
+              </g>
+            </mask>
+          </defs>
+          <rect
+            x="3"
+            y="4.8"
+            width="18"
+            height="14.4"
+            rx="2.4"
+            fill="currentColor"
+            mask={`url(#${maskId})`}
+          />
+        </>
       ) : key === 'spark' ? (
         <path
-          d="M 12 3.5 A 8.5 8.5 0 0 0 20.5 12 A 8.5 8.5 0 0 0 12 20.5 A 8.5 8.5 0 0 0 3.5 12 A 8.5 8.5 0 0 0 12 3.5 Z"
+          d="M 12 3.4 A 8.6 8.6 0 0 0 20.6 12 A 8.6 8.6 0 0 0 12 20.6 A 8.6 8.6 0 0 0 3.4 12 A 8.6 8.6 0 0 0 12 3.4 Z"
           fill="currentColor"
         />
       ) : (
