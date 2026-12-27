@@ -165,7 +165,7 @@
 }
 .launcher .remote-footer {
   justify-content: flex-end;
-  padding: 8px;
+  padding: 7px 8px 9px;
 }
 .remote-footer .remote-delete {
   margin-right: auto;
