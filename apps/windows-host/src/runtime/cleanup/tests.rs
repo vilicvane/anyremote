@@ -326,6 +326,8 @@ fn broker_runtime_with_supervisor(
         tracker: WindowTracker::new().unwrap(),
         catalog: Catalog::default(),
         observed: 0,
+        last_observe_at: None,
+        deferred_observe_at: None,
         observation_generation: 0,
         observed_desktop_revision: None,
         announced: HashMap::new(),

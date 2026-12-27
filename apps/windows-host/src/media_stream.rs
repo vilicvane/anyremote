@@ -116,6 +116,7 @@ impl<C, B> Binding<C, B> {
     }
 }
 struct Surface {
+    is_root: bool,
     target: TrackedWindow,
     capture: Capture,
     max_fps: u16,
@@ -166,14 +167,48 @@ impl Surface {
             });
         }
         let mut refreshed_snapshot = None;
+        let is_root = self.is_root;
         let resolved = self.binding.resolve(|candidate| {
-            let after = self.target.snapshot()?;
+            let after = if is_root {
+                self.target.snapshot()?
+            } else {
+                let mut live = None;
+                for _ in 0..3 {
+                    match self.target.snapshot() {
+                        Ok(snap) => {
+                            live = Some(snap);
+                            break;
+                        }
+                        Err(anyremote_windows_control::Error::StateChanged) => {
+                            std::hint::spin_loop();
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                match live {
+                    Some(snap) => snap,
+                    None => {
+                        self.target.validate()?;
+                        self.last_observed.clone()
+                    }
+                }
+            };
             refreshed_snapshot = Some(after.clone());
-            if !candidate.before.layout_matches(&after) {
-                return Ok(Bind::Discard);
-            }
-            let Ok(origin) = native::capture_origin(&after, candidate.frame.size()) else {
-                return Ok(Bind::Wait);
+            let origin = if is_root {
+                if !candidate.before.layout_matches(&after) {
+                    return Ok(Bind::Discard);
+                }
+                let Ok(origin) = native::capture_origin(&after, candidate.frame.size()) else {
+                    return Ok(Bind::Wait);
+                };
+                origin
+            } else {
+                // Non-root owned popups (such as sliding/resizing browser tab
+                // hover cards) animate continuously across frames; bind each
+                // WGC frame immediately at its live DWM origin instead of
+                // discarding or stalling until the animation stops.
+                native::capture_origin(&after, candidate.frame.size())
+                    .unwrap_or_else(|_| native::capture_origin_relaxed(&after))
             };
             Ok(Bind::Ready(BoundSurface {
                 image: candidate.frame.image().clone(),
@@ -191,6 +226,7 @@ impl Surface {
             (INITIAL_BIND_RETRY_AFTER, MAX_INITIAL_BIND_RESTARTS)
         };
         if !resolved
+            && (self.is_root || self.wgc_frames == 0)
             && self.needs_fresh_bind(&self.last_observed)
             && self.restarts < max_restarts
             && self.capture_started_at.elapsed() >= retry_after
@@ -228,7 +264,9 @@ impl Surface {
             .binding
             .bound
             .as_ref()
-            .is_none_or(|bound| bound.snapshot.layout_revision != self.last_layout_revision);
+            .is_none_or(|bound| {
+                self.is_root && bound.snapshot.layout_revision != self.last_layout_revision
+            });
         (missing_current_layout && self.restarts < max_restarts)
             .then_some(if self.wgc_frames == 0 { 100 } else { 32 })
     }
@@ -236,6 +274,16 @@ impl Surface {
         let Some(raw) = &mut self.binding.bound else {
             return false;
         };
+        if !self.is_root {
+            let origin = native::capture_origin(snapshot, raw.image.size())
+                .unwrap_or_else(|_| native::capture_origin_relaxed(snapshot));
+            let changed = raw.origin != origin
+                || raw.snapshot.window != snapshot.window
+                || raw.snapshot.visible != snapshot.visible;
+            raw.snapshot = snapshot.clone();
+            raw.origin = origin;
+            return changed;
+        }
         if !raw.snapshot.layout_matches(snapshot) {
             return false;
         }
@@ -426,8 +474,10 @@ impl MediaStream {
         }
         // The parent capture persists when a popup appears or disappears.
         self.surfaces.retain(|id, _| self.order.contains(id));
+        let root_id = self.root.id().value();
         for member in members {
             let id = member.target.id().value();
+            let is_root = id == root_id;
             if let Some(surface) = self.surfaces.get_mut(&id) {
                 let moved_or_resized = surface.last_layout_revision
                     != member.snapshot.layout_revision
@@ -449,15 +499,34 @@ impl MediaStream {
             } else {
                 let wake = (self.thread, self.wake);
                 let max_fps = target_fps_for_hwnd(self.video_tier, member.target.hwnd());
-                let capture = start_surface_capture(
+                let capture = match start_surface_capture(
                     self.device.clone(),
                     member.target.hwnd(),
                     max_fps,
                     wake,
-                )?;
+                ) {
+                    Ok(capture) => capture,
+                    Err(error)
+                        if !is_root
+                            && error
+                                .downcast_ref::<anyremote_windows_capture::Error>()
+                                .is_some_and(|e| {
+                                    matches!(
+                                        e.kind(),
+                                        anyremote_windows_capture::ErrorKind::SourceClosed
+                                            | anyremote_windows_capture::ErrorKind::InvalidArgument
+                                    )
+                                }) =>
+                    {
+                        self.order.retain(|&ordered| ordered != id);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 self.surfaces.insert(
                     id,
                     Surface {
+                        is_root,
                         target: member.target.clone(),
                         capture,
                         max_fps,
@@ -592,10 +661,46 @@ impl MediaStream {
             motion_dirty |= changed;
             self.delivery.dirty(changed);
         }
-        for surface in self.surfaces.values_mut() {
-            let changed = surface.poll()?;
-            motion_dirty |= changed;
-            self.delivery.dirty(changed);
+        let mut retired_popups = Vec::new();
+        for (&id, surface) in &mut self.surfaces {
+            match surface.poll() {
+                Ok(changed) => {
+                    motion_dirty |= changed;
+                    self.delivery.dirty(changed);
+                }
+                Err(error)
+                    if !surface.is_root
+                        && (matches!(
+                            error.downcast_ref::<anyremote_windows_control::Error>(),
+                            Some(
+                                anyremote_windows_control::Error::Closed
+                                    | anyremote_windows_control::Error::StaleTarget
+                                    | anyremote_windows_control::Error::InvalidTarget(_)
+                            )
+                        ) || error
+                            .downcast_ref::<anyremote_windows_capture::Error>()
+                            .is_some_and(|e| {
+                                matches!(
+                                    e.kind(),
+                                    anyremote_windows_capture::ErrorKind::SourceClosed
+                                        | anyremote_windows_capture::ErrorKind::InvalidArgument
+                                )
+                            })) =>
+                {
+                    // Drop a closed/hidden owned popup cleanly on the next P-frame
+                    // instead of invalidating the root stream.
+                    retired_popups.push(id);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !retired_popups.is_empty() {
+            for id in &retired_popups {
+                self.surfaces.remove(id);
+            }
+            self.order.retain(|id| !retired_popups.contains(id));
+            motion_dirty = true;
+            self.delivery.dirty(true);
         }
         if motion_dirty {
             self.refinement.on_motion();
@@ -633,16 +738,22 @@ impl MediaStream {
         if surfaces.is_empty() {
             return Ok(());
         }
-        if self.allow_translation {
-            for bound in &mut surfaces {
-                if let Some(surface) = self.surfaces.get(&bound.snapshot.id.value())
-                    && same_layout_state(&bound.snapshot, &surface.last_observed)
-                    && let Ok(origin) =
-                        native::capture_origin(&surface.last_observed, bound.image.size())
-                {
-                    bound.snapshot = surface.last_observed.clone();
-                    bound.origin = origin;
-                }
+        for bound in &mut surfaces {
+            let id = bound.snapshot.id.value();
+            let Some(surface) = self.surfaces.get(&id) else {
+                continue;
+            };
+            if !surface.is_root {
+                bound.origin = native::capture_origin(&surface.last_observed, bound.image.size())
+                    .unwrap_or_else(|_| native::capture_origin_relaxed(&surface.last_observed));
+                bound.snapshot = surface.last_observed.clone();
+            } else if self.allow_translation
+                && same_layout_state(&bound.snapshot, &surface.last_observed)
+                && let Ok(origin) =
+                    native::capture_origin(&surface.last_observed, bound.image.size())
+            {
+                bound.snapshot = surface.last_observed.clone();
+                bound.origin = origin;
             }
         }
         let root = self

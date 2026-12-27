@@ -34,25 +34,52 @@ const STDIN_PIPE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct Output {
-    writer: Arc<Mutex<BufWriter<Stdout>>>,
+    sink: OutputSink,
     heartbeat: Option<Arc<MediaHeartbeat>>,
 }
+
+#[derive(Clone)]
+enum OutputSink {
+    Stdout(Arc<Mutex<BufWriter<Stdout>>>),
+    #[cfg(test)]
+    Channel(mpsc::Sender<Event>),
+}
+
 impl Output {
     fn new(heartbeat: Option<Arc<MediaHeartbeat>>) -> Self {
         Self {
-            writer: Arc::new(Mutex::new(BufWriter::with_capacity(
+            sink: OutputSink::Stdout(Arc::new(Mutex::new(BufWriter::with_capacity(
                 STDOUT_PIPE_BUFFER_BYTES,
                 io::stdout(),
-            ))),
+            )))),
             heartbeat,
         }
     }
 
-    fn event(&self, event: Event) -> Result<()> {
-        media_ipc::write_event(
-            &mut *self.writer.lock().expect("media output poisoned"),
-            &event,
+    #[cfg(test)]
+    fn test_channel() -> (Self, mpsc::Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                sink: OutputSink::Channel(tx),
+                heartbeat: None,
+            },
+            rx,
         )
+    }
+
+    fn event(&self, event: Event) -> Result<()> {
+        match &self.sink {
+            OutputSink::Stdout(writer) => media_ipc::write_event(
+                &mut *writer.lock().expect("media output poisoned"),
+                &event,
+            ),
+            #[cfg(test)]
+            OutputSink::Channel(tx) => {
+                let _ = tx.send(event);
+                Ok(())
+            }
+        }
     }
 
     /// The parent supervises synchronous WGC/driver calls independently from
@@ -144,9 +171,38 @@ impl WorkerStream {
 struct Configured {
     spec: SceneSpec,
     targets: HashMap<u64, TrackedWindow>,
+    last_popup_snapshots: HashMap<u64, anyremote_windows_control::WindowSnapshot>,
     stream: Option<WorkerStream>,
     invalidated: bool,
 }
+
+fn is_transient_popup_error(error: &anyremote_windows_control::Error) -> bool {
+    matches!(
+        error,
+        anyremote_windows_control::Error::Closed
+            | anyremote_windows_control::Error::StaleTarget
+            | anyremote_windows_control::Error::InvalidTarget(_)
+    )
+}
+
+fn snapshot_owned_popup(
+    target: &TrackedWindow,
+    fallback: Option<&anyremote_windows_control::WindowSnapshot>,
+) -> Option<anyremote_windows_control::WindowSnapshot> {
+    for _ in 0..3 {
+        match target.snapshot() {
+            Ok(snapshot) => return Some(snapshot),
+            Err(anyremote_windows_control::Error::StateChanged) => std::hint::spin_loop(),
+            Err(error) if is_transient_popup_error(&error) => return None,
+            Err(_) => return None,
+        }
+    }
+    // Popup moved concurrently across all 3 microsecond probes; retain its last
+    // valid snapshot while its window lifetime remains alive so WGC stays intact.
+    target.validate().ok()?;
+    fallback.cloned()
+}
+
 impl Configured {
     fn members(&mut self, tracker: &WindowTracker) -> Result<Vec<Member>> {
         let SceneSource::WindowFamily {
@@ -174,18 +230,22 @@ impl Configured {
             "invalid authorized capture identities"
         );
         self.targets.retain(|id, _| ids.contains(id));
-        surfaces
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| {
-                let target = match self.targets.get(&spec.window_id) {
-                    Some(target) => target.clone(),
-                    None => {
-                        let target = tracker.track_read_only(HWND(spec.hwnd as usize as *mut _))?;
+        self.last_popup_snapshots.retain(|id, _| ids.contains(id));
+        let mut members = Vec::with_capacity(surfaces.len());
+        for (index, spec) in surfaces.iter().enumerate() {
+            let is_root = spec.window_id == window_id;
+            let target = match self.targets.get(&spec.window_id) {
+                Some(target) => target.clone(),
+                None => match tracker.track_read_only(HWND(spec.hwnd as usize as *mut _)) {
+                    Ok(target) => {
                         self.targets.insert(spec.window_id, target.clone());
                         target
                     }
-                };
+                    Err(error) if !is_root && is_transient_popup_error(&error) => continue,
+                    Err(error) => return Err(error.into()),
+                },
+            };
+            let snapshot = if is_root {
                 let snapshot = target.snapshot()?;
                 let matched = if allow_translation {
                     spec.matches_native_layout(&snapshot)
@@ -195,22 +255,47 @@ impl Configured {
                 if !matched {
                     return Err(anyremote_windows_control::Error::StateChanged.into());
                 }
-                Ok(Member {
-                    target,
-                    snapshot,
-                    app_id,
-                    app_name: None,
-                    app_group_id: None,
-                    parent: None,
-                    role: WindowRole::Independent,
-                    no_activate: false,
-                    click_through: false,
-                    transient_popup: false,
-                    floating_overlay: false,
-                    z_order: index as u32,
-                })
-            })
-            .collect()
+                snapshot
+            } else {
+                // Non-root owned popups (e.g. Chrome tab hover cards, tooltips,
+                // dropdown menus) may slide, resize, hide, or close at 60 FPS.
+                // Enforce only the parent-authorized `(hwnd, pid, thread_id)`
+                // identity and track live Win32 geometry directly inside the
+                // worker without invalidating the root stream or ping-ponging
+                // `Command::Configure` across IPC.
+                let Some(snapshot) =
+                    snapshot_owned_popup(&target, self.last_popup_snapshots.get(&spec.window_id))
+                else {
+                    self.last_popup_snapshots.remove(&spec.window_id);
+                    continue;
+                };
+                if snapshot.hwnd.0 as u64 != spec.hwnd
+                    || snapshot.pid != spec.pid
+                    || snapshot.thread_id != spec.thread_id
+                {
+                    self.last_popup_snapshots.remove(&spec.window_id);
+                    continue;
+                }
+                self.last_popup_snapshots
+                    .insert(spec.window_id, snapshot.clone());
+                snapshot
+            };
+            members.push(Member {
+                target,
+                snapshot,
+                app_id,
+                app_name: None,
+                app_group_id: None,
+                parent: None,
+                role: WindowRole::Independent,
+                no_activate: false,
+                click_through: false,
+                transient_popup: false,
+                floating_overlay: false,
+                z_order: index as u32,
+            });
+        }
+        Ok(members)
     }
 
     fn remap(&self, frame: &mut VideoFrame) -> Result<()> {
@@ -219,14 +304,11 @@ impl Configured {
         };
         let by_child: HashMap<_, _> = surfaces
             .iter()
-            .map(|spec| {
-                let child = self
-                    .targets
-                    .get(&spec.window_id)
-                    .context("missing capture identity")?;
-                Ok((child.id().value(), spec))
+            .filter_map(|spec| {
+                let child = self.targets.get(&spec.window_id)?;
+                Some((child.id().value(), spec))
             })
-            .collect::<Result<_>>()?;
+            .collect();
         remap_frame(frame, &by_child)
     }
 }
@@ -359,6 +441,7 @@ impl Worker {
             _ => Configured {
                 spec: spec.clone(),
                 targets: HashMap::new(),
+                last_popup_snapshots: HashMap::new(),
                 stream: None,
                 invalidated: false,
             },
@@ -878,5 +961,434 @@ mod tests {
         assert_eq!(measured.window, [-1400, -40, -700, 500]);
         assert_eq!(measured.client, [-1392, -10, -708, 492]);
         assert_eq!(measured.capture_origin, [-1520, -80]);
+    }
+
+    #[test]
+    #[ignore = "live interactive desktop WGC+NVENC hover-card benchmark"]
+    fn sliding_and_resizing_owned_hover_card_streams_without_invalidation_stalls() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        use windows::Win32::{
+            Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, WPARAM},
+            Graphics::Gdi::*,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn paint_proc(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                // SAFETY: hwnd belongs to this test window class; BeginPaint/EndPaint are paired.
+                unsafe {
+                    let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut ps);
+                    let brush = CreateSolidBrush(COLORREF(color));
+                    FillRect(dc, &ps.rcPaint, brush);
+                    let _ = DeleteObject(brush.into());
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            // SAFETY: default Win32 handling for unhandled messages.
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ui = Arc::clone(&stop);
+        let (hwnds_tx, hwnds_rx) = mpsc::sync_channel::<(usize, usize, u32)>(1);
+        let ui_thread = std::thread::spawn(move || {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(paint_proc),
+                lpszClassName: w!("AnyRemoteHoverCardBenchClass"),
+                ..Default::default()
+            };
+            // SAFETY: private test windows created and destroyed on this UI thread.
+            unsafe {
+                let _ = RegisterClassW(&class);
+                let root = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    class.lpszClassName,
+                    w!("HoverBenchRoot"),
+                    WS_POPUP | WS_VISIBLE,
+                    80,
+                    80,
+                    960,
+                    600,
+                    None,
+                    None,
+                    Some(HINSTANCE::default()),
+                    None,
+                )
+                .unwrap();
+                SetWindowLongPtrW(root, GWLP_USERDATA, 0x0024_2424);
+                let card = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    class.lpszClassName,
+                    w!("HoverBenchCard"),
+                    WS_POPUP | WS_VISIBLE,
+                    110,
+                    140,
+                    280,
+                    180,
+                    Some(root),
+                    None,
+                    Some(HINSTANCE::default()),
+                    None,
+                )
+                .unwrap();
+                SetWindowLongPtrW(card, GWLP_USERDATA, 0x00cc_6622);
+                let _ = SetWindowPos(
+                    root,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    card,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = UpdateWindow(root);
+                let _ = UpdateWindow(card);
+                hwnds_tx
+                    .send((root.0 as usize, card.0 as usize, GetCurrentThreadId()))
+                    .unwrap();
+
+                let mut step: i32 = 0;
+                let mut next_tick = Instant::now();
+                let mut msg = MSG::default();
+                while !stop_ui.load(Ordering::Relaxed) {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    let now = Instant::now();
+                    if now >= next_tick {
+                        step += 1;
+                        let dx = (step * 10) % 520;
+                        let card_h = if (step / 15) % 2 == 0 { 180 } else { 236 };
+                        let card_w = if (step / 20) % 2 == 0 { 280 } else { 316 };
+                        SetWindowLongPtrW(
+                            root,
+                            GWLP_USERDATA,
+                            (0x0020_2020 + ((step as u32 * 5) & 0x3f)) as isize,
+                        );
+                        SetWindowLongPtrW(
+                            card,
+                            GWLP_USERDATA,
+                            (0x0022_66aa ^ ((step as u32 * 13) & 0xff)) as isize,
+                        );
+                        let _ = SetWindowPos(
+                            card,
+                            None,
+                            110 + dx,
+                            140,
+                            card_w,
+                            card_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(Some(root), None, true);
+                        let _ = InvalidateRect(Some(card), None, true);
+                        next_tick = now + Duration::from_millis(16);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                let _ = DestroyWindow(card);
+                let _ = DestroyWindow(root);
+                let _ = UnregisterClassW(class.lpszClassName, Some(HINSTANCE::default()));
+            }
+        });
+
+        let (root_raw, card_raw, _ui_tid) = hwnds_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let root_hwnd = HWND(root_raw as *mut _);
+        let card_hwnd = HWND(card_raw as *mut _);
+
+        let _apartment = native::Apartment::new().unwrap();
+        let _pixels = native::PhysicalPixels::new().unwrap();
+        // SAFETY: initialize message queue for this test thread.
+        let thread = unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            GetCurrentThreadId()
+        };
+        let parent_tracker = WindowTracker::new().unwrap();
+        let parent_root = parent_tracker.track(root_hwnd).unwrap();
+        let parent_card = parent_tracker.track(card_hwnd).unwrap();
+
+        let (output, events_rx) = Output::test_channel();
+        let mut worker = Worker {
+            configured: None,
+            drag_visual: None,
+            encoder: None,
+            device: None,
+            tracker: WindowTracker::new().unwrap(),
+            output,
+            software: false,
+            diagnostics: false,
+            video_codec: anyremote_session::media::VideoCodec::H264,
+            rate_scale_pct: 100,
+            thread,
+        };
+        worker.initialize_media().unwrap();
+
+        let stable_snap = |target: &TrackedWindow| {
+            for _ in 0..64 {
+                match target.snapshot() {
+                    Ok(snap) => return snap,
+                    Err(anyremote_windows_control::Error::StateChanged) => std::thread::yield_now(),
+                    Err(err) => panic!("unexpected snapshot error: {err:?}"),
+                }
+            }
+            panic!("snapshot did not stabilize")
+        };
+        let build_members = || -> Vec<Member> {
+            let root_snap = stable_snap(&parent_root);
+            let card_snap = stable_snap(&parent_card);
+            vec![
+                Member {
+                    target: parent_card.clone(),
+                    snapshot: card_snap,
+                    app_id: 1,
+                    app_name: None,
+                    app_group_id: None,
+                    parent: Some(parent_root.id().value()),
+                    role: WindowRole::Owned,
+                    no_activate: true,
+                    click_through: false,
+                    transient_popup: false,
+                    floating_overlay: false,
+                    z_order: 0,
+                },
+                Member {
+                    target: parent_root.clone(),
+                    snapshot: root_snap,
+                    app_id: 1,
+                    app_name: None,
+                    app_group_id: None,
+                    parent: None,
+                    role: WindowRole::Independent,
+                    no_activate: false,
+                    click_through: false,
+                    transient_popup: false,
+                    floating_overlay: false,
+                    z_order: 1,
+                },
+            ]
+        };
+        let initial_members = build_members();
+        let identity = anyremote_session::Attachment {
+            id: 1,
+            connection_id: 1,
+            target: ViewTarget::Window {
+                app_id: 1,
+                window_id: parent_root.id().value(),
+            },
+        };
+        let mut window_stream = crate::window_stream::WindowStream::new(
+            identity.clone(),
+            &parent_root,
+            &initial_members,
+            std::rc::Rc::new(std::cell::RefCell::new(
+                crate::media_process::MediaProcess::idle_test_worker(),
+            )),
+            false,
+        )
+        .unwrap();
+
+        let build_scene = |rev: u64| -> SceneSpec {
+            let root_snap = stable_snap(&parent_root);
+            let card_snap = stable_snap(&parent_card);
+            SceneSpec {
+                identity: identity.clone(),
+                revision: rev,
+                capture_epoch: 0,
+                source: SceneSource::WindowFamily {
+                    surfaces: vec![
+                        SurfaceSpec::from_snapshot(&card_snap),
+                        SurfaceSpec::from_snapshot(&root_snap),
+                    ],
+                    drag_visual: None,
+                    allow_translation: false,
+                    preserve_alpha: false,
+                    video_tier: crate::media_ipc::VideoTier::Active,
+                },
+            }
+        };
+
+        let mut rev = 1u64;
+        worker.configure(Some(build_scene(rev))).unwrap();
+
+        // Warmup until first frame binds cleanly through WindowStream (up to 1s).
+        let warmup_deadline = Instant::now() + Duration::from_secs(1);
+        let mut warmed = false;
+        let mut latest_mapping_id = 0u64;
+        while Instant::now() < warmup_deadline && !warmed {
+            // SAFETY: pump WGC thread messages.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            worker.tick().unwrap();
+            while let Ok(ev) = events_rx.try_recv() {
+                match ev {
+                    Event::Frame { revision, frame } => {
+                        if let Some((_, bound)) = window_stream.complete(revision, *frame).unwrap()
+                        {
+                            latest_mapping_id = bound.header.mapping_id;
+                            warmed = true;
+                        }
+                        worker
+                            .command(Command::Credit {
+                                attachment: 1,
+                                delivered: true,
+                            })
+                            .unwrap();
+                    }
+                    Event::Invalidated { .. } => {
+                        rev += 1;
+                        std::thread::sleep(Duration::from_millis(12));
+                        worker.configure(Some(build_scene(rev))).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            if !warmed {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+
+        // Measure 2.0 seconds of continuous 60 FPS hover-card sliding & resizing
+        // through BOTH `media_worker` AND `WindowStream::complete()` + 120 Hz
+        // `WindowStream::wheel_pointer()` over the root tab bar!
+        let measure_start = Instant::now();
+        let measure_end = measure_start + Duration::from_secs(2);
+        let mut frame_times: Vec<Instant> = Vec::new();
+        let mut rejected_binds = 0usize;
+        let mut keyframes = 0usize;
+        let mut invalidations = 0usize;
+        let mut pointer_attempts = 0usize;
+        let mut pointer_accepted = 0usize;
+        let mut next_pointer_at = measure_start;
+        let mut next_parent_observe_at = measure_start + Duration::from_millis(40);
+        let mut pending_reconfig_at: Option<Instant> = None;
+
+        while Instant::now() < measure_end {
+            // SAFETY: pump WGC thread messages.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            let now = Instant::now();
+            if now >= next_parent_observe_at {
+                next_parent_observe_at = now + Duration::from_millis(40);
+                let _ = window_stream.observe(&build_members());
+            }
+            if latest_mapping_id != 0 && now >= next_pointer_at {
+                next_pointer_at = now + Duration::from_millis(8);
+                pointer_attempts += 1;
+                let px = 40 + ((pointer_attempts as i32 * 9) % 860);
+                // Tab-bar row inside root client (y=20, above hover card at y=60..296).
+                if window_stream.wheel_pointer(latest_mapping_id, [px, 20]).is_ok() {
+                    pointer_accepted += 1;
+                }
+            }
+            if pending_reconfig_at.is_some_and(|at| now >= at) {
+                pending_reconfig_at = None;
+                rev += 1;
+                worker.configure(Some(build_scene(rev))).unwrap();
+            }
+            worker.tick().unwrap();
+            while let Ok(ev) = events_rx.try_recv() {
+                match ev {
+                    Event::Frame { revision, frame } => {
+                        match window_stream.complete(revision, *frame).unwrap() {
+                            Some((_, bound)) => {
+                                latest_mapping_id = bound.header.mapping_id;
+                                if bound.header.keyframe {
+                                    keyframes += 1;
+                                }
+                                frame_times.push(Instant::now());
+                                worker
+                                    .command(Command::Credit {
+                                        attachment: 1,
+                                        delivered: true,
+                                    })
+                                    .unwrap();
+                            }
+                            None => {
+                                rejected_binds += 1;
+                                worker
+                                    .command(Command::Credit {
+                                        attachment: 1,
+                                        delivered: false,
+                                    })
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Event::Invalidated { .. } => {
+                        invalidations += 1;
+                        // Realistic parent discover() + IPC configure delay (12 ms).
+                        pending_reconfig_at.get_or_insert(Instant::now() + Duration::from_millis(12));
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.shutdown();
+        let _ = ui_thread.join();
+
+        let elapsed = measure_start.elapsed().as_secs_f64();
+        let fps = frame_times.len() as f64 / elapsed;
+        let mut gaps_ms: Vec<u128> = frame_times
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]).as_millis())
+            .collect();
+        gaps_ms.sort_unstable();
+        let p50 = gaps_ms.get(gaps_ms.len() / 2).copied().unwrap_or(0);
+        let p95 = gaps_ms
+            .get(gaps_ms.len().saturating_mul(95) / 100)
+            .copied()
+            .unwrap_or(0);
+        let max_gap = gaps_ms.last().copied().unwrap_or(0);
+        eprintln!(
+            "HOVER_BENCH frames={} rejected_binds={} fps={:.1} keyframes={} invalidations={} pointer={}/{} gap_ms(p50={} p95={} max={})",
+            frame_times.len(),
+            rejected_binds,
+            fps,
+            keyframes,
+            invalidations,
+            pointer_accepted,
+            pointer_attempts,
+            p50,
+            p95,
+            max_gap,
+        );
+        assert_eq!(invalidations, 0, "sliding/resizing owned hover card must cause 0 invalidations");
+        assert_eq!(rejected_binds, 0, "WindowStream::bind_frame must accept 100% of frames");
+        assert_eq!(
+            pointer_accepted, pointer_attempts,
+            "120 Hz PointerMove over root tab bar must succeed 100% during hover-card animation"
+        );
+        assert!(fps >= 45.0, "expected >= 45 FPS during 60 FPS hover-card animation, got {fps:.1}");
+        assert!(max_gap <= 80, "expected max inter-frame gap <= 80 ms, got {max_gap} ms");
     }
 }

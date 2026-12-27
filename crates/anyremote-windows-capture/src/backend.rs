@@ -447,8 +447,24 @@ impl WindowCapture {
             if matches!(&result, Ok(None)) {
                 // A clipped growth frame may be the static window's only new
                 // frame. Recreate alone does not request an initial snapshot.
-                self.restart_after_incomplete_growth(content_size)?;
-            } else {
+                // Reserve modest +64 px headroom on growth so continuously
+                // resizing popups (such as browser tab hover cards switching
+                // between tab heights) do not restart the WGC session on every
+                // intermediate step.
+                let next_pool = SizeInt32 {
+                    Width: self.pool_size.Width.max(content_size.Width.saturating_add(64)),
+                    Height: self
+                        .pool_size
+                        .Height
+                        .max(content_size.Height.saturating_add(64)),
+                };
+                self.restart_after_incomplete_growth(next_pool)?;
+            } else if content_size.Width.saturating_mul(2) < self.pool_size.Width
+                || content_size.Height.saturating_mul(2) < self.pool_size.Height
+            {
+                // `read_frame` already crops strictly to `content_size`. Keep
+                // existing pool headroom while a popup oscillates in size, and
+                // shrink the pool only when content contracts below half.
                 self.pool
                     .Recreate(&self.winrt_device, PIXEL_FORMAT, BUFFER_COUNT, content_size)
                     .context("resize WGC frame pool")?;

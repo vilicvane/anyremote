@@ -254,6 +254,8 @@ struct Runtime {
     tracker: WindowTracker,
     catalog: Catalog,
     observed: u64,
+    last_observe_at: Option<Instant>,
+    deferred_observe_at: Option<Instant>,
     observation_generation: u64,
     observed_desktop_revision: Option<u64>,
     announced: HashMap<u64, WindowInfo>,
@@ -454,6 +456,8 @@ pub(crate) fn run(
             tracker,
             catalog,
             observed: 0,
+            last_observe_at: None,
+            deferred_observe_at: None,
             observation_generation: 0,
             observed_desktop_revision: None,
             announced: HashMap::new(),
@@ -650,6 +654,11 @@ pub(crate) fn run(
             if stop {
                 break;
             }
+            // Forward ready encoded video frames from `media_worker` to QUIC
+            // before running desktop catalog discovery so 60–66 Hz animations
+            // never wait behind WinEvent `discover()` scans.
+            runtime.set_stage(stall_watchdog::Stage::MainVideo, 0);
+            runtime.video();
             runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
             runtime.observe_authority()?;
             runtime.set_stage(stall_watchdog::Stage::MainObserveApps, 0);
@@ -660,7 +669,7 @@ pub(crate) fn run(
             runtime.observe_displays(false);
             runtime.hit_tests.poll_shield();
             runtime.set_stage(stall_watchdog::Stage::MainObserve, 0);
-            runtime.observe();
+            runtime.observe_background();
             runtime.set_stage(stall_watchdog::Stage::MainHeldMoves, 0);
             runtime.expire_pending_thread_drag();
             runtime.expire_retained_drag();
@@ -808,6 +817,7 @@ impl Runtime {
             .chain(self.hit_tests.shield_deadline())
             .chain(self.cursor.deadline())
             .chain(self.pending_tray_popup.as_ref().map(|p| p.deadline))
+            .chain(self.deferred_observe_at)
             .min()
             .map_or(INFINITE, |deadline| {
                 timeout_ms_until(deadline, Instant::now())
@@ -2565,7 +2575,6 @@ impl Runtime {
                     ) && request.gesture.is_none()
                         && request.observe_root_drag.is_none()
                         && self.catalog_fault.is_none()
-                        && self.observation_recovery.is_none()
                         && self.observed_desktop_revision == self.desktop_catalog_revision()
                         && !self.active.as_ref().is_some_and(|active| {
                             anyremote_input::Button::ALL
@@ -3387,11 +3396,66 @@ impl Runtime {
                 || view.target.owns_thread_window(fg).unwrap_or(false))
     }
 
+    fn observe_background(&mut self) {
+        const BACKGROUND_OBSERVE_COALESCE: Duration = Duration::from_millis(40);
+        let desktop_revision = self.desktop_catalog_revision();
+        if self.observed == self.tracker.revision()
+            && self.observation_recovery.is_none()
+            && self.observed_desktop_revision == desktop_revision
+        {
+            self.deferred_observe_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_observe_at {
+            let next_due = last + BACKGROUND_OBSERVE_COALESCE;
+            if now < next_due
+                && self.observation_recovery.is_none()
+                && self.observed_desktop_revision == desktop_revision
+                && !self.viewport.busy()
+                && self.activation.is_none()
+                && self.pending_attaches.is_empty()
+                && self.pending_tray_popup.is_none()
+                && !self.thread_drag_active()
+                && !self.thread_drag_pending()
+                && self.retained_drag.is_none()
+                && self.active_root_visually_unchanged()
+            {
+                self.deferred_observe_at = Some(next_due);
+                return;
+            }
+        }
+        self.observe();
+    }
+
+    fn active_root_visually_unchanged(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let Ok(view) = active.view.window() else {
+            return false;
+        };
+        let Some(cached) = self.catalog.members.get(&view.target.id().value()) else {
+            return false;
+        };
+        let Ok(live) = view.target.snapshot() else {
+            return false;
+        };
+        cached.snapshot.window == live.window
+            && cached.snapshot.client == live.client
+            && cached.snapshot.visible == live.visible
+            && cached.snapshot.minimized == live.minimized
+            && cached.snapshot.maximized == live.maximized
+            && cached.snapshot.foreground == live.foreground
+            && cached.snapshot.enabled == live.enabled
+    }
+
     fn observe_with_gesture(
         &mut self,
         discover: impl FnOnce(&WindowTracker) -> Result<anyremote_windows_control::DesktopSnapshot>,
         preserve_gesture: impl FnOnce(&Self, Instant) -> bool,
     ) {
+        self.deferred_observe_at = None;
         let desktop_revision = self.desktop_catalog_revision();
         if self.desktop_authorized
             && self.authority.allowed()
@@ -3427,6 +3491,7 @@ impl Runtime {
         }
         let mut published = false;
         let t0 = Instant::now();
+        self.last_observe_at = Some(t0);
         let mut t_discover = 0u128;
         let mut t_eligible = 0u128;
         let mut t_catalog = 0u128;
@@ -3487,10 +3552,16 @@ impl Runtime {
                     Some(_) if replay => Some(ServerEvent::WindowOpened {
                         window: window.clone(),
                     }),
-                    Some(old) if old != window => Some(ServerEvent::WindowChanged {
-                        root_translation: None,
-                        window: window.clone(),
-                    }),
+                    Some(old) if old != window => {
+                        if is_quiet_non_activating_owned_motion(old, window) {
+                            None
+                        } else {
+                            Some(ServerEvent::WindowChanged {
+                                root_translation: None,
+                                window: window.clone(),
+                            })
+                        }
+                    }
                     Some(_) => None,
                 })
                 .collect();
@@ -4632,6 +4703,39 @@ fn interactive_input_targets(
         .collect()
 }
 
+/// True when only the screen geometry of a non-activating owned popup (such as
+/// a browser tab hover card or tooltip) changed while its identity, visibility,
+/// focus, and title remained identical. Composited video frames already carry
+/// live surface bounds, so broadcasting 60 Hz `WindowChanged` JSON over the
+/// control stream is pure overhead.
+fn is_quiet_non_activating_owned_motion(old: &WindowInfo, next: &WindowInfo) -> bool {
+    old.role == WindowRole::Owned
+        && next.role == WindowRole::Owned
+        && old.no_activate
+        && next.no_activate
+        && !old.transient_popup
+        && !next.transient_popup
+        && !old.floating_overlay
+        && !next.floating_overlay
+        && old.window_id == next.window_id
+        && old.app_id == next.app_id
+        && old.parent_window_id == next.parent_window_id
+        && old.frame == next.frame
+        && old.title == next.title
+        && old.app_name == next.app_name
+        && old.app_group_id == next.app_group_id
+        && old.process_id == next.process_id
+        && old.process_start_time == next.process_start_time
+        && old.dpi == next.dpi
+        && old.monitor_dpi == next.monitor_dpi
+        && old.visible == next.visible
+        && old.enabled == next.enabled
+        && old.minimized == next.minimized
+        && old.mode == next.mode
+        && old.foreground == next.foreground
+        && old.fullscreen == next.fullscreen
+}
+
 fn control_error_attachment(command: &Command) -> Option<u64> {
     match command {
         Command::SetMappedWindowLayout { anchor, .. } => Some(*anchor),
@@ -4983,5 +5087,57 @@ mod target_tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn quiet_non_activating_owned_motion_filters_only_hover_geometry_churn() {
+        let base = WindowInfo {
+            window_id: 22,
+            app_id: 1,
+            parent_window_id: Some(10),
+            role: WindowRole::Owned,
+            frame: None,
+            title: String::new(),
+            app_name: None,
+            app_group_id: None,
+            process_id: 1234,
+            process_start_time: Some(55),
+            dpi: 192,
+            monitor_dpi: 192,
+            geometry: anyremote_session::Geometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 1,
+                window: [100, 100, 440, 340],
+                client: [100, 100, 440, 340],
+                capture_origin: [100, 100],
+            },
+            visible: true,
+            enabled: true,
+            minimized: false,
+            mode: None,
+            foreground: false,
+            transient_popup: false,
+            floating_overlay: false,
+            no_activate: true,
+            fullscreen: false,
+        };
+        let mut slid = base.clone();
+        slid.geometry.position_revision += 1;
+        slid.geometry.window = [220, 100, 560, 380];
+        slid.geometry.client = [220, 100, 560, 380];
+        assert!(is_quiet_non_activating_owned_motion(&base, &slid));
+
+        let mut hidden = slid.clone();
+        hidden.visible = false;
+        assert!(!is_quiet_non_activating_owned_motion(&base, &hidden));
+
+        let mut activating = slid.clone();
+        activating.no_activate = false;
+        assert!(!is_quiet_non_activating_owned_motion(&base, &activating));
+
+        let mut independent = slid.clone();
+        independent.role = WindowRole::Independent;
+        assert!(!is_quiet_non_activating_owned_motion(&base, &independent));
     }
 }

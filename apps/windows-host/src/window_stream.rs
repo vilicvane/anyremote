@@ -318,16 +318,24 @@ impl WindowStream {
             let input_changed = !visual_changed && *previous != surfaces;
             (visual_changed, root_visual_changed, input_changed)
         };
+        let membership_changed = previous.len() != surfaces.len()
+            || previous.iter().zip(&surfaces).any(|(a, b)| {
+                a.window_id != b.window_id
+                    || a.hwnd != b.hwnd
+                    || a.pid != b.pid
+                    || a.thread_id != b.thread_id
+            });
         if scene_changed {
             *previous = surfaces;
             if root_changed {
                 self.refresh()?;
-            } else {
-                // Only owned popups/hover cards appeared, moved, resized, or
-                // closed while the root surface remained unchanged. Push the
-                // updated family list to the media worker WITHOUT bumping
-                // `scene.revision` so in-flight P-frames finish and publish
-                // cleanly instead of being discarded into forced IDRs.
+            } else if membership_changed {
+                // Owned popups were added, removed, or reordered while the root
+                // remained unchanged. Update the authorized member list in the
+                // worker WITHOUT bumping `scene.revision` so in-flight P-frames
+                // publish cleanly without forced IDRs. Pure owned-popup motion
+                // or resizing is tracked live by `media_worker` at 66 Hz with
+                // zero IPC `Command::Configure` traffic.
                 self.media.borrow_mut().set_scene(Some(self.scene.clone()))?;
             }
         } else if input_only_changed {
@@ -632,6 +640,8 @@ impl WindowStream {
         for surface in wire_surfaces.iter_mut() {
             if let Some(snapshot) = snapshots.iter().find(|s| s.id.value() == surface.window_id) {
                 surface.geometry = geometry(snapshot, origin);
+            } else {
+                surface.geometry.capture_origin = origin;
             }
         }
         frame.validate()?;

@@ -444,6 +444,28 @@ pub(crate) fn capture_origin(snapshot: &WindowSnapshot, frame_size: [u32; 2]) ->
     anyhow::bail!("captured extent does not match current DWM/window geometry")
 }
 
+/// Best-effort capture origin for a continuously animating owned popup (such as
+/// a browser tab hover card) whose live DWM bounds may be one VBlank ahead of
+/// the freshly delivered WGC texture extent. Never used for the authoritative
+/// root window.
+pub(crate) fn capture_origin_relaxed(snapshot: &WindowSnapshot) -> [i32; 2] {
+    let mut bounds = RECT::default();
+    // SAFETY: bounds is correctly sized output for the DWM extended-frame attribute.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            snapshot.hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut bounds as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_ok() {
+        [bounds.left, bounds.top]
+    } else {
+        [snapshot.window.left, snapshot.window.top]
+    }
+}
+
 pub(crate) fn wake_thread(thread_id: u32, message: u32) {
     // SAFETY: a pointer-free wake message is posted only after the runtime creates its queue.
     unsafe {
