@@ -771,6 +771,10 @@
 
 226. [user] 选择方案 A：由 AnyRemote 客户端将关键解码与渲染遥测自动汇总上报至宿主机日志。[agent] 于 [protocol.rs](../../crates/anyremote-session/src/protocol.rs)/[validation.rs](../../crates/anyremote-session/src/protocol/validation.rs) 新增向后兼容能力位 `Welcome.client_telemetry`、`Command::ReportClientDiagnostics`（1..=32 行、每行 `<= 1024B` 且禁换行/NUL）与 `ServerEvent::ClientDiagnosticsRecorded`；客户端 [lib.rs](../../apps/debug-client/src/lib.rs)/[core.rs](../../apps/debug-client/src/core.rs)/[client.rs](../../apps/debug-client/src/client.rs) 在 `log_diagnostic` 内维护 128 行有界环形缓冲（覆盖启动期 HEVC 探测、解码器初始化/降级、每 10s 分段 `client_stream_stats` 与卡顿/断连快照，紧急事件立即推送、常规统计 1.5s 合并、单批在途背压），宿主机 [runtime.rs](../../apps/windows-host/src/runtime.rs) 以 `[client conn=N] ...` 前缀直接写入本机 `host.stderr.log`。
 
+--- 9e1d459 ---
+
+227. [user] 反馈启动器两项界面细节：1) 远端组头 icon 上方出现一条白线；2) 滚动条截断了吸顶组头下方的分隔线；同时反馈按住 `Win` 连续方向键调整窗口仍未生效，提示可能不是远端转发问题而是阻断了本地 host 识别。[agent] 修复启动器样式：[launcher.css](../../apps/desktop/src/ui/launcher.css)/[launcher.tsx](../../apps/desktop/src/ui/launcher.tsx)/[remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 移除 `.remote-mark` 残留的顶部 1px 白色 `inset` 高光与旧渐变并放开 `.launcher .remote-mark > svg` 尺寸缩放以消除图标顶边白线，同时新增 `.launcher-main-pane` 承载贯穿整列宽度的 `::after` 吸顶分隔线，并移除覆盖 WebKit 规则的 `scrollbar-width: thin` 改为 8px 无箭头胶囊滚动条（轨道自吸顶组头下方起算、组间分隔线两端留白 12px）；针对连续 `Win + 方向键`，已通读 PowerToys v0.97.2 `FancyZones` 源码（`OnKeyDown` 对 `Win` 释放无状态）与全部客户端按键/窗口钩子，并在现场日志中观察到每次 `Win + 方向键` 移动 `att=3` 后紧跟 `foc=false`，现于 [launcher_hotkey.rs](../../apps/desktop/src-tauri/src/launcher_hotkey.rs)/[viewer.rs](../../apps/debug-client/src/viewer.rs)/[lib.rs](../../apps/debug-client/src/lib.rs) 补充低开销 `win_hook` / `viewer_shell_key` / `viewer_win_killfocus` / `viewer_win_wpos` 遥测以通过宿主机日志一次实测锁定精确根因。
+
 
 
 

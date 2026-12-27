@@ -207,6 +207,7 @@ export function Launcher({
   const id = useId();
   const rootRef = useRef<HTMLElement>(null);
   const queryRef = useRef<HTMLInputElement>(null);
+  const mainPaneRef = useRef<HTMLDivElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const actionButtonsRef = useRef(new Map<string, HTMLButtonElement>());
   const previousTargetRef = useRef<string | null>(null);
@@ -459,20 +460,33 @@ export function Launcher({
 
   const syncStickyHeadings = useCallback(() => {
     const scroller = resultsRef.current;
+    const pane = mainPaneRef.current;
     if (!scroller) return;
+    const scrollerTop = scroller.getBoundingClientRect().top;
     const headings = scroller.querySelectorAll<HTMLElement>(
       '.launcher-group-heading',
     );
+    let stuckDividerY: number | null = null;
     for (const heading of headings) {
       const body = heading.nextElementSibling as HTMLElement | null;
+      const headingRect = heading.getBoundingClientRect();
       const stuck =
-        !!body &&
-        body.getBoundingClientRect().top <
-          heading.getBoundingClientRect().bottom - 0.5;
+        !!body && body.getBoundingClientRect().top < headingRect.bottom - 0.5;
       if (stuck) {
         if (heading.dataset.stuck !== 'true') heading.dataset.stuck = 'true';
+        if (stuckDividerY === null) {
+          stuckDividerY = Math.max(1, Math.round(headingRect.bottom - scrollerTop));
+        }
       } else if (heading.dataset.stuck) {
         delete heading.dataset.stuck;
+      }
+    }
+    if (pane) {
+      if (stuckDividerY !== null) {
+        if (pane.dataset.hasStuck !== 'true') pane.dataset.hasStuck = 'true';
+        pane.style.setProperty('--stuck-divider-y', `${stuckDividerY}px`);
+      } else if (pane.dataset.hasStuck) {
+        delete pane.dataset.hasStuck;
       }
     }
   }, []);
@@ -1122,10 +1136,15 @@ export function Launcher({
         data-list-only={!panelOpen && !showPreview}
       >
         <div
-          ref={resultsRef}
-          className="launcher-main"
-          onScroll={syncStickyHeadings}
+          ref={mainPaneRef}
+          className="launcher-main-pane"
+          data-has-groups={!pathQuery && groups.length > 0 ? 'true' : undefined}
         >
+          <div
+            ref={resultsRef}
+            className="launcher-main"
+            onScroll={syncStickyHeadings}
+          >
           <div className="launcher-results">
             {pathQuery ? (
               <>
@@ -1275,6 +1294,7 @@ export function Launcher({
               {search.truncated && <span>继续输入可缩小搜索范围</span>}
             </div>
           )}
+          </div>
         </div>
         {target ? (
           <section

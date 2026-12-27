@@ -190,6 +190,37 @@ thread_local! {
     static MODAL_SERVICE: RefCell<Option<Service>> = const { RefCell::new(None) };
     static SERVICING_MODAL: Cell<bool> = const { Cell::new(false) };
     static MODAL_WINDOW: Cell<HWND> = Cell::new(HWND::default());
+    static LAST_WIN_SHELL_AT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static LAST_WIN_WPOS: Cell<Option<(u64, [i32; 4], bool, bool, bool)>> = const { Cell::new(None) };
+}
+
+fn mark_win_shell_activity() {
+    LAST_WIN_SHELL_AT.set(Some(std::time::Instant::now()));
+}
+
+fn win_shell_recent(max_age: std::time::Duration) -> bool {
+    LAST_WIN_SHELL_AT
+        .get()
+        .is_some_and(|at| at.elapsed() <= max_age)
+}
+
+fn describe_hwnd_owner(hwnd: HWND) -> (String, u32) {
+    if hwnd.0.is_null() {
+        return ("null".into(), 0);
+    }
+    let mut class_buf = [0u16; 64];
+    let mut pid = 0u32;
+    // SAFETY: read-only class name and process ID queries on an OS window handle.
+    let len = unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetClassNameW(hwnd, &mut class_buf) as usize
+    };
+    let class = if len > 0 {
+        String::from_utf16_lossy(&class_buf[..len.min(class_buf.len())])
+    } else {
+        "unknown".into()
+    };
+    (class, pid)
 }
 
 /// During SC_MOVE / SC_SIZE User32 runs its own event loop. Network and
@@ -656,6 +687,18 @@ unsafe extern "system" fn surface_proc(
                         || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
                 };
                 if is_local_shell_key(mapped_window, vk, win_down) {
+                    mark_win_shell_activity();
+                    if matches!(vk, 0x5B | 0x5C | 0x25..=0x28) {
+                        let att = current().mapped_view.get().map_or(0, |v| v.attachment);
+                        // SAFETY: read-only parent/foreground/focus queries on this GUI thread.
+                        let (fg_self, foc_self) = unsafe {
+                            let root = GetParent(hwnd).unwrap_or_default();
+                            (GetForegroundWindow() == root, GetFocus() == hwnd)
+                        };
+                        crate::log_diagnostic(&format!(
+                            "viewer_shell_key att={att} msg=down(0x{message:x}) vk=0x{vk:02x} win={win_down} fg_self={fg_self} foc_self={foc_self}"
+                        ));
+                    }
                     if !matches!(vk, 0x5B | 0x5C) {
                         let state = current();
                         let mut keys = state.swallowed_win_keys.borrow_mut();
@@ -667,6 +710,14 @@ unsafe extern "system" fn surface_proc(
                     return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
                 }
                 if mapped_window {
+                    if matches!(vk, 0x25..=0x28)
+                        && win_shell_recent(std::time::Duration::from_secs(2))
+                    {
+                        let att = current().mapped_view.get().map_or(0, |v| v.attachment);
+                        crate::log_diagnostic(&format!(
+                            "viewer_shell_key att={att} msg=down_remote(0x{message:x}) vk=0x{vk:02x} win={win_down}"
+                        ));
+                    }
                     current()
                         .swallowed_win_keys
                         .borrow_mut()
@@ -691,6 +742,18 @@ unsafe extern "system" fn surface_proc(
                     }
                 };
                 if matches!(vk, 0x5B | 0x5C) || was_swallowed || win_down {
+                    mark_win_shell_activity();
+                    if matches!(vk, 0x5B | 0x5C | 0x25..=0x28) {
+                        let att = current().mapped_view.get().map_or(0, |v| v.attachment);
+                        // SAFETY: read-only parent/foreground/focus queries on this GUI thread.
+                        let (fg_self, foc_self) = unsafe {
+                            let root = GetParent(hwnd).unwrap_or_default();
+                            (GetForegroundWindow() == root, GetFocus() == hwnd)
+                        };
+                        crate::log_diagnostic(&format!(
+                            "viewer_shell_key att={att} msg=up(0x{message:x}) vk=0x{vk:02x} win={win_down} swal={was_swallowed} fg_self={fg_self} foc_self={foc_self}"
+                        ));
+                    }
                     // SAFETY: forward unmodified local shell key-up to DefWindowProcW.
                     return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
                 }
@@ -879,6 +942,28 @@ unsafe extern "system" fn surface_proc(
         }
         WM_SETFOCUS => enqueue(Event::Focus(true)),
         WM_KILLFOCUS => {
+            if current().mapped_only.get()
+                && win_shell_recent(std::time::Duration::from_secs(4))
+            {
+                let att = current().mapped_view.get().map_or(0, |v| v.attachment);
+                let next_foc = HWND(wparam.0 as _);
+                // SAFETY: read-only OS foreground and key state queries on WM_KILLFOCUS.
+                let (fg, win_down) = unsafe {
+                    (
+                        GetForegroundWindow(),
+                        GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                            || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0,
+                    )
+                };
+                let (fg_class, fg_pid) = describe_hwnd_owner(fg);
+                let (next_class, next_pid) = describe_hwnd_owner(next_foc);
+                crate::log_diagnostic(&format!(
+                    "viewer_win_killfocus att={att} win={win_down} next=0x{:x}({next_class}:pid={next_pid}) fg=0x{:x}({fg_class}:pid={fg_pid}) self_pid={}",
+                    next_foc.0 as usize,
+                    fg.0 as usize,
+                    std::process::id()
+                ));
+            }
             frame::clear_click();
             current().swallow_sys_space_up.set(false);
             current().swallowed_win_keys.borrow_mut().clear();
@@ -1011,6 +1096,28 @@ unsafe extern "system" fn window_proc(
             let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
             layout::changed();
             let _ = popup::reposition(hwnd);
+            if win_shell_recent(std::time::Duration::from_secs(3))
+                && let Some(view) = current().mapped_view.get()
+            {
+                // SAFETY: read-only geometry, zoom, foreground, and Win key state queries.
+                unsafe {
+                    let mut r = RECT::default();
+                    if GetWindowRect(hwnd, &mut r).is_ok() {
+                        let rect = [r.left, r.top, r.right, r.bottom];
+                        let zoomed = IsZoomed(hwnd).as_bool();
+                        let fg_self = GetForegroundWindow() == hwnd;
+                        let win_down = GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                            || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0;
+                        let sample = (view.attachment, rect, zoomed, fg_self, win_down);
+                        if LAST_WIN_WPOS.replace(Some(sample)) != Some(sample) {
+                            crate::log_diagnostic(&format!(
+                                "viewer_win_wpos att={} rect={rect:?} zoomed={zoomed} fg_self={fg_self} win={win_down}",
+                                view.attachment
+                            ));
+                        }
+                    }
+                }
+            }
             return result;
         }
         START_FRAME_GESTURE => {

@@ -5,7 +5,8 @@
 //! pass through, including during shutdown, so this code never owns a held Win
 //! key. The hook runs on its own message thread and posts bounded UI work.
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc,
@@ -16,7 +17,7 @@ use std::{
 };
 use tauri::AppHandle;
 use windows::Win32::{
-    Foundation::{HANDLE, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
         Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent},
@@ -24,11 +25,12 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_R,
-            VK_RCONTROL, VK_RIGHT, VK_RWIN, VK_SHIFT,
+            SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU,
+            VK_R, VK_RCONTROL, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT, MSG,
+            CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow,
+            GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
             MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
             PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx,
             WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -37,14 +39,29 @@ use windows::Win32::{
 };
 
 const ACTIVATE: u32 = WM_APP + 1;
+const FLUSH_TRACE: u32 = WM_APP + 2;
 pub(super) const MASK_TAG: usize = 0x4152_5749;
 pub(super) static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct WinTrace {
+    time: u32,
+    msg: u32,
+    vk: u32,
+    flags: u32,
+    extra: usize,
+    mods: u8,
+    fg: isize,
+}
 
 thread_local! {
     static KEY: Cell<KeyState> = const { Cell::new(KeyState::new(false)) };
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
     static POSTED: Cell<bool> = const { Cell::new(false) };
     static MASK_RELEASE_PENDING: Cell<bool> = const { Cell::new(false) };
+    static LAST_WIN_TRACE_MS: Cell<Option<u32>> = const { Cell::new(None) };
+    static TRACE_POSTED: Cell<bool> = const { Cell::new(false) };
+    static WIN_TRACE: RefCell<VecDeque<WinTrace>> = const { RefCell::new(VecDeque::new()) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,7 +177,10 @@ impl Shortcut {
                         if message.message == WM_QUIT || worker_stopping.load(Ordering::Acquire) {
                             break 'messages;
                         }
-                        if message.message == ACTIVATE {
+                        if message.message == FLUSH_TRACE {
+                            TRACE_POSTED.set(false);
+                            flush_win_trace();
+                        } else if message.message == ACTIVATE {
                             POSTED.set(false);
                             if !pending.swap(true, Ordering::AcqRel) {
                                 let owned = app.clone();
@@ -305,6 +325,112 @@ fn release_pending_mask() -> bool {
     !MASK_RELEASE_PENDING.get()
 }
 
+fn record_win_trace(msg: u32, event: &KBDLLHOOKSTRUCT) {
+    let vk = event.vkCode;
+    let is_win = vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0);
+    let lw = is_down(VK_LWIN);
+    let rw = is_down(VK_RWIN);
+    let win_down = lw || rw;
+    if is_win {
+        LAST_WIN_TRACE_MS.set(Some(event.time));
+    }
+    let recent_win = LAST_WIN_TRACE_MS
+        .get()
+        .is_some_and(|t| event.time.wrapping_sub(t) <= 2_500);
+    let is_arrow = vk == u32::from(VK_LEFT.0)
+        || vk == u32::from(VK_RIGHT.0)
+        || vk == u32::from(VK_UP.0)
+        || vk == u32::from(VK_DOWN.0);
+    let is_injected = (event.flags.0 & LLKHF_INJECTED.0) != 0;
+    let is_mask = vk == 0xff;
+    if !is_win && !((is_arrow || is_injected || is_mask) && (win_down || recent_win)) {
+        return;
+    }
+    let mods = u8::from(lw)
+        | (u8::from(rw) << 1)
+        | (u8::from(is_down(VK_CONTROL)) << 2)
+        | (u8::from(is_down(VK_MENU)) << 3)
+        | (u8::from(is_down(VK_SHIFT)) << 4);
+    // SAFETY: read-only foreground handle lookup inside low-level hook; no I/O or lock.
+    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+    let trace = WinTrace {
+        time: event.time,
+        msg,
+        vk,
+        flags: event.flags.0,
+        extra: event.dwExtraInfo,
+        mods,
+        fg,
+    };
+    WIN_TRACE.with(|cell| {
+        if let Ok(mut queue) = cell.try_borrow_mut() {
+            if queue.len() >= 64 {
+                queue.pop_front();
+            }
+            queue.push_back(trace);
+        }
+    });
+    if !TRACE_POSTED.replace(true) {
+        let tid = THREAD_ID.get();
+        if tid != 0 {
+            // SAFETY: tid belongs to this hook's own message thread.
+            let _ = unsafe { PostThreadMessageW(tid, FLUSH_TRACE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+fn flush_win_trace() {
+    let batch: Vec<WinTrace> = WIN_TRACE.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    });
+    let self_pid = std::process::id();
+    for entry in batch {
+        let fg_hwnd = HWND(entry.fg as _);
+        let mut class_buf = [0u16; 64];
+        let mut fg_pid = 0u32;
+        // SAFETY: read-only class name and process ID queries on the hook's message thread.
+        let fg_class = if fg_hwnd.0.is_null() {
+            "null".to_owned()
+        } else {
+            let len = unsafe {
+                let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+                GetClassNameW(fg_hwnd, &mut class_buf) as usize
+            };
+            if len > 0 {
+                String::from_utf16_lossy(&class_buf[..len.min(class_buf.len())])
+            } else {
+                "unknown".to_owned()
+            }
+        };
+        let msg_name = match entry.msg {
+            WM_KEYDOWN => "kd",
+            WM_KEYUP => "ku",
+            WM_SYSKEYDOWN => "skd",
+            WM_SYSKEYUP => "sku",
+            _ => "?",
+        };
+        anyremote_debug_client::record_diagnostic(&format!(
+            "win_hook t={} msg={} vk=0x{:02x} fl=0x{:02x} ex=0x{:x} m=lw{}rw{}c{}a{}s{} fg=0x{:x}({}:pid={}{})",
+            entry.time,
+            msg_name,
+            entry.vk,
+            entry.flags,
+            entry.extra,
+            (entry.mods & 1) != 0,
+            (entry.mods & 2) != 0,
+            (entry.mods & 4) != 0,
+            (entry.mods & 8) != 0,
+            (entry.mods & 16) != 0,
+            entry.fg as usize,
+            fg_class,
+            fg_pid,
+            if fg_pid == self_pid { ",self" } else { "" },
+        ));
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0
         && matches!(
@@ -315,6 +441,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
         // SAFETY: for a nonnegative WH_KEYBOARD_LL callback with a keyboard
         // message, Windows lends a valid KBDLLHOOKSTRUCT for this call.
         let event = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
+        record_win_trace(word.0 as u32, event);
         if event.dwExtraInfo == MASK_TAG {
             // SAFETY: our balanced mask must reach the Shell unchanged.
             return unsafe { CallNextHookEx(None, code, word, data) };
