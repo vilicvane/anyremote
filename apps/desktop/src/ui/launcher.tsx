@@ -1427,24 +1427,21 @@ export function Launcher({
               </button>
             )}
             {(hasActions || target) && (
-              <>
-                <span className="launcher-divider" aria-hidden="true" />
-                <button
-                  type="button"
-                  className="launcher-footer-button launcher-more"
-                  aria-expanded={!!target}
-                  aria-haspopup="dialog"
-                  aria-controls={target ? `${id}-panel` : undefined}
-                  data-action-tabstop={target ? '' : undefined}
-                  onClick={() => (target ? setTargetId(null) : openActions())}
-                >
-                  <span>操作</span>
-                  <span className="launcher-keys" aria-hidden="true">
-                    <kbd>{modifier}</kbd>
-                    <kbd>K</kbd>
-                  </span>
-                </button>
-              </>
+              <button
+                type="button"
+                className="launcher-footer-button launcher-more"
+                aria-expanded={!!target}
+                aria-haspopup="dialog"
+                aria-controls={target ? `${id}-panel` : undefined}
+                data-action-tabstop={target ? '' : undefined}
+                onClick={() => (target ? setTargetId(null) : openActions())}
+              >
+                <span>操作</span>
+                <span className="launcher-keys" aria-hidden="true">
+                  <kbd>{modifier}</kbd>
+                  <kbd>K</kbd>
+                </span>
+              </button>
             )}
           </div>
         )}

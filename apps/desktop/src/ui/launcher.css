@@ -403,11 +403,16 @@
   background: var(--launcher-footer);
 }
 
-.launcher-brand,
-.launcher-footer-actions {
+.launcher-brand {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.launcher-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .launcher-brand {
@@ -465,12 +470,6 @@
 
 .launcher-more[aria-expanded='true'] {
   color: var(--launcher-accent);
-}
-
-.launcher-divider {
-  height: 15px;
-  width: 1px;
-  background: var(--launcher-line);
 }
 
 .launcher-keys {

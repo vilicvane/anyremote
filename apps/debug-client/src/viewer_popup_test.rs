@@ -594,6 +594,35 @@ fn deferred_maximize_and_passive_restore() {
             .iter()
             .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
     );
+
+    // Pre-maximizing a hidden mapping avoids a nested Normal->Maximized DWM
+    // zoom animation when the first frame reveals the window.
+    let max_viewer = Viewer::new(false, true).unwrap();
+    let mut max_source = test_support::window(false, 2);
+    max_source.mode = Some(WindowMode::Maximized);
+    max_viewer.configure_mapping(44, &max_source).unwrap();
+    drain_routed();
+    // SAFETY: queries and reveals only our own private-desktop test HWND.
+    unsafe {
+        assert!(!IsWindowVisible(max_viewer.hwnd).as_bool());
+        assert!(IsZoomed(max_viewer.hwnd).as_bool());
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(max_viewer.hwnd, &mut placement).unwrap();
+        assert!(placement.rcNormalPosition.right > placement.rcNormalPosition.left);
+        assert!(max_viewer.reflect_mode(WindowMode::Maximized));
+        max_viewer.show_background();
+        assert!(IsWindowVisible(max_viewer.hwnd).as_bool());
+        assert!(IsZoomed(max_viewer.hwnd).as_bool());
+        assert_eq!(GetForegroundWindow(), foreground);
+    }
+    assert!(
+        !drain_routed()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
+    );
 }
 
 fn exercise() {

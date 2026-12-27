@@ -392,21 +392,33 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 /// Composite the Remote's badge at exact DPI target size (`target_edge x target_edge`),
-/// using premultiplied-alpha Lanczos3 for the source app icon and direct SDF/Lanczos3
-/// rendering for the corner badge so zero double-resampling blur occurs.
+/// scaling the source app icon slightly inward toward the top-left (~85%) in one
+/// premultiplied-alpha Lanczos3 pass so the Remote corner badge hangs cleanly
+/// off the bottom-right corner without obscuring the app's primary silhouette.
 pub(crate) fn mapped_for_remote(
     source: &Image<'_>,
     appearance: &RemoteAppearance,
     target_edge: u32,
 ) -> Option<Image<'static>> {
-    let fitted = fit_square_lanczos3(source, target_edge)?;
-    let (w, h) = (fitted.width(), fitted.height());
-    let mut canvas = RgbaImage::from_raw(w, h, fitted.rgba().to_vec())?;
-    let edge = (w.min(h) * 7).div_ceil(16).clamp(6, w.min(h));
-    let badge = render_remote_badge(appearance, edge);
+    if !(1..=1024).contains(&target_edge) {
+        return None;
+    }
+    let app_edge = ((u64::from(target_edge) * 85 + 50) / 100).clamp(1, u64::from(target_edge)) as u32;
+    let fitted = fit_square_lanczos3(source, app_edge)?;
+    let app_img = RgbaImage::from_raw(app_edge, app_edge, fitted.rgba().to_vec())?;
+    let mut canvas = RgbaImage::new(target_edge, target_edge);
+    imageops::overlay(&mut canvas, &app_img, 0, 0);
+
+    let badge_edge = (target_edge * 13).div_ceil(32).clamp(6, target_edge);
+    let badge = render_remote_badge(appearance, badge_edge);
     let badge_img = RgbaImage::from_raw(badge.width(), badge.height(), badge.rgba().to_vec())?;
-    imageops::overlay(&mut canvas, &badge_img, (w - edge).into(), (h - edge).into());
-    Some(Image::new_owned(canvas.into_raw(), w, h))
+    imageops::overlay(
+        &mut canvas,
+        &badge_img,
+        i64::from(target_edge - badge_edge),
+        i64::from(target_edge - badge_edge),
+    );
+    Some(Image::new_owned(canvas.into_raw(), target_edge, target_edge))
 }
 
 /// Composite onto an owned copy preserving source dimensions. Launcher results
@@ -494,5 +506,14 @@ mod tests {
         let badged_b = mapped_for_remote(&src, &rose, 64).unwrap();
         assert_eq!((badged_a.width(), badged_a.height()), (64, 64));
         assert_ne!(badged_a.rgba(), badged_b.rgba());
+        // Source app icon is scaled slightly toward top-left (~85%) so the
+        // bottom-right badge hangs cleanly with transparent breathing room at
+        // the top-right and bottom-left outer edges.
+        let top_left_alpha = badged_a.rgba()[3];
+        let top_right_alpha = badged_a.rgba()[(63 * 4) + 3];
+        let bottom_left_alpha = badged_a.rgba()[(63 * 64 * 4) + 3];
+        assert_eq!(top_left_alpha, 255);
+        assert_eq!(top_right_alpha, 0);
+        assert_eq!(bottom_left_alpha, 0);
     }
 }

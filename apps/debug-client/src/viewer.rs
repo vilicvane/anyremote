@@ -2041,6 +2041,7 @@ impl Viewer {
                 last_viewport: None,
             }),
             origin,
+            window.mode == Some(WindowMode::Maximized) && !window.fullscreen,
         )?;
         if window.fullscreen {
             self.sync_app_fullscreen(window)?;
@@ -2241,7 +2242,7 @@ impl Viewer {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let [left, top, right, bottom] = display.bounds;
         let size = [right.abs_diff(left), bottom.abs_diff(top)];
-        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None, None)?;
+        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None, None, false)?;
         self.state.desktop.set(fullscreen::DesktopMode::Windowed);
         Ok(())
     }
@@ -2252,6 +2253,7 @@ impl Viewer {
         dpi: u32,
         mapping: Option<MappedView>,
         origin: Option<[i32; 2]>,
+        maximize_hidden: bool,
     ) -> Result<()> {
         let _scope = self.state.enter();
         popup::clear();
@@ -2278,13 +2280,43 @@ impl Viewer {
         self.state.resize_anchor.set(None);
         self.state.presented.take();
         self.state.exact_video_resize.set(true);
+        let prev_applying = self.state.applying_mode.replace(true);
         let result = (|| -> Result<()> {
             // SAFETY: position only the new mapping within its chosen monitor's work area.
             unsafe {
                 SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)?;
+                // Pre-apply WS_MAXIMIZE while the window is still hidden so the
+                // initial viewport negotiates the exact maximized size and DWM
+                // plays a single open transition instead of nesting a Normal
+                // open zoom into a subsequent SW_SHOWMAXIMIZED zoom.
+                if maximize_hidden
+                    && !IsWindowVisible(self.hwnd).as_bool()
+                    && !IsZoomed(self.hwnd).as_bool()
+                {
+                    let mut border = RECT::default();
+                    frame::outer_rect(self.hwnd, &mut border, dpi)?;
+                    let inv = frame::invisible_insets(self.hwnd, &border);
+                    let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                    SetWindowLongW(self.hwnd, GWL_STYLE, (style | WS_MAXIMIZE.0) as i32);
+                    let mx = work.left - inv[0];
+                    let my = work.top - inv[1];
+                    let mw = (work.right - work.left + inv[0] + inv[2]).max(1);
+                    let mh = (work.bottom - work.top + inv[1] + inv[3]).max(1);
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        mx,
+                        my,
+                        mw,
+                        mh,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )?;
+                    self.state.window_mode.set(Some(WindowMode::Maximized));
+                }
             }
             Ok(())
         })();
+        self.state.applying_mode.set(prev_applying);
         self.state.exact_video_resize.set(false);
         if result.is_ok() && mapping.is_some() {
             viewport_changed(self.hwnd);
@@ -2669,17 +2701,23 @@ impl Viewer {
         // thread of this same process (e.g. launcher -> viewer handoff) and is
         // detached immediately after the foreground request.
         unsafe {
-            let show = if IsIconic(self.hwnd).as_bool() {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            };
+            let visible = IsWindowVisible(self.hwnd).as_bool();
+            let iconic = IsIconic(self.hwnd).as_bool();
             let z_order = if self.state.transient_popup.get() || self.state.floating_overlay.get() {
                 HWND_TOPMOST
             } else {
                 HWND_TOP
             };
-            self.show_without_mode_intent(show);
+            if iconic {
+                self.show_without_mode_intent(SW_RESTORE);
+            } else if !visible {
+                let show = if IsZoomed(self.hwnd).as_bool() {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOW
+                };
+                self.show_without_mode_intent(show);
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(z_order),
