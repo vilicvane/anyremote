@@ -59,6 +59,7 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
     );
     let deadline = Instant::now() + MESSAGE_BUDGET;
     let mut owned = None;
+    let mut from_big_message = false;
     for kind in [ICON_BIG, ICON_SMALL, ICON_SMALL2] {
         target.validate()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -85,6 +86,7 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
         }
         owned = copy_borrowed(result);
         if owned.is_some() {
+            from_big_message = kind == ICON_BIG;
             break;
         }
     }
@@ -99,18 +101,39 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
             }
         }
     }
-    if owned.is_none() {
+    let window_edge = owned.as_ref().and_then(icon_native_edge).unwrap_or(0);
+    // Keep custom high-res WM_GETICON(ICON_BIG) artwork (e.g. browser profile
+    // badges), but upgrade tiny 16px/32px or class/small fallbacks when the
+    // executable or MSIX package provides a sharper resource.
+    let should_probe_image =
+        owned.is_none() || window_edge <= 32 || (!from_big_message && window_edge < edge.min(64));
+    if should_probe_image {
         let effective_pid = crate::app_identity::hosted_uwp_pid(target.hwnd(), snapshot.pid);
-        owned = process_icon(target, effective_pid, edge)?;
-        if owned.is_none()
-            && let Some(icon) = packaged_process_icon(target, effective_pid, edge)?
+        if let Some(proc_icon) = process_icon(target, effective_pid, edge)? {
+            let proc_edge = icon_native_edge(&proc_icon).unwrap_or(0);
+            if owned.is_none() || proc_edge > window_edge {
+                owned = Some(proc_icon);
+            }
+        }
+        let current_edge = owned.as_ref().and_then(icon_native_edge).unwrap_or(0);
+        if (owned.is_none() || current_edge <= 32)
+            && let Some((pkg_icon, pkg_source_edge)) =
+                packaged_process_icon_with_source(target, effective_pid, edge)?
+            && (owned.is_none() || pkg_source_edge > current_edge)
         {
             target.validate()?;
-            return Ok(Some(icon));
+            return Ok(Some(pkg_icon));
         }
     }
     let pixels = owned
-        .map(|icon| rasterize(&icon, edge))
+        .map(|icon| {
+            // Avoid blurry GDI upscaling when the native HICON is already
+            // crisp (e.g. a 64x64 profile icon under a 128px ceiling).
+            let render_edge = icon_native_edge(&icon)
+                .map(|native| native.clamp(16, edge))
+                .unwrap_or(edge);
+            rasterize(&icon, render_edge)
+        })
         .transpose()?
         .flatten();
     // A late answer from an old/replaced HWND is never a publishable icon.
@@ -119,6 +142,10 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
 }
 
 pub(crate) fn read_apps_folder_icon(aumid: &str, edge: u32) -> Result<Option<Icon>> {
+    Ok(read_apps_folder_icon_with_source(aumid, edge)?.map(|(icon, _)| icon))
+}
+
+fn read_apps_folder_icon_with_source(aumid: &str, edge: u32) -> Result<Option<(Icon, u32)>> {
     ensure!(
         (1..=MAX_EDGE).contains(&edge),
         "icon edge outside supported range"
@@ -162,10 +189,13 @@ pub(crate) fn read_shell_file_icon_wide(wide_path: &[u16], edge: u32) -> Result<
         return Ok(None);
     };
 
-    shell_factory_icon(&factory, edge)
+    Ok(shell_factory_icon(&factory, edge)?.map(|(icon, _)| icon))
 }
 
-fn shell_factory_icon(factory: &IShellItemImageFactory, edge: u32) -> Result<Option<Icon>> {
+fn shell_factory_icon(
+    factory: &IShellItemImageFactory,
+    edge: u32,
+) -> Result<Option<(Icon, u32)>> {
     // SAFETY: requests an icon-only DIB scaled to fit edge x edge; returned HBITMAP is owned by Bitmap.
     let Ok(raw_bitmap) = (unsafe {
         factory.GetImage(
@@ -199,47 +229,140 @@ fn shell_factory_icon(factory: &IShellItemImageFactory, edge: u32) -> Result<Opt
         return Ok(None);
     }
 
-    let mut rgba = vec![0u8; (edge * edge * 4) as usize];
+    let source_edge = width.max(height);
     if width <= edge && height <= edge {
-        let offset_x = ((edge - width) / 2) as usize;
-        let offset_y = ((edge - height) / 2) as usize;
+        // Keep the icon at its own natural square extent instead of shrinking
+        // it inside wide transparent margins when the Shell returns e.g. 64px.
+        let out_edge = source_edge;
+        let offset_x = ((out_edge - width) / 2) as usize;
+        let offset_y = ((out_edge - height) / 2) as usize;
+        let mut rgba = vec![0u8; (out_edge * out_edge * 4) as usize];
 
         for (y, row) in plane.bgra.chunks_exact(plane.width * 4).enumerate() {
-            let dst_row_start = ((offset_y + y) * (edge as usize) + offset_x) * 4;
+            let dst_row_start = ((offset_y + y) * (out_edge as usize) + offset_x) * 4;
             for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
                 let alpha = if all_zero_alpha { 255 } else { px[3] };
                 let dst = dst_row_start + x * 4;
                 rgba[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], alpha]);
             }
         }
-    } else {
-        let max_dim = width.max(height);
-        let dst_w = ((width * edge + max_dim / 2) / max_dim).clamp(1, edge);
-        let dst_h = ((height * edge + max_dim / 2) / max_dim).clamp(1, edge);
-        let offset_x = ((edge - dst_w) / 2) as usize;
-        let offset_y = ((edge - dst_h) / 2) as usize;
 
-        for dy in 0..dst_h as usize {
-            let sy = ((dy * plane.height) / dst_h as usize).min(plane.height - 1);
-            let dst_row_start = ((offset_y + dy) * (edge as usize) + offset_x) * 4;
-            for dx in 0..dst_w as usize {
-                let sx = ((dx * plane.width) / dst_w as usize).min(plane.width - 1);
-                let px = pixels[sy * plane.width + sx];
-                let alpha = if all_zero_alpha { 255 } else { px[3] };
-                let dst = dst_row_start + dx * 4;
-                rgba[dst..dst + 4].copy_from_slice(&[px[2], px[1], px[0], alpha]);
+        return Ok(Some((
+            Icon {
+                width: out_edge,
+                height: out_edge,
+                rgba,
+            },
+            source_edge,
+        )));
+    }
+
+    // Premultiplied area-box downsampling preserves sharp icon detail and
+    // avoids transparent-edge color fringing or nearest-neighbor aliasing.
+    let dst_w = ((width * edge + source_edge / 2) / source_edge).clamp(1, edge);
+    let dst_h = ((height * edge + source_edge / 2) / source_edge).clamp(1, edge);
+    let offset_x = ((edge - dst_w) / 2) as usize;
+    let offset_y = ((edge - dst_h) / 2) as usize;
+    let mut rgba = vec![0u8; (edge * edge * 4) as usize];
+    let x_scale = f64::from(width) / f64::from(dst_w);
+    let y_scale = f64::from(height) / f64::from(dst_h);
+
+    for dy in 0..dst_h {
+        let sy0 = f64::from(dy) * y_scale;
+        let sy1 = f64::from(dy + 1) * y_scale;
+        let iy0 = (sy0.floor() as u32).min(height - 1);
+        let iy1 = (sy1.ceil() as u32).min(height);
+        let dst_row_start = ((offset_y + dy as usize) * (edge as usize) + offset_x) * 4;
+
+        for dx in 0..dst_w {
+            let sx0 = f64::from(dx) * x_scale;
+            let sx1 = f64::from(dx + 1) * x_scale;
+            let ix0 = (sx0.floor() as u32).min(width - 1);
+            let ix1 = (sx1.ceil() as u32).min(width);
+            let mut premul = [0.0f64; 3];
+            let mut alpha_sum = 0.0f64;
+            let mut weight_sum = 0.0f64;
+
+            for sy in iy0..iy1 {
+                let wy = (f64::from(sy + 1).min(sy1) - f64::from(sy).max(sy0)).max(0.0);
+                let row = sy as usize * plane.width;
+                for sx in ix0..ix1 {
+                    let wx = (f64::from(sx + 1).min(sx1) - f64::from(sx).max(sx0)).max(0.0);
+                    let w = wx * wy;
+                    let px = pixels[row + sx as usize];
+                    let a = if all_zero_alpha {
+                        1.0
+                    } else {
+                        f64::from(px[3]) / 255.0
+                    };
+                    let wa = w * a;
+                    premul[0] += f64::from(px[2]) * wa;
+                    premul[1] += f64::from(px[1]) * wa;
+                    premul[2] += f64::from(px[0]) * wa;
+                    alpha_sum += wa;
+                    weight_sum += w;
+                }
+            }
+
+            let dst = dst_row_start + dx as usize * 4;
+            if weight_sum > 0.0 && alpha_sum > 0.0 {
+                let out_a = ((alpha_sum / weight_sum) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let r = (premul[0] / alpha_sum).round().clamp(0.0, 255.0) as u8;
+                let g = (premul[1] / alpha_sum).round().clamp(0.0, 255.0) as u8;
+                let b = (premul[2] / alpha_sum).round().clamp(0.0, 255.0) as u8;
+                rgba[dst..dst + 4].copy_from_slice(&[r, g, b, out_a]);
             }
         }
     }
 
-    Ok(Some(Icon {
-        width: edge,
-        height: edge,
-        rgba,
-    }))
+    Ok(Some((
+        Icon {
+            width: edge,
+            height: edge,
+            rgba,
+        },
+        source_edge,
+    )))
 }
 
-fn packaged_process_icon(target: &TrackedWindow, pid: u32, edge: u32) -> Result<Option<Icon>> {
+fn icon_native_edge(icon: &OwnedIcon) -> Option<u32> {
+    let mut info = ICONINFO::default();
+    // SAFETY: icon remains owned; ICONINFO receives independent owned bitmaps.
+    unsafe { GetIconInfo(icon.0, &mut info).ok()? };
+    let mask = Bitmap(info.hbmMask);
+    let color = (!info.hbmColor.is_invalid()).then_some(Bitmap(info.hbmColor));
+    let mut object = BITMAP::default();
+    let (target, monochrome) = match &color {
+        Some(bmp) => (bmp.0, false),
+        None => (mask.0, true),
+    };
+    // SAFETY: target is an owned bitmap from GetIconInfo.
+    let read = unsafe {
+        GetObjectW(
+            target.into(),
+            size_of::<BITMAP>() as _,
+            Some((&mut object as *mut BITMAP).cast()),
+        )
+    };
+    if read <= 0 || object.bmWidth <= 0 || object.bmHeight <= 0 {
+        return None;
+    }
+    let width = object.bmWidth as u32;
+    let height = if monochrome {
+        (object.bmHeight as u32) / 2
+    } else {
+        object.bmHeight as u32
+    };
+    Some(width.max(height))
+}
+
+fn packaged_process_icon_with_source(
+    target: &TrackedWindow,
+    pid: u32,
+    edge: u32,
+) -> Result<Option<(Icon, u32)>> {
     target.validate()?;
 
     // SAFETY: query-limited handle to read package AppUserModelId for the live window's process.
@@ -253,7 +376,7 @@ fn packaged_process_icon(target: &TrackedWindow, pid: u32, edge: u32) -> Result<
     let Some(aumid) = crate::app_identity::process_aumid(process.0) else {
         return Ok(None);
     };
-    read_apps_folder_icon(&aumid, edge)
+    read_apps_folder_icon_with_source(&aumid, edge)
 }
 
 fn copy_borrowed(value: usize) -> Option<OwnedIcon> {

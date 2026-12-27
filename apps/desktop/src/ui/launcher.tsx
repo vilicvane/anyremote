@@ -36,6 +36,7 @@ import { AppIcon } from './primitives';
 import type { RunAction } from './window-card';
 import { WindowThumbnail } from './window-thumbnail';
 import { RemoteProfiles } from './remote-profiles';
+import { RemoteMark } from './remote-mark';
 import { ServerPanel } from './server-panel';
 import { RemoteMenu } from './remote-menu';
 import { useWindowAssets } from './use-window-assets';
@@ -454,6 +455,39 @@ export function Launcher({
       discard();
     };
   }, [gateway]);
+
+  useEffect(() => {
+    if (!gateway.subscribeFocusRemote) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void gateway
+      .subscribeFocusRemote((backendId) => {
+        if (disposed) return;
+        interaction.current++;
+        setRemotePage(null);
+        setTargetId(null);
+        setMenuId(null);
+        setQuery('');
+        const group = catalog.find((item) => item.backend.id === backendId);
+        if (group?.items[0]) {
+          setSelectedId(group.items[0].id);
+        }
+        requestAnimationFrame(() => {
+          document
+            .getElementById(`${id}-group-${backendId}`)
+            ?.scrollIntoView({ block: 'start' });
+        });
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [gateway, catalog, id]);
 
   useEffect(() => {
     const localServer = gateway.localServer;
@@ -1066,6 +1100,9 @@ export function Launcher({
                     data-tauri-drag-region
                   >
                     <div className="launcher-group-label">
+                      {real && (
+                        <RemoteMark appearance={backend.appearance} size={17} />
+                      )}
                       <span
                         id={`${id}-group-${backend.id}`}
                         className="launcher-group-name"

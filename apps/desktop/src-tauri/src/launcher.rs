@@ -566,6 +566,22 @@ pub fn show_or_report(app: &AppHandle) {
 }
 
 #[cfg(windows)]
+pub fn show_for_remote(app: &AppHandle, backend_id: &str) -> Result<(), String> {
+    show(app)?;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("focus-remote", backend_id);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn show_for_remote_or_report(app: &AppHandle, backend_id: &str) {
+    if let Err(error) = show_for_remote(app, backend_id) {
+        diagnostic!("Cannot activate launcher for remote {backend_id}: {error}");
+    }
+}
+
+#[cfg(windows)]
 pub fn show_server(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
     ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

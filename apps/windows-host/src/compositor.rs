@@ -16,8 +16,8 @@ use windows::{
     core::{PCSTR, s},
 };
 
-const MAX_DIMENSION: u32 = 16_384;
-const MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_DIMENSION: u32 = 16_384;
+pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const VERTEX: &str =
     "float4 main(uint id:SV_VertexID):SV_Position { return float4(id==2?3:-1,id==1?-3:1,0,1); }";
 const PIXEL: &str = r#"

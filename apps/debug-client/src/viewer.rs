@@ -16,7 +16,7 @@ use windows::{
             Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::*,
         },
-        System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
         UI::{
             HiDpi::*,
             Input::{KeyboardAndMouse::*, Pointer::*},
@@ -2694,27 +2694,31 @@ impl Viewer {
 
             if GetForegroundWindow() != self.hwnd {
                 let fg = GetForegroundWindow();
-                let mut fg_pid = 0u32;
                 let fg_tid = if !fg.0.is_null() {
-                    GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+                    GetWindowThreadProcessId(fg, None)
                 } else {
                     0
                 };
                 let cur_tid = GetCurrentThreadId();
-                if fg_pid == GetCurrentProcessId() && fg_tid != 0 && fg_tid != cur_tid {
+                // Also bridge across processes (e.g. ShellExperienceHost after a
+                // Toast click or Explorer after a tray/taskbar click) so the
+                // raised viewer actually receives local keyboard focus instead
+                // of sitting visibly on top in an unfocused state. AttachThreadInput
+                // returns FALSE cleanly if UIPI blocks cross-integrity attachment.
+                if fg_tid != 0 && fg_tid != cur_tid {
                     let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(z_order),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                    let _ = BringWindowToTop(self.hwnd);
-                    let _ = SetForegroundWindow(self.hwnd);
                     if attached {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            Some(z_order),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                        let _ = BringWindowToTop(self.hwnd);
+                        let _ = SetForegroundWindow(self.hwnd);
                         let _ = AttachThreadInput(cur_tid, fg_tid, false);
                     }
                 }

@@ -177,11 +177,12 @@ fn launcher_and_window_icons_share_pixel_shape_limits() {
     for (width, height, bytes, valid) in [
         (1, 1, 4, true),
         (48, 48, 48 * 48 * 4, true),
-        (48, 1, 48 * 4, true),
+        (128, 128, 128 * 128 * 4, true),
+        (128, 1, 128 * 4, true),
         (0, 1, 0, false),
         (1, 0, 0, false),
-        (49, 1, 49 * 4, false),
-        (1, 49, 49 * 4, false),
+        (129, 1, 129 * 4, false),
+        (1, 129, 129 * 4, false),
         (1, 1, 3, false),
         (1, 1, 5, false),
         (u32::MAX, u32::MAX, 0, false),
@@ -207,9 +208,9 @@ fn bounded_base64_fits_control_messages_and_diagnostics_omit_pixels() {
     let event = reply(
         "editor",
         Some(WindowBitmap {
-            width: 48,
-            height: 48,
-            rgba: vec![0xab; 48 * 48 * 4],
+            width: 128,
+            height: 128,
+            rgba: vec![0xab; 128 * 128 * 4],
         }),
     );
     event.validate().unwrap();
@@ -228,7 +229,10 @@ fn bounded_base64_fits_control_messages_and_diagnostics_omit_pixels() {
         false
     );
     assert!(!format!("{event:?}").contains("rgba"));
-    for invalid in ["not-base64!".into(), "A".repeat(48 * 48 * 4 / 3 * 4 + 4)] {
+    for invalid in [
+        "not-base64!".into(),
+        "A".repeat((128 * 128 * 4usize).div_ceil(3) * 4 + 4),
+    ] {
         let mut wire = to_value(&event).unwrap();
         wire["LauncherIcon"]["image"]["rgba"] = json!(invalid);
         assert!(from_value::<ServerEvent>(wire).is_err());

@@ -4349,7 +4349,14 @@ impl Runtime {
             .expect("retained attachment")
             .view
             .window_mut()?;
-        window.stream.observe(&members)?;
+        if let Err(error) = window.stream.observe(&members) {
+            crate::diagnostic!("active window stream observe failed: {error:#}");
+            self.retire_unsolicited(RetirementReason::Failure(Self::failure(
+                ErrorCode::Codec,
+                error,
+            )));
+            return Ok(());
+        }
         // This family was already validated and committed by observe. A second
         // native read here can turn a later WinEvent into unrelated input cleanup.
         window.previous = previous;

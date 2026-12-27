@@ -7,6 +7,7 @@ fn draft(path: &Path, address: &str) -> ProfileDraft {
         address: address.into(),
         identity_path: path.into(),
         auto_connect: true,
+        appearance: None,
     }
 }
 
@@ -263,4 +264,44 @@ fn mapped_tray_icons_persist_across_reloads_and_profile_edits() {
             .set_mapped_tray_icons("missing-profile", vec!["tray-a".into()])
             .unwrap()
     );
+}
+
+#[test]
+fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let id1 = temp.path().join("first.json");
+    let id2 = temp.path().join("second.json");
+    let custom_png = temp.path().join("badge.png");
+    fs::write(&id1, "{}").unwrap();
+    fs::write(&id2, "{}").unwrap();
+    fs::write(&custom_png, b"fake").unwrap();
+
+    let store = ProfileStore::new(temp.path().join("cfg"));
+    let first = store
+        .save(None, draft(&id1, "127.0.0.1:47990"), |_| Ok(()))
+        .unwrap();
+    let second = store
+        .save(None, draft(&id2, "127.0.0.1:47991"), |_| Ok(()))
+        .unwrap();
+    assert_eq!(first.appearance.color, "cobalt");
+    assert_eq!(second.appearance.color, "emerald");
+    assert_ne!(first.appearance.color, second.appearance.color);
+
+    let customized = store
+        .save(
+            Some(&second.id),
+            ProfileDraft {
+                appearance: Some(RemoteAppearance {
+                    color: "#22AA66".into(),
+                    icon: "terminal".into(),
+                    custom_icon_path: Some(custom_png.clone()),
+                }),
+                ..draft(&id2, "127.0.0.1:47991")
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(customized.appearance.color, "#22AA66");
+    assert_eq!(customized.appearance.icon, "terminal");
+    assert_eq!(customized.appearance.custom_icon_path, Some(custom_png));
 }

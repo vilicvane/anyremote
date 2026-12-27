@@ -34,6 +34,23 @@ pub(crate) async fn pick_identity_file(view: WebviewWindow) -> Result<Option<Pat
         .map_err(str::to_owned)
 }
 
+pub(crate) async fn pick_icon_file(view: WebviewWindow) -> Result<Option<PathBuf>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let owner = view.clone();
+    view.run_on_main_thread(move || {
+        let result = owner
+            .hwnd()
+            .map_err(|_| "连接窗口已关闭。")
+            .and_then(|hwnd| pick_icon(hwnd).map_err(|_| "无法打开图标选择窗口。"));
+        let _ = sender.send(result);
+    })
+    .map_err(|_| "无法打开图标选择窗口。")?;
+    receiver
+        .await
+        .map_err(|_| "图标选择窗口已关闭。")?
+        .map_err(str::to_owned)
+}
+
 pub(crate) async fn save_pairing_bundle_file(
     view: WebviewWindow,
     default_file_name: String,
@@ -73,6 +90,36 @@ fn pick(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("AnyRemote 配对包或身份文件 (*.json)"),
             pszSpec: w!("*.json"),
+        }])?;
+        if let Err(error) = dialog.Show(Some(owner)) {
+            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0.cast()));
+        Ok(Some(path))
+    }
+}
+
+fn pick_icon(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
+    // SAFETY: called on Tauri's COM STA with live WebviewWindow owner HWND.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("选择远端自定义图标"))?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("图片与图标 (*.png;*.ico;*.jpg;*.jpeg;*.webp)"),
+            pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp"),
         }])?;
         if let Err(error) = dialog.Show(Some(owner)) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {

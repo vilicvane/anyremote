@@ -523,6 +523,7 @@ impl WindowStream {
         let root_member = members.iter().find(|m| m.target.id() == self.root.id());
         let root_live_spec = SurfaceSpec::from_snapshot(&root);
         let root_ok = root_member.is_some()
+            && crate::media_stream::has_valid_surface_geometry(&root)
             && *window_id == root_id
             && wire_surfaces.iter().any(|w| w.window_id == root_id)
             && if allow_translation {
@@ -597,7 +598,9 @@ impl WindowStream {
                                 && wire.enabled == live.enabled
                                 && wire.foreground == live.foreground
                         };
-                        if exact_match {
+                        if exact_match
+                            && crate::media_stream::has_valid_surface_geometry(&live)
+                        {
                             live_snapshots.push(live);
                         } else if !member.no_activate {
                             // Activating owned dialogs/menus still require exact

@@ -2,7 +2,7 @@
 //! and the live host registry so a concurrent connect cannot use an old address.
 use crate::{
     host::{Host, authorize},
-    profiles::{Profile, ProfileDraft, ProfileStore},
+    profiles::{Profile, ProfileDraft, ProfileStore, RemoteAppearance},
     remote::RemoteConfig,
 };
 use anyremote_session::{ImportedCredential, pair_online, parse_pairing_uri};
@@ -26,6 +26,15 @@ pub(crate) struct PairProfileDraft {
     pub pairing_code: String,
     #[serde(default = "default_auto_connect")]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub appearance: Option<RemoteAppearance>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PickedRemoteIcon {
+    pub path: PathBuf,
+    pub preview_url: Option<String>,
 }
 
 fn default_auto_connect() -> bool {
@@ -48,6 +57,7 @@ fn config(profile: &Profile) -> RemoteConfig {
         profile.address,
         profile.identity_path.clone(),
     )
+    .with_appearance(profile.appearance.clone())
     .with_mapped_tray_icons(profile.mapped_tray_icons.clone())
 }
 
@@ -218,6 +228,7 @@ pub(crate) async fn pair_remote_profile(
             address: address.to_string(),
             identity_path,
             auto_connect: draft.auto_connect,
+            appearance: draft.appearance,
         },
         |profile| host.check_remote_update(&config(profile)),
     )?;
@@ -289,4 +300,28 @@ pub(crate) async fn disconnect_remote_profile(
 pub(crate) async fn pick_remote_identity(view: WebviewWindow) -> Result<Option<PathBuf>, String> {
     authorize(&view, None)?;
     crate::profiles::pick_identity_file(view).await
+}
+
+#[tauri::command]
+pub(crate) async fn pick_remote_icon(
+    view: WebviewWindow,
+) -> Result<Option<PickedRemoteIcon>, String> {
+    authorize(&view, None)?;
+    let Some(path) = crate::profiles::pick_icon_file(view).await? else {
+        return Ok(None);
+    };
+    let preview_url = crate::icons::custom_icon_data_url(&path);
+    if preview_url.is_none() {
+        return Err("无法解析该图片文件，请选择有效的 PNG、ICO、JPG 或 WebP 文件。".into());
+    }
+    Ok(Some(PickedRemoteIcon { path, preview_url }))
+}
+
+#[tauri::command]
+pub(crate) async fn preview_remote_icon(
+    view: WebviewWindow,
+    path: PathBuf,
+) -> Result<Option<String>, String> {
+    authorize(&view, None)?;
+    Ok(crate::icons::custom_icon_data_url(&path))
 }

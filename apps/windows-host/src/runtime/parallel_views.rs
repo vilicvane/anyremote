@@ -611,6 +611,7 @@ impl Runtime {
 
     pub(super) fn refresh_parallel_families(&mut self) -> Result<()> {
         let mut closed = Vec::new();
+        let mut failed = Vec::new();
         for (id, view) in &mut self.parallel.parked {
             let window_id = view.target.id().value();
             let Some(root) = self.catalog.members.get(&window_id).filter(|member| {
@@ -621,12 +622,22 @@ impl Runtime {
                 continue;
             };
             let members = self.catalog.family(window_id)?;
-            view.stream.observe(&members)?;
+            if let Err(error) = view.stream.observe(&members) {
+                failed.push((*id, error));
+                continue;
+            }
             view.previous = root.snapshot.clone();
             view.family_foreground = members.iter().any(|member| member.snapshot.foreground);
         }
         for attachment in closed {
             self.retire_view_unsolicited(attachment, RetirementReason::SourceClosed);
+        }
+        for (attachment, error) in failed {
+            crate::diagnostic!("parallel window stream observe failed: att={attachment} {error:#}");
+            self.retire_view_unsolicited(
+                attachment,
+                RetirementReason::Failure(Self::failure(ErrorCode::Codec, error)),
+            );
         }
         Ok(())
     }

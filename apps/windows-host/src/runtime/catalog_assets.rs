@@ -15,6 +15,8 @@ use windows::Win32::{
     System::Threading::{CreateEventW, SetEvent},
 };
 
+const CATALOG_ICON_EDGE: u32 = 128;
+
 struct Request {
     connection: u64,
     id: RequestId,
@@ -143,10 +145,10 @@ impl Assets {
             let _apartment = native::SingleThreadedApartment::new()?;
             let image = match &launcher.target {
                 crate::applications::LauncherTarget::Executable { executable, .. } => {
-                    window_icon::read_executable(executable, 48)?
+                    window_icon::read_executable(executable, CATALOG_ICON_EDGE)?
                 }
                 crate::applications::LauncherTarget::AppUserModelId(aumid) => {
-                    window_icon::read_apps_folder_icon(aumid, 48)?
+                    window_icon::read_apps_folder_icon(aumid, CATALOG_ICON_EDGE)?
                 }
             }
             .map(|image| WindowBitmap {
@@ -251,7 +253,7 @@ fn read(
     }
     target.validate()?;
     let asset = match kind {
-        WindowAssetKind::Icon => window_icon::read(target, 48)?.map(|image| {
+        WindowAssetKind::Icon => window_icon::read(target, CATALOG_ICON_EDGE)?.map(|image| {
             WindowAsset::Icon(WindowBitmap {
                 width: image.width,
                 height: image.height,

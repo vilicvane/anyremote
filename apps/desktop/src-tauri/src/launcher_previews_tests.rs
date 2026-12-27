@@ -270,6 +270,8 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
         unsafe {
             let _ = ShowWindow(window.handle(), SW_SHOWNOACTIVATE);
             let group = Group {
+                backend_id: "test-backend".into(),
+                aumid: remote_anchor_id("test-backend"),
                 entries: RefCell::new(Vec::new()),
                 parent: window.handle(),
                 proxies: RefCell::default(),
@@ -314,7 +316,8 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
 fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     let _apartment = Apartment::new();
     let mut parent = HiddenWindow::new();
-    super::super::windows::install(parent.handle(), super::super::LIBRARY_ID, false).unwrap();
+    let aumid = remote_anchor_id("studio");
+    super::super::windows::install(parent.handle(), &aumid, false).unwrap();
     let activated = Rc::new(RefCell::new(Vec::new()));
     let captured = activated.clone();
     let callback: Activate = Rc::new(move |window_id, alive| {
@@ -322,6 +325,8 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     });
     install_group(
         parent.handle(),
+        "studio",
+        &aumid,
         vec![
             Entry {
                 window_id: "editor-window".into(),
@@ -381,7 +386,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
             let store: IPropertyStore = SHGetPropertyStoreForWindow(*hwnd).unwrap();
             assert_eq!(
                 store.GetValue(&PKEY_AppUserModel_ID).unwrap().to_string(),
-                super::super::LIBRARY_ID
+                aumid
             );
             let yes = BOOL(1);
             DwmSetWindowAttribute(
@@ -436,6 +441,8 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     let entries = group.entries.borrow().clone();
     install_group(
         parent.handle(),
+        "studio",
+        &aumid,
         entries.clone(),
         Rc::new(|_, _| {}),
         false,
@@ -447,6 +454,8 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     updated[0].title = "Renamed editor".into();
     install_group(
         parent.handle(),
+        "studio",
+        &aumid,
         updated.clone(),
         Rc::new(|_, _| {}),
         false,
@@ -463,7 +472,16 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         "Renamed editor"
     );
     updated.pop();
-    install_group(parent.handle(), updated, Rc::new(|_, _| {}), false, None).unwrap();
+    install_group(
+        parent.handle(),
+        "studio",
+        &aumid,
+        updated,
+        Rc::new(|_, _| {}),
+        false,
+        None,
+    )
+    .unwrap();
     assert!(!group.alive.load(Ordering::Acquire));
 
     parent.destroy();
@@ -550,8 +568,11 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
     let clicked = Rc::new(RefCell::new(Vec::new()));
     let observed = clicked.clone();
     let activate: Activate = Rc::new(move |id, live| observed.borrow_mut().push((id, live)));
+    let aumid = remote_anchor_id("studio");
     install_group(
         parent.handle(),
+        "studio",
+        &aumid,
         entries.clone(),
         activate.clone(),
         false,
@@ -600,7 +621,16 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
     assert!(clicked.borrow()[0].1.load(Ordering::Acquire));
     let mut replacement = entries.clone();
     replacement.remove(26);
-    install_group(parent.handle(), replacement, activate, false, None).unwrap();
+    install_group(
+        parent.handle(),
+        "studio",
+        &aumid,
+        replacement,
+        activate,
+        false,
+        None,
+    )
+    .unwrap();
     assert!(tabs.registered.borrow().is_empty());
     assert!(!clicked.borrow()[0].1.load(Ordering::Acquire));
     assert!(exposed.iter().all(|h| {
@@ -746,13 +776,29 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
         })
     );
 
-    // Pruning drops mapped/closed windows from both attention and progress maps.
-    clear_anchor_status_state();
-    ATTENTION_WINDOWS.with_borrow_mut(|set| {
-        set.insert("keep-me".into());
-        set.insert("mapped-now".into());
+    // Pruning drops mapped/closed windows from both attention and progress maps
+    // independently per Remote anchor.
+    let anchor = Rc::new(RemoteAnchor {
+        backend_id: "remote-a".into(),
+        aumid: remote_anchor_id("remote-a"),
+        hwnd: HWND::default(),
+        name: RefCell::new("Remote A".into()),
+        appearance: RefCell::new(RemoteAppearance::default()),
+        taskbar: RefCell::new(None),
+        flashing: Cell::new(false),
+        attention_windows: RefCell::new(HashSet::new()),
+        unmapped_progress: RefCell::new(HashMap::new()),
     });
+    ANCHORS.with_borrow_mut(|map| {
+        map.insert("remote-a".into(), anchor.clone());
+    });
+    anchor.attention_windows.borrow_mut().insert("keep-me".into());
+    anchor
+        .attention_windows
+        .borrow_mut()
+        .insert("mapped-now".into());
     set_window_progress(
+        "remote-a",
         "keep-me",
         Some(TaskbarProgress {
             state: TaskbarState::Paused,
@@ -763,22 +809,26 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
         }),
     );
     set_window_progress(
+        "remote-a",
         "mapped-now",
         Some(TaskbarProgress {
             state: TaskbarState::Error,
             value: None,
         }),
     );
-    prune_window_statuses(&[Entry {
+    anchor.prune_window_statuses(&[Entry {
         window_id: "keep-me".into(),
         title: "Keep".into(),
         application_id: "app".into(),
     }]);
-    assert!(is_window_attention("keep-me"));
-    assert!(!is_window_attention("mapped-now"));
-    assert!(window_progress("keep-me").is_some());
-    assert!(window_progress("mapped-now").is_none());
-    prune_window_statuses(&[]);
-    assert!(!is_window_attention("keep-me"));
-    assert!(window_progress("keep-me").is_none());
+    assert!(is_window_attention("remote-a", "keep-me"));
+    assert!(!is_window_attention("remote-a", "mapped-now"));
+    assert!(window_progress("remote-a", "keep-me").is_some());
+    assert!(window_progress("remote-a", "mapped-now").is_none());
+    anchor.prune_window_statuses(&[]);
+    assert!(!is_window_attention("remote-a", "keep-me"));
+    assert!(window_progress("remote-a", "keep-me").is_none());
+    ANCHORS.with_borrow_mut(|map| {
+        map.remove("remote-a");
+    });
 }

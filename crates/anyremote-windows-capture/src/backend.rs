@@ -26,7 +26,7 @@ use windows::{
         D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERTYPE,
     },
     Win32::{
-        Foundation::{E_INVALIDARG, ERROR_INVALID_WINDOW_HANDLE},
+        Foundation::{E_INVALIDARG, ERROR_INVALID_STATE, ERROR_INVALID_WINDOW_HANDLE},
         Graphics::{
             Direct3D11::{
                 D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -147,15 +147,38 @@ pub(crate) fn classify_create_target_error(
     target: crate::Target,
     error: windows::core::Error,
 ) -> crate::Error {
+    classify_target_error(target, error, "create capture target")
+}
+
+pub(crate) fn classify_session_start_error(
+    target: crate::Target,
+    error: windows::core::Error,
+    context: &'static str,
+) -> crate::Error {
+    classify_target_error(target, error, context)
+}
+
+fn classify_target_error(
+    target: crate::Target,
+    error: windows::core::Error,
+    context: &'static str,
+) -> crate::Error {
     let code = error.code();
+    let invalid_state = code == HRESULT::from_win32(ERROR_INVALID_STATE.0);
     let invalid_target =
         code == E_INVALIDARG || code == HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0);
-    let source = anyhow::Error::from(error).context("create capture target");
-    if !invalid_target {
+    let source = anyhow::Error::from(error).context(context);
+    if !invalid_target && !invalid_state {
         return crate::Error::platform(source);
     }
     match target {
         crate::Target::Window(hwnd) => {
+            // Transient popups/tooltips can close or become uncapturable in DWM
+            // right between CreateForWindow and StartCapture, yielding
+            // ERROR_INVALID_STATE (0x8007139F) even before IsWindowVisible clears.
+            if invalid_state {
+                return crate::Error::source_closed(source);
+            }
             // SAFETY: read-only HWND validity and visibility probes on the target handle.
             let live_visible =
                 unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() };
@@ -206,6 +229,7 @@ impl WindowCapture {
     ) -> std::result::Result<Self, crate::Error> {
         Self::new_item_configured(
             device,
+            Some(target),
             |interop| {
                 // SAFETY: handles are passed opaquely to WGC, which validates the target; interop remains live.
                 unsafe {
@@ -225,6 +249,7 @@ impl WindowCapture {
 
     fn new_item_configured(
         gpu_device: Arc<Device>,
+        target: Option<crate::Target>,
         create_item: impl FnOnce(
             &IGraphicsCaptureItemInterop,
         ) -> std::result::Result<GraphicsCaptureItem, crate::Error>,
@@ -286,9 +311,12 @@ impl WindowCapture {
             Ok(session) => session,
             Err(error) => {
                 let _ = pool.Close();
-                return Err(crate::Error::platform(
-                    anyhow::Error::from(error).context("create WGC session"),
-                ));
+                return Err(match target {
+                    Some(target) => classify_session_start_error(target, error, "create WGC session"),
+                    None => crate::Error::platform(
+                        anyhow::Error::from(error).context("create WGC session"),
+                    ),
+                });
             }
         };
         // Construct the owner before further fallible calls so partial startup
@@ -347,11 +375,19 @@ impl WindowCapture {
             .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
             .context("set native capture interval")
             .map_err(crate::Error::platform)?;
-        capture
-            .session
-            .StartCapture()
-            .context("start WGC session")
-            .map_err(crate::Error::platform)?;
+        if let Err(error) = capture.session.StartCapture() {
+            if capture.is_closed() {
+                return Err(crate::Error::source_closed(
+                    anyhow::Error::from(error).context("start WGC session"),
+                ));
+            }
+            return Err(match target {
+                Some(target) => classify_session_start_error(target, error, "start WGC session"),
+                None => {
+                    crate::Error::platform(anyhow::Error::from(error).context("start WGC session"))
+                }
+            });
+        }
         Ok(capture)
     }
 

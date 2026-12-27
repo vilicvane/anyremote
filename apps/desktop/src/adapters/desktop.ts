@@ -14,6 +14,7 @@ import {
   artworkSchema,
   inspectedCredentialSchema,
   localServerSnapshotSchema,
+  pickedRemoteIconSchema,
   remoteProfileSchema,
   remoteSearchResultsSchema,
   verifiedCredentialSchema,
@@ -42,6 +43,11 @@ export class DesktopGateway implements ClientGateway {
     connect: (id) => invoke('connect_remote_profile', { id }),
     disconnect: (id) => invoke('disconnect_remote_profile', { id }),
     pickIdentity: () => invoke('pick_remote_identity'),
+    pickIcon: async () => {
+      const picked = await invoke<unknown>('pick_remote_icon');
+      return picked ? pickedRemoteIconSchema.parse(picked) : null;
+    },
+    previewIcon: (path) => invoke<string | null>('preview_remote_icon', { path }),
   };
   readonly localServer: LocalServerGateway = {
     snapshot: async () =>
@@ -160,6 +166,14 @@ export class DesktopGateway implements ClientGateway {
 
   async subscribeLauncherActivation(listener: () => void) {
     return listen('launcher-activated', listener);
+  }
+
+  async subscribeFocusRemote(listener: (backendId: string) => void) {
+    return listen<unknown>('focus-remote', (event) => {
+      if (typeof event.payload === 'string' && event.payload) {
+        listener(event.payload);
+      }
+    });
   }
 
   async subscribe(listener: (snapshot: DirectorySnapshot) => void) {

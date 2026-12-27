@@ -6,6 +6,7 @@ import type {
   LocalServerSnapshot,
   MediaAction,
   PairRemoteDraft,
+  PickedRemoteIcon,
   Progress,
   RemoteProfile,
   RemoteProfileDraft,
@@ -26,6 +27,8 @@ export interface RemoteProfiles {
   connect(id: string): Promise<void>;
   disconnect(id: string): Promise<void>;
   pickIdentity(): Promise<string | null>;
+  pickIcon?(): Promise<PickedRemoteIcon | null>;
+  previewIcon?(path: string): Promise<string | null>;
 }
 
 export type LocalServerSessionAction =
@@ -113,4 +116,6 @@ export interface ClientGateway {
   dismissLauncher(): Promise<void>;
   /** A native shortcut or entry point requested a fresh launcher interaction. */
   subscribeLauncherActivation(listener: () => void): Promise<() => void>;
+  /** Clicking a Remote's taskbar icon requested focusing that Remote's group. */
+  subscribeFocusRemote?(listener: (backendId: string) => void): Promise<() => void>;
 }

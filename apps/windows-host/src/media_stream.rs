@@ -476,10 +476,16 @@ impl MediaStream {
             m.target.id().value() == self.root.id().value()
                 && m.snapshot.visible
                 && !m.snapshot.minimized
+                && has_valid_surface_geometry(&m.snapshot)
         });
         let members: Vec<_> = members
             .iter()
-            .filter(|m| root_visible && m.snapshot.visible && !m.snapshot.minimized)
+            .filter(|m| {
+                root_visible
+                    && m.snapshot.visible
+                    && !m.snapshot.minimized
+                    && has_valid_surface_geometry(&m.snapshot)
+            })
             .collect();
         let order: Vec<_> = members.iter().map(|m| m.target.id().value()).collect();
         if order != self.order {
@@ -770,11 +776,36 @@ impl MediaStream {
                 bound.origin = origin;
             }
         }
+        let keep = composable_surface_indices(
+            root_id,
+            &surfaces
+                .iter()
+                .map(|bound| SurfaceBoundsItem {
+                    id: bound.snapshot.id.value(),
+                    visible: bound.snapshot.visible,
+                    minimized: bound.snapshot.minimized,
+                    valid_geometry: has_valid_surface_geometry(&bound.snapshot),
+                    size: bound.image.size(),
+                    origin: bound.origin,
+                })
+                .collect::<Vec<_>>(),
+            self.video_codec,
+        );
+        if keep.is_empty() {
+            return Ok(());
+        }
+        let surfaces: Vec<BoundSurface> = keep
+            .into_iter()
+            .map(|index| surfaces[index].clone())
+            .collect();
         let root = self
             .surfaces
             .get(&self.root.id().value())
             .map(|surface| surface.last_observed.clone())
             .context("missing root capture surface")?;
+        if !root.visible || root.minimized || !has_valid_surface_geometry(&root) {
+            return Ok(());
+        }
         let mut scene = Scene {
             revision: self.revision,
             surfaces,
@@ -982,6 +1013,115 @@ fn same_visual_state(a: &WindowSnapshot, b: &WindowSnapshot) -> bool {
         && a.minimized == b.minimized
         && a.foreground == b.foreground
 }
+pub(crate) fn has_valid_surface_geometry(snapshot: &WindowSnapshot) -> bool {
+    snapshot.window.width() > 0
+        && snapshot.window.height() > 0
+        && snapshot.client.width() > 0
+        && snapshot.client.height() > 0
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceBoundsItem {
+    id: u64,
+    visible: bool,
+    minimized: bool,
+    valid_geometry: bool,
+    size: [u32; 2],
+    origin: [i32; 2],
+}
+
+/// Select the root and every non-root owned surface that can be validly
+/// validated and composed without crashing the media worker. Excludes:
+/// - surfaces with empty/inverted window or client geometry (e.g. collapsed
+///   border-only or mid-hide popups that fail `validate_surfaces`), and
+/// - off-screen parked non-root popups (e.g. `TXGuiFoundation` windows parked
+///   at `(-32000, -32000)`) that would expand the family canvas beyond
+///   compositor or codec bounds.
+fn composable_surface_indices(
+    root_id: u64,
+    items: &[SurfaceBoundsItem],
+    video_codec: anyremote_session::media::VideoCodec,
+) -> Vec<usize> {
+    let Some(root_index) = items.iter().position(|item| item.id == root_id) else {
+        return Vec::new();
+    };
+    let root = items[root_index];
+    if !root.visible
+        || root.minimized
+        || !root.valid_geometry
+        || root.size[0] == 0
+        || root.size[1] == 0
+    {
+        return Vec::new();
+    }
+    let mut min = [i64::from(root.origin[0]), i64::from(root.origin[1])];
+    let mut max = [
+        min[0] + i64::from(root.size[0]),
+        min[1] + i64::from(root.size[1]),
+    ];
+    if max[0] > i64::from(i32::MAX)
+        || max[1] > i64::from(i32::MAX)
+        || root.size[0] > crate::compositor::MAX_DIMENSION
+        || root.size[1] > crate::compositor::MAX_DIMENSION
+        || u64::from(root.size[0]) * u64::from(root.size[1]) * 4 > crate::compositor::MAX_BYTES
+    {
+        return Vec::new();
+    }
+    let codec_cap = match video_codec {
+        anyremote_session::media::VideoCodec::H264 => 4_096,
+        anyremote_session::media::VideoCodec::Hevc => 8_192,
+    };
+    let max_dim = [
+        root.size[0]
+            .max(codec_cap)
+            .min(crate::compositor::MAX_DIMENSION),
+        root.size[1]
+            .max(codec_cap)
+            .min(crate::compositor::MAX_DIMENSION),
+    ];
+    let mut kept = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if index == root_index {
+            kept.push(index);
+            continue;
+        }
+        if !item.visible
+            || item.minimized
+            || !item.valid_geometry
+            || item.size[0] == 0
+            || item.size[1] == 0
+        {
+            continue;
+        }
+        let item_min = [i64::from(item.origin[0]), i64::from(item.origin[1])];
+        let item_max = [
+            item_min[0] + i64::from(item.size[0]),
+            item_min[1] + i64::from(item.size[1]),
+        ];
+        let next_min = [min[0].min(item_min[0]), min[1].min(item_min[1])];
+        let next_max = [max[0].max(item_max[0]), max[1].max(item_max[1])];
+        if next_max[0] > i64::from(i32::MAX) || next_max[1] > i64::from(i32::MAX) {
+            continue;
+        }
+        let width = next_max[0] - next_min[0];
+        let height = next_max[1] - next_min[1];
+        if !(1..=i64::from(max_dim[0])).contains(&width)
+            || !(1..=i64::from(max_dim[1])).contains(&height)
+        {
+            continue;
+        }
+        if (width as u64).saturating_mul(height as u64).saturating_mul(4)
+            > crate::compositor::MAX_BYTES
+        {
+            continue;
+        }
+        min = next_min;
+        max = next_max;
+        kept.push(index);
+    }
+    kept
+}
+
 pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
     Geometry {
         position_revision: snapshot.position_revision,
@@ -1041,5 +1181,75 @@ mod tests {
         assert_eq!(binding.bound, Some(1));
         assert!(binding.resolve(|v| Ok(Bind::Ready(*v))).unwrap());
         assert_eq!(binding.bound, Some(2));
+    }
+
+    #[test]
+    fn composable_surfaces_drop_offscreen_and_empty_popups_without_dropping_root() {
+        use anyremote_session::media::VideoCodec;
+
+        let root = SurfaceBoundsItem {
+            id: 1,
+            visible: true,
+            minimized: false,
+            valid_geometry: true,
+            size: [2906, 1850],
+            origin: [0, 0],
+        };
+        let nearby_popup = SurfaceBoundsItem {
+            id: 2,
+            visible: true,
+            minimized: false,
+            valid_geometry: true,
+            size: [448, 804],
+            origin: [1956, 26],
+        };
+        let parked_offscreen = SurfaceBoundsItem {
+            id: 3,
+            visible: true,
+            minimized: false,
+            valid_geometry: true,
+            size: [374, 108],
+            origin: [-32_000, -32_000],
+        };
+        let empty_client = SurfaceBoundsItem {
+            id: 4,
+            visible: true,
+            minimized: false,
+            valid_geometry: false,
+            size: [12, 12],
+            origin: [100, 100],
+        };
+        let far_h264_popup = SurfaceBoundsItem {
+            id: 5,
+            visible: true,
+            minimized: false,
+            valid_geometry: true,
+            size: [200, 200],
+            origin: [4_500, 100],
+        };
+        let items = [
+            nearby_popup,
+            parked_offscreen,
+            empty_client,
+            far_h264_popup,
+            root,
+        ];
+        assert_eq!(
+            composable_surface_indices(1, &items, VideoCodec::H264),
+            vec![0, 4],
+            "H264 keeps nearby popup and root, drops -32000 parked, empty client, and >4096 popup"
+        );
+        assert_eq!(
+            composable_surface_indices(1, &items, VideoCodec::Hevc),
+            vec![0, 3, 4],
+            "HEVC allows 4700px span within 8192 ceiling while still dropping -32000 and empty popups"
+        );
+
+        let mut empty_root = root;
+        empty_root.valid_geometry = false;
+        assert!(
+            composable_surface_indices(1, &[nearby_popup, empty_root], VideoCodec::H264).is_empty(),
+            "root with transiently empty client/window geometry defers frame instead of failing validation"
+        );
     }
 }

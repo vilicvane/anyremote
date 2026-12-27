@@ -118,6 +118,8 @@ impl Host {
         start: bool,
     ) -> Result<(), String> {
         let id = config.backend_id.clone();
+        let appearance = config.appearance.clone();
+        crate::icons::set_remote_appearance(&id, appearance);
         let mut remotes = self.remotes.lock().unwrap();
         if !remotes.install(config)? {
             return Ok(());
@@ -133,6 +135,7 @@ impl Host {
             entry.directory = entry.config.directory("offline", reason);
         }
         self.publish_remote(app, remotes)?;
+        crate::shell::refresh_remote_badges(&id);
         result
     }
 
@@ -204,6 +207,7 @@ impl Host {
     pub(crate) fn remove_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let mut remotes = self.remotes.lock().unwrap();
         remotes.disconnect(id, true)?;
+        crate::icons::remove_remote_appearance(id);
         self.publish_remote(app, remotes)
     }
 
@@ -842,14 +846,70 @@ async fn open_window(
 }
 
 #[cfg(windows)]
-pub(crate) fn unmap_from_shell(app: &AppHandle, action: crate::shell::jumplist::ShellAction) {
+pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplist::ShellAction) {
     use crate::shell::jumplist::{ShellAction, UnmapTarget};
     let handle = app.clone();
+    match action {
+        ShellAction::OpenLauncher(backend_id) => {
+            crate::launcher::show_for_remote_or_report(app, &backend_id);
+            return;
+        }
+        ShellAction::DisconnectRemote(backend_id) => {
+            if let Err(error) = app.state::<Host>().disconnect_remote(app, &backend_id) {
+                diagnostic!("Cannot disconnect remote {backend_id} from taskbar menu: {error}");
+            }
+            return;
+        }
+        ShellAction::OpenRemoteDesktop(backend_id) => {
+            tauri::async_runtime::spawn(async move {
+                let host = handle.state::<Host>();
+                let Ok(snapshot) = host.snapshot() else {
+                    return;
+                };
+                let display = snapshot
+                    .displays
+                    .iter()
+                    .find(|d| d.backend_id == backend_id && d.primary)
+                    .or_else(|| snapshot.displays.iter().find(|d| d.backend_id == backend_id));
+                let Some(display) = display else {
+                    crate::launcher::show_for_remote_or_report(&handle, &backend_id);
+                    return;
+                };
+                let Ok((remote, local)) = host.route(&display.id) else {
+                    return;
+                };
+                let local = local.to_owned();
+                let activation = crate::launcher::activation();
+                match remote.select_display(&local, true).await {
+                    Ok(Some(presented)) => {
+                        let task_view = handle
+                            .state::<std::sync::Arc<crate::task_view::TaskView>>()
+                            .inner()
+                            .clone();
+                        let _ = remote
+                            .focus_presented(&presented, task_view, 0, move || {
+                                crate::launcher::activation() == activation
+                            })
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        diagnostic!("Cannot open remote desktop from taskbar menu: {error}");
+                    }
+                }
+            });
+            return;
+        }
+        _ => {}
+    }
     tauri::async_runtime::spawn(async move {
         let targets = match action {
             ShellAction::UnmapWindow(id) => vec![UnmapTarget::Window(id)],
             ShellAction::UnmapDisplay(id) => vec![UnmapTarget::Display(id)],
             ShellAction::UnmapGroup(aumid) => crate::shell::jumplist::group_targets(&aumid),
+            ShellAction::OpenLauncher(_)
+            | ShellAction::OpenRemoteDesktop(_)
+            | ShellAction::DisconnectRemote(_) => Vec::new(),
         };
         let host = handle.state::<Host>();
         for target in targets {

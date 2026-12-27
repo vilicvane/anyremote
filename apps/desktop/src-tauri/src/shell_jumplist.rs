@@ -40,12 +40,24 @@ const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
 pub(crate) const UNMAP_WINDOW_ARG: &str = "--unmap-window";
 pub(crate) const UNMAP_DISPLAY_ARG: &str = "--unmap-display";
 pub(crate) const UNMAP_GROUP_ARG: &str = "--unmap-group";
+pub(crate) const OPEN_LAUNCHER_ARG: &str = "--open-launcher";
+pub(crate) const OPEN_REMOTE_DESKTOP_ARG: &str = "--open-remote-desktop";
+pub(crate) const DISCONNECT_REMOTE_ARG: &str = "--disconnect-remote";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ShellAction {
     UnmapWindow(String),
     UnmapDisplay(String),
     UnmapGroup(String),
+    OpenLauncher(String),
+    OpenRemoteDesktop(String),
+    DisconnectRemote(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteAnchorEntry {
+    backend_id: String,
+    has_display: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +94,7 @@ enum WorkerCommand {
 #[derive(Default)]
 struct State {
     windows: BTreeMap<isize, MappedEntry>,
+    remote_anchors: BTreeMap<String, RemoteAnchorEntry>,
     published: HashMap<String, Vec<JumpTask>>,
 }
 
@@ -162,6 +175,30 @@ where
                 }
                 return None;
             }
+            OPEN_LAUNCHER_ARG => {
+                let value = iter.next()?;
+                let value = value.as_ref().trim();
+                if !value.is_empty() {
+                    return Some(ShellAction::OpenLauncher(value.to_owned()));
+                }
+                return None;
+            }
+            OPEN_REMOTE_DESKTOP_ARG => {
+                let value = iter.next()?;
+                let value = value.as_ref().trim();
+                if !value.is_empty() {
+                    return Some(ShellAction::OpenRemoteDesktop(value.to_owned()));
+                }
+                return None;
+            }
+            DISCONNECT_REMOTE_ARG => {
+                let value = iter.next()?;
+                let value = value.as_ref().trim();
+                if !value.is_empty() {
+                    return Some(ShellAction::DisconnectRemote(value.to_owned()));
+                }
+                return None;
+            }
             _ => {}
         }
     }
@@ -200,10 +237,36 @@ pub(crate) fn unregister_hwnd(hwnd: isize) {
     dispatch_updates(updates);
 }
 
+pub(crate) fn register_remote_anchor(aumid: String, backend_id: String, has_display: bool) {
+    let updates = {
+        let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+        guard.remote_anchors.insert(
+            aumid.clone(),
+            RemoteAnchorEntry {
+                backend_id,
+                has_display,
+            },
+        );
+        collect_dirty_updates(&mut guard, vec![aumid])
+    };
+    dispatch_updates(updates);
+}
+
+pub(crate) fn unregister_remote_anchor(aumid: &str) {
+    let updates = {
+        let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+        if guard.remote_anchors.remove(aumid).is_none() {
+            return;
+        }
+        collect_dirty_updates(&mut guard, vec![aumid.to_owned()])
+    };
+    dispatch_updates(updates);
+}
+
 pub(crate) fn sync_directory(directory: &Directory) {
     let updates = {
         let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
-        if guard.windows.is_empty() {
+        if guard.windows.is_empty() && guard.remote_anchors.is_empty() {
             return;
         }
         let mut dirty = Vec::new();
@@ -227,6 +290,18 @@ pub(crate) fn sync_directory(directory: &Directory) {
                 }
             }
         }
+        for (aumid, anchor) in &mut guard.remote_anchors {
+            let has_display = directory
+                .displays
+                .iter()
+                .any(|d| d.backend_id == anchor.backend_id);
+            if anchor.has_display != has_display {
+                anchor.has_display = has_display;
+                if !dirty.contains(aumid) {
+                    dirty.push(aumid.clone());
+                }
+            }
+        }
         collect_dirty_updates(&mut guard, dirty)
     };
     dispatch_updates(updates);
@@ -246,6 +321,7 @@ pub(crate) fn clear_all() {
     let aumids = {
         let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
         guard.windows.clear();
+        guard.remote_anchors.clear();
         guard
             .published
             .drain()
@@ -273,12 +349,16 @@ pub(crate) fn clear_all() {
 fn collect_dirty_updates(state: &mut State, dirty: Vec<String>) -> Vec<(String, Vec<JumpTask>)> {
     let mut updates = Vec::new();
     for aumid in dirty {
-        let group: Vec<&MappedEntry> = state
-            .windows
-            .values()
-            .filter(|entry| entry.aumid == aumid)
-            .collect();
-        let tasks = build_tasks(&aumid, &group);
+        let tasks = if let Some(anchor) = state.remote_anchors.get(&aumid) {
+            build_remote_anchor_tasks(anchor)
+        } else {
+            let group: Vec<&MappedEntry> = state
+                .windows
+                .values()
+                .filter(|entry| entry.aumid == aumid)
+                .collect();
+            build_tasks(&aumid, &group)
+        };
         let unchanged = if tasks.is_empty() {
             !state.published.contains_key(&aumid)
         } else {
@@ -295,6 +375,28 @@ fn collect_dirty_updates(state: &mut State, dirty: Vec<String>) -> Vec<(String, 
         updates.push((aumid, tasks));
     }
     updates
+}
+
+fn build_remote_anchor_tasks(anchor: &RemoteAnchorEntry) -> Vec<JumpTask> {
+    let mut tasks = Vec::with_capacity(3);
+    if anchor.has_display {
+        tasks.push(JumpTask {
+            title: "打开远端桌面".into(),
+            args: format!("{OPEN_REMOTE_DESKTOP_ARG} {}", anchor.backend_id),
+            description: "在专属虚拟桌面中打开此远端的完整桌面",
+        });
+    }
+    tasks.push(JumpTask {
+        title: "打开应用启动器".into(),
+        args: format!("{OPEN_LAUNCHER_ARG} {}", anchor.backend_id),
+        description: "唤起启动器并定位到此远端的窗口与应用列表",
+    });
+    tasks.push(JumpTask {
+        title: "断开连接".into(),
+        args: format!("{DISCONNECT_REMOTE_ARG} {}", anchor.backend_id),
+        description: "断开与此远端的连接并关闭本机映射",
+    });
+    tasks
 }
 
 fn dispatch_updates(updates: Vec<(String, Vec<JumpTask>)>) {
@@ -443,6 +545,26 @@ mod tests {
                 "AnyRemote.App.abc"
             ]),
             Some(ShellAction::UnmapGroup("AnyRemote.App.abc".into()))
+        );
+        assert_eq!(
+            parse_cli_action(["anyremote-desktop.exe", "--open-launcher", "backend-1"]),
+            Some(ShellAction::OpenLauncher("backend-1".into()))
+        );
+        assert_eq!(
+            parse_cli_action([
+                "anyremote-desktop.exe",
+                "--open-remote-desktop",
+                "backend-1"
+            ]),
+            Some(ShellAction::OpenRemoteDesktop("backend-1".into()))
+        );
+        assert_eq!(
+            parse_cli_action([
+                "anyremote-desktop.exe",
+                "--disconnect-remote",
+                "backend-1"
+            ]),
+            Some(ShellAction::DisconnectRemote("backend-1".into()))
         );
         assert_eq!(
             parse_cli_action(["anyremote-desktop.exe", "--background"]),

@@ -232,6 +232,7 @@ impl Remotes {
                 self.schedule(address, previous, None);
             } else {
                 entry.directory.backends[0].name.clone_from(&config.name);
+                entry.directory.backends[0].appearance = config.appearance.to_view();
                 entry.config = config;
             }
         } else {
@@ -420,8 +421,9 @@ impl Remotes {
                 reconnect: None,
             };
         }
-        // A name change does not require reconnecting an authenticated session.
+        // Name and appearance changes do not require reconnecting an authenticated session.
         directory.backends[0].name.clone_from(&entry.config.name);
+        directory.backends[0].appearance = entry.config.appearance.to_view();
         if entry.directory == directory {
             return ObserveOutcome {
                 changed: false,

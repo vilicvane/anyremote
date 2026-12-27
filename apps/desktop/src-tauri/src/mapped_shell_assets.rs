@@ -1,18 +1,21 @@
 //! Each native HWND owns its HICON, Explorer progress, lazy SMTC
 //! thumbnail toolbar, and client-side Windows SMTC session on the viewer STA.
 //! Remote updates carry a connection-qualified window identity.
-use super::{taskbar, windows::Icon};
+use super::{
+    taskbar,
+    windows::{Icon, window_icon_edges},
+};
 #[path = "mapped_smtc.rs"]
 mod smtc;
 use anyremote_session::{
-    MediaControlAction, TaskbarProgress, TaskbarState, WindowAsset, WindowAssetKind,
+    MediaControlAction, TaskbarProgress, TaskbarState, WindowAsset, WindowAssetKind, WindowBitmap,
     WindowMediaControls,
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 use windows::{
     Win32::{
@@ -27,8 +30,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GA_ROOTOWNER, GetAncestor,
-                GetForegroundWindow, IsWindowVisible, RegisterWindowMessageW, WM_COMMAND,
-                WM_NCDESTROY,
+                GetForegroundWindow, IsWindowVisible, PostMessageW, RegisterWindowMessageW, WM_APP,
+                WM_COMMAND, WM_DPICHANGED, WM_NCDESTROY,
             },
         },
     },
@@ -36,9 +39,37 @@ use windows::{
 };
 
 const SUBCLASS: usize = 0x4156;
+const WM_REFRESH_REMOTE_ICON: u32 = WM_APP + 0x55;
 const BTN_PREVIOUS: u32 = 0xa201;
 const BTN_PLAY_PAUSE: u32 = 0xa202;
 const BTN_NEXT: u32 = 0xa203;
+
+static VIEWER_BACKENDS: OnceLock<Mutex<HashMap<isize, String>>> = OnceLock::new();
+
+fn viewer_backends() -> &'static Mutex<HashMap<isize, String>> {
+    VIEWER_BACKENDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn refresh_backend_icons(backend_id: &str) {
+    let targets: Vec<isize> = viewer_backends()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(&hwnd, id)| (id == backend_id).then_some(hwnd))
+        .collect();
+    for raw in targets {
+        // SAFETY: PostMessageW safely delivers our private icon-refresh notice
+        // to each registered viewer HWND on its owning STA thread.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_REFRESH_REMOTE_ICON,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 
 pub(super) type MediaInvoker = Arc<dyn Fn(MediaControlAction) + Send + Sync>;
 
@@ -52,8 +83,10 @@ thread_local! {
 struct Mapped {
     hwnd: HWND,
     created_message: u32,
+    backend_id: RefCell<String>,
     key: RefCell<Option<String>>,
-    fallback: Rc<Icon>,
+    source_icon: RefCell<Option<WindowBitmap>>,
+    fallback: RefCell<Rc<Icon>>,
     icon: RefCell<Option<Rc<Icon>>>,
     taskbar: RefCell<Option<ITaskbarList3>>,
     progress: Cell<Option<TaskbarProgress>>,
@@ -110,11 +143,72 @@ fn button_flags(
 }
 
 impl Mapped {
+    fn build_fallback_icon(hwnd: HWND, backend_id: &str, is_desktop: bool) -> Result<Icon> {
+        let appearance = crate::icons::remote_appearance(backend_id);
+        let (big_edge, small_edge) = window_icon_edges(hwnd);
+        if is_desktop {
+            let big = crate::icons::render_remote_mark(&appearance, big_edge);
+            let small = crate::icons::render_remote_mark(&appearance, small_edge);
+            return Icon::from_pair(&big, &small);
+        }
+        let fallback = crate::icons::fallback();
+        let big = crate::icons::mapped_for_remote(&fallback, &appearance, big_edge)
+            .expect("embedded fallback icon");
+        let small = crate::icons::mapped_for_remote(&fallback, &appearance, small_edge)
+            .expect("embedded fallback icon");
+        Icon::from_pair(&big, &small)
+    }
+
+    fn build_source_icon(
+        hwnd: HWND,
+        backend_id: &str,
+        bitmap: &WindowBitmap,
+    ) -> Result<Icon> {
+        let appearance = crate::icons::remote_appearance(backend_id);
+        let (big_edge, small_edge) = window_icon_edges(hwnd);
+        let source = tauri::image::Image::new(&bitmap.rgba, bitmap.width, bitmap.height);
+        let big = crate::icons::mapped_for_remote(&source, &appearance, big_edge).ok_or_else(
+            || {
+                Error::new(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                    "Invalid remote icon",
+                )
+            },
+        )?;
+        let small = crate::icons::mapped_for_remote(&source, &appearance, small_edge).ok_or_else(
+            || {
+                Error::new(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                    "Invalid remote icon",
+                )
+            },
+        )?;
+        Icon::from_pair(&big, &small)
+    }
+
     fn set_icon(&self, icon: Option<Rc<Icon>>) {
-        let new_icon = icon.as_ref().unwrap_or(&self.fallback).clone();
+        let fallback = self.fallback.borrow().clone();
+        let new_icon = icon.as_ref().unwrap_or(&fallback).clone();
         // Both prior handles stay owned until both WM_SETICON calls return.
         new_icon.set_on(self.hwnd);
         self.icon.replace(icon);
+    }
+
+    fn refresh_icon(&self) -> Result<()> {
+        let backend_id = self.backend_id.borrow().clone();
+        let is_desktop = self.key.borrow().is_none();
+        let new_fallback = Rc::new(Self::build_fallback_icon(self.hwnd, &backend_id, is_desktop)?);
+        let source = self.source_icon.borrow().clone();
+        let new_icon = source
+            .as_ref()
+            .filter(|_| !is_desktop)
+            .map(|bitmap| Self::build_source_icon(self.hwnd, &backend_id, bitmap).map(Rc::new))
+            .transpose()?;
+        let active = new_icon.as_ref().unwrap_or(&new_fallback).clone();
+        active.set_on(self.hwnd);
+        self.fallback.replace(new_fallback);
+        self.icon.replace(new_icon);
+        Ok(())
     }
 
     fn build_thumb_buttons(
@@ -241,12 +335,28 @@ impl Mapped {
     }
 }
 
-pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>) -> Result<()> {
+pub(super) fn bind(
+    hwnd: HWND,
+    backend_id: &str,
+    key: Option<&str>,
+    invoker: Option<MediaInvoker>,
+) -> Result<()> {
+    viewer_backends()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hwnd.0 as isize, backend_id.to_owned());
     let existing = MAPPED.with_borrow(|windows| windows.get(&(hwnd.0 as isize)).cloned());
     let mapped = if let Some(mapped) = existing {
+        let backend_changed = mapped.backend_id.borrow().as_str() != backend_id;
+        if backend_changed {
+            mapped.backend_id.replace(backend_id.to_owned());
+        }
         if mapped.key.borrow().as_deref() == key {
             mapped.media_invoker.replace(invoker);
             mapped.update_window_smtc();
+            if backend_changed {
+                let _ = mapped.refresh_icon();
+            }
             refresh_unmapped_smtc();
             return Ok(());
         }
@@ -257,14 +367,15 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>)
         if created_message == 0 {
             return Err(Error::from_thread());
         }
+        let fallback = Rc::new(Mapped::build_fallback_icon(hwnd, backend_id, key.is_none())?);
         let mapped = Rc::new(Mapped {
             hwnd,
             created_message,
+            backend_id: RefCell::new(backend_id.to_owned()),
             key: Default::default(),
+            source_icon: RefCell::new(None),
             icon: Default::default(),
-            fallback: Rc::new(Icon::from_image(
-                &crate::icons::mapped(&crate::icons::fallback()).expect("embedded fallback icon"),
-            )?),
+            fallback: RefCell::new(fallback),
             taskbar: Default::default(),
             progress: Cell::new(None),
             media_controls: RefCell::new(None),
@@ -284,6 +395,7 @@ pub(super) fn bind(hwnd: HWND, key: Option<&str>, invoker: Option<MediaInvoker>)
         mapped
     };
     mapped.key.replace(key.map(str::to_owned));
+    mapped.source_icon.replace(None);
     mapped.media_invoker.replace(invoker);
     mapped.set_icon(None);
     mapped.progress.set(None);
@@ -392,16 +504,15 @@ pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
     };
     match asset {
         WindowAsset::Icon(bitmap) => {
-            let source = tauri::image::Image::new(&bitmap.rgba, bitmap.width, bitmap.height);
-            let image = crate::icons::mapped(&source).ok_or_else(|| {
-                Error::new(
-                    windows::Win32::Foundation::E_INVALIDARG,
-                    "Invalid remote icon",
-                )
-            })?;
-            mapped.set_icon(Some(Rc::new(Icon::from_image(&image)?)));
+            let backend_id = mapped.backend_id.borrow().clone();
+            let icon = Mapped::build_source_icon(mapped.hwnd, &backend_id, bitmap)?;
+            mapped.source_icon.replace(Some(bitmap.clone()));
+            mapped.set_icon(Some(Rc::new(icon)));
         }
-        WindowAsset::Unavailable(WindowAssetKind::Icon) => mapped.set_icon(None),
+        WindowAsset::Unavailable(WindowAssetKind::Icon) => {
+            mapped.source_icon.replace(None);
+            mapped.set_icon(None);
+        }
         WindowAsset::TaskbarProgress(progress) => {
             mapped.progress.set(Some(*progress));
             mapped.update_progress()?;
@@ -429,6 +540,10 @@ unsafe extern "system" fn proc(
             && let Err(error) = mapped.button_created()
         {
             diagnostic!("Cannot restore mapped taskbar progress: {error}");
+        } else if msg == WM_REFRESH_REMOTE_ICON || msg == WM_DPICHANGED {
+            if let Err(error) = mapped.refresh_icon() {
+                diagnostic!("Cannot refresh mapped remote icon: {error}");
+            }
         } else if msg == WM_COMMAND
             && let Some(action) = thumbbar_action(wp)
             && let Some(invoker) = mapped.media_invoker.borrow().clone()
@@ -436,6 +551,10 @@ unsafe extern "system" fn proc(
             invoker(action);
         } else if msg == WM_NCDESTROY {
             mapped.smtc.borrow_mut().take();
+            viewer_backends()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(hwnd.0 as isize));
             // SAFETY: remove this subclass before the HWND can be reused.
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(proc), id);
@@ -509,9 +628,9 @@ mod tests {
             // SAFETY: synchronous read of the test's own HWND on this thread.
             unsafe { SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None) }
         };
-        bind(hwnd, Some("w-1-5-2"), None).unwrap();
+        bind(hwnd, "studio", Some("w-1-5-2"), None).unwrap();
         let fallback = icon();
-        bind(second, Some("w-1-5-3"), None).unwrap();
+        bind(second, "studio", Some("w-1-5-3"), None).unwrap();
         // SAFETY: this other hidden HWND belongs to the same test thread.
         let second_icon =
             || unsafe { SendMessageW(second, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None) };
@@ -536,7 +655,7 @@ mod tests {
             assert_eq!(m[&(second.0 as isize)].progress.get(), Some(progress));
             assert_eq!(m[&(hwnd.0 as isize)].progress.get(), None);
         });
-        bind(hwnd, Some("w-1-6-2"), None).unwrap();
+        bind(hwnd, "studio", Some("w-1-6-2"), None).unwrap();
         assert_eq!(icon(), fallback);
         apply("w-1-5-2", &asset).unwrap();
         assert_eq!(icon(), fallback);
@@ -544,7 +663,7 @@ mod tests {
         assert_ne!(icon(), fallback);
         apply("w-1-6-2", &WindowAsset::Unavailable(WindowAssetKind::Icon)).unwrap();
         assert_eq!(icon(), fallback);
-        bind(hwnd, None, None).unwrap();
+        bind(hwnd, "studio", None, None).unwrap();
         apply("w-1-6-2", &asset).unwrap();
         assert_eq!(icon(), fallback);
         // SAFETY: this hidden HWND is still live and belongs to this thread.

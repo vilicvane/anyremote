@@ -59,6 +59,7 @@ pub(crate) struct RemoteConfig {
     pub(crate) backend_id: String,
     pub(crate) name: String,
     pub(crate) temporary: bool,
+    pub(crate) appearance: crate::profiles::RemoteAppearance,
     pub(crate) mapped_tray_icons: Vec<String>,
 }
 
@@ -76,8 +77,17 @@ impl RemoteConfig {
             backend_id: id,
             name,
             temporary: false,
+            appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_appearance(
+        mut self,
+        appearance: crate::profiles::RemoteAppearance,
+    ) -> Self {
+        self.appearance = appearance;
+        self
     }
 
     pub(crate) fn with_mapped_tray_icons(mut self, mapped_tray_icons: Vec<String>) -> Self {
@@ -124,6 +134,7 @@ impl RemoteConfig {
             backend_id,
             name: "Windows Remote".into(),
             temporary: true,
+            appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
         }))
     }
@@ -137,6 +148,7 @@ impl RemoteConfig {
                 description: description.into(),
                 status: status.into(),
                 latency_ms: None,
+                appearance: self.appearance.to_view(),
                 commands: Default::default(),
                 tray_state: Default::default(),
                 exchange: None,

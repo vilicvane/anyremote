@@ -2,8 +2,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const MAX_ICON_WIDTH: u32 = 48;
-pub const MAX_ICON_HEIGHT: u32 = 48;
+pub const MAX_ICON_WIDTH: u32 = 128;
+pub const MAX_ICON_HEIGHT: u32 = 128;
 pub const MAX_THUMBNAIL_WIDTH: u32 = 640;
 pub const MAX_THUMBNAIL_HEIGHT: u32 = 480;
 pub const MAX_THUMBNAIL_PNG_BYTES: usize = 360 * 1024;

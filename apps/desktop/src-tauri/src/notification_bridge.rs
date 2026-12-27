@@ -573,6 +573,22 @@ fn xml_escape(raw: &str) -> String {
     out
 }
 
+fn toast_header_id(app_name: &str, remote_name: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((remote_name.len() as u64).to_be_bytes());
+    hash.update(remote_name.as_bytes());
+    hash.update((app_name.len() as u64).to_be_bytes());
+    hash.update(app_name.as_bytes());
+    let digest = hash.finalize();
+    let mut id = String::with_capacity(18);
+    id.push_str("h-");
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut id, "{b:02x}");
+    }
+    id
+}
+
 fn build_toast_xml(
     launch_token: &str,
     title: &str,
@@ -581,33 +597,45 @@ fn build_toast_xml(
     remote_name: &str,
     icon_uri: Option<&str>,
 ) -> String {
-    let attribution = match app_name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(app) if !app.eq_ignore_ascii_case(remote_name.trim()) => {
-            format!("{app} · {}", remote_name.trim())
-        }
-        Some(app) => app.to_owned(),
-        None => remote_name.trim().to_owned(),
+    let remote = remote_name.trim();
+    let app = app_name.map(str::trim).filter(|s| !s.is_empty());
+    let suffix = if remote.is_empty() {
+        "（远端）".to_owned()
+    } else {
+        format!("（远端 · {remote}）")
+    };
+    let header_title = app.map(|app_label| format!("{app_label}{suffix}"));
+    let display_title = if header_title.is_some() {
+        title.to_owned()
+    } else {
+        format!("{title}{suffix}")
     };
     let mut xml = String::with_capacity(512);
     xml.push_str(r#"<toast activationType="foreground" launch=""#);
     xml.push_str(&xml_escape(launch_token));
-    xml.push_str(r#""><visual><binding template="ToastGeneric">"#);
+    xml.push_str(r#"">"#);
+    if let (Some(app_label), Some(header)) = (app, header_title.as_deref()) {
+        let header_id = toast_header_id(app_label, remote);
+        xml.push_str(r#"<header id=""#);
+        xml.push_str(&header_id);
+        xml.push_str(r#"" title=""#);
+        xml.push_str(&xml_escape(header));
+        xml.push_str(r#"" arguments=""#);
+        xml.push_str(&xml_escape(launch_token));
+        xml.push_str(r#""/>"#);
+    }
+    xml.push_str(r#"<visual><binding template="ToastGeneric">"#);
     if let Some(uri) = icon_uri {
         xml.push_str(r#"<image placement="appLogoOverride" src=""#);
         xml.push_str(&xml_escape(uri));
         xml.push_str(r#""/>"#);
     }
     xml.push_str("<text>");
-    xml.push_str(&xml_escape(title));
+    xml.push_str(&xml_escape(&display_title));
     xml.push_str("</text>");
     for line in body.iter().take(3) {
         xml.push_str("<text>");
         xml.push_str(&xml_escape(line));
-        xml.push_str("</text>");
-    }
-    if !attribution.is_empty() {
-        xml.push_str(r#"<text placement="attribution">"#);
-        xml.push_str(&xml_escape(&attribution));
         xml.push_str("</text>");
     }
     xml.push_str("</binding></visual></toast>");
@@ -619,7 +647,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toast_xml_escapes_markup_and_formats_attribution_and_logo() {
+    fn toast_xml_escapes_markup_and_formats_header_and_logo() {
         let xml = build_toast_xml(
             "r2-n-1-5-42",
             "Alice <VIP> & Bob",
@@ -629,13 +657,16 @@ mod tests {
             Some("file:///C:/cache/icon-01.png"),
         );
         assert!(xml.contains(r#"launch="r2-n-1-5-42""#));
+        assert!(xml.contains(r#"title="微信（远端 · wsh-station）""#));
         assert!(xml.contains(
             r#"<image placement="appLogoOverride" src="file:///C:/cache/icon-01.png"/>"#
         ));
         assert!(xml.contains("<text>Alice &lt;VIP&gt; &amp; Bob</text>"));
         assert!(xml.contains("<text>Hello &quot;world&quot;</text>"));
         assert!(xml.contains("<text>Line 2 &apos;ok&apos;</text>"));
-        assert!(xml.contains(r#"<text placement="attribution">微信 · wsh-station</text>"#));
+        let untitled_app = build_toast_xml("r2-n-1-5-43", "系统通知", &[], None, "wsh-station", None);
+        assert!(untitled_app.contains("<text>系统通知（远端 · wsh-station）</text>"));
+        assert!(!untitled_app.contains("<header "));
         assert_eq!(group_for_attempt(7), "r7");
         assert_eq!(tag_for_notification(152222), "n152222");
     }

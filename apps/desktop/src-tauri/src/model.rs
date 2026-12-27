@@ -108,6 +108,30 @@ pub struct RemoteDisplay {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteAppearanceView {
+    pub color: String,
+    pub color_hex: String,
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_icon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+}
+
+impl Default for RemoteAppearanceView {
+    fn default() -> Self {
+        Self {
+            color: "cobalt".into(),
+            color_hex: "#0F62FE".into(),
+            icon: "grid".into(),
+            custom_icon_path: None,
+            icon_url: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Backend {
     pub id: String,
     pub name: String,
@@ -115,6 +139,8 @@ pub struct Backend {
     pub description: String,
     pub status: String,
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub appearance: RemoteAppearanceView,
     #[serde(default)]
     pub commands: RemoteCommands,
     #[serde(default)]

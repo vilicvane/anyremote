@@ -5,14 +5,15 @@ use windows::{
         Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_PreventPinning},
         System::Com::StructuredStorage::PROPVARIANT,
         UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Shell::{
                 DefSubclassProc,
                 PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
                 RemoveWindowSubclass, SetWindowSubclass,
             },
             WindowsAndMessaging::{
-                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SendMessageW, WM_NCDESTROY,
-                WM_SETICON,
+                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON,
+                SendMessageW, WM_NCDESTROY, WM_SETICON,
             },
         },
     },
@@ -21,19 +22,42 @@ use windows::{
 
 const SUBCLASS_ID: usize = 0x4152;
 
-pub(super) struct Icon(HICON);
+pub(super) struct Icon {
+    big: HICON,
+    small: Option<HICON>,
+}
+
+/// Query exact native large (`ICON_BIG`) and small (`ICON_SMALL`) icon pixel
+/// edges for `hwnd`'s current monitor DPI.
+pub(super) fn window_icon_edges(hwnd: HWND) -> (u32, u32) {
+    // SAFETY: read-only DPI and system metrics queries on a live HWND.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    // SAFETY: read-only system metrics queries for the resolved DPI.
+    let big = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
+    // SAFETY: read-only system metrics queries for the resolved DPI.
+    let small = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    let big_edge = if big > 0 { big as u32 } else { (dpi / 3).max(32) }.clamp(32, 128);
+    let small_edge = if small > 0 {
+        small as u32
+    } else {
+        (dpi / 6).max(16)
+    }
+    .clamp(16, 64);
+    (big_edge, small_edge)
+}
 
 impl Icon {
     // The HWND borrows both icons until it is destroyed.
     pub(super) fn set_on(&self, hwnd: HWND) {
-        for size in [ICON_SMALL, ICON_BIG] {
+        let small = self.small.unwrap_or(self.big);
+        for (size, handle) in [(ICON_SMALL, small), (ICON_BIG, self.big)] {
             // SAFETY: caller owns a live HWND on this thread and retains self.
             unsafe {
                 SendMessageW(
                     hwnd,
                     WM_SETICON,
                     Some(WPARAM(size as usize)),
-                    Some(LPARAM(self.0.0 as isize)),
+                    Some(LPARAM(handle.0 as isize)),
                 );
             }
         }
@@ -43,58 +67,95 @@ impl Icon {
         Self::from_rgba(image.width(), image.height(), image.rgba())
     }
 
-    pub(super) fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
-        if !(1..=1024).contains(&width)
-            || !(1..=1024).contains(&height)
-            || rgba.len() != (width * height * 4) as usize
-        {
-            return Err(Error::new(
-                windows::Win32::Foundation::E_INVALIDARG,
-                "Invalid icon extent",
-            ));
-        }
-        let width = width as usize;
-        let height = height as usize;
-        let mut bgra = Vec::with_capacity(rgba.len());
-        let mask_stride = width.div_ceil(16) * 2;
-        let mut mask = vec![0u8; mask_stride * height];
-        for (y, row) in rgba.chunks_exact(width * 4).enumerate() {
-            for (x, &[r, g, b, a]) in row.as_chunks::<4>().0.iter().enumerate() {
-                if a == 0 {
-                    // User32 falls back to AND/XOR when every alpha byte is zero.
-                    mask[y * mask_stride + x / 8] |= 0x80 >> (x % 8);
-                    bgra.extend_from_slice(&[0; 4]);
-                } else {
-                    // CreateIcon takes straight color. User32 applies the alpha
-                    // when it draws the HICON onto a title bar or taskbar.
-                    bgra.extend_from_slice(&[b, g, r, a]);
+    /// Build separate DPI-matched `ICON_BIG` and `ICON_SMALL` native HICONs so
+    /// Windows does not coarsely rescale a single bitmap between title bars,
+    /// preview headers, taskbar buttons, and Alt-Tab.
+    pub(super) fn from_pair(
+        big: &tauri::image::Image<'_>,
+        small: &tauri::image::Image<'_>,
+    ) -> Result<Self> {
+        let big_handle = create_hicon(big.width(), big.height(), big.rgba())?;
+        let small_handle = match create_hicon(small.width(), small.height(), small.rgba()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                // SAFETY: big_handle was created above and is not shared.
+                unsafe {
+                    let _ = DestroyIcon(big_handle);
                 }
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            big: big_handle,
+            small: Some(small_handle),
+        })
+    }
+
+    pub(super) fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
+        create_hicon(width, height, rgba).map(|big| Self { big, small: None })
+    }
+}
+
+fn create_hicon(width: u32, height: u32, rgba: &[u8]) -> Result<HICON> {
+    if !(1..=1024).contains(&width)
+        || !(1..=1024).contains(&height)
+        || rgba.len() != (width * height * 4) as usize
+    {
+        return Err(Error::new(
+            windows::Win32::Foundation::E_INVALIDARG,
+            "Invalid icon extent",
+        ));
+    }
+    let width = width as usize;
+    let height = height as usize;
+    let mut bgra = Vec::with_capacity(rgba.len());
+    let mask_stride = width.div_ceil(16) * 2;
+    let mut mask = vec![0u8; mask_stride * height];
+    for (y, row) in rgba.chunks_exact(width * 4).enumerate() {
+        for (x, &[r, g, b, a]) in row.as_chunks::<4>().0.iter().enumerate() {
+            if a == 0 {
+                // User32 falls back to AND/XOR when every alpha byte is zero.
+                mask[y * mask_stride + x / 8] |= 0x80 >> (x % 8);
+                bgra.extend_from_slice(&[0; 4]);
+            } else {
+                // CreateIcon takes straight color. User32 applies the alpha
+                // when it draws the HICON onto a title bar or taskbar.
+                bgra.extend_from_slice(&[b, g, r, a]);
             }
         }
-        // SAFETY: embedded RGBA icons have validated dimensions; both buffers
-        // cover every pixel and are copied by CreateIcon.
-        unsafe {
-            CreateIcon(
-                None,
-                width as i32,
-                height as i32,
-                1,
-                32,
-                mask.as_ptr(),
-                bgra.as_ptr(),
-            )
-            .map(Self)
-        }
+    }
+    // SAFETY: embedded RGBA icons have validated dimensions; both buffers
+    // cover every pixel and are copied by CreateIcon.
+    unsafe {
+        CreateIcon(
+            None,
+            width as i32,
+            height as i32,
+            1,
+            32,
+            mask.as_ptr(),
+            bgra.as_ptr(),
+        )
     }
 }
 
 impl Drop for Icon {
     fn drop(&mut self) {
-        // SAFETY: this icon is exclusively owned, and outlives its proxy HWND.
+        // SAFETY: these icons are exclusively owned and outlive their HWND.
         unsafe {
-            let _ = DestroyIcon(self.0);
+            let _ = DestroyIcon(self.big);
+            if let Some(small) = self.small {
+                let _ = DestroyIcon(small);
+            }
         }
     }
+}
+
+pub(super) fn remote_anchor_id(backend: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((backend.len() as u64).to_be_bytes());
+    hash.update(backend.as_bytes());
+    format!("AnyRemote.Remote.{:x}", hash.finalize())
 }
 
 pub(super) fn application_id(backend: &str, application: &str) -> String {
@@ -217,7 +278,7 @@ mod tests {
                 for (x, y) in points {
                     assert!(SetPixelV(dc, x, y, background).as_bool());
                 }
-                DrawIconEx(dc, 0, 0, icon.0, WIDTH, HEIGHT, 0, None, DI_NORMAL).unwrap();
+                DrawIconEx(dc, 0, 0, icon.big, WIDTH, HEIGHT, 0, None, DI_NORMAL).unwrap();
                 let result = points.map(|(x, y)| GetPixel(dc, x, y).0);
                 SelectObject(dc, old);
                 assert!(DeleteObject(bitmap.into()).as_bool());

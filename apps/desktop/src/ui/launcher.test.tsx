@@ -924,6 +924,10 @@ describe('Windows Remote launcher', () => {
       address: '192.0.2.4:47990',
       identityPath: 'C:/test/workstation.json',
       autoConnect: true,
+      appearance: {
+        color: 'cobalt',
+        icon: 'grid',
+      },
     });
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith(
       'new-remote',
@@ -952,6 +956,10 @@ describe('Windows Remote launcher', () => {
     expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
       ...profile,
       autoConnect: false,
+      appearance: {
+        color: 'cobalt',
+        icon: 'grid',
+      },
     });
     expect(gateway.remotes.connect).not.toHaveBeenCalled();
     expect(gateway.remotes.disconnect).not.toHaveBeenCalled();
@@ -1889,6 +1897,10 @@ describe('online pairing and unified local server panel', () => {
       pairingInput: uri,
       pairingCode: 'WXYZ-2345-6789',
       autoConnect: true,
+      appearance: {
+        color: 'cobalt',
+        icon: 'grid',
+      },
     });
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('paired-1');
     expect(query()).toHaveFocus();
@@ -1912,6 +1924,10 @@ describe('online pairing and unified local server panel', () => {
       address: '10.0.0.8:47990',
       identityPath: 'C:/downloads/studio.anyremote.json',
       autoConnect: true,
+      appearance: {
+        color: 'cobalt',
+        icon: 'grid',
+      },
     });
   });
 

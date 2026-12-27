@@ -295,11 +295,14 @@ mod tests {
     }
     #[test]
     fn dead_window_create_target_errors_classify_as_source_closed_preserving_hresult() {
-        use windows::Win32::Foundation::{E_INVALIDARG, ERROR_INVALID_WINDOW_HANDLE};
+        use windows::Win32::Foundation::{
+            E_INVALIDARG, ERROR_INVALID_STATE, ERROR_INVALID_WINDOW_HANDLE,
+        };
         let dead = HWND(0x7FFF_FFFFusize as *mut _);
         for code in [
             E_INVALIDARG,
             windows::core::HRESULT::from_win32(ERROR_INVALID_WINDOW_HANDLE.0),
+            windows::core::HRESULT::from_win32(ERROR_INVALID_STATE.0),
         ] {
             let err = backend::classify_create_target_error(
                 Target::Window(dead),
@@ -308,5 +311,13 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::SourceClosed);
             assert_eq!(err.hresult(), Some(code.0));
         }
+        let invalid_state = windows::core::HRESULT::from_win32(ERROR_INVALID_STATE.0);
+        let start_err = backend::classify_session_start_error(
+            Target::Window(dead),
+            windows::core::Error::from(invalid_state),
+            "start WGC session",
+        );
+        assert_eq!(start_err.kind(), ErrorKind::SourceClosed);
+        assert_eq!(start_err.hresult(), Some(invalid_state.0));
     }
 }

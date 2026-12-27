@@ -134,7 +134,7 @@ impl RemoteArtwork {
             let app = reader.app.clone();
             let _ = reader.app.run_on_main_thread(move || {
                 if alive.load(Ordering::Acquire)
-                    && let Some((proxy, target)) = lookup(&app, &key)
+                    && let Some((_backend_id, proxy, target)) = lookup(&app, &key)
                     && let Some(remote) = &target.remote
                 {
                     remote.completed(proxy, &target, kind, result);
@@ -212,7 +212,16 @@ impl RemoteArtwork {
                 self.thumbnail.take();
             }
             WindowAsset::Icon(bitmap) => {
-                let Ok(icon) = Icon::from_rgba(bitmap.width, bitmap.height, &bitmap.rgba) else {
+                let source = Image::new(&bitmap.rgba, bitmap.width, bitmap.height);
+                let (big_edge, small_edge) = super::window_icon_edges(hwnd);
+                let built = (|| {
+                    let big = icons::resize_lanczos3(&source, big_edge, big_edge)?;
+                    let small = icons::resize_lanczos3(&source, small_edge, small_edge)?;
+                    Icon::from_pair(&big, &small).ok()
+                })();
+                let Some(icon) = built.or_else(|| {
+                    Icon::from_rgba(bitmap.width, bitmap.height, &bitmap.rgba).ok()
+                }) else {
                     state.set(Demand::Idle);
                     return;
                 };
@@ -230,10 +239,14 @@ impl RemoteArtwork {
                 self.icon_image.take();
             }
             WindowAsset::TaskbarProgress(progress) => {
-                super::set_window_progress(&target.entry.window_id, Some(progress));
+                super::set_window_progress(
+                    &target.backend_id,
+                    &target.entry.window_id,
+                    Some(progress),
+                );
             }
             WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
-                super::set_window_progress(&target.entry.window_id, None);
+                super::set_window_progress(&target.backend_id, &target.entry.window_id, None);
             }
         }
         // SAFETY: the current UI-thread group still owns this proxy HWND.
@@ -283,30 +296,34 @@ pub(super) fn decode_thumbnail_png(
     Ok(Image::new_owned(rgba, info.width, info.height))
 }
 
-pub(super) fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
-    let parent = super::anchor_hwnd()
-        .or_else(|| app.get_webview_window("main")?.hwnd().ok())?;
-    let mut data = 0;
-    // SAFETY: only called by run_on_main_thread. The live parent owns this
-    // subclass's Box<Rc<Group>>. No native call occurs while borrowing it.
-    let group = unsafe {
-        if !GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data)).as_bool() {
-            return None;
+pub(super) fn lookup(_app: &AppHandle, key: &str) -> Option<(String, HWND, Rc<Target>)> {
+    for (backend_id, parent) in super::live_anchor_hwnds() {
+        let mut data = 0;
+        // SAFETY: only called by run_on_main_thread. Each live anchor owns its
+        // subclass's Box<Rc<Group>>. No native call occurs while borrowing it.
+        let group = unsafe {
+            if !GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data))
+                .as_bool()
+            {
+                continue;
+            }
+            Rc::clone(&*(data as *const Rc<Group>))
+        };
+        if !group.alive.load(Ordering::Acquire) {
+            continue;
         }
-        Rc::clone(&*(data as *const Rc<Group>))
-    };
-    if !group.alive.load(Ordering::Acquire) {
-        return None;
+        let proxies = group.proxies.borrow();
+        if let Some(proxy) = proxies.iter().find(|p| p.target.entry.window_id == key) {
+            return Some((backend_id, proxy.hwnd.get(), proxy.target.clone()));
+        }
     }
-    let proxies = group.proxies.borrow();
-    let proxy = proxies.iter().find(|p| p.target.entry.window_id == key)?;
-    Some((proxy.hwnd.get(), proxy.target.clone()))
+    None
 }
 
 pub(in crate::shell) fn invalidate(app: &AppHandle, key: String, kind: WindowAssetKind) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some((hwnd, target)) = lookup(&handle, &key)
+        if let Some((_backend_id, hwnd, target)) = lookup(&handle, &key)
             && let Some(remote) = &target.remote
         {
             remote.changed(hwnd, &target, kind);

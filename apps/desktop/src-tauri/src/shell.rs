@@ -63,7 +63,12 @@ pub fn identify_remote_viewer(
             jumplist::UnmapTarget::Display(key.to_owned()),
         );
     }
-    mapped_assets::bind(hwnd, window_key, media_invoker).map_err(|e| e.to_string())
+    mapped_assets::bind(hwnd, backend_id, window_key, media_invoker).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn refresh_remote_badges(backend_id: &str) {
+    mapped_assets::refresh_backend_icons(backend_id);
 }
 
 #[cfg(windows)]

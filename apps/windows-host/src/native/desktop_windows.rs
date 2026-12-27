@@ -539,7 +539,8 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
     }
 }
 
-fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
+fn unchanged(window: &DiscoveredWindow, published: bool) -> Result<bool> {
+    const DWM_CLOAKED_APP: u32 = 0x1;
     const STYLE_MASK: u32 = WS_CHILD.0;
     let extended_mask = WS_EX_TOOLWINDOW.0
         | WS_EX_NOACTIVATE.0
@@ -602,7 +603,17 @@ fn unchanged(window: &DiscoveredWindow) -> Result<bool> {
         return Err(Error::StateChanged.into());
     }
     target.validate()?;
-    Ok(cloaked == 0)
+    // New Outlook (`olk.exe`) and WebView2/Electron windows briefly set
+    // `DWM_CLOAKED_APP` while restoring from minimized or swapping frames.
+    // Keep already-published ordinary visible windows admitted across that
+    // transient cloak while still rejecting unpublished windows, hidden-to-tray
+    // windows (`WS_VISIBLE == 0`), suspended UWP frames (`ApplicationFrameWindow`),
+    // and windows cloaked by the Shell (`DWM_CLOAKED_SHELL`, e.g. other virtual desktops).
+    let allow_transient_app_cloak = published
+        && window.snapshot.visible
+        && window.class_name != "ApplicationFrameWindow"
+        && cloaked == DWM_CLOAKED_APP;
+    Ok(cloaked == 0 || allow_transient_app_cloak)
 }
 
 fn rejected(error: &(dyn std::error::Error + 'static), published: bool) -> Result<()> {
@@ -801,7 +812,8 @@ fn eligible_for_login(
         {
             continue;
         }
-        match unchanged(window) {
+        let published = was_published(window.target.id().value());
+        match unchanged(window, published) {
             Ok(true) => {
                 if is_root {
                     let id = window.target.id().value();
@@ -814,7 +826,7 @@ fn eligible_for_login(
                 }
             }
             Ok(false) => {}
-            Err(error) => rejected(error.as_ref(), was_published(window.target.id().value()))?,
+            Err(error) => rejected(error.as_ref(), published)?,
         }
     }
     Ok(result)

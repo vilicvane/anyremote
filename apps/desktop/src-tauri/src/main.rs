@@ -57,7 +57,7 @@ fn main() {
             .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
                 #[cfg(windows)]
                 if let Some(action) = shell::jumplist::parse_cli_action(&args) {
-                    host::unmap_from_shell(app, action);
+                    host::handle_shell_action(app, action);
                     return;
                 }
                 if !args.iter().any(|arg| arg == BACKGROUND_ARG) {
@@ -139,6 +139,10 @@ fn main() {
                 profile_commands::disconnect_remote_profile,
                 #[cfg(windows)]
                 profile_commands::pick_remote_identity,
+                #[cfg(windows)]
+                profile_commands::pick_remote_icon,
+                #[cfg(windows)]
+                profile_commands::preview_remote_icon,
                 #[cfg(windows)]
                 profile_commands::pair_remote_profile,
                 #[cfg(windows)]
