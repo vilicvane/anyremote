@@ -832,3 +832,11 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
         map.remove("remote-a");
     });
 }
+
+#[test]
+fn remote_anchor_only_shows_for_connected_or_restricted_backends() {
+    assert!(should_show_remote_anchor("online"));
+    assert!(should_show_remote_anchor("restricted"));
+    assert!(!should_show_remote_anchor("connecting"));
+    assert!(!should_show_remote_anchor("offline"));
+}

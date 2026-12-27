@@ -1,10 +1,10 @@
 //! Per-Remote resident taskbar anchors and unmapped window preview tabs.
 //!
-//! Decoupled from the floating Launcher palette: each active (online /
-//! connecting / restricted) Remote gets its own resident minimized taskbar
-//! anchor HWND carrying its custom color/icon, Jump List, progress aggregation,
-//! attention flash state, and taskbar hover thumbnails for that Remote's
-//! unmapped windows.
+//! Decoupled from the floating Launcher palette: each connected (online /
+//! restricted) Remote gets its own resident minimized taskbar anchor HWND
+//! carrying its custom color/icon, Jump List, progress aggregation, attention
+//! flash state, and taskbar hover thumbnails for that Remote's unmapped
+//! windows.
 use super::windows::{Icon, remote_anchor_id, window_icon_edges};
 use crate::{host::Host, icons, model::Directory, preview_bitmap::Bitmap, profiles::RemoteAppearance};
 use anyremote_session::{TaskbarProgress, TaskbarState, TaskbarValue, WindowAsset, WindowAssetKind};
@@ -1040,6 +1040,10 @@ pub(super) fn refresh(window: &WebviewWindow) -> std::result::Result<(), String>
     reconcile(window.app_handle())
 }
 
+fn should_show_remote_anchor(status: &str) -> bool {
+    matches!(status, "online" | "restricted")
+}
+
 fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
     let Some(ctx) = WATCH_CTX.with_borrow(|slot| slot.clone()) else {
         return Ok(());
@@ -1048,7 +1052,7 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
     let active_backends: Vec<_> = directory
         .backends
         .iter()
-        .filter(|backend| backend.status != "offline")
+        .filter(|backend| should_show_remote_anchor(&backend.status))
         .collect();
     let active_ids: HashSet<&str> = active_backends.iter().map(|b| b.id.as_str()).collect();
 
