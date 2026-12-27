@@ -2,7 +2,7 @@
 //! never become mapped windows and never represent the target's internal tabs.
 use super::windows::Icon;
 use crate::{host::Host, icons, model::Directory, preview_bitmap::Bitmap};
-use anyremote_session::{WindowAsset, WindowAssetKind};
+use anyremote_session::{TaskbarProgress, TaskbarState, TaskbarValue, WindowAsset, WindowAssetKind};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -31,12 +31,14 @@ use windows::{
         UI::{
             Shell::{
                 DefSubclassProc, GetWindowSubclass, ITaskbarList3, RemoveWindowSubclass,
-                SetWindowSubclass, TaskbarList,
+                SetWindowSubclass, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL,
+                TBPF_PAUSED, TBPFLAG, TaskbarList,
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                GWLP_USERDATA, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
-                RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_RESTORE, SW_SHOWMINNOACTIVE,
+                FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWLP_USERDATA,
+                GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, RegisterClassW,
+                RegisterWindowMessageW, SC_CLOSE, SC_RESTORE, SW_SHOWMINNOACTIVE,
                 SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
                 WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION,
@@ -56,6 +58,228 @@ type Activate = Rc<dyn Fn(String, Arc<AtomicBool>)>;
 
 thread_local! {
     static ANCHOR_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static ANCHOR_TASKBAR: RefCell<Option<ITaskbarList3>> = const { RefCell::new(None) };
+    static ATTENTION_WINDOWS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static ANCHOR_FLASHING: Cell<bool> = const { Cell::new(false) };
+    static UNMAPPED_PROGRESS: RefCell<HashMap<String, TaskbarProgress>> = RefCell::new(HashMap::new());
+}
+
+fn clear_anchor_status_state() {
+    ANCHOR_TASKBAR.take();
+    ATTENTION_WINDOWS.with_borrow_mut(|set| set.clear());
+    UNMAPPED_PROGRESS.with_borrow_mut(|map| map.clear());
+    ANCHOR_FLASHING.set(false);
+}
+
+fn is_window_attention(window_id: &str) -> bool {
+    ATTENTION_WINDOWS.with_borrow(|set| set.contains(window_id))
+}
+
+fn window_progress(window_id: &str) -> Option<TaskbarProgress> {
+    UNMAPPED_PROGRESS.with_borrow(|map| map.get(window_id).copied())
+}
+
+fn aggregate_anchor_progress(map: &HashMap<String, TaskbarProgress>) -> Option<TaskbarProgress> {
+    let rank = |state: TaskbarState| -> u8 {
+        match state {
+            TaskbarState::Error => 4,
+            TaskbarState::Paused => 3,
+            TaskbarState::Normal => 2,
+            TaskbarState::Indeterminate => 1,
+            TaskbarState::None => 0,
+        }
+    };
+    let top_rank = map.values().map(|p| rank(p.state)).max().unwrap_or(0);
+    if top_rank == 0 {
+        return None;
+    }
+    let state = match top_rank {
+        4 => TaskbarState::Error,
+        3 => TaskbarState::Paused,
+        2 => TaskbarState::Normal,
+        1 => TaskbarState::Indeterminate,
+        _ => return None,
+    };
+    if state == TaskbarState::Indeterminate {
+        return Some(TaskbarProgress { state, value: None });
+    }
+    let mut sum_ratio = 0.0f64;
+    let mut count = 0u64;
+    for progress in map.values().filter(|p| p.state == state) {
+        if let Some(value) = progress
+            .value
+            .filter(|v| v.total > 0 && v.completed <= v.total)
+        {
+            sum_ratio += value.completed as f64 / value.total as f64;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        const SCALE: u64 = 10_000;
+        let completed = ((sum_ratio / count as f64) * SCALE as f64)
+            .round()
+            .clamp(0.0, SCALE as f64) as u64;
+        Some(TaskbarProgress {
+            state,
+            value: Some(TaskbarValue {
+                completed,
+                total: SCALE,
+            }),
+        })
+    } else if matches!(state, TaskbarState::Error | TaskbarState::Paused) {
+        Some(TaskbarProgress {
+            state,
+            value: Some(TaskbarValue {
+                completed: 1,
+                total: 1,
+            }),
+        })
+    } else {
+        None
+    }
+}
+
+fn anchor_progress_value(progress: Option<TaskbarProgress>) -> (TBPFLAG, Option<(u64, u64)>) {
+    let Some(progress) = progress else {
+        return (TBPF_NOPROGRESS, None);
+    };
+    let state = match progress.state {
+        TaskbarState::None => return (TBPF_NOPROGRESS, None),
+        TaskbarState::Indeterminate => return (TBPF_INDETERMINATE, None),
+        TaskbarState::Normal => TBPF_NORMAL,
+        TaskbarState::Paused => TBPF_PAUSED,
+        TaskbarState::Error => TBPF_ERROR,
+    };
+    match progress.value {
+        Some(value) if value.total > 0 && value.completed <= value.total => {
+            (state, Some((value.completed, value.total)))
+        }
+        _ => (TBPF_NOPROGRESS, None),
+    }
+}
+
+fn sync_anchor_progress() {
+    let Some(anchor) = anchor_hwnd() else {
+        return;
+    };
+    let aggregated = UNMAPPED_PROGRESS.with_borrow(aggregate_anchor_progress);
+    let (flag, fraction) = anchor_progress_value(aggregated);
+    let taskbar = ANCHOR_TASKBAR.with_borrow_mut(|slot| {
+        if slot.is_none() && flag != TBPF_NOPROGRESS {
+            // SAFETY: invoked on the anchor HWND's COM STA.
+            if let Ok(list) = unsafe {
+                CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+                    .and_then(|list| {
+                        list.HrInit()?;
+                        Ok(list)
+                    })
+            } {
+                *slot = Some(list);
+            }
+        }
+        slot.clone()
+    });
+    let Some(taskbar) = taskbar else {
+        return;
+    };
+    // SAFETY: anchor belongs to this STA and is confirmed live above.
+    unsafe {
+        if let Some((done, total)) = fraction {
+            let _ = taskbar.SetProgressValue(anchor, done, total);
+        }
+        let _ = taskbar.SetProgressState(anchor, flag);
+    }
+}
+
+fn sync_anchor_attention(pulse: bool) {
+    let Some(anchor) = anchor_hwnd() else {
+        ANCHOR_FLASHING.set(false);
+        return;
+    };
+    let any_active = ATTENTION_WINDOWS.with_borrow(|set| !set.is_empty());
+    if any_active {
+        if pulse {
+            ANCHOR_FLASHING.set(true);
+            // SAFETY: anchor is owned by this UI thread and confirmed live above.
+            // Flashing 3 times leaves the taskbar button highlighted in amber
+            // until the flashing unmapped window is opened or dismissed.
+            unsafe {
+                let _ = FlashWindowEx(&FLASHWINFO {
+                    cbSize: size_of::<FLASHWINFO>() as u32,
+                    hwnd: anchor,
+                    dwFlags: FLASHW_TRAY,
+                    uCount: 3,
+                    dwTimeout: 0,
+                });
+            }
+        }
+    } else if ANCHOR_FLASHING.replace(false) {
+        // SAFETY: anchor is owned by this UI thread and confirmed live above.
+        unsafe {
+            let _ = FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd: anchor,
+                dwFlags: FLASHW_STOP,
+                uCount: 0,
+                dwTimeout: 0,
+            });
+        }
+    }
+}
+
+pub(super) fn set_window_progress(window_id: &str, progress: Option<TaskbarProgress>) {
+    let normalized = progress.filter(|p| p.state != TaskbarState::None);
+    let changed = UNMAPPED_PROGRESS.with_borrow_mut(|map| match normalized {
+        Some(value) => map.insert(window_id.to_owned(), value) != Some(value),
+        None => map.remove(window_id).is_some(),
+    });
+    if changed {
+        sync_anchor_progress();
+    }
+}
+
+fn prune_window_statuses(entries: &[Entry]) {
+    let live: HashSet<&str> = entries.iter().map(|e| e.window_id.as_str()).collect();
+    let attention_changed = ATTENTION_WINDOWS.with_borrow_mut(|set| {
+        let before = set.len();
+        set.retain(|id| live.contains(id.as_str()));
+        set.len() != before
+    });
+    let progress_changed = UNMAPPED_PROGRESS.with_borrow_mut(|map| {
+        let before = map.len();
+        map.retain(|id, _| live.contains(id.as_str()));
+        map.len() != before
+    });
+    if attention_changed {
+        sync_anchor_attention(false);
+    }
+    if progress_changed {
+        sync_anchor_progress();
+    }
+}
+
+pub(in crate::shell) fn attention(app: &tauri::AppHandle, key: String) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some((proxy_hwnd, _target)) = artwork::lookup(&handle, &key) else {
+            return;
+        };
+        ATTENTION_WINDOWS.with_borrow_mut(|set| {
+            set.insert(key);
+        });
+        sync_anchor_attention(true);
+        // SAFETY: proxy_hwnd belongs to the live UI-thread Group checked above.
+        unsafe {
+            let _ = FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd: proxy_hwnd,
+                dwFlags: FLASHW_TRAY,
+                uCount: 1,
+                dwTimeout: 0,
+            });
+            let _ = DwmInvalidateIconicBitmaps(proxy_hwnd);
+        }
+    });
 }
 
 struct AnchorData {
@@ -70,6 +294,7 @@ pub(super) fn anchor_hwnd() -> Option<HWND> {
 }
 
 pub(in crate::shell) fn shutdown() {
+    clear_anchor_status_state();
     let hwnd = ANCHOR_HWND.replace(HWND::default());
     // SAFETY: checks liveness and destroys our UI-thread-owned anchor HWND on exit.
     if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
@@ -202,6 +427,7 @@ unsafe extern "system" fn anchor_proc(
             WM_NCDESTROY => {
                 if ANCHOR_HWND.get() == hwnd {
                     ANCHOR_HWND.set(HWND::default());
+                    clear_anchor_status_state();
                 }
                 if !data.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -684,8 +910,13 @@ unsafe extern "system" fn shell_proc(
             let _ = RemoveWindowSubclass(hwnd, Some(shell_proc), id);
             drop(Rc::from_raw(ptr));
         } else if message == (*ptr).created_message {
+            ANCHOR_TASKBAR.take();
             Rc::increment_strong_count(ptr);
             Rc::from_raw(ptr).update(hwnd, true);
+            sync_anchor_progress();
+            if ATTENTION_WINDOWS.with_borrow(|set| !set.is_empty()) {
+                sync_anchor_attention(true);
+            }
         }
         DefSubclassProc(hwnd, message, word, long)
     }
@@ -698,6 +929,7 @@ fn install_group(
     replay: bool,
     reader: Option<Reader>,
 ) -> Result<()> {
+    prune_window_statuses(&entries);
     // SAFETY: this function runs on the parent HWND's COM/UI thread. Every raw
     // reference is owned by its HWND/subclass and removed at WM_NCDESTROY.
     unsafe {
@@ -801,6 +1033,12 @@ unsafe extern "system" fn proxy_proc(
                 }
             }
             WM_ACTIVATE if word.0 & 0xffff != WA_INACTIVE as usize => {
+                let cleared =
+                    ATTENTION_WINDOWS.with_borrow_mut(|set| set.remove(&target.entry.window_id));
+                if cleared {
+                    sync_anchor_attention(false);
+                    let _ = DwmInvalidateIconicBitmaps(hwnd);
+                }
                 if target.alive.load(Ordering::Acquire) {
                     (target.activate)(target.entry.window_id.clone(), target.alive.clone());
                 }
@@ -814,27 +1052,42 @@ unsafe extern "system" fn proxy_proc(
                 if let Some(remote) = &target.remote {
                     remote.request(&target, WindowAssetKind::Icon);
                     remote.request(&target, WindowAssetKind::Thumbnail);
+                    remote.request(&target, WindowAssetKind::TaskbarProgress);
                 }
                 if !target.preview_requested.replace(true) {
                     diagnostic!("Launcher preview requested: {}", target.entry.window_id);
                 }
                 let width = ((long.0 >> 16) & 0xffff) as u32;
                 let height = (long.0 & 0xffff) as u32;
+                let attention = is_window_attention(&target.entry.window_id);
+                let progress = window_progress(&target.entry.window_id);
                 let result = (|| {
-                    if let Some(remote) = &target.remote {
+                    let base = if let Some(remote) = &target.remote {
                         if let Some(bitmap) = remote.thumbnail(width, height)? {
-                            return Ok(bitmap);
+                            bitmap
+                        } else if let Some(image) = remote.icon_image() {
+                            Rc::new(Bitmap::from_icon(&image, width, height)?)
+                        } else {
+                            Rc::new(Bitmap::from_icon(
+                                &icons::application(&target.entry.application_id),
+                                width,
+                                height,
+                            )?)
                         }
-                        if let Some(image) = remote.icon_image() {
-                            return Bitmap::from_icon(&image, width, height).map(Rc::new);
-                        }
+                    } else {
+                        Rc::new(Bitmap::from_icon(
+                            &icons::application(&target.entry.application_id),
+                            width,
+                            height,
+                        )?)
+                    };
+                    if attention || progress.is_some() {
+                        let mut decorated = base.clone_bitmap()?;
+                        decorated.apply_status_overlays(attention, progress);
+                        Ok(Rc::new(decorated))
+                    } else {
+                        Ok(base)
                     }
-                    Bitmap::from_icon(
-                        &icons::application(&target.entry.application_id),
-                        width,
-                        height,
-                    )
-                    .map(Rc::new)
                 })()
                 .and_then(|bitmap| DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0));
                 if let Err(error) = result {

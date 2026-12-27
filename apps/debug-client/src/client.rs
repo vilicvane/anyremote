@@ -143,6 +143,7 @@ struct Client {
     pointer_route: PointerRoute,
     caption_snap: Option<pointer::CaptionSnap>,
     caption_menu: Option<pointer::CaptionMenuProbe>,
+    pending_touch_replay: std::collections::VecDeque<(u64, viewer::PointerSample, Instant)>,
     released_input: Option<crate::hit_test::ReleaseOrder>,
     recent_client_hit: Option<crate::hit_test::RecentClientHit>,
     mapped_input: pointer::MappedInput,
@@ -2186,6 +2187,7 @@ impl Client {
                         | TrayIcons { .. }
                         | TrayIconsChanged { .. }
                 );
+                let is_welcome = matches!(&*event, ServerEvent::Welcome { .. });
                 let is_desktop_ready = matches!(&*event, InputDesktopReady { .. });
                 if embedded
                     && let ServerEvent::Error {
@@ -2207,6 +2209,9 @@ impl Client {
                     self.views.focus_request = Some(*id);
                 }
                 self.core.server(*event, Instant::now())?;
+                if is_welcome {
+                    viewer::set_pointer_input_enabled(self.core.pointer_input);
+                }
                 if embedded && is_desktop_ready {
                     self.views.related.on_desktop_ready(
                         &self.core,
@@ -2425,6 +2430,7 @@ impl Client {
         if !self.core.remote_allowed() || !self.input_geometry_ready() {
             return self.apply_effects();
         }
+        self.replay_pending_touch_pen()?;
         self.core
             .resume_input(self.view.video.header(), Instant::now())?;
         if self.observer.is_some()
@@ -2697,6 +2703,7 @@ fn run_viewer(
         recent_client_hit: None,
         caption_snap: None,
         caption_menu: None,
+        pending_touch_replay: std::collections::VecDeque::new(),
         mapped_input: Default::default(),
         viewport: ViewportState::default(),
         restoration: None,
@@ -2907,6 +2914,7 @@ impl ViewerPump {
                     | viewer::Event::Move(_)
                     | viewer::Event::Button(..)
                     | viewer::Event::Wheel(..)
+                    | viewer::Event::Pointer(_)
                     | viewer::Event::Focus(true)
                     | viewer::Event::Ime(..)
             ) {
@@ -3307,6 +3315,7 @@ mod retained_drag_e2e_tests {
             recent_client_hit: None,
             caption_snap: None,
             caption_menu: None,
+            pending_touch_replay: std::collections::VecDeque::new(),
             mapped_input: Default::default(),
             viewport: ViewportState::default(),
             restoration: None,

@@ -175,6 +175,7 @@ pub(crate) struct ClientCore {
     clipboard_exchange: bool,
     pub app_audio: bool,
     pub app_audio_opus10: bool,
+    pub tray_audio: bool,
     pub window_mode_control: bool,
     pub window_close: bool,
     pub mapped_pointer_gestures: bool,
@@ -190,6 +191,7 @@ pub(crate) struct ClientCore {
     pub client_workspace_monitors: Vec<anyremote_session::WorkspaceMonitor>,
     pub tray_icons_supported: bool,
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
+    pub watched_tray_icons: std::collections::BTreeSet<String>,
     pub hover_pointer: bool,
     pub cursor_shape: bool,
     cursor_watching: bool,
@@ -200,6 +202,7 @@ pub(crate) struct ClientCore {
     pub media_controls: Vec<anyremote_session::WindowMediaControls>,
     pub window_occlusion_supported: bool,
     pub video_config_supported: bool,
+    pub pointer_input: bool,
     pub host_video_codecs: Vec<anyremote_session::media::VideoCodec>,
     pub local_hevc_decoder: bool,
     pub active_video_codec: anyremote_session::media::VideoCodec,
@@ -272,6 +275,7 @@ impl ClientCore {
             clipboard_exchange: false,
             app_audio: false,
             app_audio_opus10: false,
+            tray_audio: false,
             window_mode_control: false,
             window_close: false,
             mapped_pointer_gestures: false,
@@ -283,6 +287,7 @@ impl ClientCore {
             client_workspace_monitors: Vec::new(),
             tray_icons_supported: false,
             tray_icons: None,
+            watched_tray_icons: std::collections::BTreeSet::new(),
             hover_pointer: false,
             cursor_shape: false,
             cursor_watching: false,
@@ -293,6 +298,7 @@ impl ClientCore {
             media_controls: Vec::new(),
             window_occlusion_supported: false,
             video_config_supported: false,
+            pointer_input: false,
             host_video_codecs: Vec::new(),
             local_hevc_decoder: false,
             active_video_codec: anyremote_session::media::VideoCodec::H264,
@@ -459,6 +465,7 @@ impl ClientCore {
         }
         self.retained.clear();
         self.tray_icons = None;
+        self.watched_tray_icons.clear();
         self.media_controls_watching = false;
         if !self.media_controls.is_empty() {
             self.media_controls.clear();
@@ -770,9 +777,13 @@ impl ClientCore {
             _ => None,
         };
         pending.search = search;
+        if let Command::SetTrayIconWatch { icon_ids } = &command {
+            self.watched_tray_icons = icon_ids.iter().cloned().collect();
+        }
         pending.local_audio = matches!(
             command,
             Command::StartAppAudio { .. }
+                | Command::StartTrayAudio { .. }
                 | Command::StopAppAudio { .. }
                 | Command::RequestMicrophone { .. }
                 | Command::StopMicrophone { .. }
@@ -1035,6 +1046,7 @@ impl ClientCore {
             {
                 PendingInput::Reset
             }
+            InputCommand::BeginPointer { .. } => PendingInput::Reset,
             InputCommand::PointerMove { .. } | InputCommand::Wheel { .. }
                 if matches!(binding, InputBinding::None)
                     && self.input.synchronized()
@@ -1291,6 +1303,95 @@ impl ClientCore {
         }
         Ok(())
     }
+    pub fn pending_input_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn begin_pointer(
+        &mut self,
+        header: &anyremote_session::media::VideoHeader,
+        device: anyremote_session::PointerDevice,
+        contacts: Vec<anyremote_session::PointerContact>,
+        now: Instant,
+    ) -> Result<()> {
+        self.require_remote()?;
+        let attachment = self.attached()?;
+        ensure!(
+            !self.input_view_changing(),
+            "view selection is awaiting native cleanup"
+        );
+        ensure!(
+            header.attachment == attachment,
+            "displayed mapping belongs to another attachment"
+        );
+        self.ensure_request_slot()?;
+        let had_forwarded_input = self.input.has_forwarded_input();
+        let (sequence, cancelled) = match self.input.begin_pointer() {
+            Ok(started) => started,
+            Err(error) => {
+                self.retire_failed_activation(had_forwarded_input, now);
+                return Err(error);
+            }
+        };
+        for id in cancelled {
+            self.error(id, "input_reset", "queued input invalidated by touch/pen");
+        }
+        if let Err(error) = self.submit_input(
+            vec![0],
+            InputCommand::BeginPointer {
+                sequence,
+                epoch: self.input.epoch(),
+                mapping_id: header.mapping_id,
+                device,
+                contacts,
+            },
+            InputBinding::None,
+            now,
+        ) {
+            self.retire_failed_activation(had_forwarded_input, now);
+            return Err(error);
+        }
+        self.resume_after_cleanup = None;
+        Ok(())
+    }
+
+    pub fn pointer_frame(
+        &mut self,
+        header: &anyremote_session::media::VideoHeader,
+        device: anyremote_session::PointerDevice,
+        contacts: Vec<anyremote_session::PointerContact>,
+        now: Instant,
+    ) -> Result<()> {
+        self.require_remote()?;
+        let attachment = self.attached()?;
+        ensure!(
+            !self.input_view_changing(),
+            "view selection is awaiting native cleanup"
+        );
+        ensure!(
+            header.attachment == attachment,
+            "displayed mapping belongs to another attachment"
+        );
+        ensure!(
+            self.input.synchronized() || self.input.pointer_epoch_active(),
+            "touch/pen frame requires an active input epoch"
+        );
+        self.ensure_request_slot()?;
+        self.input.mark_pointer_active();
+        let _ = self.submit_input(
+            vec![0],
+            InputCommand::PointerFrame {
+                epoch: self.input.epoch(),
+                mapping_id: header.mapping_id,
+                device,
+                contacts,
+            },
+            InputBinding::None,
+            now,
+        )?;
+        Ok(())
+    }
+
     pub fn begin_click(
         &mut self,
         id: u64,
@@ -1599,6 +1700,7 @@ impl ClientCore {
         self.desktop_ready_revision = None;
         self.retained.clear();
         self.tray_icons = None;
+        self.watched_tray_icons.clear();
         self.media_controls_watching = false;
         if !self.media_controls.is_empty() {
             self.media_controls.clear();
@@ -1631,6 +1733,7 @@ impl ClientCore {
         self.client_workspace_monitors.clear();
         self.tray_icons_supported = false;
         self.tray_icons = None;
+        self.watched_tray_icons.clear();
         self.hover_pointer = false;
         self.cursor_shape = false;
         self.cursor_watching = false;
@@ -1917,9 +2020,6 @@ impl ClientCore {
             && let Some(connection_id) = self.connection_id
             && self.remote_allowed()
             && Self::has_asset_window(&self.windows, *window_id)
-            && self.retained.values().any(|a| {
-                a.connection_id == connection_id && a.target.window_id() == Some(*window_id)
-            })
         {
             self.effects.push(Effect::WindowAttention {
                 connection_id,
@@ -1981,6 +2081,7 @@ impl ClientCore {
                 clipboard_exchange,
                 app_audio,
                 app_audio_opus10,
+                tray_audio,
                 window_mode_control,
                 window_close,
                 mapped_pointer_gestures,
@@ -1996,6 +2097,7 @@ impl ClientCore {
                 media_controls,
                 window_occlusion,
                 video_config,
+                pointer_input,
                 video_codecs,
                 desktop_text,
                 microphone,
@@ -2004,6 +2106,7 @@ impl ClientCore {
                 self.clipboard_exchange = *clipboard_exchange;
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;
+                self.tray_audio = *tray_audio;
                 self.window_mode_control = *window_mode_control;
                 self.window_close = *window_close;
                 self.mapped_pointer_gestures = *mapped_pointer_gestures;
@@ -2015,6 +2118,7 @@ impl ClientCore {
                 self.client_workspace_monitors.clear();
                 self.tray_icons_supported = *tray_icons;
                 self.tray_icons = None;
+        self.watched_tray_icons.clear();
                 self.hover_pointer = *hover_pointer;
                 self.cursor_shape = *cursor_shape;
                 self.notifications_supported = *notifications;
@@ -2024,6 +2128,7 @@ impl ClientCore {
                 self.media_controls.clear();
                 self.window_occlusion_supported = *window_occlusion;
                 self.video_config_supported = *video_config;
+                self.pointer_input = *pointer_input;
                 self.host_video_codecs = video_codecs.clone();
                 self.active_video_codec = anyremote_session::media::VideoCodec::H264;
                 self.persistent_video_stream = false;
@@ -2199,8 +2304,30 @@ impl ClientCore {
                     }
                 }
             }
-            ServerEvent::TrayIcons { icons, .. } | ServerEvent::TrayIconsChanged { icons } => {
+            ServerEvent::TrayIcons { icons, .. } => {
                 self.tray_icons = Some(icons.clone());
+                self.effects.push(Effect::WindowsChanged);
+            }
+            ServerEvent::TrayIconsChanged { icons } => {
+                let mut prev_png: HashMap<String, Vec<u8>> = self
+                    .tray_icons
+                    .take()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|icon| icon.icon_png.map(|png| (icon.icon_id, png)))
+                    .collect();
+                let merged = icons
+                    .iter()
+                    .map(|icon| {
+                        let mut item = icon.clone();
+                        if item.icon_png.is_none() && item.icon_png_unchanged {
+                            item.icon_png = prev_png.remove(&item.icon_id);
+                        }
+                        item.icon_png_unchanged = false;
+                        item
+                    })
+                    .collect();
+                self.tray_icons = Some(merged);
                 self.effects.push(Effect::WindowsChanged);
             }
             ServerEvent::MediaControlsWatchSet {

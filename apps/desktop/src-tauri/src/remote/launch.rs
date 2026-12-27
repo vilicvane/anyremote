@@ -629,6 +629,7 @@ mod tests {
             Attempt(4),
             |_| {},
             |_, _| {},
+            |_| {},
         );
         let publish = |desktop_revision| {
             let mut directory = source();

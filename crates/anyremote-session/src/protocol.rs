@@ -291,6 +291,97 @@ pub struct LauncherInfo {
     pub label: String,
 }
 
+/// Compact base64 serde helper for JSON control messages carrying binary
+/// blobs (tray icon PNGs, toast icons, custom cursor planes). Accepts either
+/// base64 strings or legacy JSON byte arrays during deserialization so rolling
+/// host/client updates remain seamless.
+mod wire_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    const MAX_RAW_BYTES: usize = 128 * 1024;
+    const MAX_ENCODED_LEN: usize = MAX_RAW_BYTES.div_ceil(3) * 4;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct WireBytesVisitor;
+        impl<'de> de::Visitor<'de> for WireBytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string or byte sequence")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_ENCODED_LEN {
+                    return Err(E::custom("binary field exceeds byte limit"));
+                }
+                STANDARD.decode(v).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_RAW_BYTES));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    if out.len() >= MAX_RAW_BYTES {
+                        return Err(de::Error::custom("binary field exceeds byte limit"));
+                    }
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(WireBytesVisitor)
+    }
+}
+
+mod opt_wire_bytes {
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(data) => super::wire_bytes::serialize(data, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        struct OptVisitor;
+        impl<'de> de::Visitor<'de> for OptVisitor {
+            type Value = Option<Vec<u8>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("null, a base64 string, or a byte sequence")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                super::wire_bytes::deserialize(deserializer).map(Some)
+            }
+        }
+        deserializer.deserialize_option(OptVisitor)
+    }
+}
+
 /// One live notification-area tray icon observed on the authorized ordinary desktop.
 /// Identifiers are host-scoped strings and never expose native HWNDs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,9 +393,22 @@ pub struct TrayIconInfo {
     /// Opaque host taskbar grouping token matching `WindowInfo::app_group_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_group_id: Option<String>,
-    /// Optional PNG artwork snapshot (at most 64 KiB).
+    /// Root process ID owning this live tray icon (used for deduplicated
+    /// mapped-tray process-loopback audio capture when no window is mapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    /// Optional PNG artwork snapshot (at most 64 KiB, base64-encoded on wire).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_wire_bytes"
+    )]
     pub icon_png: Option<Vec<u8>>,
+    /// When `true` on an incremental `TrayIconsChanged` broadcast, `icon_png`
+    /// is omitted because the artwork bytes are unchanged from the previously
+    /// published snapshot for this `icon_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub icon_png_unchanged: bool,
 }
 
 /// Explicit user activation forwarded from an opted-in local tray mirror.
@@ -331,8 +435,12 @@ pub struct SystemNotification {
     /// Secondary notification body lines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body: Vec<String>,
-    /// Optional PNG source application icon artwork (at most 64 KiB).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional PNG source application icon artwork (at most 64 KiB, base64-encoded on wire).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_wire_bytes"
+    )]
     pub icon_png: Option<Vec<u8>>,
     /// Unix timestamp in milliseconds when the notification was created.
     #[serde(default)]
@@ -448,6 +556,15 @@ pub enum Command {
     /// Capture the attached APP's process tree under an explicit local audio grant.
     StartAppAudio {
         attachment: u64,
+        #[serde(default, skip_serializing_if = "crate::audio::AudioProfile::is_pcm")]
+        profile: crate::audio::AudioProfile,
+    },
+    /// Capture an actively watched/mapped tray icon's owning process tree under
+    /// an explicit local audio grant (for apps minimized to tray without a
+    /// mapped window). Replies with `AppAudioStarted` using a host-allocated
+    /// synthetic attachment ID and stops via `StopAppAudio`.
+    StartTrayAudio {
+        icon_id: String,
         #[serde(default, skip_serializing_if = "crate::audio::AudioProfile::is_pcm")]
         profile: crate::audio::AudioProfile,
     },
@@ -646,8 +763,10 @@ pub enum CursorShape {
         hotspot: [u32; 2],
         masked: bool,
         /// Top-down BGRA pixels (`width * height * 4` bytes) for color cursors, or empty for monochrome.
+        #[serde(with = "wire_bytes")]
         color: Vec<u8>,
         /// Top-down 1-bpp AND (or AND+XOR for monochrome) mask plane bytes matching `drag_feedback::Cursor`.
+        #[serde(with = "wire_bytes")]
         mask: Vec<u8>,
     },
 }
@@ -820,6 +939,45 @@ pub struct InputRequest {
     pub observe_root_resize: bool,
     pub command: InputCommand,
 }
+/// Native Windows direct touch or stylus/pen device class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PointerDevice {
+    Touch,
+    Pen,
+}
+
+/// Lifecycle phase of one contact in a native touch or pen frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PointerPhase {
+    Hover,
+    Down,
+    Update,
+    Up,
+    Cancel,
+}
+
+/// One contact sample in presented image coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerContact {
+    pub id: u32,
+    pub phase: PointerPhase,
+    pub point: [i32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt: Option<[i32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pen_flags: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputCommand {
     /// Text edits share input authorization and ordering, but their native
@@ -874,6 +1032,23 @@ pub enum InputCommand {
         horizontal: bool,
     },
     /// Release native input and invalidate its epoch, retaining the view.
+    /// Establish a fresh input epoch and inject the opening touch or pen frame
+    /// atomically (parallel to `BeginClick` for mouse input).
+    BeginPointer {
+        sequence: u64,
+        epoch: u64,
+        mapping_id: u64,
+        device: PointerDevice,
+        contacts: Vec<PointerContact>,
+    },
+    /// Inject an atomic multi-touch (`Touch`) or stylus/pen (`Pen`) frame on
+    /// the current synchronized input epoch.
+    PointerFrame {
+        epoch: u64,
+        mapping_id: u64,
+        device: PointerDevice,
+        contacts: Vec<PointerContact>,
+    },
     Release,
 }
 
@@ -1273,6 +1448,14 @@ pub enum ServerEvent {
         /// Supports `Command::ConfigureVideo` (persistent `ARV2` video streams and codec negotiation).
         #[serde(default, skip_serializing_if = "is_false")]
         video_config: bool,
+        /// Supports `Command::StartTrayAudio` for process-loopback audio from
+        /// opted-in mapped tray icons even when no window is mapped.
+        #[serde(default, skip_serializing_if = "is_false")]
+        tray_audio: bool,
+        /// Supports native `InputCommand::BeginPointer` and `InputCommand::PointerFrame`
+        /// for direct multi-touch (`PT_TOUCH`) and stylus/pen (`PT_PEN`) forwarding.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pointer_input: bool,
         /// Ordered downlink video codecs supported by this host (preferred first).
         /// Older hosts omit this and implicitly encode H.264 only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

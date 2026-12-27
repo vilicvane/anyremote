@@ -17,10 +17,34 @@ use windows::{
             Gdi::*,
         },
         System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::{KeyboardAndMouse::*, Pointer::*},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
+
+static POINTER_INPUT_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_pointer_input_enabled(enabled: bool) {
+    POINTER_INPUT_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+#[derive(Clone, Copy)]
+pub struct PointerSample {
+    pub device: anyremote_session::PointerDevice,
+    pub id: u32,
+    pub phase: anyremote_session::PointerPhase,
+    pub surface: SurfacePoint,
+    pub contact_size: Option<[u32; 2]>,
+    pub pressure: Option<u32>,
+    pub tilt: Option<[i32; 2]>,
+    pub rotation: Option<u32>,
+    pub pen_flags: u32,
+}
 
 #[path = "viewer_cursor.rs"]
 mod cursor;
@@ -136,6 +160,7 @@ pub enum Event {
     Move(SurfacePoint),
     Button(SurfacePoint, Button, bool),
     Wheel(SurfacePoint, i16, bool),
+    Pointer(PointerSample),
     Focus(bool),
     CaptureLost,
     FrameGesture(u64, GestureOutcome),
@@ -361,6 +386,20 @@ pub(crate) fn enqueue(event: Event) {
         {
             events.pop_back();
         }
+        if let Event::Pointer(next) = &event
+            && matches!(
+                next.phase,
+                anyremote_session::PointerPhase::Update | anyremote_session::PointerPhase::Hover
+            )
+            && let Some((id, Event::Pointer(prev))) = events.back_mut()
+            && *id == owner
+            && prev.device == next.device
+            && prev.id == next.id
+            && prev.phase == next.phase
+        {
+            *prev = *next;
+            return;
+        }
         if let Event::Wheel(next_p, next_delta, next_h) = &event
             && let Some((id, Event::Wheel(prev_p, prev_delta, prev_h))) = events.back_mut()
             && *id == owner
@@ -428,6 +467,124 @@ fn is_local_media_or_volume_key(vk: u16) -> bool {
 /// the local OS shell and must never leak to the remote host.
 fn is_local_shell_key(mapped_window: bool, vk: u16, win_down: bool) -> bool {
     mapped_window && (matches!(vk, 0x5B | 0x5C) || win_down)
+}
+
+fn capture_wm_pointer(
+    hwnd: HWND,
+    message: u32,
+    pointer_id: u32,
+    kind: POINTER_INPUT_TYPE,
+) -> Option<PointerSample> {
+    if kind == PT_TOUCH {
+        if message == WM_POINTERLEAVE {
+            return None;
+        }
+        let mut touch = POINTER_TOUCH_INFO::default();
+        // SAFETY: read-only Win32 query for live PT_TOUCH pointer message.
+        unsafe { GetPointerTouchInfo(pointer_id, &mut touch) }.ok()?;
+        let phase = match message {
+            WM_POINTERDOWN => anyremote_session::PointerPhase::Down,
+            WM_POINTERUPDATE => anyremote_session::PointerPhase::Update,
+            WM_POINTERUP => anyremote_session::PointerPhase::Up,
+            WM_POINTERCAPTURECHANGED => anyremote_session::PointerPhase::Cancel,
+            _ => return None,
+        };
+        let mut local = touch.pointerInfo.ptPixelLocation;
+        // SAFETY: Windows delivers PMv2 physical screen coordinates; convert to surface client space.
+        if !unsafe { ScreenToClient(hwnd, &mut local) }.as_bool() {
+            return None;
+        }
+        let surface = SurfacePoint::capture(
+            hwnd,
+            [local.x, local.y],
+            WPARAM(0),
+            phase == anyremote_session::PointerPhase::Down,
+        );
+        let contact_size = if (touch.touchMask & TOUCH_MASK_CONTACTAREA) != 0 {
+            let w = touch
+                .rcContact
+                .right
+                .saturating_sub(touch.rcContact.left)
+                .clamp(1, 512) as u32;
+            let h = touch
+                .rcContact
+                .bottom
+                .saturating_sub(touch.rcContact.top)
+                .clamp(1, 512) as u32;
+            Some([w, h])
+        } else {
+            None
+        };
+        let pressure = ((touch.touchMask & TOUCH_MASK_PRESSURE) != 0)
+            .then_some(touch.pressure.min(1024));
+        return Some(PointerSample {
+            device: anyremote_session::PointerDevice::Touch,
+            id: pointer_id,
+            phase,
+            surface,
+            contact_size,
+            pressure,
+            tilt: None,
+            rotation: None,
+            pen_flags: 0,
+        });
+    }
+
+    if kind == PT_PEN {
+        let mut pen = POINTER_PEN_INFO::default();
+        // SAFETY: read-only Win32 query for live PT_PEN pointer message.
+        unsafe { GetPointerPenInfo(pointer_id, &mut pen) }.ok()?;
+        let flags = pen.pointerInfo.pointerFlags;
+        let phase = match message {
+            WM_POINTERDOWN => anyremote_session::PointerPhase::Down,
+            WM_POINTERUPDATE => {
+                if flags.contains(POINTER_FLAG_INCONTACT) {
+                    anyremote_session::PointerPhase::Update
+                } else {
+                    anyremote_session::PointerPhase::Hover
+                }
+            }
+            WM_POINTERUP => {
+                if flags.contains(POINTER_FLAG_INRANGE) {
+                    anyremote_session::PointerPhase::Hover
+                } else {
+                    anyremote_session::PointerPhase::Up
+                }
+            }
+            WM_POINTERLEAVE => anyremote_session::PointerPhase::Up,
+            WM_POINTERCAPTURECHANGED => anyremote_session::PointerPhase::Cancel,
+            _ => return None,
+        };
+        let mut local = pen.pointerInfo.ptPixelLocation;
+        // SAFETY: Windows delivers PMv2 physical screen coordinates; convert to surface client space.
+        if !unsafe { ScreenToClient(hwnd, &mut local) }.as_bool() {
+            return None;
+        }
+        let surface = SurfacePoint::capture(
+            hwnd,
+            [local.x, local.y],
+            WPARAM(0),
+            phase == anyremote_session::PointerPhase::Down,
+        );
+        let pressure =
+            ((pen.penMask & PEN_MASK_PRESSURE) != 0).then_some(pen.pressure.min(1024));
+        let tilt = ((pen.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y)) != 0)
+            .then_some([pen.tiltX.clamp(-90, 90), pen.tiltY.clamp(-90, 90)]);
+        let rotation = ((pen.penMask & PEN_MASK_ROTATION) != 0).then_some(pen.rotation % 360);
+        return Some(PointerSample {
+            device: anyremote_session::PointerDevice::Pen,
+            id: pointer_id,
+            phase,
+            surface,
+            contact_size: None,
+            pressure,
+            tilt,
+            rotation,
+            pen_flags: pen.penFlags & 0x7,
+        });
+    }
+
+    None
 }
 
 unsafe extern "system" fn surface_proc(
@@ -580,6 +737,42 @@ unsafe extern "system" fn surface_proc(
                 enqueue(Event::Key(raw));
             }
             return LRESULT(0);
+        }
+        WM_POINTERACTIVATE
+            if POINTER_INPUT_ENABLED.load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            let pointer_id = (wparam.0 & 0xffff) as u32;
+            let mut kind = POINTER_INPUT_TYPE::default();
+            // SAFETY: read-only Win32 pointer type query for active WM_POINTERACTIVATE.
+            if unsafe { GetPointerType(pointer_id, &mut kind) }.is_ok()
+                && (kind == PT_TOUCH || kind == PT_PEN)
+            {
+                return LRESULT(PA_ACTIVATE as isize);
+            }
+        }
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED
+        | WM_POINTERLEAVE
+            if POINTER_INPUT_ENABLED.load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            let pointer_id = (wparam.0 & 0xffff) as u32;
+            let mut kind = POINTER_INPUT_TYPE::default();
+            // SAFETY: read-only Win32 pointer type query; mouse/touchpad keep WM_MOUSE* path.
+            if unsafe { GetPointerType(pointer_id, &mut kind) }.is_ok()
+                && (kind == PT_TOUCH || kind == PT_PEN)
+            {
+                if let Some(sample) = capture_wm_pointer(hwnd, message, pointer_id, kind) {
+                    if sample.phase == anyremote_session::PointerPhase::Down {
+                        // SAFETY: focus our own viewer surface window on direct touch/pen tap.
+                        unsafe {
+                            let _ = SetFocus(Some(hwnd));
+                        }
+                    }
+                    enqueue(Event::Pointer(sample));
+                }
+                // Returning 0 suppresses legacy Windows mouse promotion so touch/pen
+                // never synthesize duplicate WM_LBUTTONDOWN / WM_MOUSEMOVE events.
+                return LRESULT(0);
+            }
         }
         WM_MOUSEMOVE => {
             let sample = SurfacePoint::capture(hwnd, point(lparam), wparam, false);

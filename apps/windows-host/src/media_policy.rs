@@ -86,6 +86,90 @@ pub const ACTIVE_MAX_IN_FLIGHT: u8 = anyremote_session::media::MAX_ACTIVE_VIDEO_
 /// Parked/occluded attachment in-flight frame pipeline ceiling.
 pub const BACKGROUND_MAX_IN_FLIGHT: u8 = 1;
 
+/// Sustained real wire bandwidth budget for a visible unfocused (`Background`)
+/// window (`3.6 Mbps` = `450 KB/s`). Low-change or low-FPS background windows
+/// stay well under this budget and encode with Active-grade CBR headroom + low
+/// QP so text and UI updates are immediately crisp; sustained heavy background
+/// video drains the bucket and steps down to the `Background` CBR cap.
+pub const BACKGROUND_BANDWIDTH_BYTES_PER_SEC: u64 = 450_000;
+/// Floor for the background bandwidth budget under severe congestion (~0.96 Mbps).
+pub const BACKGROUND_BANDWIDTH_FLOOR_BYTES_PER_SEC: u64 = 120_000;
+/// Burst allowance (1.0 s of sustained budget) so an initial HD IDR and short
+/// UI updates never throttle.
+pub const BACKGROUND_BANDWIDTH_BURST_BYTES: f64 = 450_000.0;
+const BACKGROUND_HD_LOW_WATER_BYTES: f64 = 90_000.0;
+const BACKGROUND_HD_HIGH_WATER_BYTES: f64 = 270_000.0;
+/// Adaptive rate-scale floor below which background windows yield all headroom
+/// to the active window rather than encoding HD background frames.
+pub const BACKGROUND_HD_MIN_RATE_SCALE_PCT: u8 = 60;
+
+/// Token-bucket real-bandwidth limiter for visible `Background` streams.
+#[derive(Debug, Clone)]
+pub struct BackgroundBandwidthBudget {
+    tokens: f64,
+    last_refill: Instant,
+    hd_allowed: bool,
+}
+
+impl Default for BackgroundBandwidthBudget {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl BackgroundBandwidthBudget {
+    /// Creates a full-burst background bandwidth budget anchored at `now`.
+    pub fn new(now: Instant) -> Self {
+        Self {
+            tokens: BACKGROUND_BANDWIDTH_BURST_BYTES,
+            last_refill: now,
+            hd_allowed: true,
+        }
+    }
+
+    fn refill(&mut self, now: Instant, rate_scale_pct: u8) {
+        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if dt <= 0.0 {
+            return;
+        }
+        self.last_refill = now;
+        let scaled_bps = ((BACKGROUND_BANDWIDTH_BYTES_PER_SEC
+            .saturating_mul(u64::from(rate_scale_pct.clamp(MIN_RATE_SCALE_PCT, 100))))
+            / 100)
+            .max(BACKGROUND_BANDWIDTH_FLOOR_BYTES_PER_SEC);
+        self.tokens = (self.tokens + dt * scaled_bps as f64).min(BACKGROUND_BANDWIDTH_BURST_BYTES);
+        if !self.hd_allowed && self.tokens >= BACKGROUND_HD_HIGH_WATER_BYTES {
+            self.hd_allowed = true;
+        }
+    }
+
+    /// Whether the next visible `Background` frame should encode with
+    /// Active-grade CBR headroom and crisp QP instead of throttled CBR.
+    pub fn hd_allowed(&mut self, now: Instant, rate_scale_pct: u8) -> bool {
+        self.refill(now, rate_scale_pct);
+        self.hd_allowed && rate_scale_pct >= BACKGROUND_HD_MIN_RATE_SCALE_PCT
+    }
+
+    /// Charge actual encoded bytes of a completed `Background` frame. Returns
+    /// `true` on the rising edge when the budget refills back into HD mode.
+    pub fn record_frame(&mut self, encoded_bytes: usize, now: Instant, rate_scale_pct: u8) -> bool {
+        let was_hd = self.hd_allowed;
+        self.refill(now, rate_scale_pct);
+        self.tokens = (self.tokens - encoded_bytes as f64).max(0.0);
+        if self.hd_allowed && self.tokens < BACKGROUND_HD_LOW_WATER_BYTES {
+            self.hd_allowed = false;
+        }
+        !was_hd && self.hd_allowed
+    }
+
+    /// Resets the bucket to full burst headroom and HD mode.
+    pub fn reset(&mut self, now: Instant) {
+        self.tokens = BACKGROUND_BANDWIDTH_BURST_BYTES;
+        self.last_refill = now;
+        self.hd_allowed = true;
+    }
+}
+
 /// Choose WGC's `MinUpdateInterval` producer cap (`max_fps`) for an active
 /// capture given its display's refresh rate in Hz.
 ///
@@ -369,6 +453,7 @@ impl AdaptiveRateController {
     const CWND_CAP_MIN_QDELAY_MS: u64 = 15;
 
     /// Create a fresh controller initialized at 100% scale.
+    /// Creates a full-burst background bandwidth budget anchored at `now`.
     pub fn new(now: Instant) -> Self {
         Self {
             scale_pct: 100,
@@ -561,8 +646,14 @@ impl AdaptiveRateController {
 
         // Gate congestion backoff on active sending load so idle Wi-Fi power-save
         // RTT inflation never crushes bitrate, while requiring sustained streaks
-        // (500-750 ms) so routine Wi-Fi contention spikes pass untouched.
-        let high_loss = active_load && delta_lost.saturating_mul(100) >= delta_sent * 4;
+        // (500-750 ms) so routine Wi-Fi contention spikes pass untouched. Severe
+        // >= 10% packet loss (e.g. 5G cellular policer even at low scaled bitrate)
+        // is also tracked at moderate packet volume so scale cannot snap to 100%.
+        let severe_loss = delta_sent >= 20
+            && delta_lost >= 8
+            && delta_lost.saturating_mul(100) >= delta_sent * 10;
+        let high_loss =
+            severe_loss || (active_load && delta_lost.saturating_mul(100) >= delta_sent * 4);
         let low_cwnd_loss = active_load
             && delta_cong >= 1
             && queue_delay_ms >= clean_qdelay
@@ -586,7 +677,8 @@ impl AdaptiveRateController {
             self.cwnd_cap_streak = 0;
         }
 
-        let congested = self.loss_or_cwnd_streak >= 2
+        let loss_congested = self.loss_or_cwnd_streak >= 2;
+        let congested = loss_congested
             || self.high_rtt_streak >= 2
             || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT
             || self.cwnd_cap_streak >= Self::CWND_CAP_STREAK_LIMIT;
@@ -594,6 +686,10 @@ impl AdaptiveRateController {
         let can_recover_bandwidth = !active_load || cwnd_bps >= active_target_bps;
 
         let next = if congested {
+            if loss_congested {
+                // Prevent rapid 15% <-> 100% bitrate yo-yoing on policed 5G/WAN links.
+                self.recovery_holdoff_until = Some(now + Duration::from_secs(2));
+            }
             self.clear_streaks();
             let stepped =
                 ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
@@ -788,5 +884,74 @@ mod tests {
         }
         assert_eq!(active_wgc_max_fps_for_refresh(None), 74);
         assert_eq!(active_wgc_max_fps_for_refresh(Some(0)), 74);
+    }
+
+    #[test]
+    fn background_bandwidth_budget_keeps_low_change_hd_and_throttles_sustained_video() {
+        let t0 = Instant::now();
+        let mut budget = BackgroundBandwidthBudget::new(t0);
+
+        // Initial HD IDR (~180 KB) + steady 2 FPS small text updates (~25 KB each = 50 KB/s)
+        // stay well within the 450 KB/s real bandwidth budget -> HD stays enabled indefinitely.
+        assert!(budget.hd_allowed(t0, 100));
+        assert!(!budget.record_frame(180_000, t0, 100));
+        for i in 1..=10 {
+            let t = t0 + Duration::from_millis(i * 500);
+            assert!(budget.hd_allowed(t, 100), "low-FPS tick {i} should remain HD");
+            assert!(!budget.record_frame(25_000, t, 100));
+        }
+
+        // Severe network congestion (<60% rate scale) immediately yields HD to active window.
+        let t_cong = t0 + Duration::from_secs(6);
+        assert!(!budget.hd_allowed(t_cong, 50));
+        assert!(budget.hd_allowed(t_cong, 100));
+
+        // Sustained heavy background video (12 FPS * 80 KB = 960 KB/s > 450 KB/s)
+        // drains the burst bucket and trips hysteresis into throttled mode.
+        let mut throttled = false;
+        let mut t = t_cong;
+        for _ in 0..12 {
+            t += Duration::from_millis(83);
+            let _ = budget.record_frame(80_000, t, 100);
+            if !budget.hd_allowed(t, 100) {
+                throttled = true;
+                break;
+            }
+        }
+        assert!(throttled, "heavy background video must throttle once bucket drains");
+
+        // Stopping motion for 700 ms refills past high-water and recovers HD cleanly.
+        let t_idle = t + Duration::from_millis(700);
+        assert!(budget.hd_allowed(t_idle, 100));
+    }
+
+    #[test]
+    fn policed_5g_loss_arms_holdoff_and_avoids_scale_yoyo() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        rate.seed_min_rtt(23, t0);
+        assert_eq!(rate.sample(t0, 25, 24 * 1024, 100, 0, 0), None);
+
+        // Two consecutive 250 ms windows with 25% policer loss at moderate
+        // packet rate (30 pkts / 250 ms = 120 pps, below Wi-Fi ACTIVE_LOAD_MIN_PPS).
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(250), 28, 24 * 1024, 130, 8, 2),
+            None
+        );
+        let backed_off = rate
+            .sample(t0 + Duration::from_millis(500), 28, 24 * 1024, 160, 17, 4)
+            .expect("sustained severe 5G loss must trigger backoff");
+        assert!(backed_off < 100);
+
+        // Clean sample 1 s later must stay held off (no immediate yo-yo).
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_500), 25, 192 * 1024, 175, 17, 4),
+            None
+        );
+        // After 2 s holdoff expires on a clean link, gradual +10% recovery resumes.
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(2_600), 25, 192 * 1024, 190, 17, 4),
+            Some((backed_off + 10).min(100))
+        );
     }
 }

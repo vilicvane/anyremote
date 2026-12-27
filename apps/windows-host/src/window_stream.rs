@@ -571,7 +571,17 @@ impl WindowStream {
                 .iter()
                 .find(|m| m.target.id().value() == wire.window_id)
             {
-                match member.target.snapshot() {
+                let live_result = {
+                    let mut last = member.target.snapshot();
+                    for _ in 0..3 {
+                        if !matches!(last, Err(anyremote_windows_control::Error::StateChanged)) {
+                            break;
+                        }
+                        last = member.target.snapshot();
+                    }
+                    last
+                };
+                match live_result {
                     Ok(live) => {
                         let live_spec = SurfaceSpec::from_snapshot(&live);
                         let exact_match = if allow_translation {
@@ -607,6 +617,11 @@ impl WindowStream {
                             valid = false;
                             break;
                         }
+                    }
+                    Err(anyremote_windows_control::Error::StateChanged) if member.no_activate => {
+                        // Mid-SetWindowPos race on a sliding non-activating
+                        // hover card: keep the honest captured frame without
+                        // failing bind or forcing an IDR.
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -812,6 +827,58 @@ impl WindowStream {
     /// trajectory, or disappearing in the window family do not steal capture
     /// from the root. Reject only if an owned surface that receives pointer
     /// input covers the pixel.
+    /// Map a presented image-space touch or pen contact to physical host screen
+    /// pixels. Opening `Down`/`Hover` contacts require the point to land inside
+    /// a live captured surface of the window family (including nonclient caption
+    /// bars so touch tab/window drags work naturally); continuing `Update`/`Up`/
+    /// `Cancel` contacts track live root translation without dropping mid-swipe.
+    pub fn pointer_screen(
+        &self,
+        mapping_id: u64,
+        point: [i32; 2],
+        require_in_family: bool,
+    ) -> Result<anyremote_windows_control::ScreenPoint> {
+        let mapping = self
+            .mappings
+            .iter()
+            .find(|m| m.id == mapping_id)
+            .or_else(|| (!require_in_family).then(|| self.mappings.back()).flatten())
+            .context("mapping is retired or was never published")?;
+        let base_x = i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?;
+        let base_y = i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?;
+        if require_in_family {
+            let in_family = mapping
+                .snapshots
+                .iter()
+                .any(|s| s.enabled && s.window.contains(base_x, base_y));
+            ensure!(
+                in_family,
+                "pointer contact lies outside the captured window family"
+            );
+        }
+        let (dx, dy) = if let Some(presented_root) =
+            mapping.snapshots.iter().find(|s| s.id == self.root.id())
+            && let Ok(live) = self.root.snapshot()
+        {
+            if require_in_family {
+                ensure!(
+                    live.visible && !live.minimized,
+                    "pointer target window is hidden or minimized"
+                );
+            }
+            (
+                live.window.left.saturating_sub(presented_root.window.left),
+                live.window.top.saturating_sub(presented_root.window.top),
+            )
+        } else {
+            (0, 0)
+        };
+        Ok(anyremote_windows_control::ScreenPoint {
+            x: base_x.saturating_add(dx),
+            y: base_y.saturating_add(dy),
+        })
+    }
+
     pub fn source_landing_point(&self, mapping_id: u64, point: [i32; 2]) -> Result<ClientPoint> {
         let m = self
             .mappings

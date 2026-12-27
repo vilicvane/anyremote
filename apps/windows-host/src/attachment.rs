@@ -483,6 +483,60 @@ impl ActiveAttachment {
         Ok(())
     }
 
+    pub fn begin_pointer(
+        &mut self,
+        sequence: u64,
+        epoch: u64,
+        mapping: u64,
+        device: anyremote_session::PointerDevice,
+        contacts: &[anyremote_session::PointerContact],
+    ) -> Result<()> {
+        let native_device = convert_pointer_device(device);
+        match &mut self.view {
+            ViewResources::Window(view) => {
+                let native = map_window_pointer_contacts(&view.stream, mapping, contacts)?;
+                view.input
+                    .begin_pointer(sequence, epoch, native_device, &native)?;
+            }
+            ViewResources::Desktop(view) => {
+                let (snapshot, native) =
+                    map_desktop_pointer_contacts(&view.stream, mapping, contacts)?;
+                view.input.local_mut()?.begin_pointer(
+                    sequence,
+                    epoch,
+                    &snapshot,
+                    native_device,
+                    &native,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pointer_frame(
+        &mut self,
+        epoch: u64,
+        mapping: u64,
+        device: anyremote_session::PointerDevice,
+        contacts: &[anyremote_session::PointerContact],
+    ) -> Result<()> {
+        let native_device = convert_pointer_device(device);
+        match &mut self.view {
+            ViewResources::Window(view) => {
+                let native = map_window_pointer_contacts(&view.stream, mapping, contacts)?;
+                view.input.pointer_frame(epoch, native_device, &native)?;
+            }
+            ViewResources::Desktop(view) => {
+                let (snapshot, native) =
+                    map_desktop_pointer_contacts(&view.stream, mapping, contacts)?;
+                view.input
+                    .local_mut()?
+                    .pointer_frame(epoch, &snapshot, native_device, &native)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn window_id(&self) -> Result<u64> {
         self.identity
             .target
@@ -562,6 +616,103 @@ fn release_lease(
             },
         },
     }
+}
+
+fn convert_pointer_device(
+    device: anyremote_session::PointerDevice,
+) -> anyremote_windows_control::SyntheticPointerDevice {
+    match device {
+        anyremote_session::PointerDevice::Touch => {
+            anyremote_windows_control::SyntheticPointerDevice::Touch
+        }
+        anyremote_session::PointerDevice::Pen => {
+            anyremote_windows_control::SyntheticPointerDevice::Pen
+        }
+    }
+}
+
+fn convert_pointer_phase(
+    phase: anyremote_session::PointerPhase,
+) -> anyremote_windows_control::PointerContactPhase {
+    match phase {
+        anyremote_session::PointerPhase::Hover => {
+            anyremote_windows_control::PointerContactPhase::Hover
+        }
+        anyremote_session::PointerPhase::Down => {
+            anyremote_windows_control::PointerContactPhase::Down
+        }
+        anyremote_session::PointerPhase::Update => {
+            anyremote_windows_control::PointerContactPhase::Update
+        }
+        anyremote_session::PointerPhase::Up => anyremote_windows_control::PointerContactPhase::Up,
+        anyremote_session::PointerPhase::Cancel => {
+            anyremote_windows_control::PointerContactPhase::Cancel
+        }
+    }
+}
+
+fn map_window_pointer_contacts(
+    stream: &WindowStream,
+    mapping: u64,
+    contacts: &[anyremote_session::PointerContact],
+) -> Result<Vec<anyremote_windows_control::PointerContactInput>> {
+    contacts
+        .iter()
+        .map(|contact| {
+            let require_in_family = matches!(
+                contact.phase,
+                anyremote_session::PointerPhase::Down | anyremote_session::PointerPhase::Hover
+            );
+            let screen = stream.pointer_screen(mapping, contact.point, require_in_family)?;
+            Ok(anyremote_windows_control::PointerContactInput {
+                id: contact.id,
+                phase: convert_pointer_phase(contact.phase),
+                screen,
+                contact_size: contact.contact_size,
+                pressure: contact.pressure,
+                tilt: contact.tilt,
+                rotation: contact.rotation,
+                pen_flags: contact.pen_flags,
+            })
+        })
+        .collect()
+}
+
+fn map_desktop_pointer_contacts(
+    stream: &DesktopStream,
+    mapping: u64,
+    contacts: &[anyremote_session::PointerContact],
+) -> Result<(
+    anyremote_windows_control::DisplaySnapshot,
+    Vec<anyremote_windows_control::PointerContactInput>,
+)> {
+    let mut snapshot = None;
+    let mut mapped = Vec::with_capacity(contacts.len());
+    for contact in contacts {
+        let require_inside = matches!(
+            contact.phase,
+            anyremote_session::PointerPhase::Down | anyremote_session::PointerPhase::Hover
+        );
+        let (snap, screen) = stream.pointer_contact(mapping, contact.point, require_inside)?;
+        snapshot = Some(snap);
+        mapped.push(anyremote_windows_control::PointerContactInput {
+            id: contact.id,
+            phase: convert_pointer_phase(contact.phase),
+            screen: ScreenPoint {
+                x: screen[0],
+                y: screen[1],
+            },
+            contact_size: contact.contact_size,
+            pressure: contact.pressure,
+            tilt: contact.tilt,
+            rotation: contact.rotation,
+            pen_flags: contact.pen_flags,
+        });
+    }
+    Ok((
+        snapshot.context("pointer frame contained no contacts")?,
+        mapped,
+    ))
 }
 
 #[cfg(test)]

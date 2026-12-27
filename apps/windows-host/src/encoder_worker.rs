@@ -84,6 +84,7 @@ pub(crate) struct Job {
     pub captured: i64,
     pub keyframe: bool,
     pub idle_settle: bool,
+    pub high_quality_background: bool,
     pub preserve_alpha: bool,
     pub video_tier: VideoTier,
     pub video_codec: anyremote_session::media::VideoCodec,
@@ -189,12 +190,19 @@ impl EncoderWorker {
                             } else {
                                 VideoCodec::H264
                             };
+                            let effective_tier = if job.high_quality_background
+                                && job.video_tier == VideoTier::Background
+                            {
+                                VideoTier::Active
+                            } else {
+                                job.video_tier
+                            };
                             let sized_options = options_for_size(
                                 &options,
                                 desired_codec,
                                 size,
                                 desired_alpha,
-                                job.video_tier,
+                                effective_tier,
                                 job.rate_scale_pct,
                             );
                             let mut active_codec = desired_codec;
@@ -230,7 +238,7 @@ impl EncoderWorker {
                                             VideoCodec::H264,
                                             size,
                                             desired_alpha,
-                                            job.video_tier,
+                                            effective_tier,
                                             job.rate_scale_pct,
                                         );
                                         target_bitrate = (
@@ -319,7 +327,7 @@ impl EncoderWorker {
                                     active_codec,
                                     size,
                                     desired_alpha,
-                                    job.video_tier,
+                                    effective_tier,
                                     job.rate_scale_pct,
                                 );
                                 let reconfig_result = active.encoder.reconfigure(
@@ -344,7 +352,7 @@ impl EncoderWorker {
                                             VideoCodec::H264,
                                             size,
                                             desired_alpha,
-                                            job.video_tier,
+                                            effective_tier,
                                             job.rate_scale_pct,
                                         );
                                         target_bitrate = (
@@ -396,9 +404,16 @@ impl EncoderWorker {
                             if job.keyframe {
                                 active.encoder.request_keyframe();
                             }
-                            let _ = active
-                                .encoder
-                                .set_max_qp(job.idle_settle.then_some(16));
+                            let desired_max_qp = if job.idle_settle {
+                                Some(16)
+                            } else if job.high_quality_background
+                                && job.video_tier == VideoTier::Background
+                            {
+                                Some(22)
+                            } else {
+                                None
+                            };
+                            let _ = active.encoder.set_max_qp(desired_max_qp);
                             let timestamp = job.captured.max(
                                 active
                                     .last_timestamp

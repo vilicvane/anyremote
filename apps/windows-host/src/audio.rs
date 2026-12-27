@@ -25,7 +25,14 @@ use windows::Win32::{
 };
 
 pub(crate) mod native;
-const MAX_CAPTURES: usize = anyremote_session::MAX_MAPPED_WINDOWS;
+const MAX_CAPTURES: usize = anyremote_session::MAX_MAPPED_WINDOWS + 16;
+
+/// Authorized native capture source for an audio slot.
+#[derive(Clone)]
+pub(crate) enum AudioTarget {
+    Window(TrackedWindow),
+    TrayProcess { icon_id: String, pid: u32 },
+}
 
 #[derive(Debug)]
 pub(crate) struct AudioBusy(&'static str);
@@ -146,7 +153,7 @@ impl Mailbox {
 
 struct Slot {
     scope: Scope,
-    target: TrackedWindow,
+    target: AudioTarget,
     start_request: Option<RequestId>,
     stop_request: Option<RequestId>,
     admitted: Arc<AtomicBool>,
@@ -235,6 +242,53 @@ impl Audio {
     ) -> Result<u64> {
         self.check_start(connection, attachment)?;
         target.validate()?;
+        self.start_target(
+            connection,
+            request,
+            attachment,
+            AudioTarget::Window(target),
+            profile,
+            direct_sender,
+        )
+    }
+
+    pub(crate) fn start_tray_process(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        icon_id: String,
+        pid: u32,
+        profile: AudioProfile,
+        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+    ) -> Result<u64> {
+        self.check_start(connection, attachment)?;
+        ensure!(pid != 0, "tray audio process ID must be nonzero");
+        if self.slots.values().any(|s| {
+            s.scope.connection == connection
+                && matches!(&s.target, AudioTarget::TrayProcess { icon_id: existing, .. } if existing == &icon_id)
+        }) {
+            return Err(AudioBusy("tray audio is already active for this icon").into());
+        }
+        self.start_target(
+            connection,
+            request,
+            attachment,
+            AudioTarget::TrayProcess { icon_id, pid },
+            profile,
+            direct_sender,
+        )
+    }
+
+    fn start_target(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        target: AudioTarget,
+        profile: AudioProfile,
+        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+    ) -> Result<u64> {
         let generation = self.next;
         self.next = self
             .next
@@ -290,11 +344,13 @@ impl Audio {
         #[cfg(not(test))]
         let thread = spawn_native()?;
         #[cfg(test)]
-        let thread = if let Some(starts) = &self.test_starts {
+        let thread = if let Some(starts) = &self.test_starts
+            && let AudioTarget::Window(window_target) = &target
+        {
             tests::Spawn {
                 scope,
                 request,
-                target: target.clone(),
+                target: window_target.clone(),
                 cancelled: cancelled.clone(),
                 mailbox: mailbox.clone(),
                 grant: grant.clone(),
@@ -364,7 +420,7 @@ impl Audio {
 
     /// No permission is derived here. The actor checks its current catalog and
     /// session grant; this independently checks the retained native lifetime.
-    pub(crate) fn scopes(&self) -> Vec<(Scope, TrackedWindow)> {
+    pub(crate) fn scopes(&self) -> Vec<(Scope, AudioTarget)> {
         self.slots
             .values()
             .map(|s| (s.scope, s.target.clone()))
@@ -495,7 +551,7 @@ fn wake(event: &OwnedHandle) {
 #[allow(clippy::too_many_arguments)]
 fn capture(
     scope: Scope,
-    target: &TrackedWindow,
+    target: &AudioTarget,
     admitted: &AtomicBool,
     cancelled: &AtomicBool,
     cancellation: &Cancellation,
@@ -507,10 +563,15 @@ fn capture(
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
-    let pid = native::process_id(target)?;
+    let pid = match target {
+        AudioTarget::Window(win) => native::process_id(win)?,
+        AudioTarget::TrayProcess { pid, .. } => *pid,
+    };
     let process = crate::native::ProcessLease::open(pid)?;
     native::same_logon(process.handle())?;
-    target.validate()?;
+    if let AudioTarget::Window(win) = target {
+        win.validate()?;
+    }
     ensure!(process.alive(), "APP audio process exited before capture");
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
@@ -519,7 +580,9 @@ fn capture(
         Source::ProcessTree(NonZeroU32::new(pid).context("zero APP process")?),
         Processing::System,
     )?;
-    target.validate()?;
+    if let AudioTarget::Window(win) = target {
+        win.validate()?;
+    }
     ensure!(
         process.alive(),
         "APP audio process exited during activation"
@@ -546,7 +609,12 @@ fn capture(
             return ControlFlow::Break(());
         }
         let result = (|| -> Result<()> {
-            target.validate()?;
+            match target {
+                AudioTarget::Window(win) => win.validate()?,
+                AudioTarget::TrayProcess { .. } => {
+                    ensure!(process.alive(), "tray audio process exited");
+                }
+            }
             let Some(resumed) = silence_gate.admit(&packet) else {
                 return Ok(());
             };

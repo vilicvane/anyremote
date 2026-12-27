@@ -410,7 +410,10 @@ impl Runtime {
                 });
             }
             let resetting = matches!(&route.request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
-                || matches!(route.request.command, InputCommand::BeginClick { .. });
+                || matches!(
+                    route.request.command,
+                    InputCommand::BeginClick { .. } | InputCommand::BeginPointer { .. }
+                );
             if resetting {
                 if self.text.generation(route.request.attachment).is_some() {
                     self.release_view();
@@ -498,6 +501,42 @@ impl Runtime {
                     delta: *delta,
                     horizontal: *horizontal,
                 },
+                InputCommand::BeginPointer {
+                    sequence,
+                    epoch,
+                    mapping_id,
+                    device,
+                    contacts,
+                } => {
+                    let mapped = map_broker_pointer_contacts(&view.stream, *mapping_id, contacts)?;
+                    wire::InputOp::BeginPointer {
+                        sequence: *sequence,
+                        epoch: *epoch,
+                        mapping_id: *mapping_id,
+                        device: match device {
+                            anyremote_session::PointerDevice::Touch => wire::PointerDevice::Touch,
+                            anyremote_session::PointerDevice::Pen => wire::PointerDevice::Pen,
+                        },
+                        contacts: mapped,
+                    }
+                }
+                InputCommand::PointerFrame {
+                    epoch,
+                    mapping_id,
+                    device,
+                    contacts,
+                } => {
+                    let mapped = map_broker_pointer_contacts(&view.stream, *mapping_id, contacts)?;
+                    wire::InputOp::PointerFrame {
+                        epoch: *epoch,
+                        mapping_id: *mapping_id,
+                        device: match device {
+                            anyremote_session::PointerDevice::Touch => wire::PointerDevice::Touch,
+                            anyremote_session::PointerDevice::Pen => wire::PointerDevice::Pen,
+                        },
+                        contacts: mapped,
+                    }
+                }
                 InputCommand::Release
                 | InputCommand::Text { .. }
                 | InputCommand::Hover { .. }
@@ -861,6 +900,39 @@ impl Runtime {
             .as_ref()
             .map_or(0, |broker| broker.borrow().notice_seq())
     }
+}
+
+fn map_broker_pointer_contacts(
+    stream: &crate::desktop_stream::DesktopStream,
+    mapping_id: u64,
+    contacts: &[anyremote_session::PointerContact],
+) -> Result<Vec<wire::PointerContact>> {
+    contacts
+        .iter()
+        .map(|contact| {
+            let require_inside = matches!(
+                contact.phase,
+                anyremote_session::PointerPhase::Down | anyremote_session::PointerPhase::Hover
+            );
+            let (_, screen) = stream.pointer_contact(mapping_id, contact.point, require_inside)?;
+            Ok(wire::PointerContact {
+                id: contact.id,
+                phase: match contact.phase {
+                    anyremote_session::PointerPhase::Hover => wire::PointerPhase::Hover,
+                    anyremote_session::PointerPhase::Down => wire::PointerPhase::Down,
+                    anyremote_session::PointerPhase::Update => wire::PointerPhase::Update,
+                    anyremote_session::PointerPhase::Up => wire::PointerPhase::Up,
+                    anyremote_session::PointerPhase::Cancel => wire::PointerPhase::Cancel,
+                },
+                screen,
+                contact_size: contact.contact_size,
+                pressure: contact.pressure,
+                tilt: contact.tilt,
+                rotation: contact.rotation,
+                pen_flags: contact.pen_flags,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

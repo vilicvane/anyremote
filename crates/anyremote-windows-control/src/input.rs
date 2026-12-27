@@ -25,9 +25,14 @@ mod desktop_input;
 mod gesture;
 #[cfg(test)]
 mod held_move_tests;
+mod pointer;
 mod root_motion;
 mod source_capture;
 mod workspace_drag;
+pub use pointer::{
+    ALLOWED_PEN_FLAGS, MAX_TOUCH_CONTACTS, PointerContactInput, PointerContactPhase,
+    SyntheticPointerDevice,
+};
 pub use workspace_drag::{DragWorkspace, WorkspaceDragInput};
 pub(crate) mod system_drag;
 use capture::PointerOrigin;
@@ -369,6 +374,7 @@ enum PointerTarget {
 pub struct InputController {
     keyboard: KeyboardReceiver<NativeKeyboard>,
     buttons: Buttons,
+    synthetic_pointers: pointer::SyntheticPointers,
     // Provenance only. Buttons remains the sole accepted-DOWN state.
     pointer_targets: Vec<(Button, PointerTarget)>,
     captured_control: Option<source_capture::Position>,
@@ -706,6 +712,7 @@ impl InputController {
                 foreground: RefCell::new(None),
             }),
             buttons: Buttons::default(),
+            synthetic_pointers: pointer::SyntheticPointers::default(),
             pointer_targets: Vec::new(),
             captured_control: None,
             gesture: RefCell::default(),
@@ -2050,6 +2057,41 @@ impl InputController {
         .map_err(|error| self.fail(error))
     }
 
+    /// Inject an atomic multi-touch (`PT_TOUCH`) or stylus/pen (`PT_PEN`) frame
+    /// in physical screen coordinates while synchronized on this epoch.
+    pub fn pointer_frame(
+        &mut self,
+        epoch: u64,
+        device: SyntheticPointerDevice,
+        contacts: &[PointerContactInput],
+    ) -> Result<(), ControlError> {
+        self.check_epoch(epoch)?;
+        let result = (|| {
+            self.desktop.ensure_active()?;
+            self.synthetic_pointers.inject(device, contacts)
+        })();
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Establish a fresh input epoch and inject the opening touch or pen frame
+    /// in one atomic step (parallel to [`Self::begin_click`] for mouse).
+    pub fn begin_pointer(
+        &mut self,
+        sequence: u64,
+        epoch: u64,
+        device: SyntheticPointerDevice,
+        contacts: &[PointerContactInput],
+    ) -> Result<KeyboardState, ControlError> {
+        self.keyboard(sequence, &[KeyboardEvent::KeyboardReset { epoch }])?;
+        self.pointer_frame(epoch, device, contacts)?;
+        Ok(self.keyboard_state())
+    }
+
+    /// Whether this controller currently owns any live synthetic touch or pen contacts.
+    pub fn has_active_pointer_contacts(&self) -> bool {
+        self.synthetic_pointers.has_active_contacts()
+    }
+
     /// Invalidates synchronization and attempts accepted key/button UPs.
     /// Cancels native capture before mouse UPs. Window scopes request a 100 ms
     /// native timeout, which Windows may ignore for shared input queues.
@@ -2062,8 +2104,9 @@ impl InputController {
     /// Failed releases stay owned and can be retried on the original desktop.
     pub fn release_all(&mut self) -> Result<(), CleanupError> {
         self.captured_control = None;
+        let synthetic_pointer = self.synthetic_pointers.release_all().err();
         let keyboard = self.keyboard.release_all().err();
-        let pointer = self.release_pointer().err();
+        let pointer = self.release_pointer().err().or(synthetic_pointer);
         if keyboard.is_none() && pointer.is_none() {
             Ok(())
         } else {

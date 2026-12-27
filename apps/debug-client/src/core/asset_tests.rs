@@ -31,7 +31,7 @@ fn reply(request_id: RequestId, window_id: u64) -> ServerEvent {
 }
 
 #[test]
-fn attention_only_reaches_an_existing_authorized_mapping_once() {
+fn attention_reaches_authorized_catalog_windows_once_and_respects_authority() {
     let mut core = catalog();
     let window = Attachment {
         id: 7,
@@ -41,12 +41,9 @@ fn attention_only_reaches_an_existing_authorized_mapping_once() {
             window_id: 20,
         },
     };
-    let flash = |core: &mut ClientCore| {
-        core.server(
-            ServerEvent::WindowAttention { window_id: 20 },
-            Instant::now(),
-        )
-        .unwrap();
+    let flash = |core: &mut ClientCore, window_id: u64| {
+        core.server(ServerEvent::WindowAttention { window_id }, Instant::now())
+            .unwrap();
         core.take_effects()
             .into_iter()
             .filter(|effect| {
@@ -54,26 +51,23 @@ fn attention_only_reaches_an_existing_authorized_mapping_once() {
                     effect,
                     Effect::WindowAttention {
                         connection_id: 1,
-                        window_id: 20
-                    }
+                        window_id: wid
+                    } if *wid == window_id
                 )
             })
             .count()
     };
-    assert_eq!(flash(&mut core), 0);
-    core.retained.insert(7, window.clone());
-    assert_eq!(flash(&mut core), 1);
+    // Authorized unmapped catalog roots also emit attention so the taskbar
+    // launcher icon and preview strip can reflect remote flashing.
+    assert_eq!(flash(&mut core, 20), 1);
+    // Unknown window IDs outside the authorized catalog are ignored.
+    assert_eq!(flash(&mut core, 999), 0);
+    // Mapped catalog roots continue to emit attention once.
+    core.retained.insert(7, window);
+    assert_eq!(flash(&mut core, 20), 1);
+    // Dropping input-desktop authority suppresses all attention events.
     core.input_desktop = None;
-    assert_eq!(flash(&mut core), 0);
-    core.input_desktop = Some((2, anyremote_session::InputDesktopState::DefaultActive));
-    core.retained.insert(
-        7,
-        Attachment {
-            connection_id: 2,
-            ..window
-        },
-    );
-    assert_eq!(flash(&mut core), 0);
+    assert_eq!(flash(&mut core, 20), 0);
     assert!(core.take_effects().is_empty());
 }
 

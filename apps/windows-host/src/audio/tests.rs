@@ -123,7 +123,7 @@ impl Audio {
             generation,
             Slot {
                 scope,
-                target: target.clone(),
+                target: AudioTarget::Window(target.clone()),
                 start_request: RequestId::new(71),
                 stop_request: None,
                 admitted: Arc::new(AtomicBool::new(false)),
@@ -445,7 +445,7 @@ fn stop_revokes_queued_delivery_immediately_but_waits_for_original_thread_exit()
         9,
         Slot {
             scope: scope(),
-            target,
+            target: AudioTarget::Window(target),
             start_request: RequestId::new(3),
             stop_request: None,
             admitted: Arc::new(AtomicBool::new(false)),

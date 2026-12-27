@@ -1,7 +1,11 @@
 //! Actor-side APP audio authority. PCM never creates or renews a window grant.
 use super::*;
-use crate::audio::{Notice, Scope};
+use crate::audio::{AudioTarget, Notice, Scope};
 use anyremote_session::audio::AudioProfile;
+
+/// High-bit synthetic attachment namespace for mapped tray-icon audio streams
+/// so they never collide with normal window/desktop attachment IDs (`1..`).
+pub(super) const TRAY_AUDIO_ATTACHMENT_BASE: u64 = 1u64 << 60;
 
 /// No WASAPI worker, generation, or packet grant exists until admission succeeds.
 pub(super) struct PendingStart {
@@ -118,6 +122,67 @@ impl Runtime {
                         deadline: Instant::now() + Duration::from_secs(5),
                     },
                 );
+            }
+            Command::StartTrayAudio {
+                ref icon_id,
+                profile,
+            } => {
+                if !self.app_audio
+                    || !self.desktop_authorized
+                    || !self.authority.allowed()
+                    || !self.ordinary_desktop_ready()
+                {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(
+                                ErrorCode::Unavailable,
+                                "tray process audio is not currently authorized",
+                            ),
+                        },
+                    );
+                    return Ok(true);
+                }
+                let Some(pid) = self.tray.watched_icon_pid(connection, icon_id) else {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(
+                                ErrorCode::Unavailable,
+                                "tray icon is not watched or has no live owning process",
+                            ),
+                        },
+                    );
+                    return Ok(true);
+                };
+                let attachment = self.next_tray_audio_attachment;
+                self.next_tray_audio_attachment = self
+                    .next_tray_audio_attachment
+                    .checked_add(1)
+                    .context("tray audio attachment namespace exhausted")?;
+                let direct_sender = self.clients.get(&connection).map(|c| c.audio.clone());
+                if let Err(error) = self.audio.start_tray_process(
+                    connection,
+                    request.id,
+                    attachment,
+                    icon_id.clone(),
+                    pid,
+                    profile,
+                    direct_sender,
+                ) {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(control_error_code(&error), error),
+                        },
+                    );
+                }
             }
             Command::StopAppAudio {
                 attachment,
@@ -301,13 +366,24 @@ impl Runtime {
         {
             self.advance_audio_start(connection, attachment);
         }
-        for (scope, original) in self.audio.scopes() {
-            if !self.app_audio
-                || !self
-                    .retained_audio_root(scope.connection, scope.attachment)
-                    .is_ok_and(|current| current.id() == original.id())
-                || original.validate().is_err()
-            {
+        for (scope, target) in self.audio.scopes() {
+            let valid = match target {
+                AudioTarget::Window(original) => {
+                    self.app_audio
+                        && self
+                            .retained_audio_root(scope.connection, scope.attachment)
+                            .is_ok_and(|current| current.id() == original.id())
+                        && original.validate().is_ok()
+                }
+                AudioTarget::TrayProcess { icon_id, pid } => {
+                    self.app_audio
+                        && self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready()
+                        && self.tray.watched_icon_pid(scope.connection, &icon_id) == Some(pid)
+                }
+            };
+            if !valid {
                 self.cancel_audio_attachment(scope.connection, scope.attachment);
             }
         }

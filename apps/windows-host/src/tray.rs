@@ -34,8 +34,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, POINT, RECT,
-            WAIT_OBJECT_0,
+            CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM, POINT,
+            RECT, WAIT_OBJECT_0,
         },
         System::{
             Com::{
@@ -51,9 +51,9 @@ use windows::{
             },
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{
-                CreateEventW, GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
-                WaitForMultipleObjects,
+                CreateEventW, GetCurrentProcessId, GetProcessTimes, INFINITE, OpenProcess,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                SetEvent, WaitForMultipleObjects,
             },
             Variant::VARIANT,
         },
@@ -147,6 +147,9 @@ struct Shared {
     inbox: VecDeque<WorkerCommand>,
     outbox: VecDeque<TrayOutcome>,
     last_icons: Vec<TrayIconInfo>,
+    allowed: bool,
+    watched_by_conn: HashMap<u64, BTreeSet<String>>,
+    live_pids: HashMap<String, u32>,
 }
 
 pub(crate) struct TrayHost {
@@ -165,6 +168,9 @@ impl TrayHost {
             inbox: VecDeque::new(),
             outbox: VecDeque::new(),
             last_icons: Vec::new(),
+            allowed: initial_allowed,
+            watched_by_conn: HashMap::new(),
+            live_pids: HashMap::new(),
         }));
 
         let worker_shared = Arc::clone(&shared);
@@ -193,6 +199,9 @@ impl TrayHost {
                 inbox: VecDeque::new(),
                 outbox: VecDeque::new(),
                 last_icons: Vec::new(),
+                allowed: false,
+                watched_by_conn: HashMap::new(),
+                live_pids: HashMap::new(),
             })),
             wake_event: None,
             reply_event: create_auto_event()?,
@@ -208,6 +217,10 @@ impl TrayHost {
     pub(crate) fn sync_allowed(&mut self, allowed: bool) {
         if self.last_allowed != allowed {
             self.last_allowed = allowed;
+            {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.allowed = allowed;
+            }
             self.send(WorkerCommand::SetAllowed(allowed));
         }
     }
@@ -217,6 +230,10 @@ impl TrayHost {
     }
 
     pub(crate) fn disconnect(&self, connection: u64) {
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.watched_by_conn.remove(&connection);
+        }
         self.send(WorkerCommand::Disconnect(connection));
     }
 
@@ -232,11 +249,36 @@ impl TrayHost {
     }
 
     pub(crate) fn set_watch(&self, connection: u64, request_id: RequestId, icon_ids: Vec<String>) {
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if icon_ids.is_empty() {
+                guard.watched_by_conn.remove(&connection);
+            } else {
+                guard
+                    .watched_by_conn
+                    .insert(connection, icon_ids.iter().cloned().collect());
+            }
+        }
         self.send(WorkerCommand::SetWatch {
             connection,
             request_id,
             icon_ids,
         });
+    }
+
+    /// Returns the verified owning root PID for `icon_id` only when tray
+    /// observation is allowed, `connection` is actively watching `icon_id`,
+    /// and the tray icon is currently live.
+    pub(crate) fn watched_icon_pid(&self, connection: u64, icon_id: &str) -> Option<u32> {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.allowed {
+            return None;
+        }
+        let watched = guard.watched_by_conn.get(&connection)?;
+        if !watched.contains(icon_id) {
+            return None;
+        }
+        guard.live_pids.get(icon_id).copied()
     }
 
     pub(crate) fn activate(
@@ -595,6 +637,10 @@ fn run_worker(
         if let Some(icons) = latest_icons {
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.last_icons = icons.to_vec();
+            guard.live_pids = icons
+                .iter()
+                .filter_map(|i| i.process_id.map(|pid| (i.icon_id.clone(), pid)))
+                .collect();
         }
         if items.is_empty() {
             return;
@@ -665,15 +711,18 @@ fn run_worker(
                     state.reconcile_promotions();
                     let icons: Vec<TrayIconInfo> =
                         state.scan().into_iter().map(|i| i.info).collect();
-                    let changed = state.last_published.as_ref() != Some(&icons);
+                    let delta = diff_tray_icons_for_broadcast(
+                        state.last_published.as_deref(),
+                        &icons,
+                    );
                     state.last_published = Some(icons.clone());
                     outcomes.push(TrayOutcome::Listed {
                         connection,
                         request_id,
-                        icons: icons.clone(),
+                        icons,
                     });
-                    if changed {
-                        outcomes.push(TrayOutcome::Changed { icons });
+                    if let Some(delta_icons) = delta {
+                        outcomes.push(TrayOutcome::Changed { icons: delta_icons });
                     }
                 }
                 WorkerCommand::Activate {
@@ -699,9 +748,11 @@ fn run_worker(
 
         if need_scan && !state.connected.is_empty() {
             let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
-            if state.last_published.as_ref() != Some(&icons) {
-                state.last_published = Some(icons.clone());
-                outcomes.push(TrayOutcome::Changed { icons });
+            if let Some(delta_icons) =
+                diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
+            {
+                state.last_published = Some(icons);
+                outcomes.push(TrayOutcome::Changed { icons: delta_icons });
             }
         }
         push_outcomes(outcomes, state.last_published.as_deref());
@@ -735,10 +786,12 @@ fn run_worker(
             }
             if !state.connected.is_empty() {
                 let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
-                if state.last_published.as_ref() != Some(&icons) {
-                    state.last_published = Some(icons.clone());
+                if let Some(delta_icons) =
+                    diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
+                {
+                    state.last_published = Some(icons);
                     push_outcomes(
-                        vec![TrayOutcome::Changed { icons }],
+                        vec![TrayOutcome::Changed { icons: delta_icons }],
                         state.last_published.as_deref(),
                     );
                 }
@@ -746,15 +799,88 @@ fn run_worker(
         } else if wait.0 != WAIT_OBJECT_0.0 && !state.connected.is_empty() {
             // Periodic active-connection liveness & promoted tooltip check.
             let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
-            if state.last_published.as_ref() != Some(&icons) {
-                state.last_published = Some(icons.clone());
+            if let Some(delta_icons) =
+                diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
+            {
+                state.last_published = Some(icons);
                 push_outcomes(
-                    vec![TrayOutcome::Changed { icons }],
+                    vec![TrayOutcome::Changed { icons: delta_icons }],
                     state.last_published.as_deref(),
                 );
             }
         }
     }
+}
+
+fn select_root_process_id(owner_pids: &[u32]) -> Option<u32> {
+    if owner_pids.is_empty() {
+        return None;
+    }
+    if owner_pids.len() == 1 {
+        return Some(owner_pids[0]);
+    }
+    // For multi-process Chromium/Electron apps (e.g. QQ Music, Discord, Spotify),
+    // pick the earliest-created process among the owning executable's PIDs so
+    // WASAPI `Source::ProcessTree(root_pid)` captures the entire process tree.
+    let mut best = (u64::MAX, owner_pids[0]);
+    for &pid in owner_pids {
+        // SAFETY: read-only process creation timestamp query with immediate CloseHandle.
+        let created = unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+                .is_ok();
+            let _ = CloseHandle(handle);
+            if ok {
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+            } else {
+                u64::MAX
+            }
+        };
+        if created < best.0 {
+            best = (created, pid);
+        }
+    }
+    Some(best.1)
+}
+
+fn diff_tray_icons_for_broadcast(
+    previous: Option<&[TrayIconInfo]>,
+    current: &[TrayIconInfo],
+) -> Option<Vec<TrayIconInfo>> {
+    if previous == Some(current) {
+        return None;
+    }
+    let Some(prev) = previous else {
+        return Some(current.to_vec());
+    };
+    let prev_png: HashMap<&str, &[u8]> = prev
+        .iter()
+        .filter_map(|icon| {
+            icon.icon_png
+                .as_deref()
+                .map(|bytes| (icon.icon_id.as_str(), bytes))
+        })
+        .collect();
+    let delta = current
+        .iter()
+        .map(|icon| {
+            let mut item = icon.clone();
+            if let Some(cur_png) = icon.icon_png.as_deref()
+                && prev_png.get(icon.icon_id.as_str()).copied() == Some(cur_png)
+            {
+                item.icon_png = None;
+                item.icon_png_unchanged = true;
+            }
+            item
+        })
+        .collect();
+    Some(delta)
 }
 
 fn open_notify_settings_key(
@@ -1036,13 +1162,17 @@ fn scan_live_icons(
             resolved_exe.as_deref().map(Path::new),
         );
 
+        let process_id = select_root_process_id(&owner_pids);
+
         let candidate = LiveIcon {
             info: TrayIconInfo {
                 icon_id: key_name,
                 title,
                 app_name,
                 app_group_id,
+                process_id,
                 icon_png,
+                icon_png_unchanged: false,
             },
             rect,
             is_promoted,

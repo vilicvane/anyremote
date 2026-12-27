@@ -311,6 +311,7 @@ struct Runtime {
     app_audio: bool,
     audio: crate::audio::Audio,
     pending_audio_starts: HashMap<(u64, u64), audio::PendingStart>,
+    next_tray_audio_attachment: u64,
     microphone: crate::microphone::Microphone,
     microphone_endpoint: Option<String>,
     display_targets: Vec<TrackedDisplay>,
@@ -525,6 +526,7 @@ pub(crate) fn run(
             app_audio: settings.app_audio,
             audio: crate::audio::Audio::new()?,
             pending_audio_starts: HashMap::new(),
+            next_tray_audio_attachment: audio::TRAY_AUDIO_ATTACHMENT_BASE,
             microphone: crate::microphone::Microphone::new()?,
             microphone_endpoint: settings.microphone_endpoint,
             display_targets: Vec::new(),
@@ -1058,6 +1060,8 @@ impl Runtime {
                             media_controls: self.desktop_authorized,
                             window_occlusion: self.authority.allowed(),
                             video_config: self.authority.allowed(),
+                            tray_audio: self.app_audio && self.desktop_authorized,
+                            pointer_input: self.authority.allowed(),
                             video_codecs: self.video_codecs.clone(),
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
@@ -1243,6 +1247,7 @@ impl Runtime {
         );
         match request.command.clone() {
             Command::StartAppAudio { .. }
+            | Command::StartTrayAudio { .. }
             | Command::StopAppAudio { .. }
             | Command::RequestMicrophone { .. }
             | Command::StopMicrophone { .. } => unreachable!("audio handled above"),
@@ -2739,7 +2744,10 @@ impl Runtime {
                 anyhow::bail!("window input authority ended before button release");
             }
             let resetting = matches!(&request.command, InputCommand::Keyboard { events, .. } if matches!(events.as_slice(), [anyremote_session::KeyboardEvent::KeyboardReset { .. }]))
-                || matches!(request.command, InputCommand::BeginClick { .. });
+                || matches!(
+                    request.command,
+                    InputCommand::BeginClick { .. } | InputCommand::BeginPointer { .. }
+                );
             ensure!(
                 !resetting || !self.view_selection_from(connection, request.attachment),
                 "view selection is pending"
@@ -2921,6 +2929,36 @@ impl Runtime {
                     active.wheel(*epoch, *mapping_id, *point, *delta, *horizontal)?;
                     Ok(None)
                 }
+                InputCommand::BeginPointer {
+                    sequence,
+                    epoch,
+                    mapping_id,
+                    device,
+                    contacts,
+                } => {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputBeginClick,
+                        request.attachment,
+                    );
+                    let active = self.active.as_mut().expect("attachment checked");
+                    active.begin_pointer(*sequence, *epoch, *mapping_id, *device, contacts)?;
+                    active.view.refresh_frame();
+                    Ok(Some(*sequence))
+                }
+                InputCommand::PointerFrame {
+                    epoch,
+                    mapping_id,
+                    device,
+                    contacts,
+                } => {
+                    self.set_stage(
+                        stall_watchdog::Stage::MessageInputPointerMove,
+                        request.attachment,
+                    );
+                    let active = self.active.as_mut().expect("attachment checked");
+                    active.pointer_frame(*epoch, *mapping_id, *device, contacts)?;
+                    Ok(None)
+                }
                 InputCommand::Release
                 | InputCommand::Text { .. }
                 | InputCommand::Hover { .. }
@@ -3025,6 +3063,8 @@ impl Runtime {
                 .iter()
                 .any(|event| matches!(event, anyremote_session::KeyboardEvent::KeyEvent { .. })),
             InputCommand::BeginClick { .. }
+            | InputCommand::BeginPointer { .. }
+            | InputCommand::PointerFrame { .. }
             | InputCommand::PointerMove { .. }
             | InputCommand::Wheel { .. } => true,
             InputCommand::Button { .. } => button_changed,

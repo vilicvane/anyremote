@@ -33,10 +33,11 @@ pub use error::Error;
 pub use geometry::Rect;
 #[cfg(windows)]
 pub use input::{
-    CleanupError, ClientPoint, ControlError, ControlFailure, DesktopInputController, DragVisual,
-    DragWorkspace, HeldPointerBounds, HeldPointerMove, InputController, ScreenPoint,
-    SourcePointerMove, ThreadDragOwner, WorkspaceDragInput, hover_desktop_pointer,
-    hover_desktop_wheel, hover_pointer, hover_wheel,
+    ALLOWED_PEN_FLAGS, CleanupError, ClientPoint, ControlError, ControlFailure,
+    DesktopInputController, DragVisual, DragWorkspace, HeldPointerBounds, HeldPointerMove,
+    InputController, MAX_TOUCH_CONTACTS, PointerContactInput, PointerContactPhase, ScreenPoint,
+    SourcePointerMove, SyntheticPointerDevice, ThreadDragOwner, WorkspaceDragInput,
+    hover_desktop_pointer, hover_desktop_wheel, hover_pointer, hover_wheel,
 };
 #[cfg(windows)]
 pub use window::{TrackedWindow, WindowId, WindowSnapshot, WindowTracker};

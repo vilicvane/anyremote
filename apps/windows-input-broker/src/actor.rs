@@ -737,9 +737,9 @@ impl Actor {
             })?;
         let controller = binding.controller.as_mut().expect("bound controller");
         let keyboard_sequence = match &input {
-            InputOp::Keyboard { sequence, .. } | InputOp::BeginClick { sequence, .. } => {
-                Some(*sequence)
-            }
+            InputOp::Keyboard { sequence, .. }
+            | InputOp::BeginClick { sequence, .. }
+            | InputOp::BeginPointer { sequence, .. } => Some(*sequence),
             _ => None,
         };
         let geometry = &binding.snapshot;
@@ -770,6 +770,27 @@ impl Actor {
                 delta,
                 horizontal,
             } => controller.wheel(epoch, geometry, screen(point), delta, horizontal),
+            InputOp::BeginPointer {
+                sequence,
+                epoch,
+                device,
+                contacts,
+                ..
+            } => {
+                let native = broker_contacts(&contacts);
+                controller
+                    .begin_pointer(sequence, epoch, geometry, broker_device(device), &native)
+                    .map(|_| ())
+            }
+            InputOp::PointerFrame {
+                epoch,
+                device,
+                contacts,
+                ..
+            } => {
+                let native = broker_contacts(&contacts);
+                controller.pointer_frame(epoch, geometry, broker_device(device), &native)
+            }
         };
         binding.status.cleanup = None;
         match result {
@@ -828,6 +849,56 @@ fn screen(point: PresentedPoint) -> ScreenPoint {
         x: point.screen[0],
         y: point.screen[1],
     }
+}
+
+fn broker_device(
+    device: crate::broker_protocol::PointerDevice,
+) -> anyremote_windows_control::SyntheticPointerDevice {
+    match device {
+        crate::broker_protocol::PointerDevice::Touch => {
+            anyremote_windows_control::SyntheticPointerDevice::Touch
+        }
+        crate::broker_protocol::PointerDevice::Pen => {
+            anyremote_windows_control::SyntheticPointerDevice::Pen
+        }
+    }
+}
+
+fn broker_contacts(
+    contacts: &[crate::broker_protocol::PointerContact],
+) -> Vec<anyremote_windows_control::PointerContactInput> {
+    contacts
+        .iter()
+        .map(|c| anyremote_windows_control::PointerContactInput {
+            id: c.id,
+            phase: match c.phase {
+                crate::broker_protocol::PointerPhase::Hover => {
+                    anyremote_windows_control::PointerContactPhase::Hover
+                }
+                crate::broker_protocol::PointerPhase::Down => {
+                    anyremote_windows_control::PointerContactPhase::Down
+                }
+                crate::broker_protocol::PointerPhase::Update => {
+                    anyremote_windows_control::PointerContactPhase::Update
+                }
+                crate::broker_protocol::PointerPhase::Up => {
+                    anyremote_windows_control::PointerContactPhase::Up
+                }
+                crate::broker_protocol::PointerPhase::Cancel => {
+                    anyremote_windows_control::PointerContactPhase::Cancel
+                }
+            },
+            screen: ScreenPoint {
+                x: c.screen[0],
+                y: c.screen[1],
+            },
+            contact_size: c.contact_size,
+            pressure: c.pressure,
+            tilt: c.tilt,
+            rotation: c.rotation,
+            pen_flags: c.pen_flags,
+        })
+        .collect()
 }
 
 fn input_state(controller: &DesktopInputController) -> InputState {

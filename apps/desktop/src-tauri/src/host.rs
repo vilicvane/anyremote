@@ -215,6 +215,7 @@ impl Host {
         let attempt = remotes.allocate()?;
         let handle = app.clone();
         let assets_handle = app.clone();
+        let attention_handle = app.clone();
         let backend = id.to_owned();
         let session = RemoteSession::new(
             config,
@@ -246,6 +247,13 @@ impl Host {
                 let _ = assets_handle.emit_to("main", "window-asset-changed", (&window_id, kind));
                 crate::shell::invalidate_remote_preview(&assets_handle, window_id.clone(), kind);
                 Self::refresh_mapped_asset(&assets_handle, window_id, kind);
+            },
+            move |window_id| {
+                let host = attention_handle.state::<Host>();
+                if host.route(&window_id).is_err() {
+                    return;
+                }
+                crate::shell::request_unmapped_remote_attention(&attention_handle, window_id);
             },
         );
         remotes.begin(id, session)

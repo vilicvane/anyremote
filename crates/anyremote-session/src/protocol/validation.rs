@@ -205,6 +205,7 @@ impl ControlRequest {
             | Command::RequestKeyframe { attachment } => {
                 anyhow::ensure!(attachment != 0, "attachment must be nonzero")
             }
+            Command::StartTrayAudio { ref icon_id, .. } => tray_icon_id(icon_id)?,
             Command::Resize { attachment, size } => anyhow::ensure!(
                 attachment != 0 && size.iter().all(|n| *n > 0 && *n <= 16384),
                 "invalid resize extent or attachment"
@@ -562,10 +563,82 @@ impl InputRequest {
                 anyhow::ensure!(*delta != 0, "hover wheel delta must be nonzero");
                 validate_image_point(*point)?;
             }
+            InputCommand::BeginPointer {
+                sequence,
+                epoch,
+                mapping_id,
+                device,
+                contacts,
+            } => {
+                anyhow::ensure!(
+                    *sequence != 0 && *epoch != 0 && *mapping_id != 0,
+                    "begin-pointer sequence/epoch/mapping must be nonzero"
+                );
+                validate_pointer_contacts(*device, contacts)?;
+            }
+            InputCommand::PointerFrame {
+                epoch,
+                mapping_id,
+                device,
+                contacts,
+            } => {
+                anyhow::ensure!(
+                    *epoch != 0 && *mapping_id != 0,
+                    "pointer frame epoch/mapping must be nonzero"
+                );
+                validate_pointer_contacts(*device, contacts)?;
+            }
             InputCommand::Release => (),
         }
         Ok(())
     }
+}
+
+fn validate_pointer_contacts(
+    device: super::PointerDevice,
+    contacts: &[super::PointerContact],
+) -> anyhow::Result<()> {
+    let max_contacts = match device {
+        super::PointerDevice::Touch => 10,
+        super::PointerDevice::Pen => 1,
+    };
+    anyhow::ensure!(
+        !contacts.is_empty() && contacts.len() <= max_contacts,
+        "invalid pointer contact count"
+    );
+    for (idx, contact) in contacts.iter().enumerate() {
+        anyhow::ensure!(
+            contacts[..idx].iter().all(|other| other.id != contact.id),
+            "duplicate pointer contact ID in frame"
+        );
+        anyhow::ensure!(
+            contact.point[0].abs() <= 16_384 && contact.point[1].abs() <= 16_384,
+            "pointer contact coordinate out of bounds"
+        );
+        if let Some([w, h]) = contact.contact_size {
+            anyhow::ensure!(
+                (1..=512).contains(&w) && (1..=512).contains(&h),
+                "pointer contact size out of bounds"
+            );
+        }
+        if let Some(pressure) = contact.pressure {
+            anyhow::ensure!(pressure <= 1024, "pointer pressure out of bounds");
+        }
+        if let Some([tx, ty]) = contact.tilt {
+            anyhow::ensure!(
+                (-90..=90).contains(&tx) && (-90..=90).contains(&ty),
+                "pointer pen tilt out of bounds"
+            );
+        }
+        if let Some(rotation) = contact.rotation {
+            anyhow::ensure!(rotation < 360, "pointer pen rotation out of bounds");
+        }
+        anyhow::ensure!(
+            contact.pen_flags & !0x7 == 0,
+            "invalid pointer pen flags"
+        );
+    }
+    Ok(())
 }
 
 impl InputSnapshot {

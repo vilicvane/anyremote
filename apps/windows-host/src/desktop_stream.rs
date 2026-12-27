@@ -172,6 +172,39 @@ impl DesktopStream {
         let bounds = MonitorSpec::from_snapshot(&current).bounds;
         Ok((current, screen_point(bounds, point)?))
     }
+
+    /// Map a touch/pen contact to physical display pixels, clamping continuing
+    /// `Update`/`Up`/`Cancel` swipes cleanly to monitor bounds instead of
+    /// stranding an active contact when a finger drags past the bezel.
+    pub fn pointer_contact(
+        &self,
+        mapping_id: u64,
+        point: [i32; 2],
+        require_inside: bool,
+    ) -> Result<(DisplaySnapshot, [i32; 2])> {
+        let mapping = self
+            .mappings
+            .iter()
+            .find(|m| m.id == mapping_id)
+            .or_else(|| (!require_inside).then(|| self.mappings.back()).flatten())
+            .context("mapping is retired or was never published")?;
+        let current = self.target.snapshot()?;
+        if require_inside {
+            ensure!(
+                MonitorSpec::from_snapshot(&current) == MonitorSpec::from_snapshot(&mapping.snapshot),
+                "display changed since the presented mapping"
+            );
+        }
+        let bounds = MonitorSpec::from_snapshot(&current).bounds;
+        let max_x = bounds[2].saturating_sub(bounds[0]).saturating_sub(1).max(0);
+        let max_y = bounds[3].saturating_sub(bounds[1]).saturating_sub(1).max(0);
+        let clamped = if require_inside {
+            point
+        } else {
+            [point[0].clamp(0, max_x), point[1].clamp(0, max_y)]
+        };
+        Ok((current, screen_point(bounds, clamped)?))
+    }
 }
 
 impl Drop for DesktopStream {

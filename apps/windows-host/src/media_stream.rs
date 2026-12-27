@@ -10,6 +10,7 @@ use crate::{
     media_ipc::{DragVisualSpec, VideoTier},
     native,
 };
+use anyremote_windows_host::media_policy::BackgroundBandwidthBudget;
 use anyhow::{Context, Result};
 use anyremote_session::{
     Attachment, Geometry,
@@ -40,6 +41,11 @@ const MAX_INITIAL_BIND_RESTARTS: u8 = 8;
 /// monitor's refresh rate via `active_wgc_max_fps_for_refresh` (`0` = unlimited
 /// on `<= 65 Hz` displays so DWM never skips a VBlank due to `MinUpdateInterval`
 /// jitter; `90` on 120 Hz; `74` on >130 Hz).
+/// Sub-VBlank coalescing window for non-root owned popup `SetWindowPos` moves.
+/// Gives WGC's `FrameArrived` 5 ms to deliver the matching cross-fade texture
+/// so position and content commit atomically in one frame (like native DWM)
+/// while static sliding tooltips still move within 5 ms.
+const POPUP_MOTION_COALESCE: Duration = Duration::from_millis(5);
 const BACKGROUND_MAX_FPS: u16 = 12;
 const OCCLUDED_MAX_FPS: u16 = 2;
 
@@ -125,6 +131,7 @@ struct Surface {
     capture_started_at: Instant,
     last_observed: WindowSnapshot,
     last_layout_revision: u64,
+    pending_move_at: Option<Instant>,
     restarts: u8,
     wgc_frames: u64,
     binding: Binding<Candidate, BoundSurface>,
@@ -220,6 +227,16 @@ impl Surface {
         if let Some(after) = refreshed_snapshot {
             self.last_observed = after;
         }
+        if resolved {
+            self.pending_move_at = None;
+        } else if !self.is_root
+            && self
+                .pending_move_at
+                .is_some_and(|at| at.elapsed() >= POPUP_MOTION_COALESCE)
+        {
+            self.pending_move_at = None;
+            return Ok(true);
+        }
         let (retry_after, max_restarts) = if self.wgc_frames == 0 {
             (INITIAL_NO_FRAME_RETRY_AFTER, MAX_NO_FRAME_RESTARTS)
         } else {
@@ -252,23 +269,31 @@ impl Surface {
     }
 
     fn pending_wait_ms(&self) -> Option<u32> {
-        if self.binding.candidate.is_some() {
-            return Some(16);
-        }
-        let max_restarts = if self.wgc_frames == 0 {
-            MAX_NO_FRAME_RESTARTS
+        let move_wait = self.pending_move_at.map(|at| {
+            (at + POPUP_MOTION_COALESCE)
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .max(1) as u32
+        });
+        let bind_wait = if self.binding.candidate.is_some() {
+            Some(16)
         } else {
-            MAX_INITIAL_BIND_RESTARTS
-        };
-        let missing_current_layout = self
-            .binding
-            .bound
-            .as_ref()
-            .is_none_or(|bound| {
+            let max_restarts = if self.wgc_frames == 0 {
+                MAX_NO_FRAME_RESTARTS
+            } else {
+                MAX_INITIAL_BIND_RESTARTS
+            };
+            let missing_current_layout = self.binding.bound.as_ref().is_none_or(|bound| {
                 self.is_root && bound.snapshot.layout_revision != self.last_layout_revision
             });
-        (missing_current_layout && self.restarts < max_restarts)
-            .then_some(if self.wgc_frames == 0 { 100 } else { 32 })
+            (missing_current_layout && self.restarts < max_restarts)
+                .then_some(if self.wgc_frames == 0 { 100 } else { 32 })
+        };
+        match (move_wait, bind_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn observe(&mut self, snapshot: &WindowSnapshot, allow_translation: bool) -> bool {
         let Some(raw) = &mut self.binding.bound else {
@@ -282,7 +307,13 @@ impl Surface {
                 || raw.snapshot.visible != snapshot.visible;
             raw.snapshot = snapshot.clone();
             raw.origin = origin;
-            return changed;
+            if changed {
+                self.pending_move_at.get_or_insert_with(Instant::now);
+            }
+            // Wait up to `POPUP_MOTION_COALESCE` (5 ms) for WGC's matching
+            // texture before triggering a composite so position + content
+            // commit atomically in one frame without double-encoding.
+            return false;
         }
         if !raw.snapshot.layout_matches(snapshot) {
             return false;
@@ -338,9 +369,14 @@ pub(crate) struct MediaStream {
     /// (`Background` or `Occluded`) so promoting back to `Active` emits one
     /// crisp Active-bitrate IDR instead of retaining low-bitrate static text.
     degraded_reference: bool,
-    /// Actual tier & settle flag of the currently in-flight `EncoderWorker` job
-    /// so tier promotions arriving mid-encode never miss requesting a crisp IDR.
-    in_flight_job: Option<(VideoTier, bool)>,
+    /// Actual `(tier, idle_settle, high_quality_background)` of the currently
+    /// in-flight `EncoderWorker` job so tier promotions arriving mid-encode
+    /// never miss requesting a crisp IDR when truly degraded.
+    in_flight_job: Option<(VideoTier, bool, bool)>,
+    /// Real wire-bandwidth token bucket for visible `Background` windows: low-
+    /// change updates encode at Active-grade HD while sustained heavy video
+    /// steps down to the background CBR cap.
+    bg_budget: BackgroundBandwidthBudget,
     /// Bounded progressive static refinement scheduler so low-bitrate /
     /// congested / scene-switch static images progressively sharpen to crisp
     /// text with zero standing timers once converged.
@@ -396,6 +432,7 @@ impl MediaStream {
             video_tier: options.video_tier,
             degraded_reference: false,
             in_flight_job: None,
+            bg_budget: BackgroundBandwidthBudget::default(),
             refinement: StaticRefinement::default(),
             video_codec: anyremote_session::media::VideoCodec::H264,
             rate_scale_pct: 100,
@@ -428,6 +465,9 @@ impl MediaStream {
         for surface in self.surfaces.values_mut() {
             let max_fps = target_fps_for_hwnd(tier, surface.target.hwnd());
             surface.set_max_fps(max_fps);
+        }
+        if tier == VideoTier::Background {
+            self.bg_budget.reset(Instant::now());
         }
         if tier == VideoTier::Active && self.degraded_reference {
             // Wipe out any blurred Background/Occluded reference picture (for
@@ -535,6 +575,7 @@ impl MediaStream {
                         capture_started_at: Instant::now(),
                         last_observed: member.snapshot.clone(),
                         last_layout_revision: member.snapshot.layout_revision,
+                        pending_move_at: None,
                         restarts: 0,
                         wgc_frames: 0,
                         binding: Binding {
@@ -804,7 +845,12 @@ impl MediaStream {
             geometry: geometry(&scene.root, scene.origin),
             surfaces: scene.wire(),
         };
-        self.in_flight_job = Some((self.video_tier, idle_settle));
+        let high_quality_background = self.video_tier == VideoTier::Background
+            && !idle_settle
+            && self
+                .bg_budget
+                .hd_allowed(Instant::now(), self.rate_scale_pct);
+        self.in_flight_job = Some((self.video_tier, idle_settle, high_quality_background));
         let submit = self.delivery.submit(
             worker,
             image,
@@ -817,6 +863,7 @@ impl MediaStream {
             EncodeParams {
                 preserve_alpha: self.preserve_alpha,
                 idle_settle,
+                high_quality_background,
                 video_tier: self.video_tier,
                 video_codec: self.video_codec,
                 rate_scale_pct: self.rate_scale_pct,
@@ -828,10 +875,10 @@ impl MediaStream {
         submit
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
-        let (encoded_tier, was_settle) = self
+        let (encoded_tier, was_settle, was_hq_bg) = self
             .in_flight_job
             .take()
-            .unwrap_or((self.video_tier, false));
+            .unwrap_or((self.video_tier, false, false));
         let root_id = self.root.id().value();
         let surfaces = &self.surfaces;
         let order = &self.order;
@@ -856,31 +903,52 @@ impl MediaStream {
         if let Some((_, frame)) = &result {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
             let now = Instant::now();
-            if encoded_tier != VideoTier::Active {
-                if self.video_tier == VideoTier::Active {
-                    // Promoted to Active while this Background/Occluded frame was
-                    // still encoding: immediately emit one crisp Active-tier IDR.
-                    self.degraded_reference = false;
-                    self.refinement.cancel();
-                    self.delivery.request_keyframe();
-                } else {
-                    self.degraded_reference = true;
-                    if was_settle {
+            match encoded_tier {
+                VideoTier::Occluded => {
+                    if self.video_tier == VideoTier::Active {
+                        self.degraded_reference = false;
+                        self.refinement.cancel();
+                        self.delivery.request_keyframe();
+                    } else {
+                        self.degraded_reference = true;
+                    }
+                }
+                VideoTier::Background => {
+                    let recovered_hd = self.bg_budget.record_frame(
+                        frame.h264.len(),
+                        now,
+                        self.rate_scale_pct,
+                    );
+                    if !was_hq_bg && !was_settle {
+                        self.degraded_reference = true;
+                    } else if was_hq_bg && frame.header.keyframe {
+                        self.degraded_reference = false;
+                    }
+                    if self.video_tier == VideoTier::Active {
+                        if self.degraded_reference {
+                            self.degraded_reference = false;
+                            self.refinement.cancel();
+                            self.delivery.request_keyframe();
+                        }
+                    } else if was_settle {
                         self.refinement
                             .on_settle_completed(self.video_tier, frame.h264.len(), now);
-                    } else if self.video_tier == VideoTier::Background {
+                    } else if self.video_tier == VideoTier::Background
+                        && (recovered_hd || !was_hq_bg || self.degraded_reference)
+                    {
                         self.refinement.arm(VideoTier::Background, now);
                     }
                 }
-            } else {
-                if frame.header.keyframe {
-                    self.degraded_reference = false;
-                }
-                if was_settle {
-                    self.refinement
-                        .on_settle_completed(self.video_tier, frame.h264.len(), now);
-                } else if self.video_tier == VideoTier::Active {
-                    self.refinement.arm(VideoTier::Active, now);
+                VideoTier::Active => {
+                    if frame.header.keyframe {
+                        self.degraded_reference = false;
+                    }
+                    if was_settle {
+                        self.refinement
+                            .on_settle_completed(self.video_tier, frame.h264.len(), now);
+                    } else if self.video_tier == VideoTier::Active {
+                        self.refinement.arm(VideoTier::Active, now);
+                    }
                 }
             }
         }

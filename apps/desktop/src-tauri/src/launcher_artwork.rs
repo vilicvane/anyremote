@@ -34,6 +34,7 @@ pub(super) struct RemoteArtwork {
     reader: Reader,
     icon: Cell<Demand>,
     thumb: Cell<Demand>,
+    progress: Cell<Demand>,
     icon_image: RefCell<Option<Rc<Image<'static>>>>,
     installed: RefCell<Option<Icon>>,
     thumbnail: RefCell<Option<Rc<Thumbnail>>>,
@@ -50,6 +51,7 @@ impl RemoteArtwork {
             reader,
             icon: Default::default(),
             thumb: Default::default(),
+            progress: Default::default(),
             icon_image: Default::default(),
             installed: Default::default(),
             thumbnail: Default::default(),
@@ -72,7 +74,7 @@ impl RemoteArtwork {
         match kind {
             WindowAssetKind::Icon => Some(&self.icon),
             WindowAssetKind::Thumbnail => Some(&self.thumb),
-            WindowAssetKind::TaskbarProgress => None,
+            WindowAssetKind::TaskbarProgress => Some(&self.progress),
         }
     }
 
@@ -82,12 +84,16 @@ impl RemoteArtwork {
         for (state, kind) in [
             (&self.icon, WindowAssetKind::Icon),
             (&self.thumb, WindowAssetKind::Thumbnail),
+            (&self.progress, WindowAssetKind::TaskbarProgress),
         ] {
             if state.get() == Demand::BeforeAdmission {
                 state.set(Demand::Idle);
                 self.request(target, kind);
             }
         }
+        // Proactively mirror any active taskbar progress onto AnyRemote's
+        // taskbar icon even before the user hovers the preview strip.
+        self.request(target, WindowAssetKind::TaskbarProgress);
     }
 
     pub(super) fn request(&self, target: &Target, kind: WindowAssetKind) {
@@ -145,13 +151,16 @@ impl RemoteArtwork {
             Demand::Pending | Demand::Invalidated => state.set(Demand::Invalidated),
             Demand::Known => {
                 state.set(Demand::Idle);
-                if kind == WindowAssetKind::Icon {
+                if matches!(kind, WindowAssetKind::Icon | WindowAssetKind::TaskbarProgress) {
                     self.request(target, kind);
                 } else {
                     // Retain the last frame until DWM actually asks again.
                     // SAFETY: the caller looked up this still-live UI-thread proxy.
                     let _ = unsafe { DwmInvalidateIconicBitmaps(hwnd) };
                 }
+            }
+            Demand::Idle if kind == WindowAssetKind::TaskbarProgress => {
+                self.request(target, kind);
             }
             Demand::Idle | Demand::BeforeAdmission => {}
         }
@@ -220,7 +229,12 @@ impl RemoteArtwork {
                 self.installed.take();
                 self.icon_image.take();
             }
-            _ => return,
+            WindowAsset::TaskbarProgress(progress) => {
+                super::set_window_progress(&target.entry.window_id, Some(progress));
+            }
+            WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
+                super::set_window_progress(&target.entry.window_id, None);
+            }
         }
         // SAFETY: the current UI-thread group still owns this proxy HWND.
         if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
@@ -269,7 +283,7 @@ pub(super) fn decode_thumbnail_png(
     Ok(Image::new_owned(rgba, info.width, info.height))
 }
 
-fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
+pub(super) fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
     let parent = super::anchor_hwnd()
         .or_else(|| app.get_webview_window("main")?.hwnd().ok())?;
     let mut data = 0;
@@ -290,9 +304,6 @@ fn lookup(app: &AppHandle, key: &str) -> Option<(HWND, Rc<Target>)> {
 }
 
 pub(in crate::shell) fn invalidate(app: &AppHandle, key: String, kind: WindowAssetKind) {
-    if kind == WindowAssetKind::TaskbarProgress {
-        return;
-    }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some((hwnd, target)) = lookup(&handle, &key)

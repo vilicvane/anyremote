@@ -535,3 +535,126 @@ fn local_render_endpoint_error_stops_and_schedules_recovery_after_host_stop() {
         Some(Instant::now() - Duration::from_millis(1));
     only(&mut output, &mut core, start(A.attachment));
 }
+
+#[test]
+fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_on_new_pid() {
+    use anyremote_session::TrayIconInfo;
+
+    let make_tray = |id: &str, pid: Option<u32>, group: Option<&str>| TrayIconInfo {
+        icon_id: id.into(),
+        app_name: Some("QQMusic".into()),
+        app_group_id: group.map(str::to_owned),
+        title: "QQMusic".into(),
+        icon_png: None,
+        icon_png_unchanged: false,
+        process_id: pid,
+    };
+
+    let mut core = connected(11);
+    core.tray_audio = true;
+    core.tray_icons = Some(vec![
+        make_tray("qqmusic-main", Some(4200), Some("qqmusic.exe")),
+        make_tray("qqmusic-aux", Some(4200), Some("qqmusic.exe")),
+        make_tray("unwatched-app", Some(5000), None),
+    ]);
+    core.watched_tray_icons.insert("qqmusic-main".into());
+    core.watched_tray_icons.insert("qqmusic-aux".into());
+
+    let mut output = Output::new(Arc::new(|| {}));
+    // Two watched tray icons sharing PID 4200 start only ONE tray audio capture.
+    let _req = only(
+        &mut output,
+        &mut core,
+        Command::StartTrayAudio {
+            icon_id: "qqmusic-aux".into(),
+            profile: AudioProfile::Pcm,
+        },
+    );
+    let tray_binding = Binding {
+        attachment: 1u64 << 60,
+        generation: 1,
+    };
+    output
+        .tray_routes
+        .get_mut(&("qqmusic-aux".into(), 4200))
+        .unwrap()
+        .route = Route::Active(tray_binding);
+
+    // Mapping a window for the same app (same PID) stops tray audio and shifts to window audio.
+    retain(&mut core, 12, 100, 900);
+    let mut qq_win = window_info(900, 100, 4200, WindowRole::Independent, false);
+    qq_win.app_group_id = Some("qqmusic.exe".into());
+    core.windows.push(qq_win);
+    let cmds = sync(&mut output, &mut core);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].command, start(12));
+    assert_eq!(cmds[1].command, stop(tray_binding));
+    output.server(&stopped(Some(cmds[1].id), tray_binding));
+    output.routes.get_mut(&12).unwrap().route = Route::Active(Binding {
+        attachment: 12,
+        generation: 2,
+    });
+    assert!(sync(&mut output, &mut core).is_empty());
+
+    // Closing / unmapping the window resumes tray audio seamlessly!
+    core.retained.remove(&12);
+    let cmds = sync(&mut output, &mut core);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(
+        cmds[0].command,
+        stop(Binding {
+            attachment: 12,
+            generation: 2
+        })
+    );
+    assert_eq!(
+        cmds[1].command,
+        Command::StartTrayAudio {
+            icon_id: "qqmusic-aux".into(),
+            profile: AudioProfile::Pcm,
+        }
+    );
+    let tray_binding_2 = Binding {
+        attachment: (1u64 << 60) + 1,
+        generation: 3,
+    };
+    output
+        .tray_routes
+        .get_mut(&("qqmusic-aux".into(), 4200))
+        .unwrap()
+        .route = Route::Active(tray_binding_2);
+
+    // App restarts on the remote host with a new PID -> stops old capture and starts new PID.
+    core.tray_icons = Some(vec![make_tray(
+        "qqmusic-aux",
+        Some(4300),
+        Some("qqmusic.exe"),
+    )]);
+    let cmds = sync(&mut output, &mut core);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].command, stop(tray_binding_2));
+    assert_eq!(
+        cmds[1].command,
+        Command::StartTrayAudio {
+            icon_id: "qqmusic-aux".into(),
+            profile: AudioProfile::Pcm,
+        }
+    );
+    output.server(&stopped(Some(cmds[0].id), tray_binding_2));
+    let tray_binding_3 = Binding {
+        attachment: (1u64 << 60) + 2,
+        generation: 4,
+    };
+    output
+        .tray_routes
+        .get_mut(&("qqmusic-aux".into(), 4300))
+        .unwrap()
+        .route = Route::Active(tray_binding_3);
+
+    // Unwatching the tray icon immediately stops playback.
+    core.watched_tray_icons.clear();
+    let stop_req = only(&mut output, &mut core, stop(tray_binding_3));
+    output.server(&stopped(Some(stop_req), tray_binding_3));
+    assert!(sync(&mut output, &mut core).is_empty());
+    assert!(output.tray_routes.is_empty());
+}

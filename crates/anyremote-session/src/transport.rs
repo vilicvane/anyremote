@@ -73,9 +73,18 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
     ack_freq
         .ack_eliciting_threshold(2u32.into())
         .max_ack_delay(Some(Duration::from_millis(5)));
+    let mut mtu_discovery = quinn::MtuDiscoveryConfig::default();
+    // Cap PMTUD at 1232 bytes (fits inside WireGuard/Tailscale 1280 MTU minus
+    // IPv6+UDP headers) with a 2-minute black-hole cooldown so 5G/cellular
+    // paths never oscillate 1230 <-> 1200 or probe 1452 into black holes.
+    mtu_discovery
+        .upper_bound(1232)
+        .interval(Duration::from_secs(600))
+        .black_hole_cooldown(Duration::from_secs(120));
     let mut config = TransportConfig::default();
     config
         .ack_frequency_config(Some(ack_freq))
+        .mtu_discovery_config(Some(mtu_discovery))
         // Control and input remain open, plus persistent ARV2 per-attachment
         // video streams, WebAuthn dynamic channels, and clipboard exchanges.
         .max_concurrent_bidi_streams(64u32.into())

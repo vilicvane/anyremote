@@ -155,14 +155,18 @@ fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
             title: "OneDrive".into(),
             app_name: Some("Microsoft OneDrive".into()),
             app_group_id: None,
+            process_id: None,
             icon_png: None,
+            icon_png_unchanged: false,
         },
         anyremote_session::TrayIconInfo {
             icon_id: "1002".into(),
             title: "7-Zip Agent".into(),
             app_name: None,
             app_group_id: None,
+            process_id: None,
             icon_png: None,
+            icon_png_unchanged: false,
         },
     ]);
     let default_off = config.project(attempt, &src);
@@ -192,6 +196,7 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
         Attempt(4),
         move |dir| sink.lock().unwrap().push(dir),
         |_, _| {},
+        |_| {},
     );
 
     let mut online = source();
@@ -202,14 +207,18 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
             title: "OneDrive".into(),
             app_name: None,
             app_group_id: None,
+            process_id: None,
             icon_png: None,
+            icon_png_unchanged: false,
         },
         anyremote_session::TrayIconInfo {
             icon_id: "1002".into(),
             title: "WeChat".into(),
             app_name: Some("WeChat".into()),
             app_group_id: None,
+            process_id: None,
             icon_png: None,
+            icon_png_unchanged: false,
         },
     ]);
     session.observer.event(EmbeddedEvent::Directory(Box::new(online.clone())));
@@ -394,7 +403,7 @@ fn launcher_icon_reads_are_scoped_to_advertised_sources_kind_and_connection() {
         ([127, 0, 0, 1], 4712).into(),
         PathBuf::new(),
     );
-    let remote = RemoteSession::new(config, Attempt(1), |_| {}, |_, _| {});
+    let remote = RemoteSession::new(config, Attempt(1), |_| {}, |_, _| {}, |_| {});
     let directory = |launcher_icons, advertised| {
         let mut state = source();
         state.launcher_icons = launcher_icons;
@@ -517,6 +526,7 @@ fn attached_window_stays_opening_until_first_frame_presents() {
         Attempt(1),
         move |dir| sink.lock().unwrap().push(dir),
         |_, _| {},
+        |_| {},
     );
 
     let dir = source();

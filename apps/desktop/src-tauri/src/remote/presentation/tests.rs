@@ -33,7 +33,7 @@ fn delayed_ready_from_a_previous_connection_cannot_activate_a_reused_window_or_a
         "127.0.0.1:1".parse().unwrap(),
         Default::default(),
     );
-    let remote = RemoteSession::new(config, Attempt(3), |_| {}, |_, _| {});
+    let remote = RemoteSession::new(config, Attempt(3), |_| {}, |_, _| {}, |_| {});
     let first = source();
     let window = first.windows[0].window_id;
     let event = |connection, generation, state| EmbeddedEvent::WindowPresentation {
@@ -254,6 +254,7 @@ fn desktop_waits_for_its_catalog_revision_and_invalidates_a_receipt_before_redra
         Attempt(3),
         |_| {},
         |_, _| {},
+        |_| {},
     );
     let directory = source();
     let id = directory.displays[0].display_id;

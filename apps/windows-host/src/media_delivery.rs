@@ -192,6 +192,7 @@ impl Delivery {
 pub(crate) struct EncodeParams {
     pub preserve_alpha: bool,
     pub idle_settle: bool,
+    pub high_quality_background: bool,
     pub video_tier: VideoTier,
     pub video_codec: anyremote_session::media::VideoCodec,
     pub rate_scale_pct: u8,
@@ -274,6 +275,7 @@ impl<S> MediaDelivery<S> {
             captured: picture.captured,
             keyframe: self.state.force_keyframe,
             idle_settle: params.idle_settle,
+            high_quality_background: params.high_quality_background,
             preserve_alpha: params.preserve_alpha,
             video_tier: params.video_tier,
             video_codec: params.video_codec,

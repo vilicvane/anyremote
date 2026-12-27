@@ -359,7 +359,113 @@ impl Client {
             snap.stage = SnapStage::Sent(request);
         }
     }
+    pub(super) fn replay_pending_touch_pen(&mut self) -> Result<()> {
+        let now = Instant::now();
+        while self
+            .pending_touch_replay
+            .front()
+            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) > Duration::from_millis(1_500))
+        {
+            self.pending_touch_replay.pop_front();
+        }
+        if self.core.switching.busy() || !self.core.pointer_input {
+            return Ok(());
+        }
+        let Some(active_att) = self.view.attachment else {
+            return Ok(());
+        };
+        if self.view.video.header().is_none() {
+            return Ok(());
+        }
+        while self
+            .pending_touch_replay
+            .front()
+            .is_some_and(|(att, _, _)| *att == active_att)
+        {
+            let (_, sample, _) = self.pending_touch_replay.pop_front().expect("checked front");
+            self.native_touch_pen(sample)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn native_touch_pen(&mut self, sample: viewer::PointerSample) -> Result<()> {
+        if !self.core.pointer_input || !self.core.remote_allowed() {
+            return Ok(());
+        }
+        if self.core.switching.busy() || !self.input_geometry_ready() {
+            if let Some(att) = self.view.attachment {
+                if sample.phase == anyremote_session::PointerPhase::Down
+                    || self.pending_touch_replay.iter().any(|(a, _, _)| *a == att)
+                {
+                    if self.pending_touch_replay.len() >= 32 {
+                        self.pending_touch_replay.pop_front();
+                    }
+                    self.pending_touch_replay
+                        .push_back((att, sample, Instant::now()));
+                }
+            }
+            return Ok(());
+        }
+        let Some(header) = self.view.video.header().cloned() else {
+            return Ok(());
+        };
+        let point = sample
+            .surface
+            .in_frame(&header)
+            .or_else(|| sample.surface.signed_in_frame(&header))
+            .or_else(|| {
+                // Allow continuing Update/Up/Cancel contacts across a frame
+                // rollover or outside the exact mapping_id so a lifted finger
+                // is never stranded.
+                (!matches!(
+                    sample.phase,
+                    anyremote_session::PointerPhase::Down | anyremote_session::PointerPhase::Hover
+                ))
+                .then(|| sample.surface.fallback_point())
+                .flatten()
+            });
+        let Some(point) = point else {
+            return Ok(());
+        };
+        let contact = anyremote_session::PointerContact {
+            id: sample.id,
+            phase: sample.phase,
+            point,
+            contact_size: sample.contact_size,
+            pressure: sample.pressure,
+            tilt: sample.tilt,
+            rotation: sample.rotation,
+            pen_flags: sample.pen_flags,
+        };
+        let now = Instant::now();
+        if !self.core.input.synchronized() && !self.core.input.pointer_epoch_active() {
+            match sample.phase {
+                anyremote_session::PointerPhase::Down | anyremote_session::PointerPhase::Hover => {
+                    self.core
+                        .begin_pointer(&header, sample.device, vec![contact], now)?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if matches!(
+            sample.phase,
+            anyremote_session::PointerPhase::Update | anyremote_session::PointerPhase::Hover
+        ) && self.core.pending_input_count() >= 180
+        {
+            // Shed excess 240 Hz motion updates under extreme backlog without
+            // ever dropping Down, Up, or Cancel transitions.
+            return Ok(());
+        }
+        self.core
+            .pointer_frame(&header, sample.device, vec![contact], now)?;
+        Ok(())
+    }
+
     pub(super) fn native_pointer(&mut self, event: viewer::Event) -> Result<()> {
+        if let viewer::Event::Pointer(sample) = event {
+            return self.native_touch_pen(sample);
+        }
         if matches!(event, viewer::Event::Button(_, _, true)) {
             self.caption_snap = None;
         }
@@ -2719,6 +2825,7 @@ mod tests {
             recent_client_hit: None,
             caption_snap: None,
             caption_menu: None,
+            pending_touch_replay: std::collections::VecDeque::new(),
             mapped_input: Default::default(),
             viewport: ViewportState::default(),
             restoration: None,

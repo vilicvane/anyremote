@@ -198,6 +198,7 @@ pub(crate) struct Output {
     wake: Arc<dyn Fn() + Send + Sync>,
     connection: Option<u64>,
     routes: BTreeMap<u64, RouteEntry>,
+    tray_routes: BTreeMap<(String, u32), RouteEntry>,
 }
 
 impl Output {
@@ -208,6 +209,7 @@ impl Output {
             wake,
             connection: None,
             routes: BTreeMap::new(),
+            tray_routes: BTreeMap::new(),
         }
     }
 
@@ -218,6 +220,7 @@ impl Output {
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.routes
             .values()
+            .chain(self.tray_routes.values())
             .filter(|entry| entry.route == Route::Idle)
             .filter_map(|entry| entry.retry_after)
             .min()
@@ -325,6 +328,79 @@ impl Output {
         desired
     }
 
+    fn desired_tray_icons(
+        &self,
+        core: &ClientCore,
+        desired_windows: &BTreeSet<u64>,
+    ) -> BTreeSet<(String, u32)> {
+        if !core.app_audio || !core.tray_audio || !core.remote_allowed() {
+            return BTreeSet::new();
+        }
+        let Some(live_icons) = &core.tray_icons else {
+            return BTreeSet::new();
+        };
+        // Collect process IDs and taskbar group IDs already covered by mapped
+        // window audio so we never double-capture the same application.
+        let mut covered_pids: BTreeSet<u32> = BTreeSet::new();
+        let mut covered_groups: BTreeSet<&str> = BTreeSet::new();
+        for &att_id in desired_windows {
+            let att = core
+                .retained
+                .get(&att_id)
+                .or_else(|| core.attachment.as_ref().filter(|a| a.id == att_id));
+            if let Some(ViewTarget::Window { window_id, .. }) = att.map(|a| a.target)
+                && let Some(info) = core.windows.iter().find(|w| w.window_id == window_id)
+            {
+                if info.process_id != 0 {
+                    covered_pids.insert(info.process_id);
+                }
+                if let Some(group) = info.app_group_id.as_deref() {
+                    covered_groups.insert(group);
+                }
+            }
+        }
+
+        // Group eligible mapped tray icons by root process ID so two tray icons
+        // from the same process share one ProcessTree capture.
+        let mut by_pid: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        for icon in live_icons {
+            if !core.watched_tray_icons.contains(&icon.icon_id) {
+                continue;
+            }
+            let Some(pid) = icon.process_id.filter(|&p| p != 0) else {
+                continue;
+            };
+            if covered_pids.contains(&pid)
+                || icon
+                    .app_group_id
+                    .as_deref()
+                    .is_some_and(|group| covered_groups.contains(group))
+            {
+                continue;
+            }
+            by_pid.entry(pid).or_default().push(icon.icon_id.clone());
+        }
+
+        let mut desired = BTreeSet::new();
+        for (pid, mut ids) in by_pid {
+            ids.sort();
+            let chosen = ids
+                .iter()
+                .find(|id| {
+                    self.tray_routes
+                        .get(&((*id).clone(), pid))
+                        .is_some_and(|entry| {
+                            entry.requested
+                                && matches!(entry.route, Route::Active(_) | Route::Starting { .. })
+                        })
+                })
+                .cloned()
+                .unwrap_or_else(|| ids.remove(0));
+            desired.insert((chosen, pid));
+        }
+        desired
+    }
+
     pub(crate) fn sync(&mut self, core: &mut ClientCore) -> Result<()> {
         self.reap_finished_workers();
         let connection = core.connection_id.filter(|_| core.connected());
@@ -332,12 +408,14 @@ impl Output {
             self.receiver.clear();
             self.connection = connection;
             self.routes.clear();
+            self.tray_routes.clear();
         }
         let Some(connection) = connection else {
             return Ok(());
         };
 
         let desired = self.desired_attachments(core, connection);
+        let desired_tray = self.desired_tray_icons(core, &desired);
 
         // Mark routes that left the desired set as undesired and silence local
         // playback immediately without waiting for the host Stop round-trip.
@@ -353,6 +431,22 @@ impl Output {
         }
         for &attachment in &desired {
             self.routes.entry(attachment).or_default();
+        }
+
+        let tracked_tray: Vec<(String, u32)> = self.tray_routes.keys().cloned().collect();
+        for key in tracked_tray {
+            if !desired_tray.contains(&key)
+                && let Some(entry) = self.tray_routes.get_mut(&key)
+            {
+                if let Route::Active(binding) | Route::Stopping { binding, .. } = entry.route {
+                    self.receiver.remove(binding.attachment);
+                }
+                entry.requested = false;
+                entry.clear_retry();
+            }
+        }
+        for key in &desired_tray {
+            self.tray_routes.entry(key.clone()).or_default();
         }
 
         // Prefer Opus10 (48 kHz stereo 192 kbps CBR, 10 ms frames — ~240 B per
@@ -431,6 +525,74 @@ impl Output {
         for attachment in to_prune {
             self.routes.remove(&attachment);
         }
+
+        let mut to_prune_tray = Vec::new();
+        for (key, entry) in &mut self.tray_routes {
+            let is_desired = desired_tray.contains(key);
+            match entry.route {
+                Route::Idle => {
+                    let retry_due = is_desired && entry.retry_after.is_some_and(|at| now >= at);
+                    if retry_due {
+                        entry.retry_after = None;
+                        entry.requested = false;
+                    }
+                    if is_desired && !entry.requested {
+                        let request = core.control(
+                            0,
+                            Command::StartTrayAudio {
+                                icon_id: key.0.clone(),
+                                profile,
+                            },
+                            now,
+                        )?;
+                        entry.route = Route::Starting { request, profile };
+                        entry.requested = true;
+                        entry.retry_after = None;
+                        entry.retry_after_stop = false;
+                    } else if !is_desired {
+                        to_prune_tray.push(key.clone());
+                    }
+                }
+                Route::Active(binding) => {
+                    let local_render_error = self
+                        .receiver
+                        .0
+                        .streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&binding.attachment)
+                        .and_then(|stream| stream.error.lock().unwrap().take());
+                    let error = entry.render_error.take().or_else(|| {
+                        if local_render_error.is_some() {
+                            entry.retry_after_stop = true;
+                        }
+                        local_render_error
+                    });
+                    if !entry.requested || error.is_some() {
+                        self.receiver.remove(binding.attachment);
+                        if let Some(error) = error {
+                            crate::log_diagnostic(&format!(
+                                "Remote tray audio stopped (icon={} pid={} attachment={}): {error}",
+                                key.0, key.1, binding.attachment
+                            ));
+                        }
+                        let request = core.control(
+                            0,
+                            Command::StopAppAudio {
+                                attachment: binding.attachment,
+                                generation: binding.generation,
+                            },
+                            now,
+                        )?;
+                        entry.route = Route::Stopping { binding, request };
+                    }
+                }
+                Route::Starting { .. } | Route::Stopping { .. } => {}
+            }
+        }
+        for key in to_prune_tray {
+            self.tray_routes.remove(&key);
+        }
         Ok(())
     }
 
@@ -442,7 +604,20 @@ impl Output {
                 generation,
                 profile,
             } => {
-                let Some(entry) = self.routes.get_mut(attachment) else {
+                let tray_key = if self.routes.contains_key(attachment) {
+                    None
+                } else {
+                    self.tray_routes.iter().find_map(|(k, e)| {
+                        matches!(e.route, Route::Starting { request, .. } if request == request_id.get())
+                            .then(|| k.clone())
+                    })
+                };
+                let entry = if let Some(ref key) = tray_key {
+                    self.tray_routes.get_mut(key)
+                } else {
+                    self.routes.get_mut(attachment)
+                };
+                let Some(entry) = entry else {
                     return;
                 };
                 let Route::Starting {
@@ -466,13 +641,22 @@ impl Output {
                         entry.render_error =
                             Some("Host confirmed a different APP audio profile".into());
                     } else if let Err(error) = self.start_stream(binding, *profile) {
-                        if let Some(entry) = self.routes.get_mut(attachment) {
+                        let entry = if let Some(ref key) = tray_key {
+                            self.tray_routes.get_mut(key)
+                        } else {
+                            self.routes.get_mut(attachment)
+                        };
+                        if let Some(entry) = entry {
                             entry.render_error = Some(error.to_string());
                             entry.retry_after_stop = true;
                         }
                     } else {
                         crate::log_diagnostic(&format!(
-                            "Remote audio started (attachment={attachment} generation={generation} profile={profile:?})"
+                            "Remote audio started (attachment={attachment} generation={generation} profile={profile:?} tray={})",
+                            tray_key
+                                .as_ref()
+                                .map(|(icon_id, _)| icon_id.as_str())
+                                .unwrap_or("none")
                         ));
                     }
                 }
@@ -483,12 +667,23 @@ impl Output {
                 generation,
                 reason,
             } => {
-                let Some(entry) = self.routes.get_mut(attachment) else {
-                    return;
-                };
                 let binding = Binding {
                     attachment: *attachment,
                     generation: *generation,
+                };
+                let entry = if self.routes.contains_key(attachment) {
+                    self.routes.get_mut(attachment)
+                } else {
+                    self.tray_routes.values_mut().find(|e| match e.route {
+                        Route::Active(active) => active == binding,
+                        Route::Stopping {
+                            binding: active, ..
+                        } => active == binding,
+                        _ => false,
+                    })
+                };
+                let Some(entry) = entry else {
+                    return;
                 };
                 let released = match entry.route {
                     Route::Active(active) => active == binding && request_id.is_none(),
@@ -525,19 +720,36 @@ impl Output {
                 attachment,
                 error,
             } => {
-                let Some(att) = attachment else {
+                let entry = if let Some(att) = attachment {
+                    self.routes.get_mut(att).or_else(|| {
+                        self.tray_routes.values_mut().find(|e| match e.route {
+                            Route::Starting { request, .. } | Route::Stopping { request, .. } => {
+                                request == request_id.get()
+                            }
+                            _ => false,
+                        })
+                    })
+                } else {
+                    self.tray_routes.values_mut().find(|e| match e.route {
+                        Route::Starting { request, .. } | Route::Stopping { request, .. } => {
+                            request == request_id.get()
+                        }
+                        _ => false,
+                    })
+                };
+                let Some(entry) = entry else {
                     return;
                 };
-                let Some(entry) = self.routes.get_mut(att) else {
-                    return;
-                };
+                let label = attachment
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "tray".to_owned());
                 match entry.route {
                     Route::Starting { request, .. } if request == request_id.get() => {
                         entry.route = Route::Idle;
                         if entry.requested && is_retryable_start_error(error.code) {
                             if let Some(delay) = entry.schedule_retry(Instant::now()) {
                                 crate::log_diagnostic(&format!(
-                                    "Remote audio start deferred (attachment={att} code={:?}): {}; retrying in {}ms (attempt {})",
+                                    "Remote audio start deferred (attachment={label} code={:?}): {}; retrying in {}ms (attempt {})",
                                     error.code,
                                     error.message,
                                     delay.as_millis(),
@@ -545,22 +757,20 @@ impl Output {
                                 ));
                             } else {
                                 crate::log_diagnostic(&format!(
-                                    "Remote audio start failed permanently after {} retries (attachment={att} code={:?}): {}",
+                                    "Remote audio start failed permanently after {} retries (attachment={label} code={:?}): {}",
                                     entry.retry_attempts, error.code, error.message
                                 ));
                             }
                         } else {
                             crate::log_diagnostic(&format!(
-                                "Remote audio start failed (attachment={att} code={:?}): {}",
+                                "Remote audio start failed (attachment={label} code={:?}): {}",
                                 error.code, error.message
                             ));
                         }
                     }
                     Route::Stopping { request, .. } if request == request_id.get() => {
-                        // An error cannot confirm that native capture has exited. A
-                        // subsequent unsolicited terminal event for this binding can.
                         crate::log_diagnostic(&format!(
-                            "Remote audio stop unconfirmed (attachment={att} code={:?}): {}",
+                            "Remote audio stop unconfirmed (attachment={label} code={:?}): {}",
                             error.code, error.message
                         ));
                     }

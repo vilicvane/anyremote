@@ -131,6 +131,41 @@ pub struct PresentedPoint {
     pub screen: [i32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerDevice {
+    Touch,
+    Pen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerPhase {
+    Hover,
+    Down,
+    Update,
+    Up,
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointerContact {
+    pub id: u32,
+    pub phase: PointerPhase,
+    pub screen: [i32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt: Option<[i32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<u32>,
+    #[serde(default)]
+    pub pen_flags: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputOp {
@@ -159,6 +194,19 @@ pub enum InputOp {
         point: PresentedPoint,
         delta: i16,
         horizontal: bool,
+    },
+    BeginPointer {
+        sequence: u64,
+        epoch: u64,
+        mapping_id: u64,
+        device: PointerDevice,
+        contacts: Vec<PointerContact>,
+    },
+    PointerFrame {
+        epoch: u64,
+        mapping_id: u64,
+        device: PointerDevice,
+        contacts: Vec<PointerContact>,
     },
 }
 
@@ -506,9 +554,68 @@ impl InputOp {
                     "invalid pointer identities"
                 );
             }
+            Self::BeginPointer {
+                sequence,
+                epoch,
+                mapping_id,
+                device,
+                contacts,
+            } => {
+                ensure!(
+                    *sequence != 0 && *epoch != 0 && *mapping_id != 0,
+                    "invalid begin-pointer identities"
+                );
+                validate_broker_pointer_contacts(*device, contacts)?;
+            }
+            Self::PointerFrame {
+                epoch,
+                mapping_id,
+                device,
+                contacts,
+            } => {
+                ensure!(
+                    *epoch != 0 && *mapping_id != 0,
+                    "invalid pointer frame identities"
+                );
+                validate_broker_pointer_contacts(*device, contacts)?;
+            }
         }
         Ok(())
     }
+}
+
+fn validate_broker_pointer_contacts(
+    device: PointerDevice,
+    contacts: &[PointerContact],
+) -> Result<()> {
+    let max_contacts = match device {
+        PointerDevice::Touch => 10,
+        PointerDevice::Pen => 1,
+    };
+    ensure!(
+        !contacts.is_empty() && contacts.len() <= max_contacts,
+        "invalid broker pointer contact count"
+    );
+    for (idx, c) in contacts.iter().enumerate() {
+        ensure!(
+            contacts[..idx].iter().all(|other| other.id != c.id),
+            "duplicate broker pointer contact ID"
+        );
+        if let Some([w, h]) = c.contact_size {
+            ensure!((1..=512).contains(&w) && (1..=512).contains(&h), "invalid contact size");
+        }
+        if let Some(p) = c.pressure {
+            ensure!(p <= 1024, "invalid pressure");
+        }
+        if let Some([tx, ty]) = c.tilt {
+            ensure!((-90..=90).contains(&tx) && (-90..=90).contains(&ty), "invalid tilt");
+        }
+        if let Some(r) = c.rotation {
+            ensure!(r < 360, "invalid rotation");
+        }
+        ensure!(c.pen_flags & !0x7 == 0, "invalid pen flags");
+    }
+    Ok(())
 }
 
 impl Failure {

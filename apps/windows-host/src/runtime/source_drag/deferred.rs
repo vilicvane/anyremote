@@ -73,6 +73,7 @@ impl Scope {
             } => *epoch == held && *mapping_id >= self.identity.mapping_floor(),
             InputCommand::Button { epoch, .. }
             | InputCommand::PointerMove { epoch, .. }
+            | InputCommand::PointerFrame { epoch, .. }
             | InputCommand::Text { epoch, .. }
             | InputCommand::Wheel { epoch, .. } => *epoch == held,
             InputCommand::Keyboard { events, .. } => events.iter().all(|e| {
@@ -80,6 +81,7 @@ impl Scope {
                 anyremote_session::KeyboardEvent::KeyEvent { epoch, .. } if *epoch == held)
             }),
             InputCommand::BeginClick { .. }
+            | InputCommand::BeginPointer { .. }
             | InputCommand::Hover { .. }
             | InputCommand::HoverWheel { .. } => false,
             InputCommand::Release => true,
@@ -384,6 +386,8 @@ fn command_kind(command: &InputCommand) -> &'static str {
             anyremote_session::TextCommand::Close { .. } => "text_close",
         },
         InputCommand::Wheel { .. } => "wheel",
+        InputCommand::BeginPointer { .. } => "begin_pointer",
+        InputCommand::PointerFrame { .. } => "pointer_frame",
         InputCommand::Hover { .. } => "hover",
         InputCommand::HoverWheel { .. } => "hover_wheel",
     }

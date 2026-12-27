@@ -395,6 +395,7 @@ struct Observer {
     observed: Mutex<Observation>,
     publish: Box<dyn Fn(Directory) + Send + Sync>,
     invalidate: Box<dyn Fn(String, WindowAssetKind) + Send + Sync>,
+    attention: Box<dyn Fn(String) + Send + Sync>,
 }
 
 impl Observation {
@@ -834,9 +835,10 @@ impl Observer {
                         .filter(|(_, current)| state.allowed && *current == connection_id)
                 };
                 if let Some((session, connection)) = connection {
-                    crate::shell::request_remote_attention(
-                        &self.attempt.window(session, connection, window_id),
-                    );
+                    let key = self.attempt.window(session, connection, window_id);
+                    if !crate::shell::request_remote_attention(&key) {
+                        (self.attention)(key);
+                    }
                 }
             }
             EmbeddedEvent::NotificationPosted {
@@ -1174,6 +1176,7 @@ impl RemoteSession {
         attempt: Attempt,
         publish: impl Fn(Directory) + Send + Sync + 'static,
         invalidate: impl Fn(String, WindowAssetKind) + Send + Sync + 'static,
+        attention: impl Fn(String) + Send + Sync + 'static,
     ) -> Self {
         let runtime = Arc::new(Mutex::default());
         let initial_desired: std::collections::BTreeSet<String> =
@@ -1189,6 +1192,7 @@ impl RemoteSession {
             }),
             publish: Box::new(publish),
             invalidate: Box::new(invalidate),
+            attention: Box::new(attention),
         });
         Self {
             observer,

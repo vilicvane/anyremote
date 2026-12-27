@@ -282,6 +282,8 @@ mod tests {
                 media_controls: false,
                 window_occlusion: false,
                 video_config: false,
+                tray_audio: false,
+                pointer_input: false,
                 video_codecs: Vec::new(),
                 app_audio: false,
                 app_audio_opus10: false,

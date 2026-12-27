@@ -273,6 +273,9 @@ impl SurfacePoint {
             .then_some(self.signed)
             .flatten()
     }
+    pub(crate) fn fallback_point(self) -> Option<[i32; 2]> {
+        self.point.or(self.signed)
+    }
 
     #[cfg(test)]
     pub(crate) fn test_drag_sample(

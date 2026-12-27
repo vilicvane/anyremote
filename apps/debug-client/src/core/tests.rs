@@ -2021,6 +2021,8 @@ fn video_config_negotiates_hevc_and_arv2_and_downgrades_cleanly_to_h264() {
             media_controls: false,
             window_occlusion: false,
             video_config: true,
+            tray_audio: false,
+            pointer_input: false,
             video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
             app_audio: false,
             app_audio_opus10: false,

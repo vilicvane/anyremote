@@ -676,3 +676,109 @@ fn launcher_artwork_decodes_rgb_and_rgba_png_thumbnails_and_rejects_mismatched_d
     };
     assert!(artwork::decode_thumbnail_png(&mismatch).is_err());
 }
+
+#[test]
+fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
+    let mut progress = HashMap::new();
+    assert_eq!(aggregate_anchor_progress(&progress), None);
+
+    progress.insert(
+        "win-a".into(),
+        TaskbarProgress {
+            state: TaskbarState::Indeterminate,
+            value: None,
+        },
+    );
+    assert_eq!(
+        aggregate_anchor_progress(&progress),
+        Some(TaskbarProgress {
+            state: TaskbarState::Indeterminate,
+            value: None,
+        })
+    );
+
+    progress.insert(
+        "win-b".into(),
+        TaskbarProgress {
+            state: TaskbarState::Normal,
+            value: Some(TaskbarValue {
+                completed: 25,
+                total: 100,
+            }),
+        },
+    );
+    progress.insert(
+        "win-c".into(),
+        TaskbarProgress {
+            state: TaskbarState::Normal,
+            value: Some(TaskbarValue {
+                completed: 75,
+                total: 100,
+            }),
+        },
+    );
+    assert_eq!(
+        aggregate_anchor_progress(&progress),
+        Some(TaskbarProgress {
+            state: TaskbarState::Normal,
+            value: Some(TaskbarValue {
+                completed: 5_000,
+                total: 10_000,
+            }),
+        })
+    );
+
+    progress.insert(
+        "win-err".into(),
+        TaskbarProgress {
+            state: TaskbarState::Error,
+            value: None,
+        },
+    );
+    assert_eq!(
+        aggregate_anchor_progress(&progress),
+        Some(TaskbarProgress {
+            state: TaskbarState::Error,
+            value: Some(TaskbarValue {
+                completed: 1,
+                total: 1,
+            }),
+        })
+    );
+
+    // Pruning drops mapped/closed windows from both attention and progress maps.
+    clear_anchor_status_state();
+    ATTENTION_WINDOWS.with_borrow_mut(|set| {
+        set.insert("keep-me".into());
+        set.insert("mapped-now".into());
+    });
+    set_window_progress(
+        "keep-me",
+        Some(TaskbarProgress {
+            state: TaskbarState::Paused,
+            value: Some(TaskbarValue {
+                completed: 4,
+                total: 10,
+            }),
+        }),
+    );
+    set_window_progress(
+        "mapped-now",
+        Some(TaskbarProgress {
+            state: TaskbarState::Error,
+            value: None,
+        }),
+    );
+    prune_window_statuses(&[Entry {
+        window_id: "keep-me".into(),
+        title: "Keep".into(),
+        application_id: "app".into(),
+    }]);
+    assert!(is_window_attention("keep-me"));
+    assert!(!is_window_attention("mapped-now"));
+    assert!(window_progress("keep-me").is_some());
+    assert!(window_progress("mapped-now").is_none());
+    prune_window_statuses(&[]);
+    assert!(!is_window_attention("keep-me"));
+    assert!(window_progress("keep-me").is_none());
+}

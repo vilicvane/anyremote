@@ -366,6 +366,51 @@ impl DesktopInputController {
         self.finish(result)
     }
 
+    /// Establish a fresh input epoch and inject the opening touch or pen frame
+    /// bounded to the granted monitor snapshot.
+    pub fn begin_pointer(
+        &mut self,
+        sequence: u64,
+        epoch: u64,
+        geometry: &DisplaySnapshot,
+        device: SyntheticPointerDevice,
+        contacts: &[PointerContactInput],
+    ) -> Result<KeyboardState, ControlError> {
+        self.keyboard(sequence, &[KeyboardEvent::KeyboardReset { epoch }])?;
+        self.pointer_frame(epoch, geometry, device, contacts)?;
+        Ok(self.keyboard_state())
+    }
+
+    /// Inject an atomic multi-touch (`PT_TOUCH`) or stylus/pen (`PT_PEN`) frame
+    /// bounded to the granted monitor snapshot.
+    pub fn pointer_frame(
+        &mut self,
+        epoch: u64,
+        geometry: &DisplaySnapshot,
+        device: SyntheticPointerDevice,
+        contacts: &[PointerContactInput],
+    ) -> Result<(), ControlError> {
+        self.owner.check_epoch(epoch)?;
+        let result = (|| {
+            self.owner.desktop.ensure_active()?;
+            let current = self.display.snapshot()?;
+            if geometry != &current {
+                return Err(Error::StaleGeometry);
+            }
+            for contact in contacts {
+                if !matches!(
+                    contact.phase,
+                    PointerContactPhase::Up | PointerContactPhase::Cancel
+                ) && !current.bounds.contains(contact.screen.x, contact.screen.y)
+                {
+                    return Err(Error::OutsideTarget);
+                }
+            }
+            self.owner.synthetic_pointers.inject(device, contacts)
+        })();
+        self.finish(result)
+    }
+
     /// Invalidate synchronization and cancel/release every accepted key/button.
     /// This deliberately does not require a live display or foreground window.
     /// Failed releases remain owned for retry on the original active desktop.

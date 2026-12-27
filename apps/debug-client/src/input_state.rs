@@ -174,6 +174,7 @@ pub(crate) struct InputState {
     keys: VecDeque<(KeyboardEvent, u64)>,
     epoch: u64,
     focused: bool,
+    pointer_epoch_active: bool,
     phase: Handshake,
     gesture: VecDeque<Gesture>,
     buttons: Vec<Button>,
@@ -189,6 +190,7 @@ impl Default for InputState {
             keys: VecDeque::new(),
             epoch: 0,
             focused: false,
+            pointer_epoch_active: false,
             phase: Handshake::Dormant,
             gesture: VecDeque::new(),
             buttons: Vec::new(),
@@ -286,7 +288,33 @@ impl InputState {
     /// would have to return. Local hit/native arbitration which never created
     /// a button or key request must not manufacture one.
     pub fn has_forwarded_input(&self) -> bool {
-        !self.buttons.is_empty() || self.remote_keys
+        !self.buttons.is_empty() || self.remote_keys || self.pointer_epoch_active
+    }
+
+    pub fn pointer_epoch_active(&self) -> bool {
+        self.pointer_epoch_active
+    }
+
+    pub fn mark_pointer_active(&mut self) {
+        self.pointer_epoch_active = true;
+    }
+
+    pub fn begin_pointer(&mut self) -> Result<(u64, Vec<u64>)> {
+        self.gesture.clear();
+        let cancelled = self
+            .keys
+            .drain(..)
+            .map(|(_, id)| id)
+            .filter(|id| *id != 0)
+            .collect();
+        let reset = self.reset_sender()?;
+        let batch = self.keyboard.prepare(&[reset])?;
+        let sequence = batch.sequence();
+        self.keyboard_in_flight = true;
+        self.buttons.clear();
+        self.pointer_epoch_active = true;
+        self.phase = Handshake::Reset { barrier: None };
+        Ok((sequence, cancelled))
     }
     pub fn click_in_progress(&self) -> bool {
         !self.gesture.is_empty()
@@ -317,6 +345,7 @@ impl InputState {
         self.phase = Handshake::Dormant;
         self.gesture.clear();
         self.buttons.clear();
+        self.pointer_epoch_active = false;
         let ids = self
             .keys
             .drain(..)
@@ -334,6 +363,7 @@ impl InputState {
         self.epoch = epoch;
         self.acknowledged_keys.clear();
         self.keyboard_in_flight = false;
+        self.pointer_epoch_active = false;
         Ok(reset)
     }
 

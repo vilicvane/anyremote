@@ -1225,7 +1225,12 @@ impl Client {
     pub(super) fn native_for_view(&mut self, owner: u64, event: viewer::Event) -> Result<()> {
         if matches!(
             event,
-            viewer::Event::Focus(_) | viewer::Event::Button(_, _, true)
+            viewer::Event::Focus(_)
+                | viewer::Event::Button(_, _, true)
+                | viewer::Event::Pointer(viewer::PointerSample {
+                    phase: anyremote_session::PointerPhase::Down,
+                    ..
+                })
         ) {
             self.finish_drop_focus()?;
         }
@@ -1272,6 +1277,9 @@ impl Client {
                 // catalog drain. The new focus must earn its own baseline.
                 self.views.follow = ForegroundFollow::default();
                 self.view.modes.lost_focus();
+            }
+            if matches!(event, viewer::Event::Pointer(_)) {
+                return self.native(event);
             }
             let arranging = self.views.layout.pending() && self.core.remote_allowed();
             let awaiting_input = self.core.input.focused()
@@ -1334,6 +1342,13 @@ impl Client {
         if self.core.remote_allowed()
             && view.viewer.has_input_focus()
             && (matches!(event, viewer::Event::Button(_, _, true))
+                || matches!(
+                    event,
+                    viewer::Event::Pointer(viewer::PointerSample {
+                        phase: anyremote_session::PointerPhase::Down,
+                        ..
+                    })
+                )
                 || matches!(event, viewer::Event::Key(key) if key.down && !key.repeat))
             && self.views.native_selection != Some(id)
         {
@@ -1394,6 +1409,21 @@ impl Client {
             viewer::Event::Wheel(sample, delta, horizontal) => {
                 if let Some(header) = view.video.header().cloned() {
                     return self.send_unfocused_wheel(id, &header, sample, delta, horizontal);
+                }
+            }
+            viewer::Event::Pointer(sample) if self.core.pointer_input && self.core.remote_allowed() => {
+                if sample.phase == anyremote_session::PointerPhase::Down {
+                    self.views.focus_request = Some(id);
+                    self.pending_touch_replay.retain(|(att, _, _)| *att == id);
+                }
+                if sample.phase == anyremote_session::PointerPhase::Down
+                    || self.pending_touch_replay.iter().any(|(att, _, _)| *att == id)
+                {
+                    if self.pending_touch_replay.len() >= 32 {
+                        self.pending_touch_replay.pop_front();
+                    }
+                    self.pending_touch_replay
+                        .push_back((id, sample, Instant::now()));
                 }
             }
             _ => {}

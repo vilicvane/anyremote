@@ -303,9 +303,9 @@ fn bound(key: &str) -> Option<Rc<Mapped>> {
     })
 }
 
-pub(super) fn attention(key: &str) {
+pub(super) fn attention(key: &str) -> bool {
     let Some(mapped) = bound(key) else {
-        return;
+        return false;
     };
     // SAFETY: mapped belongs to this STA and remains registered through WM_NCDESTROY.
     // The source event carries no duration. Use one native pulse at the system
@@ -325,6 +325,7 @@ pub(super) fn attention(key: &str) {
             });
         }
     }
+    true
 }
 
 pub(super) fn apply_media_controls(

@@ -81,8 +81,13 @@ pub(crate) fn clear_jumplists() {
 mod mapped_assets;
 
 #[cfg(windows)]
-pub(crate) fn request_remote_attention(key: &str) {
-    mapped_assets::attention(key);
+pub(crate) fn request_remote_attention(key: &str) -> bool {
+    mapped_assets::attention(key)
+}
+
+#[cfg(windows)]
+pub(crate) fn request_unmapped_remote_attention(app: &tauri::AppHandle, key: String) {
+    launcher::attention(app, key);
 }
 
 #[cfg(windows)]

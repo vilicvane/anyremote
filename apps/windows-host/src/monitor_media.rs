@@ -226,6 +226,7 @@ impl MonitorMedia {
             EncodeParams {
                 preserve_alpha: false,
                 idle_settle,
+                high_quality_background: false,
                 video_tier: VideoTier::Active,
                 video_codec: self.video_codec,
                 rate_scale_pct: self.rate_scale_pct,
