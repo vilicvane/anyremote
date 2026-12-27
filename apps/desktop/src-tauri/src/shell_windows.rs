@@ -12,7 +12,7 @@ use windows::{
                 RemoveWindowSubclass, SetWindowSubclass,
             },
             WindowsAndMessaging::{
-                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON,
+                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXSMICON,
                 SendMessageW, WM_NCDESTROY, WM_SETICON,
             },
         },
@@ -27,20 +27,24 @@ pub(super) struct Icon {
     small: Option<HICON>,
 }
 
-/// Query exact native large (`ICON_BIG`) and small (`ICON_SMALL`) icon pixel
-/// edges for `hwnd`'s current monitor DPI.
+/// Query exact native Windows 11 taskbar (`ICON_BIG`) and small titlebar
+/// (`ICON_SMALL`) icon pixel edges for `hwnd`'s current monitor DPI.
+///
+/// Windows 11 renders taskbar buttons at `24dp` (`24 * dpi / 96`, e.g. `48px`
+/// at 200% DPI), whereas `SM_CXICON` returns `32dp` (`64px` at 200%), forcing
+/// Explorer to bilinear-downscale `64 -> 48` (`0.75x`) and soften thin icon
+/// strokes and corner badges. Matching the exact `24dp` taskbar pixel grid
+/// gives 1:1 pixel-sharp icons with zero fractional shell resampling.
 pub(super) fn window_icon_edges(hwnd: HWND) -> (u32, u32) {
     // SAFETY: read-only DPI and system metrics queries on a live HWND.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    // SAFETY: read-only system metrics queries for the resolved DPI.
-    let big = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
-    // SAFETY: read-only system metrics queries for the resolved DPI.
+    let big_edge = ((dpi * 24 + 48) / 96).clamp(24, 96);
+    // SAFETY: read-only system metrics query for the resolved DPI.
     let small = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
-    let big_edge = if big > 0 { big as u32 } else { (dpi / 3).max(32) }.clamp(32, 128);
     let small_edge = if small > 0 {
         small as u32
     } else {
-        (dpi / 6).max(16)
+        ((dpi * 16 + 48) / 96).max(16)
     }
     .clamp(16, 64);
     (big_edge, small_edge)

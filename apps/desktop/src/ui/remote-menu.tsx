@@ -5,6 +5,7 @@ import {
   Ellipsis,
   Monitor,
   MonitorUp,
+  Pencil,
   Plug,
   Settings2,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ interface RemoteMenuProps {
   onToggleTrayIcon?: (icon: RemoteTrayIcon) => void;
   onConnect?: (id: string) => void;
   onReturn?: (token: string) => void;
+  onEdit?: () => void;
   onManage?: () => void;
   onInteract?: () => void;
   onDismiss: () => void;
@@ -93,6 +95,7 @@ export function RemoteMenu({
   onToggleTrayIcon,
   onConnect,
   onReturn,
+  onEdit,
   onManage,
   onInteract,
   onDismiss,
@@ -119,7 +122,12 @@ export function RemoteMenu({
     onReturn &&
     backend.commands.returnControl;
   const statusOnly =
-    !screens.length && !showTrays && !connect && !handoff && !onManage;
+    !screens.length &&
+    !showTrays &&
+    !connect &&
+    !handoff &&
+    !onEdit &&
+    !onManage;
 
   useLayoutEffect(() => {
     const root = panel.current;
@@ -233,7 +241,7 @@ export function RemoteMenu({
             </div>
           );
         })}
-        {(connect || handoff || onManage) && (
+        {(connect || handoff || onEdit || onManage) && (
           <div className="remote-menu-commands">
             {connect && (
               <button
@@ -259,6 +267,16 @@ export function RemoteMenu({
               >
                 <MonitorUp aria-hidden="true" />
                 <span className="launcher-title">将会话控制权交还远端电脑</span>
+              </button>
+            )}
+            {onEdit && (
+              <button
+                type="button"
+                className="launcher-row launcher-action"
+                onClick={onEdit}
+              >
+                <Pencil aria-hidden="true" />
+                <span className="launcher-title">编辑配置</span>
               </button>
             )}
             {onManage && (

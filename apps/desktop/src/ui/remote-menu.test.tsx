@@ -249,4 +249,16 @@ describe('remote group menu', () => {
     await user.click(mappedButton);
     expect(toggleTray).toHaveBeenLastCalledWith({ ...trayOne, mapped: true });
   });
+
+  it('offers direct remote configuration editing when onEdit is supplied', async () => {
+    const user = userEvent.setup();
+    const menu = props();
+    const onEdit = vi.fn();
+    const onManage = vi.fn();
+    render(<RemoteMenu {...menu} onEdit={onEdit} onManage={onManage} />);
+    const edit = screen.getByRole('button', { name: '编辑配置' });
+    await user.click(edit);
+    expect(onEdit).toHaveBeenCalledOnce();
+    expect(onManage).not.toHaveBeenCalled();
+  });
 });

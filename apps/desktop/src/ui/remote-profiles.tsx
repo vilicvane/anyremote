@@ -659,12 +659,14 @@ export function RemoteProfiles({
   remotes,
   backends,
   startWithForm,
+  initialEditId,
   onOpenServer,
   close,
 }: {
   remotes: Remotes;
   backends: Backend[];
   startWithForm: boolean;
+  initialEditId?: string;
   onOpenServer?: () => void;
   close: () => void;
 }) {
@@ -681,6 +683,7 @@ export function RemoteProfiles({
   const heading = useRef<HTMLHeadingElement>(null);
   const afterList = useRef<string | null>(null);
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
+  const consumedInitialEdit = useRef(false);
   useLayoutEffect(() => {
     open.current = true;
     return () => {
@@ -694,6 +697,11 @@ export function RemoteProfiles({
       .then((items) => {
         if (live) {
           setProfiles(items);
+          if (initialEditId && !consumedInitialEdit.current) {
+            consumedInitialEdit.current = true;
+            const found = items.find((item) => item.id === initialEditId);
+            if (found) setPage({ kind: 'edit', profile: found });
+          }
           setLoaded(true);
         }
       })
@@ -706,7 +714,7 @@ export function RemoteProfiles({
     return () => {
       live = false;
     };
-  }, [remotes, sequence]);
+  }, [remotes, sequence, initialEditId]);
   useLayoutEffect(() => {
     if (page.kind === 'edit') return;
     const restore =
@@ -722,7 +730,15 @@ export function RemoteProfiles({
     setError('');
     refresh((n) => n + 1);
   }
+  const directEdit =
+    !!initialEditId &&
+    page.kind === 'edit' &&
+    page.profile?.id === initialEditId;
   function back() {
+    if (directEdit) {
+      close();
+      return;
+    }
     if (page.kind === 'edit' && (!startWithForm || profiles.length))
       list(page.profile?.id);
     else close();
@@ -781,8 +797,12 @@ export function RemoteProfiles({
             (x) => x.id === page.profile?.id && x.status !== 'offline',
           )}
           back={back}
-          removed={() => list()}
+          removed={() => (directEdit ? close() : list())}
           saved={async (profile) => {
+            if (directEdit) {
+              close();
+              return;
+            }
             if (page.profile) {
               list(profile.id);
               return;
@@ -799,7 +819,7 @@ export function RemoteProfiles({
             if (open.current) close();
           }}
         />
-      ) : (
+      ) : !loaded && initialEditId ? null : (
         <>
           <header className="remote-page-heading" data-tauri-drag-region>
             <Back onClick={close} name="返回搜索" />

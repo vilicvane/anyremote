@@ -16,12 +16,20 @@
   background: light-dark(#ffffff, #262626);
   --accent: light-dark(#0f62fe, #4589ff);
 }
+:root:has(.launcher-host.desktop),
+:root:has(.launcher-host.desktop) body,
+:root:has(.launcher-host.desktop) #root {
+  height: 100%;
+  overflow: clip;
+  overscroll-behavior: none;
+}
 .launcher-host {
   font-family: system-ui, sans-serif;
 }
 .launcher-host.desktop {
   height: 100dvh;
-  overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
 }
 .launcher-host.browser {
   display: grid;

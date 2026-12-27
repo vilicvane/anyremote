@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -223,7 +224,7 @@ export function Launcher({
   const returnToMenuButton = useRef<string | null>(null);
   const pageScroll = useRef<number | null>(null);
   const [remotePage, setRemotePage] = useState<
-    'add' | 'manage' | 'server' | null
+    'add' | 'manage' | 'server' | { kind: 'edit'; backendId: string } | null
   >(null);
   const [transfers, setTransfers] = useState(new Map<string, string>());
   const [notice, setNotice] = useState<{ token: string; text: string } | null>(
@@ -456,6 +457,26 @@ export function Launcher({
     };
   }, [gateway]);
 
+  const syncStickyHeadings = useCallback(() => {
+    const scroller = resultsRef.current;
+    if (!scroller) return;
+    const headings = scroller.querySelectorAll<HTMLElement>(
+      '.launcher-group-heading',
+    );
+    for (const heading of headings) {
+      const body = heading.nextElementSibling as HTMLElement | null;
+      const stuck =
+        !!body &&
+        body.getBoundingClientRect().top <
+          heading.getBoundingClientRect().bottom - 0.5;
+      if (stuck) {
+        if (heading.dataset.stuck !== 'true') heading.dataset.stuck = 'true';
+      } else if (heading.dataset.stuck) {
+        delete heading.dataset.stuck;
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!gateway.subscribeFocusRemote) return;
     let disposed = false;
@@ -473,9 +494,18 @@ export function Launcher({
           setSelectedId(group.items[0].id);
         }
         requestAnimationFrame(() => {
-          document
-            .getElementById(`${id}-group-${backendId}`)
-            ?.scrollIntoView({ block: 'start' });
+          const scroller = resultsRef.current;
+          const heading = document.getElementById(`${id}-group-${backendId}`);
+          if (!scroller || !heading) return;
+          const groupEl = heading.closest('.launcher-group') as HTMLElement | null;
+          const target = groupEl ?? heading;
+          const scrollerRect = scroller.getBoundingClientRect();
+          const targetRect = target.getBoundingClientRect();
+          scroller.scrollTop = Math.max(
+            0,
+            scroller.scrollTop + (targetRect.top - scrollerRect.top),
+          );
+          syncStickyHeadings();
         });
       })
       .then((unlisten) => {
@@ -487,7 +517,11 @@ export function Launcher({
       disposed = true;
       stop?.();
     };
-  }, [gateway, catalog, id]);
+  }, [gateway, catalog, id, syncStickyHeadings]);
+
+  useLayoutEffect(() => {
+    syncStickyHeadings();
+  }, [syncStickyHeadings, groups.length, query, remotePage]);
 
   useEffect(() => {
     const localServer = gateway.localServer;
@@ -978,12 +1012,22 @@ export function Launcher({
       />
     );
 
-  if ((remotePage === 'add' || remotePage === 'manage') && profiles)
+  if (
+    (remotePage === 'add' ||
+      remotePage === 'manage' ||
+      (typeof remotePage === 'object' && remotePage?.kind === 'edit')) &&
+    profiles
+  )
     return (
       <RemoteProfiles
         remotes={profiles}
         backends={snapshot.backends}
         startWithForm={remotePage === 'add'}
+        initialEditId={
+          typeof remotePage === 'object' && remotePage?.kind === 'edit'
+            ? remotePage.backendId
+            : undefined
+        }
         onOpenServer={
           gateway.localServer ? () => setRemotePage('server') : undefined
         }
@@ -1077,7 +1121,11 @@ export function Launcher({
         data-actions-open={panelOpen}
         data-list-only={!panelOpen && !showPreview}
       >
-        <div ref={resultsRef} className="launcher-main">
+        <div
+          ref={resultsRef}
+          className="launcher-main"
+          onScroll={syncStickyHeadings}
+        >
           <div className="launcher-results">
             {pathQuery ? (
               <>
@@ -1352,6 +1400,15 @@ export function Launcher({
                     run(icon.id, () =>
                       gateway.setTrayIconMapped!(icon.id, !icon.mapped),
                     )
+                : undefined
+            }
+            onEdit={
+              profiles
+                ? () =>
+                    navigateRemotePage({
+                      kind: 'edit',
+                      backendId: menu.backend.id,
+                    })
                 : undefined
             }
             onManage={profiles ? () => navigateRemotePage('manage') : undefined}
