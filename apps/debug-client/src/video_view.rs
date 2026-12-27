@@ -2,7 +2,7 @@
 use crate::{
     decode_worker::{DecodeWorker, Decoded},
     frame_queue::FrameQueue,
-    presenter::Presenters,
+    presenter::{PresentOutcome, Presenters},
     viewer::{self, Viewer},
     viewport_state::Presentation,
 };
@@ -16,6 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use windows::Win32::Foundation::HANDLE;
 
 /// Re-request a recovery IDR if `FrameQueue` is still waiting for a keyframe
 /// after a previous request went unanswered (for example when an IDR stream was
@@ -54,8 +55,13 @@ pub(crate) struct VideoView {
     stats_decode_us_sum: u128,
     stats_decode_us_max: u128,
     stats_present_us_max: u128,
+    stats_draw_us_max: u128,
+    stats_flip_us_max: u128,
+    stats_present_busy: u64,
     stats_gap_ms_max: u64,
     stats_bytes_sum: u64,
+    present_deferred: bool,
+    present_retry_at: Option<Instant>,
     update: VideoUpdate,
 }
 impl VideoView {
@@ -87,8 +93,13 @@ impl VideoView {
             stats_decode_us_sum: 0,
             stats_decode_us_max: 0,
             stats_present_us_max: 0,
+            stats_draw_us_max: 0,
+            stats_flip_us_max: 0,
+            stats_present_busy: 0,
             stats_gap_ms_max: 0,
             stats_bytes_sum: 0,
+            present_deferred: false,
+            present_retry_at: None,
             update: VideoUpdate::default(),
         })
     }
@@ -144,10 +155,22 @@ impl VideoView {
                 .waiting_keyframe()
                 .then_some(requested_at + KEYFRAME_RETRY_INTERVAL)
         });
-        match (self.sample.as_ref().map(|s| s.deadline), retry) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        [
+            self.sample.as_ref().map(|s| s.deadline),
+            retry,
+            self.present_retry_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+    pub fn waitable_present_handles(&self, out: &mut Vec<HANDLE>) {
+        if self.present_deferred && self.latest.is_some() {
+            self.presenters.waitable_handles(out);
         }
+    }
+    pub fn mark_present_waitable_signaled(&mut self, handle: HANDLE) -> bool {
+        self.presenters.mark_waitable_signaled(handle)
     }
     pub fn mark_keyframe_requested(&mut self, revision: u64) {
         self.recovery_requested = Some((revision, Instant::now()));
@@ -198,8 +221,13 @@ impl VideoView {
         self.stats_decode_us_sum = 0;
         self.stats_decode_us_max = 0;
         self.stats_present_us_max = 0;
+        self.stats_draw_us_max = 0;
+        self.stats_flip_us_max = 0;
+        self.stats_present_busy = 0;
         self.stats_gap_ms_max = 0;
         self.stats_bytes_sum = 0;
+        self.present_deferred = false;
+        self.present_retry_at = None;
         self.frames.lock().expect("frame queue poisoned").clear();
         Ok(())
     }
@@ -221,8 +249,13 @@ impl VideoView {
         self.stats_decode_us_sum = 0;
         self.stats_decode_us_max = 0;
         self.stats_present_us_max = 0;
+        self.stats_draw_us_max = 0;
+        self.stats_flip_us_max = 0;
+        self.stats_present_busy = 0;
         self.stats_gap_ms_max = 0;
         self.stats_bytes_sum = 0;
+        self.present_deferred = false;
+        self.present_retry_at = None;
         if clear_queue {
             self.frames.lock().expect("frame queue poisoned").clear();
         }
@@ -346,6 +379,33 @@ impl VideoView {
     }
 
     fn present(&mut self, decoded: Decoded, viewer: &Viewer) -> Result<()> {
+        let present_start = Instant::now();
+        let timings = match self
+            .presenters
+            .present(viewer, &decoded.header, &decoded.image)?
+        {
+            PresentOutcome::Presented(timings) => timings,
+            PresentOutcome::Busy { waitable } => {
+                // Swapchain is still draining its previous DWM flip; keep this
+                // decoded frame so a newer decoded frame can supersede it and
+                // retry event-driven as soon as DWM releases a backbuffer.
+                self.latest = Some(decoded);
+                self.present_deferred = true;
+                self.stats_present_busy += 1;
+                self.present_retry_at = Some(
+                    Instant::now()
+                        + if waitable {
+                            Duration::from_millis(16)
+                        } else {
+                            Duration::from_millis(2)
+                        },
+                );
+                return Ok(());
+            }
+        };
+        let present_us = present_start.elapsed().as_micros();
+        self.present_deferred = false;
+        self.present_retry_at = None;
         let Decoded {
             header,
             image,
@@ -353,9 +413,6 @@ impl VideoView {
             h264_bytes,
             alpha_bytes,
         } = decoded;
-        let present_start = Instant::now();
-        self.presenters.present(viewer, &header, &image)?;
-        let present_us = present_start.elapsed().as_micros();
         let now = Instant::now();
         if let Some(prev) = self.last_present {
             let gap_ms = now.saturating_duration_since(prev).as_millis() as u64;
@@ -373,29 +430,40 @@ impl VideoView {
         self.stats_decode_us_sum += decode_us;
         self.stats_decode_us_max = self.stats_decode_us_max.max(decode_us);
         self.stats_present_us_max = self.stats_present_us_max.max(present_us);
+        self.stats_draw_us_max = self.stats_draw_us_max.max(timings.draw_us);
+        self.stats_flip_us_max = self.stats_flip_us_max.max(timings.flip_us);
         self.stats_bytes_sum += (h264_bytes + alpha_bytes) as u64;
         let window_elapsed = now.saturating_duration_since(window_start);
         if window_elapsed >= Duration::from_secs(10) && self.stats_frames > 0 {
             let secs = window_elapsed.as_secs_f64().max(0.001);
             let fps = self.stats_frames as f64 / secs;
-            let avg_dec_ms =
-                (self.stats_decode_us_sum as f64 / self.stats_frames as f64) / 1000.0;
+            let avg_dec_ms = (self.stats_decode_us_sum as f64 / self.stats_frames as f64) / 1000.0;
             let max_dec_ms = self.stats_decode_us_max as f64 / 1000.0;
             let max_pres_ms = self.stats_present_us_max as f64 / 1000.0;
+            let max_draw_ms = self.stats_draw_us_max as f64 / 1000.0;
+            let max_flip_ms = self.stats_flip_us_max as f64 / 1000.0;
             let avg_kb = (self.stats_bytes_sum as f64 / self.stats_frames as f64) / 1024.0;
             let (queued, dropped) = {
                 let queue = self.frames.lock().expect("frame queue poisoned");
                 (queue.len(), queue.dropped())
             };
             crate::log_diagnostic(&format!(
-                "client_stream_stats att={} win={secs:.1}s frames={} fps={fps:.1} dec_avg={avg_dec_ms:.2}ms dec_max={max_dec_ms:.2}ms pres_max={max_pres_ms:.2}ms gap_max={}ms avg_kb={avg_kb:.1} q={queued} drop={dropped}",
-                header.attachment, self.stats_frames, self.stats_gap_ms_max
+                "client_stream_stats att={} size={}x{} win={secs:.1}s frames={} fps={fps:.1} dec_avg={avg_dec_ms:.2}ms dec_max={max_dec_ms:.2}ms pres_max={max_pres_ms:.2}ms (draw={max_draw_ms:.2}ms flip={max_flip_ms:.2}ms busy={}) gap_max={}ms avg_kb={avg_kb:.1} q={queued} drop={dropped}",
+                header.attachment,
+                header.size[0],
+                header.size[1],
+                self.stats_frames,
+                self.stats_present_busy,
+                self.stats_gap_ms_max
             ));
             self.stats_window_start = Some(now);
             self.stats_frames = 0;
             self.stats_decode_us_sum = 0;
             self.stats_decode_us_max = 0;
             self.stats_present_us_max = 0;
+            self.stats_draw_us_max = 0;
+            self.stats_flip_us_max = 0;
+            self.stats_present_busy = 0;
             self.stats_gap_ms_max = 0;
             self.stats_bytes_sum = 0;
         }

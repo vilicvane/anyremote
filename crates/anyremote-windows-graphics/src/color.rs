@@ -221,7 +221,8 @@ impl ColorConverter {
         // SAFETY: `target` is a live caller-owned D3D11 texture.
         unsafe { target.GetDesc(&mut desc) };
         // SAFETY: read-only device query on live `target`.
-        if unsafe { target.GetDevice() }.graphics("query render target device")? != self.device.raw {
+        if unsafe { target.GetDevice() }.graphics("query render target device")? != self.device.raw
+        {
             return Err(Error::mismatch());
         }
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
@@ -453,7 +454,6 @@ impl Renderer {
         size: [u32; 2],
         constants: [u32; 8],
     ) -> Result<(), Error> {
-        let _guard = self.device.lock();
         let mut sources = Vec::new();
         for image in inputs {
             if image.device.raw != self.device.raw {
@@ -516,27 +516,33 @@ impl Renderer {
         }
         .graphics("create render target plane")?;
         let view = output(view, "create render target plane")?;
-        let c = &self.device.context;
-        // SAFETY: all bindings are live same-device resources, constants are 32 bytes,
-        // and the full-screen triangle covers the selected target plane exactly.
-        unsafe {
-            c.ClearState();
-            c.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
-            c.VSSetShader(&self.vertex, None);
-            c.PSSetShader(&self.pixel, None);
-            c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            c.PSSetShaderResources(0, Some(&sources));
-            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.RSSetState(&self.rasterizer);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: size[0] as f32,
-                Height: size[1] as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            }]));
-            c.OMSetRenderTargets(Some(&[Some(view)]), None);
-            c.Draw(3, 0);
-            c.ClearState();
+        {
+            // Hold ID3D10Multithread strictly across immediate-context command
+            // recording; resource view creation and GetDeviceRemovedReason are
+            // free-threaded on ID3D11Device.
+            let _guard = self.device.lock();
+            let c = &self.device.context;
+            // SAFETY: all bindings are live same-device resources, constants are 32 bytes,
+            // and the full-screen triangle covers the selected target plane exactly.
+            unsafe {
+                c.ClearState();
+                c.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
+                c.VSSetShader(&self.vertex, None);
+                c.PSSetShader(&self.pixel, None);
+                c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+                c.PSSetShaderResources(0, Some(&sources));
+                c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                c.RSSetState(&self.rasterizer);
+                c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: size[0] as f32,
+                    Height: size[1] as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                c.OMSetRenderTargets(Some(&[Some(view)]), None);
+                c.Draw(3, 0);
+                c.ClearState();
+            }
         }
         self.device.check_status()
     }

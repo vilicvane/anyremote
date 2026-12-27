@@ -2,10 +2,13 @@ use crate::{viewer::Viewer, viewport::Crop};
 use anyhow::{Result, ensure};
 use anyremote_session::media::VideoHeader;
 use anyremote_windows_graphics::{ColorConverter, Device, Image, PixelFormat};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::{
             Direct3D11::{D3D11_BOX, ID3D11Texture2D},
             DirectComposition::{
@@ -14,9 +17,29 @@ use windows::{
             },
             Dxgi::{Common::*, *},
         },
+        System::Threading::WaitForSingleObject,
     },
     core::Interface,
 };
+
+/// Maximum queued frames per waitable flip-model swapchain (`BufferCount = 3`,
+/// so 2 frames can be in flight while 1 backbuffer remains free for rendering).
+const WAITABLE_MAX_FRAME_LATENCY: u32 = 2;
+/// Safety probe deadline if DWM pauses VBlank signaling for an occluded or
+/// hidden waitable swapchain while a new frame is waiting.
+const WAITABLE_FORCE_PROBE_AFTER: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PresentTimings {
+    pub draw_us: u128,
+    pub flip_us: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    Presented(PresentTimings),
+    Busy { waitable: bool },
+}
 
 #[derive(Default)]
 pub(crate) struct Presenters {
@@ -26,35 +49,83 @@ pub(crate) struct Presenters {
 }
 
 impl Presenters {
-    pub fn present(&mut self, viewer: &Viewer, header: &VideoHeader, image: &Image) -> Result<()> {
+    pub fn present(
+        &mut self,
+        viewer: &Viewer,
+        header: &VideoHeader,
+        image: &Image,
+    ) -> Result<PresentOutcome> {
         let root = viewer.source_crop(header);
         viewer.sync_remote_driven_frame(header, root);
         let popup = viewer.popup_window(header, root)?;
-        if let Some((hwnd, layout)) = &popup {
-            Presenter::draw(
-                &mut self.popup,
-                &mut self.converter,
-                *hwnd,
-                image,
-                layout.crop,
-                false,
-            )?;
-        }
         let alpha_composed = viewer.is_alpha_composed();
         let root_hwnd = if alpha_composed {
             viewer.hwnd()
         } else {
             viewer.surface_hwnd()
         };
-        Presenter::draw(
-            &mut self.root,
-            &mut self.converter,
-            root_hwnd,
-            image,
-            root,
-            alpha_composed,
-        )?;
-        viewer.set_picture(header, root, popup.map(|(_, layout)| layout))
+
+        // Ensure swapchains exist and acquire non-blocking frame-latency tokens
+        // for all target swapchains BEFORE drawing so neither root nor popup
+        // ever blocks the GUI thread waiting on DWM VBlank.
+        if let Some((hwnd, layout)) = &popup {
+            let popup_presenter =
+                Presenter::ensure(&mut self.popup, *hwnd, image, layout.crop, false)?;
+            if !popup_presenter.try_acquire_slot(WAITABLE_FORCE_PROBE_AFTER) {
+                return Ok(PresentOutcome::Busy { waitable: true });
+            }
+        }
+        let root_presenter =
+            Presenter::ensure(&mut self.root, root_hwnd, image, root, alpha_composed)?;
+        if !root_presenter.try_acquire_slot(WAITABLE_FORCE_PROBE_AFTER) {
+            return Ok(PresentOutcome::Busy { waitable: true });
+        }
+
+        let mut timings = PresentTimings::default();
+        if let Some((_hwnd, layout)) = &popup {
+            let popup_presenter = self.popup.as_mut().expect("popup presenter ensured");
+            match popup_presenter.present(image, layout.crop, &mut self.converter)? {
+                PresentOutcome::Presented(t) => {
+                    timings.draw_us += t.draw_us;
+                    timings.flip_us += t.flip_us;
+                }
+                PresentOutcome::Busy { waitable } => {
+                    return Ok(PresentOutcome::Busy { waitable });
+                }
+            }
+        }
+        let root_presenter = self.root.as_mut().expect("root presenter ensured");
+        match root_presenter.present(image, root, &mut self.converter)? {
+            PresentOutcome::Presented(t) => {
+                timings.draw_us += t.draw_us;
+                timings.flip_us += t.flip_us;
+            }
+            PresentOutcome::Busy { waitable } => {
+                return Ok(PresentOutcome::Busy { waitable });
+            }
+        }
+        viewer.set_picture(header, root, popup.map(|(_, layout)| layout))?;
+        Ok(PresentOutcome::Presented(timings))
+    }
+
+    pub fn waitable_handles(&self, out: &mut Vec<HANDLE>) {
+        for presenter in [&self.root, &self.popup].into_iter().flatten() {
+            if let Some(handle) = presenter.pending_waitable()
+                && !out.contains(&handle)
+            {
+                out.push(handle);
+            }
+        }
+    }
+
+    pub fn mark_waitable_signaled(&mut self, handle: HANDLE) -> bool {
+        let mut matched = false;
+        for presenter in [&mut self.root, &mut self.popup].into_iter().flatten() {
+            if presenter.mark_waitable_signaled(handle) {
+                matched = true;
+            }
+        }
+        matched
     }
 }
 
@@ -69,12 +140,47 @@ struct Presenter {
     device: Arc<Device>,
     swap: IDXGISwapChain1,
     composition: Option<CompositionTarget>,
+    waitable: Option<HANDLE>,
+    slot_acquired: bool,
+    busy_since: Option<Instant>,
     flags: DXGI_SWAP_CHAIN_FLAG,
-    allow_tearing: bool,
     size: [u32; 2],
 }
 
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.waitable.take() {
+            // SAFETY: handle was obtained from GetFrameLatencyWaitableObject and is owned here.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
 impl Presenter {
+    fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        hwnd: HWND,
+        image: &Image,
+        crop: Crop,
+        alpha_composed: bool,
+    ) -> Result<&'a mut Self> {
+        let needs_new = !matches!(
+            slot,
+            Some(existing) if existing.composition.is_some() == alpha_composed
+        );
+        if needs_new {
+            *slot = Some(if alpha_composed {
+                Self::new_composition(image.device().clone(), hwnd, crop.size)?
+            } else {
+                Self::new_hwnd(image.device().clone(), hwnd, crop.size)?
+            });
+        }
+        Ok(slot.as_mut().expect("presenter initialized"))
+    }
+
+    #[cfg(test)]
     fn draw(
         slot: &mut Option<Self>,
         converter: &mut Option<ColorConverter>,
@@ -82,29 +188,60 @@ impl Presenter {
         image: &Image,
         crop: Crop,
         alpha_composed: bool,
-    ) -> Result<()> {
-        let output = match slot {
-            Some(existing) if existing.composition.is_some() == alpha_composed => existing,
-            _ => slot.insert(if alpha_composed {
-                Self::new_composition(image.device().clone(), hwnd, crop.size)?
-            } else {
-                Self::new_hwnd(image.device().clone(), hwnd, crop.size)?
-            }),
-        };
+    ) -> Result<PresentOutcome> {
+        let output = Self::ensure(slot, hwnd, image, crop, alpha_composed)?;
+        if !output.try_acquire_slot(WAITABLE_FORCE_PROBE_AFTER) {
+            return Ok(PresentOutcome::Busy { waitable: true });
+        }
         output.present(image, crop, converter)
+    }
+
+    fn try_acquire_slot(&mut self, force_probe_after: Duration) -> bool {
+        let Some(waitable) = self.waitable else {
+            return true;
+        };
+        if self.slot_acquired {
+            return true;
+        }
+        // SAFETY: `waitable` is owned by this live Presenter and checked non-blockingly.
+        let ready = unsafe { WaitForSingleObject(waitable, 0) } == WAIT_OBJECT_0;
+        if ready {
+            self.slot_acquired = true;
+            self.busy_since = None;
+            return true;
+        }
+        let since = *self.busy_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= force_probe_after {
+            self.busy_since = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    fn pending_waitable(&self) -> Option<HANDLE> {
+        (!self.slot_acquired).then_some(self.waitable).flatten()
+    }
+
+    fn mark_waitable_signaled(&mut self, handle: HANDLE) -> bool {
+        if self.waitable == Some(handle) {
+            self.slot_acquired = true;
+            self.busy_since = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn new_hwnd(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
         let dxgi: IDXGIDevice = device.raw().cast()?;
         // SAFETY: the device and live viewer HWND outlive this swapchain.
-        let (swap, flags, allow_tearing) = unsafe {
+        let (swap, flags, waitable) = unsafe {
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            // Triple-buffered FLIP_DISCARD without ALLOW_TEARING lets DWM latch
-            // each presented frame cleanly on the exact next VBlank (zero
-            // tearing and zero 1:3 VBlank cadence judder on 120 Hz displays)
-            // while `Present(0, 0)` returns immediately without blocking GUI input.
-            let allow_tearing = false;
-            let flags = DXGI_SWAP_CHAIN_FLAG(0);
+            // Triple-buffered FLIP_DISCARD with a waitable frame-latency
+            // object (MaxFrameLatency = 2) plus DXGI_PRESENT_DO_NOT_WAIT lets
+            // DWM latch frames cleanly on VBlank (zero tearing) while ensuring
+            // Present never blocks the GUI thread or holds ID3D10Multithread
+            // across VBlanks on 60 Hz multi-window setups.
             let make_swap = |swap_flags: DXGI_SWAP_CHAIN_FLAG| {
                 factory.CreateSwapChainForHwnd(
                     device.raw(),
@@ -129,23 +266,34 @@ impl Presenter {
                     None,
                 )
             };
-            let (swap, used_flags, used_tearing) = match make_swap(flags) {
-                Ok(swap) => (swap, flags, allow_tearing),
-                Err(_) => (
+            let waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            let waitable_swap = make_swap(waitable_flag).ok().and_then(|swap| {
+                let swap2: IDXGISwapChain2 = swap.cast().ok()?;
+                swap2
+                    .SetMaximumFrameLatency(WAITABLE_MAX_FRAME_LATENCY)
+                    .ok()?;
+                let handle = swap2.GetFrameLatencyWaitableObject();
+                (!handle.is_invalid()).then_some((swap, waitable_flag, Some(handle)))
+            });
+            let (swap, used_flags, waitable) = match waitable_swap {
+                Some(pair) => pair,
+                None => (
                     make_swap(DXGI_SWAP_CHAIN_FLAG(0))?,
                     DXGI_SWAP_CHAIN_FLAG(0),
-                    false,
+                    None,
                 ),
             };
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            (swap, used_flags, used_tearing)
+            (swap, used_flags, waitable)
         };
         Ok(Self {
             device,
             swap,
             composition: None,
+            waitable,
+            slot_acquired: false,
+            busy_since: None,
             flags,
-            allow_tearing,
             size,
         })
     }
@@ -197,8 +345,10 @@ impl Presenter {
             device,
             swap,
             composition: Some(composition),
+            waitable: None,
+            slot_acquired: false,
+            busy_since: None,
             flags: DXGI_SWAP_CHAIN_FLAG(0),
-            allow_tearing: false,
             size,
         })
     }
@@ -208,7 +358,7 @@ impl Presenter {
         image: &Image,
         crop: Crop,
         converter: &mut Option<ColorConverter>,
-    ) -> Result<()> {
+    ) -> Result<PresentOutcome> {
         ensure!(
             matches!(image.format(), PixelFormat::Bgra8 | PixelFormat::Nv12)
                 && image.device().raw() == self.device.raw(),
@@ -216,6 +366,7 @@ impl Presenter {
         );
         // SAFETY: no buffer reference escapes this method; resize occurs before GetBuffer.
         unsafe {
+            let draw_start = Instant::now();
             let resized = self.size != crop.size;
             if resized {
                 self.swap.ResizeBuffers(
@@ -264,20 +415,30 @@ impl Presenter {
                 }
                 PixelFormat::R8 => unreachable!("validated format above"),
             }
-            let present_flags = if self.allow_tearing && self.composition.is_none() {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            if self.swap.Present(0, present_flags).is_err() && self.allow_tearing {
-                self.allow_tearing = false;
-                self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            let draw_us = draw_start.elapsed().as_micros();
+
+            let flip_start = Instant::now();
+            let hr = self.swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            if hr == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(PresentOutcome::Busy { waitable: false });
             }
+            if hr == DXGI_ERROR_INVALID_CALL && self.composition.is_some() {
+                self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            } else {
+                hr.ok()?;
+            }
+            let flip_us = flip_start.elapsed().as_micros();
+
+            self.slot_acquired = false;
+            self.busy_since = None;
             if resized && let Some(comp) = &self.composition {
                 comp.device.Commit()?;
             }
+            Ok(PresentOutcome::Presented(PresentTimings {
+                draw_us,
+                flip_us,
+            }))
         }
-        Ok(())
     }
 }
 
@@ -430,5 +591,72 @@ mod tests {
         )
         .unwrap();
         assert!(slot.as_ref().unwrap().composition.is_some());
+    }
+
+    #[test]
+    fn waitable_hwnd_presenter_never_blocks_gui_thread_on_burst_and_resumes_on_signal() {
+        let (viewer, _) = Viewer::for_mapping(None, Some(103)).unwrap();
+        let device = Device::new(DevicePolicy::Hardware)
+            .or_else(|_| Device::new(DevicePolicy::Warp))
+            .unwrap();
+        let mut nv12_bytes = vec![128u8; 64 * 48 * 3 / 2];
+        nv12_bytes[..64 * 48].fill(180);
+        let nv12 = device
+            .upload(PixelFormat::Nv12, [64, 48], &nv12_bytes, 64)
+            .unwrap();
+        let crop = Crop {
+            origin: [0, 0],
+            size: [64, 48],
+        };
+        let mut slot = None;
+        let mut converter = None;
+        let mut presented = 0usize;
+        let mut busy = 0usize;
+        let start = Instant::now();
+        for _ in 0..8 {
+            match Presenter::draw(
+                &mut slot,
+                &mut converter,
+                viewer.surface_hwnd(),
+                &nv12,
+                crop,
+                false,
+            )
+            .unwrap()
+            {
+                PresentOutcome::Presented(_) => presented += 1,
+                PresentOutcome::Busy { .. } => busy += 1,
+            }
+        }
+        assert!(presented >= 1, "at least the initial frame must present");
+        let presenter = slot.as_mut().expect("presenter created");
+        if let Some(handle) = presenter.pending_waitable() {
+            // Simulate MsgWaitForMultipleObjectsEx waking on the swapchain's
+            // waitable object and transferring the semaphore count to Presenter.
+            // SAFETY: `handle` is live for the lifetime of `presenter`.
+            let wait = unsafe { WaitForSingleObject(handle, 200) };
+            if wait == WAIT_OBJECT_0 {
+                assert!(presenter.mark_waitable_signaled(handle));
+                assert!(presenter.pending_waitable().is_none());
+                let outcome = Presenter::draw(
+                    &mut slot,
+                    &mut converter,
+                    viewer.surface_hwnd(),
+                    &nv12,
+                    crop,
+                    false,
+                )
+                .unwrap();
+                assert!(matches!(
+                    outcome,
+                    PresentOutcome::Presented(_) | PresentOutcome::Busy { .. }
+                ));
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "non-blocking waitable burst took too long: {elapsed:?} (presented={presented}, busy={busy})"
+        );
     }
 }

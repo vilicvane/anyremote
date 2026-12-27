@@ -492,12 +492,11 @@ impl Client {
                                         &window,
                                         self.view.viewer.window_dpi(),
                                     );
-                                    Some(self.views.related.overlay_origin(
-                                        &window,
-                                        &self.core,
-                                        work,
-                                        extent,
-                                    ))
+                                    Some(
+                                        self.views
+                                            .related
+                                            .overlay_origin(&window, &self.core, work, extent),
+                                    )
                                 } else {
                                     None
                                 };
@@ -2760,8 +2759,7 @@ fn run_viewer(
         impl HighResTimer {
             fn new() -> Self {
                 use windows::Win32::System::Threading::{
-                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
-                    TIMER_ALL_ACCESS,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
                 };
                 // SAFETY: unnamed manual-reset high-res waitable timer owned by this loop.
                 let handle = unsafe {
@@ -2775,8 +2773,15 @@ fn run_viewer(
                 };
                 Self(handle)
             }
-            fn wait(&self, timeout_ms: u32) -> Result<()> {
-                use windows::Win32::System::Threading::SetWaitableTimer;
+            fn wait(
+                &self,
+                timeout_ms: u32,
+                extra_handles: &[windows::Win32::Foundation::HANDLE],
+            ) -> Result<Option<windows::Win32::Foundation::HANDLE>> {
+                use windows::Win32::{
+                    Foundation::{HANDLE, WAIT_OBJECT_0},
+                    System::Threading::SetWaitableTimer,
+                };
                 if let Some(handle) = self.0
                     && timeout_ms > 0
                     && timeout_ms <= 60
@@ -2787,21 +2792,53 @@ fn run_viewer(
                         SetWaitableTimer(handle, &due_100ns, 0, None, None, false).is_ok()
                     };
                     if armed {
-                        let handles = [handle];
-                        // SAFETY: single owned timer handle; messages also wake immediately.
+                        let mut handles: Vec<HANDLE> =
+                            Vec::with_capacity(1 + extra_handles.len().min(62));
+                        handles.push(handle);
+                        for &extra in extra_handles.iter().take(62) {
+                            if !handles.contains(&extra) {
+                                handles.push(extra);
+                            }
+                        }
+                        // SAFETY: timer and swapchain waitables are live on this GUI thread.
+                        let wait = unsafe {
+                            MsgWaitForMultipleObjectsEx(
+                                Some(&handles),
+                                u32::MAX,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            )
+                        };
                         ensure!(
-                            unsafe {
-                                MsgWaitForMultipleObjectsEx(
-                                    Some(&handles),
-                                    u32::MAX,
-                                    QS_ALLINPUT,
-                                    MWMO_INPUTAVAILABLE,
-                                )
-                            } != WAIT_FAILED,
+                            wait != WAIT_FAILED,
                             "viewer high-res timer message wait failed"
                         );
-                        return Ok(());
+                        if wait.0 > WAIT_OBJECT_0.0
+                            && wait.0 < WAIT_OBJECT_0.0 + handles.len() as u32
+                        {
+                            return Ok(Some(handles[(wait.0 - WAIT_OBJECT_0.0) as usize]));
+                        }
+                        return Ok(None);
                     }
+                }
+                if !extra_handles.is_empty() {
+                    let slice = &extra_handles[..extra_handles.len().min(63)];
+                    // SAFETY: swapchain waitables belong to live presenters on this GUI thread.
+                    let wait = unsafe {
+                        MsgWaitForMultipleObjectsEx(
+                            Some(slice),
+                            timeout_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        )
+                    };
+                    ensure!(wait != WAIT_FAILED, "viewer waitable present wait failed");
+                    if let Some(idx) = wait.0.checked_sub(WAIT_OBJECT_0.0)
+                        && (idx as usize) < slice.len()
+                    {
+                        return Ok(Some(slice[idx as usize]));
+                    }
+                    return Ok(None);
                 }
                 ensure!(
                     // SAFETY: no handle array; posted messages wake the GUI thread.
@@ -2815,7 +2852,7 @@ fn run_viewer(
                     } != WAIT_FAILED,
                     "viewer message wait failed"
                 );
-                Ok(())
+                Ok(None)
             }
         }
         impl Drop for HighResTimer {
@@ -2827,6 +2864,7 @@ fn run_viewer(
             }
         }
         let high_res_timer = HighResTimer::new();
+        let mut present_waitables = Vec::new();
         loop {
             let mut message = MSG::default();
             // SAFETY: dispatch only this thread's messages. Release the state
@@ -2860,7 +2898,23 @@ fn run_viewer(
             if timeout == 0 {
                 continue;
             }
-            high_res_timer.wait(timeout)?;
+            present_waitables.clear();
+            {
+                let p = pump.borrow();
+                p.client
+                    .view
+                    .video
+                    .waitable_present_handles(&mut present_waitables);
+                p.client
+                    .views
+                    .waitable_present_handles(&mut present_waitables);
+            }
+            if let Some(signaled) = high_res_timer.wait(timeout, &present_waitables)? {
+                let mut p = pump.borrow_mut();
+                if !p.client.view.video.mark_present_waitable_signaled(signaled) {
+                    p.client.views.mark_present_waitable_signaled(signaled);
+                }
+            }
         }
         Ok(())
     })();

@@ -188,6 +188,25 @@ impl Views {
             .min()
     }
 
+    pub fn waitable_present_handles(&self, out: &mut Vec<windows::Win32::Foundation::HANDLE>) {
+        for view in self.parked.values() {
+            view.video.waitable_present_handles(out);
+        }
+    }
+
+    pub fn mark_present_waitable_signaled(
+        &mut self,
+        handle: windows::Win32::Foundation::HANDLE,
+    ) -> bool {
+        let mut matched = false;
+        for view in self.parked.values_mut() {
+            if view.video.mark_present_waitable_signaled(handle) {
+                matched = true;
+            }
+        }
+        matched
+    }
+
     pub fn max_decode_busy_ms(&self) -> Option<u64> {
         self.parked
             .values()
@@ -244,8 +263,29 @@ impl Views {
             viewer.set_remote_cursor(shape);
         }
         let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        // Give each independent mapped window its own hardware D3D11 device so
+        // concurrent visible windows (e.g. side-by-side ultrawide/VR tiling)
+        // never contend on a single ID3D10Multithread lock, IMFDXGIDeviceManager,
+        // or device-wide DXGI frame-latency queue. Short-lived popups/overlays
+        // reuse the shared device for instant creation.
+        let view_device = if matches!(overlay, viewer::OverlayKind::None)
+            && self.device.kind() == DeviceKind::Hardware
+        {
+            match Device::new(DevicePolicy::Hardware) {
+                Ok(dedicated) => dedicated,
+                Err(error) => {
+                    crate::log_diagnostic(&format!(
+                        "dedicated D3D11 device for attachment {} unavailable ({error}); sharing base device",
+                        attachment.id
+                    ));
+                    self.device.clone()
+                }
+            }
+        } else {
+            self.device.clone()
+        };
         let video = VideoView::new(
-            self.device.clone(),
+            view_device,
             self.decoder.clone(),
             frames.clone(),
             self.wake.clone(),
@@ -861,12 +901,15 @@ impl Client {
             .as_ref()
             .filter(|a| allowed && self.core.retained.contains_key(&a.id));
         let next = selected.map(|a| a.id);
-        let retained_carrier_id = self
-            .core
-            .retained_gesture()
-            .map(|g| g.attachment)
-            .filter(|&id| self.view.attachment == Some(id) || self.view.gesture_carrier == Some(id));
-        let changed = self.view.attachment != next || (self.view.gesture_carrier.is_some() && retained_carrier_id.is_none());
+        let retained_carrier_id =
+            self.core
+                .retained_gesture()
+                .map(|g| g.attachment)
+                .filter(|&id| {
+                    self.view.attachment == Some(id) || self.view.gesture_carrier == Some(id)
+                });
+        let changed = self.view.attachment != next
+            || (self.view.gesture_carrier.is_some() && retained_carrier_id.is_none());
         if self.observer.is_none() {
             if changed {
                 self.views.routes.retain(|_| false);
@@ -896,9 +939,10 @@ impl Client {
         let uac_suspending = !allowed
             && self.views.resume.has_pending()
             && self.core.connected()
-            && self.core.windows_session().is_some_and(|s| {
-                s.state == anyremote_session::WindowsSessionState::RemoteAllowed
-            });
+            && self
+                .core
+                .windows_session()
+                .is_some_and(|s| s.state == anyremote_session::WindowsSessionState::RemoteAllowed);
         self.views.routes.retain(live);
         if uac_suspending {
             let dead: Vec<u64> = self
@@ -1034,14 +1078,9 @@ impl Client {
             {
                 if !view.configured {
                     if window.floating_overlay {
-                        let work = view
-                            .viewer
-                            .work_area_rect()
-                            .unwrap_or([0, 0, 1920, 1080]);
-                        let extent = crate::viewport::local_client_extent(
-                            window,
-                            view.viewer.window_dpi(),
-                        );
+                        let work = view.viewer.work_area_rect().unwrap_or([0, 0, 1920, 1080]);
+                        let extent =
+                            crate::viewport::local_client_extent(window, view.viewer.window_dpi());
                         let origin = self
                             .views
                             .related
@@ -1060,7 +1099,8 @@ impl Client {
                     .attached_with_resume(&self.core, window, reopening);
             }
             view.background_once = (reopening && !reused_suspended) || related_opening;
-            view.reopening_background = reopening && !reused_suspended && Some(attachment.id) != next;
+            view.reopening_background =
+                reopening && !reused_suspended && Some(attachment.id) != next;
             view.related_foreground_once = related_opening;
             view.related_born_foreground = related_born_fg;
             if related_opening
@@ -1415,13 +1455,18 @@ impl Client {
                     return self.send_unfocused_wheel(id, &header, sample, delta, horizontal);
                 }
             }
-            viewer::Event::Pointer(sample) if self.core.pointer_input && self.core.remote_allowed() => {
+            viewer::Event::Pointer(sample)
+                if self.core.pointer_input && self.core.remote_allowed() =>
+            {
                 if sample.phase == anyremote_session::PointerPhase::Down {
                     self.views.focus_request = Some(id);
                     self.pending_touch_replay.retain(|(att, _, _)| *att == id);
                 }
                 if sample.phase == anyremote_session::PointerPhase::Down
-                    || self.pending_touch_replay.iter().any(|(att, _, _)| *att == id)
+                    || self
+                        .pending_touch_replay
+                        .iter()
+                        .any(|(att, _, _)| *att == id)
                 {
                     if self.pending_touch_replay.len() >= 32 {
                         self.pending_touch_replay.pop_front();
