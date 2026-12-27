@@ -218,6 +218,70 @@ fn query_char_position_answers_composition_start_and_cursor_without_feed_rtt() {
 }
 
 #[test]
+fn transient_pending_lease_preserves_last_caret_for_query_char_position() {
+    struct StaticWindow(HWND);
+    impl Drop for StaticWindow {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window created in this test.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    // SAFETY: hidden private STATIC window used solely for ClientToScreen in IMR_QUERYCHARPOSITION.
+    let window = StaticWindow(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            100,
+            100,
+            300,
+            300,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let hwnd = window.0;
+    let saved = ImePlacement {
+        caret: [44, 159, 58, 187],
+        document: [0, 0, 300, 300],
+    };
+    write_local(|s| {
+        *s = Local::default();
+        s.editor = None;
+        s.placement = None;
+        s.last_placement = Some(saved);
+        s.pending_lease = true;
+    });
+
+    let mut query = IMECHARPOSITION {
+        dwSize: size_of::<IMECHARPOSITION>() as u32,
+        dwCharPos: 0,
+        ..Default::default()
+    };
+    // SAFETY: `query` is a valid, sized IMECHARPOSITION buffer.
+    let result = unsafe {
+        request(
+            hwnd,
+            IMR_QUERYCHARPOSITION as usize,
+            (&raw mut query) as isize,
+        )
+        .0
+    };
+    assert_eq!(result, 1);
+    assert_eq!(query.cLineHeight, 28);
+    assert_eq!(query.pt.x, 144);
+    assert_eq!(query.pt.y, 259);
+
+    write_local(|s| *s = Local::default());
+}
+
+#[test]
 fn non_composing_control_navigation_and_shortcut_keys_bypass_local_ime_cleanly() {
     let back_scan = 0x000e_0001isize;
     let enter_scan = 0x001c_0001isize;

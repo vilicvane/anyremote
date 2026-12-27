@@ -99,13 +99,30 @@ pub const BACKGROUND_BANDWIDTH_FLOOR_BYTES_PER_SEC: u64 = 120_000;
 pub const BACKGROUND_BANDWIDTH_BURST_BYTES: f64 = 450_000.0;
 const BACKGROUND_HD_LOW_WATER_BYTES: f64 = 90_000.0;
 const BACKGROUND_HD_HIGH_WATER_BYTES: f64 = 270_000.0;
-/// Adaptive rate-scale floor below which background windows yield all headroom
-/// to the active window rather than encoding HD background frames.
+
+/// Sustained real wire bandwidth budget for a completely covered (`Occluded`)
+/// window (`0.96 Mbps` = `120 KB/s` at <= 2 FPS). Static or low-change hidden
+/// windows (e.g. a maximized terminal/IDE/chat behind Chrome with a blinking
+/// cursor or occasional messages) consume ~8–40 KB/s and stay 100% razor-sharp
+/// HD so switching back shows a crisp frame immediately at 0 ms; heavy occluded
+/// video drains the burst in ~1.5 s and steps down to the ultra-low 382 kbps cap.
+pub const OCCLUDED_BANDWIDTH_BYTES_PER_SEC: u64 = 120_000;
+/// Floor for the occluded bandwidth budget under congestion (~240 kbps).
+pub const OCCLUDED_BANDWIDTH_FLOOR_BYTES_PER_SEC: u64 = 30_000;
+/// Burst allowance so a single hidden redraw stays HD while continuous hidden
+/// video throttles quickly.
+pub const OCCLUDED_BANDWIDTH_BURST_BYTES: f64 = 260_000.0;
+const OCCLUDED_HD_LOW_WATER_BYTES: f64 = 40_000.0;
+const OCCLUDED_HD_HIGH_WATER_BYTES: f64 = 160_000.0;
+
+/// Adaptive rate-scale floor below which background/occluded windows yield all
+/// headroom to the active window rather than encoding HD frames.
 pub const BACKGROUND_HD_MIN_RATE_SCALE_PCT: u8 = 60;
 
-/// Token-bucket real-bandwidth limiter for visible `Background` streams.
+/// Token-bucket real-bandwidth limiter for `Background` and `Occluded` streams.
 #[derive(Debug, Clone)]
 pub struct BackgroundBandwidthBudget {
+    tier: VideoTier,
     tokens: f64,
     last_refill: Instant,
     hd_allowed: bool,
@@ -121,50 +138,95 @@ impl BackgroundBandwidthBudget {
     /// Creates a full-burst background bandwidth budget anchored at `now`.
     pub fn new(now: Instant) -> Self {
         Self {
+            tier: VideoTier::Background,
             tokens: BACKGROUND_BANDWIDTH_BURST_BYTES,
             last_refill: now,
             hd_allowed: true,
         }
     }
 
+    fn params(tier: VideoTier) -> (u64, u64, f64, f64, f64) {
+        match tier {
+            VideoTier::Occluded => (
+                OCCLUDED_BANDWIDTH_BYTES_PER_SEC,
+                OCCLUDED_BANDWIDTH_FLOOR_BYTES_PER_SEC,
+                OCCLUDED_BANDWIDTH_BURST_BYTES,
+                OCCLUDED_HD_LOW_WATER_BYTES,
+                OCCLUDED_HD_HIGH_WATER_BYTES,
+            ),
+            VideoTier::Background | VideoTier::Active => (
+                BACKGROUND_BANDWIDTH_BYTES_PER_SEC,
+                BACKGROUND_BANDWIDTH_FLOOR_BYTES_PER_SEC,
+                BACKGROUND_BANDWIDTH_BURST_BYTES,
+                BACKGROUND_HD_LOW_WATER_BYTES,
+                BACKGROUND_HD_HIGH_WATER_BYTES,
+            ),
+        }
+    }
+
+    /// Update the active policy tier (`Background` vs `Occluded`), clamping
+    /// existing token headroom cleanly without wiping HD status for low-change
+    /// transitions.
+    pub fn set_tier(&mut self, tier: VideoTier, now: Instant) {
+        if self.tier == tier {
+            return;
+        }
+        let (_, _, burst, _, high_water) = Self::params(tier);
+        if tier == VideoTier::Active || self.tier == VideoTier::Active {
+            self.tokens = burst;
+            self.hd_allowed = true;
+        } else {
+            self.tokens = self.tokens.min(burst);
+            if !self.hd_allowed && self.tokens >= high_water {
+                self.hd_allowed = true;
+            }
+        }
+        self.tier = tier;
+        self.last_refill = now;
+    }
+
     fn refill(&mut self, now: Instant, rate_scale_pct: u8) {
+        let (rate, floor, burst, _, high_water) = Self::params(self.tier);
         let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
         if dt <= 0.0 {
             return;
         }
         self.last_refill = now;
-        let scaled_bps = ((BACKGROUND_BANDWIDTH_BYTES_PER_SEC
+        let scaled_bps = ((rate
             .saturating_mul(u64::from(rate_scale_pct.clamp(MIN_RATE_SCALE_PCT, 100))))
             / 100)
-            .max(BACKGROUND_BANDWIDTH_FLOOR_BYTES_PER_SEC);
-        self.tokens = (self.tokens + dt * scaled_bps as f64).min(BACKGROUND_BANDWIDTH_BURST_BYTES);
-        if !self.hd_allowed && self.tokens >= BACKGROUND_HD_HIGH_WATER_BYTES {
+            .max(floor);
+        self.tokens = (self.tokens + dt * scaled_bps as f64).min(burst);
+        if !self.hd_allowed && self.tokens >= high_water {
             self.hd_allowed = true;
         }
     }
 
-    /// Whether the next visible `Background` frame should encode with
+    /// Whether the next `Background`/`Occluded` frame should encode with
     /// Active-grade CBR headroom and crisp QP instead of throttled CBR.
     pub fn hd_allowed(&mut self, now: Instant, rate_scale_pct: u8) -> bool {
         self.refill(now, rate_scale_pct);
         self.hd_allowed && rate_scale_pct >= BACKGROUND_HD_MIN_RATE_SCALE_PCT
     }
 
-    /// Charge actual encoded bytes of a completed `Background` frame. Returns
+    /// Charge actual encoded bytes of a completed non-active frame. Returns
     /// `true` on the rising edge when the budget refills back into HD mode.
     pub fn record_frame(&mut self, encoded_bytes: usize, now: Instant, rate_scale_pct: u8) -> bool {
+        let (_, _, _, low_water, _) = Self::params(self.tier);
         let was_hd = self.hd_allowed;
         self.refill(now, rate_scale_pct);
         self.tokens = (self.tokens - encoded_bytes as f64).max(0.0);
-        if self.hd_allowed && self.tokens < BACKGROUND_HD_LOW_WATER_BYTES {
+        if self.hd_allowed && self.tokens < low_water {
             self.hd_allowed = false;
         }
         !was_hd && self.hd_allowed
     }
 
-    /// Resets the bucket to full burst headroom and HD mode.
-    pub fn reset(&mut self, now: Instant) {
-        self.tokens = BACKGROUND_BANDWIDTH_BURST_BYTES;
+    /// Resets the bucket to full burst headroom and HD mode for the given tier.
+    pub fn reset(&mut self, tier: VideoTier, now: Instant) {
+        let (_, _, burst, _, _) = Self::params(tier);
+        self.tier = tier;
+        self.tokens = burst;
         self.last_refill = now;
         self.hd_allowed = true;
     }
@@ -923,6 +985,27 @@ mod tests {
         // Stopping motion for 700 ms refills past high-water and recovers HD cleanly.
         let t_idle = t + Duration::from_millis(700);
         assert!(budget.hd_allowed(t_idle, 100));
+
+        // Completely occluded maximized window with low-change updates (2 FPS * 15 KB = 30 KB/s)
+        // stays HD under the 120 KB/s occluded budget so switching back is immediately sharp,
+        // while sustained heavy occluded video (2 FPS * 150 KB = 300 KB/s) throttles to 382 kbps.
+        budget.reset(VideoTier::Occluded, t_idle);
+        let mut t_occ = t_idle;
+        for i in 1..=8 {
+            t_occ += Duration::from_millis(500);
+            assert!(budget.hd_allowed(t_occ, 100), "low-change occluded tick {i} should stay HD");
+            assert!(!budget.record_frame(15_000, t_occ, 100));
+        }
+        let mut occ_throttled = false;
+        for _ in 0..6 {
+            t_occ += Duration::from_millis(500);
+            let _ = budget.record_frame(150_000, t_occ, 100);
+            if !budget.hd_allowed(t_occ, 100) {
+                occ_throttled = true;
+                break;
+            }
+        }
+        assert!(occ_throttled, "heavy occluded video must throttle down to occluded cap");
     }
 
     #[test]

@@ -81,20 +81,28 @@ fn vbv_buffer_bytes(bitrate: u32, peak_bitrate: Option<u32>) -> u32 {
 }
 
 fn max_qp_for_bitrate(codec: crate::VideoCodec, coded_size: [u32; 2], bitrate: u32) -> u32 {
+    let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
+    let bps = u64::from(bitrate);
     match codec {
-        // Keep H.264 motion MaxQP unlocked (51) so NVENC honors CBR cleanly on
-        // dense high-DPI photo scrolling and adaptive rate backoffs instead of
-        // overriding CBR with 2x-4x bitrate spikes. H.264 static text still
-        // encodes crisp IDRs (~430 KiB) at desktop bitrates, and idle settle
-        // tightens MaxQP to 20 after motion stops.
-        crate::VideoCodec::H264 => 51,
+        // Scale H.264 MaxQP with bits-per-pixel headroom: at full uncongested
+        // LAN/Wi-Fi bitrates (>= 4 bpp, e.g. 28 Mbps at 2880x1824) cap MaxQP
+        // at 36 so starting a scroll after a static page never drops into
+        // QP 42–51 CBR panic blur; under congestion / low tiers unlock to 44/51
+        // so NVENC strictly obeys CBR without blowing past 15 Mbps or 5G caps.
+        crate::VideoCodec::H264 => {
+            if bps >= pixels.saturating_mul(4) {
+                36
+            } else if bps >= pixels.saturating_mul(2) {
+                44
+            } else {
+                51
+            }
+        }
         // NVIDIA's HEVC MFT collapses initial dense-text IDRs when MaxQP=51;
         // scale the HEVC MaxQP ceiling with bits-per-pixel budget (34..50) so
         // terminal sharpness (>= 30 dB scroll) and congested Wi-Fi scrolling
         // both hold budget.
         crate::VideoCodec::Hevc => {
-            let pixels = u64::from(coded_size[0]).saturating_mul(u64::from(coded_size[1]));
-            let bps = u64::from(bitrate);
             if bps >= pixels.saturating_mul(4) {
                 34
             } else if bps >= pixels.saturating_mul(2) {
@@ -108,12 +116,12 @@ fn max_qp_for_bitrate(codec: crate::VideoCodec, coded_size: [u32; 2], bitrate: u
     }
 }
 
-fn min_qp_for_codec(codec: crate::VideoCodec) -> Option<u32> {
+fn min_qp_for_bitrate(codec: crate::VideoCodec, _coded_size: [u32; 2], _bitrate: u32) -> Option<u32> {
     match codec {
         // Prevent NVENC H.264 from burning the entire 700 KiB VBV buffer at
-        // ultra-low QP (<26) on post-idle scroll bursts (450-510 KiB single-
-        // frame spikes that saturate 30 Mbps Wi-Fi), while keeping full VBV
-        // headroom for crisp high-DPI IDRs and terminal text.
+        // ultra-low QP (<26) on post-idle scroll bursts (450–510 KiB spikes
+        // that saturate 15–30 Mbps Wi-Fi), while keeping full VBV headroom
+        // for crisp high-DPI IDRs and terminal text.
         crate::VideoCodec::H264 => Some(26),
         crate::VideoCodec::Hevc => None,
     }
@@ -581,7 +589,9 @@ impl Encoder {
                 VARIANT::from(initial_max_qp),
             );
             active_max_qp = Some(initial_max_qp);
-            if let Some(min_qp) = min_qp_for_codec(config.codec) {
+            if let Some(min_qp) =
+                min_qp_for_bitrate(config.codec, config.coded_size, config.bitrate)
+            {
                 let _ = set(
                     transform,
                     &CODECAPI_AVEncVideoMinQP,
@@ -735,7 +745,8 @@ impl Encoder {
             VARIANT::from(vbv_buffer_bytes(bitrate, peak_bitrate)),
         );
         let next_max_qp = max_qp_for_bitrate(self.config.codec, self.config.coded_size, bitrate);
-        let next_min_qp = min_qp_for_codec(self.config.codec).map(|qp| qp.min(next_max_qp));
+        let next_min_qp = min_qp_for_bitrate(self.config.codec, self.config.coded_size, bitrate)
+            .map(|qp| qp.min(next_max_qp));
         self.apply_qp_bounds(next_min_qp, next_max_qp);
         self.config.bitrate = bitrate;
         self.config.peak_bitrate = peak_bitrate;
@@ -786,7 +797,12 @@ impl Encoder {
         let (target_min, target_max) = match max_qp {
             Some(v) => {
                 let cap = v.clamp(12, 51);
-                let floor = min_qp_for_codec(self.config.codec).map(|base| base.min(cap.min(12)));
+                let floor = min_qp_for_bitrate(
+                    self.config.codec,
+                    self.config.coded_size,
+                    self.config.bitrate,
+                )
+                .map(|base| base.min(cap.min(12)));
                 (floor, cap)
             }
             None => {
@@ -795,7 +811,12 @@ impl Encoder {
                     self.config.coded_size,
                     self.config.bitrate,
                 );
-                let default_min = min_qp_for_codec(self.config.codec).map(|qp| qp.min(default_max));
+                let default_min = min_qp_for_bitrate(
+                    self.config.codec,
+                    self.config.coded_size,
+                    self.config.bitrate,
+                )
+                .map(|qp| qp.min(default_max));
                 (default_min, default_max)
             }
         };

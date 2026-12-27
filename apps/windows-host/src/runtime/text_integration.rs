@@ -49,7 +49,23 @@ impl Runtime {
                 } else {
                     1
                 };
-                self.refresh_observation_for_text(attempts)?;
+                if let Err(err) = self.refresh_observation_for_text(attempts) {
+                    // An unrelated background WinEvent (e.g. hover card or tray
+                    // tooltip) may advance `tracker.revision()` while opening a
+                    // text lease on the already-active foreground root. Allow
+                    // `Open` to proceed directly to live `target.snapshot_settled()`
+                    // validation when the active root itself has not changed and
+                    // catalog observation is not in recovery.
+                    let tolerate_bg_churn = matches!(command, TextCommand::Open { .. })
+                        && err.kind == FailureKind::Busy
+                        && self.observation_recovery.is_none()
+                        && self.catalog_fault.is_none()
+                        && self.window_revision_advanced()
+                        && self.active_root_visually_unchanged();
+                    if !tolerate_bg_churn {
+                        return Err(err);
+                    }
+                }
             }
             let active = self
                 .active

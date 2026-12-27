@@ -275,10 +275,39 @@ impl Output {
         self.workers = alive;
     }
 
-    fn desired_attachments(&self, core: &ClientCore, connection: u64) -> BTreeSet<u64> {
+    fn desired_attachments(
+        &self,
+        core: &ClientCore,
+        connection: u64,
+        desired_tray: &BTreeSet<(String, u32)>,
+    ) -> BTreeSet<u64> {
         if !core.app_audio || !core.remote_allowed() {
             return BTreeSet::new();
         }
+        // When a mapped tray icon owns a healthy continuous ProcessTree audio
+        // route for an application, keep that single stream uninterrupted
+        // across window open/close/minimize transitions instead of tearing down
+        // and cold-starting WASAPI on every window <-> tray handoff.
+        let mut tray_covered_pids: BTreeSet<u32> = BTreeSet::new();
+        let mut tray_covered_groups: BTreeSet<&str> = BTreeSet::new();
+        let live_icons = core.tray_icons.as_deref().unwrap_or(&[]);
+        for key in desired_tray {
+            let permanently_failed = self.tray_routes.get(key).is_some_and(|entry| {
+                entry.route == Route::Idle && entry.requested && entry.retry_after.is_none()
+            });
+            if permanently_failed {
+                continue;
+            }
+            tray_covered_pids.insert(key.1);
+            if let Some(group) = live_icons
+                .iter()
+                .find(|icon| icon.icon_id == key.0)
+                .and_then(|icon| icon.app_group_id.as_deref())
+            {
+                tray_covered_groups.insert(group);
+            }
+        }
+
         let selected_id = core.attachment.as_ref().map(|a| a.id);
         // Group all mapped independent APP attachments by remote process tree so
         // two mapped windows of the same browser share one ProcessTree capture.
@@ -295,6 +324,15 @@ impl Output {
             let win_info = core.windows.iter().find(|w| w.window_id == window_id);
             if let Some(info) = win_info
                 && (info.role != WindowRole::Independent || info.transient_popup)
+            {
+                continue;
+            }
+            if let Some(info) = win_info
+                && (tray_covered_pids.contains(&info.process_id)
+                    || info
+                        .app_group_id
+                        .as_deref()
+                        .is_some_and(|g| tray_covered_groups.contains(g)))
             {
                 continue;
             }
@@ -328,37 +366,13 @@ impl Output {
         desired
     }
 
-    fn desired_tray_icons(
-        &self,
-        core: &ClientCore,
-        desired_windows: &BTreeSet<u64>,
-    ) -> BTreeSet<(String, u32)> {
+    fn desired_tray_icons(&self, core: &ClientCore) -> BTreeSet<(String, u32)> {
         if !core.app_audio || !core.tray_audio || !core.remote_allowed() {
             return BTreeSet::new();
         }
         let Some(live_icons) = &core.tray_icons else {
             return BTreeSet::new();
         };
-        // Collect process IDs and taskbar group IDs already covered by mapped
-        // window audio so we never double-capture the same application.
-        let mut covered_pids: BTreeSet<u32> = BTreeSet::new();
-        let mut covered_groups: BTreeSet<&str> = BTreeSet::new();
-        for &att_id in desired_windows {
-            let att = core
-                .retained
-                .get(&att_id)
-                .or_else(|| core.attachment.as_ref().filter(|a| a.id == att_id));
-            if let Some(ViewTarget::Window { window_id, .. }) = att.map(|a| a.target)
-                && let Some(info) = core.windows.iter().find(|w| w.window_id == window_id)
-            {
-                if info.process_id != 0 {
-                    covered_pids.insert(info.process_id);
-                }
-                if let Some(group) = info.app_group_id.as_deref() {
-                    covered_groups.insert(group);
-                }
-            }
-        }
 
         // Group eligible mapped tray icons by root process ID so two tray icons
         // from the same process share one ProcessTree capture.
@@ -370,14 +384,6 @@ impl Output {
             let Some(pid) = icon.process_id.filter(|&p| p != 0) else {
                 continue;
             };
-            if covered_pids.contains(&pid)
-                || icon
-                    .app_group_id
-                    .as_deref()
-                    .is_some_and(|group| covered_groups.contains(group))
-            {
-                continue;
-            }
             by_pid.entry(pid).or_default().push(icon.icon_id.clone());
         }
 
@@ -414,8 +420,8 @@ impl Output {
             return Ok(());
         };
 
-        let desired = self.desired_attachments(core, connection);
-        let desired_tray = self.desired_tray_icons(core, &desired);
+        let desired_tray = self.desired_tray_icons(core);
+        let desired = self.desired_attachments(core, connection, &desired_tray);
 
         // Mark routes that left the desired set as undesired and silence local
         // playback immediately without waiting for the host Stop round-trip.

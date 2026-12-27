@@ -136,6 +136,12 @@ impl EncoderWorker {
                     alpha: AlphaMode,
                     codec: VideoCodec,
                     bitrate: (u32, u32),
+                    /// Lowest mean bitrate applied via live `set_bitrate` since
+                    /// this MFT instance was created or reconfigured. NVIDIA
+                    /// H.264 MFT shrinks its internal VBV on downward live
+                    /// `set_bitrate` but does not expand it back upward until a
+                    /// clean `reconfigure()`.
+                    lowest_bitrate_since_reconfig: u32,
                 }
                 let _wake = WakeOnExit(thread_id, wake, worker_ended);
                 let _apartment = native::Apartment::new()?;
@@ -191,7 +197,10 @@ impl EncoderWorker {
                                 VideoCodec::H264
                             };
                             let effective_tier = if job.high_quality_background
-                                && job.video_tier == VideoTier::Background
+                                && matches!(
+                                    job.video_tier,
+                                    VideoTier::Background | VideoTier::Occluded
+                                )
                             {
                                 VideoTier::Active
                             } else {
@@ -301,16 +310,22 @@ impl EncoderWorker {
                                     alpha: desired_alpha,
                                     codec: active_codec,
                                     bitrate: target_bitrate,
+                                    lowest_bitrate_since_reconfig: target_bitrate.0,
                                 });
                             }
                             let active = current.as_mut().expect("encoder initialized");
                             // NVIDIA H.264 MFT does not expand VBV buffer headroom
-                            // via live `set_bitrate`, leaving a promoted Background
-                            // window stuck at ~29 dB instead of ~32+ dB until a
-                            // clean reconfigure resets the VBV window.
-                            let major_idr_upgrade = job.keyframe
-                                && target_bitrate.0
-                                    >= active.bitrate.0.saturating_mul(3) / 2;
+                            // via live `set_bitrate`, leaving a promoted window or
+                            // post-congestion stream stuck at a shrunken VBV until
+                            // a clean reconfigure resets the VBV window.
+                            let needs_vbv_reconfig = target_bitrate.0
+                                >= active
+                                    .lowest_bitrate_since_reconfig
+                                    .saturating_mul(3)
+                                    / 2;
+                            let major_idr_upgrade = needs_vbv_reconfig
+                                && (job.keyframe
+                                    || (job.video_tier == VideoTier::Active && !job.idle_settle));
                             if active.encoder.description().size != size
                                 || active.alpha != desired_alpha
                                 || active.codec != active_codec
@@ -374,6 +389,7 @@ impl EncoderWorker {
                                 active.alpha = desired_alpha;
                                 active.codec = active_codec;
                                 active.bitrate = target_bitrate;
+                                active.lowest_bitrate_since_reconfig = target_bitrate.0;
                             }
                             let effective_bitrate = if job.idle_settle {
                                 // Progressive static refinement only fires when
@@ -400,6 +416,9 @@ impl EncoderWorker {
                                     .encoder
                                     .set_bitrate(effective_bitrate.0, Some(effective_bitrate.1));
                                 active.bitrate = effective_bitrate;
+                                active.lowest_bitrate_since_reconfig = active
+                                    .lowest_bitrate_since_reconfig
+                                    .min(effective_bitrate.0);
                             }
                             if job.keyframe {
                                 active.encoder.request_keyframe();
@@ -407,7 +426,10 @@ impl EncoderWorker {
                             let desired_max_qp = if job.idle_settle {
                                 Some(16)
                             } else if job.high_quality_background
-                                && job.video_tier == VideoTier::Background
+                                && matches!(
+                                    job.video_tier,
+                                    VideoTier::Background | VideoTier::Occluded
+                                )
                             {
                                 Some(22)
                             } else {

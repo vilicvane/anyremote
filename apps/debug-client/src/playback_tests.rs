@@ -580,49 +580,25 @@ fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_
         .unwrap()
         .route = Route::Active(tray_binding);
 
-    // Mapping a window for the same app (same PID) stops tray audio and shifts to window audio.
+    // Mapping and closing a window for the same app (same PID) keeps the
+    // continuous tray audio stream alive with ZERO stop/start commands (gapless).
     retain(&mut core, 12, 100, 900);
     let mut qq_win = window_info(900, 100, 4200, WindowRole::Independent, false);
     qq_win.app_group_id = Some("qqmusic.exe".into());
     core.windows.push(qq_win);
-    let cmds = sync(&mut output, &mut core);
-    assert_eq!(cmds.len(), 2);
-    assert_eq!(cmds[0].command, start(12));
-    assert_eq!(cmds[1].command, stop(tray_binding));
-    output.server(&stopped(Some(cmds[1].id), tray_binding));
-    output.routes.get_mut(&12).unwrap().route = Route::Active(Binding {
-        attachment: 12,
-        generation: 2,
-    });
     assert!(sync(&mut output, &mut core).is_empty());
+    assert_eq!(
+        output.tray_routes[&("qqmusic-aux".into(), 4200)].route,
+        Route::Active(tray_binding)
+    );
 
-    // Closing / unmapping the window resumes tray audio seamlessly!
+    // Closing / minimizing the window back to tray also sends ZERO commands!
     core.retained.remove(&12);
-    let cmds = sync(&mut output, &mut core);
-    assert_eq!(cmds.len(), 2);
+    assert!(sync(&mut output, &mut core).is_empty());
     assert_eq!(
-        cmds[0].command,
-        stop(Binding {
-            attachment: 12,
-            generation: 2
-        })
+        output.tray_routes[&("qqmusic-aux".into(), 4200)].route,
+        Route::Active(tray_binding)
     );
-    assert_eq!(
-        cmds[1].command,
-        Command::StartTrayAudio {
-            icon_id: "qqmusic-aux".into(),
-            profile: AudioProfile::Pcm,
-        }
-    );
-    let tray_binding_2 = Binding {
-        attachment: (1u64 << 60) + 1,
-        generation: 3,
-    };
-    output
-        .tray_routes
-        .get_mut(&("qqmusic-aux".into(), 4200))
-        .unwrap()
-        .route = Route::Active(tray_binding_2);
 
     // App restarts on the remote host with a new PID -> stops old capture and starts new PID.
     core.tray_icons = Some(vec![make_tray(
@@ -632,7 +608,7 @@ fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_
     )]);
     let cmds = sync(&mut output, &mut core);
     assert_eq!(cmds.len(), 2);
-    assert_eq!(cmds[0].command, stop(tray_binding_2));
+    assert_eq!(cmds[0].command, stop(tray_binding));
     assert_eq!(
         cmds[1].command,
         Command::StartTrayAudio {
@@ -640,7 +616,7 @@ fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_
             profile: AudioProfile::Pcm,
         }
     );
-    output.server(&stopped(Some(cmds[0].id), tray_binding_2));
+    output.server(&stopped(Some(cmds[0].id), tray_binding));
     let tray_binding_3 = Binding {
         attachment: (1u64 << 60) + 2,
         generation: 4,
@@ -651,10 +627,24 @@ fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_
         .unwrap()
         .route = Route::Active(tray_binding_3);
 
-    // Unwatching the tray icon immediately stops playback.
+    // Unwatching the tray icon while a window of the same app is mapped
+    // stops tray audio and seamlessly hands over to window audio.
+    retain(&mut core, 13, 100, 901);
+    let mut qq_win_2 = window_info(901, 100, 4300, WindowRole::Independent, false);
+    qq_win_2.app_group_id = Some("qqmusic.exe".into());
+    core.windows.push(qq_win_2);
+    assert!(sync(&mut output, &mut core).is_empty());
+
     core.watched_tray_icons.clear();
-    let stop_req = only(&mut output, &mut core, stop(tray_binding_3));
-    output.server(&stopped(Some(stop_req), tray_binding_3));
+    let cmds = sync(&mut output, &mut core);
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].command, start(13));
+    assert_eq!(cmds[1].command, stop(tray_binding_3));
+    output.server(&stopped(Some(cmds[1].id), tray_binding_3));
+    output.routes.get_mut(&13).unwrap().route = Route::Active(Binding {
+        attachment: 13,
+        generation: 5,
+    });
     assert!(sync(&mut output, &mut core).is_empty());
     assert!(output.tray_routes.is_empty());
 }

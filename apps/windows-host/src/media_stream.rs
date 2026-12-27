@@ -441,23 +441,22 @@ impl MediaStream {
             let max_fps = target_fps_for_hwnd(tier, surface.target.hwnd());
             surface.set_max_fps(max_fps);
         }
-        if tier == VideoTier::Background {
-            self.bg_budget.reset(Instant::now());
-        }
+        let now = Instant::now();
+        self.bg_budget.set_tier(tier, now);
         if tier == VideoTier::Active && self.degraded_reference {
             // Wipe out any blurred Background/Occluded reference picture (for
             // example a newly attached window whose initial IDR encoded while
-            // Background) with a single crisp Active-tier IDR.
+            // throttled) with a single crisp Active-tier IDR.
             self.degraded_reference = false;
             self.refinement.cancel();
             self.delivery.request_keyframe();
         } else if tier == VideoTier::Occluded {
             self.refinement.cancel();
-        } else if was_occluded {
-            // Unoccluding into either Active or visible Background immediately
-            // schedules progressive refinement so 382 kbps blur clears quickly.
+        } else if was_occluded && self.degraded_reference {
+            // Unoccluding a window that actually throttled to 382 kbps while
+            // hidden immediately schedules progressive refinement so blur clears.
             self.delivery.dirty(true);
-            self.refinement.arm(tier, Instant::now());
+            self.refinement.arm(tier, now);
         }
     }
     pub fn trace(&self, stage: &str) {
@@ -827,11 +826,10 @@ impl MediaStream {
             geometry: geometry(&scene.root, scene.origin),
             surfaces: scene.wire(),
         };
-        let high_quality_background = self.video_tier == VideoTier::Background
-            && !idle_settle
-            && self
-                .bg_budget
-                .hd_allowed(now, self.rate_scale_pct);
+        let high_quality_background =
+            matches!(self.video_tier, VideoTier::Background | VideoTier::Occluded)
+                && !idle_settle
+                && self.bg_budget.hd_allowed(now, self.rate_scale_pct);
         self.in_flight_job = Some((self.video_tier, idle_settle, high_quality_background));
         let submit = self.delivery.submit(
             worker,
@@ -888,16 +886,7 @@ impl MediaStream {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
             let now = Instant::now();
             match encoded_tier {
-                VideoTier::Occluded => {
-                    if self.video_tier == VideoTier::Active {
-                        self.degraded_reference = false;
-                        self.refinement.cancel();
-                        self.delivery.request_keyframe();
-                    } else {
-                        self.degraded_reference = true;
-                    }
-                }
-                VideoTier::Background => {
+                VideoTier::Occluded | VideoTier::Background => {
                     let recovered_hd = self.bg_budget.record_frame(
                         frame.h264.len(),
                         now,

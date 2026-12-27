@@ -109,6 +109,13 @@ struct Local {
     /// `Ctrl+.`, `Shift+Space`).
     ime_mode_seq: u64,
     placement: Option<ImePlacement>,
+    /// Most recent valid placement observed on this viewer HWND, retained across
+    /// brief `keep_ime_attached` text-lease reloads so Windows 11 CUAS/IMM
+    /// never falls back to `(0, 0)` top-left if the user types right on focus.
+    last_placement: Option<ImePlacement>,
+    /// True while `sync_with_policy` kept the HIMC attached across a transient
+    /// text-lease open/retry without an active `editor` yet.
+    pending_lease: bool,
     cursor: u32,
     feed: Option<Surrounding>,
     context_revision: Option<u64>,
@@ -149,6 +156,10 @@ fn physical_only(hwnd: HWND, physical: bool) {
         return;
     }
     if physical {
+        write_local(|s| {
+            s.last_placement = None;
+            s.pending_lease = false;
+        });
         update_document(hwnd, None, None, None, false);
         // SAFETY: the viewer owns this HWND on the current GUI thread. Save
         // its exact prior association; the borrowed HIMC is never destroyed.
@@ -243,10 +254,12 @@ fn preedit(context: HIMC) -> Option<Preedit> {
 }
 
 fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
-    if let Some(placement) = s.placement {
+    if let Some(placement) = s.placement.or(s.last_placement) {
         return Some(placement);
     }
-    s.editor?;
+    if s.editor.is_none() && !s.pending_lease {
+        return None;
+    }
     let [x, y] = viewer::surface_context().last_click.get()?;
     // SAFETY: read-only DPI and client bounds queries on the viewer HWND.
     let (line_h, doc) = unsafe {
@@ -391,14 +404,22 @@ pub(crate) fn sync_with_policy(
         if focused && keep_ime_attached {
             // Transient text-lease open/retry (e.g. host Busy during a Toast
             // notification or catalog WinEvent): clear local editor metadata
-            // without detaching the HWND's HIMC so Windows 11 does not flash
-            // the IME to English or ignore Shift mode toggles mid-retry.
+            // without detaching the HWND's HIMC or resetting IMM placement to
+            // `(0, 0)` top-left so Windows 11 does not flash the IME to English
+            // or jump the candidate window while the lease is opening.
+            write_local(|s| {
+                s.pending_lease = true;
+                if let Some(p) = s.placement {
+                    s.last_placement = Some(p);
+                }
+            });
             update_document(hwnd, None, None, None, false);
             return;
         }
         physical_only(hwnd, true);
         return;
     }
+    write_local(|s| s.pending_lease = false);
     let was_suspended = viewer::surface_context()
         .ime
         .suspended_context
@@ -477,6 +498,9 @@ fn update_document(
         );
         let place = state.placement != resolved_placement || changed;
         state.placement = resolved_placement;
+        if let Some(p) = resolved_placement {
+            state.last_placement = Some(p);
+        }
         let revision = context.map(|c| c.revision);
         let mut scope_update = None;
         if changed || state.context_revision != revision {
@@ -497,8 +521,14 @@ fn update_document(
         write_local(|s| s.editor = editor);
     }
     if place {
-        let caret = read_local(|s| effective_placement(hwnd, s).map(|p| p.caret));
-        set_position(hwnd, caret, 0xf, caret.is_some());
+        let (caret, pending_lease) =
+            read_local(|s| (effective_placement(hwnd, s).map(|p| p.caret), s.pending_lease));
+        // During a transient `keep_ime_attached` lease reload, never clear IMM
+        // back to `CFS_DEFAULT` (`(0, 0)` top-left) when no caret is available
+        // yet; reapply the preserved/clicked caret when known.
+        if caret.is_some() || !pending_lease {
+            set_position(hwnd, caret, 0xf, caret.is_some());
+        }
     }
     if let Some(scopes) = scopes {
         input_scopes::apply(hwnd, &scopes);
