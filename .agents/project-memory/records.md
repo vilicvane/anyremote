@@ -816,6 +816,10 @@
   - **回收已销毁窗口遗留的会话全局原子并复用文本请求原子**：实机 `NtQueryInformationAtom` 与批量分配验证证实，`WinSta0` 全局原子表残留 3,402 个旧版已销毁窗口未 `RemovePropW` 导致的孤立原子（`AnyRemote.WindowsControl.<pid>.*` 3,357 个，含 Windows 复用 PID 指向 `msedgewebview2`/`conhost` 的 577 个；`CatalogThumbnail.<32-hex>` 36 个；`Text.Target.<32-hex>` 9 个），使 `WinSta0` 在约 3,757 个长字符串原子（~403 KB）附近即触发 Windows 11 `ERROR_NOT_ENOUGH_MEMORY (8)`（并非等到 16,384 上限），导致 [bridge.rs](../../crates/anyremote-windows-text/src/bridge.rs) `GlobalAddAtomW` 间歇返回 0 并回退 Unicode 路径。现于 [discovery.rs](../../crates/anyremote-windows-control/src/discovery.rs) 扩展 `prune_stale_legacy_properties()`：校验进程镜像名识别已复用 PID、并在清完存活顶层窗属性后扫描 `0xC000..=0xFFFF` 调用 `GlobalDeleteAtom` 回收已销毁窗口遗留的孤立旧原子；同时于 [bridge.rs](../../crates/anyremote-windows-text/src/bridge.rs) 改为按活动 `Bridge` 复用单个短槽位原子（`Local\AnyRemote.Text.{pid}.s{slot}`，常态零原子分配、超时/失败自动轮换槽位并记录 `GetLastError`，保持与已加载 TIP DLL 完全线协议兼容）。
   - **远端任务栏锚点窗从 Alt-Tab 隐藏**：[launcher_previews.rs](../../apps/desktop/src-tauri/src/launcher_previews.rs) 将每远端常驻任务栏锚点窗样式从 `WS_EX_APPWINDOW | WS_EX_NOACTIVATE` 改为 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，改经 `ITaskbarList3::AddTab`/`DeleteTab` 显式挂载与卸载任务栏按钮并监听 `TaskbarCreated` 在 Explorer 重启后自动重挂，实测 Windows 11 保留任务栏图标、悬停预览、进度、闪烁与 Jump List 的同时彻底移出 Alt-Tab。
 
+--- 738e73b ---
+
+234. [user] 反馈远端任务栏图标悬停预览卡片上的高亮样式太丑，要求优先采用 Windows 原生样式；同时批准将宿主机升级至 `738e73b`。[agent] 已通过 UAC 升级本机 `AnyRemoteServer` 至 `738e73b`；并于客户端 [launcher_previews.rs](../../apps/desktop/src-tauri/src/launcher_previews.rs)、[launcher_artwork.rs](../../apps/desktop/src-tauri/src/launcher_artwork.rs) 与 [preview_bitmap.rs](../../apps/desktop/src-tauri/src/preview_bitmap.rs) 移除缩略图像素上自绘的橙色外框、红橙圆点及底部进度条（`apply_status_overlays`），改为同时向远端任务栏锚点窗与单个未映射预览代理窗直接调用 Windows 原生 `FlashWindowEx(FLASHW_TRAY / FLASHW_STOP)` 与 `ITaskbarList3::SetProgressValue`/`SetProgressState`，保持缩略图画面完全干净。
+
 
 
 

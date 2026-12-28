@@ -1,5 +1,4 @@
 //! Owned DWM previews for launcher tabs, bounded by the Shell's requested size.
-use anyremote_session::{TaskbarProgress, TaskbarState};
 use windows::{
     Win32::{
         Foundation::E_INVALIDARG,
@@ -16,9 +15,6 @@ const BACKGROUND: [u8; 3] = [248, 250, 252];
 /// An exclusively owned DIB. The handle remains valid until this value is dropped.
 pub struct Bitmap {
     handle: HBITMAP,
-    width: u32,
-    height: u32,
-    bits: *mut u8,
 }
 
 impl Bitmap {
@@ -194,153 +190,7 @@ impl Bitmap {
         let mut bits = std::ptr::null_mut();
         // SAFETY: both callers provide a bounded, nonempty top-down 32-bit DIB extent.
         let handle = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)? };
-        let bits = bits.cast::<u8>();
-        Ok((
-            Self {
-                handle,
-                width,
-                height,
-                bits,
-            },
-            bits,
-        ))
-    }
-
-    pub fn clone_bitmap(&self) -> Result<Self> {
-        let (copy, dst_bits) = Self::allocate(self.width, self.height)?;
-        let len = (self.width as usize) * (self.height as usize) * 4;
-        // SAFETY: both DIBs are top-down 32-bit sections of identical extent owned by this thread.
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.bits, dst_bits, len);
-        }
-        Ok(copy)
-    }
-
-    /// Paints compact taskbar status cues directly onto an unmapped preview
-    /// thumbnail: an amber attention frame + top-right indicator dot when the
-    /// remote window is flashing, and a bottom progress strip when it reports
-    /// active taskbar progress.
-    pub fn apply_status_overlays(&mut self, attention: bool, progress: Option<TaskbarProgress>) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        if w == 0 || h == 0 {
-            return;
-        }
-        // SAFETY: bits points to the live top-down 32-bit BGRA buffer owned by self.handle.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h * 4) };
-
-        let blend = |pixels: &mut [u8], x: usize, y: usize, rgb: [u8; 3], alpha: f64| {
-            let offset = (y * w + x) * 4;
-            let dst = &mut pixels[offset..offset + 4];
-            let inv = 1.0 - alpha;
-            dst[0] = (f64::from(rgb[2]) * alpha + f64::from(dst[0]) * inv).round() as u8;
-            dst[1] = (f64::from(rgb[1]) * alpha + f64::from(dst[1]) * inv).round() as u8;
-            dst[2] = (f64::from(rgb[0]) * alpha + f64::from(dst[2]) * inv).round() as u8;
-            dst[3] = 255;
-        };
-
-        let inset = if attention {
-            let border = 3usize.min(w / 4).min(h / 4).max(1);
-            let outer = [0u8, 140, 255, 255]; // BGRA warm Windows-11 amber (#FF8C00)
-            let inner = [77u8, 196, 255, 255]; // BGRA inner highlight (#FFC44D)
-            for y in 0..h {
-                for x in 0..w {
-                    let dist = x.min(w - 1 - x).min(y).min(h - 1 - y);
-                    if dist < border {
-                        let offset = (y * w + x) * 4;
-                        let color = if dist + 1 == border && border >= 2 {
-                            inner
-                        } else {
-                            outer
-                        };
-                        pixels[offset..offset + 4].copy_from_slice(&color);
-                    }
-                }
-            }
-            if w >= 32 && h >= 24 {
-                let cx = (w - 13) as f64;
-                let cy = 13.0f64;
-                let outer_r = 7.0f64;
-                let inner_r = 5.2f64;
-                let x0 = (cx - outer_r - 1.0).floor().max(0.0) as usize;
-                let x1 = (cx + outer_r + 1.0).ceil().min((w - 1) as f64) as usize;
-                let y0 = (cy - outer_r - 1.0).floor().max(0.0) as usize;
-                let y1 = (cy + outer_r + 1.0).ceil().min((h - 1) as f64) as usize;
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let dx = x as f64 - cx;
-                        let dy = y as f64 - cy;
-                        let d = (dx * dx + dy * dy).sqrt();
-                        if d <= inner_r {
-                            blend(pixels, x, y, [255, 92, 36], 1.0);
-                        } else if d <= outer_r {
-                            let edge = (outer_r - d).clamp(0.0, 1.0);
-                            blend(pixels, x, y, [255, 250, 245], edge);
-                        }
-                    }
-                }
-            }
-            border
-        } else {
-            0
-        };
-
-        if let Some(progress) = progress
-            && progress.state != TaskbarState::None
-        {
-            let inner_w = w.saturating_sub(inset * 2);
-            let inner_h = h.saturating_sub(inset * 2);
-            if inner_w >= 4 && inner_h >= 4 {
-                let bar_h = 5usize.min(inner_h / 3).max(2);
-                let y_start = h - inset - bar_h;
-                let y_end = h - inset;
-                let x_start = inset;
-                let x_end = w - inset;
-
-                let (fill_rgb, fill_range) = match progress.state {
-                    TaskbarState::Normal => {
-                        let ratio = progress
-                            .value
-                            .filter(|v| v.total > 0 && v.completed <= v.total)
-                            .map_or(0.0, |v| v.completed as f64 / v.total as f64);
-                        let fill_w = (inner_w as f64 * ratio).round() as usize;
-                        ([16, 185, 129], (x_start, (x_start + fill_w).min(x_end)))
-                    }
-                    TaskbarState::Paused => {
-                        let ratio = progress
-                            .value
-                            .filter(|v| v.total > 0 && v.completed <= v.total)
-                            .map_or(1.0, |v| v.completed as f64 / v.total as f64);
-                        let fill_w = (inner_w as f64 * ratio).round() as usize;
-                        ([245, 158, 11], (x_start, (x_start + fill_w).min(x_end)))
-                    }
-                    TaskbarState::Error => {
-                        let ratio = progress
-                            .value
-                            .filter(|v| v.total > 0 && v.completed <= v.total)
-                            .map_or(1.0, |v| v.completed as f64 / v.total as f64);
-                        let fill_w = (inner_w as f64 * ratio).round() as usize;
-                        ([239, 68, 68], (x_start, (x_start + fill_w).min(x_end)))
-                    }
-                    TaskbarState::Indeterminate => {
-                        let seg_start = x_start + inner_w * 3 / 10;
-                        let seg_end = (x_start + inner_w * 7 / 10).max(seg_start + 1).min(x_end);
-                        ([16, 185, 129], (seg_start, seg_end))
-                    }
-                    TaskbarState::None => ([0, 0, 0], (x_start, x_start)),
-                };
-
-                for y in y_start..y_end {
-                    for x in x_start..x_end {
-                        if x >= fill_range.0 && x < fill_range.1 {
-                            blend(pixels, x, y, fill_rgb, 0.96);
-                        } else {
-                            blend(pixels, x, y, [15, 23, 42], 0.55);
-                        }
-                    }
-                }
-            }
-        }
+        Ok((Self { handle }, bits.cast::<u8>()))
     }
 
     pub fn handle(&self) -> HBITMAP {
@@ -583,41 +433,5 @@ mod tests {
         assert_eq!(&top_down_pixels[center..center + 3], &[60, 40, 20]);
         let below = center + 16 * 4;
         assert_eq!(&top_down_pixels[below..below + 3], &[110, 90, 70]);
-    }
-
-    #[test]
-    fn status_overlays_paint_attention_frame_and_progress_bar_without_mutating_source() {
-        let image = tauri::image::Image::new_owned([30, 30, 30, 255].repeat(64 * 40), 64, 40);
-        let original = Bitmap::from_thumbnail(&image, 64, 40).unwrap();
-        let mut decorated = original.clone_bitmap().unwrap();
-        decorated.apply_status_overlays(
-            true,
-            Some(TaskbarProgress {
-                state: TaskbarState::Normal,
-                value: Some(anyremote_session::TaskbarValue {
-                    completed: 50,
-                    total: 100,
-                }),
-            }),
-        );
-
-        // SAFETY: both bitmaps own live 64x40 top-down BGRA sections on this thread.
-        unsafe {
-            let orig_px = std::slice::from_raw_parts(original.bits, 64 * 40 * 4);
-            let dec_px = std::slice::from_raw_parts(decorated.bits, 64 * 40 * 4);
-            // Source bitmap remains untouched.
-            assert_eq!(&orig_px[..4], &[30, 30, 30, 255]);
-            // Top-left corner carries the warm amber attention frame (BGRA).
-            assert_eq!(&dec_px[..4], &[0, 140, 255, 255]);
-            // Top-right badge center (64-13=51, 13) carries the orange-red dot (BGRA).
-            let dot = (13 * 64 + 51) * 4;
-            assert_eq!(&dec_px[dot..dot + 4], &[36, 92, 255, 255]);
-            // Bottom-left inside the 3px frame carries the green progress fill.
-            let filled = ((40 - 4) * 64 + 6) * 4;
-            assert!(dec_px[filled + 1] > 160 && dec_px[filled + 2] < 40);
-            // Bottom-right inside the 3px frame carries the dark track (unfilled 50%).
-            let track = ((40 - 4) * 64 + 58) * 4;
-            assert!(dec_px[track + 1] < 45);
-        }
     }
 }

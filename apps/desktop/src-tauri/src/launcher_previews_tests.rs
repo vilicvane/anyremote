@@ -809,6 +809,7 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
     set_window_progress(
         "remote-a",
         "keep-me",
+        None,
         Some(TaskbarProgress {
             state: TaskbarState::Paused,
             value: Some(TaskbarValue {
@@ -820,6 +821,7 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
     set_window_progress(
         "remote-a",
         "mapped-now",
+        None,
         Some(TaskbarProgress {
             state: TaskbarState::Error,
             value: None,

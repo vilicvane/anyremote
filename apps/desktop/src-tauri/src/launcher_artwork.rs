@@ -499,18 +499,23 @@ impl RemoteArtwork {
             }
             WindowAsset::TaskbarProgress(progress) => {
                 state.set(Demand::Known);
-                let changed = super::set_window_progress(
+                let _ = super::set_window_progress(
                     &target.backend_id,
                     &target.entry.window_id,
+                    Some(hwnd),
                     Some(progress),
                 );
-                changed && target.preview_requested.get()
+                false
             }
             WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
                 state.set(Demand::Known);
-                let changed =
-                    super::set_window_progress(&target.backend_id, &target.entry.window_id, None);
-                changed && target.preview_requested.get()
+                let _ = super::set_window_progress(
+                    &target.backend_id,
+                    &target.entry.window_id,
+                    Some(hwnd),
+                    None,
+                );
+                false
             }
         };
         if invalidate_bitmap {

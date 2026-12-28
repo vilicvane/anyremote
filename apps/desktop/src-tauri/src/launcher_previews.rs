@@ -155,12 +155,11 @@ impl RemoteAnchor {
         self.flashing.set(false);
     }
 
-    fn sync_progress(&self) {
-        if !self.is_live() {
+    fn apply_native_progress(&self, hwnd: HWND, progress: Option<TaskbarProgress>) {
+        if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             return;
         }
-        let aggregated = aggregate_anchor_progress(&self.unmapped_progress.borrow());
-        let (flag, fraction) = anchor_progress_value(aggregated);
+        let (flag, fraction) = anchor_progress_value(progress);
         let taskbar = if flag != TBPF_NOPROGRESS {
             self.taskbar_list()
         } else {
@@ -169,13 +168,21 @@ impl RemoteAnchor {
         let Some(taskbar) = taskbar else {
             return;
         };
-        // SAFETY: self.hwnd belongs to this STA and is confirmed live above.
+        // SAFETY: hwnd belongs to this STA and is confirmed live above.
         unsafe {
             if let Some((done, total)) = fraction {
-                let _ = taskbar.SetProgressValue(self.hwnd, done, total);
+                let _ = taskbar.SetProgressValue(hwnd, done, total);
             }
-            let _ = taskbar.SetProgressState(self.hwnd, flag);
+            let _ = taskbar.SetProgressState(hwnd, flag);
         }
+    }
+
+    fn sync_progress(&self) {
+        if !self.is_live() {
+            return;
+        }
+        let aggregated = aggregate_anchor_progress(&self.unmapped_progress.borrow());
+        self.apply_native_progress(self.hwnd, aggregated);
     }
 
     fn sync_attention(&self, pulse: bool) {
@@ -212,7 +219,12 @@ impl RemoteAnchor {
         }
     }
 
-    fn set_window_progress(&self, window_id: &str, progress: Option<TaskbarProgress>) -> bool {
+    fn set_window_progress(
+        &self,
+        window_id: &str,
+        proxy_hwnd: Option<HWND>,
+        progress: Option<TaskbarProgress>,
+    ) -> bool {
         let normalized = progress.filter(|p| p.state != TaskbarState::None);
         let changed = {
             let mut map = self.unmapped_progress.borrow_mut();
@@ -223,6 +235,9 @@ impl RemoteAnchor {
         };
         if changed {
             self.sync_progress();
+        }
+        if let Some(hwnd) = proxy_hwnd {
+            self.apply_native_progress(hwnd, normalized);
         }
         changed
     }
@@ -272,11 +287,13 @@ pub(super) fn live_anchor_hwnds() -> Vec<(String, HWND)> {
     })
 }
 
+#[cfg(test)]
 fn is_window_attention(backend_id: &str, window_id: &str) -> bool {
     anchor_for_backend(backend_id)
         .is_some_and(|anchor| anchor.attention_windows.borrow().contains(window_id))
 }
 
+#[cfg(test)]
 fn window_progress(backend_id: &str, window_id: &str) -> Option<TaskbarProgress> {
     anchor_for_backend(backend_id)
         .and_then(|anchor| anchor.unmapped_progress.borrow().get(window_id).copied())
@@ -285,10 +302,11 @@ fn window_progress(backend_id: &str, window_id: &str) -> Option<TaskbarProgress>
 pub(super) fn set_window_progress(
     backend_id: &str,
     window_id: &str,
+    proxy_hwnd: Option<HWND>,
     progress: Option<TaskbarProgress>,
 ) -> bool {
     anchor_for_backend(backend_id)
-        .is_some_and(|anchor| anchor.set_window_progress(window_id, progress))
+        .is_some_and(|anchor| anchor.set_window_progress(window_id, proxy_hwnd, progress))
 }
 
 fn aggregate_anchor_progress(map: &HashMap<String, TaskbarProgress>) -> Option<TaskbarProgress> {
@@ -381,15 +399,16 @@ pub(in crate::shell) fn attention(app: &AppHandle, key: String) {
             anchor.sync_attention(true);
         }
         // SAFETY: proxy_hwnd belongs to the live UI-thread Group checked above.
+        // Use Windows's native taskbar flash on both anchor and tab proxy without
+        // painting custom borders over the thumbnail bitmap.
         unsafe {
             let _ = FlashWindowEx(&FLASHWINFO {
                 cbSize: size_of::<FLASHWINFO>() as u32,
                 hwnd: proxy_hwnd,
                 dwFlags: FLASHW_TRAY,
-                uCount: 1,
+                uCount: 3,
                 dwTimeout: 0,
             });
-            let _ = DwmInvalidateIconicBitmaps(proxy_hwnd);
         }
     });
 }
@@ -1421,7 +1440,13 @@ unsafe extern "system" fn proxy_proc(
                         .remove(&target.entry.window_id);
                     if cleared {
                         anchor.sync_attention(false);
-                        let _ = DwmInvalidateIconicBitmaps(hwnd);
+                        let _ = FlashWindowEx(&FLASHWINFO {
+                            cbSize: size_of::<FLASHWINFO>() as u32,
+                            hwnd,
+                            dwFlags: FLASHW_STOP,
+                            uCount: 0,
+                            dwTimeout: 0,
+                        });
                     }
                 }
                 if target.alive.load(Ordering::Acquire) {
@@ -1449,39 +1474,23 @@ unsafe extern "system" fn proxy_proc(
                     .as_ref()
                     .and_then(RemoteArtwork::thumbnail_aspect)
                     .or(target.entry.aspect_size);
-                let attention = is_window_attention(&target.backend_id, &target.entry.window_id);
-                let progress = window_progress(&target.backend_id, &target.entry.window_id);
                 let result = (|| {
-                    let base = if let Some(remote) = &target.remote {
+                    if let Some(remote) = &target.remote {
                         if let Some(bitmap) = remote.thumbnail(width, height)? {
-                            bitmap
-                        } else if let Some(image) = remote.icon_image() {
-                            Rc::new(Bitmap::from_icon_with_aspect(
-                                &image, width, height, aspect,
-                            )?)
-                        } else {
-                            Rc::new(Bitmap::from_icon_with_aspect(
-                                &icons::application(&target.entry.application_id),
-                                width,
-                                height,
-                                aspect,
-                            )?)
+                            return Ok(bitmap);
                         }
-                    } else {
-                        Rc::new(Bitmap::from_icon_with_aspect(
-                            &icons::application(&target.entry.application_id),
-                            width,
-                            height,
-                            aspect,
-                        )?)
-                    };
-                    if attention || progress.is_some() {
-                        let mut decorated = base.clone_bitmap()?;
-                        decorated.apply_status_overlays(attention, progress);
-                        Ok(Rc::new(decorated))
-                    } else {
-                        Ok(base)
+                        if let Some(image) = remote.icon_image() {
+                            return Ok(Rc::new(Bitmap::from_icon_with_aspect(
+                                &image, width, height, aspect,
+                            )?));
+                        }
                     }
+                    Ok(Rc::new(Bitmap::from_icon_with_aspect(
+                        &icons::application(&target.entry.application_id),
+                        width,
+                        height,
+                        aspect,
+                    )?))
                 })()
                 .and_then(|bitmap| DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0));
                 if let Err(error) = result {
