@@ -224,7 +224,8 @@ const zhCN = {
       error: '需处理',
     } satisfies Record<LocalServerStatus, string>,
     statusDetail: (snap: LocalServerSnapshot): string => {
-      if (snap.statusDetail.trim()) return snap.statusDetail;
+      const detail = localizeBackendDescription(snap.statusDetail, 'zh-CN');
+      if (detail) return detail;
       switch (snap.status) {
         case 'stopped':
           return snap.config.enabled && !snap.exclusiveReadiness.ready
@@ -588,7 +589,8 @@ const en: Messages = {
       error: 'Action Needed',
     } satisfies Record<LocalServerStatus, string>,
     statusDetail: (snap: LocalServerSnapshot): string => {
-      if (snap.statusDetail.trim()) return snap.statusDetail;
+      const detail = localizeBackendDescription(snap.statusDetail, 'en');
+      if (detail) return detail;
       switch (snap.status) {
         case 'stopped':
           return snap.config.enabled && !snap.exclusiveReadiness.ready
@@ -740,4 +742,79 @@ export function resolveBrowserLocale(
   language = typeof navigator !== 'undefined' ? navigator.language : 'zh-CN',
 ): EffectiveLocale {
   return language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+}
+
+const IDLE_OFFLINE_DESCRIPTIONS = new Set([
+  '尚未连接。',
+  '已断开连接。',
+  '未连接。',
+  'Not connected yet.',
+  'Disconnected.',
+  'Not connected.',
+]);
+
+export function isIdleOfflineDescription(description?: string | null): boolean {
+  if (!description) return true;
+  return IDLE_OFFLINE_DESCRIPTIONS.has(description.trim());
+}
+
+const EN_BACKEND_DESCRIPTIONS: Record<string, string> = {
+  '尚未连接。': 'Not connected yet.',
+  '已断开连接。': 'Disconnected.',
+  '未连接。': 'Not connected.',
+  '正在连接 Windows Remote…': 'Connecting to remote…',
+  '正在唤醒远端独占会话…': 'Waking exclusive remote session…',
+  '正在等待远端独占会话就绪…': 'Waiting for exclusive remote session…',
+  '远端电脑正在本地使用此会话。':
+    'The remote PC is using this session locally.',
+  '已将会话控制权交还给远端电脑。':
+    'Returned session control to the remote PC.',
+  '正在将控制权交还给远端电脑。': 'Returning control to the remote PC.',
+  '远端电脑已主动断开连接。': 'Disconnected by the remote PC.',
+  'Windows Remote 连接已关闭。': 'Remote connection closed.',
+  'Windows Remote 已停止，请检查客户端身份文件和图形设备后重试。':
+    'Remote session stopped. Check the client identity file and graphics device, then retry.',
+  'Windows Remote 初始化失败，请检查客户端身份文件和图形设备后重试。':
+    'Failed to initialize remote session. Check the client identity file and graphics device, then retry.',
+  '远端正在恢复普通桌面。': 'Remote is restoring the normal desktop.',
+  '远端已切换至 Windows 登录桌面，窗口映射已暂停。':
+    'Remote switched to the Windows sign-in desktop; window mapping paused.',
+  '远端已切换桌面，窗口映射已暂停。':
+    'Remote switched desktops; window mapping paused.',
+  '暂时无法确认远端的活动桌面。': 'Unable to verify the active remote desktop.',
+  '正在确认远端的活动桌面…': 'Checking the active remote desktop…',
+  '远端正在显示受保护的系统界面，映射已暂停。':
+    'Remote is showing a protected system screen; mapping paused.',
+  '远端 Windows 会话已锁定。': 'Remote Windows session is locked.',
+  '远端 Windows 会话已结束或断开。':
+    'Remote Windows session ended or disconnected.',
+  '等待 Windows 会话允许远程访问。':
+    'Waiting for the Windows session to allow remote access.',
+  未找到当前登录的本地用户会话: 'No active local Windows user session found.',
+};
+
+const ZH_DISCONNECT_PREFIX = 'Windows Remote 连接已断开：';
+const ZH_HOST_EXITED_PREFIX = '虚拟屏独占会话宿主机进程已退出（exit=';
+
+export function localizeBackendDescription(
+  description: string | undefined | null,
+  locale: EffectiveLocale,
+): string {
+  const trimmed = description?.trim() ?? '';
+  if (!trimmed || locale === 'zh-CN') return trimmed;
+  const exact = EN_BACKEND_DESCRIPTIONS[trimmed];
+  if (exact) return exact;
+  if (trimmed.startsWith(ZH_DISCONNECT_PREFIX)) {
+    const reason = trimmed.slice(ZH_DISCONNECT_PREFIX.length).trim();
+    return reason
+      ? `Remote connection lost: ${reason}`
+      : 'Remote connection lost.';
+  }
+  if (trimmed.startsWith(ZH_HOST_EXITED_PREFIX)) {
+    const rest = trimmed
+      .slice(ZH_HOST_EXITED_PREFIX.length)
+      .replace(/）。?$/, '');
+    return `Exclusive virtual session host exited (exit=${rest}).`;
+  }
+  return trimmed;
 }

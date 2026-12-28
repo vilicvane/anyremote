@@ -9,7 +9,12 @@ interface DirectoryState {
 
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
-  return typeof error === 'string' ? error : '操作未完成，请重试。';
+  if (typeof error === 'string') return error;
+  const lang =
+    typeof document !== 'undefined' ? document.documentElement.lang : 'zh-CN';
+  return lang.toLowerCase().startsWith('zh')
+    ? '操作未完成，请重试。'
+    : 'Operation did not complete. Please retry.';
 }
 
 /** Subscribe before loading; revisions prevent a slow initial read from losing a newer event. */

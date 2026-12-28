@@ -15,6 +15,7 @@ import type {
   RemoteTrayIcon,
 } from '../domain/model';
 import { useI18n } from '../i18n/context';
+import { localizeBackendDescription } from '../i18n/messages';
 
 interface RemoteMenuProps {
   id?: string;
@@ -101,7 +102,7 @@ export function RemoteMenu({
   onInteract,
   onDismiss,
 }: RemoteMenuProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const heading = useId();
   const panel = useRef<HTMLElement>(null);
   const previousBackend = useRef<string | null>(null);
@@ -376,7 +377,7 @@ export function RemoteMenu({
         )}
         {statusOnly && (
           <p role="status" className="launcher-action-group">
-            {backend.description ||
+            {localizeBackendDescription(backend.description, locale) ||
               {
                 online: t.remoteMenu.statusOnline,
                 offline: t.remoteMenu.statusOffline,

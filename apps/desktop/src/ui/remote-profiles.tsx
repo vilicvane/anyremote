@@ -10,6 +10,10 @@ import {
 import type { ClientGateway, SettingsTab } from '../domain/gateway';
 import type { Backend, RemoteProfile } from '../domain/model';
 import { useI18n } from '../i18n/context';
+import {
+  isIdleOfflineDescription,
+  localizeBackendDescription,
+} from '../i18n/messages';
 import { errorMessage } from '../state/directory';
 import { RemoteMark } from './remote-mark';
 import {
@@ -599,7 +603,7 @@ export function RemoteProfiles({
   onSelectTab: (tab: SettingsTab) => void;
   close: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const statusLabel = {
     online: t.profiles.statusOnline,
     offline: t.profiles.statusOffline,
@@ -816,14 +820,18 @@ export function RemoteProfiles({
                       </span>
                       {backend?.description &&
                         status !== 'online' &&
-                        !['尚未连接。', '已断开连接。', '未连接。'].includes(
-                          backend.description,
-                        ) && (
+                        !isIdleOfflineDescription(backend.description) && (
                           <span
                             className="remote-profile-detail"
-                            title={backend.description}
+                            title={localizeBackendDescription(
+                              backend.description,
+                              locale,
+                            )}
                           >
-                            {backend.description}
+                            {localizeBackendDescription(
+                              backend.description,
+                              locale,
+                            )}
                           </span>
                         )}
                     </div>

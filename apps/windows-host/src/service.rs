@@ -45,8 +45,9 @@ use windows::{
             },
             Services::*,
             Threading::{
-                CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent, SetEvent,
-                WaitForMultipleObjects,
+                CreateEventW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
+                PROCESS_SYNCHRONIZE, ResetEvent, SetEvent, WaitForMultipleObjects,
+                WaitForSingleObject,
             },
         },
     },
@@ -168,6 +169,104 @@ pub(crate) fn write_protected_file(path: &Path, bytes: &[u8], sddl: &str) -> Res
     apply_sddl(path, sddl)
 }
 
+fn cleanup_stale_staged_binaries(bin_dir: &Path) {
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.contains(".old.") || name.contains(".staging.") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn swap_staged_file(staging: &Path, dest: &Path, stamp: &str) -> Result<()> {
+    let file_name = dest
+        .file_name()
+        .context("staged binary path has no file name")?
+        .to_string_lossy();
+    if dest.exists() {
+        let backup = dest.with_file_name(format!("{file_name}.old.{stamp}"));
+        let _ = fs::remove_file(&backup);
+        // On Windows, renaming a mapped executable/DLL succeeds even when
+        // direct overwrite would fail with ERROR_SHARING_VIOLATION (32).
+        // Retry briefly in case an AV scanner holds a transient non-delete lock.
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(dest, &backup) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err).with_context(|| {
+                format!(
+                    "rename previous binary {} -> {}",
+                    dest.display(),
+                    backup.display()
+                )
+            });
+        }
+        if let Err(err) = fs::rename(staging, dest) {
+            // Roll back so the service binary is never left missing.
+            let _ = fs::rename(&backup, dest);
+            return Err(err).with_context(|| {
+                format!(
+                    "promote staged binary {} -> {}",
+                    staging.display(),
+                    dest.display()
+                )
+            });
+        }
+        let _ = fs::remove_file(&backup);
+    } else {
+        fs::rename(staging, dest).with_context(|| {
+            format!(
+                "promote staged binary {} -> {}",
+                staging.display(),
+                dest.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Atomically replaces a staged executable or DLL without hitting
+/// `ERROR_SHARING_VIOLATION` (`os error 32`) when the outgoing service process,
+/// a shutting-down helper child, or an AV scanner briefly retains the old image
+/// mapping. Stages the new binary with its protected ACL before swapping it
+/// into place so `dest` never exists with weaker permissions.
+fn replace_protected_binary(dest: &Path, bytes: &[u8], sddl: &str) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = dest
+        .file_name()
+        .context("staged binary path has no file name")?
+        .to_string_lossy();
+    let stamp = format!("{}.{}", std::process::id(), unix_now_ms());
+    let staging = dest.with_file_name(format!("{file_name}.staging.{stamp}"));
+    let write_res = (|| -> Result<()> {
+        fs::write(&staging, bytes)?;
+        apply_sddl(&staging, sddl)?;
+        swap_staged_file(&staging, dest, &stamp)
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    write_res
+}
+
 pub struct SetupOptions {
     pub config_root: PathBuf,
     pub owner_sid: String,
@@ -175,6 +274,29 @@ pub struct SetupOptions {
     pub seed_state_dir: Option<PathBuf>,
     pub dpapi_credential_file: Option<PathBuf>,
     pub enable_rds: bool,
+}
+
+fn query_service_process_status(service: SC_HANDLE) -> Option<SERVICE_STATUS_PROCESS> {
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut bytes_needed = 0u32;
+    let buf = unsafe {
+        // SAFETY: writable byte slice covering the initialized SERVICE_STATUS_PROCESS struct.
+        std::slice::from_raw_parts_mut(
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    // SAFETY: query SC_STATUS_PROCESS_INFO on a valid open SCM service handle.
+    unsafe {
+        QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            Some(buf),
+            &mut bytes_needed,
+        )
+    }
+    .ok()
+    .map(|()| status)
 }
 
 fn wait_for_service_stopped(service: SC_HANDLE, timeout: Duration) {
@@ -207,6 +329,12 @@ fn stop_existing_windows_service() {
             SERVICE_STOP | SERVICE_QUERY_STATUS,
         )
     } {
+        let process_status = query_service_process_status(service);
+        let service_proc = process_status
+            .filter(|s| s.dwProcessId != 0)
+            // SAFETY: acquire a SYNCHRONIZE handle before stopping so PID reuse
+            // cannot race with our post-SERVICE_STOPPED exit wait.
+            .and_then(|s| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, s.dwProcessId).ok() });
         let mut status = SERVICE_STATUS::default();
         // SAFETY: query current status and send stop if not already stopped.
         if unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
@@ -215,6 +343,16 @@ fn stop_existing_windows_service() {
             // SAFETY: request graceful stop on running service before overwriting executables.
             let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
             wait_for_service_stopped(service, Duration::from_secs(25));
+        }
+        if let Some(proc_handle) = service_proc {
+            // `SERVICE_STOPPED` is reported slightly before `StartServiceCtrlDispatcherW`
+            // returns and unmaps `anyremote-windows-host.exe`. Wait for the OS process
+            // itself to exit before replacing staged binaries.
+            // SAFETY: wait boundedly on owned SYNCHRONIZE handle, then close it.
+            unsafe {
+                let _ = WaitForSingleObject(proc_handle, 10_000);
+                let _ = CloseHandle(proc_handle);
+            }
         }
         // SAFETY: close owned service handle.
         let _ = unsafe { CloseServiceHandle(service) };
@@ -274,10 +412,12 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         .or_else(|| current_exe.parent().map(Path::to_path_buf))
         .context("cannot determine binary directory")?;
 
+    cleanup_stale_staged_binaries(&bin_dir);
+
     let staged_host = bin_dir.join("anyremote-windows-host.exe");
     if current_exe != staged_host {
         let bytes = fs::read(&current_exe)?;
-        write_protected_file(&staged_host, &bytes, &readonly_leaf_sddl)?;
+        replace_protected_binary(&staged_host, &bytes, &readonly_leaf_sddl)?;
     } else {
         apply_sddl(&staged_host, &readonly_leaf_sddl)?;
     }
@@ -293,7 +433,7 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
             && candidate != dest
             && let Ok(bytes) = fs::read(&candidate)
         {
-            let _ = write_protected_file(&dest, &bytes, &readonly_leaf_sddl);
+            let _ = replace_protected_binary(&dest, &bytes, &readonly_leaf_sddl);
         }
     }
 
@@ -1292,6 +1432,45 @@ mod tests {
         assert!(publisher.publish(true, ServicePhase::PausedLocalTakeover, None, None));
         let updated: ServiceStatus = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(updated.phase, ServicePhase::PausedLocalTakeover);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_staged_file_replaces_mapped_like_binary_and_prunes_stale_backups() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-service-swap-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("anyremote-windows-host.exe");
+        let staging = dir.join("anyremote-windows-host.exe.staging.test");
+        fs::write(&dest, b"old-binary").unwrap();
+        fs::write(&staging, b"new-binary").unwrap();
+
+        // Hold `dest` open with READ | DELETE share (matching a mapped Windows
+        // executable where direct fs::write fails with ERROR_SHARING_VIOLATION).
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
+            .open(&dest)
+            .unwrap();
+        assert!(fs::write(&dest, b"direct-overwrite").is_err());
+
+        swap_staged_file(&staging, &dest, "test").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new-binary");
+        assert!(!staging.exists());
+
+        drop(locked);
+        cleanup_stale_staged_binaries(&dir);
+        let remaining: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["anyremote-windows-host.exe"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

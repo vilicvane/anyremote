@@ -175,10 +175,12 @@ fn pick(owner: HWND, folders: bool) -> Result<Option<Vec<PathBuf>>, String> {
                 flags |= FOS_FILEMUSTEXIST;
             }
             picker.SetOptions(flags)?;
-            picker.SetTitle(if folders {
-                w!("选择发送到远端剪贴板的文件夹")
-            } else {
-                w!("选择发送到远端剪贴板的文件")
+            let zh = anyremote_debug_client::ui_locale().is_zh();
+            picker.SetTitle(match (zh, folders) {
+                (true, true) => w!("选择发送到远端剪贴板的文件夹"),
+                (true, false) => w!("选择发送到远端剪贴板的文件"),
+                (false, true) => w!("Select Folders to Send to Remote Clipboard"),
+                (false, false) => w!("Select Files to Send to Remote Clipboard"),
             })?;
             if let Err(error) = picker.Show(Some(owner)) {
                 if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {

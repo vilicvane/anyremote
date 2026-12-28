@@ -164,9 +164,19 @@ impl Dialog {
     }
 
     fn dialog(&self, owner: HWND, invalid: Option<&str>) -> windows::core::Result<()> {
+        let zh = anyremote_debug_client::ui_locale().is_zh();
         let name = label(&self.pending.grant.title);
         let (title, content, details) = if let Some(message) = invalid {
-            ("无法发送这些文件".into(), message.to_owned(), None)
+            (
+                if zh {
+                    "无法发送这些文件"
+                } else {
+                    "Unable to send these files"
+                }
+                .into(),
+                message.to_owned(),
+                None,
+            )
         } else {
             let files = self.files.borrow();
             let files = files.as_ref().unwrap();
@@ -175,16 +185,34 @@ impl Dialog {
                 .and_then(|s| s.to_str())
                 .map(label)
                 .unwrap_or_default();
-            let selection = if files.len() == 1 && !first.is_empty() {
-                format!("“{first}”")
+            let (heading_str, content_str) = if zh {
+                let selection = if files.len() == 1 && !first.is_empty() {
+                    format!("“{first}”")
+                } else {
+                    format!("{} 个项目", files.len())
+                };
+                (
+                    format!("将{selection}发送到远端窗口？"),
+                    format!(
+                        "目标窗口为“{name}”。资源管理器目录视图将直接放入，同时会放入远端剪贴板供粘贴。"
+                    ),
+                )
             } else {
-                format!("{} 个项目", files.len())
+                let selection = if files.len() == 1 && !first.is_empty() {
+                    format!("\"{first}\"")
+                } else {
+                    format!("{} items", files.len())
+                };
+                (
+                    format!("Send {selection} to the remote window?"),
+                    format!(
+                        "Target window: \"{name}\". Explorer folder views receive the drop directly; files are also placed on the remote clipboard."
+                    ),
+                )
             };
             (
-                format!("将{selection}发送到远端窗口？"),
-                format!(
-                    "目标窗口为“{name}”。资源管理器目录视图将直接放入，同时会放入远端剪贴板供粘贴。"
-                ),
+                heading_str,
+                content_str,
                 Some(
                     files
                         .iter()
@@ -199,7 +227,7 @@ impl Dialog {
         let details = details.map(|s| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
         let button = TASKDIALOG_BUTTON {
             nButtonID: SEND,
-            pszButtonText: w!("发送"),
+            pszButtonText: if zh { w!("发送") } else { w!("Send") },
         };
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -210,14 +238,26 @@ impl Dialog {
             } else {
                 TDCBF_CANCEL_BUTTON
             },
-            pszWindowTitle: w!("AnyRemote · 文件传输"),
+            pszWindowTitle: if zh {
+                w!("AnyRemote · 文件传输")
+            } else {
+                w!("AnyRemote · File Transfer")
+            },
             pszMainInstruction: PCWSTR(heading.as_ptr()),
             pszContent: PCWSTR(text.as_ptr()),
             pszExpandedInformation: details
                 .as_ref()
                 .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-            pszCollapsedControlText: w!("查看文件"),
-            pszExpandedControlText: w!("收起文件列表"),
+            pszCollapsedControlText: if zh {
+                w!("查看文件")
+            } else {
+                w!("Show files")
+            },
+            pszExpandedControlText: if zh {
+                w!("收起文件列表")
+            } else {
+                w!("Hide files")
+            },
             cButtons: u32::from(invalid.is_none()),
             pButtons: &button,
             nDefaultButton: if invalid.is_some() {
@@ -345,8 +385,25 @@ unsafe extern "system" fn notification(
                         Some(LPARAM(0)),
                     );
                 }
-                text(hwnd, TDE_MAIN_INSTRUCTION, w!("正在发送到远端剪贴板…"));
-                text(hwnd, TDE_CONTENT, w!("传输期间可以取消。"));
+                let zh = anyremote_debug_client::ui_locale().is_zh();
+                text(
+                    hwnd,
+                    TDE_MAIN_INSTRUCTION,
+                    if zh {
+                        w!("正在发送到远端剪贴板…")
+                    } else {
+                        w!("Sending to remote clipboard…")
+                    },
+                );
+                text(
+                    hwnd,
+                    TDE_CONTENT,
+                    if zh {
+                        w!("传输期间可以取消。")
+                    } else {
+                        w!("You can cancel while the transfer is in progress.")
+                    },
+                );
                 if let Err(error) = dialog.send() {
                     dialog.pending.complete(Err(error));
                 }
@@ -354,12 +411,37 @@ unsafe extern "system" fn notification(
             }
             if let Some(id) = dialog.operation.get() {
                 if !dialog.cancelling.replace(true) {
-                    text(hwnd, TDE_MAIN_INSTRUCTION, w!("正在取消传输…"));
+                    let zh = anyremote_debug_client::ui_locale().is_zh();
+                    text(
+                        hwnd,
+                        TDE_MAIN_INSTRUCTION,
+                        if zh {
+                            w!("正在取消传输…")
+                        } else {
+                            w!("Cancelling transfer…")
+                        },
+                    );
                     if let Err(error) = dialog.cancel(id) {
                         diagnostic!("Cannot request cancellation of file transfer: {error}");
                         dialog.cancelling.set(false);
-                        text(hwnd, TDE_MAIN_INSTRUCTION, w!("仍在等待传输结果"));
-                        text(hwnd, TDE_CONTENT, w!("取消请求暂未送达，可以重试。"));
+                        text(
+                            hwnd,
+                            TDE_MAIN_INSTRUCTION,
+                            if zh {
+                                w!("仍在等待传输结果")
+                            } else {
+                                w!("Still waiting for transfer status")
+                            },
+                        );
+                        text(
+                            hwnd,
+                            TDE_CONTENT,
+                            if zh {
+                                w!("取消请求暂未送达，可以重试。")
+                            } else {
+                                w!("Cancellation request did not arrive; you can retry.")
+                            },
+                        );
                     }
                 }
                 return S_FALSE;
@@ -392,14 +474,27 @@ unsafe extern "system" fn proc(
                 && !dialog.cancelling.get()
             {
                 diagnostic!("Mapped file transfer did not complete: {error}");
+                let zh = anyremote_debug_client::ui_locale().is_zh();
                 let page = TASKDIALOGCONFIG {
                     cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
                     hwndParent: HWND(dialog.pending.owner as *mut _),
                     dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
                     dwCommonButtons: TDCBF_CLOSE_BUTTON,
-                    pszWindowTitle: w!("AnyRemote · 文件传输"),
-                    pszMainInstruction: w!("未能确认传输完成"),
-                    pszContent: w!("请检查选择的是普通本地文件，以及远端剪贴板和连接状态。"),
+                    pszWindowTitle: if zh {
+                        w!("AnyRemote · 文件传输")
+                    } else {
+                        w!("AnyRemote · File Transfer")
+                    },
+                    pszMainInstruction: if zh {
+                        w!("未能确认传输完成")
+                    } else {
+                        w!("Could not confirm transfer completion")
+                    },
+                    pszContent: if zh {
+                        w!("请检查选择的是普通本地文件，以及远端剪贴板和连接状态。")
+                    } else {
+                        w!("Check that standard local files were selected and that the remote clipboard and connection are available.")
+                    },
                     nDefaultButton: IDCLOSE.0,
                     pfCallback: Some(notification),
                     lpCallbackData: data as isize,

@@ -2,6 +2,12 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { Backend } from '../domain/model';
+import { I18nContext } from '../i18n/context';
+import {
+  MESSAGES,
+  isIdleOfflineDescription,
+  localizeBackendDescription,
+} from '../i18n/messages';
 import { RemoteMenu } from './remote-menu';
 
 const backend: Backend = {
@@ -260,5 +266,50 @@ describe('remote group menu', () => {
     await user.click(edit);
     expect(onEdit).toHaveBeenCalledOnce();
     expect(onManage).not.toHaveBeenCalled();
+  });
+
+  it('localizes Rust connection status descriptions in English mode', () => {
+    expect(localizeBackendDescription('正在连接 Windows Remote…', 'en')).toBe(
+      'Connecting to remote…',
+    );
+    expect(localizeBackendDescription('正在等待远端独占会话就绪…', 'en')).toBe(
+      'Waiting for exclusive remote session…',
+    );
+    expect(
+      localizeBackendDescription('Windows Remote 连接已断开：timeout', 'en'),
+    ).toBe('Remote connection lost: timeout');
+    expect(localizeBackendDescription('尚未连接。', 'zh-CN')).toBe(
+      '尚未连接。',
+    );
+    expect(isIdleOfflineDescription('已断开连接。')).toBe(true);
+    expect(isIdleOfflineDescription('Disconnected.')).toBe(true);
+    expect(isIdleOfflineDescription('正在唤醒远端独占会话…')).toBe(false);
+
+    const menu = props();
+    render(
+      <I18nContext.Provider
+        value={{
+          locale: 'en',
+          preference: 'en',
+          settings: null,
+          t: MESSAGES.en,
+          setLanguage: async () => {},
+          setAutostart: async () => {},
+        }}
+      >
+        <RemoteMenu
+          {...menu}
+          backend={{
+            ...backend,
+            status: 'connecting',
+            description: '正在唤醒远端独占会话…',
+          }}
+          displays={[]}
+        />
+      </I18nContext.Provider>,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Waking exclusive remote session…',
+    );
   });
 });

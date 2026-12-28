@@ -64,15 +64,17 @@ impl Toolbar {
     fn buttons(&self) -> Option<[THUMBBUTTON; 3]> {
         let icons = self.icons.as_ref()?;
         let playing = self.playing.get();
+        let zh = anyremote_debug_client::ui_locale().is_zh();
+        let (prev_tip, toggle_tip, next_tip) = if zh {
+            ("上一曲", if playing { "暂停" } else { "播放" }, "下一曲")
+        } else {
+            ("Previous", if playing { "Pause" } else { "Play" }, "Next")
+        };
         Some(
             [
-                (PREVIOUS, "上一曲", 0),
-                (
-                    TOGGLE,
-                    if playing { "暂停" } else { "播放" },
-                    if playing { 2 } else { 1 },
-                ),
-                (NEXT, "下一曲", 3),
+                (PREVIOUS, prev_tip, 0),
+                (TOGGLE, toggle_tip, if playing { 2 } else { 1 }),
+                (NEXT, next_tip, 3),
             ]
             .map(|(id, tooltip, icon)| {
                 let mut button = THUMBBUTTON {

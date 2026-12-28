@@ -37,6 +37,7 @@ import type {
 } from '../domain/gateway';
 import type { DirectorySnapshot } from '../domain/model';
 import { useI18n } from '../i18n/context';
+import { localizeBackendDescription } from '../i18n/messages';
 import type { Messages } from '../i18n/messages';
 import { AppIcon, type RunAction } from './primitives';
 import { WindowThumbnail } from './window-thumbnail';
@@ -220,7 +221,7 @@ export function Launcher({
   onDismiss: () => Promise<void>;
   activationCounter: number;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const id = useId();
   const rootRef = useRef<HTMLElement>(null);
   const queryRef = useRef<HTMLInputElement>(null);
@@ -1297,7 +1298,10 @@ export function Launcher({
                         {backend.status !== 'online' && (
                           <span
                             className="launcher-group-status"
-                            title={backend.description}
+                            title={localizeBackendDescription(
+                              backend.description,
+                              locale,
+                            )}
                           >
                             {
                               {

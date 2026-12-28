@@ -591,7 +591,12 @@ impl Client {
                     .view
                     .picture
                     .display(display, self.view.video.header(), false);
-                self.picture_title(&format!("远程桌面 · {}", display.name))?;
+                let desktop_prefix = if crate::ui_locale().is_zh() {
+                    "远程桌面"
+                } else {
+                    "Remote Desktop"
+                };
+                self.picture_title(&format!("{desktop_prefix} · {}", display.name))?;
                 if self.shown != current || refocus {
                     observer(EmbeddedEvent::PresentingDisplay {
                         display_id: display.display_id,
@@ -645,11 +650,13 @@ impl Client {
     }
 
     fn update_mapping_title(&self, window: &anyremote_session::WindowInfo) -> Result<()> {
+        let zh = crate::ui_locale().is_zh();
         if let Some(restore) = &self.restoration {
-            let status = if restore.failed {
-                "远端窗口未还原"
-            } else {
-                "正在等待远端窗口还原"
+            let status = match (zh, restore.failed) {
+                (true, true) => "远端窗口未还原",
+                (true, false) => "正在等待远端窗口还原",
+                (false, true) => "Remote window not restored",
+                (false, false) => "Waiting for remote window to restore",
             };
             return self
                 .view
@@ -657,26 +664,43 @@ impl Client {
                 .title(&format!("{} · {status}", window.title));
         }
         if self.viewport.failed() {
+            let suffix = if zh {
+                "远端布局未确认"
+            } else {
+                "Remote layout pending"
+            };
             return self
                 .view
                 .viewer
-                .title(&format!("{} · 远端布局未确认", window.title));
+                .title(&format!("{} · {suffix}", window.title));
         }
         self.picture_title(&window.title)
     }
 
     fn picture_title(&self, title: &str) -> Result<()> {
+        let zh = crate::ui_locale().is_zh();
         let attachment = self.core.attachment.as_ref().map(|a| a.id);
         if self.recovering_picture {
-            self.view
-                .viewer
-                .title(&format!("{title} · 画面中断，等待恢复"))
+            let suffix = if zh {
+                "画面中断，等待恢复"
+            } else {
+                "Video interrupted, reconnecting"
+            };
+            self.view.viewer.title(&format!("{title} · {suffix}"))
         } else if self.reported_attachment != attachment || !self.input_geometry_ready() {
-            self.view.viewer.title(&format!("{title} · 正在等待画面"))
+            let suffix = if zh {
+                "正在等待画面"
+            } else {
+                "Waiting for video"
+            };
+            self.view.viewer.title(&format!("{title} · {suffix}"))
         } else if self.ime_unavailable {
-            self.view
-                .viewer
-                .title(&format!("{title} · 此处暂不能使用输入法"))
+            let suffix = if zh {
+                "此处暂不能使用输入法"
+            } else {
+                "IME unavailable here"
+            };
+            self.view.viewer.title(&format!("{title} · {suffix}"))
         } else {
             self.view.viewer.title(title)
         }
@@ -694,7 +718,12 @@ impl Client {
             .and_then(SelectionTarget::display)
             .and_then(|id| self.core.displays.iter().find(|d| d.display_id == id))
         {
-            self.picture_title(&format!("远程桌面 · {}", display.name))?;
+            let desktop_prefix = if crate::ui_locale().is_zh() {
+                "远程桌面"
+            } else {
+                "Remote Desktop"
+            };
+            self.picture_title(&format!("{desktop_prefix} · {}", display.name))?;
         }
         Ok(())
     }

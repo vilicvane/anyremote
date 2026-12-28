@@ -228,15 +228,21 @@ impl Mapped {
         let icons = guard.as_ref().expect("media icons initialized");
         let playing = controls.is_some_and(|c| c.playing);
         let flags = button_flags(controls);
+        let zh = anyremote_debug_client::ui_locale().is_zh();
+        let (prev_tip, toggle_tip, next_tip) = if zh {
+            ("上一曲", if playing { "暂停" } else { "播放" }, "下一曲")
+        } else {
+            ("Previous", if playing { "Pause" } else { "Play" }, "Next")
+        };
         let specs = [
-            (BTN_PREVIOUS, "上一曲", 0usize, flags[0]),
+            (BTN_PREVIOUS, prev_tip, 0usize, flags[0]),
             (
                 BTN_PLAY_PAUSE,
-                if playing { "暂停" } else { "播放" },
+                toggle_tip,
                 if playing { 2 } else { 1 },
                 flags[1],
             ),
-            (BTN_NEXT, "下一曲", 3usize, flags[2]),
+            (BTN_NEXT, next_tip, 3usize, flags[2]),
         ];
         Ok(specs.map(|(id, tooltip, icon_idx, dw_flags)| {
             let mut button = THUMBBUTTON {

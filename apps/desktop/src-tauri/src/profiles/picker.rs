@@ -57,12 +57,17 @@ pub(crate) async fn save_pairing_bundle_file(
 }
 
 fn pick(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
+    let zh = anyremote_debug_client::ui_locale().is_zh();
     // SAFETY: called on Tauri's COM STA, with its own WebviewWindow as dialog
     // owner. The Shell allocates the returned display name with CoTaskMemAlloc.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("选择配对包或客户端身份文件"))?;
+        dialog.SetTitle(if zh {
+            w!("选择配对包或客户端身份文件")
+        } else {
+            w!("Select Pairing Bundle or Client Identity File")
+        })?;
         dialog.SetOptions(
             dialog.GetOptions()?
                 | FOS_FORCEFILESYSTEM
@@ -71,7 +76,11 @@ fn pick(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
                 | FOS_DONTADDTORECENT,
         )?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("AnyRemote 配对包或身份文件 (*.json)"),
+            pszName: if zh {
+                w!("AnyRemote 配对包或身份文件 (*.json)")
+            } else {
+                w!("AnyRemote Pairing Bundle or Identity (*.json)")
+            },
             pszSpec: w!("*.json"),
         }])?;
         if let Err(error) = dialog.Show(Some(owner)) {
@@ -88,13 +97,18 @@ fn pick(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
 }
 
 fn save_bundle(owner: HWND, default_file_name: &str) -> windows::core::Result<Option<PathBuf>> {
+    let zh = anyremote_debug_client::ui_locale().is_zh();
     let mut wide_name: Vec<u16> = OsString::from(default_file_name).encode_wide().collect();
     wide_name.push(0);
     // SAFETY: called on Tauri's COM STA with live WebviewWindow owner HWND.
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("导出 AnyRemote 单文件配对包"))?;
+        dialog.SetTitle(if zh {
+            w!("导出 AnyRemote 单文件配对包")
+        } else {
+            w!("Export AnyRemote Pairing Bundle")
+        })?;
         dialog.SetOptions(
             dialog.GetOptions()?
                 | FOS_FORCEFILESYSTEM
@@ -104,7 +118,11 @@ fn save_bundle(owner: HWND, default_file_name: &str) -> windows::core::Result<Op
                 | FOS_DONTADDTORECENT,
         )?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("AnyRemote 配对包 (*.anyremote.json)"),
+            pszName: if zh {
+                w!("AnyRemote 配对包 (*.anyremote.json)")
+            } else {
+                w!("AnyRemote Pairing Bundle (*.anyremote.json)")
+            },
             pszSpec: w!("*.anyremote.json;*.json"),
         }])?;
         dialog.SetDefaultExtension(w!("anyremote.json"))?;
