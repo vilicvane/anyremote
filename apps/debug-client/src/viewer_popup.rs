@@ -27,6 +27,10 @@ impl State {
         self.window.get() == hwnd && self.scene.borrow().is_some()
     }
 
+    pub(super) fn hwnd(&self) -> HWND {
+        self.window.get()
+    }
+
     fn scene(&self) -> Option<Rc<Scene>> {
         self.scene.borrow().clone()
     }
@@ -63,6 +67,7 @@ pub(super) fn window(owner: HWND) -> Result<HWND> {
         )?
     };
     super::current().popup.window.set(hwnd);
+    super::transient_dismiss::sync_owned_popup(owner, hwnd);
     Ok(hwnd)
 }
 

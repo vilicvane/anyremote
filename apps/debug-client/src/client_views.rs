@@ -1277,6 +1277,18 @@ impl Client {
         if self.capture_drop_key(owner, &event) {
             return Ok(());
         }
+        if self.observer.is_some() && matches!(event, viewer::Event::DismissPopup) {
+            let slot = std::iter::once(&self.view)
+                .chain(self.views.parked.values())
+                .find(|slot| slot.viewer.id() == owner && slot.viewer.is_transient_popup());
+            if let Some(id) = slot.and_then(|s| s.attachment) {
+                if owner == self.view.viewer.id() {
+                    self.transient_popup_focused = false;
+                }
+                self.views.close_requests.insert(id);
+            }
+            return Ok(());
+        }
         if self.observer.is_some() && matches!(event, viewer::Event::Close) {
             if let Some(target) = self
                 .views
@@ -1292,7 +1304,12 @@ impl Client {
                 .chain(self.views.parked.values())
                 .find(|slot| slot.viewer.id() == owner);
             if let Some(id) = slot.and_then(|s| s.attachment) {
-                if self
+                if slot.is_some_and(|s| s.viewer.is_transient_popup()) {
+                    if owner == self.view.viewer.id() {
+                        self.transient_popup_focused = false;
+                    }
+                    self.views.close_requests.insert(id);
+                } else if self
                     .core
                     .retained
                     .get(&id)

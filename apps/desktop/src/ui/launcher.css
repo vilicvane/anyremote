@@ -7,7 +7,16 @@
   --launcher-line: light-dark(#e0e0e0, #525252);
   --launcher-selected: light-dark(#e0e0e0, #393939);
   --launcher-hover: light-dark(#f4f4f4, #333333);
-  --launcher-accent: light-dark(#0f62fe, #4589ff);
+  --launcher-accent-light: #0f62fe;
+  --launcher-accent-dark: #4589ff;
+  --launcher-accent: light-dark(
+    var(--launcher-accent-light),
+    var(--launcher-accent-dark)
+  );
+  --launcher-primary: #0f62fe;
+  --launcher-primary-hover: #0353e9;
+  --launcher-primary-ink: #ffffff;
+  --launcher-primary-kbd-border: rgb(255 255 255 / 0.3);
   --launcher-danger: light-dark(#a2191f, #ffb3b8);
   --accent: var(--launcher-accent);
   position: relative;
@@ -520,21 +529,21 @@
 
 .launcher-primary:not(:disabled) {
   padding-inline: 10px;
-  background: #0f62fe;
-  color: #ffffff;
+  background: var(--launcher-primary);
+  color: var(--launcher-primary-ink);
 }
 
 .launcher-primary:not(:disabled):hover {
-  background: #0353e9;
+  background: var(--launcher-primary-hover);
 }
 
 .launcher .launcher-primary:focus-visible {
-  outline-color: #ffffff;
+  outline-color: var(--launcher-primary-ink);
   outline-offset: -4px;
 }
 
 .launcher-primary:not(:disabled) kbd {
-  border-color: #ffffff4d;
+  border-color: var(--launcher-primary-kbd-border);
 }
 
 .launcher-more {
@@ -740,6 +749,46 @@
 @keyframes launcher-progress {
   to {
     transform: translateX(150%);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .launcher-searchbar {
+    transition:
+      border-bottom-color 220ms cubic-bezier(0.2, 0, 0.38, 0.9),
+      box-shadow 220ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher-searchbar > svg,
+  .launcher-more,
+  .launcher .remote-link {
+    transition: color 220ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher input {
+    transition: caret-color 220ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher-primary {
+    transition:
+      background-color 200ms cubic-bezier(0.2, 0, 0.38, 0.9),
+      color 200ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher-primary kbd {
+    transition: border-color 200ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher-progress > span {
+    transition: background-color 220ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher-brand .remote-mark stop {
+    transition: stop-color 220ms cubic-bezier(0.2, 0, 0.38, 0.9);
+  }
+
+  .launcher-brand .remote-mark path {
+    transition: fill 220ms cubic-bezier(0.2, 0, 0.38, 0.9);
   }
 }
 

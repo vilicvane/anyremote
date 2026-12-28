@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
 } from 'react';
@@ -38,6 +39,7 @@ import type { RunAction } from './window-card';
 import { WindowThumbnail } from './window-thumbnail';
 import { RemoteProfiles } from './remote-profiles';
 import { RemoteMark } from './remote-mark';
+import { resolveRemoteTheme } from './remote-theme';
 import { ServerPanel } from './server-panel';
 import { RemoteMenu } from './remote-menu';
 import { useWindowAssets } from './use-window-assets';
@@ -380,6 +382,16 @@ export function Launcher({
   const selectedBackend = snapshot.backends.find(
     (b) => b.id === selected?.backendId,
   );
+  const activeRemote = menu?.backend ?? selectedBackend ?? remote;
+  const launcherTheme = resolveRemoteTheme(activeRemote?.appearance);
+  const launcherStyle = {
+    '--launcher-accent-light': launcherTheme.accentLight,
+    '--launcher-accent-dark': launcherTheme.accentDark,
+    '--launcher-primary': launcherTheme.primary,
+    '--launcher-primary-hover': launcherTheme.primaryHover,
+    '--launcher-primary-ink': launcherTheme.primaryInk,
+    '--launcher-primary-kbd-border': launcherTheme.primaryKbdBorder,
+  } as CSSProperties;
   const exchange =
     selectedBackend?.exchange?.targetId === selected?.id && gateway.clipboard
       ? selectedBackend?.exchange
@@ -479,7 +491,10 @@ export function Launcher({
       if (stuck) {
         if (heading.dataset.stuck !== 'true') heading.dataset.stuck = 'true';
         if (stuckDividerY === null) {
-          stuckDividerY = Math.max(1, Math.round(headingRect.bottom - scrollerTop));
+          stuckDividerY = Math.max(
+            1,
+            Math.round(headingRect.bottom - scrollerTop),
+          );
         }
       } else if (heading.dataset.stuck) {
         delete heading.dataset.stuck;
@@ -494,7 +509,10 @@ export function Launcher({
           delete pane.dataset.hasStuck;
         }
         if (firstHeadingHeight !== null) {
-          pane.style.setProperty('--stuck-divider-y', `${firstHeadingHeight}px`);
+          pane.style.setProperty(
+            '--stuck-divider-y',
+            `${firstHeadingHeight}px`,
+          );
         }
       }
     }
@@ -520,7 +538,9 @@ export function Launcher({
           const scroller = resultsRef.current;
           const heading = document.getElementById(`${id}-group-${backendId}`);
           if (!scroller || !heading) return;
-          const groupEl = heading.closest('.launcher-group') as HTMLElement | null;
+          const groupEl = heading.closest(
+            '.launcher-group',
+          ) as HTMLElement | null;
           const target = groupEl ?? heading;
           const scrollerRect = scroller.getBoundingClientRect();
           const targetRect = target.getBoundingClientRect();
@@ -1061,6 +1081,7 @@ export function Launcher({
     <main
       ref={rootRef}
       className="launcher"
+      style={launcherStyle}
       aria-label="AnyRemote 窗口启动器"
       onKeyDown={onKeyDown}
       onCompositionStart={() => {
@@ -1154,155 +1175,160 @@ export function Launcher({
             className="launcher-main"
             onScroll={syncStickyHeadings}
           >
-          <div className="launcher-results">
-            {pathQuery ? (
-              <>
-                {pathQuery.path && (
-                  <div className="launcher-section-label">选择启动远端</div>
-                )}
-                <div id={`${id}-paths`} role="listbox" aria-label="启动远端">
-                  {visible.map(renderRow)}
-                </div>
-              </>
-            ) : (
-              groups.map(({ backend, items, label }) => (
-                <section
-                  key={backend.id}
-                  className="launcher-group"
-                  aria-labelledby={`${id}-group-${backend.id}`}
-                >
-                  <div
-                    className="launcher-group-heading"
-                    data-tauri-drag-region
-                  >
-                    <div className="launcher-group-label">
-                      {real && (
-                        <RemoteMark appearance={backend.appearance} size={17} />
-                      )}
-                      <span
-                        id={`${id}-group-${backend.id}`}
-                        className="launcher-group-name"
-                        title={label}
-                      >
-                        {label}
-                      </span>
-                      {backend.status !== 'online' && (
-                        <span
-                          className="launcher-group-status"
-                          title={backend.description}
-                        >
-                          {
-                            {
-                              offline: '离线',
-                              connecting: '正在连接',
-                              restricted: '受限',
-                            }[backend.status]
-                          }
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className="launcher-group-menu"
-                      data-remote-menu={backend.id}
-                      id={`${id}-menu-${backend.id}`}
-                      aria-label={`${label}的远端菜单`}
-                      aria-haspopup="dialog"
-                      aria-expanded={menuId === backend.id}
-                      aria-controls={
-                        menuId === backend.id ? `${id}-remote-menu` : undefined
-                      }
-                      onClick={() => {
-                        if (menuId === backend.id && !targetId) {
-                          dismissRemoteMenu();
-                        } else {
-                          setTargetId(null);
-                          openRemoteMenu(backend.id);
-                        }
-                      }}
-                      onFocus={() => {
-                        interaction.current++;
-                      }}
-                    >
-                      <Ellipsis aria-hidden="true" />
-                    </button>
-                  </div>
-                  {items.length > 0 && (
-                    <div
-                      id={`${id}-items-${backend.id}`}
-                      role="listbox"
-                      aria-labelledby={`${id}-group-${backend.id}`}
-                    >
-                      {items.map(renderRow)}
-                    </div>
+            <div className="launcher-results">
+              {pathQuery ? (
+                <>
+                  {pathQuery.path && (
+                    <div className="launcher-section-label">选择启动远端</div>
                   )}
-                </section>
-              ))
-            )}
-            {!visible.length &&
-              !composing &&
-              (query.trim() || !catalog.length) &&
-              !(
-                query.trim() &&
-                !pathQuery &&
-                search.pending &&
-                !search.slowPending
-              ) && (
-                <div className="launcher-empty">
-                  <Search aria-hidden="true" />
-                  <span role="status">
-                    {pathQuery
-                      ? pathQuery.path
-                        ? '已连接的远端均未允许按路径启动'
-                        : '请输入远端本地磁盘上 .exe 文件的完整路径'
-                      : query.trim()
-                        ? real && !hasOnline
-                          ? anyConnecting
-                            ? '正在连接远端…'
-                            : snapshot.backends.length
-                              ? '远端当前离线'
-                              : '尚未连接远端'
-                          : search.pending
-                            ? '正在搜索应用…'
-                            : search.failed.length
-                              ? '应用搜索未完成'
-                              : '没有找到窗口或应用'
-                        : profiles
-                          ? '尚未连接远端'
-                          : '暂无可用窗口'}
-                  </span>
-                  {profiles && !query.trim() && !catalog.length && (
+                  <div id={`${id}-paths`} role="listbox" aria-label="启动远端">
+                    {visible.map(renderRow)}
+                  </div>
+                </>
+              ) : (
+                groups.map(({ backend, items, label }) => (
+                  <section
+                    key={backend.id}
+                    className="launcher-group"
+                    aria-labelledby={`${id}-group-${backend.id}`}
+                  >
+                    <div
+                      className="launcher-group-heading"
+                      data-tauri-drag-region
+                    >
+                      <div className="launcher-group-label">
+                        {real && (
+                          <RemoteMark
+                            appearance={backend.appearance}
+                            size={17}
+                          />
+                        )}
+                        <span
+                          id={`${id}-group-${backend.id}`}
+                          className="launcher-group-name"
+                          title={label}
+                        >
+                          {label}
+                        </span>
+                        {backend.status !== 'online' && (
+                          <span
+                            className="launcher-group-status"
+                            title={backend.description}
+                          >
+                            {
+                              {
+                                offline: '离线',
+                                connecting: '正在连接',
+                                restricted: '受限',
+                              }[backend.status]
+                            }
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="launcher-group-menu"
+                        data-remote-menu={backend.id}
+                        id={`${id}-menu-${backend.id}`}
+                        aria-label={`${label}的远端菜单`}
+                        aria-haspopup="dialog"
+                        aria-expanded={menuId === backend.id}
+                        aria-controls={
+                          menuId === backend.id
+                            ? `${id}-remote-menu`
+                            : undefined
+                        }
+                        onClick={() => {
+                          if (menuId === backend.id && !targetId) {
+                            dismissRemoteMenu();
+                          } else {
+                            setTargetId(null);
+                            openRemoteMenu(backend.id);
+                          }
+                        }}
+                        onFocus={() => {
+                          interaction.current++;
+                        }}
+                      >
+                        <Ellipsis aria-hidden="true" />
+                      </button>
+                    </div>
+                    {items.length > 0 && (
+                      <div
+                        id={`${id}-items-${backend.id}`}
+                        role="listbox"
+                        aria-labelledby={`${id}-group-${backend.id}`}
+                      >
+                        {items.map(renderRow)}
+                      </div>
+                    )}
+                  </section>
+                ))
+              )}
+              {!visible.length &&
+                !composing &&
+                (query.trim() || !catalog.length) &&
+                !(
+                  query.trim() &&
+                  !pathQuery &&
+                  search.pending &&
+                  !search.slowPending
+                ) && (
+                  <div className="launcher-empty">
+                    <Search aria-hidden="true" />
+                    <span role="status">
+                      {pathQuery
+                        ? pathQuery.path
+                          ? '已连接的远端均未允许按路径启动'
+                          : '请输入远端本地磁盘上 .exe 文件的完整路径'
+                        : query.trim()
+                          ? real && !hasOnline
+                            ? anyConnecting
+                              ? '正在连接远端…'
+                              : snapshot.backends.length
+                                ? '远端当前离线'
+                                : '尚未连接远端'
+                            : search.pending
+                              ? '正在搜索应用…'
+                              : search.failed.length
+                                ? '应用搜索未完成'
+                                : '没有找到窗口或应用'
+                          : profiles
+                            ? '尚未连接远端'
+                            : '暂无可用窗口'}
+                    </span>
+                    {profiles && !query.trim() && !catalog.length && (
+                      <button
+                        type="button"
+                        className="remote-link"
+                        onClick={() => navigateRemotePage('add')}
+                      >
+                        添加远端 <kbd aria-hidden="true">↵</kbd>
+                      </button>
+                    )}
+                  </div>
+                )}
+            </div>
+            {(search.failed.length > 0 || search.truncated) && (
+              <div className="launcher-search-note" role="status">
+                {search.failed.length > 0 && (
+                  <div>
+                    {search.failed
+                      .map((backend) => remoteLabel(backend, snapshot.backends))
+                      .join('、')}
+                    的应用搜索失败
                     <button
                       type="button"
                       className="remote-link"
-                      onClick={() => navigateRemotePage('add')}
+                      onClick={search.retry}
                     >
-                      添加远端 <kbd aria-hidden="true">↵</kbd>
+                      重试
                     </button>
-                  )}
-                </div>
-              )}
-          </div>
-          {(search.failed.length > 0 || search.truncated) && (
-            <div className="launcher-search-note" role="status">
-              {search.failed.length > 0 && (
-                <div>
-                  {search.failed
-                    .map((backend) => remoteLabel(backend, snapshot.backends))
-                    .join('、')}
-                  的应用搜索失败
-                  <button
-                    type="button"
-                    className="remote-link"
-                    onClick={search.retry}
-                  >
-                    重试
-                  </button>
-                </div>
-              )}
-              {search.truncated && <span>继续输入可缩小搜索范围</span>}
-            </div>
-          )}
+                  </div>
+                )}
+                {search.truncated && <span>继续输入可缩小搜索范围</span>}
+              </div>
+            )}
           </div>
         </div>
         {target ? (
@@ -1475,7 +1501,7 @@ export function Launcher({
       </div>
       <footer className="launcher-footer">
         <div className="launcher-brand" data-tauri-drag-region>
-          <img src="/mark.svg" width="17" height="17" alt="" />
+          <RemoteMark appearance={activeRemote?.appearance} size={17} />
           <span>AnyRemote</span>
         </div>
         {(!menu || target) && (

@@ -2468,6 +2468,15 @@ impl Client {
                 // reached the remote side, and make repeated events harmless.
                 self.abandon_pointer_gesture()?;
             }
+            viewer::Event::DismissPopup => {
+                if self.observer.is_some()
+                    && self.view.viewer.is_transient_popup()
+                    && let Some(id) = self.view.attachment
+                {
+                    self.transient_popup_focused = false;
+                    self.views.close_requests.insert(id);
+                }
+            }
             viewer::Event::Close | viewer::Event::Unmap => self.running = false,
             event => self.native_pointer(event)?,
         }

@@ -1,15 +1,22 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, FileKey2, Palette, Pencil, Plus } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  FileKey2,
+  Palette,
+  Pencil,
+  Plus,
+} from 'lucide-react';
 import type { ClientGateway } from '../domain/gateway';
 import type { Backend, RemoteProfile } from '../domain/model';
 import { errorMessage } from '../state/directory';
+import { RemoteMark } from './remote-mark';
 import {
   REMOTE_COLOR_PRESETS,
-  RemoteMark,
   isLightRemoteColor,
   nextUnusedRemoteColor,
   resolveRemoteColorHex,
-} from './remote-mark';
+} from './remote-theme';
 import './remote-profiles.css';
 
 type Remotes = NonNullable<ClientGateway['remotes']>;
@@ -484,7 +491,9 @@ function RemoteForm({
                           aria-label="自定义颜色"
                           value={customHex}
                           disabled={working}
-                          onChange={(e) => setColor(e.target.value.toUpperCase())}
+                          onChange={(e) =>
+                            setColor(e.target.value.toUpperCase())
+                          }
                         />
                         {isCustomColor ? (
                           <Check aria-hidden="true" />

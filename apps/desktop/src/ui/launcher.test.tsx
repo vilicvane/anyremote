@@ -2110,4 +2110,87 @@ describe('online pairing and unified local server panel', () => {
     expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('search');
     expect(query()).toHaveFocus();
   });
+
+  it('tracks the highlighted remote accent color across selection and remote menus', async () => {
+    const { user, replace } = await setup();
+    const initial = await new BrowserGateway().snapshot();
+    const appA = initial.applications[0]!;
+    const winA = initial.windows[0]!;
+    const appB = initial.applications[1]!;
+    const winB = initial.windows[1]!;
+
+    const baseBackend = initial.backends[0]!;
+    const emptyCommands = {
+      launchers: [],
+      closeApps: {},
+      returnControl: null,
+    };
+
+    replace({
+      ...initial,
+      mode: 'remote',
+      backends: [
+        {
+          ...baseBackend,
+          id: 'remote-a',
+          name: 'Alpha',
+          status: 'online',
+          description: 'alpha',
+          commands: emptyCommands,
+          appearance: { color: 'emerald', colorHex: '#198038', icon: 'mark' },
+        },
+        {
+          ...baseBackend,
+          id: 'remote-b',
+          name: 'Beta',
+          status: 'online',
+          description: 'beta',
+          commands: emptyCommands,
+          appearance: { color: 'rose', colorHex: '#DA1E28', icon: 'mark' },
+        },
+        {
+          ...baseBackend,
+          id: 'remote-c',
+          name: 'Gamma',
+          status: 'offline',
+          description: 'gamma',
+          commands: emptyCommands,
+          appearance: { color: 'violet', colorHex: '#8A3FFC', icon: 'mark' },
+        },
+      ],
+      applications: [
+        { ...appA, id: 'app-a', backendId: 'remote-a' },
+        { ...appB, id: 'app-b', backendId: 'remote-b' },
+      ],
+      windows: [
+        { ...winA, id: 'win-a', applicationId: 'app-a' },
+        { ...winB, id: 'win-b', applicationId: 'app-b' },
+      ],
+      displays: [],
+    });
+
+    const launcher = screen.getByRole('main', { name: 'AnyRemote 窗口启动器' });
+    expect(launcher.style.getPropertyValue('--launcher-primary')).toBe(
+      '#198038',
+    );
+    expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
+      '#42BE65',
+    );
+
+    await user.keyboard('{ArrowDown}');
+    expect(launcher.style.getPropertyValue('--launcher-primary')).toBe(
+      '#DA1E28',
+    );
+    expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
+      '#FF6B72',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Gamma的远端菜单' }));
+    expect(launcher.style.getPropertyValue('--launcher-primary')).toBe(
+      '#8A3FFC',
+    );
+    expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
+      '#A56EFF',
+    );
+  });
 });

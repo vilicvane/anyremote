@@ -67,6 +67,8 @@ mod selection_press;
 pub(crate) use selection_press::SelectionPress;
 #[path = "viewer_thumbnail.rs"]
 mod thumbnail;
+#[path = "viewer_transient_dismiss.rs"]
+mod transient_dismiss;
 #[path = "viewer_ui.rs"]
 mod ui;
 pub use ui::Action;
@@ -74,6 +76,7 @@ pub use ui::Action;
 pub const WAKE: u32 = WM_APP + 31;
 const START_FRAME_GESTURE: u32 = WM_APP + 32;
 const OPEN_SYSTEM_MENU: u32 = WM_APP + 33;
+const DISMISS_TRANSIENT_POPUP: u32 = WM_APP + 34;
 const MAX_EVENTS: usize = 256;
 const MODAL_DEADLINE: usize = 1;
 type Service = Box<dyn Fn() -> Option<u32>>;
@@ -166,6 +169,7 @@ pub enum Event {
     FrameGesture(u64, GestureOutcome),
     Overflow,
     Unmap,
+    DismissPopup,
     Close,
     WindowMode {
         attachment: u64,
@@ -1005,6 +1009,12 @@ unsafe extern "system" fn window_proc(
             menu::show(hwnd, pos);
             return LRESULT(0);
         }
+        DISMISS_TRANSIENT_POPUP => {
+            if current().transient_popup.get() {
+                enqueue(Event::DismissPopup);
+            }
+            return LRESULT(0);
+        }
         WM_WINDOWPOSCHANGED if current().mapped_only.get() => {
             // SAFETY: let Windows deliver the implied move/size messages first
             // so the child letterbox and owner visibility have already settled.
@@ -1240,6 +1250,7 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            transient_dismiss::disarm(hwnd);
             frame::clear_click();
             current().remote_resize.set(None);
             current().resize_anchor.set(None);
@@ -2667,6 +2678,9 @@ impl Viewer {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        if self.state.transient_popup.get() {
+            transient_dismiss::arm(self.hwnd, self.state.popup.hwnd());
+        }
     }
 
     pub(crate) fn show_background(&self) {
@@ -2676,6 +2690,9 @@ impl Viewer {
             SW_SHOWNA
         };
         self.show_without_mode_intent(command);
+        if self.state.transient_popup.get() && command != SW_SHOWMINNOACTIVE {
+            transient_dismiss::arm(self.hwnd, self.state.popup.hwnd());
+        }
     }
 
     pub(crate) fn show_background_if_hidden(&self) {
@@ -2781,9 +2798,13 @@ impl Viewer {
                 let _ = SetFocus(Some(self.surface));
             }
         }
+        if self.state.transient_popup.get() {
+            transient_dismiss::arm(self.hwnd, self.state.popup.hwnd());
+        }
     }
 
     pub fn hide_mapping(&self) {
+        transient_dismiss::disarm(self.hwnd);
         self.end_feedback();
         self.exit_capture_carrier_mode();
         let _ = self.leave_app_fullscreen(None);
@@ -2907,6 +2928,7 @@ impl Viewer {
     /// while keeping the top-level HWND, taskbar entry, and last DXGI frame
     /// visibly frozen on screen.
     pub(crate) fn suspend_mapping(&self) {
+        transient_dismiss::disarm(self.hwnd);
         self.end_feedback();
         let _scope = self.state.enter();
         popup::clear();
@@ -3074,6 +3096,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        transient_dismiss::disarm(self.hwnd);
         let _scope = self.state.enter();
         popup::destroy();
         // SAFETY: the owner thread destroys only its window and restores its prior DPI context.
