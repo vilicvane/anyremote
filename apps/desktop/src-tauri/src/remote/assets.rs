@@ -184,40 +184,46 @@ impl super::RemoteSession {
                 )
             }
         };
-        let request = async {
-            let _permit = if owner.is_some() {
-                // The host permits one catalog capture at a time. UI and Shell share this queue.
-                let pool = if kind == WindowAssetKind::Thumbnail {
-                    &self.thumbnail_slot
-                } else {
-                    &self.metadata_slots
-                };
-                let permit = pool.acquire().await.map_err(|_| "连接已结束。")?;
-                {
-                    let runtime = self.runtime.lock().unwrap();
-                    let state = self.observer.observed.lock().unwrap();
-                    if !state.allowed
-                        || state.connection != Some((session, connection))
-                        || !state.reads.contains_key(&id)
-                        || matches!(&target, AssetTarget::LauncherIcon(id) if !state.launcher_icons || !state.accepts_launcher_icon(id))
-                    {
-                        return Err("窗口已变化。".into());
-                    }
-                    let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
-                    match target {
-                        AssetTarget::Window(window, kind) => {
-                            client.read_window_asset(id, connection, window, kind)
-                        }
-                        AssetTarget::LauncherIcon(launcher) => {
-                            client.read_launcher_icon(id, connection, launcher)
-                        }
-                    }
-                    .map_err(|e| e.to_string())?;
-                }
-                Some(permit)
+        let _permit = if owner.is_some() {
+            // The host permits one catalog capture at a time. UI and Shell
+            // share this queue. Bound queue waiting separately from the
+            // per-capture timeout so hovering a strip of 8+ windows does not
+            // starve later tabs before their turn begins.
+            let pool = if kind == WindowAssetKind::Thumbnail {
+                &self.thumbnail_slot
             } else {
-                None
+                &self.metadata_slots
             };
+            let permit = tokio::time::timeout(std::time::Duration::from_secs(25), pool.acquire())
+                .await
+                .map_err(|_| "获取窗口资产排队超时。".to_string())?
+                .map_err(|_| "连接已结束。")?;
+            Some(permit)
+        } else {
+            None
+        };
+        let request = async {
+            if owner.is_some() {
+                let runtime = self.runtime.lock().unwrap();
+                let state = self.observer.observed.lock().unwrap();
+                if !state.allowed
+                    || state.connection != Some((session, connection))
+                    || !state.reads.contains_key(&id)
+                    || matches!(&target, AssetTarget::LauncherIcon(id) if !state.launcher_icons || !state.accepts_launcher_icon(id))
+                {
+                    return Err("窗口已变化。".into());
+                }
+                let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
+                match target {
+                    AssetTarget::Window(window, kind) => {
+                        client.read_window_asset(id, connection, window, kind)
+                    }
+                    AssetTarget::LauncherIcon(launcher) => {
+                        client.read_launcher_icon(id, connection, launcher)
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+            }
             reply.changed().await.map_err(|_| "远端窗口已变化。")?;
             reply
                 .borrow()
@@ -225,7 +231,7 @@ impl super::RemoteSession {
                 .ok_or("远端窗口已变化。")?
                 .map(|asset| (*asset).clone())
         };
-        // Include admission and capture so a stalled native provider cannot exhaust the queue.
+        // Bound the active host roundtrip once this request actually enters flight.
         tokio::time::timeout(std::time::Duration::from_secs(8), request)
             .await
             .map_err(|_| "获取窗口资产超时。".to_string())?

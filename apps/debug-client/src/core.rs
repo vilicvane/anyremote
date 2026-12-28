@@ -115,6 +115,7 @@ struct Pending {
     epoch: Option<u64>,
     input_kind: PendingInput,
     started: Instant,
+    timeout: Duration,
 }
 
 enum InputBinding {
@@ -592,6 +593,7 @@ impl ClientCore {
                 epoch,
                 input_kind: PendingInput::Other,
                 started: now,
+                timeout: Duration::from_secs(10),
             },
         );
         Ok(RequestId::new(self.wire).expect("incremented from zero"))
@@ -798,6 +800,14 @@ impl ClientCore {
                 | Command::RequestMicrophone { .. }
                 | Command::StopMicrophone { .. }
         );
+        if matches!(
+            command,
+            Command::SetWindowViewport { .. } | Command::SetMappedWindowLayout { .. }
+        ) {
+            // Cover host CHANGE_TIMEOUT + virtual-display topology extension
+            // during monitor/VR hotplug without falsely disconnecting the peer.
+            pending.timeout = Duration::from_secs(18);
+        }
         self.log(
             json!({"event":"send_control","id":id,"wire_id":wire,"command":command.diagnostic()}),
         );
@@ -1783,7 +1793,7 @@ impl ClientCore {
     pub fn deadline(&self) -> Option<Instant> {
         self.pending
             .values()
-            .map(|p| p.started + Duration::from_secs(10))
+            .map(|p| p.started + p.timeout)
             .chain(self.resume_after_cleanup.map(|resume| resume.deadline))
             .chain(self.switching.cleanup_deadline())
             .min()
@@ -1825,7 +1835,7 @@ impl ClientCore {
                     || p.search
                     || p.local_audio
                     || p.action.as_ref().is_some_and(DesktopAction::is_launch))
-                    && now >= p.started + Duration::from_secs(10)
+                    && now >= p.started + p.timeout
             })
             .collect();
         for (_, pending) in expired {

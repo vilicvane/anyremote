@@ -42,7 +42,9 @@ pub fn identify_remote_viewer(
     application_id: &str,
     window_key: Option<&str>,
     display_key: Option<&str>,
-    media_invoker: Option<std::sync::Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>>,
+    media_invoker: Option<
+        std::sync::Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>,
+    >,
 ) -> Result<(), String> {
     let hwnd_raw = hwnd;
     let hwnd = ::windows::Win32::Foundation::HWND(hwnd as _);
@@ -79,6 +81,11 @@ pub(crate) fn sync_jumplists(directory: &Directory) {
 #[cfg(windows)]
 pub(crate) fn clear_jumplists() {
     jumplist::clear_all();
+}
+
+#[cfg(windows)]
+pub(crate) fn refresh_jumplists() {
+    jumplist::refresh_all();
 }
 
 #[cfg(windows)]
@@ -130,6 +137,15 @@ pub(crate) fn invalidate_remote_preview(
     kind: anyremote_session::WindowAssetKind,
 ) {
     launcher::invalidate(app, key, kind);
+}
+
+#[cfg(windows)]
+pub(crate) fn seed_remote_preview_asset(
+    app: &tauri::AppHandle,
+    key: String,
+    asset: anyremote_session::WindowAsset,
+) {
+    launcher::seed_asset(app, key, asset);
 }
 
 /// Installs identity before the hidden window is shown. COM values and subclass

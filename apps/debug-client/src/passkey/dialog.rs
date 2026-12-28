@@ -45,16 +45,26 @@ impl Window {
             .ok()
             .map_err(|_| Reject::Unsupported)?;
         let apartment = Apartment;
-        let prompt = match summary.kind {
-            OperationKind::Create => "为远端请求创建通行密钥？",
-            OperationKind::Get => "允许远端请求使用本机通行密钥？",
+        let zh = crate::ui_locale().is_zh();
+        let prompt = match (zh, summary.kind) {
+            (true, OperationKind::Create) => "为远端请求创建通行密钥？",
+            (true, OperationKind::Get) => "允许远端请求使用本机通行密钥？",
+            (false, OperationKind::Create) => "Create a passkey for this remote request?",
+            (false, OperationKind::Get) => "Allow this remote request to use a local passkey?",
         };
-        let details = format!(
-            "远端设备\r\n{}\r\n\r\n依赖方（RP）\r\n{}\r\n\r\n来源（Origin）\r\n{}\r\n\r\n远端证书 SHA-256\r\n{}",
-            peer.address, summary.rp_id, summary.origin, peer.fingerprint
-        );
+        let details = if zh {
+            format!(
+                "远端设备\r\n{}\r\n\r\n依赖方（RP）\r\n{}\r\n\r\n来源（Origin）\r\n{}\r\n\r\n远端证书 SHA-256\r\n{}",
+                peer.address, summary.rp_id, summary.origin, peer.fingerprint
+            )
+        } else {
+            format!(
+                "Remote Device\r\n{}\r\n\r\nRelying Party (RP)\r\n{}\r\n\r\nOrigin\r\n{}\r\n\r\nRemote Certificate SHA-256\r\n{}",
+                peer.address, summary.rp_id, summary.origin, peer.fingerprint
+            )
+        };
         DECISION.set(Decision::Wait);
-        let template = Template::new(prompt, &details);
+        let template = Template::new(zh, prompt, &details);
         // SAFETY: template is DWORD-aligned and contains all complete controls.
         // User32 copies it synchronously. Callback has static lifetime and does
         // not retain pointers into the template or the request.
@@ -120,7 +130,12 @@ impl Window {
             if let Ok(allow) = GetDlgItem(Some(self.hwnd), ALLOW) {
                 let _ = EnableWindow(allow, false);
             }
-            let _ = SetDlgItemTextW(self.hwnd, SUMMARY, w!("请在 Windows 安全中心完成验证"));
+            let msg = if crate::ui_locale().is_zh() {
+                w!("请在 Windows 安全中心完成验证")
+            } else {
+                w!("Complete verification in Windows Security")
+            };
+            let _ = SetDlgItemTextW(self.hwnd, SUMMARY, msg);
         }
     }
     pub(super) fn pump(&self, wake: &[HANDLE], deadline: Option<Instant>) -> Result<(), Reject> {
@@ -221,7 +236,7 @@ unsafe extern "system" fn procedure(
 // aligned to a DWORD. DLU sizes and a dialog font scale with the local DPI.
 struct Template(Vec<u32>);
 impl Template {
-    fn new(prompt: &str, details: &str) -> Self {
+    fn new(zh: bool, prompt: &str, details: &str) -> Self {
         fn word(bytes: &mut Vec<u8>, v: u16) {
             bytes.extend(v.to_le_bytes());
         }
@@ -260,7 +275,14 @@ impl Template {
         for v in [4, 0, 0, 340, 176, 0, 0] {
             word(&mut bytes, v);
         }
-        wide(&mut bytes, "AnyRemote · 通行密钥");
+        wide(
+            &mut bytes,
+            if zh {
+                "AnyRemote · 通行密钥"
+            } else {
+                "AnyRemote · Passkey"
+            },
+        );
         word(&mut bytes, 9);
         wide(&mut bytes, "Segoe UI");
         item(
@@ -285,7 +307,7 @@ impl Template {
             IDCANCEL.0 as u16,
             0x80,
             BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0,
-            "拒绝",
+            if zh { "拒绝" } else { "Deny" },
         );
         item(
             &mut bytes,
@@ -293,7 +315,11 @@ impl Template {
             ALLOW as u16,
             0x80,
             BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-            "仅允许这一次",
+            if zh {
+                "仅允许这一次"
+            } else {
+                "Allow once"
+            },
         );
         bytes.resize(bytes.len().next_multiple_of(4), 0);
         Self(

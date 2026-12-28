@@ -189,10 +189,6 @@ impl Modes {
         Ok(Some(current))
     }
 
-    pub(super) fn poll_for_console_cleanup(&mut self, target: &TrackedWindow) -> Result<bool> {
-        Ok(self.poll(target)?.is_some())
-    }
-
     #[cfg(test)]
     pub(super) fn test_submit(
         &mut self,
@@ -220,13 +216,7 @@ impl Runtime {
         generation: u64,
     ) -> Result<()> {
         if self.viewport.source.is_none() {
-            let origin = self.console_origin_for(target)?;
-            self.viewport.source = Some(Source::capture_with_origin(
-                target,
-                self.thread_id,
-                true,
-                origin,
-            )?);
+            self.viewport.source = Some(Source::capture(target, self.thread_id, true)?);
         }
         let source = self.viewport.source.as_mut().expect("captured mode source");
         ensure!(
@@ -241,10 +231,7 @@ impl Runtime {
             !source.resize.busy() && !source.modes.pending(),
             "source native write is pending"
         );
-        source.modes.before_update(
-            target,
-            source.display.is_none() && !source.route.owns_connector(),
-        )?;
+        source.modes.before_update(target, true)?;
         source.modes.generation = generation;
         Ok(())
     }
@@ -264,10 +251,7 @@ impl Runtime {
             source.target.id() == target.id() && !source.retiring,
             "window-mode root changed"
         );
-        source.modes.before_update(
-            target,
-            source.display.is_none() && !source.route.owns_connector(),
-        )?;
+        source.modes.before_update(target, true)?;
         source
             .modes
             .submit(target, mode_native::Action::Mode(action), permit)
@@ -349,15 +333,6 @@ impl Source {
             .submit(&self.target, action, authority.mode_permit(true)?)
     }
     pub(super) fn capture(target: &TrackedWindow, thread_id: u32, mode_only: bool) -> Result<Self> {
-        Self::capture_with_origin(target, thread_id, mode_only, None)
-    }
-
-    pub(super) fn capture_with_origin(
-        target: &TrackedWindow,
-        thread_id: u32,
-        mode_only: bool,
-        console_origin: Option<ConsoleOrigin>,
-    ) -> Result<Self> {
         let modes = Modes::capture(target, thread_id)?;
         let placement = if mode_only {
             PlacementLease::capture_mode(target)?
@@ -370,16 +345,12 @@ impl Source {
         );
         Ok(Self {
             target: target.clone(),
-            display: None,
-            route: Default::default(),
             placement,
             resize: viewport_resize::Worker::new(thread_id),
             modes,
             retiring: false,
             layout_write: None,
             frozen: false,
-            console_origin,
-            console_return: ConsoleReturnState::Idle,
         })
     }
 
@@ -437,13 +408,10 @@ impl Source {
             }
         }
         if !self.modes.required() {
-            return self.restore_route(authority);
+            return self.restore_placement(authority);
         }
-        if !placement_permission(&mut self.display, authority)? {
+        if !placement_permission(authority)? {
             return Ok(RestoreStatus::AuthorityLost);
-        }
-        if !self.settle_route_for_mode_cleanup(authority)? {
-            return Ok(waiting);
         }
         if self.resize.busy() && self.take_resize_completion().is_none() {
             return Ok(waiting);
@@ -456,7 +424,6 @@ impl Source {
             }
         }
         if let Cleanup::Finished(outcome) = self.modes.cleanup {
-            self.release_mode_route(authority)?;
             return Ok(outcome);
         }
         if matches!(self.modes.cleanup, Cleanup::Admission) {
@@ -498,7 +465,7 @@ impl Source {
             if !self.frozen && !self.modes.external {
                 let frozen = self
                     .placement
-                    .freeze_restore(|| placement_permission(&mut self.display, authority))?;
+                    .freeze_restore(|| placement_permission(authority))?;
                 match frozen {
                     RestoreStatus::Pending(_) => return Ok(frozen),
                     RestoreStatus::PreservedExternal => self.modes.external = true,
@@ -511,10 +478,7 @@ impl Source {
                 }
                 self.frozen = true;
             }
-            if let Some(display) = &mut self.display {
-                display.restore(authority)?;
-            }
-            if !placement_permission(&mut self.display, authority)? {
+            if !placement_permission(authority)? {
                 return Ok(RestoreStatus::AuthorityLost);
             }
             if self.modes.external {
@@ -524,7 +488,7 @@ impl Source {
                     RestoreStatus::PreservedExternal
                 });
             } else if !matches!(self.modes.cleanup, Cleanup::Finished(_)) {
-                match self.placement.mode_restore_ready(self.display.is_some())? {
+                match self.placement.mode_restore_ready(false)? {
                     RestoreStatus::Ready => {}
                     RestoreStatus::Pending(reason) => return Ok(RestoreStatus::Pending(reason)),
                     outcome => self.modes.cleanup = Cleanup::Finished(outcome),
@@ -532,7 +496,6 @@ impl Source {
             }
             if !matches!(self.modes.cleanup, Cleanup::Finished(_)) {
                 let current = mode_native::inspect(&self.target)?;
-                self.check_mode_original_route(authority)?;
                 if !current.matches_display_restoration(&self.modes.managed) {
                     // Display restoration may await native observation. Hidden
                     // rcNormal/WPF changes during that wait need not advance
@@ -564,7 +527,6 @@ impl Source {
                 });
         }
         if let Cleanup::Finished(outcome) = self.modes.cleanup {
-            self.release_mode_route(authority)?;
             Ok(outcome)
         } else {
             Ok(waiting)

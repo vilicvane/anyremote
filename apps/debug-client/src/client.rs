@@ -35,7 +35,10 @@ use windows::Win32::{
         Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
         Threading::GetCurrentThreadId,
     },
-    UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState},
+        WindowsAndMessaging::*,
+    },
 };
 
 struct Arguments {
@@ -168,6 +171,8 @@ struct Client {
     diag_cursor: u64,
     diag_wire: Option<u64>,
     diag_flush_at: Option<Instant>,
+    last_key_was_native: bool,
+    stale_owned_since: Option<Instant>,
 }
 
 #[path = "client_pointer.rs"]
@@ -1485,7 +1490,93 @@ impl Client {
         }
     }
 
+    fn companion_modifier_vk(vk: u16) -> Option<u16> {
+        match vk {
+            0xa0 => Some(0xa1), // LShift <-> RShift
+            0xa1 => Some(0xa0),
+            0xa2 => Some(0xa3), // LCtrl <-> RCtrl
+            0xa3 => Some(0xa2),
+            0xa4 => Some(0xa5), // LAlt <-> RAlt
+            0xa5 => Some(0xa4),
+            _ => None,
+        }
+    }
+
+    fn key_forwarding_ready(&self) -> bool {
+        self.input_geometry_ready()
+            && self.core.remote_allowed()
+            && self.core.attachment.is_some()
+            && !self.core.switching.busy()
+            && !self.core.input.arming()
+    }
+
+    fn stale_owned_deadline(&self) -> Option<Instant> {
+        self.stale_owned_since
+            .map(|since| since + std::time::Duration::from_millis(80))
+    }
+
+    /// Release-only safety net for remotely owned keys whose physical `WM_KEYUP`
+    /// was dropped by Windows or an IME (such as Windows' dual-Shift suppression
+    /// when both Shift keys overlap). Only runs on native GUI input once no
+    /// keyboard messages remain queued on this thread, after an 80 ms grace window
+    /// confirming the physical key is up. Never synthesizes key-downs.
+    fn reconcile_stale_owned_keys(&mut self, now: Instant) -> Result<()> {
+        if !self.last_key_was_native
+            || !self.core.input.has_owned_keys()
+            || !self.core.input.synchronized()
+            || !self.key_forwarding_ready()
+        {
+            self.stale_owned_since = None;
+            return Ok(());
+        }
+        let mut queued = MSG::default();
+        // SAFETY: read-only queue peek on this GUI thread for pending keyboard messages.
+        let has_queued_key =
+            unsafe { PeekMessageW(&mut queued, None, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) }
+                .as_bool();
+        if has_queued_key {
+            self.stale_owned_since = None;
+            return Ok(());
+        }
+        let any_physically_up = {
+            let mut found = false;
+            // Probe without mutating while within the grace window.
+            let _ = self.core.input.reconcile_released_owned(false, |key| {
+                // SAFETY: read-only hardware key state query for a validated VK.
+                let down = unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0;
+                if !down {
+                    found = true;
+                }
+                true
+            });
+            found
+        };
+        if !any_physically_up {
+            self.stale_owned_since = None;
+            return Ok(());
+        }
+        let since = *self.stale_owned_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < std::time::Duration::from_millis(80) {
+            return Ok(());
+        }
+        self.stale_owned_since = None;
+        let released = self.core.input.reconcile_released_owned(true, |key| {
+            // SAFETY: read-only hardware key state query for a validated VK.
+            let state = unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) };
+            state < 0
+        })?;
+        if released > 0 {
+            crate::log_diagnostic(&format!(
+                "keyboard_reconciled_stale_owned released={released}"
+            ));
+            self.core.flush_keys(now)?;
+        }
+        Ok(())
+    }
+
     fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<bool> {
+        let native = id == 0;
+        self.last_key_was_native = native;
         // If a prior key-up was consumed by the OS shell (e.g. Win+Space,
         // Alt+Tab), another window, or local IME, clear any blocker that
         // Windows confirms is no longer physically held before rejecting a
@@ -1493,19 +1584,84 @@ impl Client {
         if raw.down && !raw.repeat && self.core.input.has_keyboard_blockers() {
             self.reconcile_keyboard_blockers("key_down");
         }
-        let forwarding = forwarding
-            && self.input_geometry_ready()
-            && self.core.remote_allowed()
-            && self.core.attachment.is_some()
-            && !self.core.switching.busy()
-            && !self.core.input.arming();
-        match self.core.input.observe(id, raw, forwarding) {
-            Ok(true) => {
-                self.core.flush_keys(Instant::now())?;
-                Ok(true)
+        let forwarding = forwarding && self.key_forwarding_ready();
+        let mut reconciled = 0usize;
+        if raw.down && !raw.repeat {
+            if self.core.input.owns_key(raw.key) {
+                // A non-repeat WM_KEYDOWN for a key still tracked as owned means
+                // its prior WM_KEYUP was dropped by Windows or an IME (e.g.,
+                // overlapping LShift/RShift). Emit the missed release before
+                // applying the fresh press instead of aborting the input epoch.
+                reconciled += self
+                    .core
+                    .input
+                    .reconcile_released_owned(forwarding, |held| {
+                        !held.same_physical_key(raw.key)
+                    })?;
+                crate::log_diagnostic(&format!(
+                    "keyboard_reconciled_duplicate_down vk=0x{:02x} scan=0x{:02x}",
+                    raw.key.virtual_key, raw.key.scan_code
+                ));
             }
-            Ok(false) => {
-                if forwarding && raw.down && !raw.repeat && self.core.input.has_keyboard_blockers()
+            if native && self.core.input.has_owned_keys() {
+                // Synchronous GetKeyState reflects the thread message stream (so
+                // a still-queued Shift UP after fast Shift+A remains < 0); only
+                // release owned keys that BOTH GetKeyState and GetAsyncKeyState
+                // confirm are no longer down.
+                reconciled += self
+                    .core
+                    .input
+                    .reconcile_released_owned(forwarding, |held| {
+                        if held.same_physical_key(raw.key) {
+                            return true;
+                        }
+                        // SAFETY: read-only thread and hardware state queries for a validated VK.
+                        unsafe {
+                            GetKeyState(i32::from(held.virtual_key)) < 0
+                                || GetAsyncKeyState(i32::from(held.virtual_key)) < 0
+                        }
+                    })?;
+            }
+        }
+        match self.core.input.observe(id, raw, forwarding) {
+            Ok(mut emitted) => {
+                if !raw.down
+                    && native
+                    && self.core.input.has_owned_keys()
+                    && let Some(companion) = Self::companion_modifier_vk(raw.key.virtual_key)
+                {
+                    // Windows suppresses the first WM_KEYUP when both Left and
+                    // Right Shift (or Ctrl/Alt) overlap. When one side releases,
+                    // immediately release the companion side if it is physically up.
+                    let companion_released =
+                        self.core
+                            .input
+                            .reconcile_released_owned(forwarding, |held| {
+                                if held.virtual_key != companion {
+                                    return true;
+                                }
+                                // SAFETY: read-only thread and hardware key queries.
+                                unsafe {
+                                    GetKeyState(i32::from(companion)) < 0
+                                        || GetAsyncKeyState(i32::from(companion)) < 0
+                                }
+                            })?;
+                    if companion_released > 0 {
+                        crate::log_diagnostic(&format!(
+                            "keyboard_reconciled_companion_modifier vk=0x{companion:02x}"
+                        ));
+                        reconciled += companion_released;
+                    }
+                }
+                if reconciled > 0 {
+                    emitted = true;
+                }
+                if emitted {
+                    self.core.flush_keys(Instant::now())?;
+                } else if forwarding
+                    && raw.down
+                    && !raw.repeat
+                    && self.core.input.has_keyboard_blockers()
                 {
                     let (blk, unobs) = self.core.input.keyboard_blocker_counts();
                     crate::log_diagnostic(&format!(
@@ -1513,12 +1669,12 @@ impl Client {
                         raw.key.virtual_key, raw.key.scan_code
                     ));
                 }
-                if id != 0 {
+                if !emitted && id != 0 {
                     self.emit(
                         json!({"event":"input_ignored","id":id,"synchronized":self.core.input.synchronized(),"epoch":self.core.input.epoch()}),
                     )?;
                 }
-                Ok(false)
+                Ok(emitted)
             }
             Err(error) => {
                 crate::log_diagnostic(&format!(
@@ -2784,6 +2940,8 @@ fn run_viewer(
         diag_cursor,
         diag_wire: None,
         diag_flush_at: None,
+        last_key_was_native: false,
+        stale_owned_since: None,
         directory_dirty: true,
         last_directory: None,
     };
@@ -3042,6 +3200,7 @@ impl ViewerPump {
             // A failed adapter operation can still queue required cleanup.
             client.apply_effects()?;
         }
+        client.reconcile_stale_owned_keys(Instant::now())?;
         for _ in 0..128 {
             match self.events.try_recv() {
                 Ok(event) => client.incoming(event)?,
@@ -3177,6 +3336,7 @@ impl ViewerPump {
             client.stream_input_deadline(),
             client.views.occlusion.deadline(),
             client.diag_flush_at,
+            client.stale_owned_deadline(),
             client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
                 .released_input
@@ -3456,6 +3616,8 @@ mod retained_drag_e2e_tests {
             diag_cursor: crate::diagnostic_head_seq(),
             diag_wire: None,
             diag_flush_at: None,
+            last_key_was_native: false,
+            stale_owned_since: None,
             directory_dirty: false,
             last_directory: None,
         };

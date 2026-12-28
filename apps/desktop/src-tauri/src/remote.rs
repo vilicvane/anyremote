@@ -82,10 +82,7 @@ impl RemoteConfig {
         }
     }
 
-    pub(crate) fn with_appearance(
-        mut self,
-        appearance: crate::profiles::RemoteAppearance,
-    ) -> Self {
+    pub(crate) fn with_appearance(mut self, appearance: crate::profiles::RemoteAppearance) -> Self {
         self.appearance = appearance;
         self
     }
@@ -195,16 +192,12 @@ impl RemoteConfig {
         let source_apps: BTreeMap<_, _> = source.apps.iter().map(|app| (app.app_id, app)).collect();
         let mut launcher_windows = BTreeMap::new();
         let mut apps = BTreeMap::new();
-        for info in source
-            .windows
-            .iter()
-            .filter(|info| {
-                info.role == WindowRole::Independent
-                    && !info.transient_popup
-                    && !info.floating_overlay
-                    && (info.visible || info.minimized)
-            })
-        {
+        for info in source.windows.iter().filter(|info| {
+            info.role == WindowRole::Independent
+                && !info.transient_popup
+                && !info.floating_overlay
+                && (info.visible || info.minimized)
+        }) {
             let source_app = source_apps.get(&info.app_id).copied();
             if let Some(launcher) = source_app.and_then(|app| app.launcher_id.as_deref()) {
                 // Prefer the focused window's current icon. A stable native ID
@@ -261,6 +254,11 @@ impl RemoteConfig {
                     window_id: id.clone(),
                 });
             }
+            let [left, top, right, bottom] = info.geometry.window;
+            let aspect_size = u32::try_from(right.saturating_sub(left))
+                .ok()
+                .zip(u32::try_from(bottom.saturating_sub(top)).ok())
+                .filter(|&(w, h)| w > 0 && h > 0);
             directory.windows.push(RemoteWindow {
                 id,
                 application_id: app.id.clone(),
@@ -273,6 +271,7 @@ impl RemoteConfig {
                 opening: is_opening,
                 thumbnail: None,
                 progress: None,
+                aspect_size,
             });
         }
         let mut commands = commands::project(source, attempt, session, connection);
@@ -684,10 +683,8 @@ impl Observer {
                     {
                         let session = intent.session;
                         observed.followup_intent = None;
-                        followup_open = Some((
-                            self.attempt.window(session.0, session.1, wid),
-                            is_popup,
-                        ));
+                        followup_open =
+                            Some((self.attempt.window(session.0, session.1, wid), is_popup));
                     }
                 }
                 let projected = self.config.project_state(

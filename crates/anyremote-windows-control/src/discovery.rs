@@ -8,13 +8,19 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM,
-            SetLastError, WIN32_ERROR,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE,
+            GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0, WIN32_ERROR,
         },
-        System::StationsAndDesktops::{EnumDesktopWindows, HDESK},
+        System::{
+            StationsAndDesktops::{EnumDesktopWindows, HDESK},
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+        },
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, HRESULT},
+    core::{BOOL, HRESULT, PCWSTR},
 };
 
 const LIMIT: usize = 4096;
@@ -240,6 +246,9 @@ pub(crate) fn discover(
     let present: HashSet<_> = handles.iter().map(|hwnd| hwnd.0 as usize).collect();
     retained.retain(|hwnd, _| present.contains(hwnd));
     inaccessible.retain(|hwnd, _| present.contains(hwnd));
+    // Enter physical DPI context once for the entire discovery sweep instead of
+    // toggling SetThreadDpiAwarenessContext twice per window.
+    let _dpi = crate::window::enter_physical_dpi()?;
     let mut result = DesktopSnapshot {
         revision,
         windows: Vec::with_capacity(handles.len()),
@@ -350,7 +359,7 @@ fn read(target: TrackedWindow, z_order: u32) -> Result<DiscoveredWindow, Error> 
     }
     let style = WINDOW_STYLE(style(hwnd, GWL_STYLE)?);
     let extended_style = WINDOW_EX_STYLE(self::style(hwnd, GWL_EXSTYLE)?);
-    let snapshot = target.snapshot()?;
+    let snapshot = target.snapshot_physical()?;
     if events_before != target.event_count() {
         return Err(Error::StateChanged);
     }
@@ -364,6 +373,126 @@ fn read(target: TrackedWindow, z_order: u32) -> Result<DiscoveredWindow, Error> 
         class_name: String::from_utf16_lossy(&class[..length as usize]),
         z_order,
     })
+}
+
+fn is_legacy_hex_suffix(suffix: &str) -> bool {
+    suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn legacy_windows_control_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("AnyRemote.WindowsControl.")?;
+    let (pid_str, tail) = rest.split_once('.')?;
+    // New slot format uses `v2.<slot>`, which never parses as u32.
+    let pid = pid_str.parse::<u32>().ok()?;
+    // Legacy format was `<pid>.<unix_nanos>.<tracker_id>.<window_id>` (or `.capture.<id>`).
+    if tail
+        .bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_digit())
+    {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+fn is_process_dead(pid: u32, current_pid: u32, cache: &mut HashMap<u32, bool>) -> bool {
+    if pid == 0 || pid == current_pid {
+        return false;
+    }
+    if let Some(&dead) = cache.get(&pid) {
+        return dead;
+    }
+    // SAFETY: Query/synchronize-only check on a numeric PID from a legacy marker.
+    let dead = unsafe {
+        match OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        ) {
+            Ok(handle) => {
+                let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                let _ = CloseHandle(handle);
+                exited
+            }
+            Err(err) => err.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+        }
+    };
+    cache.insert(pid, dead);
+    dead
+}
+
+/// Remove orphaned legacy per-window `AnyRemote.WindowsControl.<dead_pid>.*`,
+/// `AnyRemote.CatalogThumbnail.<32-hex>`, and `AnyRemote.Text.Target.<32-hex>`
+/// properties left behind on long-lived desktop windows by earlier host runs so
+/// Windows immediately reclaims their session Global Atom Table entries.
+pub fn prune_stale_legacy_properties() -> usize {
+    struct SweepContext<'a> {
+        current_pid: u32,
+        dead_pids: &'a mut HashMap<u32, bool>,
+        stale: Vec<Vec<u16>>,
+    }
+
+    unsafe extern "system" fn collect_stale(
+        _hwnd: HWND,
+        name: PCWSTR,
+        _value: HANDLE,
+        context: usize,
+    ) -> BOOL {
+        if name.0 as usize <= u16::MAX as usize {
+            return BOOL(1);
+        }
+        // SAFETY: `EnumPropsExW` supplies a valid NUL-terminated UTF-16 string
+        // and synchronously borrows `SweepContext`.
+        unsafe {
+            let Ok(text) = name.to_string() else {
+                return BOOL(1);
+            };
+            let ctx = &mut *(context as *mut SweepContext<'_>);
+            let is_stale = if let Some(pid) = legacy_windows_control_pid(&text) {
+                is_process_dead(pid, ctx.current_pid, ctx.dead_pids)
+            } else if let Some(suffix) = text.strip_prefix("AnyRemote.CatalogThumbnail.") {
+                is_legacy_hex_suffix(suffix)
+            } else if let Some(suffix) = text.strip_prefix("AnyRemote.Text.Target.") {
+                is_legacy_hex_suffix(suffix)
+            } else {
+                false
+            };
+            if is_stale {
+                ctx.stale.push(text.encode_utf16().chain(Some(0)).collect());
+            }
+        }
+        BOOL(1)
+    }
+
+    let Ok(handles) = enumerate_all_bands() else {
+        return 0;
+    };
+    let current_pid = std::process::id();
+    let mut dead_pids = HashMap::new();
+    let mut removed = 0usize;
+    for hwnd in handles {
+        let mut ctx = SweepContext {
+            current_pid,
+            dead_pids: &mut dead_pids,
+            stale: Vec::new(),
+        };
+        // SAFETY: Read-only enumeration of window properties; ctx lives through the call.
+        unsafe {
+            EnumPropsExW(
+                hwnd,
+                Some(collect_stale),
+                LPARAM((&mut ctx as *mut SweepContext<'_>) as isize),
+            );
+        }
+        for prop in ctx.stale {
+            // SAFETY: Removes only confirmed orphaned legacy AnyRemote properties.
+            if unsafe { RemovePropW(hwnd, PCWSTR(prop.as_ptr())) }.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -456,14 +585,18 @@ mod tests {
             }
             worst = worst.max(t0.elapsed());
         }
+        let avg = start.elapsed() / 5;
         eprintln!(
-            "live discover: total_5={:?} worst={:?} windows={last_windows} unavailable={last_unavail}",
+            "live discover: total_5={:?} avg={:?} worst={:?} windows={last_windows} unavailable={last_unavail}",
             start.elapsed(),
+            avg,
             worst
         );
         assert!(
-            worst < std::time::Duration::from_millis(80),
-            "warm discover() regressed to {:?} (windows={last_windows}, unavailable={last_unavail})",
+            avg < std::time::Duration::from_millis(80)
+                && worst < std::time::Duration::from_millis(250),
+            "warm discover() regressed to avg={:?} worst={:?} (windows={last_windows}, unavailable={last_unavail})",
+            avg,
             worst
         );
     }

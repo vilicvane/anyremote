@@ -4,7 +4,6 @@ use anyremote_windows_session::SessionSnapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RemoteDisplayBackend {
-    Idd,
     LoopbackRdp { display_pipe: String },
 }
 
@@ -283,7 +282,9 @@ mod tests {
                 logon_time_100ns: 8,
             },
             connect_time_100ns: 10,
-            backend: RemoteDisplayBackend::Idd,
+            backend: RemoteDisplayBackend::LoopbackRdp {
+                display_pipe: r"\\.\pipe\test".into(),
+            },
         };
         let baseline = SessionSnapshot {
             session_id: 2,

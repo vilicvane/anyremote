@@ -69,14 +69,9 @@ impl Runtime {
         };
         source.retiring = true;
         source.modes.worker.cancel();
-        let console = match self.viewport.twins.as_mut() {
-            Some(WorkspaceTwins::Console(console)) => Some(console),
-            _ => None,
-        };
-        let result = source.cleanup(&self.authority, console);
+        let result = source.cleanup(&self.authority);
         if result == CleanupResult::Complete {
             self.viewport.parked.sources.remove(&attachment);
-            self.maybe_depart_idle_console_twins();
         } else if self.viewport.parked.recovery.is_none() {
             self.viewport.parked.recovery = Some(ObservationRecovery::new(Instant::now()));
         }
@@ -102,15 +97,11 @@ impl Runtime {
         }
         placements.observed = revision;
         let mut result = CleanupResult::Complete;
-        let mut console = match self.viewport.twins.as_mut() {
-            Some(WorkspaceTwins::Console(console)) => Some(console),
-            _ => None,
-        };
         placements.sources.retain(|_, source| {
             if !source.retiring {
                 return true;
             }
-            match source.cleanup(&self.authority, console.as_deref_mut()) {
+            match source.cleanup(&self.authority) {
                 CleanupResult::Complete => false,
                 pending => {
                     result = pending;
@@ -121,7 +112,6 @@ impl Runtime {
         if result == CleanupResult::Complete {
             placements.recovery = None;
             self.lease_changed();
-            self.maybe_depart_idle_console_twins();
         } else if placements
             .recovery
             .as_mut()

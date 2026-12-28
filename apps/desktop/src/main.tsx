@@ -4,6 +4,7 @@ import { isTauri } from '@tauri-apps/api/core';
 import { App } from './app';
 import { BrowserGateway } from './adapters/browser';
 import { DesktopGateway } from './adapters/desktop';
+import { MESSAGES, resolveBrowserLocale } from './i18n/messages';
 import { DirectoryStore } from './state/directory';
 import './styles.css';
 
@@ -19,16 +20,16 @@ class ErrorBoundary extends Component<
     console.error('Workspace render failed', error, info.componentStack);
   }
   render() {
-    return this.state.failed ? (
+    if (!this.state.failed) return this.props.children;
+    const t = MESSAGES[resolveBrowserLocale()];
+    return (
       <div className="boot-state">
-        <h1>界面遇到了一点问题</h1>
-        <p>重新加载工作台后再试一次。</p>
+        <h1>{t.app.errorBoundaryTitle}</h1>
+        <p>{t.app.errorBoundaryBody}</p>
         <button className="button primary" onClick={() => location.reload()}>
-          重新加载
+          {t.app.reload}
         </button>
       </div>
-    ) : (
-      this.props.children
     );
   }
 }

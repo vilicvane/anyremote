@@ -33,20 +33,10 @@ pub const SERVICE_COMMAND_FILE: &str = "service-command.json";
 pub const STOP_HOST_SIGNAL: &str = "stop-host.signal";
 pub const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ServerMode {
-    #[default]
-    DirectDesktop,
-    ExclusiveVirtual,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub enabled: bool,
-    #[serde(default)]
-    pub mode: ServerMode,
     pub server_name: String,
     pub listen_address: String,
     pub allow_desktop: bool,
@@ -71,10 +61,9 @@ impl Default for ServerConfig {
         let server_name = std::env::var("COMPUTERNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows 主机".to_owned());
+            .unwrap_or_else(|| "Windows Host".to_owned());
         Self {
             enabled: false,
-            mode: ServerMode::DirectDesktop,
             server_name,
             listen_address: "0.0.0.0:47990".to_owned(),
             allow_desktop: true,
@@ -118,8 +107,6 @@ pub struct HostStatus {
 #[serde(rename_all = "camelCase")]
 pub enum ServicePhase {
     Stopped,
-    DirectStarting,
-    DirectRunning,
     ExclusiveStandby,
     ExclusiveStarting,
     ExclusiveReady,
@@ -133,7 +120,6 @@ pub struct ServiceStatus {
     pub service_pid: u32,
     pub service_running: bool,
     pub phase: ServicePhase,
-    pub active_mode: Option<ServerMode>,
     pub updated_at_ms: u64,
     pub run_id: Option<String>,
     pub last_error: Option<String>,

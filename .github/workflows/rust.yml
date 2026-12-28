@@ -19,8 +19,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      - run: ./scripts/Test-WindowsSessionInstallation.ps1
-      - run: ./scripts/Test-WindowsSessionRunner.ps1
       - run: cargo test --workspace --all-targets --locked
       - run: cargo test --workspace --doc --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -43,6 +41,6 @@ jobs:
       - run: cargo test -p anyremote-input -p anyremote-text -p anyremote-windows-session --locked
       - run: cargo test -p anyremote-tmux --locked -- --include-ignored
       - run: cargo test -p anyremote-terminal-demo --locked
-      - run: cargo test -p anyremote-session -p anyremote-debug-client -p anyremote-windows-session-host -p anyremote-windows-session-provider --locked
-      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-tmux -p anyremote-terminal-demo -p anyremote-session -p anyremote-debug-client -p anyremote-windows-session -p anyremote-windows-session-host -p anyremote-windows-session-provider --all-targets --locked -- -D warnings
+      - run: cargo test -p anyremote-session -p anyremote-debug-client --locked
+      - run: cargo clippy -p anyremote-input -p anyremote-text -p anyremote-tmux -p anyremote-terminal-demo -p anyremote-session -p anyremote-debug-client -p anyremote-windows-session --all-targets --locked -- -D warnings
       - run: cargo check --workspace --all-targets --locked

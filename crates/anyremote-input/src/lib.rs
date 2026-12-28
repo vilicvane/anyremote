@@ -275,6 +275,23 @@ impl Keyboard {
     pub fn is_synchronized(&self) -> bool {
         self.inner.synchronized
     }
+    /// Whether the sender currently tracks `key` as remotely pressed.
+    pub fn owns_key(&self, key: KeyIdentity) -> bool {
+        self.inner.owns_key(key)
+    }
+    /// Whether any key is currently tracked as remotely pressed.
+    pub fn has_owned_keys(&self) -> bool {
+        self.inner.has_owned_keys()
+    }
+    /// Reconcile remotely owned keys whose physical key-up was dropped by the
+    /// OS or IME. Emits release-only events and never synthesizes key-downs.
+    pub fn reconcile_released_owned(
+        &mut self,
+        forward: bool,
+        is_down: impl FnMut(KeyIdentity) -> bool,
+    ) -> Vec<KeyboardEvent> {
+        self.inner.reconcile_released_owned(forward, is_down)
+    }
     /// Whether previously held or unobserved physical keys are still blocking
     /// fresh key-down forwarding.
     pub fn has_blockers(&self) -> bool {

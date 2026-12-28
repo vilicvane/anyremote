@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { WindowEntry } from '../domain/model';
+import { useI18n } from '../i18n/context';
 import { AppIcon } from './primitives';
 import './window-thumbnail.css';
 
@@ -39,6 +40,7 @@ function previewDimensions(
 }
 
 function ThumbnailImage({ entry, decoded }: ThumbnailProps) {
+  const { t } = useI18n();
   const [state, setState] = useState<'loading' | 'ready' | 'error'>(
     decoded ? 'ready' : 'loading',
   );
@@ -54,7 +56,7 @@ function ThumbnailImage({ entry, decoded }: ThumbnailProps) {
           src={thumbnail.url}
           width={size.width}
           height={size.height}
-          alt={`${entry.window.title}的缩略图`}
+          alt={t.thumbnail.alt(entry.window.title)}
           aria-hidden={state !== 'ready'}
           draggable={false}
           decoding="async"
@@ -67,10 +69,10 @@ function ThumbnailImage({ entry, decoded }: ThumbnailProps) {
           <AppIcon application={entry.application} />
           <span>
             {!thumbnail
-              ? '暂无窗口预览'
+              ? t.thumbnail.empty
               : state === 'error'
-                ? '预览暂不可用'
-                : '正在加载预览…'}
+                ? t.thumbnail.unavailable
+                : t.thumbnail.loading}
           </span>
         </div>
       )}

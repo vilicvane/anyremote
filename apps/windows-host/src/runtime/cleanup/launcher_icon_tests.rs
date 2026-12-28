@@ -223,9 +223,9 @@ fn unknown_unsupported_and_failed_icons_have_distinct_correlated_results() {
                 (
                     13,
                     Ok(Some(WindowBitmap {
-                        width: 49,
+                        width: anyremote_session::MAX_ICON_WIDTH + 1,
                         height: 1,
-                        rgba: vec![0; 49 * 4],
+                        rgba: vec![0; (anyremote_session::MAX_ICON_WIDTH as usize + 1) * 4],
                     })),
                 ),
             ] {

@@ -5,6 +5,7 @@ import {
   type RemoteLaunchTarget,
   type WindowEntry,
 } from '../domain/model';
+import { MESSAGES, type Messages } from '../i18n/messages';
 
 export function matches(value: string, query: string) {
   const text = value.normalize('NFKC').toLocaleLowerCase();
@@ -33,8 +34,10 @@ export interface LauncherItem {
 
 type AppCandidate = Backend['commands']['launchers'][number];
 type Display = DirectorySnapshot['displays'][number];
+type ItemMessages = Messages['items'];
 
 const windowIdOrder = new Intl.Collator('en', { numeric: true });
+const defaultItems = MESSAGES['zh-CN'].items;
 
 function sameTitleOrdinals(entries: WindowEntry[]) {
   const byTitle = new Map<string, string[]>();
@@ -62,12 +65,16 @@ export function remoteLabel(backend: Backend, remotes: readonly Backend[]) {
     : backend.name;
 }
 
-export function displayItem(display: Display, backend: Backend): LauncherItem {
+export function displayItem(
+  display: Display,
+  backend: Backend,
+  itemsText: ItemMessages = defaultItems,
+): LauncherItem {
   return {
     id: display.id,
     backendId: backend.id,
     title: display.name,
-    subtitle: `${display.primary ? '主显示器' : '显示器'} · ${display.width} × ${display.height}`,
+    subtitle: `${display.primary ? itemsText.primaryDisplay : itemsText.display} · ${display.width} × ${display.height}`,
     mapped: display.mapped,
     returnControl: backend.commands.returnControl ?? undefined,
   };
@@ -76,6 +83,7 @@ export function displayItem(display: Display, backend: Backend): LauncherItem {
 export function launcherGroups(
   snapshot: DirectorySnapshot,
   discovered: ReadonlyMap<string, readonly AppCandidate[]>,
+  itemsText: ItemMessages = defaultItems,
 ) {
   const windows = windowEntries(snapshot);
   return snapshot.backends.map((backend) => {
@@ -109,7 +117,7 @@ export function launcherGroups(
         backendId: backend.id,
         title: entry.window.title,
         subtitle: ordinal
-          ? `窗口 ${ordinal} · ${entry.application.name}`
+          ? itemsText.windowOrdinal(ordinal, entry.application.name)
           : entry.application.name,
         mapped: entry.mapped,
         window: entry,
@@ -132,7 +140,7 @@ export function launcherGroups(
         id: `${backend.id}:${token}`,
         backendId: backend.id,
         title: label,
-        subtitle: '启动远端应用',
+        subtitle: itemsText.launchRemoteApp,
         mapped: false,
         matchedByRemote: matched.has(token),
         launch: { scope, target: { kind: 'launcher', token } },
@@ -148,6 +156,7 @@ export function launcherGroups(
 export function pathLaunchItems(
   path: string,
   remotes: readonly Backend[],
+  itemsText: ItemMessages = defaultItems,
 ): LauncherItem[] {
   const executable = path.slice(path.lastIndexOf('\\') + 1);
   return remotes.flatMap((backend): LauncherItem[] => {
@@ -158,7 +167,7 @@ export function pathLaunchItems(
         id: `${backend.id}:path`,
         backendId: backend.id,
         title: remoteLabel(backend, remotes),
-        subtitle: '启动 ' + executable,
+        subtitle: itemsText.launchExecutable(executable),
         mapped: false,
         launch: { scope: launchScope, target: { kind: 'path', path } },
       },

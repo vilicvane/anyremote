@@ -12,6 +12,12 @@ import {
 import { useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import type { RemoteApplication } from '../domain/model';
 
+export type RunAction = (
+  key: string,
+  action: () => Promise<void>,
+  success?: string,
+) => void;
+
 const applicationIcons = {
   generic: AppWindow,
   browser: Compass,

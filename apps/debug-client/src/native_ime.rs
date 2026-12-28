@@ -521,8 +521,12 @@ fn update_document(
         write_local(|s| s.editor = editor);
     }
     if place {
-        let (caret, pending_lease) =
-            read_local(|s| (effective_placement(hwnd, s).map(|p| p.caret), s.pending_lease));
+        let (caret, pending_lease) = read_local(|s| {
+            (
+                effective_placement(hwnd, s).map(|p| p.caret),
+                s.pending_lease,
+            )
+        });
         // During a transient `keep_ime_attached` lease reload, never clear IMM
         // back to `CFS_DEFAULT` (`(0, 0)` top-left) when no caret is available
         // yet; reapply the preserved/clicked caret when known.
@@ -940,7 +944,11 @@ fn key_owner_with_modifiers(
     }
 
     if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
-        let fallback = if has_live_composition() {
+        let fallback = if let Some(real_vk) = resolved_vk.filter(|&k| is_modifier_or_lock_vk(k)) {
+            // Never let an active-composition fallback swallow a modifier/lock
+            // key-up from the remote host if `held` missed the down entry.
+            KeyOwner::Both(real_vk)
+        } else if has_live_composition() {
             KeyOwner::Local
         } else {
             match classify_key_outside_composition(

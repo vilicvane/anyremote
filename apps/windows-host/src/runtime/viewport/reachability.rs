@@ -53,18 +53,10 @@ impl Runtime {
             source.target.id() == before.id && !source.frozen && !source.retiring,
             "press placement source changed"
         );
-        let (dpi, area) = match &mut source.display {
-            Some(display) => display.observe_viewport(&self.authority, &source.target)?,
-            None => (
-                native::monitor_dpi(&source.target)?,
-                native::WorkArea::for_window(&source.target)?,
-            ),
-        };
+        let dpi = native::monitor_dpi(&source.target)?;
+        let area = native::WorkArea::for_window(&source.target)?;
         let plan = native::ResizePlan::for_offscreen_press(&before, point, area)?;
-        source.modes.before_update(
-            &source.target,
-            source.display.is_none() && !source.route.owns_connector(),
-        )?;
+        source.modes.before_update(&source.target, true)?;
         source.placement.begin_update()?;
         if source.placement.prepare_resize_plan(&plan)? == ResizePreparation::PreservedExternal {
             source.modes.preserve_external();

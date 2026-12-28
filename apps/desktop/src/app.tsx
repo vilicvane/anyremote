@@ -8,11 +8,12 @@ import {
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { windowEntries } from './domain/model';
+import { useI18n } from './i18n/context';
+import { I18nProvider } from './i18n/provider';
 import { type DirectoryStore, errorMessage } from './state/directory';
 import { Launcher } from './ui/launcher';
 import { MappedWindow } from './ui/mapped-window';
-import { Brand } from './ui/primitives';
-import type { RunAction } from './ui/window-card';
+import { Brand, type RunAction } from './ui/primitives';
 
 function subscribeLocation(callback: () => void) {
   window.addEventListener('hashchange', callback);
@@ -20,6 +21,15 @@ function subscribeLocation(callback: () => void) {
 }
 
 export function App({ store }: { store: DirectoryStore }) {
+  return (
+    <I18nProvider settingsGateway={store.gateway.settings}>
+      <AppShell store={store} />
+    </I18nProvider>
+  );
+}
+
+function AppShell({ store }: { store: DirectoryStore }) {
+  const { t } = useI18n();
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const route = useSyncExternalStore(subscribeLocation, () => location.hash);
   const nativeWindowId = new URLSearchParams(location.search).get('window');
@@ -100,14 +110,14 @@ export function App({ store }: { store: DirectoryStore }) {
           ) : (
             <div className="boot-state">
               <AlertCircle />
-              <h1>窗口已不可用</h1>
+              <h1>{t.app.windowUnavailable}</h1>
               <button
                 className="button primary"
                 onClick={() =>
                   run('library', () => store.gateway.showLibrary())
                 }
               >
-                返回窗口列表
+                {t.app.backToList}
               </button>
             </div>
           )
@@ -121,7 +131,7 @@ export function App({ store }: { store: DirectoryStore }) {
                   run('library', () => store.gateway.showLibrary())
                 }
               >
-                打开 AnyRemote
+                {t.app.openAnyRemote}
               </button>
             ) : (
               <Launcher
@@ -139,7 +149,9 @@ export function App({ store }: { store: DirectoryStore }) {
         <div className="boot-state">
           <Brand />
           <h1>
-            {state.status === 'error' ? '工作区暂时无法打开' : '正在读取窗口'}
+            {state.status === 'error'
+              ? t.app.bootErrorTitle
+              : t.app.bootLoadingTitle}
           </h1>
           {state.error && <p>{state.error}</p>}
           {state.status === 'error' && (
@@ -149,7 +161,7 @@ export function App({ store }: { store: DirectoryStore }) {
               onClick={() => run('refresh', () => store.refresh())}
             >
               <RefreshCw size={16} />
-              重试
+              {t.app.retry}
             </button>
           )}
         </div>
@@ -167,7 +179,7 @@ export function App({ store }: { store: DirectoryStore }) {
           <span>{notice.text}</span>
           <button
             className="icon-button"
-            aria-label="关闭提示"
+            aria-label={t.app.closeNotice}
             onClick={() => setNotice(null)}
           >
             <X size={16} />

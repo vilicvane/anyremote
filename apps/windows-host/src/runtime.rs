@@ -401,6 +401,12 @@ pub(crate) fn run(
                     && generation == authority.info().generation),
             "input helper does not match current session authority"
         );
+        let pruned_legacy_props = anyremote_windows_control::prune_stale_legacy_properties();
+        if pruned_legacy_props > 0 {
+            crate::diagnostic!(
+                "reclaimed {pruned_legacy_props} stale legacy AnyRemote window properties on startup"
+            );
+        }
         let tracker = WindowTracker::new()?;
         let mut catalog = Catalog::default();
         let applications = Applications::new(
@@ -681,13 +687,11 @@ pub(crate) fn run(
             runtime.set_stage(stall_watchdog::Stage::MainPollText, 0);
             runtime.poll_text();
             runtime.set_stage(stall_watchdog::Stage::MainLayoutAndCleanup, 0);
-            let viewport_display_changed = runtime.viewport.take_display_change();
             let layout_finished = runtime.advance_window_layout();
-            runtime.advance_parked_placements(viewport_display_changed || layout_finished);
-            runtime.poll_cleanup(viewport_display_changed || layout_finished);
+            runtime.advance_parked_placements(layout_finished);
+            runtime.poll_cleanup(layout_finished);
             if runtime.authority.allowed() {
                 runtime.restore_workspace_displays().ok();
-                runtime.tick_idle_console_twins();
             }
             runtime.confirm_session_cleanup()?;
             if runtime.authority.should_restart_direct_session() {
@@ -2634,7 +2638,9 @@ impl Runtime {
                                         )
                                 ));
                             self.settle_observation_for_input(allow_unrelated_churn)
-                                .map_err(|error| self.held_observation_error(held.as_ref(), error))?;
+                                .map_err(|error| {
+                                    self.held_observation_error(held.as_ref(), error)
+                                })?;
                         }
                     }
                     if let Some(active) = &self.active

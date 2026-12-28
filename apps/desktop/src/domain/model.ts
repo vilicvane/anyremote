@@ -72,12 +72,8 @@ export const inspectedCredentialSchema = z.object({
 });
 export type InspectedCredential = z.infer<typeof inspectedCredentialSchema>;
 
-export const serverModeSchema = z.enum(['directDesktop', 'exclusiveVirtual']);
-export type ServerMode = z.infer<typeof serverModeSchema>;
-
 export const serverConfigSchema = z.object({
   enabled: z.boolean(),
-  mode: serverModeSchema,
   serverName: z.string(),
   listenAddress: z.string(),
   allowDesktop: z.boolean(),
@@ -95,7 +91,6 @@ export type ServerConfig = z.infer<typeof serverConfigSchema>;
 
 export interface ServerConfigDraft {
   enabled: boolean;
-  mode: ServerMode;
   serverName: string;
   listenAddress: string;
   allowDesktop: boolean;
@@ -181,6 +176,25 @@ export const verifiedCredentialSchema = z.object({
   domain: z.string(),
 });
 export type VerifiedCredentialView = z.infer<typeof verifiedCredentialSchema>;
+
+export const languagePreferenceSchema = z.enum(['system', 'zh-CN', 'en']);
+export type LanguagePreference = z.infer<typeof languagePreferenceSchema>;
+
+export const effectiveLocaleSchema = z.enum(['zh-CN', 'en']);
+export type EffectiveLocale = z.infer<typeof effectiveLocaleSchema>;
+
+export const appSettingsSchema = z.object({
+  language: languagePreferenceSchema,
+  effectiveLanguage: effectiveLocaleSchema,
+  autostart: z.boolean(),
+  buildId: z.string(),
+});
+export type AppSettings = z.infer<typeof appSettingsSchema>;
+
+export interface AppSettingsUpdate {
+  language?: LanguagePreference;
+  autostart?: boolean;
+}
 export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),
   value: z.number().int().min(0).max(100),

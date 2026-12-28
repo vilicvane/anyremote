@@ -6,8 +6,12 @@
 //! flash state, and taskbar hover thumbnails for that Remote's unmapped
 //! windows.
 use super::windows::{Icon, remote_anchor_id, window_icon_edges};
-use crate::{host::Host, icons, model::Directory, preview_bitmap::Bitmap, profiles::RemoteAppearance};
-use anyremote_session::{TaskbarProgress, TaskbarState, TaskbarValue, WindowAsset, WindowAssetKind};
+use crate::{
+    host::Host, icons, model::Directory, preview_bitmap::Bitmap, profiles::RemoteAppearance,
+};
+use anyremote_session::{
+    TaskbarProgress, TaskbarState, TaskbarValue, WindowAsset, WindowAssetKind,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
@@ -42,13 +46,14 @@ use windows::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWLP_USERDATA,
-                GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, RegisterClassW,
-                RegisterWindowMessageW, SC_CLOSE, SC_RESTORE, SW_SHOWMINNOACTIVE,
-                SetWindowLongPtrW, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-                WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL,
-                WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW,
-                WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
-                WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+                GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+                RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_RESTORE, SW_SHOWMINNOACTIVE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+                SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
+                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
+                WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION,
+                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
+                WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -374,9 +379,9 @@ fn update_anchor_visual(hwnd: HWND, appearance: &RemoteAppearance) {
 
 pub(in crate::shell) fn shutdown() {
     WATCH_CTX.take();
-    let anchors: Vec<Rc<RemoteAnchor>> = ANCHORS.with_borrow_mut(|map| {
-        map.values().cloned().collect::<Vec<_>>()
-    });
+    artwork::clear_cache();
+    let anchors: Vec<Rc<RemoteAnchor>> =
+        ANCHORS.with_borrow_mut(|map| map.values().cloned().collect::<Vec<_>>());
     ANCHORS.with_borrow_mut(|map| map.clear());
     for anchor in anchors {
         anchor.clear_status_state();
@@ -623,6 +628,49 @@ struct Entry {
     window_id: String,
     title: String,
     application_id: String,
+    aspect_size: Option<(u32, u32)>,
+}
+
+/// Computes hidden proxy HWND bounds matching the remote window's aspect ratio
+/// (within 640×480, falling back to 640×400) so Windows 11 DWM never stretches
+/// an iconic thumbnail into a hardcoded 16:10 frame.
+fn fit_proxy_window_size(aspect: Option<(u32, u32)>) -> (i32, i32) {
+    let Some((aw, ah)) = aspect.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (640, 400);
+    };
+    const MAX_W: f64 = 640.0;
+    const MAX_H: f64 = 480.0;
+    let scale = (MAX_W / f64::from(aw)).min(MAX_H / f64::from(ah));
+    let w = (f64::from(aw) * scale).round().clamp(160.0, MAX_W) as i32;
+    let h = (f64::from(ah) * scale).round().clamp(120.0, MAX_H) as i32;
+    (w, h)
+}
+
+pub(super) fn sync_proxy_aspect_size(hwnd: HWND, aspect: Option<(u32, u32)>) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let (target_w, target_h) = fit_proxy_window_size(aspect);
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: hwnd is a live UI-thread-owned hidden proxy HWND.
+    unsafe {
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let cur_w = rect.right - rect.left;
+            let cur_h = rect.bottom - rect.top;
+            if (cur_w - target_w).abs() <= 2 && (cur_h - target_h).abs() <= 2 {
+                return;
+            }
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            target_w,
+            target_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 fn entries_for_backend(directory: &Directory, backend_id: &str) -> Vec<Entry> {
@@ -654,6 +702,7 @@ fn entries_for_backend(directory: &Directory, backend_id: &str) -> Vec<Entry> {
                 window_id: window.id.clone(),
                 title: format!("{} · {}", app.name, window.title),
                 application_id: app.id.clone(),
+                aspect_size: window.aspect_size,
             })
         })
         .collect()
@@ -713,8 +762,8 @@ impl Tabs for ITaskbarList3 {
 
 #[path = "launcher_artwork.rs"]
 mod artwork;
-pub(super) use artwork::invalidate;
 use artwork::{Reader, RemoteArtwork};
+pub(super) use artwork::{invalidate, seed_asset};
 
 impl Proxy {
     fn retire(&self) {
@@ -769,12 +818,16 @@ impl Group {
                 break;
             }
             let entry = &entries[proxy.index];
-            if self.entries.borrow()[proxy.index].title != entry.title {
+            let prev = self.entries.borrow()[proxy.index].clone();
+            if prev.title != entry.title {
                 let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
                 // SAFETY: this STA owns the HWND. No borrow spans native calls.
                 unsafe {
                     SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr()))?;
                 }
+            }
+            if prev.aspect_size != entry.aspect_size && entry.aspect_size.is_some() {
+                sync_proxy_aspect_size(proxy.hwnd.get(), entry.aspect_size);
             }
         }
         self.entries.replace(entries.to_vec());
@@ -894,6 +947,9 @@ impl Group {
 
     fn create_proxy(&self, index: usize, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
         let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
+        let initial_aspect =
+            artwork::cached_thumbnail_aspect(&entry.window_id).or(entry.aspect_size);
+        let (proxy_w, proxy_h) = fit_proxy_window_size(initial_aspect);
         let target = Rc::new(Target {
             backend_id: self.backend_id.clone(),
             preview_requested: Cell::new(false),
@@ -913,8 +969,8 @@ impl Group {
                 WS_POPUP | WS_CAPTION,
                 0,
                 0,
-                640,
-                400,
+                proxy_w,
+                proxy_h,
                 None,
                 None,
                 Some(GetModuleHandleW(None)?.into()),
@@ -929,6 +985,9 @@ impl Group {
             };
             super::windows::install(hwnd, &self.aumid, false)?;
             target.icon.set_on(hwnd);
+            if let Some(remote) = &target.remote {
+                remote.seed_from_cache(hwnd, &target.entry.window_id);
+            }
             let yes = BOOL(1);
             for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
                 DwmSetWindowAttribute(
@@ -1060,6 +1119,8 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
         return Ok(());
     };
     let directory = app.state::<Host>().snapshot()?;
+    let live_window_ids: HashSet<&str> = directory.windows.iter().map(|w| w.id.as_str()).collect();
+    artwork::prune_cache(&live_window_ids);
     let active_backends: Vec<_> = directory
         .backends
         .iter()
@@ -1108,13 +1169,9 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
                 update_anchor_visual(existing.hwnd, &appearance);
             }
             trigger_shell_watch(existing.hwnd);
-        } else if let Err(error) = create_remote_anchor(
-            &ctx,
-            &backend.id,
-            &backend.name,
-            appearance,
-            has_display,
-        ) {
+        } else if let Err(error) =
+            create_remote_anchor(&ctx, &backend.id, &backend.name, appearance, has_display)
+        {
             diagnostic!(
                 "Cannot create taskbar anchor for remote {}: {error}",
                 backend.id
@@ -1309,7 +1366,7 @@ unsafe extern "system" fn proxy_proc(
             WM_DWMSENDICONICTHUMBNAIL => {
                 if let Some(remote) = &target.remote {
                     remote.request(&target, WindowAssetKind::Icon);
-                    remote.request(&target, WindowAssetKind::Thumbnail);
+                    remote.request_thumbnail_for_hover(&target);
                     remote.request(&target, WindowAssetKind::TaskbarProgress);
                 }
                 if !target.preview_requested.replace(true) {
@@ -1317,6 +1374,11 @@ unsafe extern "system" fn proxy_proc(
                 }
                 let width = ((long.0 >> 16) & 0xffff) as u32;
                 let height = (long.0 & 0xffff) as u32;
+                let aspect = target
+                    .remote
+                    .as_ref()
+                    .and_then(RemoteArtwork::thumbnail_aspect)
+                    .or(target.entry.aspect_size);
                 let attention = is_window_attention(&target.backend_id, &target.entry.window_id);
                 let progress = window_progress(&target.backend_id, &target.entry.window_id);
                 let result = (|| {
@@ -1324,19 +1386,23 @@ unsafe extern "system" fn proxy_proc(
                         if let Some(bitmap) = remote.thumbnail(width, height)? {
                             bitmap
                         } else if let Some(image) = remote.icon_image() {
-                            Rc::new(Bitmap::from_icon(&image, width, height)?)
+                            Rc::new(Bitmap::from_icon_with_aspect(
+                                &image, width, height, aspect,
+                            )?)
                         } else {
-                            Rc::new(Bitmap::from_icon(
+                            Rc::new(Bitmap::from_icon_with_aspect(
                                 &icons::application(&target.entry.application_id),
                                 width,
                                 height,
+                                aspect,
                             )?)
                         }
                     } else {
-                        Rc::new(Bitmap::from_icon(
+                        Rc::new(Bitmap::from_icon_with_aspect(
                             &icons::application(&target.entry.application_id),
                             width,
                             height,
+                            aspect,
                         )?)
                     };
                     if attention || progress.is_some() {

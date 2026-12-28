@@ -1,8 +1,8 @@
 //! Local AnyRemote Server management from the unified desktop application.
 //!
-//! Supports zero-elevation user-session `DirectDesktop` hosting out of the box,
-//! as well as seamless delegation to the `AnyRemoteServer` Windows System Service
-//! for boot persistence and `ExclusiveVirtual` (native loopback RDP) session hosting.
+//! Supervises configuration, pairing, and elevated setup for the
+//! `AnyRemoteServer` Windows System Service (native loopback-RDP exclusive
+//! virtual session hosting).
 
 use crate::{host::authorize, profiles::save_pairing_bundle_file};
 use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
@@ -12,26 +12,18 @@ use std::{
     fs,
     io::Write,
     net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
-    },
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HLOCAL, LocalFree,
-            WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
+        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0},
         Security::{
             Authorization::ConvertSidToStringSidW,
             Cryptography::{
@@ -61,9 +53,8 @@ use windows::{
                 SERVICE_STATUS,
             },
             Threading::{
-                CREATE_NO_WINDOW, CreateEventW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-                OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
-                WaitForSingleObject,
+                CreateEventW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
+                SetEvent, WaitForMultipleObjects, WaitForSingleObject,
             },
         },
         UI::{
@@ -80,23 +71,12 @@ const SERVER_CONFIG_FILE: &str = "server-config.json";
 const HOST_STATUS_FILE: &str = "host-status.json";
 const SERVICE_STATUS_FILE: &str = "service-status.json";
 const SERVICE_COMMAND_FILE: &str = "service-command.json";
-const STOP_HOST_SIGNAL: &str = "stop-host.signal";
 const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ServerMode {
-    #[default]
-    DirectDesktop,
-    ExclusiveVirtual,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub enabled: bool,
-    #[serde(default)]
-    pub mode: ServerMode,
     pub server_name: String,
     pub listen_address: String,
     pub allow_desktop: bool,
@@ -121,7 +101,7 @@ impl Default for ServerConfig {
         let server_name = std::env::var("COMPUTERNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows 主机".to_owned());
+            .unwrap_or_else(|| "Windows Host".to_owned());
         let session_account = current_session_account();
         let exclusive_user = session_account
             .as_ref()
@@ -146,7 +126,6 @@ impl Default for ServerConfig {
             });
         Self {
             enabled: false,
-            mode: ServerMode::DirectDesktop,
             server_name,
             listen_address: "0.0.0.0:47990".to_owned(),
             allow_desktop: true,
@@ -167,7 +146,6 @@ impl Default for ServerConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfigDraft {
     pub enabled: bool,
-    pub mode: ServerMode,
     pub server_name: String,
     pub listen_address: String,
     pub allow_desktop: bool,
@@ -209,13 +187,13 @@ struct HostStatusRecord {
 #[serde(rename_all = "camelCase")]
 enum ServicePhase {
     Stopped,
-    DirectStarting,
-    DirectRunning,
     ExclusiveStandby,
     ExclusiveStarting,
     ExclusiveReady,
     PausedLocalTakeover,
     Error,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,7 +202,6 @@ struct ServiceStatusRecord {
     service_pid: u32,
     service_running: bool,
     phase: ServicePhase,
-    active_mode: Option<ServerMode>,
     updated_at_ms: u64,
     run_id: Option<String>,
     last_error: Option<String>,
@@ -311,38 +288,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Brief settle window after a healthy DirectDesktop host exits cleanly
-/// (e.g., to establish a new authority/display epoch after RDP or unlock),
-/// letting the previous process finish releasing its UDP listen socket.
-const DIRECT_CLEAN_RESTART_DELAY: Duration = Duration::from_millis(200);
-/// Minimum healthy uptime required before an exit is treated as a clean session
-/// handover rather than a rapid startup failure.
-const DIRECT_HEALTHY_UPTIME: Duration = Duration::from_secs(2);
-/// Bounded recovery backoff when a DirectDesktop child exits rapidly or with an
-/// error (for example, when launched while the Windows session is locked).
-const DIRECT_ERROR_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
-
-struct DirectChildState {
-    child: Child,
-    config: ServerConfig,
-    launched_at: Instant,
-}
-
-fn direct_restart_delay(
-    status: ExitStatus,
-    ran_for: Duration,
-    rapid_restarts: &mut u32,
-) -> Duration {
-    if status.success() && ran_for >= DIRECT_HEALTHY_UPTIME {
-        *rapid_restarts = 0;
-        DIRECT_CLEAN_RESTART_DELAY
-    } else {
-        let idx = (*rapid_restarts as usize).min(DIRECT_ERROR_BACKOFF_MS.len() - 1);
-        *rapid_restarts = rapid_restarts.saturating_add(1);
-        Duration::from_millis(DIRECT_ERROR_BACKOFF_MS[idx])
-    }
-}
-
 struct CachedPairing {
     code: String,
     expires_at_ms: u64,
@@ -350,7 +295,6 @@ struct CachedPairing {
 
 struct StateWatcher {
     stop_event: isize,
-    wake_event: isize,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -372,19 +316,11 @@ impl Drop for StateWatcher {
             }
             self.stop_event = 0;
         }
-        if self.wake_event != 0 {
-            // SAFETY: close owned wake event handle once thread has exited.
-            unsafe {
-                let _ = CloseHandle(HANDLE(self.wake_event as *mut core::ffi::c_void));
-            }
-            self.wake_event = 0;
-        }
     }
 }
 
 pub(crate) struct LocalServer {
     user_root: PathBuf,
-    direct_child: Mutex<Option<DirectChildState>>,
     cached_pairing: Mutex<Option<CachedPairing>>,
     watcher: Mutex<Option<StateWatcher>>,
     op_lock: Mutex<()>,
@@ -760,95 +696,7 @@ fn query_rds_allowed() -> bool {
     }
 }
 
-fn prepare_direct_log_dir(state_dir: &Path) -> Option<PathBuf> {
-    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let logs_root = state_dir.join("logs");
-    fs::create_dir_all(&logs_root).ok()?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let run_dir = logs_root.join(format!("direct-{now_ms}-{}-{seq}", std::process::id()));
-    fs::create_dir(&run_dir).ok()?;
-
-    // Keep the most recent 10 direct-desktop log directories so disk stays bounded
-    // while preserving recent crash/session logs across restarts.
-    const KEEP_RECENT: usize = 10;
-    if let Ok(entries) = fs::read_dir(&logs_root) {
-        let mut dirs: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                (path.is_dir() && name.starts_with("direct-")).then_some((name, path))
-            })
-            .collect();
-        if dirs.len() > KEEP_RECENT {
-            dirs.sort_by(|a, b| a.0.cmp(&b.0));
-            let excess = dirs.len() - KEEP_RECENT;
-            for (_, stale) in dirs.into_iter().take(excess) {
-                let _ = fs::remove_dir_all(stale);
-            }
-        }
-    }
-    Some(run_dir)
-}
-
-fn resolve_registered_tip_dll() -> Option<PathBuf> {
-    let key_path =
-        wide(r"SOFTWARE\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32");
-    let mut key = HKEY::default();
-    // SAFETY: read-only HKLM COM InprocServer32 lookup for AnyRemote's registered TIP DLL.
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(key_path.as_ptr()),
-            Some(0),
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    }
-    .is_err()
-    {
-        return None;
-    }
-    let mut kind = Default::default();
-    let mut bytes = vec![0u8; 2048];
-    let mut len = bytes.len() as u32;
-    // SAFETY: query default REG_SZ value into bounded stack-allocated vector and close key.
-    let status = unsafe {
-        let res = RegQueryValueExW(
-            key,
-            PCWSTR::null(),
-            None,
-            Some(&mut kind),
-            Some(bytes.as_mut_ptr()),
-            Some(&mut len),
-        );
-        let _ = RegCloseKey(key);
-        res
-    };
-    if status.is_ok() && kind == REG_SZ && len >= 2 {
-        let words = len as usize / 2;
-        let mut u16s = Vec::with_capacity(words);
-        for &chunk in bytes[..words * 2].as_chunks::<2>().0 {
-            u16s.push(u16::from_le_bytes(chunk));
-        }
-        if let Some(end) = u16s.iter().position(|&c| c == 0) {
-            u16s.truncate(end);
-        }
-        let text = String::from_utf16_lossy(&u16s);
-        let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text).trim();
-        let candidate = PathBuf::from(cleaned);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn query_user_autostart() -> bool {
+pub(crate) fn query_user_autostart() -> bool {
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let name = wide("AnyRemote");
     let mut key = HKEY::default();
@@ -874,7 +722,7 @@ fn query_user_autostart() -> bool {
     }
 }
 
-fn set_user_autostart(enabled: bool) -> Result<(), String> {
+pub(crate) fn set_user_autostart(enabled: bool) -> Result<(), String> {
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let name = wide("AnyRemote");
     let mut key = HKEY::default();
@@ -1119,7 +967,6 @@ impl LocalServer {
         let user_root = app_config_dir.join("server");
         Self {
             user_root,
-            direct_child: Mutex::new(None),
             cached_pairing: Mutex::new(None),
             watcher: Mutex::new(None),
             op_lock: Mutex::new(()),
@@ -1128,83 +975,7 @@ impl LocalServer {
 
     pub(crate) fn initialize(&self, app: &AppHandle) {
         let _ = fs::create_dir_all(&self.user_root);
-        let (_, service_running) = query_windows_service();
-        if !service_running {
-            let config = self.load_config();
-            if config.enabled
-                && config.mode == ServerMode::DirectDesktop
-                && let Err(error) = self.ensure_user_direct_host(&config)
-            {
-                diagnostic!("Cannot start local direct host on startup: {error}");
-            }
-        }
         self.start_state_watcher(app.clone());
-    }
-
-    fn notify_watcher(&self) {
-        let guard = self.watcher.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(watcher) = guard.as_ref()
-            && watcher.wake_event != 0
-        {
-            // SAFETY: signal owned auto-reset event while holding watcher lock so
-            // the handle cannot be closed concurrently.
-            unsafe {
-                let _ = SetEvent(HANDLE(watcher.wake_event as *mut core::ffi::c_void));
-            }
-        }
-    }
-
-    fn duplicate_direct_child_handle(&self) -> Option<OwnedHandle> {
-        let guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
-        let state = guard.as_ref()?;
-        let mut duplicated = HANDLE::default();
-        // SAFETY: duplicate the live child process handle with wait-only rights
-        // so the supervisor thread can wait on it without holding `direct_child`.
-        unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                HANDLE(state.child.as_raw_handle()),
-                GetCurrentProcess(),
-                &mut duplicated,
-                SYNCHRONIZATION_SYNCHRONIZE.0,
-                false,
-                DUPLICATE_HANDLE_OPTIONS(0),
-            )
-            .ok()?;
-            Some(OwnedHandle::from_raw_handle(duplicated.0))
-        }
-    }
-
-    fn take_exited_direct_child(&self) -> Option<(ExitStatus, Instant)> {
-        let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
-        let status = guard
-            .as_mut()
-            .and_then(|state| state.child.try_wait().ok().flatten())?;
-        let exited = guard.take()?;
-        Some((status, exited.launched_at))
-    }
-
-    fn should_supervise_direct_child(&self) -> bool {
-        let (_, service_running) = query_windows_service();
-        if service_running {
-            return false;
-        }
-        let config = self.load_config();
-        config.enabled && config.mode == ServerMode::DirectDesktop
-    }
-
-    fn reconcile_direct_child_if_needed(&self) -> Result<bool, String> {
-        let _guard = self.op_lock.lock().map_err(|_| "被控配置正在更新中。")?;
-        let (_, service_running) = query_windows_service();
-        if service_running {
-            return Ok(false);
-        }
-        let config = self.load_config();
-        if !config.enabled || config.mode != ServerMode::DirectDesktop {
-            return Ok(false);
-        }
-        self.ensure_user_direct_host(&config)?;
-        Ok(true)
     }
 
     fn start_state_watcher(&self, app: AppHandle) {
@@ -1212,16 +983,7 @@ impl LocalServer {
         let Ok(stop_handle) = (unsafe { CreateEventW(None, true, false, None) }) else {
             return;
         };
-        // SAFETY: create anonymous auto-reset wake event owned by StateWatcher.
-        let Ok(wake_handle) = (unsafe { CreateEventW(None, false, false, None) }) else {
-            // SAFETY: close stop_handle on partial initialization failure.
-            unsafe {
-                let _ = CloseHandle(stop_handle);
-            }
-            return;
-        };
         let stop_raw = stop_handle.0 as isize;
-        let wake_raw = wake_handle.0 as isize;
         let user_dir = self.user_root.clone();
         let svc_dir = Path::new(SERVICE_ROOT).join("state");
         let thread = std::thread::spawn(move || {
@@ -1240,99 +1002,18 @@ impl LocalServer {
                     }
                 }
             }
-            let mut next_restart_at: Option<Instant> = None;
-            let mut rapid_restarts: u32 = 0;
             loop {
-                let mut child_handle = app
-                    .try_state::<LocalServer>()
-                    .and_then(|server| server.duplicate_direct_child_handle());
-                if child_handle.is_none() && next_restart_at.is_some_and(|at| Instant::now() >= at)
-                {
-                    if let Some(server) = app.try_state::<LocalServer>() {
-                        match server.reconcile_direct_child_if_needed() {
-                            Ok(true) => {
-                                next_restart_at = None;
-                                let _ = app.emit("local-server-changed", ());
-                                child_handle = server.duplicate_direct_child_handle();
-                            }
-                            Ok(false) => {
-                                next_restart_at = None;
-                                rapid_restarts = 0;
-                            }
-                            Err(error) => {
-                                diagnostic!("Cannot restart local direct host: {error}");
-                                let idx = (rapid_restarts as usize)
-                                    .min(DIRECT_ERROR_BACKOFF_MS.len() - 1);
-                                rapid_restarts = rapid_restarts.saturating_add(1);
-                                next_restart_at = Some(
-                                    Instant::now()
-                                        + Duration::from_millis(DIRECT_ERROR_BACKOFF_MS[idx]),
-                                );
-                            }
-                        }
-                    } else {
-                        next_restart_at = None;
-                    }
-                }
-                let mut handles =
-                    Vec::with_capacity(2 + watches.len() + usize::from(child_handle.is_some()));
+                let mut handles = Vec::with_capacity(1 + watches.len());
                 handles.push(HANDLE(stop_raw as *mut core::ffi::c_void));
-                handles.push(HANDLE(wake_raw as *mut core::ffi::c_void));
                 handles.extend(watches.iter().copied());
-                let child_idx = child_handle.as_ref().map(|owned| {
-                    let idx = handles.len();
-                    handles.push(HANDLE(owned.as_raw_handle()));
-                    idx
-                });
-                let timeout_ms = if child_handle.is_none()
-                    && let Some(at) = next_restart_at
-                {
-                    at.saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .clamp(50, 15_000) as u32
-                } else {
-                    INFINITE
-                };
-                // SAFETY: block on owned stop/wake events, directory notifications,
-                // and duplicated child process handle with zero idle polling timers.
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+                // SAFETY: block on owned stop event and directory change handles.
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                 if wait == WAIT_OBJECT_0 {
                     break;
                 }
-                if wait == WAIT_TIMEOUT {
-                    continue;
-                }
                 let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-                if idx == 1 {
-                    next_restart_at = None;
-                    rapid_restarts = 0;
-                    continue;
-                }
-                if child_idx == Some(idx) {
-                    if let Some(server) = app.try_state::<LocalServer>()
-                        && let Some((status, launched_at)) = server.take_exited_direct_child()
-                    {
-                        let _ = app.emit("local-server-changed", ());
-                        if server.should_supervise_direct_child() {
-                            let delay = direct_restart_delay(
-                                status,
-                                launched_at.elapsed(),
-                                &mut rapid_restarts,
-                            );
-                            diagnostic!(
-                                "Local direct host exited ({status}); scheduling respawn in {}ms",
-                                delay.as_millis()
-                            );
-                            next_restart_at = Some(Instant::now() + delay);
-                        } else {
-                            next_restart_at = None;
-                            rapid_restarts = 0;
-                        }
-                    }
-                    continue;
-                }
-                let watch_idx = idx.saturating_sub(2);
-                if idx >= 2 && watch_idx < watches.len() {
+                let watch_idx = idx.saturating_sub(1);
+                if idx >= 1 && watch_idx < watches.len() {
                     let _ = app.emit("local-server-changed", ());
                     // SAFETY: re-arm notification handle before next wait iteration.
                     if unsafe { FindNextChangeNotification(watches[watch_idx]) }.is_err() {
@@ -1351,34 +1032,8 @@ impl LocalServer {
         });
         *self.watcher.lock().unwrap_or_else(|p| p.into_inner()) = Some(StateWatcher {
             stop_event: stop_raw,
-            wake_event: wake_raw,
             thread: Some(thread),
         });
-    }
-
-    fn stop_direct_child(&self) {
-        let mut stopped = false;
-        {
-            let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(mut state) = guard.take() {
-                stopped = true;
-                let (_, state_dir) = self.active_paths();
-                let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
-                for _ in 0..20 {
-                    if state.child.try_wait().ok().flatten().is_some() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                let _ = state.child.kill();
-                let _ = state.child.wait();
-                let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
-                let _ = fs::remove_file(state_dir.join(HOST_STATUS_FILE));
-            }
-        }
-        if stopped {
-            self.notify_watcher();
-        }
     }
 
     pub(crate) fn restart_watcher(&self, app: &AppHandle) {
@@ -1396,12 +1051,11 @@ impl LocalServer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        self.stop_direct_child();
     }
 
     /// Returns `(identity_path, state_dir)` using `C:\ProgramData\AnyRemote\Server`
-    /// whenever the system service directory is accessible, or falling back to
-    /// the user's app config directory for zero-UAC DirectDesktop mode.
+    /// once the system service is configured, or the local app directory before
+    /// first-time service installation.
     fn active_paths(&self) -> (PathBuf, PathBuf) {
         let svc_root = Path::new(SERVICE_ROOT);
         let svc_id = svc_root.join("protected").join("server.json");
@@ -1438,89 +1092,6 @@ impl LocalServer {
             .unwrap_or_default()
     }
 
-    fn ensure_user_direct_host(&self, config: &ServerConfig) -> Result<(), String> {
-        let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = guard.as_mut() {
-            if existing.child.try_wait().ok().flatten().is_none() && existing.config == *config {
-                return Ok(());
-            }
-            let (_, state_dir) = self.active_paths();
-            let _ = fs::write(state_dir.join(STOP_HOST_SIGNAL), b"stop");
-            for _ in 0..20 {
-                if existing.child.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = existing.child.kill();
-            let _ = existing.child.wait();
-            let _ = fs::remove_file(state_dir.join(STOP_HOST_SIGNAL));
-            *guard = None;
-        }
-        if !config.enabled || config.mode != ServerMode::DirectDesktop {
-            return Ok(());
-        }
-        let host_bin =
-            find_host_binary().ok_or("未找到 anyremote-windows-host.exe，请先完成构建或安装。")?;
-        let (identity_path, state_dir) = self.active_paths();
-        let _ = self.open_trust(&config.server_name)?;
-        let launchers_path = state_dir.join("launchers.json");
-        if !launchers_path.is_file()
-            || fs::read(&launchers_path)
-                .ok()
-                .is_some_and(|b| b.trim_ascii() == br#"{"launchers":[]}"#)
-        {
-            let _ = fs::write(&launchers_path, b"[]\n");
-        }
-
-        let mut cmd = Command::new(&host_bin);
-        cmd.creation_flags(CREATE_NO_WINDOW.0)
-            .arg("--listen")
-            .arg(&config.listen_address)
-            .arg("--identity")
-            .arg(&identity_path)
-            .arg("--launchers")
-            .arg(&launchers_path)
-            .arg("--state-directory")
-            .arg(&state_dir)
-            .arg("--server-name")
-            .arg(&config.server_name);
-        if config.allow_desktop {
-            cmd.arg("--desktop");
-        }
-        if config.allow_app_search {
-            cmd.arg("--allow-app-search");
-        }
-        if config.allow_launch_by_path {
-            cmd.arg("--allow-launch-by-path");
-        }
-        if config.allow_app_audio {
-            cmd.arg("--allow-app-audio");
-        }
-        if config.allow_clipboard_exchange {
-            cmd.arg("--allow-clipboard-exchange");
-        }
-        if config.allow_passkey {
-            cmd.arg("--allow-passkey");
-        }
-        if let Some(log_dir) = prepare_direct_log_dir(&state_dir) {
-            cmd.arg("--log-directory").arg(&log_dir);
-        }
-        if let Some(tip_dll) = resolve_registered_tip_dll() {
-            cmd.arg("--text-service").arg(tip_dll);
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("无法启动本机被控服务进程：{e}"))?;
-        *guard = Some(DirectChildState {
-            child,
-            config: config.clone(),
-            launched_at: Instant::now(),
-        });
-        Ok(())
-    }
-
     fn readiness(&self) -> ExclusiveReadiness {
         let (service_installed, service_running) = query_windows_service();
         let rds_service_available = query_rds_service_available();
@@ -1552,19 +1123,6 @@ impl LocalServer {
         let (_, state_dir) = self.active_paths();
         let readiness = self.readiness();
 
-        // Check if our user-mode child is still alive.
-        let mut user_child_alive = false;
-        {
-            let mut guard = self.direct_child.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = guard.as_mut() {
-                if existing.child.try_wait().ok().flatten().is_none() {
-                    user_child_alive = true;
-                } else {
-                    *guard = None;
-                }
-            }
-        }
-
         let host_status = fs::read(state_dir.join(HOST_STATUS_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice::<HostStatusRecord>(&b).ok());
@@ -1578,66 +1136,36 @@ impl LocalServer {
             .unwrap_or(&[]);
 
         let (status, status_detail) = if !config.enabled {
-            ("stopped", "本机被控未开启".to_owned())
+            ("stopped", String::new())
         } else if readiness.service_running
             && let Some(svc) = &svc_status
             && svc.service_running
         {
             match svc.phase {
-                ServicePhase::PausedLocalTakeover => (
-                    "pausedLocalTakeover",
-                    "本机控制台已接回 · 点击「重新进入独占待命」可恢复虚拟屏被控".to_owned(),
-                ),
+                ServicePhase::PausedLocalTakeover => ("pausedLocalTakeover", String::new()),
                 ServicePhase::Error => (
                     "error",
                     svc.last_error
                         .as_deref()
                         .map(|raw| strip_ansi_escapes(raw).trim().to_owned())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "被控服务启动失败".to_owned()),
+                        .unwrap_or_default(),
                 ),
-                ServicePhase::DirectStarting | ServicePhase::ExclusiveStarting => (
-                    "starting",
-                    if config.mode == ServerMode::ExclusiveVirtual {
-                        "正在按需启动虚拟屏独占会话…".to_owned()
-                    } else {
-                        "正在启动当前桌面直连服务…".to_owned()
-                    },
-                ),
-                ServicePhase::ExclusiveStandby => (
-                    "running",
-                    "虚拟屏独占待命中（有远端接入时按需接管，本机正常可用）".to_owned(),
-                ),
-                ServicePhase::DirectRunning | ServicePhase::ExclusiveReady => {
+                ServicePhase::ExclusiveStarting => ("starting", String::new()),
+                ServicePhase::ExclusiveStandby => ("running", String::new()),
+                ServicePhase::ExclusiveReady => {
                     if !active_clients_raw.is_empty() {
-                        (
-                            "connected",
-                            format!("已连接 {} 台远端控制设备", active_clients_raw.len()),
-                        )
-                    } else if config.mode == ServerMode::ExclusiveVirtual {
-                        ("running", "虚拟屏独占会话运行中".to_owned())
+                        ("connected", String::new())
                     } else {
-                        ("running", "当前桌面直连运行中".to_owned())
+                        ("running", String::new())
                     }
                 }
-                ServicePhase::Stopped => ("stopped", "本机被控已停止".to_owned()),
+                ServicePhase::Stopped | ServicePhase::Unknown => ("stopped", String::new()),
             }
-        } else if config.mode == ServerMode::ExclusiveVirtual && !readiness.service_running {
-            (
-                "error",
-                "虚拟屏独占会话需要先启用系统服务并保存 Windows 登录凭据".to_owned(),
-            )
-        } else if user_child_alive || host_status.is_some() {
-            if !active_clients_raw.is_empty() {
-                (
-                    "connected",
-                    format!("已连接 {} 台远端控制设备", active_clients_raw.len()),
-                )
-            } else {
-                ("running", "当前桌面直连运行中".to_owned())
-            }
+        } else if !readiness.service_running {
+            ("error", String::new())
         } else {
-            ("starting", "正在启动本机被控…".to_owned())
+            ("starting", String::new())
         };
 
         let candidate_addresses = candidate_endpoints(&config.listen_address);
@@ -1736,7 +1264,6 @@ impl LocalServer {
         let previous = self.load_config();
         let next = ServerConfig {
             enabled: draft.enabled,
-            mode: draft.mode,
             server_name: name,
             listen_address: listen.to_string(),
             allow_desktop: draft.allow_desktop,
@@ -1761,17 +1288,6 @@ impl LocalServer {
 
         let (_, state_dir) = self.active_paths();
         write_json_atomic(&state_dir.join(SERVER_CONFIG_FILE), &next)?;
-
-        let (_, service_running) = query_windows_service();
-        if service_running && state_dir.starts_with(SERVICE_ROOT) {
-            // Ensure no duplicate user-mode direct child holds the UDP port.
-            self.stop_direct_child();
-        } else if next.mode == ServerMode::DirectDesktop {
-            self.ensure_user_direct_host(&next)?;
-            self.notify_watcher();
-        } else {
-            self.stop_direct_child();
-        }
 
         self.snapshot()
     }
@@ -1920,9 +1436,6 @@ impl LocalServer {
         } else {
             None
         };
-
-        // Stop any user-mode direct host before the service claims the listen port.
-        self.stop_direct_child();
 
         let source_bin_dir = host_bin.parent().map(Path::to_path_buf);
         let seed_dir = self.user_root.clone();
@@ -2098,7 +1611,10 @@ pub(crate) async fn setup_local_server_service(
 }
 
 pub(crate) fn disconnect_from_tray(app: &AppHandle) {
-    if let Some(server) = app.try_state::<LocalServer>() {
+    if let Some(server) = app.try_state::<LocalServer>()
+        && let Ok(snapshot) = server.snapshot()
+        && (snapshot.active_client_count > 0 || snapshot.status == "connected")
+    {
         let _ = server.disconnect_clients();
         let _ = server.send_service_action("returnControl");
     }
@@ -2114,7 +1630,6 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let server = LocalServer {
             user_root: temp.path().join("server"),
-            direct_child: Mutex::new(None),
             cached_pairing: Mutex::new(None),
             watcher: Mutex::new(None),
             op_lock: Mutex::new(()),
@@ -2144,53 +1659,6 @@ mod tests {
         assert!(trust.revoke_client(&client.id).expect("revoke"));
         assert!(trust.list_clients().expect("list after revoke").is_empty());
         drop(server);
-    }
-
-    #[test]
-    fn direct_log_dirs_are_unique_per_launch_and_pruned() {
-        let temp = TempDir::new().expect("tempdir");
-        let mut created = Vec::new();
-        for _ in 0..12 {
-            let dir = prepare_direct_log_dir(temp.path()).expect("log dir");
-            // Matches windows-host Logs::open File::create_new requirement.
-            fs::File::create_new(dir.join("host.stdout.jsonl")).expect("stdout log");
-            fs::File::create_new(dir.join("host.stderr.log")).expect("stderr log");
-            created.push(dir);
-        }
-        let unique: std::collections::HashSet<_> = created.iter().collect();
-        assert_eq!(unique.len(), 12);
-        let remaining = fs::read_dir(temp.path().join("logs"))
-            .expect("logs dir")
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .count();
-        assert_eq!(remaining, 10);
-    }
-
-    #[test]
-    fn direct_restart_delay_distinguishes_clean_handover_from_rapid_failures() {
-        use std::os::windows::process::ExitStatusExt;
-        let ok = ExitStatus::from_raw(0);
-        let fail = ExitStatus::from_raw(1);
-        // Clean recovery exit after healthy uptime uses brief settle and resets backoff.
-        let mut rapid = 3;
-        assert_eq!(
-            direct_restart_delay(ok, Duration::from_secs(10), &mut rapid),
-            DIRECT_CLEAN_RESTART_DELAY
-        );
-        assert_eq!(rapid, 0);
-
-        // Rapid exit (even code 0) or failure exit applies bounded exponential backoff.
-        for expected_ms in DIRECT_ERROR_BACKOFF_MS {
-            assert_eq!(
-                direct_restart_delay(fail, Duration::from_secs(10), &mut rapid),
-                Duration::from_millis(expected_ms)
-            );
-        }
-        assert_eq!(
-            direct_restart_delay(ok, Duration::from_millis(500), &mut rapid),
-            Duration::from_millis(*DIRECT_ERROR_BACKOFF_MS.last().unwrap())
-        );
     }
 
     #[test]

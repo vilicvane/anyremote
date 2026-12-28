@@ -219,6 +219,46 @@ impl Keyboard {
         self.synchronized = true;
         Ok(())
     }
+    pub fn owns_key(&self, key: KeyIdentity) -> bool {
+        self.desired.contains_key(&key_tag(key))
+    }
+    pub fn has_owned_keys(&self) -> bool {
+        !self.desired.is_empty()
+    }
+    /// Release-only reconciliation for remotely owned keys whose physical UP was
+    /// dropped by Windows or an IME (e.g., Windows dual-Shift `WM_KEYUP`
+    /// suppression or a shell chord consuming a modifier's release). Never
+    /// synthesizes a key-down transition.
+    pub fn reconcile_released_owned(
+        &mut self,
+        remote: bool,
+        mut is_down: impl FnMut(KeyIdentity) -> bool,
+    ) -> Vec<InputEvent> {
+        let mut released: Vec<(u32, KeyIdentity)> = self
+            .desired
+            .iter()
+            .filter_map(|(&tag, &key)| (!is_down(key)).then_some((tag, key)))
+            .collect();
+        released.sort_by_key(|(tag, _)| *tag);
+        let mut events = Vec::new();
+        for (tag, key) in released {
+            self.desired.remove(&tag);
+            self.physical.remove(&tag);
+            self.blocked.remove(&tag);
+            self.unobserved_held.remove(&key.virtual_key);
+            if remote && self.synchronized {
+                events.push(InputEvent::KeyEvent {
+                    epoch: self.epoch,
+                    key,
+                    down: false,
+                    repeat: false,
+                    repeat_count: 1,
+                    system: false,
+                });
+            }
+        }
+        events
+    }
     pub fn has_blockers(&self) -> bool {
         !self.blocked.is_empty() || !self.unobserved_held.is_empty()
     }
@@ -596,5 +636,63 @@ mod tests {
         assert_eq!(keyboard.blocker_counts(), (0, 0));
         let back = RawKey::from_message(0x100, 0x08, 1 | (0x0e << 16));
         assert!(keyboard.observe(back, true).unwrap().is_some());
+    }
+
+    #[test]
+    fn reconcile_released_owned_releases_dropped_dual_shift_and_allows_fresh_down() {
+        let mut keyboard = synchronized();
+        let lshift = RawKey::from_message(0x100, 0x10, 1 | (0x2a << 16));
+        let rshift = RawKey::from_message(0x100, 0x10, 1 | (0x36 << 16));
+        let lshift_up = RawKey::from_message(0x101, 0x10, (0xc02a_0001_u32) as isize);
+
+        let e1 = keyboard.observe(lshift, true).unwrap().unwrap();
+        let e2 = keyboard.observe(rshift, true).unwrap().unwrap();
+        let e3 = keyboard.observe(lshift_up, true).unwrap().unwrap();
+        let flight = keyboard.flight(&[e1, e2, e3]);
+        keyboard
+            .acknowledge(
+                &flight,
+                &KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![rshift.key],
+                },
+                true,
+            )
+            .unwrap();
+        assert!(keyboard.owns_key(rshift.key));
+        assert!(!keyboard.owns_key(lshift.key));
+
+        // Windows dropped RShift's WM_KEYUP while LShift was held. Reconciling
+        // emits the matching release and clears ownership so a fresh RShift
+        // press succeeds without a duplicate-down error.
+        let releases = keyboard.reconcile_released_owned(true, |_| false);
+        assert_eq!(releases.len(), 1);
+        assert!(matches!(
+            releases[0],
+            InputEvent::KeyEvent {
+                key,
+                down: false,
+                repeat: false,
+                repeat_count: 1,
+                ..
+            } if key == rshift.key
+        ));
+        assert!(!keyboard.has_owned_keys());
+
+        let fresh = keyboard.observe(rshift, true).unwrap().unwrap();
+        let flight2 = keyboard.flight(&[releases[0].clone(), fresh]);
+        keyboard
+            .acknowledge(
+                &flight2,
+                &KeyboardState {
+                    epoch: 1,
+                    synchronized: true,
+                    pressed: vec![rshift.key],
+                },
+                true,
+            )
+            .unwrap();
+        assert!(keyboard.owns_key(rshift.key));
     }
 }

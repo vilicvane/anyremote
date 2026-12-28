@@ -303,27 +303,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyremote-windows-session-host"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "anyremote-windows-session",
- "serde",
- "serde_json",
- "windows",
-]
-
-[[package]]
-name = "anyremote-windows-session-provider"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "anyremote-windows-text"
 version = "0.1.0"
 dependencies = [

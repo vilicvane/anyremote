@@ -1,8 +1,8 @@
 import { ArrowLeft, X } from 'lucide-react';
 import type { ClientGateway } from '../domain/gateway';
 import type { Progress, WindowEntry } from '../domain/model';
-import { AppIcon, IconButton } from './primitives';
-import type { RunAction } from './window-card';
+import { useI18n } from '../i18n/context';
+import { AppIcon, IconButton, type RunAction } from './primitives';
 
 export function MappedWindow({
   entry,
@@ -15,6 +15,7 @@ export function MappedWindow({
   run: RunAction;
   pending: ReadonlySet<string>;
 }) {
+  const { t } = useI18n();
   const progress = entry.window.progress;
   function updateProgress(update: Partial<Progress>) {
     if (progress)
@@ -26,7 +27,7 @@ export function MappedWindow({
     <main className="mapped-view">
       <header className="mapped-header">
         <IconButton
-          label="返回窗口列表"
+          label={t.mappedWindow.backToList}
           onClick={() => run('library', () => gateway.showLibrary())}
         >
           <ArrowLeft size={18} />
@@ -37,7 +38,7 @@ export function MappedWindow({
           <p>{entry.application.name}</p>
         </div>
         <IconButton
-          label="关闭本地映射"
+          label={t.mappedWindow.closeLocalMapping}
           onClick={() =>
             run(entry.window.id, () => gateway.closeWindow(entry.window.id))
           }
@@ -46,15 +47,15 @@ export function MappedWindow({
         </IconButton>
       </header>
       <div className="mapped-stage">
-        <p>远端画面将在连接后显示</p>
+        <p>{t.mappedWindow.stagePlaceholder}</p>
       </div>
       {progress && (
         <footer className="mapped-footer">
           <div className="progress-controls">
             <label>
-              演示进度
+              {t.mappedWindow.demoProgress}
               <input
-                aria-label="演示进度"
+                aria-label={t.mappedWindow.demoProgress}
                 type="range"
                 min="0"
                 max="100"
@@ -84,7 +85,7 @@ export function MappedWindow({
               <output>{progress.value}%</output>
             </label>
             <select
-              aria-label="进度状态"
+              aria-label={t.mappedWindow.progressStateAria}
               value={progress.state}
               disabled={pending.has(entry.window.id)}
               onChange={(event) =>
@@ -93,10 +94,12 @@ export function MappedWindow({
                 })
               }
             >
-              <option value="normal">正常</option>
-              <option value="paused">暂停</option>
-              <option value="error">错误</option>
-              <option value="indeterminate">不确定</option>
+              <option value="normal">{t.mappedWindow.stateNormal}</option>
+              <option value="paused">{t.mappedWindow.statePaused}</option>
+              <option value="error">{t.mappedWindow.stateError}</option>
+              <option value="indeterminate">
+                {t.mappedWindow.stateIndeterminate}
+              </option>
             </select>
           </div>
         </footer>

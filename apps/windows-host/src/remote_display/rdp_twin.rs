@@ -1,7 +1,7 @@
 //! Live multi-monitor and mixed Per-Monitor DPI workspace displays backed by
 //! native Windows `MS-RDPEDISP` over the `AnyRemoteServer` run-scoped named pipe.
 
-use super::{MAX_PATHS, twin::twin_scale_percent, wide};
+use super::{MAX_PATHS, twin_scale_percent, wide};
 use crate::{
     loopback_rdp::DisplayMonitorSpec,
     windows_session::{Authority, DisplayEpochEnded, DisplayGrant, RemoteDisplayBackend},
@@ -242,10 +242,8 @@ impl RdpTwinDisplays {
         let grant = authority
             .remote_display_grant()?
             .context("exclusive remote display required")?;
-        let display_pipe = match &grant.backend {
-            RemoteDisplayBackend::LoopbackRdp { display_pipe } => display_pipe.clone(),
-            RemoteDisplayBackend::Idd => bail!("display grant is not backed by loopback RDP"),
-        };
+        let RemoteDisplayBackend::LoopbackRdp { display_pipe } = &grant.backend;
+        let display_pipe = display_pipe.clone();
 
         let mut tracker = DisplayTracker::new()?;
         let observed = tracker.refresh()?;

@@ -178,6 +178,8 @@ pub struct RemoteWindow {
     pub opening: bool,
     pub progress: Option<Progress>,
     pub thumbnail: Option<WindowThumbnail>,
+    #[serde(skip)]
+    pub aspect_size: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

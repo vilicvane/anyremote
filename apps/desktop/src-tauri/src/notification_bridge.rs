@@ -109,7 +109,9 @@ impl IClassFactory_Impl for DesktopToastClassFactory_Impl {
         object: *mut *mut std::ffi::c_void,
     ) -> windows::core::Result<()> {
         if object.is_null() || riid.is_null() {
-            return Err(windows::core::Error::from(windows::Win32::Foundation::E_POINTER));
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_POINTER,
+            ));
         }
         // SAFETY: caller supplied a valid out-pointer to receive the COM interface.
         unsafe {
@@ -309,7 +311,10 @@ fn write_hkcu_reg_sz(subkey: &str, value_name: Option<&str>, value: &str) -> Res
         let _ = RegCloseKey(hkey);
     }
     if write_status.0 != 0 {
-        return Err(format!("RegSetValueExW({subkey}) failed ({})", write_status.0));
+        return Err(format!(
+            "RegSetValueExW({subkey}) failed ({})",
+            write_status.0
+        ));
     }
     Ok(())
 }
@@ -317,11 +322,16 @@ fn write_hkcu_reg_sz(subkey: &str, value_name: Option<&str>, value: &str) -> Res
 fn register_hkcu_aumid(aumid: &str, display_name: &str) -> Result<(), String> {
     let aumid_key = format!(r"Software\Classes\AppUserModelId\{aumid}");
     write_hkcu_reg_sz(&aumid_key, Some("DisplayName"), display_name)?;
-    write_hkcu_reg_sz(&aumid_key, Some("CustomActivator"), TOAST_ACTIVATOR_CLSID_STR)?;
+    write_hkcu_reg_sz(
+        &aumid_key,
+        Some("CustomActivator"),
+        TOAST_ACTIVATOR_CLSID_STR,
+    )?;
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_str) = exe.to_str()
     {
-        let clsid_key = format!(r"Software\Classes\CLSID\{TOAST_ACTIVATOR_CLSID_STR}\LocalServer32");
+        let clsid_key =
+            format!(r"Software\Classes\CLSID\{TOAST_ACTIVATOR_CLSID_STR}\LocalServer32");
         let cmd = format!("\"{exe_str}\" --background");
         let _ = write_hkcu_reg_sz(&clsid_key, None, &cmd);
     }
@@ -597,12 +607,43 @@ fn build_toast_xml(
     remote_name: &str,
     icon_uri: Option<&str>,
 ) -> String {
+    build_toast_xml_for_locale(
+        launch_token,
+        title,
+        body,
+        app_name,
+        remote_name,
+        icon_uri,
+        anyremote_debug_client::ui_locale(),
+    )
+}
+
+fn build_toast_xml_for_locale(
+    launch_token: &str,
+    title: &str,
+    body: &[String],
+    app_name: Option<&str>,
+    remote_name: &str,
+    icon_uri: Option<&str>,
+    locale: anyremote_debug_client::UiLocale,
+) -> String {
     let remote = remote_name.trim();
     let app = app_name.map(str::trim).filter(|s| !s.is_empty());
-    let suffix = if remote.is_empty() {
-        "（远端）".to_owned()
-    } else {
-        format!("（远端 · {remote}）")
+    let suffix = match locale {
+        anyremote_debug_client::UiLocale::ZhCn => {
+            if remote.is_empty() {
+                "（远端）".to_owned()
+            } else {
+                format!("（远端 · {remote}）")
+            }
+        }
+        anyremote_debug_client::UiLocale::En => {
+            if remote.is_empty() {
+                " (Remote)".to_owned()
+            } else {
+                format!(" (Remote · {remote})")
+            }
+        }
     };
     let header_title = app.map(|app_label| format!("{app_label}{suffix}"));
     let display_title = if header_title.is_some() {
@@ -648,13 +689,14 @@ mod tests {
 
     #[test]
     fn toast_xml_escapes_markup_and_formats_header_and_logo() {
-        let xml = build_toast_xml(
+        let xml = build_toast_xml_for_locale(
             "r2-n-1-5-42",
             "Alice <VIP> & Bob",
             &["Hello \"world\"".into(), "Line 2 'ok'".into()],
             Some("微信"),
             "wsh-station",
             Some("file:///C:/cache/icon-01.png"),
+            anyremote_debug_client::UiLocale::ZhCn,
         );
         assert!(xml.contains(r#"launch="r2-n-1-5-42""#));
         assert!(xml.contains(r#"title="微信（远端 · wsh-station）""#));
@@ -664,9 +706,28 @@ mod tests {
         assert!(xml.contains("<text>Alice &lt;VIP&gt; &amp; Bob</text>"));
         assert!(xml.contains("<text>Hello &quot;world&quot;</text>"));
         assert!(xml.contains("<text>Line 2 &apos;ok&apos;</text>"));
-        let untitled_app = build_toast_xml("r2-n-1-5-43", "系统通知", &[], None, "wsh-station", None);
+        let untitled_app = build_toast_xml_for_locale(
+            "r2-n-1-5-43",
+            "系统通知",
+            &[],
+            None,
+            "wsh-station",
+            None,
+            anyremote_debug_client::UiLocale::ZhCn,
+        );
         assert!(untitled_app.contains("<text>系统通知（远端 · wsh-station）</text>"));
         assert!(!untitled_app.contains("<header "));
+        let xml_en = build_toast_xml_for_locale(
+            "r2-n-1-5-44",
+            "New message",
+            &[],
+            Some("Mail"),
+            "wsh-station",
+            None,
+            anyremote_debug_client::UiLocale::En,
+        );
+        assert!(xml_en.contains(r#"title="Mail (Remote · wsh-station)""#));
+        assert!(xml_en.contains("<text>New message</text>"));
         assert_eq!(group_for_attempt(7), "r7");
         assert_eq!(tag_for_notification(152222), "n152222");
     }

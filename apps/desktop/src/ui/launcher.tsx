@@ -25,6 +25,7 @@ import {
   MonitorUp,
   Ellipsis,
   Search,
+  Settings,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -32,15 +33,18 @@ import type {
   ClientGateway,
   ExchangeAction,
   OpenedWindow,
+  SettingsTab,
 } from '../domain/gateway';
 import type { DirectorySnapshot } from '../domain/model';
-import { AppIcon } from './primitives';
-import type { RunAction } from './window-card';
+import { useI18n } from '../i18n/context';
+import type { Messages } from '../i18n/messages';
+import { AppIcon, type RunAction } from './primitives';
 import { WindowThumbnail } from './window-thumbnail';
 import { RemoteProfiles } from './remote-profiles';
 import { RemoteMark } from './remote-mark';
 import { resolveRemoteTheme } from './remote-theme';
 import { ServerPanel } from './server-panel';
+import { GeneralSettingsPanel } from './general-settings';
 import { RemoteMenu } from './remote-menu';
 import { useWindowAssets } from './use-window-assets';
 import type { VisibleWindowAssets } from '../state/window-assets';
@@ -106,10 +110,14 @@ function ItemIcon({
   );
 }
 
-function primaryLabel(entry: LauncherItem | undefined) {
-  if (entry?.launch) return '启动应用';
-  if (entry && !entry.window) return entry.mapped ? '聚焦桌面' : '打开桌面';
-  return entry?.mapped ? '聚焦窗口' : '映射窗口';
+function primaryLabel(
+  entry: LauncherItem | undefined,
+  text: Messages['launcher'],
+) {
+  if (entry?.launch) return text.primaryLaunchApp;
+  if (entry && !entry.window)
+    return entry.mapped ? text.primaryFocusDesktop : text.primaryOpenDesktop;
+  return entry?.mapped ? text.primaryFocusWindow : text.primaryMapWindow;
 }
 
 function hasWindowActions(entry?: LauncherItem) {
@@ -126,42 +134,48 @@ function windowActions(
   exchange: boolean,
   transferring: boolean,
   microphone: DirectorySnapshot['backends'][number]['microphone'],
+  text: Messages['launcher'],
 ): LauncherAction[] {
   const actions: LauncherAction[] = [];
   if (entry.mapped || entry.window?.window.opening)
-    actions.push({ id: 'close', label: '取消映射', group: '映射', icon: X });
+    actions.push({
+      id: 'close',
+      label: text.actionUnmap,
+      group: text.actionGroupMapping,
+      icon: X,
+    });
   if (exchange) {
     if (transferring)
       actions.push({
         id: 'cancelExchange',
-        label: '取消传输',
-        group: '剪贴板',
+        label: text.actionCancelTransfer,
+        group: text.actionGroupClipboard,
         icon: X,
       });
     else
       actions.push(
         {
           id: 'pushClipboard',
-          label: '发送本机剪贴板',
-          group: '剪贴板',
+          label: text.actionPushClipboard,
+          group: text.actionGroupClipboard,
           icon: ArrowUpFromLine,
         },
         {
           id: 'pullClipboard',
-          label: '取回远端剪贴板',
-          group: '剪贴板',
+          label: text.actionPullClipboard,
+          group: text.actionGroupClipboard,
           icon: ArrowDownToLine,
         },
         {
           id: 'sendFiles',
-          label: '发送文件到远端剪贴板…',
-          group: '剪贴板',
+          label: text.actionSendFiles,
+          group: text.actionGroupClipboard,
           icon: FileUp,
         },
         {
           id: 'sendFolders',
-          label: '发送文件夹到远端剪贴板…',
-          group: '剪贴板',
+          label: text.actionSendFolders,
+          group: text.actionGroupClipboard,
           icon: FolderUp,
         },
       );
@@ -169,23 +183,23 @@ function windowActions(
   if (microphone) {
     actions.push({
       id: 'microphone',
-      label: microphone.enabled ? '关闭本机麦克风' : '开启本机麦克风',
+      label: microphone.enabled ? text.actionMicOff : text.actionMicOn,
       icon: microphone.enabled ? MicOff : Mic,
-      group: '音频',
+      group: text.actionGroupAudio,
     });
   }
   if (entry.closeApp)
     actions.push({
       id: 'closeApp',
-      label: '请求关闭远端应用',
-      group: '远端应用',
+      label: text.actionCloseApp,
+      group: text.actionGroupRemoteApp,
       icon: LogOut,
     });
   if (entry.returnControl)
     actions.push({
       id: 'returnControl',
-      label: '将会话控制权交还远端电脑',
-      group: 'Windows 会话',
+      label: text.actionReturnControl,
+      group: text.actionGroupSession,
       icon: MonitorUp,
     });
   return actions;
@@ -206,6 +220,7 @@ export function Launcher({
   onDismiss: () => Promise<void>;
   activationCounter: number;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const rootRef = useRef<HTMLElement>(null);
   const queryRef = useRef<HTMLInputElement>(null);
@@ -217,6 +232,7 @@ export function Launcher({
   const pointerRef = useRef('');
   const currentActivation = useRef(activationCounter);
   const interaction = useRef(0);
+  const lastSettingsTabRef = useRef<SettingsTab | null>(null);
   const [lastActivation, setLastActivation] = useState(activationCounter);
   const [query, setQuery] = useState('');
   const [composing, setComposing] = useState(false);
@@ -227,7 +243,7 @@ export function Launcher({
   const returnToMenuButton = useRef<string | null>(null);
   const pageScroll = useRef<number | null>(null);
   const [remotePage, setRemotePage] = useState<
-    'add' | 'manage' | 'server' | { kind: 'edit'; backendId: string } | null
+    'add' | SettingsTab | { kind: 'edit'; backendId: string } | null
   >(null);
   const [transfers, setTransfers] = useState(new Map<string, string>());
   const [notice, setNotice] = useState<{ token: string; text: string } | null>(
@@ -268,8 +284,8 @@ export function Launcher({
       : '',
   );
   const catalog = useMemo(
-    () => launcherGroups(snapshot, search.applications),
-    [snapshot, search.applications],
+    () => launcherGroups(snapshot, search.applications, t.items),
+    [snapshot, search.applications, t.items],
   );
   const assetGrants = useMemo(() => {
     const grants = new Map<string, string>();
@@ -313,7 +329,7 @@ export function Launcher({
     : catalog;
   const visible = pathQuery
     ? pathQuery.path && gateway.launchApplication
-      ? pathLaunchItems(pathQuery.path, snapshot.backends)
+      ? pathLaunchItems(pathQuery.path, snapshot.backends, t.items)
       : []
     : groups.flatMap((group) => group.items);
   const menu = catalog.find((group) => group.backend.id === menuId);
@@ -322,7 +338,7 @@ export function Launcher({
   );
   const target =
     menu && targetDisplay
-      ? displayItem(targetDisplay, menu.backend)
+      ? displayItem(targetDisplay, menu.backend, t.items)
       : visible.find((entry) => entry.id === targetId);
   const first = visible[0];
   // Once a path needs a destination, a disconnect must not silently select the
@@ -404,7 +420,7 @@ export function Launcher({
       ? (selectedBackend?.microphone ?? null)
       : null;
   const actions = target
-    ? windowActions(target, !!exchange, transferring, microphone)
+    ? windowActions(target, !!exchange, transferring, microphone, t.launcher)
     : [];
   const hasActions = hasWindowActions(selected);
   const panelOpen = !!(target || menu);
@@ -577,6 +593,7 @@ export function Launcher({
         interaction.current++;
         setTargetId(null);
         setMenuId(null);
+        lastSettingsTabRef.current = 'server';
         setRemotePage('server');
         void gateway.setLauncherPage?.('remotes');
       })
@@ -590,6 +607,37 @@ export function Launcher({
       stop?.();
     };
   }, [gateway, gateway.localServer]);
+
+  useEffect(() => {
+    if (!gateway.subscribeOpenSettings) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void gateway
+      .subscribeOpenSettings((tab) => {
+        if (disposed) return;
+        interaction.current++;
+        setTargetId(null);
+        setMenuId(null);
+        const resolved: SettingsTab =
+          tab === 'manage' && !profiles
+            ? 'general'
+            : tab === 'server' && !gateway.localServer
+              ? 'general'
+              : tab;
+        lastSettingsTabRef.current = resolved;
+        setRemotePage(resolved);
+        void gateway.setLauncherPage?.('remotes');
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [gateway, profiles]);
 
   useLayoutEffect(() => {
     if (targetId && firstActionId) {
@@ -637,8 +685,21 @@ export function Launcher({
     }
   }
 
+  function defaultSettingsTab(): SettingsTab {
+    const remembered = lastSettingsTabRef.current;
+    if (remembered === 'manage' && profiles) return 'manage';
+    if (remembered === 'server' && gateway.localServer) return 'server';
+    if (remembered === 'general') return 'general';
+    if (profiles) return 'manage';
+    if (gateway.localServer) return 'server';
+    return 'general';
+  }
+
   function navigateRemotePage(page: typeof remotePage) {
     const activation = currentActivation.current;
+    if (page === 'manage' || page === 'server' || page === 'general') {
+      lastSettingsTabRef.current = page;
+    }
     if (page) dismissPanel();
     run('launcher-page', async () => {
       interaction.current++;
@@ -652,6 +713,11 @@ export function Launcher({
         await gateway.setLauncherPage?.('search');
       }
     });
+  }
+
+  function switchSettingsTab(tab: SettingsTab) {
+    lastSettingsTabRef.current = tab;
+    setRemotePage(tab);
   }
 
   function openResult(
@@ -751,8 +817,8 @@ export function Launcher({
               token,
               text:
                 intent === 'pullClipboard'
-                  ? '已更新本机剪贴板'
-                  : '已发送到远端剪贴板',
+                  ? t.launcher.clipboardPulled
+                  : t.launcher.clipboardPushed,
             });
           }
         } finally {
@@ -808,6 +874,12 @@ export function Launcher({
     ) {
       return;
     }
+    const command = event.ctrlKey || event.metaKey;
+    if (command && !event.altKey && !event.shiftKey && event.key === ',') {
+      event.preventDefault();
+      navigateRemotePage(defaultSettingsTab());
+      return;
+    }
     if (menu && !target) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -815,7 +887,6 @@ export function Launcher({
       }
       return;
     }
-    const command = event.ctrlKey || event.metaKey;
     if (command && !event.altKey && event.key.toLowerCase() === 'k') {
       const trigger =
         event.target instanceof HTMLButtonElement
@@ -964,7 +1035,12 @@ export function Launcher({
         data-remote-fallback-icon-id={real ? entry.fallbackIconId : undefined}
         tabIndex={-1}
         aria-selected={selected?.id === entry.id}
-        aria-label={`${entry.title}，${entry.subtitle}，${entry.mapped ? '已映射，' : ''}${primaryLabel(entry)}`}
+        aria-label={t.launcher.rowAria(
+          entry.title,
+          entry.subtitle,
+          entry.mapped,
+          primaryLabel(entry, t.launcher),
+        )}
         aria-disabled={pending.has(entry.id)}
         onFocus={() => {
           if (!panelOpen) selectResult(entry.id);
@@ -1005,7 +1081,7 @@ export function Launcher({
           <span className="launcher-meta">
             <span className="launcher-meta-text">
               {entry.launch && pending.has(entry.id)
-                ? '正在启动…'
+                ? t.launcher.statusLaunching
                 : entry.subtitle}
             </span>
           </span>
@@ -1013,10 +1089,10 @@ export function Launcher({
         <span className="launcher-accessory">
           <span className="launcher-status">
             {entry.mapped ? (
-              <span>已映射</span>
+              <span>{t.launcher.statusMapped}</span>
             ) : entry.window?.window.opening ||
               (entry.window && pending.has(entry.id)) ? (
-              <span>正在建立映射…</span>
+              <span>{t.launcher.statusMapping}</span>
             ) : null}
           </span>
           {progress && (
@@ -1024,7 +1100,7 @@ export function Launcher({
               className="launcher-progress"
               data-state={progress.state}
               role="progressbar"
-              aria-label="远端任务进度"
+              aria-label={t.launcher.progressAria}
               aria-valuenow={
                 progress.state === 'indeterminate' ? undefined : progress.value
               }
@@ -1046,11 +1122,23 @@ export function Launcher({
     );
   }
 
+  if (remotePage === 'general')
+    return (
+      <GeneralSettingsPanel
+        showRemotes={!!profiles}
+        showServer={!!gateway.localServer}
+        showAutostart={gateway.environment === 'desktop'}
+        onSelectTab={switchSettingsTab}
+        close={() => navigateRemotePage(null)}
+      />
+    );
+
   if (remotePage === 'server' && gateway.localServer)
     return (
       <ServerPanel
         localServer={gateway.localServer}
-        onOpenRemotes={profiles ? () => setRemotePage('manage') : undefined}
+        showRemotes={!!profiles}
+        onSelectTab={switchSettingsTab}
         close={() => navigateRemotePage(null)}
       />
     );
@@ -1071,9 +1159,8 @@ export function Launcher({
             ? remotePage.backendId
             : undefined
         }
-        onOpenServer={
-          gateway.localServer ? () => setRemotePage('server') : undefined
-        }
+        showServer={!!gateway.localServer}
+        onSelectTab={switchSettingsTab}
         close={() => navigateRemotePage(null)}
       />
     );
@@ -1082,7 +1169,7 @@ export function Launcher({
       ref={rootRef}
       className="launcher"
       style={launcherStyle}
-      aria-label="AnyRemote 窗口启动器"
+      aria-label={t.launcher.ariaLabel}
       onKeyDown={onKeyDown}
       onCompositionStart={() => {
         composingRef.current = true;
@@ -1099,8 +1186,8 @@ export function Launcher({
           ref={queryRef}
           type="search"
           value={query}
-          placeholder="搜索窗口或应用…"
-          aria-label="搜索窗口或应用"
+          placeholder={t.launcher.searchPlaceholder}
+          aria-label={t.launcher.searchAriaLabel}
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={visible.length > 0 && !panelOpen}
@@ -1131,7 +1218,7 @@ export function Launcher({
         {query && (
           <button
             className="launcher-clear"
-            aria-label="清除搜索"
+            aria-label={t.launcher.clearSearch}
             onClick={() => {
               dismissPanel();
               editQuery('');
@@ -1141,24 +1228,15 @@ export function Launcher({
             <X aria-hidden="true" />
           </button>
         )}
-        {profiles && snapshot.backends.length > 0 && (
-          <button
-            type="button"
-            className="launcher-footer-button remote-manage"
-            onClick={() => navigateRemotePage('manage')}
-          >
-            管理远端
-          </button>
-        )}
-        {gateway.localServer && (
-          <button
-            type="button"
-            className="launcher-footer-button remote-manage"
-            onClick={() => navigateRemotePage('server')}
-          >
-            本机被控
-          </button>
-        )}
+        <button
+          type="button"
+          className="launcher-footer-button remote-manage launcher-settings-entry"
+          title={t.launcher.settingsTooltip(modifier)}
+          onClick={() => navigateRemotePage(defaultSettingsTab())}
+        >
+          <Settings aria-hidden="true" />
+          <span>{t.launcher.settingsButton}</span>
+        </button>
       </div>
       <div
         className="launcher-content"
@@ -1179,9 +1257,15 @@ export function Launcher({
               {pathQuery ? (
                 <>
                   {pathQuery.path && (
-                    <div className="launcher-section-label">选择启动远端</div>
+                    <div className="launcher-section-label">
+                      {t.launcher.chooseLaunchRemoteHeading}
+                    </div>
                   )}
-                  <div id={`${id}-paths`} role="listbox" aria-label="启动远端">
+                  <div
+                    id={`${id}-paths`}
+                    role="listbox"
+                    aria-label={t.launcher.chooseLaunchRemoteAria}
+                  >
                     {visible.map(renderRow)}
                   </div>
                 </>
@@ -1217,9 +1301,9 @@ export function Launcher({
                           >
                             {
                               {
-                                offline: '离线',
-                                connecting: '正在连接',
-                                restricted: '受限',
+                                offline: t.launcher.statusOffline,
+                                connecting: t.launcher.statusConnecting,
+                                restricted: t.launcher.statusRestricted,
                               }[backend.status]
                             }
                           </span>
@@ -1230,7 +1314,7 @@ export function Launcher({
                         className="launcher-group-menu"
                         data-remote-menu={backend.id}
                         id={`${id}-menu-${backend.id}`}
-                        aria-label={`${label}的远端菜单`}
+                        aria-label={t.launcher.remoteMenuAria(label)}
                         aria-haspopup="dialog"
                         aria-expanded={menuId === backend.id}
                         aria-controls={
@@ -1279,23 +1363,23 @@ export function Launcher({
                     <span role="status">
                       {pathQuery
                         ? pathQuery.path
-                          ? '已连接的远端均未允许按路径启动'
-                          : '请输入远端本地磁盘上 .exe 文件的完整路径'
+                          ? t.launcher.emptyNoPathAllowed
+                          : t.launcher.emptyNeedFullExePath
                         : query.trim()
                           ? real && !hasOnline
                             ? anyConnecting
-                              ? '正在连接远端…'
+                              ? t.launcher.emptyConnecting
                               : snapshot.backends.length
-                                ? '远端当前离线'
-                                : '尚未连接远端'
+                                ? t.launcher.emptyOffline
+                                : t.launcher.emptyNoRemotes
                             : search.pending
-                              ? '正在搜索应用…'
+                              ? t.launcher.emptySearching
                               : search.failed.length
-                                ? '应用搜索未完成'
-                                : '没有找到窗口或应用'
+                                ? t.launcher.emptySearchIncomplete
+                                : t.launcher.emptyNoResults
                           : profiles
-                            ? '尚未连接远端'
-                            : '暂无可用窗口'}
+                            ? t.launcher.emptyNoRemotes
+                            : t.launcher.emptyNoWindows}
                     </span>
                     {profiles && !query.trim() && !catalog.length && (
                       <button
@@ -1303,7 +1387,7 @@ export function Launcher({
                         className="remote-link"
                         onClick={() => navigateRemotePage('add')}
                       >
-                        添加远端 <kbd aria-hidden="true">↵</kbd>
+                        {t.launcher.addRemote} <kbd aria-hidden="true">↵</kbd>
                       </button>
                     )}
                   </div>
@@ -1315,18 +1399,20 @@ export function Launcher({
                   <div>
                     {search.failed
                       .map((backend) => remoteLabel(backend, snapshot.backends))
-                      .join('、')}
-                    的应用搜索失败
+                      .join(t.launcher.searchJoinSep)}
+                    {t.launcher.searchFailedSuffix}
                     <button
                       type="button"
                       className="remote-link"
                       onClick={search.retry}
                     >
-                      重试
+                      {t.app.retry}
                     </button>
                   </div>
                 )}
-                {search.truncated && <span>继续输入可缩小搜索范围</span>}
+                {search.truncated && (
+                  <span>{t.launcher.searchTruncatedHint}</span>
+                )}
               </div>
             )}
           </div>
@@ -1336,7 +1422,7 @@ export function Launcher({
             className="launcher-panel"
             id={`${id}-panel`}
             role="dialog"
-            aria-label="窗口操作"
+            aria-label={t.launcher.panelActionsAria}
           >
             <div className="launcher-panel-heading">
               <button
@@ -1348,10 +1434,10 @@ export function Launcher({
                 <ArrowLeft aria-hidden="true" />
                 <span>
                   {menu
-                    ? '返回远端菜单'
+                    ? t.launcher.backToRemoteMenu
                     : showPreview
-                      ? '返回预览'
-                      : '返回列表'}
+                      ? t.launcher.backToPreview
+                      : t.launcher.backToList}
                 </span>
                 <kbd aria-hidden="true">Esc</kbd>
               </button>
@@ -1368,7 +1454,7 @@ export function Launcher({
             <div
               className="launcher-action-list"
               role="group"
-              aria-label="操作"
+              aria-label={t.launcher.actionsGroupAria}
             >
               {actions.map((action, index) => {
                 const Icon = action.icon;
@@ -1408,7 +1494,7 @@ export function Launcher({
                       <Icon aria-hidden="true" />
                       <span className="launcher-copy">
                         <span className="launcher-title">
-                          {micBusy ? '正在切换麦克风…' : action.label}
+                          {micBusy ? t.launcher.switchingMic : action.label}
                         </span>
                       </span>
                     </button>
@@ -1418,7 +1504,7 @@ export function Launcher({
               {exchange &&
                 (transferring || notice?.token === exchange.token) && (
                   <div className="launcher-action-group" role="status">
-                    {transferring ? '正在传输…' : notice?.text}
+                    {transferring ? t.launcher.transferring : notice?.text}
                   </div>
                 )}
             </div>
@@ -1483,10 +1569,15 @@ export function Launcher({
         ) : (
           showPreview &&
           previewEntry && (
-            <section className="launcher-preview" aria-label="窗口预览">
+            <section
+              className="launcher-preview"
+              aria-label={t.launcher.previewHeading}
+            >
               <div className="launcher-preview-heading">
-                <span>窗口预览</span>
-                {snapshot.mode === 'demo' && <span>示例</span>}
+                <span>{t.launcher.previewHeading}</span>
+                {snapshot.mode === 'demo' && (
+                  <span>{t.launcher.previewDemo}</span>
+                )}
               </div>
               <div className="launcher-preview-image">
                 <WindowThumbnail
@@ -1508,8 +1599,25 @@ export function Launcher({
           <div className="launcher-footer-actions">
             {first?.launch && !selected && (
               <span className="launcher-pick-hint">
-                <kbd>↑</kbd> <kbd>↓</kbd> 选择远端
+                <kbd>↑</kbd> <kbd>↓</kbd> {t.launcher.pickRemoteHint}
               </span>
+            )}
+            {(hasActions || target) && (
+              <button
+                type="button"
+                className="launcher-footer-button launcher-more"
+                aria-expanded={!!target}
+                aria-haspopup="dialog"
+                aria-controls={target ? `${id}-panel` : undefined}
+                data-action-tabstop={target ? '' : undefined}
+                onClick={() => (target ? setTargetId(null) : openActions())}
+              >
+                <span>{t.launcher.actionsButton}</span>
+                <span className="launcher-keys" aria-hidden="true">
+                  <kbd>{modifier}</kbd>
+                  <kbd>K</kbd>
+                </span>
+              </button>
             )}
             {(!!selected || (!query && reconnect)) && (
               <button
@@ -1526,33 +1634,16 @@ export function Launcher({
               >
                 <span>
                   {!selected && reconnect
-                    ? '重新连接'
+                    ? t.launcher.primaryReconnect
                     : selected?.launch && pending.has(selected.id)
-                      ? '正在启动…'
+                      ? t.launcher.statusLaunching
                       : selected && !target && pending.has(selected.id)
                         ? selected.window
-                          ? '正在映射…'
-                          : '正在打开桌面…'
-                        : primaryLabel(selected)}
+                          ? t.launcher.primaryMappingPending
+                          : t.launcher.primaryOpeningDesktopPending
+                        : primaryLabel(selected, t.launcher)}
                 </span>
                 <kbd aria-hidden="true">↵</kbd>
-              </button>
-            )}
-            {(hasActions || target) && (
-              <button
-                type="button"
-                className="launcher-footer-button launcher-more"
-                aria-expanded={!!target}
-                aria-haspopup="dialog"
-                aria-controls={target ? `${id}-panel` : undefined}
-                data-action-tabstop={target ? '' : undefined}
-                onClick={() => (target ? setTargetId(null) : openActions())}
-              >
-                <span>操作</span>
-                <span className="launcher-keys" aria-hidden="true">
-                  <kbd>{modifier}</kbd>
-                  <kbd>K</kbd>
-                </span>
               </button>
             )}
           </div>
@@ -1564,7 +1655,9 @@ export function Launcher({
         aria-live="polite"
         aria-atomic="true"
       >
-        {target ? `${actions.length} 个操作` : `${visible.length} 项结果`}
+        {target
+          ? t.launcher.srActionsCount(actions.length)
+          : t.launcher.srResultsCount(visible.length)}
       </span>
     </main>
   );

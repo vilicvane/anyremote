@@ -5,7 +5,7 @@
 
 use crate::{
     Error, TrackedWindow,
-    window::{Desktop, OwnedHandle},
+    window::{CaptureMarkerSlot, Desktop, OwnedHandle},
 };
 use std::sync::{
     Arc,
@@ -282,8 +282,9 @@ struct Capture {
 // source thread can authorize capture; neither marker grants standalone input.
 struct WindowMarker {
     hwnd: usize,
-    property: Vec<u16>,
+    property: Arc<[u16]>,
     cookie: usize,
+    _slot: CaptureMarkerSlot,
     marked: bool,
     state: AtomicU8,
 }
@@ -316,11 +317,12 @@ impl CaptureLease {
 
 impl WindowMarker {
     fn new(window: &TrackedWindow, hwnd: HWND) -> Result<Self, Error> {
-        let (property, cookie) = window.capture_marker()?;
+        let slot = window.capture_marker()?;
         Ok(Self {
             hwnd: hwnd.0 as usize,
-            property,
-            cookie,
+            property: Arc::clone(&slot.property),
+            cookie: slot.cookie,
+            _slot: slot,
             marked: false,
             state: AtomicU8::new(LIVE),
         })
@@ -332,14 +334,11 @@ impl WindowMarker {
 
     fn install(&mut self) -> Result<(), Error> {
         // SAFETY: The source/capture HWND was just observed on the retained
-        // thread. The unique property stores an opaque nonzero cookie.
+        // thread. Our tracker owns this slot mutex exclusively across the
+        // session and recycles capture indices across live markers, so any
+        // prior property on this slot name belongs to an exited process and
+        // is safely replaced by this fresh opaque nonzero cookie.
         unsafe {
-            if !GetPropW(self.hwnd(), PCWSTR(self.property.as_ptr()))
-                .0
-                .is_null()
-            {
-                return Err(Error::InvalidTarget("pointer lifetime marker collided"));
-            }
             SetPropW(
                 self.hwnd(),
                 PCWSTR(self.property.as_ptr()),

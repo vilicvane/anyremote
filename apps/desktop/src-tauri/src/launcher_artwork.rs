@@ -1,8 +1,17 @@
-//! DWM asks synchronously. Answer with the last owned image and wake DWM
-//! when the first authorized catalog pixels arrive on the launcher's UI thread.
+//! DWM asks synchronously. Answer immediately with the last cached image (if
+//! any) and refresh in the background on the launcher's UI thread.
 use super::*;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    time::{Duration, Instant},
+};
 use tauri::{AppHandle, image::Image};
 use tokio::sync::Semaphore;
+
+const MAX_CACHED_WINDOWS: usize = 128;
+const THUMBNAIL_FRESHNESS: Duration = Duration::from_secs(3);
+const THUMBNAIL_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(super) struct Reader {
@@ -30,19 +39,175 @@ enum Demand {
     Known,
 }
 
+pub(super) struct Thumbnail {
+    image: Image<'static>,
+    native: Rc<Bitmap>,
+    png_len: usize,
+    png_hash: u64,
+    captured_at: Instant,
+}
+
+impl Thumbnail {
+    pub(super) fn size(&self) -> (u32, u32) {
+        (self.image.width(), self.image.height())
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.png_len == other.png_len
+            && self.png_hash == other.png_hash
+            && self.image.width() == other.image.width()
+            && self.image.height() == other.image.height()
+    }
+}
+
+#[derive(Clone)]
+struct CachedArtwork {
+    icon: Option<Rc<Image<'static>>>,
+    thumbnail: Option<Rc<Thumbnail>>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct ArtworkCache {
+    entries: HashMap<String, CachedArtwork>,
+}
+
+impl ArtworkCache {
+    fn get(&mut self, key: &str) -> Option<CachedArtwork> {
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = Instant::now();
+        Some(entry.clone())
+    }
+
+    fn put_icon(&mut self, key: String, icon: Option<Rc<Image<'static>>>) {
+        let now = Instant::now();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.icon = icon;
+            entry.last_used = now;
+        } else if icon.is_some() {
+            self.evict_if_full();
+            self.entries.insert(
+                key,
+                CachedArtwork {
+                    icon,
+                    thumbnail: None,
+                    last_used: now,
+                },
+            );
+        }
+    }
+
+    fn put_thumbnail(&mut self, key: String, thumbnail: Rc<Thumbnail>) {
+        let now = Instant::now();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.thumbnail = Some(thumbnail);
+            entry.last_used = now;
+        } else {
+            self.evict_if_full();
+            self.entries.insert(
+                key,
+                CachedArtwork {
+                    icon: None,
+                    thumbnail: Some(thumbnail),
+                    last_used: now,
+                },
+            );
+        }
+    }
+
+    fn prune(&mut self, live_keys: &HashSet<&str>) {
+        self.entries
+            .retain(|key, _| live_keys.contains(key.as_str()));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.entries.len() >= MAX_CACHED_WINDOWS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+thread_local! {
+    static ARTWORK_CACHE: RefCell<ArtworkCache> = RefCell::new(ArtworkCache::default());
+}
+
+pub(super) fn cached_thumbnail_aspect(key: &str) -> Option<(u32, u32)> {
+    ARTWORK_CACHE.with_borrow_mut(|cache| {
+        cache
+            .get(key)
+            .and_then(|entry| entry.thumbnail.map(|thumb| thumb.size()))
+    })
+}
+
+pub(super) fn prune_cache(live_keys: &HashSet<&str>) {
+    ARTWORK_CACHE.with_borrow_mut(|cache| cache.prune(live_keys));
+}
+
+pub(super) fn clear_cache() {
+    ARTWORK_CACHE.with_borrow_mut(ArtworkCache::clear);
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn build_thumbnail(encoded: &anyremote_session::WindowPng, now: Instant) -> Option<Rc<Thumbnail>> {
+    let image = decode_thumbnail_png(encoded).ok()?;
+    let native = Bitmap::from_thumbnail(&image, image.width(), image.height()).ok()?;
+    Some(Rc::new(Thumbnail {
+        image,
+        native: Rc::new(native),
+        png_len: encoded.png.len(),
+        png_hash: hash_bytes(&encoded.png),
+        captured_at: now,
+    }))
+}
+
+fn should_refresh_thumbnail(
+    state: Demand,
+    cached_at: Option<Instant>,
+    last_failure: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if matches!(state, Demand::Pending | Demand::Invalidated) {
+        return false;
+    }
+    if let Some(captured_at) = cached_at
+        && now.saturating_duration_since(captured_at) < THUMBNAIL_FRESHNESS
+    {
+        return false;
+    }
+    if let Some(failed_at) = last_failure
+        && now.saturating_duration_since(failed_at) < THUMBNAIL_RETRY_COOLDOWN
+    {
+        return false;
+    }
+    true
+}
+
 pub(super) struct RemoteArtwork {
     reader: Reader,
     icon: Cell<Demand>,
     thumb: Cell<Demand>,
     progress: Cell<Demand>,
+    last_thumb_failure: Cell<Option<Instant>>,
     icon_image: RefCell<Option<Rc<Image<'static>>>>,
     installed: RefCell<Option<Icon>>,
     thumbnail: RefCell<Option<Rc<Thumbnail>>>,
-}
-
-struct Thumbnail {
-    image: Image<'static>,
-    native: Rc<Bitmap>,
 }
 
 impl RemoteArtwork {
@@ -52,11 +217,30 @@ impl RemoteArtwork {
             icon: Default::default(),
             thumb: Default::default(),
             progress: Default::default(),
+            last_thumb_failure: Cell::new(None),
             icon_image: Default::default(),
             installed: Default::default(),
             thumbnail: Default::default(),
         }
     }
+
+    /// Synchronously seeds this newly created proxy from the UI-thread artwork
+    /// cache before `RegisterTab` so rebuilding a `Group` never flashes blank
+    /// icons or drops previously captured thumbnails.
+    pub(super) fn seed_from_cache(&self, hwnd: HWND, window_id: &str) {
+        let Some(cached) = ARTWORK_CACHE.with_borrow_mut(|cache| cache.get(window_id)) else {
+            return;
+        };
+        if let Some(icon_img) = cached.icon {
+            self.install_icon_image(hwnd, icon_img);
+            self.icon.set(Demand::Known);
+        }
+        if let Some(thumb) = cached.thumbnail {
+            self.thumbnail.replace(Some(thumb));
+            self.thumb.set(Demand::Known);
+        }
+    }
+
     pub(super) fn thumbnail(&self, width: u32, height: u32) -> Result<Option<Rc<Bitmap>>> {
         let Some(cached) = self.thumbnail.borrow().clone() else {
             return Ok(None);
@@ -66,24 +250,37 @@ impl RemoteArtwork {
         }
         Bitmap::from_thumbnail(&cached.image, width, height).map(|small| Some(Rc::new(small)))
     }
+
+    pub(super) fn thumbnail_aspect(&self) -> Option<(u32, u32)> {
+        self.thumbnail.borrow().as_ref().map(|thumb| thumb.size())
+    }
+
     pub(super) fn icon_image(&self) -> Option<Rc<Image<'static>>> {
         self.icon_image.borrow().clone()
+    }
+
+    fn install_icon_image(&self, hwnd: HWND, source: Rc<Image<'static>>) -> bool {
+        let (big_edge, small_edge) = super::window_icon_edges(hwnd);
+        let built = (|| {
+            let big = icons::resize_lanczos3(&source, big_edge, big_edge)?;
+            let small = icons::resize_lanczos3(&source, small_edge, small_edge)?;
+            Icon::from_pair(&big, &small).ok()
+        })()
+        .or_else(|| Icon::from_rgba(source.width(), source.height(), source.rgba()).ok());
+        let Some(icon) = built else {
+            return false;
+        };
+        icon.set_on(hwnd);
+        self.installed.replace(Some(icon));
+        self.icon_image.replace(Some(source));
+        true
     }
 
     pub(super) fn refresh_icon_for_dpi(&self, hwnd: HWND) {
         let Some(source) = self.icon_image.borrow().clone() else {
             return;
         };
-        let (big_edge, small_edge) = super::window_icon_edges(hwnd);
-        let built = (|| {
-            let big = icons::resize_lanczos3(&source, big_edge, big_edge)?;
-            let small = icons::resize_lanczos3(&source, small_edge, small_edge)?;
-            Icon::from_pair(&big, &small).ok()
-        })();
-        if let Some(icon) = built {
-            icon.set_on(hwnd);
-            self.installed.replace(Some(icon));
-        }
+        let _ = self.install_icon_image(hwnd, source);
     }
 
     fn demand(&self, kind: WindowAssetKind) -> Option<&Cell<Demand>> {
@@ -114,6 +311,25 @@ impl RemoteArtwork {
         self.request(target, WindowAssetKind::TaskbarProgress);
     }
 
+    /// Cache-first stale-while-revalidate thumbnail refresh on taskbar hover:
+    /// the caller has already rendered the cached thumbnail (if any), and this
+    /// schedules a background capture whenever the cache is missing or older
+    /// than `THUMBNAIL_FRESHNESS`.
+    pub(super) fn request_thumbnail_for_hover(&self, target: &Target) {
+        let now = Instant::now();
+        let cached_at = self.thumbnail.borrow().as_ref().map(|t| t.captured_at);
+        if !should_refresh_thumbnail(
+            self.thumb.get(),
+            cached_at,
+            self.last_thumb_failure.get(),
+            now,
+        ) {
+            return;
+        }
+        self.thumb.set(Demand::Idle);
+        self.request(target, WindowAssetKind::Thumbnail);
+    }
+
     pub(super) fn request(&self, target: &Target, kind: WindowAssetKind) {
         let Some(state) = self.demand(kind) else {
             return;
@@ -140,7 +356,7 @@ impl RemoteArtwork {
             let Ok(slot) = available.acquire().await else {
                 return;
             };
-            if !alive.load(Ordering::Acquire) {
+            if !alive.load(Ordering::Acquire) && kind != WindowAssetKind::Thumbnail {
                 return;
             }
             let result = reader
@@ -151,11 +367,14 @@ impl RemoteArtwork {
             drop(slot);
             let app = reader.app.clone();
             let _ = reader.app.run_on_main_thread(move || {
-                if alive.load(Ordering::Acquire)
-                    && let Some((_backend_id, proxy, target)) = lookup(&app, &key)
+                // Always persist completed icons/thumbnails into the shared UI
+                // cache even if the originating proxy was replaced by a Group
+                // rebuild mid-flight, then apply to whichever proxy is live now.
+                let prepared = prepare_cached_asset(&key, &result);
+                if let Some((_backend_id, proxy, target)) = lookup(&app, &key)
                     && let Some(remote) = &target.remote
                 {
-                    remote.completed(proxy, &target, kind, result);
+                    remote.completed(proxy, &target, kind, result, prepared);
                 }
             });
         });
@@ -169,7 +388,10 @@ impl RemoteArtwork {
             Demand::Pending | Demand::Invalidated => state.set(Demand::Invalidated),
             Demand::Known => {
                 state.set(Demand::Idle);
-                if matches!(kind, WindowAssetKind::Icon | WindowAssetKind::TaskbarProgress) {
+                if matches!(
+                    kind,
+                    WindowAssetKind::Icon | WindowAssetKind::TaskbarProgress
+                ) {
                     self.request(target, kind);
                 } else {
                     // Retain the last frame until DWM actually asks again.
@@ -184,12 +406,32 @@ impl RemoteArtwork {
         }
     }
 
+    fn apply_prepared_thumbnail(&self, hwnd: HWND, thumb: Rc<Thumbnail>, notify_dwm: bool) {
+        let unchanged = self
+            .thumbnail
+            .borrow()
+            .as_ref()
+            .is_some_and(|prev| prev.same_content(&thumb));
+        let (tw, th) = thumb.size();
+        self.thumbnail.replace(Some(thumb));
+        self.last_thumb_failure.set(None);
+        self.thumb.set(Demand::Known);
+        if notify_dwm && !unchanged {
+            super::sync_proxy_aspect_size(hwnd, Some((tw, th)));
+            // SAFETY: the current UI-thread group still owns this proxy HWND.
+            if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
+                diagnostic!("Cannot refresh taskbar thumbnail: {error}");
+            }
+        }
+    }
+
     fn completed(
         &self,
         hwnd: HWND,
         target: &Target,
         kind: WindowAssetKind,
         result: std::result::Result<WindowAsset, String>,
+        prepared: Option<PreparedAsset>,
     ) {
         let Some(state) = self.demand(kind) else {
             return;
@@ -200,7 +442,11 @@ impl RemoteArtwork {
             return;
         }
         let Ok(asset) = result else {
-            // A later DWM request may retry a transient read failure.
+            if kind == WindowAssetKind::Thumbnail {
+                self.last_thumb_failure.set(Some(Instant::now()));
+            }
+            // A later DWM request may retry a transient read failure while
+            // keeping any previously cached thumbnail intact.
             state.set(Demand::Idle);
             return;
         };
@@ -208,77 +454,65 @@ impl RemoteArtwork {
             state.set(Demand::Idle);
             return;
         }
-        state.set(Demand::Known);
-        let mut invalidate_bitmap = true;
-        match asset {
-            WindowAsset::Thumbnail(encoded) => {
-                let Ok(image) = decode_thumbnail_png(&encoded) else {
+        let invalidate_bitmap = match asset {
+            WindowAsset::Thumbnail(_) => {
+                let Some(PreparedAsset::Thumbnail(thumb)) = prepared else {
+                    self.last_thumb_failure.set(Some(Instant::now()));
                     state.set(Demand::Idle);
                     return;
                 };
-                let Ok(native) = Bitmap::from_thumbnail(&image, image.width(), image.height())
-                else {
-                    state.set(Demand::Idle);
-                    return;
-                };
-                // Prepare a reusable native DIB before inviting another Shell callback.
-                self.thumbnail.replace(Some(Rc::new(Thumbnail {
-                    image,
-                    native: Rc::new(native),
-                })));
+                self.apply_prepared_thumbnail(hwnd, thumb, true);
+                return;
             }
             WindowAsset::Unavailable(WindowAssetKind::Thumbnail) => {
-                self.thumbnail.take();
+                // Keep any previously cached thumbnail (e.g., when a window is
+                // minimized or momentarily unavailable) and retry after cooldown
+                // instead of permanently latching Demand::Known with a blank tab.
+                self.last_thumb_failure.set(Some(Instant::now()));
+                state.set(Demand::Idle);
+                return;
             }
-            WindowAsset::Icon(bitmap) => {
-                let source = Image::new(&bitmap.rgba, bitmap.width, bitmap.height);
-                let (big_edge, small_edge) = super::window_icon_edges(hwnd);
-                let built = (|| {
-                    let big = icons::resize_lanczos3(&source, big_edge, big_edge)?;
-                    let small = icons::resize_lanczos3(&source, small_edge, small_edge)?;
-                    Icon::from_pair(&big, &small).ok()
-                })();
-                let Some(icon) = built.or_else(|| {
-                    Icon::from_rgba(bitmap.width, bitmap.height, &bitmap.rgba).ok()
-                }) else {
+            WindowAsset::Icon(_) => {
+                let Some(PreparedAsset::Icon(source)) = prepared else {
                     state.set(Demand::Idle);
                     return;
                 };
-                icon.set_on(hwnd);
-                self.installed.replace(Some(icon));
-                self.icon_image.replace(Some(Rc::new(Image::new_owned(
-                    bitmap.rgba,
-                    bitmap.width,
-                    bitmap.height,
-                ))));
+                if !self.install_icon_image(hwnd, source) {
+                    state.set(Demand::Idle);
+                    return;
+                }
+                state.set(Demand::Known);
                 // If Explorer has not yet requested a preview bitmap, updating
                 // WM_SETICON is sufficient without triggering a DWM invalidation
                 // storm across newly registered tabs.
-                invalidate_bitmap = target.preview_requested.get();
+                target.preview_requested.get() && self.thumbnail.borrow().is_none()
             }
             WindowAsset::Unavailable(WindowAssetKind::Icon) => {
                 target.icon.set_on(hwnd);
                 self.installed.take();
                 self.icon_image.take();
-                invalidate_bitmap = target.preview_requested.get();
+                ARTWORK_CACHE.with_borrow_mut(|cache| {
+                    cache.put_icon(target.entry.window_id.clone(), None);
+                });
+                state.set(Demand::Known);
+                target.preview_requested.get() && self.thumbnail.borrow().is_none()
             }
             WindowAsset::TaskbarProgress(progress) => {
+                state.set(Demand::Known);
                 let changed = super::set_window_progress(
                     &target.backend_id,
                     &target.entry.window_id,
                     Some(progress),
                 );
-                invalidate_bitmap = changed && target.preview_requested.get();
+                changed && target.preview_requested.get()
             }
             WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
-                let changed = super::set_window_progress(
-                    &target.backend_id,
-                    &target.entry.window_id,
-                    None,
-                );
-                invalidate_bitmap = changed && target.preview_requested.get();
+                state.set(Demand::Known);
+                let changed =
+                    super::set_window_progress(&target.backend_id, &target.entry.window_id, None);
+                changed && target.preview_requested.get()
             }
-        }
+        };
         if invalidate_bitmap {
             // SAFETY: the current UI-thread group still owns this proxy HWND.
             if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
@@ -286,6 +520,72 @@ impl RemoteArtwork {
             }
         }
     }
+}
+
+enum PreparedAsset {
+    Thumbnail(Rc<Thumbnail>),
+    Icon(Rc<Image<'static>>),
+}
+
+fn prepare_cached_asset(
+    key: &str,
+    result: &std::result::Result<WindowAsset, String>,
+) -> Option<PreparedAsset> {
+    match result {
+        Ok(WindowAsset::Thumbnail(encoded)) => {
+            let thumb = build_thumbnail(encoded, Instant::now())?;
+            ARTWORK_CACHE
+                .with_borrow_mut(|cache| cache.put_thumbnail(key.to_owned(), thumb.clone()));
+            Some(PreparedAsset::Thumbnail(thumb))
+        }
+        Ok(WindowAsset::Icon(bitmap)) => {
+            let expected = (bitmap.width as usize)
+                .checked_mul(bitmap.height as usize)
+                .and_then(|n| n.checked_mul(4))?;
+            if bitmap.width == 0 || bitmap.height == 0 || bitmap.rgba.len() != expected {
+                return None;
+            }
+            let image = Rc::new(Image::new_owned(
+                bitmap.rgba.clone(),
+                bitmap.width,
+                bitmap.height,
+            ));
+            ARTWORK_CACHE
+                .with_borrow_mut(|cache| cache.put_icon(key.to_owned(), Some(image.clone())));
+            Some(PreparedAsset::Icon(image))
+        }
+        _ => None,
+    }
+}
+
+/// Seeds the taskbar preview cache whenever the Launcher UI fetches a remote
+/// window's thumbnail or icon so subsequent taskbar hovers display immediately.
+pub(in crate::shell) fn seed_asset(app: &AppHandle, key: String, asset: WindowAsset) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let prepared = prepare_cached_asset(&key, &Ok(asset));
+        let Some((_backend_id, hwnd, target)) = lookup(&handle, &key) else {
+            return;
+        };
+        let Some(remote) = &target.remote else {
+            return;
+        };
+        match prepared {
+            Some(PreparedAsset::Thumbnail(thumb)) => {
+                remote.apply_prepared_thumbnail(hwnd, thumb, target.preview_requested.get());
+            }
+            Some(PreparedAsset::Icon(image)) => {
+                if remote.install_icon_image(hwnd, image) {
+                    remote.icon.set(Demand::Known);
+                    if target.preview_requested.get() && remote.thumbnail.borrow().is_none() {
+                        // SAFETY: hwnd is a live UI-thread proxy looked up above.
+                        let _ = unsafe { DwmInvalidateIconicBitmaps(hwnd) };
+                    }
+                }
+            }
+            None => {}
+        }
+    });
 }
 
 pub(super) fn decode_thumbnail_png(
@@ -318,7 +618,7 @@ pub(super) fn decode_thumbnail_png(
         png::ColorType::Rgba => pixels.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(info.width as usize * info.height as usize * 4);
-            for rgb in pixels.chunks_exact(3) {
+            for rgb in pixels.as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
@@ -334,8 +634,7 @@ pub(super) fn lookup(_app: &AppHandle, key: &str) -> Option<(String, HWND, Rc<Ta
         // SAFETY: only called by run_on_main_thread. Each live anchor owns its
         // subclass's Box<Rc<Group>>. No native call occurs while borrowing it.
         let group = unsafe {
-            if !GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data))
-                .as_bool()
+            if !GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data)).as_bool()
             {
                 continue;
             }
@@ -361,4 +660,51 @@ pub(in crate::shell) fn invalidate(app: &AppHandle, key: String, kind: WindowAss
             remote.changed(hwnd, &target, kind);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_while_revalidate_honors_freshness_and_retry_cooldown() {
+        let t0 = Instant::now();
+        // Missing cache refreshes immediately when idle.
+        assert!(should_refresh_thumbnail(Demand::Idle, None, None, t0));
+        // Pending captures never duplicate.
+        assert!(!should_refresh_thumbnail(Demand::Pending, None, None, t0));
+        assert!(!should_refresh_thumbnail(
+            Demand::Invalidated,
+            None,
+            None,
+            t0
+        ));
+        // Fresh cache within THUMBNAIL_FRESHNESS skips re-capture.
+        assert!(!should_refresh_thumbnail(
+            Demand::Known,
+            Some(t0),
+            None,
+            t0 + Duration::from_secs(1)
+        ));
+        // Stale cache triggers background refresh while keeping cached pixels.
+        assert!(should_refresh_thumbnail(
+            Demand::Known,
+            Some(t0),
+            None,
+            t0 + THUMBNAIL_FRESHNESS + Duration::from_millis(1)
+        ));
+        // Transient failures back off for THUMBNAIL_RETRY_COOLDOWN then retry.
+        assert!(!should_refresh_thumbnail(
+            Demand::Idle,
+            None,
+            Some(t0),
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(should_refresh_thumbnail(
+            Demand::Idle,
+            None,
+            Some(t0),
+            t0 + THUMBNAIL_RETRY_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
 }

@@ -67,6 +67,65 @@ pub(crate) fn bind_mapped_shortcut(hwnd: windows::Win32::Foundation::HWND, deskt
 #[cfg(windows)]
 pub struct Shortcut(std::sync::Mutex<Option<hotkey::Shortcut>>);
 
+static SHORTCUT_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, tauri::Error> {
+    #[cfg(windows)]
+    let en = matches!(
+        anyremote_debug_client::ui_locale(),
+        anyremote_debug_client::UiLocale::En
+    );
+    #[cfg(not(windows))]
+    let en = false;
+
+    let (open_label, settings_label, disconnect_label, quit_label) = if en {
+        (
+            "Open Launcher…",
+            "Settings…",
+            "Disconnect Remote",
+            "Quit AnyRemote",
+        )
+    } else {
+        ("打开应用启动器…", "设置…", "断开远端连接", "退出 AnyRemote")
+    };
+    let map = MenuItem::with_id(app, "map-remote-app", open_label, true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "open-settings", settings_label, true, None::<&str>)?;
+    #[cfg(windows)]
+    let disconnect_remote = MenuItem::with_id(
+        app,
+        "disconnect-remote",
+        disconnect_label,
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
+    #[cfg(windows)]
+    {
+        Menu::with_items(app, &[&map, &settings, &disconnect_remote, &quit])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = disconnect_label;
+        Menu::with_items(app, &[&map, &settings, &quit])
+    }
+}
+
+pub(crate) fn refresh_tray_menu(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id("anyremote") else {
+        return;
+    };
+    if let Ok(menu) = build_tray_menu(app)
+        && let Err(error) = tray.set_menu(Some(menu))
+    {
+        diagnostic!("Cannot refresh tray menu: {error}");
+    }
+    #[cfg(windows)]
+    if SHORTCUT_UNAVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
+        report_shortcut_unavailable(app);
+    }
+}
+
 pub fn initialize(
     app: &AppHandle,
     window: &WebviewWindow,
@@ -95,28 +154,7 @@ pub fn initialize(
         _ => {}
     });
 
-    let map = MenuItem::with_id(app, "map-remote-app", "映射远端应用…", true, None::<&str>)?;
-    #[cfg(windows)]
-    let server = MenuItem::with_id(
-        app,
-        "local-server-settings",
-        "本机被控设置…",
-        true,
-        None::<&str>,
-    )?;
-    #[cfg(windows)]
-    let disconnect_server = MenuItem::with_id(
-        app,
-        "disconnect-local-server",
-        "断开当前远端控制",
-        true,
-        None::<&str>,
-    )?;
-    let quit = MenuItem::with_id(app, "quit", "退出 AnyRemote", true, None::<&str>)?;
-    #[cfg(windows)]
-    let menu = Menu::with_items(app, &[&map, &server, &disconnect_server, &quit])?;
-    #[cfg(not(windows))]
-    let menu = Menu::with_items(app, &[&map, &quit])?;
+    let menu = build_tray_menu(app)?;
     TrayIconBuilder::with_id("anyremote")
         .icon(crate::icons::brand())
         .tooltip("AnyRemote")
@@ -124,10 +162,18 @@ pub fn initialize(
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "map-remote-app" => show_or_report(app),
+            "open-settings" => show_settings_or_report(app, "general"),
             #[cfg(windows)]
-            "local-server-settings" => show_server_or_report(app),
+            "local-server-settings" => show_settings_or_report(app, "server"),
             #[cfg(windows)]
-            "disconnect-local-server" => crate::local_server::disconnect_from_tray(app),
+            "disconnect-remote" | "disconnect-local-server" => {
+                if let Some(host) = app.try_state::<crate::host::Host>()
+                    && let Err(error) = host.disconnect_all_remotes(app)
+                {
+                    diagnostic!("Cannot disconnect remotes from tray menu: {error}");
+                }
+                crate::local_server::disconnect_from_tray(app);
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -151,6 +197,7 @@ pub fn initialize(
             Ok(shortcut) => Some(shortcut),
             Err(error) => {
                 diagnostic!("Launcher remains available without Win+R: {error}");
+                SHORTCUT_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Release);
                 report_shortcut_unavailable(app);
                 None
             }
@@ -317,7 +364,8 @@ fn compute_launcher_rect(
     let work_w = (work_right - work_left).max(0);
     let work_h = (work_bottom - work_top).max(0);
     let (width, height) = compute_launcher_size(dpi, Some((work_w, work_h)));
-    let (x, y) = compute_centered_origin(work_left, work_top, work_right, work_bottom, width, height);
+    let (x, y) =
+        compute_centered_origin(work_left, work_top, work_right, work_bottom, width, height);
     (x, y, width, height)
 }
 
@@ -489,8 +537,12 @@ fn round_native_corners(window: &WebviewWindow) -> Result<(), Box<dyn std::error
 
 #[cfg(windows)]
 fn report_shortcut_unavailable(app: &AppHandle) {
+    let tip = match anyremote_debug_client::ui_locale() {
+        anyremote_debug_client::UiLocale::ZhCn => "AnyRemote · Win+R 不可用",
+        anyremote_debug_client::UiLocale::En => "AnyRemote · Win+R unavailable",
+    };
     if let Some(tray) = app.tray_by_id("anyremote")
-        && let Err(error) = tray.set_tooltip(Some("AnyRemote · Win+R 不可用"))
+        && let Err(error) = tray.set_tooltip(Some(tip))
     {
         diagnostic!("Cannot report unavailable launcher shortcut: {error}");
     }
@@ -581,17 +633,19 @@ pub fn show_for_remote_or_report(app: &AppHandle, backend_id: &str) {
     }
 }
 
-#[cfg(windows)]
-pub fn show_server(app: &AppHandle) -> Result<(), String> {
+pub fn show_settings(app: &AppHandle, tab: &str) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
-    ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-        && let Ok(hwnd) = window.hwnd()
+    #[cfg(windows)]
     {
-        task_view.place_on_current_desktop(hwnd);
+        ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+            && let Ok(hwnd) = window.hwnd()
+        {
+            task_view.place_on_current_desktop(hwnd);
+        }
+        apply_window_mode(&window, false)?;
+        center_on_active_monitor(&window);
     }
-    apply_window_mode(&window, false)?;
-    center_on_active_monitor(&window);
     window
         .set_always_on_top(false)
         .map_err(|error| error.to_string())?;
@@ -599,14 +653,13 @@ pub fn show_server(app: &AppHandle) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     window
-        .emit("open-local-server", ())
+        .emit("open-settings", tab)
         .map_err(|error| error.to_string())
 }
 
-#[cfg(windows)]
-pub fn show_server_or_report(app: &AppHandle) {
-    if let Err(error) = show_server(app) {
-        diagnostic!("Cannot activate local server settings: {error}");
+pub fn show_settings_or_report(app: &AppHandle, tab: &str) {
+    if let Err(error) = show_settings(app, tab) {
+        diagnostic!("Cannot activate settings ({tab}): {error}");
     }
 }
 
@@ -649,7 +702,10 @@ mod tests {
     #[test]
     fn launcher_rect_scales_logical_size_by_monitor_dpi_and_clamps_to_work_area() {
         // 100% DPI (e.g. VR Glasses 1920x1040 work area): 800x508 physical px.
-        assert_eq!(compute_launcher_rect(0, 0, 1920, 1040, 96), (560, 266, 800, 508));
+        assert_eq!(
+            compute_launcher_rect(0, 0, 1920, 1040, 96),
+            (560, 266, 800, 508)
+        );
         // 200% DPI (e.g. Surface Pro 11 2880x1824 work area): 1600x1016 physical px.
         assert_eq!(
             compute_launcher_rect(0, 0, 2880, 1824, 192),
@@ -658,6 +714,9 @@ mod tests {
         // 150% DPI: 1200x762 physical px.
         assert_eq!(compute_launcher_size(144, None), (1200, 762));
         // Small work area clamps cleanly without overflowing off-screen.
-        assert_eq!(compute_launcher_rect(0, 0, 1280, 720, 192), (0, 0, 1280, 720));
+        assert_eq!(
+            compute_launcher_rect(0, 0, 1280, 720, 192),
+            (0, 0, 1280, 720)
+        );
     }
 }

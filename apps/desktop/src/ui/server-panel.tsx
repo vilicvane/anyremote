@@ -1,28 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  Copy,
-  Download,
-  KeyRound,
-  RefreshCw,
-  ShieldAlert,
-} from 'lucide-react';
-import type { LocalServerGateway } from '../domain/gateway';
-import type {
-  LocalServerSnapshot,
-  ServerConfigDraft,
-  ServerMode,
-} from '../domain/model';
+import { Copy, Download, KeyRound, RefreshCw, ShieldAlert } from 'lucide-react';
+import type { LocalServerGateway, SettingsTab } from '../domain/gateway';
+import type { LocalServerSnapshot, ServerConfigDraft } from '../domain/model';
+import { useI18n } from '../i18n/context';
 import { errorMessage } from '../state/directory';
-
-const statusText = {
-  stopped: '未开启',
-  starting: '启动中',
-  running: '待命中',
-  connected: '控制中',
-  pausedLocalTakeover: '本机已接回',
-  error: '需处理',
-} as const;
+import { SettingsHeader } from './settings-tabs';
 
 function toDraft(
   snapshot: LocalServerSnapshot,
@@ -30,7 +12,6 @@ function toDraft(
 ): ServerConfigDraft {
   return {
     enabled: snapshot.config.enabled,
-    mode: snapshot.config.mode,
     serverName: snapshot.config.serverName,
     listenAddress: snapshot.config.listenAddress,
     allowDesktop: snapshot.config.allowDesktop,
@@ -48,13 +29,16 @@ function toDraft(
 
 export function ServerPanel({
   localServer,
-  onOpenRemotes,
+  showRemotes = false,
+  onSelectTab,
   close,
 }: {
   localServer: LocalServerGateway;
-  onOpenRemotes?: () => void;
+  showRemotes?: boolean;
+  onSelectTab: (tab: SettingsTab) => void;
   close: () => void;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRef = useRef<HTMLButtonElement>(null);
@@ -161,9 +145,9 @@ export function ServerPanel({
   async function copyText(value: string, label: string) {
     try {
       await navigator.clipboard.writeText(value);
-      if (liveRef.current) setNotice(`已复制${label}`);
+      if (liveRef.current) setNotice(t.server.copied(label));
     } catch {
-      if (liveRef.current) setError(`无法复制${label}，请手动选择复制。`);
+      if (liveRef.current) setError(t.server.copyFailed(label));
     }
   }
 
@@ -185,15 +169,12 @@ export function ServerPanel({
     (serverName.trim() !== snapshot.config.serverName ||
       listenAddress.trim() !== snapshot.config.listenAddress);
 
-  const needsExclusiveSetup =
-    !!snapshot &&
-    snapshot.config.mode === 'exclusiveVirtual' &&
-    !snapshot.exclusiveReadiness.ready;
+  const needsExclusiveSetup = !!snapshot && !snapshot.exclusiveReadiness.ready;
 
   return (
     <main
       className="launcher launcher-page-transition"
-      aria-label="本机被控"
+      aria-label={t.server.pageAria}
       onKeyDown={(e) => {
         if (
           e.key === 'Escape' &&
@@ -206,59 +187,28 @@ export function ServerPanel({
         }
       }}
     >
-      <header className="remote-page-heading" data-tauri-drag-region>
-        <button
-          type="button"
-          className="launcher-clear"
-          aria-label="返回搜索"
-          title="返回搜索"
-          disabled={working}
-          onClick={close}
-        >
-          <ArrowLeft aria-hidden="true" />
-        </button>
-        {onOpenRemotes ? (
-          <div
-            className="remote-header-tabs"
-            role="tablist"
-            aria-label="管理视图"
+      <SettingsHeader
+        activeTab="server"
+        showRemotes={showRemotes}
+        showServer={true}
+        disabled={working}
+        headingRef={headingRef}
+        activeTabRef={tabRef}
+        onSelectTab={onSelectTab}
+        onClose={close}
+        trailing={
+          <button
+            type="button"
+            className="launcher-clear"
+            aria-label={t.server.refreshAria}
+            title={t.server.refreshTitle}
+            disabled={working}
+            onClick={() => void runOp(() => localServer.snapshot(), '', true)}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={false}
-              className="remote-header-tab"
-              disabled={working}
-              onClick={onOpenRemotes}
-            >
-              远端连接
-            </button>
-            <button
-              ref={tabRef}
-              type="button"
-              role="tab"
-              aria-selected={true}
-              className="remote-header-tab"
-            >
-              本机被控
-            </button>
-          </div>
-        ) : (
-          <h1 ref={headingRef} tabIndex={-1}>
-            本机被控
-          </h1>
-        )}
-        <button
-          type="button"
-          className="launcher-clear"
-          aria-label="刷新被控状态"
-          title="刷新状态"
-          disabled={working}
-          onClick={() => void runOp(() => localServer.snapshot(), '', true)}
-        >
-          <RefreshCw aria-hidden="true" />
-        </button>
-      </header>
+            <RefreshCw aria-hidden="true" />
+          </button>
+        }
+      />
 
       <div className="remote-page-body">
         <div className="server-panel-stack">
@@ -277,24 +227,28 @@ export function ServerPanel({
             <>
               <section
                 className="server-card server-hero"
-                aria-label="被控运行状态"
+                aria-label={t.server.heroAria}
               >
                 <div className="server-hero-main">
                   <div className="server-hero-title-row">
                     <span className="server-hero-title">
-                      允许受信任设备控制这台电脑
+                      {t.server.heroTitle}
                     </span>
                     <span
                       className="server-status-pill"
                       data-status={snapshot.status}
                     >
-                      {statusText[snapshot.status]}
+                      {t.server.status[snapshot.status]}
                     </span>
                   </div>
-                  <p className="server-hero-detail">{snapshot.statusDetail}</p>
+                  <p className="server-hero-detail">
+                    {t.server.statusDetail(snapshot)}
+                  </p>
                   {snapshot.candidateAddresses.length > 0 && (
                     <p className="server-hero-endpoints">
-                      本机地址：{snapshot.candidateAddresses.join(' · ')}
+                      {t.server.localAddresses(
+                        snapshot.candidateAddresses.join(' · '),
+                      )}
                     </p>
                   )}
                 </div>
@@ -302,7 +256,6 @@ export function ServerPanel({
                 <div className="server-hero-actions">
                   {snapshot.status === 'error' &&
                     snapshot.config.enabled &&
-                    snapshot.config.mode === 'exclusiveVirtual' &&
                     snapshot.exclusiveReadiness.serviceRunning && (
                       <button
                         type="button"
@@ -311,11 +264,11 @@ export function ServerPanel({
                         onClick={() =>
                           void runOp(
                             () => localServer.controlSession('restart'),
-                            '已请求重新启动虚拟屏独占会话',
+                            t.server.retryStartDone,
                           )
                         }
                       >
-                        重试启动
+                        {t.server.retryStart}
                       </button>
                     )}
                   {snapshot.status === 'pausedLocalTakeover' && (
@@ -326,15 +279,14 @@ export function ServerPanel({
                       onClick={() =>
                         void runOp(
                           () => localServer.controlSession('rearmExclusive'),
-                          '已请求重新进入虚拟屏独占待命',
+                          t.server.rearmExclusiveDone,
                         )
                       }
                     >
-                      重新进入独占待命
+                      {t.server.rearmExclusive}
                     </button>
                   )}
                   {snapshot.config.enabled &&
-                    snapshot.config.mode === 'exclusiveVirtual' &&
                     snapshot.status === 'connected' &&
                     snapshot.exclusiveReadiness.serviceRunning && (
                       <button
@@ -344,11 +296,11 @@ export function ServerPanel({
                         onClick={() =>
                           void runOp(
                             () => localServer.controlSession('returnControl'),
-                            '已将控制权交还本机控制台',
+                            t.server.returnControlDone,
                           )
                         }
                       >
-                        交还本机控制台
+                        {t.server.returnControl}
                       </button>
                     )}
                   {snapshot.activeClientCount > 0 && (
@@ -359,11 +311,11 @@ export function ServerPanel({
                       onClick={() =>
                         void runOp(
                           () => localServer.disconnectClients(),
-                          '已断开当前活动的远端控制连接',
+                          t.server.disconnectAllDone,
                         )
                       }
                     >
-                      断开所有远端
+                      {t.server.disconnectAll}
                     </button>
                   )}
                   <button
@@ -378,7 +330,9 @@ export function ServerPanel({
                       updateConfig({ enabled: !snapshot.config.enabled })
                     }
                   >
-                    {snapshot.config.enabled ? '停止被控' : '开启被控'}
+                    {snapshot.config.enabled
+                      ? t.server.stopServer
+                      : t.server.startServer}
                   </button>
                 </div>
               </section>
@@ -388,249 +342,144 @@ export function ServerPanel({
                 aria-labelledby={`${id}-mode`}
               >
                 <h2 id={`${id}-mode`} className="server-section-title">
-                  被控会话模式
+                  {t.server.sectionExclusiveTitle}
                 </h2>
-                <div
-                  className="server-mode-grid"
-                  role="radiogroup"
-                  aria-labelledby={`${id}-mode`}
-                >
-                  {(
-                    [
-                      {
-                        mode: 'directDesktop' as ServerMode,
-                        title: '当前桌面直连',
-                        desc: '共享当前已登录桌面，无需 Windows 登录密码，本机显示器保持亮屏可用。',
-                      },
-                      {
-                        mode: 'exclusiveVirtual' as ServerMode,
-                        title: '虚拟屏独占会话',
-                        desc: '无人连接时不锁屏；远端接入时按需切换独立虚拟屏并匹配 DPI，断开后自动退出回环并保持锁屏。',
-                      },
-                    ] as const
-                  ).map((item) => {
-                    const checked = snapshot.config.mode === item.mode;
-                    return (
-                      <button
-                        key={item.mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={checked}
-                        disabled={working}
-                        className="server-mode-option"
-                        data-checked={checked}
-                        onClick={() => {
-                          if (!checked) updateConfig({ mode: item.mode });
-                        }}
+                <div className="server-card server-service-card">
+                  <div className="server-service-header">
+                    <ShieldAlert aria-hidden="true" />
+                    <div>
+                      <div className="server-service-title">
+                        {t.server.serviceHeaderTitle}
+                      </div>
+                      <div className="server-service-sub">
+                        {t.server.serviceHeaderSub}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="server-readiness-grid">
+                    <div className="server-readiness-item">
+                      <span>{t.server.readinessService}</span>
+                      <span
+                        data-ready={snapshot.exclusiveReadiness.serviceRunning}
                       >
-                        <span className="server-mode-heading">
-                          <span>{item.title}</span>
-                          <span className="server-mode-tag">
-                            {checked ? '当前模式' : '切换'}
-                          </span>
-                        </span>
-                        <span className="server-mode-desc">{item.desc}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {(snapshot.config.mode === 'exclusiveVirtual' ||
-                  needsExclusiveSetup) && (
-                  <div className="server-card server-service-card">
-                    <div className="server-service-header">
-                      <ShieldAlert aria-hidden="true" />
-                      <div>
-                        <div className="server-service-title">
-                          虚拟屏独占会话环境与登录凭据
-                        </div>
-                        <div className="server-service-sub">
-                          密码仅通过本机 DPAPI
-                          加密存入系统服务保护区，不会以明文落盘。
-                        </div>
-                      </div>
+                        {snapshot.exclusiveReadiness.serviceRunning
+                          ? t.server.readinessServiceRunning
+                          : snapshot.exclusiveReadiness.serviceInstalled
+                            ? t.server.readinessServiceInstalled
+                            : t.server.readinessServicePending}
+                      </span>
                     </div>
-
-                    <div className="server-readiness-grid">
-                      <div className="server-readiness-item">
-                        <span>系统常驻服务</span>
-                        <span
-                          data-ready={
-                            snapshot.exclusiveReadiness.serviceRunning
-                          }
-                        >
-                          {snapshot.exclusiveReadiness.serviceRunning
-                            ? '运行中'
-                            : snapshot.exclusiveReadiness.serviceInstalled
-                              ? '已安装（未运行）'
-                              : '待安装'}
-                        </span>
-                      </div>
-                      <div className="server-readiness-item">
-                        <span>Windows 登录凭据</span>
-                        <span
-                          data-ready={
-                            snapshot.exclusiveReadiness.credentialConfigured
-                          }
-                        >
-                          {snapshot.exclusiveReadiness.credentialConfigured
-                            ? '已配置'
-                            : '待配置'}
-                        </span>
-                      </div>
-                      <div className="server-readiness-item">
-                        <span>系统远程桌面服务（本机回环）</span>
-                        <span
-                          data-ready={
-                            snapshot.exclusiveReadiness.rdsServiceAvailable &&
-                            snapshot.exclusiveReadiness.rdsAllowed
-                          }
-                        >
-                          {!snapshot.exclusiveReadiness.rdsServiceAvailable
-                            ? '当前系统版本不支持'
-                            : snapshot.exclusiveReadiness.rdsAllowed
-                              ? '已就绪'
-                              : '配置服务时自动开启'}
-                        </span>
-                      </div>
+                    <div className="server-readiness-item">
+                      <span>{t.server.readinessCred}</span>
+                      <span
+                        data-ready={
+                          snapshot.exclusiveReadiness.credentialConfigured
+                        }
+                      >
+                        {snapshot.exclusiveReadiness.credentialConfigured
+                          ? t.server.readinessCredReady
+                          : t.server.readinessCredPending}
+                      </span>
                     </div>
+                    <div className="server-readiness-item">
+                      <span>{t.server.readinessRds}</span>
+                      <span
+                        data-ready={
+                          snapshot.exclusiveReadiness.rdsServiceAvailable &&
+                          snapshot.exclusiveReadiness.rdsAllowed
+                        }
+                      >
+                        {!snapshot.exclusiveReadiness.rdsServiceAvailable
+                          ? t.server.readinessRdsUnsupported
+                          : snapshot.exclusiveReadiness.rdsAllowed
+                            ? t.server.readinessRdsReady
+                            : t.server.readinessRdsAutoEnable}
+                      </span>
+                    </div>
+                  </div>
 
-                    <div className="server-inline-fields">
-                      <div className="remote-field">
-                        <label htmlFor={`${id}-exc-user`}>Windows 账户</label>
-                        <input
-                          id={`${id}-exc-user`}
-                          value={exclusiveUser}
-                          onChange={(e) => {
-                            setExclusiveUser(e.target.value);
-                            setServiceFeedback(null);
-                          }}
-                          placeholder="当前登录用户名"
-                          autoComplete="off"
-                        />
-                      </div>
-                      <div className="remote-field">
-                        <label htmlFor={`${id}-exc-domain`}>域 / 主机</label>
-                        <input
-                          id={`${id}-exc-domain`}
-                          value={exclusiveDomain}
-                          onChange={(e) => {
-                            setExclusiveDomain(e.target.value);
-                            setServiceFeedback(null);
-                          }}
-                          placeholder="当前主机名或域名"
-                          autoComplete="off"
-                        />
-                      </div>
-                      <div className="remote-field">
-                        <label htmlFor={`${id}-exc-pass`}>Windows 密码</label>
-                        <input
-                          id={`${id}-exc-pass`}
-                          type="password"
-                          value={password}
-                          onChange={(e) => {
-                            setPassword(e.target.value);
-                            setServiceFeedback(null);
-                          }}
-                          placeholder={
-                            snapshot.exclusiveReadiness.credentialConfigured
-                              ? '已配置（留空则保持现有凭据）'
-                              : '输入该 Windows 账户登录密码（非 PIN）'
-                          }
-                          autoComplete="current-password"
-                        />
-                      </div>
-                      {serviceFeedback && (
-                        <p
-                          role={
-                            serviceFeedback.kind === 'error'
-                              ? 'alert'
-                              : 'status'
-                          }
-                          className={
-                            serviceFeedback.kind === 'error'
-                              ? 'server-inline-feedback server-inline-feedback-error'
-                              : 'server-inline-feedback'
-                          }
-                        >
-                          {serviceFeedback.text}
-                        </p>
-                      )}
-                      <div className="server-service-actions">
-                        {localServer.verifyCredential && (
-                          <button
-                            type="button"
-                            className="launcher-footer-button"
-                            disabled={working}
-                            onClick={() => {
-                              if (!password) {
-                                setServiceFeedback({
-                                  kind: 'error',
-                                  text: '请输入要验证的 Windows 登录密码。',
-                                });
-                                return;
-                              }
-                              const verify = localServer.verifyCredential;
-                              if (!verify || busyRef.current) return;
-                              busyRef.current = true;
-                              setWorking(true);
-                              setError('');
-                              setNotice('');
-                              setServiceFeedback(null);
-                              void (async () => {
-                                try {
-                                  const verified = await verify({
-                                    password,
-                                    exclusiveUser:
-                                      exclusiveUser.trim() || undefined,
-                                    exclusiveDomain:
-                                      exclusiveDomain.trim() || undefined,
-                                  });
-                                  if (!liveRef.current) return;
-                                  setExclusiveUser(verified.user);
-                                  setExclusiveDomain(verified.domain);
-                                  setServiceFeedback({
-                                    kind: 'ok',
-                                    text: `凭据验证通过（${verified.domain}\\${verified.user}），可用于虚拟屏独占会话`,
-                                  });
-                                } catch (cause: unknown) {
-                                  if (liveRef.current) {
-                                    setServiceFeedback({
-                                      kind: 'error',
-                                      text: errorMessage(cause),
-                                    });
-                                  }
-                                } finally {
-                                  busyRef.current = false;
-                                  if (liveRef.current) setWorking(false);
-                                }
-                              })();
-                            }}
-                          >
-                            验证凭据
-                          </button>
-                        )}
+                  <div className="server-inline-fields">
+                    <div className="remote-field">
+                      <label htmlFor={`${id}-exc-user`}>
+                        {t.server.accountLabel}
+                      </label>
+                      <input
+                        id={`${id}-exc-user`}
+                        value={exclusiveUser}
+                        onChange={(e) => {
+                          setExclusiveUser(e.target.value);
+                          setServiceFeedback(null);
+                        }}
+                        placeholder={t.server.accountPlaceholder}
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="remote-field">
+                      <label htmlFor={`${id}-exc-domain`}>
+                        {t.server.domainLabel}
+                      </label>
+                      <input
+                        id={`${id}-exc-domain`}
+                        value={exclusiveDomain}
+                        onChange={(e) => {
+                          setExclusiveDomain(e.target.value);
+                          setServiceFeedback(null);
+                        }}
+                        placeholder={t.server.domainPlaceholder}
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="remote-field">
+                      <label htmlFor={`${id}-exc-pass`}>
+                        {t.server.passwordLabel}
+                      </label>
+                      <input
+                        id={`${id}-exc-pass`}
+                        type="password"
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          setServiceFeedback(null);
+                        }}
+                        placeholder={
+                          snapshot.exclusiveReadiness.credentialConfigured
+                            ? t.server.passwordConfiguredPlaceholder
+                            : t.server.passwordInitialPlaceholder
+                        }
+                        autoComplete="current-password"
+                      />
+                    </div>
+                    {serviceFeedback && (
+                      <p
+                        role={
+                          serviceFeedback.kind === 'error' ? 'alert' : 'status'
+                        }
+                        className={
+                          serviceFeedback.kind === 'error'
+                            ? 'server-inline-feedback server-inline-feedback-error'
+                            : 'server-inline-feedback'
+                        }
+                      >
+                        {serviceFeedback.text}
+                      </p>
+                    )}
+                    <div className="server-service-actions">
+                      {localServer.verifyCredential && (
                         <button
                           type="button"
-                          className={
-                            needsExclusiveSetup
-                              ? 'launcher-footer-button launcher-primary'
-                              : 'launcher-footer-button'
-                          }
+                          className="launcher-footer-button"
                           disabled={working}
                           onClick={() => {
-                            if (
-                              !snapshot.exclusiveReadiness
-                                .credentialConfigured &&
-                              !password
-                            ) {
+                            if (!password) {
                               setServiceFeedback({
                                 kind: 'error',
-                                text: '首次启用虚拟屏独占会话请输入当前 Windows 登录密码。',
+                                text: t.server.verifyPasswordMissing,
                               });
                               return;
                             }
-                            if (busyRef.current) return;
+                            const verify = localServer.verifyCredential;
+                            if (!verify || busyRef.current) return;
                             busyRef.current = true;
                             setWorking(true);
                             setError('');
@@ -638,20 +487,22 @@ export function ServerPanel({
                             setServiceFeedback(null);
                             void (async () => {
                               try {
-                                const next = await localServer.setupService({
-                                  password: password || undefined,
+                                const verified = await verify({
+                                  password,
                                   exclusiveUser:
                                     exclusiveUser.trim() || undefined,
                                   exclusiveDomain:
                                     exclusiveDomain.trim() || undefined,
-                                  enableRds: true,
                                 });
                                 if (!liveRef.current) return;
-                                setPassword('');
-                                applySnapshot(next, true);
+                                setExclusiveUser(verified.user);
+                                setExclusiveDomain(verified.domain);
                                 setServiceFeedback({
                                   kind: 'ok',
-                                  text: '已完成系统服务与独占会话凭据配置',
+                                  text: t.server.verifySuccess(
+                                    verified.domain,
+                                    verified.user,
+                                  ),
                                 });
                               } catch (cause: unknown) {
                                 if (liveRef.current) {
@@ -667,14 +518,72 @@ export function ServerPanel({
                             })();
                           }}
                         >
-                          {snapshot.exclusiveReadiness.ready
-                            ? '更新服务与登录凭据'
-                            : '配置并启用系统服务'}
+                          {t.server.verifyButton}
                         </button>
-                      </div>
+                      )}
+                      <button
+                        type="button"
+                        className={
+                          needsExclusiveSetup
+                            ? 'launcher-footer-button launcher-primary'
+                            : 'launcher-footer-button'
+                        }
+                        disabled={working}
+                        onClick={() => {
+                          if (
+                            !snapshot.exclusiveReadiness.credentialConfigured &&
+                            !password
+                          ) {
+                            setServiceFeedback({
+                              kind: 'error',
+                              text: t.server.setupPasswordMissing,
+                            });
+                            return;
+                          }
+                          if (busyRef.current) return;
+                          busyRef.current = true;
+                          setWorking(true);
+                          setError('');
+                          setNotice('');
+                          setServiceFeedback(null);
+                          void (async () => {
+                            try {
+                              const next = await localServer.setupService({
+                                password: password || undefined,
+                                exclusiveUser:
+                                  exclusiveUser.trim() || undefined,
+                                exclusiveDomain:
+                                  exclusiveDomain.trim() || undefined,
+                                enableRds: true,
+                              });
+                              if (!liveRef.current) return;
+                              setPassword('');
+                              applySnapshot(next, true);
+                              setServiceFeedback({
+                                kind: 'ok',
+                                text: t.server.setupSuccess,
+                              });
+                            } catch (cause: unknown) {
+                              if (liveRef.current) {
+                                setServiceFeedback({
+                                  kind: 'error',
+                                  text: errorMessage(cause),
+                                });
+                              }
+                            } finally {
+                              busyRef.current = false;
+                              if (liveRef.current) setWorking(false);
+                            }
+                          })();
+                        }}
+                      >
+                        {snapshot.exclusiveReadiness.ready
+                          ? t.server.setupUpdateButton
+                          : t.server.setupEnableButton}
+                      </button>
                     </div>
                   </div>
-                )}
+                </div>
               </section>
 
               <section
@@ -683,7 +592,7 @@ export function ServerPanel({
               >
                 <div className="server-section-header">
                   <h2 id={`${id}-pair`} className="server-section-title">
-                    配对新控制设备
+                    {t.server.pairSectionTitle}
                   </h2>
                   <div className="server-section-actions">
                     <button
@@ -693,12 +602,12 @@ export function ServerPanel({
                       onClick={() =>
                         void runOp(
                           () => localServer.generatePairingCode(),
-                          '已生成 5 分钟内有效的一次性配对码',
+                          t.server.generateCodeDone,
                         )
                       }
                     >
                       <KeyRound aria-hidden="true" />
-                      生成一次性配对码
+                      {t.server.generateCode}
                     </button>
                     <button
                       type="button"
@@ -707,16 +616,18 @@ export function ServerPanel({
                       onClick={() =>
                         void runOp(async () => {
                           const savedPath =
-                            await localServer.exportPairingBundle('授权控制端');
+                            await localServer.exportPairingBundle(
+                              t.server.exportDefaultDeviceName,
+                            );
                           if (savedPath && liveRef.current) {
-                            setNotice(`已导出配对包：${savedPath}`);
+                            setNotice(t.server.exportBundleDone(savedPath));
                           }
                           return localServer.snapshot();
                         })
                       }
                     >
                       <Download aria-hidden="true" />
-                      导出单文件配对包…
+                      {t.server.exportBundle}
                     </button>
                   </div>
                 </div>
@@ -726,11 +637,11 @@ export function ServerPanel({
                     <div className="server-pairing-top">
                       <div>
                         <div className="server-pairing-label">
-                          一次性配对码（单次有效）
+                          {t.server.pairingCodeHeading}
                         </div>
                         <div
                           className="server-pairing-code"
-                          aria-label="当前配对码"
+                          aria-label={t.server.pairingCodeAria}
                         >
                           {snapshot.activePairing.code}
                         </div>
@@ -742,12 +653,12 @@ export function ServerPanel({
                           onClick={() =>
                             void copyText(
                               snapshot.activePairing!.code,
-                              '配对码',
+                              t.server.copyCodeLabel,
                             )
                           }
                         >
                           <Copy aria-hidden="true" />
-                          复制配对码
+                          {t.server.copyCode}
                         </button>
                         <button
                           type="button"
@@ -755,12 +666,12 @@ export function ServerPanel({
                           onClick={() =>
                             void copyText(
                               snapshot.activePairing!.uri,
-                              '配对链接',
+                              t.server.copyLinkLabel,
                             )
                           }
                         >
                           <Copy aria-hidden="true" />
-                          复制配对链接
+                          {t.server.copyLink}
                         </button>
                         <button
                           type="button"
@@ -769,20 +680,20 @@ export function ServerPanel({
                           onClick={() =>
                             void runOp(
                               () => localServer.clearPairingCode(),
-                              '已关闭当前配对码',
+                              t.server.closeCodeDone,
                             )
                           }
                         >
-                          关闭
+                          {t.server.closeCode}
                         </button>
                       </div>
                     </div>
                     <div className="server-pairing-meta">
-                      在控制端「添加远端」粘贴配对链接，或填写地址{' '}
-                      <code>{snapshot.activePairing.addresses[0]}</code>{' '}
-                      与上方配对码。
+                      {t.server.pairingHintBeforeAddr}
+                      <code>{snapshot.activePairing.addresses[0]}</code>
+                      {t.server.pairingHintAfterAddr}
                       {!snapshot.config.enabled &&
-                        '（请先点击上方「开启被控」以接受在线配对连接）'}
+                        t.server.pairingHintEnableNote}
                     </div>
                   </div>
                 )}
@@ -793,14 +704,17 @@ export function ServerPanel({
                 aria-labelledby={`${id}-clients`}
               >
                 <h2 id={`${id}-clients`} className="server-section-title">
-                  已授权控制设备（{snapshot.authorizedClients.length}）
+                  {t.server.clientsSectionTitle(
+                    snapshot.authorizedClients.length,
+                  )}
                 </h2>
                 {snapshot.authorizedClients.length === 0 ? (
-                  <p className="server-empty-note">
-                    尚无已授权设备。生成一次性配对码或导出配对包即可授权新的控制端。
-                  </p>
+                  <p className="server-empty-note">{t.server.clientsEmpty}</p>
                 ) : (
-                  <ul className="server-client-list" aria-label="已授权设备">
+                  <ul
+                    className="server-client-list"
+                    aria-label={t.server.clientsListAria}
+                  >
                     {snapshot.authorizedClients.map((client) => (
                       <li key={client.id} className="server-client-row">
                         <div className="remote-profile-text">
@@ -808,7 +722,9 @@ export function ServerPanel({
                             {client.name}
                           </span>
                           <span className="remote-profile-detail">
-                            指纹 {client.fingerprint.slice(0, 16)}…
+                            {t.server.fingerprintPrefix(
+                              client.fingerprint.slice(0, 16),
+                            )}
                             {client.remoteAddress
                               ? ` · ${client.remoteAddress}`
                               : ''}
@@ -818,21 +734,23 @@ export function ServerPanel({
                           className="server-client-status"
                           data-online={client.online}
                         >
-                          {client.online ? '在线' : '离线'}
+                          {client.online
+                            ? t.server.clientOnline
+                            : t.server.clientOffline}
                         </span>
                         <button
                           type="button"
                           className="launcher-footer-button remote-delete"
                           disabled={working}
-                          aria-label={`吊销 ${client.name}`}
+                          aria-label={t.server.revokeAria(client.name)}
                           onClick={() =>
                             void runOp(
                               () => localServer.revokeClient(client.id),
-                              `已吊销设备「${client.name}」`,
+                              t.server.revokeDone(client.name),
                             )
                           }
                         >
-                          吊销
+                          {t.server.revoke}
                         </button>
                       </li>
                     ))}
@@ -845,12 +763,14 @@ export function ServerPanel({
                 aria-labelledby={`${id}-settings`}
               >
                 <h2 id={`${id}-settings`} className="server-section-title">
-                  连接与权限控制
+                  {t.server.settingsSectionTitle}
                 </h2>
                 <div className="server-card server-settings-card">
                   <div className="server-inline-fields">
                     <div className="remote-field">
-                      <label htmlFor={`${id}-srv-name`}>本机名称</label>
+                      <label htmlFor={`${id}-srv-name`}>
+                        {t.server.serverNameLabel}
+                      </label>
                       <input
                         id={`${id}-srv-name`}
                         value={serverName}
@@ -859,7 +779,9 @@ export function ServerPanel({
                       />
                     </div>
                     <div className="remote-field">
-                      <label htmlFor={`${id}-srv-listen`}>监听地址</label>
+                      <label htmlFor={`${id}-srv-listen`}>
+                        {t.server.listenAddressLabel}
+                      </label>
                       <input
                         id={`${id}-srv-listen`}
                         value={listenAddress}
@@ -882,7 +804,7 @@ export function ServerPanel({
                             })
                           }
                         >
-                          保存名称与端口
+                          {t.server.saveEndpointButton}
                         </button>
                       </div>
                     )}
@@ -898,7 +820,7 @@ export function ServerPanel({
                           updateConfig({ allowDesktop: e.target.checked })
                         }
                       />
-                      允许发现现有桌面窗口与整桌面映射
+                      {t.server.allowDesktop}
                     </label>
                     <label className="server-check">
                       <input
@@ -909,7 +831,7 @@ export function ServerPanel({
                           updateConfig({ allowAppSearch: e.target.checked })
                         }
                       />
-                      允许搜索本机已安装应用
+                      {t.server.allowAppSearch}
                     </label>
                     <label className="server-check">
                       <input
@@ -920,7 +842,7 @@ export function ServerPanel({
                           updateConfig({ allowLaunchByPath: e.target.checked })
                         }
                       />
-                      允许按完整路径启动程序
+                      {t.server.allowLaunchByPath}
                     </label>
                     <label className="server-check">
                       <input
@@ -931,7 +853,7 @@ export function ServerPanel({
                           updateConfig({ allowAppAudio: e.target.checked })
                         }
                       />
-                      允许传输远端应用音频
+                      {t.server.allowAppAudio}
                     </label>
                     <label className="server-check">
                       <input
@@ -944,7 +866,7 @@ export function ServerPanel({
                           })
                         }
                       />
-                      允许剪贴板与文件交换
+                      {t.server.allowClipboardExchange}
                     </label>
                     <label className="server-check">
                       <input
@@ -957,7 +879,7 @@ export function ServerPanel({
                           })
                         }
                       />
-                      允许通行密钥（WebAuthn / Passkey）转发
+                      {t.server.allowPasskey}
                     </label>
                     <label className="server-check">
                       <input
@@ -970,50 +892,22 @@ export function ServerPanel({
                           })
                         }
                       />
-                      登录 Windows 后自动后台常驻
+                      {t.server.autoStartUserLogin}
                     </label>
-                    {snapshot.config.mode === 'exclusiveVirtual' && (
-                      <label className="server-check">
-                        <input
-                          type="checkbox"
-                          checked={snapshot.config.autoRearmExclusive}
-                          disabled={working}
-                          onChange={(e) =>
-                            updateConfig({
-                              autoRearmExclusive: e.target.checked,
-                            })
-                          }
-                        />
-                        本机接回控制台后自动重新进入独占待命
-                      </label>
-                    )}
+                    <label className="server-check">
+                      <input
+                        type="checkbox"
+                        checked={snapshot.config.autoRearmExclusive}
+                        disabled={working}
+                        onChange={(e) =>
+                          updateConfig({
+                            autoRearmExclusive: e.target.checked,
+                          })
+                        }
+                      />
+                      {t.server.autoRearmExclusive}
+                    </label>
                   </div>
-
-                  {snapshot.config.mode === 'directDesktop' &&
-                    !snapshot.exclusiveReadiness.serviceRunning && (
-                      <div className="server-direct-service-row">
-                        <span>
-                          当前以登录用户后台进程提供直连服务；如需开机即由系统常驻守护，可安装系统服务。
-                        </span>
-                        <button
-                          type="button"
-                          className="launcher-footer-button"
-                          disabled={working}
-                          onClick={() =>
-                            void runOp(
-                              () =>
-                                localServer.setupService({
-                                  enableRds: false,
-                                }),
-                              '已安装并启动系统常驻服务',
-                              true,
-                            )
-                          }
-                        >
-                          安装系统常驻服务
-                        </button>
-                      </div>
-                    )}
                 </div>
               </section>
             </>

@@ -1,11 +1,12 @@
 //! Manages Windows taskbar right-click menu (Jump List) tasks for mapped remote
 //! windows and displays, grouped by their taskbar AppUserModelID (AUMID).
 use crate::model::Directory;
+use anyremote_debug_client::UiLocale;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsStr,
     os::windows::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         mpsc::{self, Sender},
@@ -78,6 +79,7 @@ struct JumpTask {
     title: String,
     args: String,
     description: &'static str,
+    show_icon: bool,
 }
 
 enum WorkerCommand {
@@ -346,6 +348,20 @@ pub(crate) fn clear_all() {
     }
 }
 
+pub(crate) fn refresh_all() {
+    let updates = {
+        let mut guard = state().lock().unwrap_or_else(|p| p.into_inner());
+        let mut dirty: Vec<String> = guard.remote_anchors.keys().cloned().collect();
+        for entry in guard.windows.values() {
+            if !dirty.contains(&entry.aumid) {
+                dirty.push(entry.aumid.clone());
+            }
+        }
+        collect_dirty_updates(&mut guard, dirty)
+    };
+    dispatch_updates(updates);
+}
+
 fn collect_dirty_updates(state: &mut State, dirty: Vec<String>) -> Vec<(String, Vec<JumpTask>)> {
     let mut updates = Vec::new();
     for aumid in dirty {
@@ -378,23 +394,54 @@ fn collect_dirty_updates(state: &mut State, dirty: Vec<String>) -> Vec<(String, 
 }
 
 fn build_remote_anchor_tasks(anchor: &RemoteAnchorEntry) -> Vec<JumpTask> {
+    build_remote_anchor_tasks_for_locale(anchor, anyremote_debug_client::ui_locale())
+}
+
+fn build_remote_anchor_tasks_for_locale(
+    anchor: &RemoteAnchorEntry,
+    locale: UiLocale,
+) -> Vec<JumpTask> {
     let mut tasks = Vec::with_capacity(3);
     if anchor.has_display {
+        let (title, description) = match locale {
+            UiLocale::ZhCn => ("打开远端桌面", "在专属虚拟桌面中打开此远端的完整桌面"),
+            UiLocale::En => (
+                "Open Remote Desktop",
+                "Open the full remote desktop in an exclusive virtual session",
+            ),
+        };
         tasks.push(JumpTask {
-            title: "打开远端桌面".into(),
+            title: title.into(),
             args: format!("{OPEN_REMOTE_DESKTOP_ARG} {}", anchor.backend_id),
-            description: "在专属虚拟桌面中打开此远端的完整桌面",
+            description,
+            show_icon: true,
         });
     }
+    let (launcher_title, launcher_desc, disconnect_title, disconnect_desc) = match locale {
+        UiLocale::ZhCn => (
+            "打开应用启动器",
+            "唤起启动器并定位到此远端的窗口与应用列表",
+            "断开连接",
+            "断开与此远端的连接并关闭本机映射",
+        ),
+        UiLocale::En => (
+            "Open Launcher",
+            "Show the Launcher focused on this remote's windows and apps",
+            "Disconnect",
+            "Disconnect from this remote and close local mappings",
+        ),
+    };
     tasks.push(JumpTask {
-        title: "打开应用启动器".into(),
+        title: launcher_title.into(),
         args: format!("{OPEN_LAUNCHER_ARG} {}", anchor.backend_id),
-        description: "唤起启动器并定位到此远端的窗口与应用列表",
+        description: launcher_desc,
+        show_icon: true,
     });
     tasks.push(JumpTask {
-        title: "断开连接".into(),
+        title: disconnect_title.into(),
         args: format!("{DISCONNECT_REMOTE_ARG} {}", anchor.backend_id),
-        description: "断开与此远端的连接并关闭本机映射",
+        description: disconnect_desc,
+        show_icon: true,
     });
     tasks
 }
@@ -410,6 +457,14 @@ fn dispatch_updates(updates: Vec<(String, Vec<JumpTask>)>) {
 }
 
 fn build_tasks(aumid: &str, entries: &[&MappedEntry]) -> Vec<JumpTask> {
+    build_tasks_for_locale(aumid, entries, anyremote_debug_client::ui_locale())
+}
+
+fn build_tasks_for_locale(
+    aumid: &str,
+    entries: &[&MappedEntry],
+    locale: UiLocale,
+) -> Vec<JumpTask> {
     if entries.is_empty() {
         return Vec::new();
     }
@@ -419,21 +474,51 @@ fn build_tasks(aumid: &str, entries: &[&MappedEntry]) -> Vec<JumpTask> {
             UnmapTarget::Window(id) => format!("{UNMAP_WINDOW_ARG} {id}"),
             UnmapTarget::Display(id) => format!("{UNMAP_DISPLAY_ARG} {id}"),
         };
-        let description = match &entry.target {
-            UnmapTarget::Window(_) => "仅关闭本机映射窗口，远端应用保持运行",
-            UnmapTarget::Display(_) => "仅关闭本机桌面映射视图，远端会话保持运行",
+        let (title, description) = match (locale, &entry.target) {
+            (UiLocale::ZhCn, UnmapTarget::Window(_)) => {
+                ("取消映射", "仅关闭本机映射窗口，远端应用保持运行")
+            }
+            (UiLocale::ZhCn, UnmapTarget::Display(_)) => {
+                ("取消映射", "仅关闭本机桌面映射视图，远端会话保持运行")
+            }
+            (UiLocale::En, UnmapTarget::Window(_)) => (
+                "Unmap",
+                "Close only this local mapped window while keeping the remote app running",
+            ),
+            (UiLocale::En, UnmapTarget::Display(_)) => (
+                "Unmap",
+                "Close only this local desktop view while keeping the remote session running",
+            ),
         };
         return vec![JumpTask {
-            title: "取消映射".into(),
+            title: title.into(),
             args,
             description,
+            show_icon: false,
         }];
     }
     let mut tasks = Vec::with_capacity(entries.len().min(MAX_PER_WINDOW_TASKS) + 1);
+    let (all_title, all_desc, single_prefix, single_desc, fallback_window) = match locale {
+        UiLocale::ZhCn => (
+            "取消映射全部窗口",
+            "仅关闭此应用在本机的所有映射窗口，远端应用保持运行",
+            "取消映射 · ",
+            "仅关闭此本机映射窗口，远端应用保持运行",
+            "窗口",
+        ),
+        UiLocale::En => (
+            "Unmap All Windows",
+            "Close all local mapped windows for this app while keeping it running remotely",
+            "Unmap · ",
+            "Close only this local mapped window while keeping the remote app running",
+            "Window",
+        ),
+    };
     tasks.push(JumpTask {
-        title: "取消映射全部窗口".into(),
+        title: all_title.into(),
         args: format!("{UNMAP_GROUP_ARG} {aumid}"),
-        description: "仅关闭此应用在本机的所有映射窗口，远端应用保持运行",
+        description: all_desc,
+        show_icon: false,
     });
     for (index, entry) in entries.iter().take(MAX_PER_WINDOW_TASKS).enumerate() {
         let args = match &entry.target {
@@ -446,11 +531,12 @@ fn build_tasks(aumid: &str, entries: &[&MappedEntry]) -> Vec<JumpTask> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| truncate_title(s, MAX_TITLE_CHARS))
-            .unwrap_or_else(|| format!("窗口 {}", index + 1));
+            .unwrap_or_else(|| format!("{fallback_window} {}", index + 1));
         tasks.push(JumpTask {
-            title: format!("取消映射 · {label}"),
+            title: format!("{single_prefix}{label}"),
             args,
-            description: "仅关闭此本机映射窗口，远端应用保持运行",
+            description: single_desc,
+            show_icon: false,
         });
     }
     tasks
@@ -488,6 +574,66 @@ fn delete_jumplist(aumid: &str) {
     }
 }
 
+/// Builds a valid 16x16 32bpp fully transparent Windows `.ico` binary so
+/// Jump List tasks that should not show an AnyRemote glyph render cleanly
+/// without falling back to `anyremote-desktop.exe`'s icon or a broken icon.
+fn transparent_ico_bytes() -> Vec<u8> {
+    const EDGE: u32 = 16;
+    const XOR_LEN: u32 = EDGE * EDGE * 4; // 1024 bytes of 0x00 BGRA
+    const AND_LEN: u32 = EDGE * 4; // 16 rows padded to 4-byte DWORD boundary
+    const IMAGE_SIZE: u32 = 40 + XOR_LEN + AND_LEN; // BITMAPINFOHEADER + masks
+
+    let mut out = Vec::with_capacity(22 + IMAGE_SIZE as usize);
+    // ICONDIR
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    out.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+    // ICONDIRENTRY
+    out.push(EDGE as u8); // width
+    out.push(EDGE as u8); // height
+    out.push(0); // color count
+    out.push(0); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    out.extend_from_slice(&IMAGE_SIZE.to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes()); // offset
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(EDGE as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&((EDGE * 2) as i32).to_le_bytes()); // biHeight (XOR + AND)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&(XOR_LEN + AND_LEN).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&[0u8; 16]); // pels/meter + clrUsed + clrImportant
+    // XOR mask: fully transparent black
+    out.resize(out.len() + XOR_LEN as usize, 0x00);
+    // AND mask: all transparent
+    out.resize(out.len() + AND_LEN as usize, 0xff);
+    out
+}
+
+fn ensure_transparent_icon_path() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AnyRemote");
+        let _ = std::fs::create_dir_all(&base);
+        let path = base.join("empty-jumplist-task.ico");
+        let bytes = transparent_ico_bytes();
+        let needs_write = std::fs::read(&path)
+            .map(|existing| existing != bytes)
+            .unwrap_or(true);
+        if needs_write && std::fs::write(&path, &bytes).is_err() {
+            return None;
+        }
+        Some(path)
+    })
+    .clone()
+}
+
 fn apply_jumplist(exe: &Path, aumid: &str, tasks: &[JumpTask]) -> Result<()> {
     if tasks.is_empty() {
         delete_jumplist(aumid);
@@ -495,6 +641,7 @@ fn apply_jumplist(exe: &Path, aumid: &str, tasks: &[JumpTask]) -> Result<()> {
     }
     let aumid_w = wide(aumid);
     let exe_w = wide(exe.as_os_str());
+    let blank_ico_w = ensure_transparent_icon_path().map(|p| wide(p.as_os_str()));
     // SAFETY: runs on dedicated STA COM thread with valid UTF-16 parameters and COM interfaces.
     unsafe {
         let list: ICustomDestinationList =
@@ -511,7 +658,11 @@ fn apply_jumplist(exe: &Path, aumid: &str, tasks: &[JumpTask]) -> Result<()> {
             link.SetArguments(PCWSTR(args_w.as_ptr()))?;
             let desc_w = wide(task.description);
             link.SetDescription(PCWSTR(desc_w.as_ptr()))?;
-            link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0)?;
+            if task.show_icon {
+                link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0)?;
+            } else if let Some(blank) = &blank_ico_w {
+                link.SetIconLocation(PCWSTR(blank.as_ptr()), 0)?;
+            }
             let store: IPropertyStore = link.cast()?;
             store.SetValue(&PKEY_TITLE, &PROPVARIANT::from(task.title.as_str()))?;
             store.Commit()?;
@@ -559,11 +710,7 @@ mod tests {
             Some(ShellAction::OpenRemoteDesktop("backend-1".into()))
         );
         assert_eq!(
-            parse_cli_action([
-                "anyremote-desktop.exe",
-                "--disconnect-remote",
-                "backend-1"
-            ]),
+            parse_cli_action(["anyremote-desktop.exe", "--disconnect-remote", "backend-1"]),
             Some(ShellAction::DisconnectRemote("backend-1".into()))
         );
         assert_eq!(
@@ -578,29 +725,46 @@ mod tests {
 
     #[test]
     fn build_tasks_adapts_to_single_and_grouped_windows() {
-        assert!(build_tasks("AnyRemote.App.x", &[]).is_empty());
+        assert!(build_tasks_for_locale("AnyRemote.App.x", &[], UiLocale::ZhCn).is_empty());
 
         let one = MappedEntry {
             aumid: "AnyRemote.App.x".into(),
             target: UnmapTarget::Window("r1-w-1-1-10".into()),
             title: Some("Notepad".into()),
         };
-        let single = build_tasks("AnyRemote.App.x", &[&one]);
+        let single = build_tasks_for_locale("AnyRemote.App.x", &[&one], UiLocale::ZhCn);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].title, "取消映射");
         assert_eq!(single[0].args, "--unmap-window r1-w-1-1-10");
+        assert!(!single[0].show_icon);
+
+        let single_en = build_tasks_for_locale("AnyRemote.App.x", &[&one], UiLocale::En);
+        assert_eq!(single_en[0].title, "Unmap");
+        assert!(!single_en[0].show_icon);
 
         let two = MappedEntry {
             aumid: "AnyRemote.App.x".into(),
             target: UnmapTarget::Window("r1-w-1-1-11".into()),
             title: Some("非常长的中文文档窗口标题测试".repeat(4)),
         };
-        let multi = build_tasks("AnyRemote.App.x", &[&one, &two]);
+        let multi = build_tasks_for_locale("AnyRemote.App.x", &[&one, &two], UiLocale::ZhCn);
         assert_eq!(multi.len(), 3);
         assert_eq!(multi[0].title, "取消映射全部窗口");
         assert_eq!(multi[0].args, "--unmap-group AnyRemote.App.x");
         assert_eq!(multi[1].title, "取消映射 · Notepad");
         assert!(multi[2].title.starts_with("取消映射 · "));
         assert!(multi[2].title.ends_with('…'));
+        assert!(multi.iter().all(|task| !task.show_icon));
+
+        let multi_en = build_tasks_for_locale("AnyRemote.App.x", &[&one, &two], UiLocale::En);
+        assert_eq!(multi_en[0].title, "Unmap All Windows");
+        assert_eq!(multi_en[1].title, "Unmap · Notepad");
+        assert!(multi_en.iter().all(|task| !task.show_icon));
+
+        let ico = transparent_ico_bytes();
+        assert_eq!(ico.len(), 1150);
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[7], 16);
     }
 }

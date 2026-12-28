@@ -9,13 +9,16 @@
 //! open the local mapped window's system menu (including "取消映射") rather
 //! than the remote app's menu.
 use super::{Event, UNMAP_COMMAND, current, enqueue};
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, WPARAM},
-    Graphics::Gdi::ClientToScreen,
-    UI::{
-        Input::KeyboardAndMouse::{GetFocus, SetFocus},
-        WindowsAndMessaging::*,
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, POINT, WPARAM},
+        Graphics::Gdi::ClientToScreen,
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::*,
+        },
     },
+    core::w,
 };
 
 fn sync_item(menu: HMENU, command: u32, enabled: bool) {
@@ -51,6 +54,18 @@ pub(super) fn show(hwnd: HWND, screen: Option<[i32; 2]>) {
         sync_item(menu, SC_MINIMIZE, !iconic && can_minimize);
         sync_item(menu, SC_MAXIMIZE, !zoomed && can_maximize);
         sync_item(menu, SC_CLOSE, true);
+        let unmap_label = if crate::ui_locale().is_zh() {
+            w!("取消映射")
+        } else {
+            w!("Unmap")
+        };
+        let _ = ModifyMenuW(
+            menu,
+            UNMAP_COMMAND as u32,
+            MF_BYCOMMAND | MF_STRING,
+            UNMAP_COMMAND,
+            unmap_label,
+        );
         sync_item(menu, UNMAP_COMMAND as u32, true);
 
         let pos = match screen {

@@ -12,13 +12,14 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, FILETIME, GetLastError,
-            HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_WINDOW_HANDLE,
+            FILETIME, GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0,
+            WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
         System::{
             StationsAndDesktops::*,
             Threading::{
-                CreateEventW, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+                CreateEventW, CreateMutexW, GetCurrentThreadId, GetProcessTimes, OpenProcess,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent,
                 WaitForSingleObject,
             },
@@ -321,6 +322,75 @@ impl Observation {
     }
 }
 
+struct CaptureSlots {
+    in_use: Vec<bool>,
+    names: Vec<Arc<[u16]>>,
+}
+
+pub(crate) struct CaptureMarkerSlot {
+    shared: Arc<Shared>,
+    slot: usize,
+    pub(crate) property: Arc<[u16]>,
+    pub(crate) cookie: usize,
+}
+
+impl Drop for CaptureMarkerSlot {
+    fn drop(&mut self) {
+        let mut pool = self
+            .shared
+            .capture_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pool.in_use.get_mut(self.slot) {
+            *slot = false;
+        }
+    }
+}
+
+fn acquire_tracker_slot() -> (u32, Option<OwnedHandle>) {
+    for slot in 0..64u32 {
+        let name: Vec<u16> = format!("Local\\AnyRemote.WindowsControl.Slot.{slot}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: NUL-terminated local kernel mutex name; handle is closed immediately on
+        // contention or retained by Shared so the OS releases it even on abnormal exit.
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            if let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return (slot, Some(OwnedHandle(handle)));
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    (64 + (std::process::id() % 64), None)
+}
+
+fn random_cookie_salt() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    let h1 = RandomState::new().hash_one((std::process::id(), NEXT_ID.load(Ordering::Relaxed)));
+    let h2 = RandomState::new().hash_one(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    h1 ^ h2.rotate_left(31)
+}
+
+fn cookie_for(salt: u64, id: u64) -> Result<usize, Error> {
+    // Strictly odd, non-zero, bijective across the 63-bit ID space on 64-bit
+    // Windows, and unpredictable across process restarts.
+    let encoded = (id.wrapping_shl(1) | 1) ^ (salt & !1);
+    let value = encoded as usize;
+    if value == 0 {
+        return Err(Error::ObservationLost);
+    }
+    Ok(value)
+}
+
 pub(crate) struct Shared {
     pub(crate) submitted_hooks_changed: OwnedHandle,
     pub(crate) drag: crate::input::system_drag::witness::Registry,
@@ -331,7 +401,11 @@ pub(crate) struct Shared {
     changed_event: OwnedHandle,
     pub(crate) desktop: Arc<Desktop>,
     pub(crate) input_desktop: crate::desktop::Desktop,
-    property: Vec<u16>,
+    slot: u32,
+    _slot_mutex: Option<OwnedHandle>,
+    cookie_salt: u64,
+    property: Arc<[u16]>,
+    capture_slots: Mutex<CaptureSlots>,
     registration: Mutex<()>,
 }
 
@@ -410,19 +484,16 @@ impl WindowTracker {
         }
         .map_err(|e| Error::native("open observer desktop", e))?;
         let desktop = Arc::new(Desktop(desktop));
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let property: Vec<_> = format!(
-            "AnyRemote.WindowsControl.{}.{}.{}",
-            std::process::id(),
-            nonce,
-            next_id()?
-        )
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+        let (slot, slot_mutex) = acquire_tracker_slot();
+        let cookie_salt = random_cookie_salt();
+        // Reuse a single bounded slot property name per live tracker instead of
+        // minting a unique string per `(pid, nonce, window_id)`. Windows stores
+        // every distinct SetPropW string in the 16,384-entry session Global Atom
+        // Table, so unbounded per-window names exhaust the session table.
+        let property: Arc<[u16]> = format!("AnyRemote.WindowsControl.v2.{slot}\0")
+            .encode_utf16()
+            .collect::<Vec<_>>()
+            .into();
         let shared = Arc::new(Shared {
             // SAFETY: An unnamed auto-reset event shared only with our observer.
             submitted_hooks_changed: OwnedHandle(
@@ -447,7 +518,14 @@ impl WindowTracker {
             ),
             desktop,
             input_desktop,
+            slot,
+            _slot_mutex: slot_mutex,
+            cookie_salt,
             property,
+            capture_slots: Mutex::new(CaptureSlots {
+                in_use: Vec::new(),
+                names: Vec::new(),
+            }),
             registration: Mutex::new(()),
         });
         let observer = Observer::start(shared.clone())?;
@@ -580,14 +658,12 @@ impl WindowTracker {
             .map_err(|e| Error::native("retain window process", e))?,
         );
         let id = WindowId(next_id()?);
-        let cookie = usize::try_from(id.0).map_err(|_| Error::ObservationLost)?;
+        let cookie = cookie_for(shared.cookie_salt, id.0)?;
         let revision = shared
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .revision;
-        let mut property = shared.property[..shared.property.len() - 1].to_vec();
-        property.extend(format!(".{}", id.0).encode_utf16().chain(Some(0)));
         let lease = Arc::new(Lease {
             shared: shared.clone(),
             hwnd: hwnd.0 as usize,
@@ -597,7 +673,7 @@ impl WindowTracker {
             process_start_time: OnceLock::new(),
             id,
             cookie,
-            property,
+            property: Arc::clone(&shared.property),
             marked,
             retired: AtomicBool::new(false),
             escape_cancel_posted: AtomicBool::new(false),
@@ -786,13 +862,40 @@ impl TrackedWindow {
         Ok((self.0.pid, self.0.thread_id, self.0.shared.desktop.clone()))
     }
 
-    pub(crate) fn capture_marker(&self) -> Result<(Vec<u16>, usize), Error> {
+    pub(crate) fn capture_marker(&self) -> Result<CaptureMarkerSlot, Error> {
         self.ensure_marked()?;
         let id = next_id()?;
-        let cookie = usize::try_from(id).map_err(|_| Error::ObservationLost)?;
-        let mut property = self.0.property[..self.0.property.len() - 1].to_vec();
-        property.extend(format!(".capture.{id}").encode_utf16().chain(Some(0)));
-        Ok((property, cookie))
+        let cookie = cookie_for(self.0.shared.cookie_salt, id)?;
+        let mut pool = self
+            .0
+            .shared
+            .capture_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = if let Some(idx) = pool.in_use.iter().position(|used| !*used) {
+            pool.in_use[idx] = true;
+            idx
+        } else {
+            let idx = pool.in_use.len();
+            pool.in_use.push(true);
+            let name: Arc<[u16]> = format!(
+                "AnyRemote.WindowsControl.v2.{}.capture.{idx}\0",
+                self.0.shared.slot
+            )
+            .encode_utf16()
+            .collect::<Vec<_>>()
+            .into();
+            pool.names.push(name);
+            idx
+        };
+        let property = Arc::clone(&pool.names[slot]);
+        drop(pool);
+        Ok(CaptureMarkerSlot {
+            shared: Arc::clone(&self.0.shared),
+            slot,
+            property,
+            cookie,
+        })
     }
 
     pub(crate) fn same_tracker(&self, other: &Self) -> bool {
@@ -1066,10 +1169,7 @@ impl TrackedWindow {
             Ok(info) => info,
             Err(_) if !still_original => return Ok(()),
             Err(error) => {
-                return Err(Error::native(
-                    "confirm native capture cancellation",
-                    error,
-                ));
+                return Err(Error::native("confirm native capture cancellation", error));
             }
         };
 
@@ -1117,9 +1217,16 @@ impl TrackedWindow {
     /// Read live physical geometry and state, rejecting a concurrent native invalidation.
     /// This performs native queries and does not activate or move the window.
     pub fn snapshot(&self) -> Result<WindowSnapshot, Error> {
+        let _context = enter_physical_dpi()?;
+        self.snapshot_physical()
+    }
+
+    /// Same as [`Self::snapshot`], assuming the calling thread is already in
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` (used by batched discovery).
+    pub(crate) fn snapshot_physical(&self) -> Result<WindowSnapshot, Error> {
         self.validate()?;
         let before = self.0.events.load(Ordering::Acquire);
-        let mut snapshot = self.read_snapshot()?;
+        let mut snapshot = self.read_snapshot_physical()?;
         self.validate()?;
         let mut previous = self.0.geometry.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self
@@ -1152,17 +1259,7 @@ impl TrackedWindow {
         unreachable!()
     }
 
-    fn read_snapshot(&self) -> Result<WindowSnapshot, Error> {
-        // SAFETY: Changes only this thread's DPI context and restores it before returning.
-        let context =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        if context.0.is_null() {
-            return Err(Error::native(
-                "enter physical geometry DPI context",
-                windows::core::Error::from_thread(),
-            ));
-        }
-        let _context = DpiContext(context);
+    fn read_snapshot_physical(&self) -> Result<WindowSnapshot, Error> {
         let hwnd = self.hwnd();
         let mut info = WINDOWINFO {
             cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
@@ -1211,7 +1308,7 @@ impl TrackedWindow {
     }
 }
 
-struct DpiContext(DPI_AWARENESS_CONTEXT);
+pub(crate) struct DpiContext(DPI_AWARENESS_CONTEXT);
 impl Drop for DpiContext {
     fn drop(&mut self) {
         // SAFETY: Restores the context saved on this same thread.
@@ -1219,6 +1316,19 @@ impl Drop for DpiContext {
             SetThreadDpiAwarenessContext(self.0);
         }
     }
+}
+
+pub(crate) fn enter_physical_dpi() -> Result<DpiContext, Error> {
+    // SAFETY: Changes only this thread's DPI context and restores it on drop.
+    let context =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if context.0.is_null() {
+        return Err(Error::native(
+            "enter physical geometry DPI context",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    Ok(DpiContext(context))
 }
 
 struct Lease {
@@ -1230,7 +1340,7 @@ struct Lease {
     process_start_time: OnceLock<Option<u64>>,
     id: WindowId,
     cookie: usize,
-    property: Vec<u16>,
+    property: Arc<[u16]>,
     marked: bool,
     retired: AtomicBool,
     escape_cancel_posted: AtomicBool,
@@ -1601,7 +1711,7 @@ pub(crate) mod tests {
             process_start_time: OnceLock::new(),
             id: WindowId(1),
             cookie: 1,
-            property: vec![0],
+            property: Arc::from([0u16]),
             marked: true,
             retired: AtomicBool::new(false),
             escape_cancel_posted: AtomicBool::new(false),
@@ -1967,5 +2077,92 @@ pub(crate) mod tests {
             remaining.0.is_null(),
             "sibling capture must be cleared after WM_CANCELMODE"
         );
+    }
+
+    #[test]
+    fn tracker_reuses_single_property_atom_per_slot_and_isolates_concurrent_trackers() {
+        // SAFETY: hidden top-level STATIC windows owned and destroyed by this test thread.
+        let (h1, h2) = unsafe {
+            let h1 = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let h2 = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (h1, h2)
+        };
+
+        let tracker_a = WindowTracker::new().unwrap();
+        let tracker_b = WindowTracker::new().unwrap();
+        let w1_a = tracker_a.track(h1).unwrap();
+        let w2_a = tracker_a.track(h2).unwrap();
+        let w1_b = tracker_b.track(h1).unwrap();
+
+        // Within one tracker, all windows share the exact same single property
+        // name while keeping distinct odd nonzero cookies.
+        assert_eq!(w1_a.0.property.as_ref(), w2_a.0.property.as_ref());
+        assert_ne!(w1_a.0.cookie, w2_a.0.cookie);
+        // Concurrent trackers allocate distinct slot names and never clobber
+        // each other's markers on the same HWND.
+        assert_ne!(w1_a.0.property.as_ref(), w1_b.0.property.as_ref());
+        assert!(w1_a.validate().is_ok());
+        assert!(w2_a.validate().is_ok());
+        assert!(w1_b.validate().is_ok());
+
+        let slot_a = tracker_a.shared.slot;
+        drop(w1_a);
+        drop(w2_a);
+        drop(tracker_a);
+        // Dropping tracker_a releases its slot mutex immediately so the slot
+        // can be reclaimed without growing the Global Atom Table across runs.
+        let slot_name: Vec<u16> = format!("Local\\AnyRemote.WindowsControl.Slot.{slot_a}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: probe that the released slot mutex is no longer held.
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            let probe = CreateMutexW(None, false, PCWSTR(slot_name.as_ptr())).unwrap();
+            let already_held = GetLastError() == ERROR_ALREADY_EXISTS;
+            let _ = CloseHandle(probe);
+            assert!(
+                !already_held,
+                "slot {slot_a} mutex remained held after WindowTracker drop"
+            );
+        }
+        let tracker_c = WindowTracker::new().unwrap();
+        assert!(tracker_c.shared.slot < 64);
+
+        drop(w1_b);
+        drop(tracker_b);
+        drop(tracker_c);
+        // SAFETY: destroy test-owned windows.
+        unsafe {
+            let _ = DestroyWindow(h1);
+            let _ = DestroyWindow(h2);
+        }
     }
 }

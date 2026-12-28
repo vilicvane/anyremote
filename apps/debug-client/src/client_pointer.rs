@@ -2853,6 +2853,8 @@ mod tests {
             diag_cursor: crate::diagnostic_head_seq(),
             diag_wire: None,
             diag_flush_at: None,
+            last_key_was_native: false,
+            stale_owned_since: None,
             directory_dirty: false,
             last_directory: None,
         };

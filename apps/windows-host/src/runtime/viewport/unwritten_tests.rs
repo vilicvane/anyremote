@@ -43,43 +43,6 @@ fn move_source(ui: &Ui, target: &TrackedWindow) -> WindowSnapshot {
 }
 
 #[test]
-fn external_change_before_scale_keeps_natural_geometry_without_a_scale_marker() {
-    if native_test_desktop::isolated(concat!(
-        module_path!(),
-        "::external_change_before_scale_keeps_natural_geometry_without_a_scale_marker"
-    )) {
-        return;
-    }
-    native_test_desktop::run(|| {
-        let _apartment = native::Apartment::new().unwrap();
-        let _pixels = native::PhysicalPixels::new().unwrap();
-        let _permission = Permission::new(true);
-        let host = runtime();
-        let ui = Ui::new();
-        let tracker = WindowTracker::new().unwrap();
-        let target = tracker.track(ui.windows[0]).unwrap();
-        let mut source = source(&target);
-        observe(|| source.placement.begin_update());
-        let external = move_source(&ui, &target);
-        assert_eq!(
-            observe(|| source.begin_viewport_scale(192)),
-            ResizePreparation::PreservedExternal
-        );
-        assert!(!source.placement.pending_native_update());
-        assert!(!source.resize.busy());
-        observe(|| source.record_viewport_settled(false));
-        assert_eq!(
-            observe_restore(|| source.restore(&host.authority)),
-            RestoreStatus::PreservedExternal
-        );
-        assert_eq!(snapshot(&target).window, external.window);
-        assert_eq!(snapshot(&target).client, external.client);
-        // No actual display adapter is involved: this tests the pre-IOCTL
-        // Source gate and its cleanup, not an applied 192-DPI transition.
-    });
-}
-
-#[test]
 fn stable_prewrite_change_preserves_natural_geometry_and_allows_the_next_request() {
     if native_test_desktop::isolated(concat!(
         module_path!(),

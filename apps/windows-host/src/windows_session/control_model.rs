@@ -1,12 +1,7 @@
-//! Private coordinator/interactive-agent contract, shared as source.
+//! Private `AnyRemoteServer` / interactive-agent contract for Loopback RDP runs.
 use anyremote_windows_session::SessionIdentity;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-mod activity_event {
-    // The coordinator also includes the provider contract, whose isolated module
-    // uses this same source. Include the helper within each private contract.
-    include!("activity_event.rs");
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,12 +19,11 @@ pub struct AgentConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteDisplayAssignment {
-    /// The coordinator allocates its sole remote IDD monitor to this host.
-    SingleMonitor,
     /// Native headless loopback RDP session controlled via `MS-RDPEDISP` over a
     /// run-scoped service named pipe.
     LoopbackRdp { display_pipe: String },
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum InputBackend {
@@ -40,7 +34,7 @@ pub enum InputBackend {
 pub const INPUT_PREPARATION_FILE: &str = "input-preparation.json";
 pub const ACTIVATION_FILE: &str = "activation.json";
 
-/// H's timing receipt is not authentication or input authority. Its deadline is
+/// Host timing receipt is not authentication or input authority. Its deadline is
 /// Windows GetTickCount64 milliseconds, shared monotonically across processes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +45,7 @@ pub struct InputPreparation {
     pub activate_by_tick_ms: u64,
 }
 
-/// S writes this protected, single-use admission before signaling Activate.
+/// Service writes this protected, single-use admission before signaling Activate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Activation {
@@ -73,6 +67,7 @@ pub enum AgentSignal {
     InputPrepared,
     Activate,
 }
+
 impl AgentConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
         if let InputBackend::DesktopHigh { installed_broker } = &self.input_backend
@@ -100,6 +95,7 @@ impl AgentConfig {
         }
         Ok(())
     }
+
     pub fn event_name(&self, signal: AgentSignal) -> String {
         let suffix = match signal {
             AgentSignal::StartupClaim => "StartupClaim",
@@ -115,6 +111,7 @@ impl AgentConfig {
     }
 
     /// Separate from agent events: only SYSTEM/Administrators can signal Go.
+    #[allow(dead_code)]
     pub fn installation_ready_event_name(&self) -> String {
         format!(
             "Global\\AnyRemote.Session.{}.InstallationReady",
@@ -125,7 +122,10 @@ impl AgentConfig {
     /// The host may only signal this coordinator-created auto-reset event.
     /// Open with EVENT_MODIFY_STATE alone, without SYNCHRONIZE or creation rights.
     pub fn input_activity_event_name(&self) -> String {
-        activity_event::name(&self.run_id, self.generation)
+        format!(
+            "Global\\AnyRemote.Session.{}.{}.InputActivity",
+            self.run_id, self.generation
+        )
     }
 
     /// Run-scoped named pipe created by the authorized host for dynamic WebAuthn channels.
@@ -137,7 +137,3 @@ impl AgentConfig {
         )
     }
 }
-
-#[cfg(test)]
-#[path = "control_model_tests.rs"]
-mod tests;

@@ -123,7 +123,8 @@ impl TrayClickStateMachine {
             WM_LBUTTONUP => {
                 if let Some((sup_uid, at)) = self.suppressed_up {
                     self.suppressed_up = None;
-                    if sup_uid == uid && now.saturating_duration_since(at) < SUPPRESS_DBLCLICK_UP_WINDOW
+                    if sup_uid == uid
+                        && now.saturating_duration_since(at) < SUPPRESS_DBLCLICK_UP_WINDOW
                     {
                         return ClickDecision::Ignore;
                     }
@@ -313,11 +314,30 @@ fn allocate_stable_uid(seed: u32, used: &HashSet<u32>) -> u32 {
 }
 
 fn format_tooltip(icon: &RemoteTrayIcon, remote_name: &str) -> String {
+    format_tooltip_for_locale(icon, remote_name, anyremote_debug_client::ui_locale())
+}
+
+fn format_tooltip_for_locale(
+    icon: &RemoteTrayIcon,
+    remote_name: &str,
+    locale: anyremote_debug_client::UiLocale,
+) -> String {
     let title = icon.title.trim();
-    if title.is_empty() {
-        format!("远端托盘图标（{remote_name}）")
-    } else {
-        format!("{title}（远端 · {remote_name}）")
+    match locale {
+        anyremote_debug_client::UiLocale::ZhCn => {
+            if title.is_empty() {
+                format!("远端托盘图标（{remote_name}）")
+            } else {
+                format!("{title}（远端 · {remote_name}）")
+            }
+        }
+        anyremote_debug_client::UiLocale::En => {
+            if title.is_empty() {
+                format!("Remote tray icon ({remote_name})")
+            } else {
+                format!("{title} (Remote · {remote_name})")
+            }
+        }
     }
 }
 
@@ -934,13 +954,27 @@ mod tests {
             icon_url: None,
             mapped: true,
         };
-        assert_eq!(format_tooltip(&titled, "A9457"), "WeChat（远端 · A9457）");
+        assert_eq!(
+            format_tooltip_for_locale(&titled, "A9457", anyremote_debug_client::UiLocale::ZhCn),
+            "WeChat（远端 · A9457）"
+        );
+        assert_eq!(
+            format_tooltip_for_locale(&titled, "A9457", anyremote_debug_client::UiLocale::En),
+            "WeChat (Remote · A9457)"
+        );
 
         let untitled = RemoteTrayIcon {
             title: "   ".into(),
             ..titled
         };
-        assert_eq!(format_tooltip(&untitled, "A9457"), "远端托盘图标（A9457）");
+        assert_eq!(
+            format_tooltip_for_locale(&untitled, "A9457", anyremote_debug_client::UiLocale::ZhCn),
+            "远端托盘图标（A9457）"
+        );
+        assert_eq!(
+            format_tooltip_for_locale(&untitled, "A9457", anyremote_debug_client::UiLocale::En),
+            "Remote tray icon (A9457)"
+        );
     }
 
     #[test]
@@ -1014,7 +1048,12 @@ mod tests {
 
         // 3. Right click fires ContextClick immediately and cancels any pending primary click.
         assert_eq!(
-            sm.on_mouse(uid, WM_LBUTTONUP, Some([10, 20]), t0 + Duration::from_secs(1)),
+            sm.on_mouse(
+                uid,
+                WM_LBUTTONUP,
+                Some([10, 20]),
+                t0 + Duration::from_secs(1)
+            ),
             ClickDecision::ArmPrimaryTimer
         );
         assert_eq!(

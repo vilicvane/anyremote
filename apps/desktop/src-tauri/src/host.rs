@@ -204,6 +204,16 @@ impl Host {
     }
 
     #[cfg(windows)]
+    pub(crate) fn disconnect_all_remotes(&self, app: &AppHandle) -> Result<usize, String> {
+        let mut remotes = self.remotes.lock().unwrap();
+        let count = remotes.disconnect_all();
+        if count > 0 {
+            self.publish_remote(app, remotes)?;
+        }
+        Ok(count)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn remove_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let mut remotes = self.remotes.lock().unwrap();
         remotes.disconnect(id, true)?;
@@ -547,6 +557,12 @@ pub async fn read_window_asset(
 ) -> Result<crate::remote::assets::Artwork, String> {
     authorize(&view, None)?;
     let asset = host.read_remote_asset(&window_id, kind).await?;
+    if matches!(
+        asset,
+        anyremote_session::WindowAsset::Thumbnail(_) | anyremote_session::WindowAsset::Icon(_)
+    ) {
+        crate::shell::seed_remote_preview_asset(view.app_handle(), window_id, asset.clone());
+    }
     crate::remote::assets::Artwork::from_asset(asset)
 }
 
@@ -870,7 +886,12 @@ pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplis
                     .displays
                     .iter()
                     .find(|d| d.backend_id == backend_id && d.primary)
-                    .or_else(|| snapshot.displays.iter().find(|d| d.backend_id == backend_id));
+                    .or_else(|| {
+                        snapshot
+                            .displays
+                            .iter()
+                            .find(|d| d.backend_id == backend_id)
+                    });
                 let Some(display) = display else {
                     crate::launcher::show_for_remote_or_report(&handle, &backend_id);
                     return;

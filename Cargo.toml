@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "demos/terminal", "demos/video", "tools/media-bench", "apps/windows-host", "apps/debug-client", "apps/windows-text-service", "apps/windows-session-provider", "apps/windows-session-host", "apps/windows-input-broker", "apps/windows-exchange", "apps/windows-audio-render", "apps/windows-passkey"]
+members = ["crates/*", "demos/terminal", "demos/video", "tools/media-bench", "apps/windows-host", "apps/debug-client", "apps/windows-text-service", "apps/windows-input-broker", "apps/windows-exchange", "apps/windows-audio-render", "apps/windows-passkey"]
 resolver = "3"
 
 [workspace.package]

@@ -1,4 +1,6 @@
 import type {
+  AppSettings,
+  AppSettingsUpdate,
   Artwork,
   AssetKind,
   DirectorySnapshot,
@@ -16,6 +18,14 @@ import type {
   VerifiedCredentialView,
   VerifyCredentialDraft,
 } from './model';
+
+export type SettingsTab = 'manage' | 'server' | 'general';
+
+export interface AppSettingsGateway {
+  get(): Promise<AppSettings>;
+  update(patch: AppSettingsUpdate): Promise<AppSettings>;
+  subscribe?(listener: (settings: AppSettings) => void): Promise<() => void>;
+}
 
 export interface RemoteProfiles {
   list(): Promise<RemoteProfile[]>;
@@ -88,6 +98,7 @@ export interface ClientGateway {
   readonly windowAssets?: WindowAssets;
   readonly remotes?: RemoteProfiles;
   readonly localServer?: LocalServerGateway;
+  readonly settings?: AppSettingsGateway;
   readonly clipboard?: ClipboardExchange;
   setMicrophone?(token: string, enabled: boolean): Promise<void>;
   setTrayIconMapped?(iconId: string, mapped: boolean): Promise<void>;
@@ -114,5 +125,11 @@ export interface ClientGateway {
   /** A native shortcut or entry point requested a fresh launcher interaction. */
   subscribeLauncherActivation(listener: () => void): Promise<() => void>;
   /** Clicking a Remote's taskbar icon requested focusing that Remote's group. */
-  subscribeFocusRemote?(listener: (backendId: string) => void): Promise<() => void>;
+  subscribeFocusRemote?(
+    listener: (backendId: string) => void,
+  ): Promise<() => void>;
+  /** Tray or shell requested opening the Settings view on a specific tab. */
+  subscribeOpenSettings?(
+    listener: (tab: SettingsTab) => void,
+  ): Promise<() => void>;
 }

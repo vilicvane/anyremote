@@ -49,8 +49,17 @@ use windows::{
 
 const WM_UAC_FRAME: u32 = WM_APP + 76;
 const WM_UAC_CLOSE: u32 = WM_APP + 77;
-const WINDOW_TITLE: windows::core::PCWSTR = w!("AnyRemote · 远端安全桌面 (UAC)");
+const WINDOW_TITLE_ZH: windows::core::PCWSTR = w!("AnyRemote · 远端安全桌面 (UAC)");
+const WINDOW_TITLE_EN: windows::core::PCWSTR = w!("AnyRemote · Remote Secure Desktop (UAC)");
 const WINDOW_CLASS: windows::core::PCWSTR = w!("AnyRemoteUacSecureDesktopView");
+
+fn uac_window_title() -> windows::core::PCWSTR {
+    if crate::ui_locale().is_zh() {
+        WINDOW_TITLE_ZH
+    } else {
+        WINDOW_TITLE_EN
+    }
+}
 const WINDOW_CLASS_NAME: &str = "AnyRemoteUacSecureDesktopView";
 
 /// Returns `true` when `hwnd` is a live remote UAC viewer window owned by this process.
@@ -489,7 +498,7 @@ fn run_uac_window(
         CreateWindowExW(
             WS_EX_TOPMOST,
             WINDOW_CLASS,
-            WINDOW_TITLE,
+            uac_window_title(),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -950,7 +959,7 @@ mod tests {
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE,
                 WINDOW_CLASS,
-                WINDOW_TITLE,
+                uac_window_title(),
                 WS_POPUP,
                 0,
                 0,

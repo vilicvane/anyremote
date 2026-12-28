@@ -182,6 +182,107 @@
   flex: 0 0 auto;
   color: var(--launcher-muted);
 }
+.launcher-settings-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.launcher-settings-entry svg {
+  width: 15px;
+  height: 15px;
+}
+.general-card {
+  display: grid;
+  gap: 14px;
+}
+.general-setting-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.general-setting-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.general-setting-meta {
+  margin-top: 6px;
+  color: var(--launcher-accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+.general-segmented {
+  display: inline-flex;
+  flex: 0 0 auto;
+  border: 1px solid var(--launcher-line);
+  background: var(--launcher-hover);
+}
+.general-segment {
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--launcher-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.general-segment + .general-segment {
+  border-left: 1px solid var(--launcher-line);
+}
+.general-segment:hover {
+  color: var(--launcher-text);
+}
+.general-segment[aria-checked='true'] {
+  background: var(--launcher-primary);
+  color: var(--launcher-primary-ink);
+  font-weight: 600;
+}
+.general-autostart-check {
+  align-items: flex-start;
+}
+.general-autostart-check input {
+  margin-top: 3px;
+}
+.general-check-title {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.general-check-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--launcher-muted);
+  font-size: 12px;
+}
+.general-shortcuts {
+  display: grid;
+  gap: 0;
+  padding: 0 16px;
+}
+.general-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  font-size: 13px;
+}
+.general-kv-row + .general-kv-row {
+  border-top: 1px solid var(--launcher-line);
+}
+.general-kv-value {
+  color: var(--launcher-muted);
+  font-size: 12.5px;
+}
+.general-build-code {
+  padding: 2px 6px;
+  background: var(--launcher-hover);
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 12px;
+  color: var(--launcher-muted);
+}
 .remote-page-heading h1:focus {
   outline: none;
 }
@@ -388,58 +489,6 @@
   gap: 8px;
 }
 
-.server-mode-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.server-mode-option {
-  display: grid;
-  align-content: start;
-  gap: 6px;
-  padding: 14px 16px;
-  border: 1px solid var(--launcher-line);
-  background: var(--launcher-surface);
-  text-align: left;
-  cursor: pointer;
-}
-
-.server-mode-option:hover {
-  background: var(--launcher-hover);
-}
-
-.server-mode-option[data-checked='true'] {
-  border-color: var(--launcher-accent);
-  box-shadow: inset 0 0 0 1px var(--launcher-accent);
-  background: var(--launcher-hover);
-}
-
-.server-mode-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.server-mode-tag {
-  color: var(--launcher-muted);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.server-mode-option[data-checked='true'] .server-mode-tag {
-  color: var(--launcher-accent);
-}
-
-.server-mode-desc {
-  color: var(--launcher-muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
 .server-service-card {
   display: grid;
   gap: 14px;
@@ -638,18 +687,6 @@
   outline-offset: 2px;
 }
 
-.server-direct-service-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--launcher-line);
-  color: var(--launcher-muted);
-  font-size: 12.5px;
-}
-
 .remote-field-appearance {
   align-items: start;
 }
@@ -708,7 +745,10 @@
   background: transparent;
   color: var(--launcher-muted);
   cursor: pointer;
-  transition: transform 90ms ease, border-color 90ms ease, color 90ms ease;
+  transition:
+    transform 90ms ease,
+    border-color 90ms ease,
+    color 90ms ease;
 }
 .remote-color-custom:hover {
   transform: scale(1.08);
@@ -746,7 +786,6 @@
 }
 
 @container launcher (max-width: 540px) {
-  .server-mode-grid,
   .server-readiness-grid,
   .server-checks-grid {
     grid-template-columns: minmax(0, 1fr);

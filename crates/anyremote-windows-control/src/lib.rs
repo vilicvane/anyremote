@@ -21,7 +21,9 @@ mod watch;
 mod window;
 
 #[cfg(windows)]
-pub use discovery::{DesktopSnapshot, DiscoveredWindow, UnavailableWindow};
+pub use discovery::{
+    DesktopSnapshot, DiscoveredWindow, UnavailableWindow, prune_stale_legacy_properties,
+};
 #[cfg(windows)]
 pub use display::{
     DisplayId, DisplayObservation, DisplaySnapshot, DisplayTracker, TrackedDisplay,

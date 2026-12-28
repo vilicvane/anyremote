@@ -47,13 +47,9 @@ fn validate_request(request: &Request) -> Result<()> {
         request.cookie != 0 && request.cookie <= usize::MAX as u64,
         "invalid thumbnail lifetime cookie"
     );
-    let suffix = request
-        .marker
-        .strip_prefix(MARKER_PREFIX)
-        .context("invalid thumbnail marker prefix")?;
     ensure!(
-        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid thumbnail marker nonce"
+        request.marker == MARKER_NAME,
+        "invalid thumbnail marker name"
     );
     request.facts.validate_size()?;
     ensure!(request.facts.visible, Unavailable::Hidden);

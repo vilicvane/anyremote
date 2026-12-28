@@ -11,11 +11,13 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BrowserGateway } from '../adapters/browser';
 import type {
+  AppSettings,
   Artwork,
   AssetKind,
   Backend,
   DirectorySnapshot,
   InspectedCredential,
+  LanguagePreference,
   LocalServerSnapshot,
   PairRemoteDraft,
   RemoteProfileDraft,
@@ -23,19 +25,22 @@ import type {
   ServerConfigDraft,
 } from '../domain/model';
 import type {
+  AppSettingsGateway,
   ClientGateway,
   ClipboardExchange,
   LocalServerGateway,
   OpenedWindow,
 } from '../domain/gateway';
 import type { RemoteLaunchTarget, RemoteSearchResults } from '../domain/model';
-import type { RunAction } from './window-card';
+import { I18nProvider } from '../i18n/provider';
+import type { RunAction } from './primitives';
 import { Launcher } from './launcher';
 
 async function setup(
   mappedWindows: string[] = [],
   clipboard?: ClipboardExchange,
   setMicrophone?: (token: string, enabled: boolean) => Promise<void>,
+  appSettings?: AppSettingsGateway,
 ) {
   const gateway = Object.assign(new BrowserGateway(), {
     setLauncherPage: vi
@@ -92,14 +97,16 @@ async function setup(
         .finally(() => setPending(new Set()));
     };
     return (
-      <Launcher
-        snapshot={snapshot}
-        gateway={gateway}
-        pending={pending}
-        run={run}
-        onDismiss={dismiss}
-        activationCounter={activationCounter}
-      />
+      <I18nProvider settingsGateway={appSettings}>
+        <Launcher
+          snapshot={snapshot}
+          gateway={gateway}
+          pending={pending}
+          run={run}
+          onDismiss={dismiss}
+          activationCounter={activationCounter}
+        />
+      </I18nProvider>
     );
   }
   render(<Harness />);
@@ -300,7 +307,7 @@ describe('remote application launch', () => {
     await user.paste('D:\\tools\\atlas.exe');
     await user.keyboard('{Enter}');
     expect(screen.getByRole('button', { name: '正在启动…' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: '管理远端' }));
+    await user.click(screen.getByRole('button', { name: '设置' }));
     await act(async () => complete());
     expect(
       screen.getByRole('heading', { name: '管理远端' }),
@@ -945,7 +952,7 @@ describe('Windows Remote launcher', () => {
     };
     gateway.remotes.list.mockResolvedValue([profile]);
     replace(remoteDirectory);
-    await user.click(screen.getByRole('button', { name: '管理远端' }));
+    await user.click(screen.getByRole('button', { name: '设置' }));
     await user.click(
       await screen.findByRole('button', { name: '编辑 工作站' }),
     );
@@ -1937,7 +1944,6 @@ describe('online pairing and unified local server panel', () => {
     let serverState: LocalServerSnapshot = {
       config: {
         enabled: false,
-        mode: 'directDesktop',
         serverName: 'WORKSTATION',
         listenAddress: '0.0.0.0:47990',
         allowDesktop: true,
@@ -2051,7 +2057,7 @@ describe('online pairing and unified local server panel', () => {
 
     await user.click(screen.getByRole('button', { name: '开启被控' }));
     expect(localServer.saveConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ enabled: true, mode: 'directDesktop' }),
+      expect.objectContaining({ enabled: true }),
     );
     expect(
       await screen.findByRole('button', { name: '停止被控' }),
@@ -2073,7 +2079,6 @@ describe('online pairing and unified local server panel', () => {
     // Simulate local physical takeover and re-arming exclusive mode.
     serverState = {
       ...serverState,
-      config: { ...serverState.config, mode: 'exclusiveVirtual' },
       status: 'pausedLocalTakeover',
       statusDetail: '本机控制台已接回',
     };
@@ -2192,5 +2197,88 @@ describe('online pairing and unified local server panel', () => {
     expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
       '#A56EFF',
     );
+  });
+
+  it('pins the primary action button to the far right even when window actions are shown', async () => {
+    const { replace } = await setup();
+    replace(remoteDirectory);
+
+    const actionsBtn = screen.getByRole('button', { name: /^操作/ });
+    const primaryBtn = screen.getByRole('button', { name: /^聚焦窗口/ });
+    expect(
+      actionsBtn.compareDocumentPosition(primaryBtn) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('opens unified settings via Ctrl+, and switches UI language live between zh-CN and en', async () => {
+    localStorage.clear();
+    let currentSettings: AppSettings = {
+      language: 'system',
+      effectiveLanguage: 'zh-CN',
+      autostart: false,
+      buildId: 'test-build',
+    };
+    const settingsGateway: AppSettingsGateway = {
+      get: vi.fn(async () => currentSettings),
+      update: vi.fn(
+        async (draft: {
+          language?: LanguagePreference;
+          autostart?: boolean;
+        }) => {
+          const nextLang = draft.language ?? currentSettings.language;
+          currentSettings = {
+            ...currentSettings,
+            language: nextLang,
+            effectiveLanguage: nextLang === 'en' ? 'en' : 'zh-CN',
+            autostart:
+              typeof draft.autostart === 'boolean'
+                ? draft.autostart
+                : currentSettings.autostart,
+          };
+          return currentSettings;
+        },
+      ),
+    };
+    try {
+      const { replace, user } = await setup(
+        [],
+        undefined,
+        undefined,
+        settingsGateway,
+      );
+      replace(remoteDirectory);
+
+      await user.keyboard('{Control>},{/Control}');
+      expect(
+        await screen.findByRole('tab', { name: '远端连接', selected: true }),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole('tab', { name: '通用' }));
+      expect(
+        await screen.findByRole('radio', { name: '跟随系统', checked: true }),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole('radio', { name: 'English' }));
+      await waitFor(() =>
+        expect(screen.getByRole('tab', { name: 'General' })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        ),
+      );
+      expect(document.documentElement.lang).toBe('en');
+      expect(settingsGateway.update).toHaveBeenCalledWith({ language: 'en' });
+
+      await user.keyboard('{Escape}');
+      expect(
+        screen.getByRole('button', { name: 'Settings' }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /^Focus Window/ }),
+      ).toBeVisible();
+    } finally {
+      localStorage.clear();
+      document.documentElement.lang = 'zh-CN';
+    }
   });
 });

@@ -443,9 +443,8 @@ fn encoder_rate_control_policy_keeps_low_latency_preset_and_caches_max_qp() {
     use crate::VideoCodec::{H264, Hevc};
     assert_eq!(quality_vs_speed_for_codec(H264), 33);
     assert_eq!(quality_vs_speed_for_codec(Hevc), 66);
-    assert_eq!(min_qp_for_codec(H264), Some(26));
-    assert_eq!(min_qp_for_codec(Hevc), None);
-    assert_eq!(max_qp_for_bitrate(H264, [2880, 1824], 28_000_000), 51);
+    assert_eq!(max_qp_for_bitrate(H264, [2880, 1824], 28_000_000), 36);
+    assert_eq!(max_qp_for_bitrate(H264, [2880, 1824], 14_000_000), 44);
     assert_eq!(max_qp_for_bitrate(H264, [2880, 1824], 9_000_000), 51);
     assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 28_000_000), 34);
     assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 14_000_000), 42);
@@ -453,9 +452,9 @@ fn encoder_rate_control_policy_keeps_low_latency_preset_and_caches_max_qp() {
     assert_eq!(max_qp_for_bitrate(Hevc, [2880, 1824], 3_000_000), 50);
 
     let mut encoder = Encoder::new(config(), Selection::Software, None).unwrap();
-    assert_eq!(encoder.active_max_qp, Some(51));
+    assert_eq!(encoder.active_max_qp, Some(36));
     encoder.set_max_qp(None).unwrap();
-    assert_eq!(encoder.active_max_qp, Some(51));
+    assert_eq!(encoder.active_max_qp, Some(36));
     encoder.set_max_qp(Some(20)).unwrap();
     assert_eq!(encoder.active_max_qp, Some(20));
     encoder.set_max_qp(Some(5)).unwrap();
@@ -465,7 +464,7 @@ fn encoder_rate_control_policy_keeps_low_latency_preset_and_caches_max_qp() {
     encoder.set_max_qp(Some(20)).unwrap();
     assert_eq!(encoder.active_max_qp, Some(20));
     encoder.set_bitrate(1_000_000, Some(1_500_000)).unwrap();
-    assert_eq!(encoder.active_max_qp, Some(51));
+    assert_eq!(encoder.active_max_qp, Some(36));
 }
 
 #[test]
@@ -619,7 +618,11 @@ fn hardware_hevc_encode_and_d3d11_decode_roundtrip_low_latency() {
 
     // Reconfigure HEVC across non-64/non-32-aligned popup/resize dimensions
     // on the same Decoder instance (matching real attachment popup transitions).
-    for (gen_idx, dim) in [(2u64, [2880u32, 1824u32]), (3, [2890, 1830]), (4, [301, 199])] {
+    for (gen_idx, dim) in [
+        (2u64, [2880u32, 1824u32]),
+        (3, [2890, 1830]),
+        (4, [301, 199]),
+    ] {
         enc.reconfigure(
             crate::StreamDescription {
                 stream_id: 77,

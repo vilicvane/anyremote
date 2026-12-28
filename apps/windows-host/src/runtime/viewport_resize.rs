@@ -172,6 +172,7 @@ impl Worker {
 
     /// Cross-monitor placement can run arbitrary APP window procedures, just like
     /// resizing. Keep the actor responsive and retain cleanup until native return.
+    #[cfg(test)]
     pub(super) fn place(
         &mut self,
         target: &TrackedWindow,
@@ -226,6 +227,7 @@ impl Worker {
         })
     }
 
+    #[cfg(test)]
     fn submit_native(
         &mut self,
         target: &TrackedWindow,
@@ -371,6 +373,7 @@ fn run_completed<T>(
     execute(prepared)
 }
 
+#[cfg(test)]
 fn write_and_measure(
     write: impl FnOnce() -> Result<()>,
     measure: impl FnOnce() -> Result<PlacementGeometry>,

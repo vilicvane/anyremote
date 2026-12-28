@@ -2,13 +2,16 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { z } from 'zod';
 import type {
+  AppSettingsGateway,
   ClientGateway,
   ClipboardExchange,
   LocalServerGateway,
   RemoteProfiles,
+  SettingsTab,
   WindowAssets,
 } from '../domain/gateway';
 import {
+  appSettingsSchema,
   snapshotSchema,
   assetKindSchema,
   artworkSchema,
@@ -84,6 +87,16 @@ export class DesktopGateway implements ClientGateway {
       listen('open-local-server', () => listener()),
     subscribeChanged: async (listener) =>
       listen('local-server-changed', () => listener()),
+  };
+  readonly settings: AppSettingsGateway = {
+    get: async () => appSettingsSchema.parse(await invoke('get_app_settings')),
+    update: async (update) =>
+      appSettingsSchema.parse(await invoke('set_app_settings', { update })),
+    subscribe: async (listener) =>
+      listen<unknown>('app-settings-changed', (event) => {
+        const parsed = appSettingsSchema.safeParse(event.payload);
+        if (parsed.success) listener(parsed.data);
+      }),
   };
   async setMicrophone(token: string, enabled: boolean): Promise<void> {
     await invoke('set_remote_microphone', { token, enabled });
@@ -165,6 +178,18 @@ export class DesktopGateway implements ClientGateway {
   async subscribeFocusRemote(listener: (backendId: string) => void) {
     return listen<unknown>('focus-remote', (event) => {
       if (typeof event.payload === 'string' && event.payload) {
+        listener(event.payload);
+      }
+    });
+  }
+
+  async subscribeOpenSettings(listener: (tab: SettingsTab) => void) {
+    return listen<unknown>('open-settings', (event) => {
+      if (
+        event.payload === 'manage' ||
+        event.payload === 'server' ||
+        event.payload === 'general'
+      ) {
         listener(event.payload);
       }
     });

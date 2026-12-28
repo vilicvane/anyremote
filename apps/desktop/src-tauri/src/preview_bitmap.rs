@@ -41,8 +41,12 @@ impl Bitmap {
         let scale = (f64::from(max_width) / f64::from(sw))
             .min(f64::from(max_height) / f64::from(sh))
             .min(1.0);
-        let width = (f64::from(sw) * scale).round().max(1.0) as u32;
-        let height = (f64::from(sh) * scale).round().max(1.0) as u32;
+        let width = (f64::from(sw) * scale)
+            .round()
+            .clamp(1.0, f64::from(max_width)) as u32;
+        let height = (f64::from(sh) * scale)
+            .round()
+            .clamp(1.0, f64::from(max_height)) as u32;
         let (bitmap, bits) = Self::allocate(width, height)?;
         // SAFETY: allocate returns a top-down 32-bit DIB with width*height pixels.
         let output = unsafe { std::slice::from_raw_parts_mut(bits, (width * height * 4) as usize) };
@@ -116,7 +120,19 @@ impl Bitmap {
         max_width: u32,
         max_height: u32,
     ) -> Result<Self> {
-        let (width, height) = dimensions(max_width, max_height)?;
+        Self::from_icon_with_aspect(icon, max_width, max_height, None)
+    }
+
+    /// Creates a placeholder sized to match `aspect` (the remote window's real
+    /// aspect ratio when known, defaulting to 16:10), preventing Windows 11 DWM
+    /// from stretching the real thumbnail into a mismatched placeholder box.
+    pub fn from_icon_with_aspect(
+        icon: &tauri::image::Image<'_>,
+        max_width: u32,
+        max_height: u32,
+        aspect: Option<(u32, u32)>,
+    ) -> Result<Self> {
+        let (width, height) = dimensions_for_aspect(max_width, max_height, aspect)?;
         let icon_width = icon.width() as usize;
         let icon_height = icon.height() as usize;
         let expected_length = icon_width
@@ -204,11 +220,7 @@ impl Bitmap {
     /// thumbnail: an amber attention frame + top-right indicator dot when the
     /// remote window is flashing, and a bottom progress strip when it reports
     /// active taskbar progress.
-    pub fn apply_status_overlays(
-        &mut self,
-        attention: bool,
-        progress: Option<TaskbarProgress>,
-    ) {
+    pub fn apply_status_overlays(&mut self, attention: bool, progress: Option<TaskbarProgress>) {
         let w = self.width as usize;
         let h = self.height as usize;
         if w == 0 || h == 0 {
@@ -345,18 +357,32 @@ impl Drop for Bitmap {
     }
 }
 
+#[cfg(test)]
 fn dimensions(max_width: u32, max_height: u32) -> Result<(u32, u32)> {
+    dimensions_for_aspect(max_width, max_height, None)
+}
+
+fn dimensions_for_aspect(
+    max_width: u32,
+    max_height: u32,
+    aspect: Option<(u32, u32)>,
+) -> Result<(u32, u32)> {
     if max_width == 0 || max_height == 0 {
         return Err(Error::new(E_INVALIDARG, "Preview bounds must be nonzero"));
     }
 
     let width = max_width.min(1024);
     let height = max_height.min(640);
+    let (aw, ah) = aspect.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((16, 10));
 
-    Ok(if width * 10 <= height * 16 {
-        (width, (width * 10 / 16).max(1))
+    let lhs = u64::from(width) * u64::from(ah);
+    let rhs = u64::from(height) * u64::from(aw);
+    Ok(if lhs <= rhs {
+        let h = ((lhs / u64::from(aw)).max(1) as u32).min(height);
+        (width, h)
     } else {
-        ((height * 16 / 10).max(1), height)
+        let w = ((rhs / u64::from(ah)).max(1) as u32).min(width);
+        (w, height)
     })
 }
 
@@ -421,6 +447,18 @@ mod tests {
 
         assert!(dimensions(0, 100).is_err());
         assert!(dimensions(100, 0).is_err());
+        assert_eq!(
+            dimensions_for_aspect(400, 240, Some((1000, 1000))).unwrap(),
+            (240, 240)
+        );
+        assert_eq!(
+            dimensions_for_aspect(400, 240, Some((1920, 1080))).unwrap(),
+            (400, 225)
+        );
+        assert_eq!(
+            dimensions_for_aspect(400, 240, Some((900, 1600))).unwrap(),
+            (135, 240)
+        );
     }
 
     #[test]

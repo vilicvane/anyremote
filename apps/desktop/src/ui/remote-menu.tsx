@@ -14,6 +14,7 @@ import type {
   DirectorySnapshot,
   RemoteTrayIcon,
 } from '../domain/model';
+import { useI18n } from '../i18n/context';
 
 interface RemoteMenuProps {
   id?: string;
@@ -100,6 +101,7 @@ export function RemoteMenu({
   onInteract,
   onDismiss,
 }: RemoteMenuProps) {
+  const { t } = useI18n();
   const heading = useId();
   const panel = useRef<HTMLElement>(null);
   const previousBackend = useRef<string | null>(null);
@@ -171,7 +173,7 @@ export function RemoteMenu({
       <div className="launcher-panel-heading">
         <button type="button" className="launcher-back" onClick={onDismiss}>
           <ArrowLeft aria-hidden="true" />
-          <span>返回列表</span>
+          <span>{t.remoteMenu.backToList}</span>
           <kbd aria-hidden="true">Esc</kbd>
         </button>
       </div>
@@ -180,7 +182,9 @@ export function RemoteMenu({
       </h2>
       <div className="launcher-action-list remote-menu-list">
         {screens.map((screen, index) => {
-          const label = screen.mapped ? '聚焦桌面' : '打开桌面';
+          const label = screen.mapped
+            ? t.remoteMenu.focusDesktop
+            : t.remoteMenu.openDesktop;
           const name = screen.name.trim();
           const duplicate =
             name &&
@@ -188,15 +192,15 @@ export function RemoteMenu({
               (other) => other.id !== screen.id && other.name.trim() === name,
             );
           const identity = !name
-            ? `显示器 ${index + 1}`
+            ? t.remoteMenu.displayFallback(index + 1)
             : duplicate
-              ? `${name}（${index + 1}）`
+              ? t.remoteMenu.displayDuplicate(name, index + 1)
               : name;
           const title = multiple ? `${label} · ${identity}` : label;
           const busy = pending.has(screen.id);
           const pendingLabel = screen.mapped
-            ? '正在聚焦桌面…'
-            : '正在打开桌面…';
+            ? t.remoteMenu.focusingDesktop
+            : t.remoteMenu.openingDesktop;
           const visibleLabel = busy ? pendingLabel : label;
           return (
             <div className="remote-menu-display" key={screen.id}>
@@ -217,7 +221,7 @@ export function RemoteMenu({
                   </span>
                   {multiple && (
                     <span className="launcher-meta">
-                      {screen.primary && '主显示器 · '}
+                      {screen.primary && t.remoteMenu.primaryPrefix}
                       {screen.width} × {screen.height}
                     </span>
                   )}
@@ -228,8 +232,12 @@ export function RemoteMenu({
                   type="button"
                   className="remote-menu-more"
                   data-display-actions={screen.id}
-                  aria-label={multiple ? `${identity}的桌面操作` : '桌面操作'}
-                  title="桌面操作"
+                  aria-label={
+                    multiple
+                      ? t.remoteMenu.desktopActionsFor(identity)
+                      : t.remoteMenu.desktopActions
+                  }
+                  title={t.remoteMenu.desktopActions}
                   aria-disabled={busy}
                   onClick={() => {
                     if (!busy) onDisplayActions(screen.id);
@@ -253,7 +261,9 @@ export function RemoteMenu({
                 }}
               >
                 <Plug aria-hidden="true" />
-                <span className="launcher-title">连接远端</span>
+                <span className="launcher-title">
+                  {t.remoteMenu.connectRemote}
+                </span>
               </button>
             )}
             {handoff && (
@@ -266,7 +276,9 @@ export function RemoteMenu({
                 }}
               >
                 <MonitorUp aria-hidden="true" />
-                <span className="launcher-title">将会话控制权交还远端电脑</span>
+                <span className="launcher-title">
+                  {t.remoteMenu.returnControl}
+                </span>
               </button>
             )}
             {onEdit && (
@@ -276,7 +288,9 @@ export function RemoteMenu({
                 onClick={onEdit}
               >
                 <Pencil aria-hidden="true" />
-                <span className="launcher-title">编辑配置</span>
+                <span className="launcher-title">
+                  {t.remoteMenu.editConfig}
+                </span>
               </button>
             )}
             {onManage && (
@@ -286,29 +300,33 @@ export function RemoteMenu({
                 onClick={onManage}
               >
                 <Settings2 aria-hidden="true" />
-                <span className="launcher-title">管理远端</span>
+                <span className="launcher-title">
+                  {t.remoteMenu.manageRemotes}
+                </span>
               </button>
             )}
           </div>
         )}
         {showTrays && (
           <div className="remote-menu-trays">
-            <div className="launcher-action-group">远端托盘图标</div>
+            <div className="launcher-action-group">
+              {t.remoteMenu.traySectionTitle}
+            </div>
             {trayState === 'loading' ? (
               <p role="status" className="remote-menu-note">
-                正在读取远端托盘图标…
+                {t.remoteMenu.trayLoading}
               </p>
             ) : trays.length === 0 ? (
               <p role="status" className="remote-menu-note">
-                当前远端没有活动的托盘图标
+                {t.remoteMenu.trayEmpty}
               </p>
             ) : (
               trays.map((icon) => {
                 const busy = pending.has(icon.id) || !onToggleTrayIcon;
                 const subtitle = pending.has(icon.id)
                   ? icon.mapped
-                    ? '正在取消映射…'
-                    : '正在映射到本机托盘…'
+                    ? t.remoteMenu.trayUnmapping
+                    : t.remoteMenu.trayMapping
                   : icon.appName && icon.appName !== icon.title
                     ? icon.appName
                     : undefined;
@@ -348,7 +366,7 @@ export function RemoteMenu({
                       )}
                     </span>
                     <span className="remote-tray-status">
-                      {icon.mapped && <span>已映射</span>}
+                      {icon.mapped && <span>{t.remoteMenu.trayMapped}</span>}
                     </span>
                   </button>
                 );
@@ -360,10 +378,10 @@ export function RemoteMenu({
           <p role="status" className="launcher-action-group">
             {backend.description ||
               {
-                online: '已连接',
-                offline: '未连接',
-                connecting: '正在连接',
-                restricted: '会话受限',
+                online: t.remoteMenu.statusOnline,
+                offline: t.remoteMenu.statusOffline,
+                connecting: t.remoteMenu.statusConnecting,
+                restricted: t.remoteMenu.statusRestricted,
               }[backend.status]}
           </p>
         )}

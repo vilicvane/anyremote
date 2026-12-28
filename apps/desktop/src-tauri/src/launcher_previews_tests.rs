@@ -332,11 +332,13 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
                 window_id: "editor-window".into(),
                 title: "Editor".into(),
                 application_id: "code".into(),
+                aspect_size: None,
             },
             Entry {
                 window_id: "music-window".into(),
                 title: "Music".into(),
                 application_id: "music".into(),
+                aspect_size: None,
             },
         ],
         callback,
@@ -563,6 +565,7 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
             window_id: format!("target-{i}"),
             title: format!("Title {i}"),
             application_id: "code".into(),
+            aspect_size: None,
         })
         .collect();
     let clicked = Rc::new(RefCell::new(Vec::new()));
@@ -792,7 +795,10 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
     ANCHORS.with_borrow_mut(|map| {
         map.insert("remote-a".into(), anchor.clone());
     });
-    anchor.attention_windows.borrow_mut().insert("keep-me".into());
+    anchor
+        .attention_windows
+        .borrow_mut()
+        .insert("keep-me".into());
     anchor
         .attention_windows
         .borrow_mut()
@@ -820,6 +826,7 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
         window_id: "keep-me".into(),
         title: "Keep".into(),
         application_id: "app".into(),
+        aspect_size: None,
     }]);
     assert!(is_window_attention("remote-a", "keep-me"));
     assert!(!is_window_attention("remote-a", "mapped-now"));
@@ -839,4 +846,12 @@ fn remote_anchor_only_shows_for_connected_or_restricted_backends() {
     assert!(should_show_remote_anchor("restricted"));
     assert!(!should_show_remote_anchor("connecting"));
     assert!(!should_show_remote_anchor("offline"));
+}
+
+#[test]
+fn proxy_window_size_preserves_window_aspect_ratio_within_bounds() {
+    assert_eq!(fit_proxy_window_size(None), (640, 400));
+    assert_eq!(fit_proxy_window_size(Some((1920, 1080))), (640, 360));
+    assert_eq!(fit_proxy_window_size(Some((1000, 1000))), (480, 480));
+    assert_eq!(fit_proxy_window_size(Some((900, 1600))), (270, 480));
 }

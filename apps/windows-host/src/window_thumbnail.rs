@@ -53,7 +53,7 @@ const MAX_REQUEST: usize = 4096;
 const MAX_REPLY: usize = 512 * 1024;
 const TASK_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
-const MARKER_PREFIX: &str = "AnyRemote.CatalogThumbnail.";
+const MARKER_NAME: &str = "AnyRemote.CatalogThumbnail.v2";
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static UNHEALTHY: AtomicBool = AtomicBool::new(false);
 
@@ -267,17 +267,13 @@ struct Marker {
 impl Marker {
     fn new(target: &TrackedWindow) -> Result<Self> {
         target.validate()?;
-        let mut nonce = [0_u8; 24];
+        let mut nonce = [0_u8; 8];
         // SAFETY: system RNG fills a fixed writable buffer, without key material.
         unsafe { BCryptGenRandom(None, &mut nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok() }?;
-        let name = format!(
-            "{MARKER_PREFIX}{}",
-            nonce[..16]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        let cookie = u64::from_le_bytes(nonce[16..].try_into().unwrap()) as usize | 1;
+        // Reuse one constant property name with a random 64-bit cookie so
+        // repeated thumbnail reads never grow the session Global Atom Table.
+        let name = MARKER_NAME.to_owned();
+        let cookie = u64::from_le_bytes(nonce) as usize | 1;
         let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
         // SAFETY: only an independently authorized, validated HWND receives this
         // unique data property. UIPI/access failure is propagated, never bypassed.

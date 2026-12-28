@@ -366,6 +366,20 @@ impl Remotes {
         Ok(())
     }
 
+    pub fn disconnect_all(&mut self) -> usize {
+        let now = Instant::now();
+        let active_ids: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.desired_online || entry.active_or_waking(now))
+            .map(|entry| entry.config.backend_id.clone())
+            .collect();
+        for id in &active_ids {
+            let _ = self.disconnect(id, false);
+        }
+        active_ids.len()
+    }
+
     fn schedule(
         &mut self,
         address: SocketAddr,

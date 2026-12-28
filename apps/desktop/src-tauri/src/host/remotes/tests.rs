@@ -232,6 +232,39 @@ fn desired_online_schedules_bounded_backoff_and_halts_on_revocation_or_manual_di
 }
 
 #[test]
+fn disconnect_all_retires_active_and_reconnecting_remotes_and_leaves_idle_ones_alone() {
+    let mut remotes = Remotes::default();
+    let a = config("first", 4001);
+    let b = config("second", 4002);
+    let c = config("idle", 4003);
+    let attempt_a = register(&mut remotes, &a);
+    let attempt_b = register(&mut remotes, &b);
+    remotes.install(c.clone()).unwrap();
+
+    remotes.set_desired_online("first", true).unwrap();
+    remotes.set_desired_online("second", true).unwrap();
+    assert!(
+        remotes
+            .observe("first", attempt_a, snapshot(&a, attempt_a))
+            .changed
+    );
+    let dropped_b = remotes.observe("second", attempt_b, b.directory("offline", "网络闪断"));
+    let (gen_b, _) = dropped_b.reconnect.unwrap();
+
+    assert_eq!(remotes.disconnect_all(), 2);
+    assert!(!remotes.should_reconnect("second", gen_b));
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].status,
+        "offline"
+    );
+    assert_eq!(
+        remotes.entry("second").unwrap().directory.backends[0].status,
+        "offline"
+    );
+    assert_eq!(remotes.disconnect_all(), 0);
+}
+
+#[test]
 fn returning_control_to_local_halts_auto_reconnect_and_allows_manual_reconnect_later() {
     let mut remotes = Remotes::default();
     let a = config("first", 4001);

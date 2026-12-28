@@ -73,29 +73,12 @@ impl Viewports {
         anchor: u64,
         member: &Member,
         thread: u32,
-        authority: &Authority,
+        _authority: &Authority,
         cancel: &Arc<AtomicBool>,
     ) -> Result<()> {
         let id = member.entry.attachment;
         if self.layout_source(anchor, id).is_none() {
-            let console_origin = match self.twins.as_ref() {
-                Some(WorkspaceTwins::Console(console)) => {
-                    let area = WorkArea::for_window(&member.target)?;
-                    let snap = member.target.snapshot()?;
-                    if console.is_twin_device(&area.device) {
-                        Some(ConsoleOrigin::BornOnTwin)
-                    } else {
-                        Some(ConsoleOrigin::Physical {
-                            device: area.device,
-                            window: snap.window,
-                            maximized: snap.maximized,
-                        })
-                    }
-                }
-                _ => None,
-            };
-            let captured =
-                Source::capture_with_origin(&member.target, thread, false, console_origin)?;
+            let captured = Source::capture(&member.target, thread, false)?;
             if id == anchor {
                 self.source = Some(captured);
             } else {
@@ -112,13 +95,7 @@ impl Viewports {
                 && source.layout_write.is_none(),
             "layout member is changing"
         );
-        if let Some(display) = &mut source.display {
-            display.observe(authority, Some(&source.target))?;
-        }
-        source.modes.before_update(
-            &source.target,
-            source.display.is_none() && !source.route.owns_connector(),
-        )?;
+        source.modes.before_update(&source.target, true)?;
         source.placement.begin_update()?;
         ensure!(
             source

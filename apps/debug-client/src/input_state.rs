@@ -330,6 +330,27 @@ impl InputState {
     pub fn reconcile_released(&mut self, held: impl FnMut(anyremote_input::KeyIdentity) -> bool) {
         self.keyboard.reconcile_released(held);
     }
+    pub fn owns_key(&self, key: anyremote_input::KeyIdentity) -> bool {
+        self.keyboard.owns_key(key)
+    }
+    pub fn has_owned_keys(&self) -> bool {
+        self.keyboard.has_owned_keys()
+    }
+    pub fn reconcile_released_owned(
+        &mut self,
+        forwarding: bool,
+        is_down: impl FnMut(anyremote_input::KeyIdentity) -> bool,
+    ) -> Result<usize> {
+        let events = self.keyboard.reconcile_released_owned(forwarding, is_down);
+        let count = events.len();
+        if self.keys.len() + count > KEY_LIMIT {
+            bail!("keyboard queue overflow; release required before further input");
+        }
+        for event in events {
+            self.keys.push_back((event, 0));
+        }
+        Ok(count)
+    }
     pub fn has_keyboard_blockers(&self) -> bool {
         self.keyboard.has_blockers()
     }
@@ -791,9 +812,9 @@ impl InputState {
             return Ok(Vec::new());
         };
         let fresh = barrier.admits(header, windows);
-        let no_activate_overlay = windows.iter().any(|w| {
-            w.window_id == barrier.window && w.floating_overlay && w.no_activate
-        });
+        let no_activate_overlay = windows
+            .iter()
+            .any(|w| w.window_id == barrier.window && w.floating_overlay && w.no_activate);
         let foreground = foreground && crate::input_gate::input_ready(&header.mapping);
         let compatible = self.gesture.iter().all(|g| {
             g.attachment == header.attachment

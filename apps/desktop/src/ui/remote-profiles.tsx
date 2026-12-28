@@ -7,8 +7,9 @@ import {
   Pencil,
   Plus,
 } from 'lucide-react';
-import type { ClientGateway } from '../domain/gateway';
+import type { ClientGateway, SettingsTab } from '../domain/gateway';
 import type { Backend, RemoteProfile } from '../domain/model';
+import { useI18n } from '../i18n/context';
 import { errorMessage } from '../state/directory';
 import { RemoteMark } from './remote-mark';
 import {
@@ -17,6 +18,7 @@ import {
   nextUnusedRemoteColor,
   resolveRemoteColorHex,
 } from './remote-theme';
+import { SettingsHeader } from './settings-tabs';
 import './remote-profiles.css';
 
 type Remotes = NonNullable<ClientGateway['remotes']>;
@@ -71,6 +73,7 @@ function RemoteForm({
   saved: (profile: RemoteProfile) => Promise<void>;
   removed: () => void;
 }) {
+  const { t } = useI18n();
   const id = useId();
   const canPair = !profile && !!remotes.pair;
   const [formMode, setFormMode] = useState<'pair' | 'file'>(
@@ -156,13 +159,13 @@ function RemoteForm({
     if (formMode === 'pair' && remotes.pair) {
       const trimmedInput = pairingInput.trim();
       if (!trimmedInput) {
-        setError('请输入远端连接地址或粘贴 anyremote://pair?... 配对链接。');
+        setError(t.profiles.errMissingPairInput);
         pairingInputRef.current?.focus();
         return;
       }
       const isUri = trimmedInput.toLowerCase().startsWith('anyremote://pair?');
       if (!isUri && !pairingCode.trim()) {
-        setError('请输入被控端显示的 12 位一次性配对码。');
+        setError(t.profiles.errMissingPairCode);
         pairingCodeRef.current?.focus();
         return;
       }
@@ -182,7 +185,7 @@ function RemoteForm({
       return;
     }
     if (!identity) {
-      setError('请选择这个远端的客户端身份文件。');
+      setError(t.profiles.errMissingIdentity);
       picker.current?.focus();
       return;
     }
@@ -222,12 +225,11 @@ function RemoteForm({
         }}
       >
         <header className="remote-page-heading" data-tauri-drag-region>
-          <h1>删除远端</h1>
+          <h1>{t.profiles.deleteTitle}</h1>
         </header>
         <div className="remote-page-body">
           <p className="remote-confirm">
-            从这台电脑移除「{profile.name}」？
-            {active && '该远端的连接和窗口映射将关闭。'}
+            {t.profiles.deleteConfirm(profile.name, active)}
           </p>
           {error && (
             <p role="alert" className="remote-confirm remote-form-error">
@@ -242,7 +244,7 @@ function RemoteForm({
             onClick={cancel}
             disabled={working}
           >
-            取消
+            {t.profiles.cancel}
           </button>
           <button
             className="launcher-footer-button remote-danger"
@@ -254,7 +256,7 @@ function RemoteForm({
               })
             }
           >
-            确认删除
+            {t.profiles.confirmDelete}
           </button>
         </footer>
       </div>
@@ -274,9 +276,9 @@ function RemoteForm({
           onClick={() => {
             if (!working) back();
           }}
-          name="返回"
+          name={t.profiles.back}
         />
-        <h1>{profile ? '编辑远端' : '添加远端'}</h1>
+        <h1>{profile ? t.profiles.editTitle : t.profiles.addTitle}</h1>
       </header>
       <div className="remote-page-body">
         <form
@@ -291,7 +293,7 @@ function RemoteForm({
             <div
               className="remote-mode-tabs"
               role="tablist"
-              aria-label="添加方式"
+              aria-label={t.profiles.addMethodAria}
             >
               <button
                 type="button"
@@ -304,7 +306,7 @@ function RemoteForm({
                   setFormMode('pair');
                 }}
               >
-                配对码连接
+                {t.profiles.modePair}
               </button>
               <button
                 type="button"
@@ -317,19 +319,21 @@ function RemoteForm({
                   setFormMode('file');
                 }}
               >
-                导入配对包 / 身份文件
+                {t.profiles.modeFile}
               </button>
             </div>
           )}
           <div className="remote-field">
-            <label htmlFor={id + '-name'}>名称</label>
+            <label htmlFor={id + '-name'}>{t.profiles.nameLabel}</label>
             <input
               ref={first}
               id={id + '-name'}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={
-                formMode === 'pair' ? '可选（默认采用远端主机名）' : '工作电脑'
+                formMode === 'pair'
+                  ? t.profiles.namePairPlaceholder
+                  : t.profiles.nameFilePlaceholder
               }
               required={formMode === 'file'}
               autoComplete="off"
@@ -338,7 +342,9 @@ function RemoteForm({
           {formMode === 'pair' ? (
             <>
               <div className="remote-field">
-                <label htmlFor={id + '-pair-input'}>地址或链接</label>
+                <label htmlFor={id + '-pair-input'}>
+                  {t.profiles.pairInputLabel}
+                </label>
                 <input
                   ref={pairingInputRef}
                   id={id + '-pair-input'}
@@ -356,20 +362,22 @@ function RemoteForm({
                       }
                     }
                   }}
-                  placeholder="192.168.1.10:47990 或 anyremote://pair?..."
+                  placeholder={t.profiles.pairInputPlaceholder}
                   required
                   autoComplete="off"
                   spellCheck={false}
                 />
               </div>
               <div className="remote-field">
-                <label htmlFor={id + '-pair-code'}>一次性配对码</label>
+                <label htmlFor={id + '-pair-code'}>
+                  {t.profiles.pairCodeLabel}
+                </label>
                 <input
                   ref={pairingCodeRef}
                   id={id + '-pair-code'}
                   value={pairingCode}
                   onChange={(e) => setPairingCode(e.target.value.toUpperCase())}
-                  placeholder="ABCD-EFGH-JKLM"
+                  placeholder={t.profiles.pairCodePlaceholder}
                   required={
                     !pairingInput
                       .trim()
@@ -384,12 +392,14 @@ function RemoteForm({
           ) : (
             <>
               <div className="remote-field">
-                <label htmlFor={id + '-address'}>连接地址</label>
+                <label htmlFor={id + '-address'}>
+                  {t.profiles.addressLabel}
+                </label>
                 <input
                   id={id + '-address'}
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  placeholder="192.168.1.10:47990"
+                  placeholder={t.profiles.addressPlaceholder}
                   required
                   disabled={active}
                   autoComplete="off"
@@ -397,14 +407,20 @@ function RemoteForm({
                 />
               </div>
               <div className="remote-field">
-                <label htmlFor={id + '-identity'}>身份文件</label>
+                <label htmlFor={id + '-identity'}>
+                  {t.profiles.identityLabel}
+                </label>
                 <button
                   ref={picker}
                   id={id + '-identity'}
                   type="button"
                   className="identity-picker"
                   title={identity || undefined}
-                  aria-label={identity ? '更换身份文件' : '选择身份文件'}
+                  aria-label={
+                    identity
+                      ? t.profiles.changeIdentityAria
+                      : t.profiles.pickIdentityAria
+                  }
                   disabled={active}
                   aria-disabled={working || active}
                   onClick={() => void pick()}
@@ -414,20 +430,20 @@ function RemoteForm({
                     {identity
                       ? identity.split(/[\\/]/).pop()
                       : remotes.inspectIdentity
-                        ? '选择 .anyremote.json 或 client.json…'
-                        : '选择 client.json…'}
+                        ? t.profiles.pickBundlePlaceholder
+                        : t.profiles.pickClientPlaceholder}
                   </span>
                 </button>
               </div>
               {isBundle && (
                 <p className="remote-field-note">
-                  已识别单文件配对包，保存后将自动提取并托管客户端身份。
+                  {t.profiles.bundleDetectedNote}
                 </p>
               )}
             </>
           )}
           <div className="remote-field remote-field-appearance">
-            <label>标识颜色</label>
+            <label>{t.profiles.colorLabel}</label>
             <div className="remote-appearance-editor">
               <div className="remote-appearance-top">
                 <RemoteMark
@@ -440,20 +456,22 @@ function RemoteForm({
                 <div
                   className="remote-color-swatches"
                   role="radiogroup"
-                  aria-label="远端标识配色"
+                  aria-label={t.profiles.colorGroupAria}
                 >
                   {REMOTE_COLOR_PRESETS.map((preset) => {
                     const selected =
                       color.toLowerCase() === preset.key ||
                       color.toUpperCase() === preset.hex;
+                    const colorLabel =
+                      t.profiles.colors[preset.key] ?? preset.label;
                     return (
                       <button
                         key={preset.key}
                         type="button"
                         role="radio"
                         aria-checked={selected}
-                        aria-label={preset.label}
-                        title={preset.label}
+                        aria-label={colorLabel}
+                        title={colorLabel}
                         className="remote-color-swatch"
                         style={{ backgroundColor: preset.hex }}
                         disabled={working}
@@ -473,7 +491,7 @@ function RemoteForm({
                     return (
                       <label
                         className="remote-color-custom"
-                        title="自定义颜色"
+                        title={t.profiles.customColor}
                         data-active={isCustomColor}
                         style={
                           isCustomColor
@@ -488,7 +506,7 @@ function RemoteForm({
                       >
                         <input
                           type="color"
-                          aria-label="自定义颜色"
+                          aria-label={t.profiles.customColor}
                           value={customHex}
                           disabled={working}
                           onChange={(e) =>
@@ -513,12 +531,10 @@ function RemoteForm({
               checked={auto}
               onChange={(e) => setAuto(e.target.checked)}
             />
-            启动时自动连接
+            {t.profiles.autoConnectLabel}
           </label>
           {active && (
-            <p className="remote-field-note">
-              断开后可更换连接地址和身份文件。
-            </p>
+            <p className="remote-field-note">{t.profiles.activeEndpointNote}</p>
           )}
           {error && (
             <p role="alert" className="remote-form-error">
@@ -538,7 +554,7 @@ function RemoteForm({
               setConfirming(true);
             }}
           >
-            删除远端
+            {t.profiles.deleteTitle}
           </button>
         )}
         <button
@@ -547,7 +563,7 @@ function RemoteForm({
           disabled={working}
           onClick={back}
         >
-          取消
+          {t.profiles.cancel}
         </button>
         <button
           type="submit"
@@ -555,35 +571,41 @@ function RemoteForm({
           aria-disabled={working}
           className="launcher-footer-button launcher-primary"
         >
-          {profile ? '保存' : formMode === 'pair' ? '配对并连接' : '保存并连接'}
+          {profile
+            ? t.profiles.save
+            : formMode === 'pair'
+              ? t.profiles.pairAndConnect
+              : t.profiles.saveAndConnect}
         </button>
       </footer>
     </div>
   );
 }
 
-const statusLabel = {
-  online: '已连接',
-  offline: '未连接',
-  connecting: '连接中',
-  restricted: '受限',
-} as const;
-
 export function RemoteProfiles({
   remotes,
   backends,
   startWithForm,
   initialEditId,
-  onOpenServer,
+  showServer = false,
+  onSelectTab,
   close,
 }: {
   remotes: Remotes;
   backends: Backend[];
   startWithForm: boolean;
   initialEditId?: string;
-  onOpenServer?: () => void;
+  showServer?: boolean;
+  onSelectTab: (tab: SettingsTab) => void;
   close: () => void;
 }) {
+  const { t } = useI18n();
+  const statusLabel = {
+    online: t.profiles.statusOnline,
+    offline: t.profiles.statusOffline,
+    connecting: t.profiles.statusConnecting,
+    restricted: t.profiles.statusRestricted,
+  } as const;
   const [page, setPage] = useState<Page>(
     startWithForm ? { kind: 'edit' } : { kind: 'list' },
   );
@@ -684,7 +706,7 @@ export function RemoteProfiles({
   return (
     <main
       className="launcher launcher-page-transition"
-      aria-label="远端连接"
+      aria-label={t.profiles.pageAria}
       onKeyDown={(e) => {
         if (
           e.key === 'Escape' &&
@@ -734,53 +756,26 @@ export function RemoteProfiles({
         />
       ) : !loaded && initialEditId ? null : (
         <>
-          <header className="remote-page-heading" data-tauri-drag-region>
-            <Back onClick={close} name="返回搜索" />
-            {onOpenServer ? (
-              <>
-                <h1 ref={heading} tabIndex={-1} className="launcher-sr">
-                  管理远端
-                </h1>
-                <div
-                  className="remote-header-tabs"
-                  role="tablist"
-                  aria-label="管理视图"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={true}
-                    className="remote-header-tab"
-                  >
-                    远端连接
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={false}
-                    className="remote-header-tab"
-                    onClick={onOpenServer}
-                  >
-                    本机被控
-                  </button>
-                </div>
-              </>
-            ) : (
-              <h1 ref={heading} tabIndex={-1}>
-                管理远端
-              </h1>
-            )}
-            <button
-              className="launcher-footer-button"
-              onClick={() => {
-                setError('');
-                setPage({ kind: 'edit' });
-              }}
-            >
-              <Plus aria-hidden="true" />
-              添加远端
-            </button>
-          </header>
+          <SettingsHeader
+            activeTab="manage"
+            showRemotes={true}
+            showServer={showServer}
+            headingRef={heading}
+            onSelectTab={onSelectTab}
+            onClose={close}
+            trailing={
+              <button
+                className="launcher-footer-button"
+                onClick={() => {
+                  setError('');
+                  setPage({ kind: 'edit' });
+                }}
+              >
+                <Plus aria-hidden="true" />
+                {t.profiles.addRemoteButton}
+              </button>
+            }
+          />
           <div className="remote-page-body">
             {error && (
               <p role="alert" className="remote-confirm remote-form-error">
@@ -792,14 +787,17 @@ export function RemoteProfiles({
                     refresh((n) => n + 1);
                   }}
                 >
-                  刷新列表
+                  {t.profiles.refreshList}
                 </button>
               </p>
             )}
             {!rows.length && loaded && !error && (
-              <p className="remote-confirm">还没有添加远端</p>
+              <p className="remote-confirm">{t.profiles.emptyList}</p>
             )}
-            <ul className="remote-profile-list" aria-label="远端">
+            <ul
+              className="remote-profile-list"
+              aria-label={t.profiles.listAria}
+            >
               {rows.map(({ id, profile, backend }) => {
                 const name = profile?.name ?? backend!.name;
                 const status = backend?.status ?? 'offline';
@@ -836,14 +834,18 @@ export function RemoteProfiles({
                       type="button"
                       disabled={!!pending}
                       className="launcher-footer-button"
-                      aria-label={(active ? '断开 ' : '连接 ') + name}
+                      aria-label={
+                        active
+                          ? t.profiles.disconnectAria(name)
+                          : t.profiles.connectAria(name)
+                      }
                       onClick={() =>
                         void command(id, () =>
                           active ? remotes.disconnect(id) : remotes.connect(id),
                         )
                       }
                     >
-                      {active ? '断开' : '连接'}
+                      {active ? t.profiles.disconnect : t.profiles.connect}
                     </button>
                     {profile && (
                       <button
@@ -852,8 +854,8 @@ export function RemoteProfiles({
                           else editButtons.current.delete(id);
                         }}
                         className="launcher-clear"
-                        aria-label={'编辑 ' + name}
-                        title="编辑远端"
+                        aria-label={t.profiles.editAria(name)}
+                        title={t.profiles.editTooltip}
                         onClick={() => {
                           setError('');
                           setPage({ kind: 'edit', profile });

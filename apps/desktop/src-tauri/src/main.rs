@@ -29,6 +29,7 @@ mod profile_commands;
 mod profiles;
 #[cfg(windows)]
 mod remote;
+mod settings;
 mod shell;
 #[cfg(windows)]
 mod task_view;
@@ -66,6 +67,9 @@ fn main() {
             }))
             .manage(host)
             .setup(move |app| {
+                let config_dir = app.path().app_config_dir()?;
+                let app_settings = settings::AppSettings::load(config_dir.clone());
+                app.manage(app_settings);
                 let window = app
                     .get_webview_window("main")
                     .ok_or("Missing main window")?;
@@ -73,7 +77,6 @@ fn main() {
                 launcher::initialize(app.handle(), &window)?;
                 #[cfg(windows)]
                 {
-                    let config_dir = app.path().app_config_dir()?;
                     app.manage(std::sync::Arc::new(task_view::TaskView::new(
                         config_dir.clone(),
                     )));
@@ -125,6 +128,8 @@ fn main() {
                 host::show_library,
                 host::dismiss_launcher,
                 launcher::set_launcher_page,
+                settings::get_app_settings,
+                settings::set_app_settings,
                 #[cfg(windows)]
                 launcher::is_uac_prompt_active,
                 #[cfg(windows)]

@@ -2,6 +2,71 @@
 pub mod commands;
 pub mod mapping;
 
+/// Effective UI language shared across native viewer menus, dialogs, and shell
+/// integration. Defaults to the current Windows user UI language until
+/// overridden by the desktop application's language setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiLocale {
+    ZhCn,
+    En,
+}
+
+impl UiLocale {
+    pub const fn is_zh(self) -> bool {
+        matches!(self, Self::ZhCn)
+    }
+
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::En => "en",
+        }
+    }
+}
+
+static UI_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Detects the current user's OS UI language (`zh-CN` for Chinese, `en` otherwise).
+pub fn detect_system_ui_locale() -> UiLocale {
+    #[cfg(windows)]
+    {
+        // SAFETY: read-only Win32 query of the current user's preferred UI language ID.
+        let lang_id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        // Primary language ID `0x04` is `LANG_CHINESE`.
+        if (lang_id & 0x03ff) == 0x04 {
+            UiLocale::ZhCn
+        } else {
+            UiLocale::En
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        UiLocale::En
+    }
+}
+
+/// Sets the effective UI locale for all native dialogs, menus, and shell items.
+pub fn set_ui_locale(locale: UiLocale) {
+    let raw = match locale {
+        UiLocale::ZhCn => 1,
+        UiLocale::En => 2,
+    };
+    UI_LOCALE.store(raw, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns the active UI locale (auto-detecting the OS UI language on first use).
+pub fn ui_locale() -> UiLocale {
+    match UI_LOCALE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => UiLocale::ZhCn,
+        2 => UiLocale::En,
+        _ => {
+            let detected = detect_system_ui_locale();
+            set_ui_locale(detected);
+            detected
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 mod attachment_switch;
 

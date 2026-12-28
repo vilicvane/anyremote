@@ -519,8 +519,8 @@ fn capture_wm_pointer(
         } else {
             None
         };
-        let pressure = ((touch.touchMask & TOUCH_MASK_PRESSURE) != 0)
-            .then_some(touch.pressure.min(1024));
+        let pressure =
+            ((touch.touchMask & TOUCH_MASK_PRESSURE) != 0).then_some(touch.pressure.min(1024));
         return Some(PointerSample {
             device: anyremote_session::PointerDevice::Touch,
             id: pointer_id,
@@ -570,8 +570,7 @@ fn capture_wm_pointer(
             WPARAM(0),
             phase == anyremote_session::PointerPhase::Down,
         );
-        let pressure =
-            ((pen.penMask & PEN_MASK_PRESSURE) != 0).then_some(pen.pressure.min(1024));
+        let pressure = ((pen.penMask & PEN_MASK_PRESSURE) != 0).then_some(pen.pressure.min(1024));
         let tilt = ((pen.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y)) != 0)
             .then_some([pen.tiltX.clamp(-90, 90), pen.tiltY.clamp(-90, 90)]);
         let rotation = ((pen.penMask & PEN_MASK_ROTATION) != 0).then_some(pen.rotation % 360);
@@ -666,35 +665,48 @@ unsafe extern "system" fn surface_proc(
                         if !keys.contains(&vk) {
                             keys.push(vk);
                         }
+                        state.forwarded_down_keys.borrow_mut().retain(|&k| k != vk);
                     }
                     // SAFETY: forward unmodified local shell key message to DefWindowProcW.
                     return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
                 }
                 if mapped_window {
-                    current()
-                        .swallowed_win_keys
-                        .borrow_mut()
-                        .retain(|&k| k != vk);
+                    let state = current();
+                    state.swallowed_win_keys.borrow_mut().retain(|&k| k != vk);
+                    let mut forwarded = state.forwarded_down_keys.borrow_mut();
+                    if !forwarded.contains(&vk) {
+                        forwarded.push(vk);
+                    }
                 }
             } else if mapped_window {
                 // SAFETY: read-only live physical key query so key-ups from an
                 // OS shell chord (e.g. Win+Arrow snap where the shell consumed
-                // WM_KEYDOWN) never leak as stray remote WM_KEYUP events.
+                // WM_KEYDOWN) never leak as stray remote WM_KEYUP events, while
+                // any key whose WM_KEYDOWN was already forwarded (e.g. Shift
+                // pressed before Win+Shift+S) still forwards its WM_KEYUP.
                 let win_down = unsafe {
                     GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
                         || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
                 };
-                let was_swallowed = {
+                let (was_swallowed, was_forwarded) = {
                     let state = current();
-                    let mut keys = state.swallowed_win_keys.borrow_mut();
-                    if let Some(pos) = keys.iter().position(|k| *k == vk) {
-                        keys.remove(pos);
+                    let mut swallowed = state.swallowed_win_keys.borrow_mut();
+                    let was_swallowed = if let Some(pos) = swallowed.iter().position(|k| *k == vk) {
+                        swallowed.remove(pos);
                         true
                     } else {
                         false
-                    }
+                    };
+                    let mut forwarded = state.forwarded_down_keys.borrow_mut();
+                    let was_forwarded = if let Some(pos) = forwarded.iter().position(|k| *k == vk) {
+                        forwarded.remove(pos);
+                        true
+                    } else {
+                        false
+                    };
+                    (was_swallowed, was_forwarded)
                 };
-                if matches!(vk, 0x5B | 0x5C) || was_swallowed || win_down {
+                if matches!(vk, 0x5B | 0x5C) || was_swallowed || (win_down && !was_forwarded) {
                     // SAFETY: forward unmodified local shell key-up to DefWindowProcW.
                     return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
                 }
@@ -749,9 +761,7 @@ unsafe extern "system" fn surface_proc(
             }
             return LRESULT(0);
         }
-        WM_POINTERACTIVATE
-            if POINTER_INPUT_ENABLED.load(std::sync::atomic::Ordering::Acquire) =>
-        {
+        WM_POINTERACTIVATE if POINTER_INPUT_ENABLED.load(std::sync::atomic::Ordering::Acquire) => {
             let pointer_id = (wparam.0 & 0xffff) as u32;
             let mut kind = POINTER_INPUT_TYPE::default();
             // SAFETY: read-only Win32 pointer type query for active WM_POINTERACTIVATE.
@@ -761,7 +771,10 @@ unsafe extern "system" fn surface_proc(
                 return LRESULT(PA_ACTIVATE as isize);
             }
         }
-        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED
+        WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED
         | WM_POINTERLEAVE
             if POINTER_INPUT_ENABLED.load(std::sync::atomic::Ordering::Acquire) =>
         {
@@ -886,6 +899,7 @@ unsafe extern "system" fn surface_proc(
             frame::clear_click();
             current().swallow_sys_space_up.set(false);
             current().swallowed_win_keys.borrow_mut().clear();
+            current().forwarded_down_keys.borrow_mut().clear();
             current().contact.set(0);
             current().left_press.set(None);
             // A global hotkey can transfer focus without changing capture.
@@ -1737,8 +1751,13 @@ impl Viewer {
                 unsafe {
                     let menu = GetSystemMenu(hwnd, false);
                     if !menu.is_invalid() {
+                        let label = if crate::ui_locale().is_zh() {
+                            w!("取消映射")
+                        } else {
+                            w!("Unmap")
+                        };
                         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                        AppendMenuW(menu, MF_STRING, UNMAP_COMMAND, w!("取消映射"))?;
+                        AppendMenuW(menu, MF_STRING, UNMAP_COMMAND, label)?;
                     }
                 }
             }
@@ -2117,8 +2136,14 @@ impl Viewer {
                     work.left + (work.right - work.left - w) / 2,
                     work.top + (work.bottom - work.top - h) / 2,
                 ]);
-                let x = ox.clamp(info.rcMonitor.left, (info.rcMonitor.right - w).max(info.rcMonitor.left));
-                let y = oy.clamp(info.rcMonitor.top, (info.rcMonitor.bottom - h).max(info.rcMonitor.top));
+                let x = ox.clamp(
+                    info.rcMonitor.left,
+                    (info.rcMonitor.right - w).max(info.rcMonitor.left),
+                );
+                let y = oy.clamp(
+                    info.rcMonitor.top,
+                    (info.rcMonitor.bottom - h).max(info.rcMonitor.top),
+                );
                 (w, h, x, y)
             } else {
                 let [w, h] = outer_for_client(self.hwnd, work, dpi, extent, false)?;
@@ -2260,7 +2285,13 @@ impl Viewer {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(1);
         let [left, top, right, bottom] = display.bounds;
         let size = [right.abs_diff(left), bottom.abs_diff(top)];
-        self.configure_extent(viewport::scale(size, dpi, display.dpi), dpi, None, None, false)?;
+        self.configure_extent(
+            viewport::scale(size, dpi, display.dpi),
+            dpi,
+            None,
+            None,
+            false,
+        )?;
         self.state.desktop.set(fullscreen::DesktopMode::Windowed);
         Ok(())
     }

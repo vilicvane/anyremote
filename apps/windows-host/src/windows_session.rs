@@ -19,9 +19,6 @@ use windows::{
 
 pub(crate) const LOCAL_GENERATION: u64 = 1;
 
-#[path = "../../windows-session-host/src/control_model.rs"]
-// The same private model also contains coordinator-only installation helpers.
-#[allow(dead_code)]
 pub(crate) mod control_model;
 use control_model::{AgentConfig, AgentSignal};
 mod startup;
@@ -215,22 +212,16 @@ impl Authority {
             }),
             display_grant: config.as_ref().and_then(|config| {
                 config.remote_display.as_ref().map(|assignment| {
-                    let backend = match assignment {
-                        control_model::RemoteDisplayAssignment::SingleMonitor => {
-                            RemoteDisplayBackend::Idd
-                        }
-                        control_model::RemoteDisplayAssignment::LoopbackRdp { display_pipe } => {
-                            RemoteDisplayBackend::LoopbackRdp {
-                                display_pipe: display_pipe.clone(),
-                            }
-                        }
-                    };
+                    let control_model::RemoteDisplayAssignment::LoopbackRdp { display_pipe } =
+                        assignment;
                     DisplayGrant {
                         run_id: config.run_id.clone(),
                         generation: config.generation,
                         session: config.session.clone(),
                         connect_time_100ns: snapshot.connect_time_100ns,
-                        backend,
+                        backend: RemoteDisplayBackend::LoopbackRdp {
+                            display_pipe: display_pipe.clone(),
+                        },
                     }
                 })
             }),

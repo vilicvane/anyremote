@@ -261,7 +261,10 @@ impl Bridge {
                     return Err(error);
                 }
             };
-            let marker_name = format!("AnyRemote.Text.Target.{:016x}{:016x}", lease[0], lease[1]);
+            // Use one constant marker name (still matching the agent's
+            // `AnyRemote.Text.Target.` prefix check) with a random 64-bit value
+            // so repeated text leases never leak session Global Atoms.
+            let marker_name = "AnyRemote.Text.Target.v1".to_owned();
             let marker = wide(&marker_name);
             let marker_value = (lease[0] as usize).max(1) as u64;
             let this = Self {

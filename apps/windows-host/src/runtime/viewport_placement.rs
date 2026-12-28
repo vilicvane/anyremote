@@ -319,6 +319,7 @@ impl PlacementModel {
         Ok(())
     }
 
+    #[cfg(test)]
     fn begin_scale(&mut self, current: Observation, dpi: u32) -> Result<ResizePreparation> {
         ensure!(
             matches!(self.phase, Phase::Managed),
@@ -838,18 +839,6 @@ impl PlacementLease {
     /// becomes the new baseline; after adaptation it relinquishes restoration.
     pub(crate) fn begin_update(&mut self) -> Result<()> {
         self.model.begin_update(observe(&self.target)?)
-    }
-
-    /// Before submitting a scale hint, retain its original anchor and exact
-    /// display identity. An uncertain setter failure must keep this marker and
-    /// the caller's display-restoration obligation. This is not a DPI success.
-    pub(super) fn begin_scale(&mut self, expected_dpi: u32) -> Result<ResizePreparation> {
-        self.model.begin_scale(observe(&self.target)?, expected_dpi)
-    }
-
-    /// Only for proof that the scale hint was never submitted.
-    pub(crate) fn cancel_scale(&mut self) {
-        self.model.scale = None;
     }
 
     /// Capture before prepare_resize consumes a confirmed scale. The worker may
