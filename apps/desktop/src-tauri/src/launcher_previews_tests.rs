@@ -135,6 +135,7 @@ fn taskbar_projection_waits_for_explorer_and_retries_only_on_button_creation() {
     let observed = attempts.clone();
     let watch = ShellWatch {
         created_message: 1,
+        taskbar_recreated_message: 2,
         state: Cell::new(WatchState::WaitingForButton),
         project: Box::new(move |_, replay| {
             let mut seen = observed.borrow_mut();
@@ -167,6 +168,7 @@ fn directory_updates_during_shell_calls_project_latest_then_discard_retired_work
         let watch = watch.clone();
         ShellWatch {
             created_message: 1,
+            taskbar_recreated_message: 2,
             state: Cell::new(WatchState::WaitingForButton),
             project: Box::new(move |parent, replay| {
                 let watch = watch.upgrade().unwrap();
@@ -284,6 +286,7 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
             assert_ne!(message, 0);
             let watch = Rc::new(ShellWatch {
                 created_message: message,
+                taskbar_recreated_message: 0,
                 state: Cell::new(WatchState::WaitingForButton),
                 project: Box::new(move |_, _| group.register().map_err(|e| e.to_string())),
             });
@@ -838,6 +841,18 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
     ANCHORS.with_borrow_mut(|map| {
         map.remove("remote-a");
     });
+}
+
+#[test]
+fn remote_anchor_ex_style_excludes_alt_tab() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    let ex = remote_anchor_ex_style();
+    assert_ne!(ex.0 & WS_EX_TOOLWINDOW.0, 0);
+    assert_ne!(ex.0 & WS_EX_NOACTIVATE.0, 0);
+    assert_eq!(ex.0 & WS_EX_APPWINDOW.0, 0);
 }
 
 #[test]

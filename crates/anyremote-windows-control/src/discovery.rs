@@ -12,15 +12,16 @@ use windows::{
             GetLastError, HANDLE, HWND, LPARAM, SetLastError, WAIT_OBJECT_0, WIN32_ERROR,
         },
         System::{
+            DataExchange::{GlobalDeleteAtom, GlobalGetAtomNameW},
             StationsAndDesktops::{EnumDesktopWindows, HDESK},
             Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                WaitForSingleObject,
+                OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, HRESULT, PCWSTR},
+    core::{BOOL, HRESULT, PCWSTR, PWSTR},
 };
 
 const LIMIT: usize = 4096;
@@ -396,36 +397,79 @@ fn legacy_windows_control_pid(name: &str) -> Option<u32> {
     }
 }
 
-fn is_process_dead(pid: u32, current_pid: u32, cache: &mut HashMap<u32, bool>) -> bool {
+fn is_anyremote_image_path(path: &str) -> bool {
+    let file_name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    file_name.contains("anyremote")
+}
+
+fn is_legacy_owner_gone(pid: u32, current_pid: u32, cache: &mut HashMap<u32, bool>) -> bool {
     if pid == 0 || pid == current_pid {
         return false;
     }
-    if let Some(&dead) = cache.get(&pid) {
-        return dead;
+    if let Some(&gone) = cache.get(&pid) {
+        return gone;
     }
     // SAFETY: Query/synchronize-only check on a numeric PID from a legacy marker.
-    let dead = unsafe {
+    let gone = unsafe {
         match OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             false,
             pid,
         ) {
             Ok(handle) => {
-                let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                let gone = if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
+                    true
+                } else {
+                    // Windows recycles numeric PIDs aggressively; if a recycled
+                    // PID now belongs to an unrelated process (e.g. browser or
+                    // conhost), the legacy AnyRemote owner is gone.
+                    let mut buf = [0u16; 512];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(
+                        handle,
+                        PROCESS_NAME_FORMAT(0),
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut len,
+                    )
+                    .is_ok()
+                    {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]);
+                        !is_anyremote_image_path(&path)
+                    } else {
+                        false
+                    }
+                };
                 let _ = CloseHandle(handle);
-                exited
+                gone
             }
             Err(err) => err.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
         }
     };
-    cache.insert(pid, dead);
-    dead
+    cache.insert(pid, gone);
+    gone
+}
+
+fn is_stale_legacy_marker(name: &str, current_pid: u32, cache: &mut HashMap<u32, bool>) -> bool {
+    if let Some(pid) = legacy_windows_control_pid(name) {
+        is_legacy_owner_gone(pid, current_pid, cache)
+    } else if let Some(suffix) = name.strip_prefix("AnyRemote.CatalogThumbnail.") {
+        is_legacy_hex_suffix(suffix)
+    } else if let Some(suffix) = name.strip_prefix("AnyRemote.Text.Target.") {
+        is_legacy_hex_suffix(suffix)
+    } else {
+        false
+    }
 }
 
 /// Remove orphaned legacy per-window `AnyRemote.WindowsControl.<dead_pid>.*`,
 /// `AnyRemote.CatalogThumbnail.<32-hex>`, and `AnyRemote.Text.Target.<32-hex>`
-/// properties left behind on long-lived desktop windows by earlier host runs so
-/// Windows immediately reclaims their session Global Atom Table entries.
+/// properties from live desktop windows, and reclaim orphaned Global Atom Table
+/// entries left behind when earlier tracked windows were destroyed without
+/// `RemovePropW`.
 pub fn prune_stale_legacy_properties() -> usize {
     struct SweepContext<'a> {
         current_pid: u32,
@@ -449,55 +493,112 @@ pub fn prune_stale_legacy_properties() -> usize {
                 return BOOL(1);
             };
             let ctx = &mut *(context as *mut SweepContext<'_>);
-            let is_stale = if let Some(pid) = legacy_windows_control_pid(&text) {
-                is_process_dead(pid, ctx.current_pid, ctx.dead_pids)
-            } else if let Some(suffix) = text.strip_prefix("AnyRemote.CatalogThumbnail.") {
-                is_legacy_hex_suffix(suffix)
-            } else if let Some(suffix) = text.strip_prefix("AnyRemote.Text.Target.") {
-                is_legacy_hex_suffix(suffix)
-            } else {
-                false
-            };
-            if is_stale {
+            if is_stale_legacy_marker(&text, ctx.current_pid, ctx.dead_pids) {
                 ctx.stale.push(text.encode_utf16().chain(Some(0)).collect());
             }
         }
         BOOL(1)
     }
 
-    let Ok(handles) = enumerate_all_bands() else {
-        return 0;
-    };
     let current_pid = std::process::id();
     let mut dead_pids = HashMap::new();
     let mut removed = 0usize;
-    for hwnd in handles {
-        let mut ctx = SweepContext {
-            current_pid,
-            dead_pids: &mut dead_pids,
-            stale: Vec::new(),
-        };
-        // SAFETY: Read-only enumeration of window properties; ctx lives through the call.
-        unsafe {
-            EnumPropsExW(
-                hwnd,
-                Some(collect_stale),
-                LPARAM((&mut ctx as *mut SweepContext<'_>) as isize),
-            );
+
+    if let Ok(handles) = enumerate_all_bands() {
+        for hwnd in handles {
+            let mut ctx = SweepContext {
+                current_pid,
+                dead_pids: &mut dead_pids,
+                stale: Vec::new(),
+            };
+            // SAFETY: Read-only enumeration of window properties; ctx lives through the call.
+            unsafe {
+                EnumPropsExW(
+                    hwnd,
+                    Some(collect_stale),
+                    LPARAM((&mut ctx as *mut SweepContext<'_>) as isize),
+                );
+            }
+            for prop in ctx.stale {
+                // SAFETY: Removes only confirmed orphaned legacy AnyRemote properties.
+                if unsafe { RemovePropW(hwnd, PCWSTR(prop.as_ptr())) }.is_ok() {
+                    removed += 1;
+                }
+            }
         }
-        for prop in ctx.stale {
-            // SAFETY: Removes only confirmed orphaned legacy AnyRemote properties.
-            if unsafe { RemovePropW(hwnd, PCWSTR(prop.as_ptr())) }.is_ok() {
+    }
+
+    // Reclaim orphaned Global Atom Table entries whose windows were already
+    // destroyed before RemovePropW ran. Windows does not decrement the Global
+    // Atom Table refcount automatically when a window is destroyed with
+    // unremoved string properties, so legacy runs can permanently fill the
+    // WinSta0 table until reboot unless reclaimed explicitly.
+    let mut name_buf = [0u16; 256];
+    for atom in 0xC000u16..=0xFFFFu16 {
+        // SAFETY: GlobalGetAtomNameW writes at most `name_buf.len()` UTF-16 code units.
+        let len = unsafe { GlobalGetAtomNameW(atom, &mut name_buf) } as usize;
+        if len == 0 || len >= name_buf.len() {
+            continue;
+        }
+        let text = String::from_utf16_lossy(&name_buf[..len]);
+        if is_stale_legacy_marker(&text, current_pid, &mut dead_pids) {
+            // SAFETY: Deletes only confirmed orphaned legacy AnyRemote markers
+            // after live top-level windows were already swept above.
+            if unsafe { GlobalDeleteAtom(atom) } == 0 {
                 removed += 1;
             }
         }
     }
+
     removed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_marker_classification_protects_v2_and_detects_recycled_pids() {
+        let mut cache = HashMap::new();
+        let current = std::process::id();
+
+        assert!(!is_stale_legacy_marker(
+            "AnyRemote.WindowsControl.v2.0",
+            current,
+            &mut cache
+        ));
+        assert!(!is_stale_legacy_marker(
+            "AnyRemote.CatalogThumbnail.v2",
+            current,
+            &mut cache
+        ));
+        assert!(!is_stale_legacy_marker(
+            "AnyRemote.Text.Target.v1",
+            current,
+            &mut cache
+        ));
+        assert!(is_stale_legacy_marker(
+            "AnyRemote.CatalogThumbnail.6b69cccd1813589170a0dd56732291c4",
+            current,
+            &mut cache
+        ));
+        assert!(is_stale_legacy_marker(
+            "AnyRemote.Text.Target.e9a307f6905e4772b0144f3e0b9a8b01",
+            current,
+            &mut cache
+        ));
+        assert!(!is_stale_legacy_marker(
+            &format!("AnyRemote.WindowsControl.{current}.1798002777700280700.1.99"),
+            current,
+            &mut cache
+        ));
+        assert!(is_anyremote_image_path(
+            r"C:\ProgramData\AnyRemote\Server\protected\bin\anyremote-windows-host.exe"
+        ));
+        assert!(!is_anyremote_image_path(
+            r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe"
+        ));
+    }
 
     #[test]
     fn observed_z_order_is_bounded_and_never_silently_partial() {

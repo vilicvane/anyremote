@@ -52,8 +52,8 @@ use windows::{
                 SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
                 WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION,
-                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
-                WS_POPUP, WS_SYSMENU,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+                WS_SYSMENU,
             },
         },
     },
@@ -84,10 +84,68 @@ struct RemoteAnchor {
     unmapped_progress: RefCell<HashMap<String, TaskbarProgress>>,
 }
 
+fn create_taskbar_list() -> Result<ITaskbarList3> {
+    // SAFETY: invoked on the anchor HWND's COM STA.
+    unsafe {
+        let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+        list.HrInit()?;
+        Ok(list)
+    }
+}
+
+/// Extended window style for per-Remote resident taskbar anchor HWNDs:
+/// `WS_EX_TOOLWINDOW` keeps the hidden anchor out of Windows Alt-Tab / Task
+/// View while `ITaskbarList::AddTab` explicitly mounts its taskbar button.
+fn remote_anchor_ex_style() -> windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE {
+    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+}
+
 impl RemoteAnchor {
     fn is_live(&self) -> bool {
         // SAFETY: read-only liveness check for our UI-thread-owned anchor HWND.
         !self.hwnd.is_invalid() && unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+    }
+
+    fn taskbar_list(&self) -> Option<ITaskbarList3> {
+        let mut slot = self.taskbar.borrow_mut();
+        if slot.is_none()
+            && let Ok(list) = create_taskbar_list()
+        {
+            *slot = Some(list);
+        }
+        slot.clone()
+    }
+
+    fn ensure_taskbar_button(&self) -> bool {
+        if !self.is_live() {
+            return false;
+        }
+        let Some(taskbar) = self.taskbar_list() else {
+            return false;
+        };
+        // SAFETY: self.hwnd belongs to this STA and is confirmed live above.
+        match unsafe { taskbar.AddTab(self.hwnd) } {
+            Ok(()) => true,
+            Err(error) => {
+                diagnostic!(
+                    "Cannot add taskbar button for remote {}: {error}",
+                    self.backend_id
+                );
+                false
+            }
+        }
+    }
+
+    fn remove_taskbar_button(&self) {
+        if !self.is_live() {
+            return;
+        }
+        if let Some(taskbar) = self.taskbar_list() {
+            // SAFETY: self.hwnd belongs to this STA and is confirmed live above.
+            unsafe {
+                let _ = taskbar.DeleteTab(self.hwnd);
+            }
+        }
     }
 
     fn clear_status_state(&self) {
@@ -103,21 +161,10 @@ impl RemoteAnchor {
         }
         let aggregated = aggregate_anchor_progress(&self.unmapped_progress.borrow());
         let (flag, fraction) = anchor_progress_value(aggregated);
-        let taskbar = {
-            let mut slot = self.taskbar.borrow_mut();
-            if slot.is_none() && flag != TBPF_NOPROGRESS {
-                // SAFETY: invoked on the anchor HWND's COM STA.
-                if let Ok(list) = unsafe {
-                    CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-                        .and_then(|list| {
-                            list.HrInit()?;
-                            Ok(list)
-                        })
-                } {
-                    *slot = Some(list);
-                }
-            }
-            slot.clone()
+        let taskbar = if flag != TBPF_NOPROGRESS {
+            self.taskbar_list()
+        } else {
+            self.taskbar.borrow().clone()
         };
         let Some(taskbar) = taskbar else {
             return;
@@ -384,6 +431,7 @@ pub(in crate::shell) fn shutdown() {
         ANCHORS.with_borrow_mut(|map| map.values().cloned().collect::<Vec<_>>());
     ANCHORS.with_borrow_mut(|map| map.clear());
     for anchor in anchors {
+        anchor.remove_taskbar_button();
         anchor.clear_status_state();
         super::jumplist::unregister_remote_anchor(&anchor.aumid);
         if anchor.is_live() {
@@ -431,7 +479,7 @@ fn create_remote_anchor(
         });
         let raw = Box::into_raw(data);
         let hwnd = match CreateWindowExW(
-            WS_EX_APPWINDOW | WS_EX_NOACTIVATE,
+            remote_anchor_ex_style(),
             ANCHOR_CLASS_NAME,
             PCWSTR(title.as_ptr()),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -489,12 +537,14 @@ fn create_remote_anchor(
     // SAFETY: installs STA-owned ShellWatch subclass on our newly created anchor HWND.
     unsafe {
         let created_message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
-        if created_message == 0 {
+        let taskbar_recreated_message = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if created_message == 0 || taskbar_recreated_message == 0 {
             let _ = DestroyWindow(hwnd);
             return Err(Error::from_thread());
         }
         let watch = Rc::new(ShellWatch {
             created_message,
+            taskbar_recreated_message,
             state: Cell::new(WatchState::WaitingForButton),
             project: Box::new(move |parent, replay| {
                 let directory = app.state::<Host>().snapshot()?;
@@ -527,9 +577,14 @@ fn create_remote_anchor(
     });
     super::jumplist::register_remote_anchor(aumid, backend_id.to_owned(), has_display);
 
-    // SAFETY: reveals the minimized taskbar button without stealing focus.
+    // SAFETY: reveals the minimized tool-window anchor without stealing focus,
+    // then explicitly mounts its taskbar button via ITaskbarList::AddTab so it
+    // appears on the Taskbar without polluting Alt-Tab.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    }
+    if anchor.ensure_taskbar_button() {
+        trigger_shell_watch(hwnd, true);
     }
     Ok(anchor)
 }
@@ -1028,6 +1083,7 @@ enum WatchState {
 
 struct ShellWatch {
     created_message: u32,
+    taskbar_recreated_message: u32,
     state: Cell<WatchState>,
     project: Box<dyn Fn(HWND, bool) -> std::result::Result<(), String>>,
 }
@@ -1139,6 +1195,7 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
         ANCHORS.with_borrow_mut(|map| {
             map.remove(&anchor.backend_id);
         });
+        anchor.remove_taskbar_button();
         anchor.clear_status_state();
         super::jumplist::unregister_remote_anchor(&anchor.aumid);
         if anchor.is_live() {
@@ -1168,7 +1225,7 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
                 existing.appearance.replace(appearance.clone());
                 update_anchor_visual(existing.hwnd, &appearance);
             }
-            trigger_shell_watch(existing.hwnd);
+            trigger_shell_watch(existing.hwnd, false);
         } else if let Err(error) =
             create_remote_anchor(&ctx, &backend.id, &backend.name, appearance, has_display)
         {
@@ -1181,7 +1238,7 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn trigger_shell_watch(hwnd: HWND) {
+fn trigger_shell_watch(hwnd: HWND, button_created: bool) {
     let mut data = 0;
     // SAFETY: the subclass owns a strong count. Retain another across COM calls
     // that can synchronously reenter User32 and destroy the parent window.
@@ -1189,7 +1246,7 @@ fn trigger_shell_watch(hwnd: HWND) {
         if GetWindowSubclass(hwnd, Some(shell_proc), SHELL_WATCH_ID, Some(&mut data)).as_bool() {
             let ptr = data as *const ShellWatch;
             Rc::increment_strong_count(ptr);
-            Rc::from_raw(ptr).update(hwnd, false);
+            Rc::from_raw(ptr).update(hwnd, button_created);
         }
     }
 }
@@ -1210,6 +1267,19 @@ unsafe extern "system" fn shell_proc(
             (*ptr).state.set(WatchState::Retired);
             let _ = RemoveWindowSubclass(hwnd, Some(shell_proc), id);
             drop(Rc::from_raw(ptr));
+        } else if message == (*ptr).taskbar_recreated_message {
+            if let Some(anchor) = anchor_for_hwnd(hwnd) {
+                anchor.taskbar.take();
+                let _ = anchor.ensure_taskbar_button();
+            }
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr).update(hwnd, true);
+            if let Some(anchor) = anchor_for_hwnd(hwnd) {
+                anchor.sync_progress();
+                if !anchor.attention_windows.borrow().is_empty() {
+                    anchor.sync_attention(true);
+                }
+            }
         } else if message == (*ptr).created_message {
             if let Some(anchor) = anchor_for_hwnd(hwnd) {
                 anchor.taskbar.take();

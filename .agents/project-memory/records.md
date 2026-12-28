@@ -810,6 +810,12 @@
   - **WebAuthn 请求方向误加 8 字节 WTS 帧头**：`loopback_rdp/client.rs` 此前将 `TermService` 发来的原始 CBOR 请求套用 `write_wts_fragments` 加上 `[total_len, flags]` 8 字节头并切片，而 [passkey_bridge.rs](../../apps/windows-host/src/passkey_bridge.rs) 读取单条原始消息直传客户端 `Request::parse()`（期望 byte 0 为原始 CBOR，仅回复方向使用 8 字节 WTS 分片）。现改为请求方向单次写入完整原始 CBOR、`CreateNamedPipeW` 缓冲区同步扩大至 `MAX_PACKET_BYTES (128 KiB)` 并补充完整收发诊断日志与全双工管道端到端回归单测。
   - **目标窗模态挂起时 MSAA 无限阻塞文本清理**：[uia.rs](../../crates/anyremote-windows-text/src/uia.rs) `AccessibleObjectFromWindow` 内部使用无超时 `SendMessageW(WM_GETOBJECT)`，目标线程陷入 WebAuthn 等模态调用时会导致 `anyremote-text` 工作线程无限阻塞、令 Host 永久停在 `lease=Releasing`（`TextCleanupInProgress`）；现改为 `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG | SMTO_BLOCK, 100)` + `ObjectFromLresult`，与 UIA 100 ms 超时对齐。
 
+--- bd85d46 ---
+
+233. [user] 反馈升级宿主机后 IME 再次失效（默认白框浮在光标上方），并指出按 Alt-Tab 时会出现名为远端名（如 `wsh-station`）且无预览的窗口。[agent] 实机排查与修复两项问题：
+  - **回收已销毁窗口遗留的会话全局原子并复用文本请求原子**：实机 `NtQueryInformationAtom` 与批量分配验证证实，`WinSta0` 全局原子表残留 3,402 个旧版已销毁窗口未 `RemovePropW` 导致的孤立原子（`AnyRemote.WindowsControl.<pid>.*` 3,357 个，含 Windows 复用 PID 指向 `msedgewebview2`/`conhost` 的 577 个；`CatalogThumbnail.<32-hex>` 36 个；`Text.Target.<32-hex>` 9 个），使 `WinSta0` 在约 3,757 个长字符串原子（~403 KB）附近即触发 Windows 11 `ERROR_NOT_ENOUGH_MEMORY (8)`（并非等到 16,384 上限），导致 [bridge.rs](../../crates/anyremote-windows-text/src/bridge.rs) `GlobalAddAtomW` 间歇返回 0 并回退 Unicode 路径。现于 [discovery.rs](../../crates/anyremote-windows-control/src/discovery.rs) 扩展 `prune_stale_legacy_properties()`：校验进程镜像名识别已复用 PID、并在清完存活顶层窗属性后扫描 `0xC000..=0xFFFF` 调用 `GlobalDeleteAtom` 回收已销毁窗口遗留的孤立旧原子；同时于 [bridge.rs](../../crates/anyremote-windows-text/src/bridge.rs) 改为按活动 `Bridge` 复用单个短槽位原子（`Local\AnyRemote.Text.{pid}.s{slot}`，常态零原子分配、超时/失败自动轮换槽位并记录 `GetLastError`，保持与已加载 TIP DLL 完全线协议兼容）。
+  - **远端任务栏锚点窗从 Alt-Tab 隐藏**：[launcher_previews.rs](../../apps/desktop/src-tauri/src/launcher_previews.rs) 将每远端常驻任务栏锚点窗样式从 `WS_EX_APPWINDOW | WS_EX_NOACTIVATE` 改为 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，改经 `ITaskbarList3::AddTab`/`DeleteTab` 显式挂载与卸载任务栏按钮并监听 `TaskbarCreated` 在 Explorer 重启后自动重挂，实测 Windows 11 保留任务栏图标、悬停预览、进度、闪烁与 Jump List 的同时彻底移出 Alt-Tab。
+
 
 
 

@@ -4,10 +4,14 @@ use anyhow::{Context, Result, ensure};
 use anyremote_text::{Operation, Reply};
 use anyremote_windows_control::TrackedWindow;
 use std::{
+    cell::RefCell,
     mem::transmute,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom};
@@ -30,6 +34,77 @@ pub(crate) fn unique() -> Result<[u64; 2]> {
     let value = guid.to_u128();
     Ok([(value >> 64) as u64, value as u64])
 }
+struct SlotPool {
+    next: u32,
+    free: Vec<u32>,
+}
+
+static REQUEST_SLOTS: Mutex<SlotPool> = Mutex::new(SlotPool {
+    next: 0,
+    free: Vec::new(),
+});
+
+fn acquire_request_slot() -> u32 {
+    let mut pool = REQUEST_SLOTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(slot) = pool.free.pop() {
+        return slot;
+    }
+    let slot = pool.next;
+    pool.next = pool.next.wrapping_add(1);
+    slot
+}
+
+fn release_request_slot(slot: u32) {
+    let mut pool = REQUEST_SLOTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if pool.free.len() < 64 && !pool.free.contains(&slot) {
+        pool.free.push(slot);
+    }
+}
+
+struct RequestAtom {
+    slot: u32,
+    name: String,
+    atom: u16,
+    tainted: bool,
+}
+
+impl RequestAtom {
+    fn allocate() -> Result<Self> {
+        let slot = acquire_request_slot();
+        let name = format!("Local\\AnyRemote.Text.{}.s{slot}", std::process::id());
+        let wide_name = wide(&name);
+        // SAFETY: `wide_name` is NUL-terminated and stays alive for GlobalAddAtomW.
+        let atom = unsafe { GlobalAddAtomW(PCWSTR(wide_name.as_ptr())) };
+        if atom == 0 {
+            let os_err = windows::core::Error::from_thread();
+            release_request_slot(slot);
+            anyhow::bail!("allocate text request atom: {os_err}");
+        }
+        Ok(Self {
+            slot,
+            name,
+            atom,
+            tainted: false,
+        })
+    }
+}
+
+impl Drop for RequestAtom {
+    fn drop(&mut self) {
+        // SAFETY: `self.atom` was allocated by GlobalAddAtomW in RequestAtom::allocate.
+        unsafe {
+            let _ = GlobalDeleteAtom(self.atom);
+        }
+        if !self.tainted {
+            release_request_slot(self.slot);
+        }
+    }
+}
+
 pub(crate) struct Bridge {
     target: TrackedWindow,
     dispatch_hwnd: HWND,
@@ -42,6 +117,7 @@ pub(crate) struct Bridge {
     marker_value: u64,
     stop: HANDLE,
     timeout: Duration,
+    request_atom: RefCell<Option<RequestAtom>>,
 }
 
 /// Returns the currently focused child/root HWND, PID, and UI thread inside
@@ -279,6 +355,7 @@ impl Bridge {
                 marker_value,
                 stop: shared.revoke_event(),
                 timeout,
+                request_atom: RefCell::new(None),
             };
             this.target.validate()?;
             shared.set_target_thread(target_thread);
@@ -313,22 +390,54 @@ impl Bridge {
     pub(crate) fn detach(&self) -> Result<Reply> {
         self.command(Command::Detach { lease: self.lease }, None)
     }
+    fn ensure_request_atom(&self, force_fresh: bool) -> Result<(String, u16)> {
+        let mut slot = self.request_atom.borrow_mut();
+        if force_fresh && let Some(prev) = slot.as_mut() {
+            prev.tainted = true;
+        }
+        if force_fresh || slot.is_none() {
+            *slot = Some(RequestAtom::allocate()?);
+        }
+        let active = slot.as_ref().expect("request atom populated");
+        Ok((active.name.clone(), active.atom))
+    }
+
+    fn taint_request_atom(&self) {
+        let mut slot = self.request_atom.borrow_mut();
+        if let Some(prev) = slot.as_mut() {
+            prev.tainted = true;
+        }
+        *slot = None;
+    }
+
     fn command(&self, command: Command, dispatched: Option<&AtomicBool>) -> Result<Reply> {
         let deadline = Instant::now() + self.timeout;
         self.target.validate()?;
-        let id = unique()?;
-        let name = format!(
-            "Local\\AnyRemote.Text.{}.{:016x}{:016x}",
-            std::process::id(),
-            id[0],
-            id[1]
-        );
-        let mapping = Mapping::create(&name, self.pid, self.tid, &command)?;
+
+        // Reuse one short pre-allocated Global Atom per live Bridge so steady-state
+        // text observation and composition allocate zero additional session atoms.
+        // If a prior timed-out target still holds the mapping open, rotate to a fresh slot.
+        let (mapping, atom) = {
+            let mut attempt = 0u8;
+            loop {
+                let (name, atom) = self.ensure_request_atom(attempt > 0)?;
+                match Mapping::create(&name, self.pid, self.tid, &command) {
+                    Ok(mapping) => break (mapping, atom),
+                    Err(error)
+                        if attempt < 4
+                            && (error.to_string().contains("IME event collision")
+                                || error.to_string().contains("IME mapping collision")) =>
+                    {
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+
         // SAFETY: the atom identifies an owned mapping, never a cross-process
         // pointer. The target opens its own mapping before returning dispatch.
         unsafe {
-            let atom = GlobalAddAtomW(PCWSTR(wide(&name).as_ptr()));
-            ensure!(atom != 0, "allocate text request atom");
             if !matches!(command, Command::Detach { .. }) {
                 let status = WaitForSingleObject(self.stop, 0);
                 let error = match status {
@@ -341,7 +450,6 @@ impl Bridge {
                     ))),
                 };
                 if let Some(error) = error {
-                    let _ = GlobalDeleteAtom(atom);
                     return Err(error.into());
                 }
             }
@@ -363,24 +471,30 @@ impl Bridge {
                 None,
             );
             let error = GetLastError();
-            let _ = GlobalDeleteAtom(atom);
             if dispatched.0 == 0 {
                 mapping.cancel();
+                self.taint_request_atom();
                 if error != ERROR_SUCCESS {
                     return Err(windows::core::Error::from_hresult(error.to_hresult()).into());
                 }
                 anyhow::bail!("text dispatch deadline; outcome unknown");
             }
         }
-        command.wait_for_reply(
+        let reply = command.wait_for_reply(
             &mapping,
             self.stop,
             deadline.saturating_duration_since(Instant::now()),
-        )
+        );
+        if reply.is_err() {
+            self.taint_request_atom();
+        }
+        reply
     }
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
+        // Drop the reusable request atom before releasing the hook and module.
+        self.request_atom.borrow_mut().take();
         // SAFETY: only this exact lease marker is removed; the hook and module
         // are owned by the bridge. No synchronous target callback occurs here.
         unsafe {
@@ -393,5 +507,28 @@ impl Drop for Bridge {
             let _ = UnhookWindowsHookEx(self.hook);
             let _ = FreeLibrary(self.module);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_atom_reuses_released_slot_and_retires_tainted_slot() {
+        let first = RequestAtom::allocate().expect("allocate first request atom");
+        let first_slot = first.slot;
+        assert!(first.name.starts_with(&format!("Local\\AnyRemote.Text.{}.", std::process::id())));
+        drop(first);
+
+        let reused = RequestAtom::allocate().expect("reuse clean request slot");
+        assert_eq!(reused.slot, first_slot);
+        let mut tainted = reused;
+        tainted.tainted = true;
+        drop(tainted);
+
+        let rotated = RequestAtom::allocate().expect("rotate away from tainted slot");
+        assert_ne!(rotated.slot, first_slot);
+        drop(rotated);
     }
 }
