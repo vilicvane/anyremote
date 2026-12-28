@@ -16,24 +16,26 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     os::windows::io::AsRawSocket,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+            CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE,
+            INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
         },
         Networking::WinSock::{
             FD_CLOSE, FD_READ, SOCKET, WSACloseEvent, WSACreateEvent, WSAEVENT,
             WSAEnumNetworkEvents, WSAEventSelect, WSANETWORKEVENTS,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, ReadFile, WriteFile,
+            CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
         },
         System::{
-            Pipes::{PIPE_READMODE_MESSAGE, SetNamedPipeHandleState},
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Pipes::{PIPE_READMODE_MESSAGE, SetNamedPipeHandleState, WaitNamedPipeW},
             Threading::{CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects},
         },
     },
@@ -45,7 +47,7 @@ const SESSION_UNLOCK_TIMEOUT: Duration = Duration::from_secs(25);
 const WTS_FRAGMENT_BYTES: usize = 1600;
 const CHANNEL_FLAG_FIRST: u32 = 1;
 const CHANNEL_FLAG_LAST: u32 = 2;
-const MAX_WEBAUTHN_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_WEBAUTHN_MESSAGE_BYTES: usize = anyremote_session::passkey::MAX_PACKET_BYTES;
 
 /// Configuration for a loopback RDP connection from Session 0 to `127.0.0.1`.
 pub(crate) struct LoopbackRdpConfig {
@@ -301,10 +303,33 @@ impl Drop for LoopbackRdpSession {
     }
 }
 
+const WEBAUTHN_TX_QUEUE_CAPACITY: usize = 16;
+
 struct WebAuthnRelay {
-    pipe: Arc<OwnedFileHandle>,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    close_event: Arc<OwnedEvent>,
     pending_buf: Vec<u8>,
     expected_len: Option<usize>,
+}
+
+impl WebAuthnRelay {
+    fn enqueue_request(&self, msg: Vec<u8>) -> bool {
+        if msg.is_empty() || msg.len() > MAX_WEBAUTHN_MESSAGE_BYTES {
+            return false;
+        }
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(msg).is_ok())
+    }
+}
+
+impl Drop for WebAuthnRelay {
+    fn drop(&mut self) {
+        self.tx = None;
+        // SAFETY: signals owned manual-reset relay close event so both overlapped
+        // pipe worker threads cancel pending I/O and exit promptly.
+        let _ = unsafe { SetEvent(self.close_event.0) };
+    }
 }
 
 fn read_tpkt_plain(tcp: &mut TcpStream) -> io::Result<Vec<u8>> {
@@ -779,6 +804,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                                 }
                             }
                         } else if let Some(relay) = webauthn_relays.get_mut(&ch_id) {
+                            let mut failed = false;
                             if cmd == 0x02 {
                                 relay.pending_buf.clear();
                                 relay.expected_len = first_total_len;
@@ -786,20 +812,40 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                             } else if relay.expected_len.is_some() {
                                 relay.pending_buf.extend_from_slice(data);
                             } else {
-                                let _ = write_wts_fragments(&relay.pipe, data);
+                                if !relay.enqueue_request(data.to_vec()) {
+                                    failed = true;
+                                }
+                                if failed {
+                                    webauthn_relays.remove(&ch_id);
+                                    let close_pkt = protocol::build_dvc_close(ch_id);
+                                    let _ = stream.write_all_encrypted(
+                                        &protocol::encode_mcs_send_data(user_id, chan, &close_pkt),
+                                    );
+                                }
                                 continue;
                             }
 
                             if let Some(expected) = relay.expected_len {
-                                if expected > MAX_WEBAUTHN_MESSAGE_BYTES
+                                if expected == 0
+                                    || expected > MAX_WEBAUTHN_MESSAGE_BYTES
                                     || relay.pending_buf.len() > MAX_WEBAUTHN_MESSAGE_BYTES
                                 {
-                                    webauthn_relays.remove(&ch_id);
+                                    failed = true;
                                 } else if relay.pending_buf.len() >= expected {
-                                    let msg = std::mem::take(&mut relay.pending_buf);
+                                    let mut msg = std::mem::take(&mut relay.pending_buf);
+                                    msg.truncate(expected);
                                     relay.expected_len = None;
-                                    let _ = write_wts_fragments(&relay.pipe, &msg[..expected]);
+                                    if !relay.enqueue_request(msg) {
+                                        failed = true;
+                                    }
                                 }
+                            }
+                            if failed {
+                                webauthn_relays.remove(&ch_id);
+                                let close_pkt = protocol::build_dvc_close(ch_id);
+                                let _ = stream.write_all_encrypted(
+                                    &protocol::encode_mcs_send_data(user_id, chan, &close_pkt),
+                                );
                             }
                         }
                     }
@@ -863,19 +909,34 @@ fn open_webauthn_relay(
     shared: Arc<SharedState>,
 ) -> Result<WebAuthnRelay> {
     let wide: Vec<u16> = pipe_path.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: opens run-scoped host passkey named pipe created by passkey_bridge.rs.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            (GENERIC_READ | GENERIC_WRITE).0,
-            Default::default(),
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
+    // Open with FILE_FLAG_OVERLAPPED so full-duplex concurrent ReadFile (response
+    // pump) and WriteFile (request pump) never serialize on Windows' synchronous
+    // FILE_OBJECT lock and deadlock the loopback RDP / MS-RDPEGFX loop.
+    let mut handle = INVALID_HANDLE_VALUE;
+    for attempt in 0..2 {
+        // SAFETY: opens run-scoped host passkey named pipe created by passkey_bridge.rs.
+        match unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                Default::default(),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        } {
+            Ok(h) => {
+                handle = h;
+                break;
+            }
+            Err(err) if attempt == 0 && err.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                // SAFETY: bounded 200 ms wait for passkey_bridge listener to re-arm.
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 200) };
+            }
+            Err(err) => return Err(err).context("open WebAuthN passkey pipe"),
+        }
     }
-    .context("open WebAuthN passkey pipe")?;
     ensure!(
         handle != INVALID_HANDLE_VALUE,
         "invalid WebAuthN pipe handle"
@@ -883,67 +944,154 @@ fn open_webauthn_relay(
 
     let mode = PIPE_READMODE_MESSAGE;
     // SAFETY: sets message read mode on owned client pipe handle.
-    unsafe { SetNamedPipeHandleState(handle, Some(&mode), None, None) }
-        .context("set WebAuthN pipe message mode")?;
+    if let Err(err) = unsafe { SetNamedPipeHandleState(handle, Some(&mode), None, None) } {
+        // SAFETY: close handle on setup failure before transferring ownership.
+        let _ = unsafe { CloseHandle(handle) };
+        return Err(err).context("set WebAuthN pipe message mode");
+    }
 
+    // SAFETY: private manual-reset event closed on WebAuthnRelay drop.
+    let close_raw = match unsafe { CreateEventW(None, true, false, None) } {
+        Ok(ev) => ev,
+        Err(err) => {
+            // SAFETY: close handle on setup failure.
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(err).context("create WebAuthN relay close event");
+        }
+    };
+    let close_event = Arc::new(OwnedEvent(close_raw));
     let pipe = Arc::new(OwnedFileHandle(handle));
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(WEBAUTHN_TX_QUEUE_CAPACITY);
+
     let reader_pipe = Arc::clone(&pipe);
+    let reader_close = Arc::clone(&close_event);
+    let reader_shared = Arc::clone(&shared);
     thread::Builder::new()
-        .name(format!("anyremote-rdp-webauthn-{channel_id}"))
-        .spawn(move || pump_webauthn_pipe_to_dvc(reader_pipe, channel_id, shared))
+        .name(format!("anyremote-rdp-webauthn-rx-{channel_id}"))
+        .spawn(move || {
+            pump_webauthn_pipe_to_dvc(reader_pipe, channel_id, reader_shared, reader_close)
+        })
         .context("spawn WebAuthN pipe reader thread")?;
 
+    let writer_pipe = Arc::clone(&pipe);
+    let writer_close = Arc::clone(&close_event);
+    let writer_shared = Arc::clone(&shared);
+    if let Err(err) = thread::Builder::new()
+        .name(format!("anyremote-rdp-webauthn-tx-{channel_id}"))
+        .spawn(move || {
+            pump_webauthn_dvc_to_pipe(writer_pipe, rx, channel_id, writer_shared, writer_close)
+        })
+    {
+        // SAFETY: cancel reader thread immediately on writer spawn failure.
+        let _ = unsafe { SetEvent(close_event.0) };
+        return Err(err).context("spawn WebAuthN pipe writer thread");
+    }
+
     Ok(WebAuthnRelay {
-        pipe,
+        tx: Some(tx),
+        close_event,
         pending_buf: Vec::new(),
         expected_len: None,
     })
 }
 
-fn write_wts_fragments(pipe: &OwnedFileHandle, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() || bytes.len() > MAX_WEBAUTHN_MESSAGE_BYTES {
-        return Err(io::Error::other("invalid WebAuthN payload size"));
+fn overlapped_pipe_io(
+    pipe: &OwnedFileHandle,
+    stop_event: HANDLE,
+    close_event: HANDLE,
+    call: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+) -> io::Result<usize> {
+    if is_event_set(stop_event) || is_event_set(close_event) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "WebAuthN relay stopped",
+        ));
     }
-    let total_len = (bytes.len() as u32).to_le_bytes();
-    let count = bytes.len().div_ceil(WTS_FRAGMENT_BYTES);
-    for (idx, chunk) in bytes.chunks(WTS_FRAGMENT_BYTES).enumerate() {
-        let mut flags = 0u32;
-        if idx == 0 {
-            flags |= CHANNEL_FLAG_FIRST;
+    // SAFETY: unnamed manual-reset event scoped strictly to this single I/O call.
+    let io_event = OwnedEvent(
+        unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|e| io::Error::other(e.to_string()))?,
+    );
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event.0,
+        ..Default::default()
+    };
+    // SAFETY: overlapped and caller buffer stay pinned on this stack frame until
+    // GetOverlappedResult completes (including after CancelIoEx).
+    unsafe {
+        match call(&mut overlapped) {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                let wait =
+                    WaitForMultipleObjects(&[stop_event, close_event, io_event.0], false, INFINITE);
+                if wait.0 != WAIT_OBJECT_0.0 + 2 {
+                    let _ = CancelIoEx(pipe.0, Some(&overlapped));
+                    let mut drained = 0u32;
+                    let _ = GetOverlappedResult(pipe.0, &overlapped, &mut drained, true);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "WebAuthN relay cancelled",
+                    ));
+                }
+            }
+            Err(err) => return Err(io::Error::other(err.to_string())),
         }
-        if idx + 1 == count {
-            flags |= CHANNEL_FLAG_LAST;
-        }
-        let mut pdu = Vec::with_capacity(8 + chunk.len());
-        pdu.extend_from_slice(&total_len);
-        pdu.extend_from_slice(&flags.to_le_bytes());
-        pdu.extend_from_slice(chunk);
-
-        let mut written = 0u32;
-        // SAFETY: writes one complete message-mode fragment to owned pipe handle.
-        unsafe { WriteFile(pipe.0, Some(&pdu), Some(&mut written), None) }
+        let mut transferred = 0u32;
+        GetOverlappedResult(pipe.0, &overlapped, &mut transferred, true)
             .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(transferred as usize)
     }
-    Ok(())
+}
+
+/// Forward raw reassembled `[MS-RDPEWA]` request payloads to `passkey_bridge`
+/// as single message-mode writes (no 8-byte WTS header — `passkey_bridge`
+/// reads raw CBOR messages and only uses 8-byte WTS framing on replies).
+fn pump_webauthn_dvc_to_pipe(
+    pipe: Arc<OwnedFileHandle>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    channel_id: u32,
+    shared: Arc<SharedState>,
+    close_event: Arc<OwnedEvent>,
+) {
+    while let Ok(payload) = rx.recv() {
+        if payload.is_empty() || payload.len() > MAX_WEBAUTHN_MESSAGE_BYTES {
+            break;
+        }
+        let written = overlapped_pipe_io(&pipe, shared.stop_event.0, close_event.0, |ov| {
+            // SAFETY: payload stays alive through overlapped_pipe_io completion.
+            unsafe { WriteFile(pipe.0, Some(&payload), None, Some(ov)) }
+        });
+        match written {
+            Ok(n) if n == payload.len() => {}
+            _ => {
+                shared.push_command(Command::CloseDvcChannel { channel_id });
+                break;
+            }
+        }
+    }
 }
 
 fn pump_webauthn_pipe_to_dvc(
     pipe: Arc<OwnedFileHandle>,
     channel_id: u32,
     shared: Arc<SharedState>,
+    close_event: Arc<OwnedEvent>,
 ) {
     let mut assembled = Vec::new();
     let mut expected_total: Option<usize> = None;
     let mut buf = vec![0u8; WTS_FRAGMENT_BYTES + 64];
 
     loop {
-        let mut read = 0u32;
-        // SAFETY: reads one message-mode WTS fragment from owned pipe handle.
-        let ok = unsafe { ReadFile(pipe.0, Some(&mut buf), Some(&mut read), None) }.is_ok();
-        if !ok || (read as usize) < 8 {
+        let Ok(read) = overlapped_pipe_io(&pipe, shared.stop_event.0, close_event.0, |ov| {
+            // SAFETY: buf stays alive through overlapped_pipe_io completion.
+            unsafe { ReadFile(pipe.0, Some(&mut buf), None, Some(ov)) }
+        }) else {
+            break;
+        };
+        if read < 8 {
             break;
         }
-        let pkt = &buf[..read as usize];
+        let pkt = &buf[..read];
         let total = protocol::read_u32_le(pkt, 0) as usize;
         let flags = protocol::read_u32_le(pkt, 4);
         let chunk = &pkt[8..];
@@ -975,4 +1123,109 @@ fn pump_webauthn_pipe_to_dvc(
     }
 
     shared.push_command(Command::CloseDvcChannel { channel_id });
+}
+
+#[cfg(test)]
+mod webauthn_relay_tests {
+    use super::*;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+        PIPE_WAIT,
+    };
+
+    #[test]
+    fn overlapped_webauthn_relay_handles_full_duplex_raw_request_and_fragmented_reply() {
+        let pipe_path = format!(
+            r"\\.\pipe\AnyRemote.LoopbackRdp.WebAuthnTest.{}",
+            std::process::id()
+        );
+        let wide: Vec<u16> = pipe_path.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: local test named pipe server mirroring passkey_bridge.rs.
+        let server_raw = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                131_072,
+                131_072,
+                0,
+                None,
+            )
+        };
+        assert_ne!(server_raw, INVALID_HANDLE_VALUE);
+        let server_pipe = OwnedFileHandle(server_raw);
+
+        let expected_request = vec![0xA1, 0x67, b'c', b'o', b'm', b'm', b'a', b'n', b'd', 0x08];
+        let expected_reply: Vec<u8> = (0..3500usize).map(|i| (i & 0xFF) as u8).collect();
+        let req_clone = expected_request.clone();
+        let reply_clone = expected_reply.clone();
+
+        let server = thread::spawn(move || {
+            let server_pipe = server_pipe;
+            // SAFETY: blocking test server accepts one client, verifies raw CBOR
+            // request (no 8-byte WTS prefix), then writes multi-fragment WTS reply.
+            unsafe {
+                let _ = ConnectNamedPipe(server_pipe.0, None);
+                let mut buf = vec![0u8; 4096];
+                let mut read = 0u32;
+                ReadFile(server_pipe.0, Some(&mut buf), Some(&mut read), None).unwrap();
+                assert_eq!(&buf[..read as usize], req_clone.as_slice());
+
+                let total = (reply_clone.len() as u32).to_le_bytes();
+                let chunks: Vec<&[u8]> = reply_clone.chunks(WTS_FRAGMENT_BYTES).collect();
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let mut flags = 0u32;
+                    if idx == 0 {
+                        flags |= CHANNEL_FLAG_FIRST;
+                    }
+                    if idx + 1 == chunks.len() {
+                        flags |= CHANNEL_FLAG_LAST;
+                    }
+                    let mut pdu = Vec::with_capacity(8 + chunk.len());
+                    pdu.extend_from_slice(&total);
+                    pdu.extend_from_slice(&flags.to_le_bytes());
+                    pdu.extend_from_slice(chunk);
+                    let mut written = 0u32;
+                    WriteFile(server_pipe.0, Some(&pdu), Some(&mut written), None).unwrap();
+                    assert_eq!(written as usize, pdu.len());
+                }
+            }
+        });
+
+        let shared = SharedState::new().unwrap();
+        let relay = open_webauthn_relay(&pipe_path, 7, Arc::clone(&shared)).unwrap();
+        // Give the reader thread time to enter ReadFile first — previously this
+        // deadlocked synchronous WriteFile forever!
+        thread::sleep(Duration::from_millis(30));
+        assert!(relay.enqueue_request(expected_request));
+
+        // Wait for SendDvcData command with reassembled reply.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = None;
+        while Instant::now() < deadline {
+            // SAFETY: bounded wait on owned manual-reset command event.
+            let _ = unsafe { WaitForMultipleObjects(&[shared.cmd_event.0], false, 200) };
+            // SAFETY: reset command event before draining queue.
+            let _ = unsafe { ResetEvent(shared.cmd_event.0) };
+            while let Some(cmd) = shared.queue.lock().unwrap().pop_front() {
+                if let Command::SendDvcData {
+                    channel_id,
+                    payload,
+                } = cmd
+                {
+                    assert_eq!(channel_id, 7);
+                    received = Some(payload);
+                    break;
+                }
+            }
+            if received.is_some() {
+                break;
+            }
+        }
+        assert_eq!(received.as_deref(), Some(expected_reply.as_slice()));
+        drop(relay);
+        server.join().unwrap();
+    }
 }

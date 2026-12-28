@@ -214,8 +214,8 @@ impl Pipe {
                 open_mode,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 32,
-                65_536,
-                65_536,
+                MAX_PACKET_BYTES as u32,
+                MAX_PACKET_BYTES as u32,
                 0,
                 Some(&sa),
             )
@@ -353,6 +353,7 @@ fn serve_wts_channel(
     tokio_handle: tokio::runtime::Handle,
     stop: Arc<StopEvent>,
 ) {
+    crate::diagnostic!("WebAuthn channel accepted");
     let mut bound: Option<(u64, Stream)> = None;
     while !stop.is_set() {
         let Ok(request_bytes) = pipe.read_message() else {
@@ -361,6 +362,10 @@ fn serve_wts_channel(
         let authorized =
             tokio_handle.block_on(resolve_authorized_connection(&bridge, &connections));
         let Some((conn_id, quic_conn)) = authorized else {
+            crate::diagnostic!(
+                "WebAuthn request denied (no authorized connection, bytes={})",
+                request_bytes.len()
+            );
             bound = None;
             if write_wts_response(&pipe, &DENIED_HRESULT_WIRE).is_err() {
                 break;
@@ -377,7 +382,8 @@ fn serve_wts_channel(
         if bound.is_none() {
             match tokio_handle.block_on(Stream::open(&quic_conn)) {
                 Ok(stream) => bound = Some((conn_id, stream)),
-                Err(_) => {
+                Err(error) => {
+                    crate::diagnostic!("WebAuthn open ARPK stream failed: {error:#}");
                     if write_wts_response(&pipe, &DENIED_HRESULT_WIRE).is_err() {
                         break;
                     }
@@ -399,11 +405,22 @@ fn serve_wts_channel(
 
         match relayed {
             Ok(Some(reply_bytes)) => {
+                crate::diagnostic!(
+                    "WebAuthn relayed conn={} req_bytes={} reply_bytes={}",
+                    conn_id,
+                    request_bytes.len(),
+                    reply_bytes.len()
+                );
                 if write_wts_response(&pipe, &reply_bytes).is_err() {
                     break;
                 }
             }
             Ok(None) | Err(_) => {
+                crate::diagnostic!(
+                    "WebAuthn relay ended/failed conn={} req_bytes={}",
+                    conn_id,
+                    request_bytes.len()
+                );
                 let _ = write_wts_response(&pipe, &DENIED_HRESULT_WIRE);
                 break;
             }

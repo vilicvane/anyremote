@@ -9,7 +9,7 @@
 use anyremote_text::Context;
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -23,11 +23,11 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                AccessibleObjectFromWindow, CUIAutomation, CUIAutomation8, IAccessible,
-                IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-                IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
-                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-                UIA_CONTROLTYPE_ID, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+                CUIAutomation, CUIAutomation8, IAccessible, IUIAutomation, IUIAutomation2,
+                IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextPattern2,
+                IUIAutomationTextRange, IUIAutomationValuePattern, ObjectFromLresult,
+                UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+                UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
                 UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
                 UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
                 UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
@@ -37,7 +37,7 @@ use windows::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
-                OBJID_CARET,
+                OBJID_CARET, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETOBJECT,
             },
         },
     },
@@ -369,16 +369,31 @@ fn read_accessible_caret(root_hwnd: HWND, focus_hwnd: Option<HWND>) -> Option<[i
             continue;
         }
         seen = hwnd;
-        // SAFETY: standard MSAA out-of-process COM query on this MTA worker.
+        // SAFETY: bounded 100 ms WM_GETOBJECT query avoids blocking the text
+        // worker indefinitely (unlike AccessibleObjectFromWindow's unbounded
+        // SendMessageW) when the target UI thread is inside a modal call such
+        // as WebAuthn or a system dialog.
         let found = unsafe {
-            let mut raw = std::ptr::null_mut();
-            if AccessibleObjectFromWindow(
+            let mut lresult = 0usize;
+            let sent = SendMessageTimeoutW(
                 hwnd,
-                OBJID_CARET.0 as u32,
-                &IAccessible::IID,
-                &mut raw,
-            )
-            .is_err()
+                WM_GETOBJECT,
+                WPARAM(0),
+                LPARAM(OBJID_CARET.0 as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                100,
+                Some(&mut lresult),
+            );
+            let mut raw = std::ptr::null_mut();
+            if sent.0 == 0
+                || lresult == 0
+                || ObjectFromLresult(
+                    LRESULT(lresult as isize),
+                    &IAccessible::IID,
+                    WPARAM(0),
+                    &mut raw,
+                )
+                .is_err()
                 || raw.is_null()
             {
                 None
