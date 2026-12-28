@@ -128,6 +128,7 @@ fn main() {
                 host::show_library,
                 host::dismiss_launcher,
                 launcher::set_launcher_page,
+                launcher::set_shortcut_recording,
                 settings::get_app_settings,
                 settings::set_app_settings,
                 #[cfg(windows)]

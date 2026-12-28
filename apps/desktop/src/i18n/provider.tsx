@@ -131,6 +131,29 @@ export function I18nProvider({
     [settingsGateway, applySettings],
   );
 
+  const setLauncherShortcut = useCallback(
+    async (launcherShortcut: string) => {
+      if (settingsGateway) {
+        const updated = await settingsGateway.update({ launcherShortcut });
+        applySettings(updated);
+      } else {
+        const normalized = launcherShortcut.trim() || null;
+        setSettings((prev) =>
+          prev
+            ? { ...prev, launcherShortcut: normalized }
+            : {
+                language: preference,
+                effectiveLanguage: locale,
+                autostart: false,
+                launcherShortcut: normalized,
+                buildId: '',
+              },
+        );
+      }
+    },
+    [settingsGateway, applySettings, preference, locale],
+  );
+
   const value = useMemo<I18nContextValue>(
     () => ({
       locale,
@@ -139,8 +162,18 @@ export function I18nProvider({
       t: MESSAGES[locale],
       setLanguage,
       setAutostart,
+      setLauncherShortcut,
+      settingsGateway,
     }),
-    [locale, preference, settings, setLanguage, setAutostart],
+    [
+      locale,
+      preference,
+      settings,
+      setLanguage,
+      setAutostart,
+      setLauncherShortcut,
+      settingsGateway,
+    ],
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

@@ -1,20 +1,25 @@
-//! A process-scoped Win+R override. Windows reserves Win chords for the Shell,
-//! so RegisterHotKey is not a reliable replacement for the Run shortcut.
+//! A process-scoped configurable global launcher shortcut hook (default `Win+R`).
+//! Windows reserves Win chords for the Shell, so RegisterHotKey is not a reliable
+//! replacement for Run or custom Win chords.
 //!
-//! Only R events belonging to plain Win+R are consumed. Modifier events always
-//! pass through, including during shutdown, so this code never owns a held Win
-//! key. The hook runs on its own message thread and posts bounded UI work.
+//! Only trigger-key events belonging to the active shortcut are consumed. Modifier
+//! events always pass through, including during shutdown, so this code never owns
+//! a held modifier key. The hook runs on its own message thread and posts bounded
+//! UI work.
+use crate::settings::{
+    MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, ParsedShortcut, validate_shortcut_parts,
+};
 use std::{
     cell::Cell,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use windows::Win32::{
     Foundation::{HANDLE, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
     System::{
@@ -24,8 +29,9 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_R,
-            VK_RCONTROL, VK_RIGHT, VK_RWIN, VK_SHIFT,
+            SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL,
+            VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_R, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+            VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT, MSG,
@@ -37,11 +43,50 @@ use windows::Win32::{
 };
 
 const ACTIVATE: u32 = WM_APP + 1;
+const RECORDED: u32 = WM_APP + 2;
+const RECORD_CANCELLED: u32 = WM_APP + 3;
+const RECORD_CLEARED: u32 = WM_APP + 4;
+const RECORD_INVALID: u32 = WM_APP + 5;
+
 pub(super) const MASK_TAG: usize = 0x4152_5749;
 pub(super) static INSTALLED: AtomicBool = AtomicBool::new(false);
 
+static ACTIVE_CHORD: AtomicU32 = AtomicU32::new(
+    ParsedShortcut {
+        modifiers: MOD_WIN,
+        vk: VK_R.0,
+    }
+    .pack(),
+);
+static CONFIG_GEN: AtomicU32 = AtomicU32::new(1);
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_active_shortcut(shortcut: Option<ParsedShortcut>) {
+    ACTIVE_CHORD.store(shortcut.map_or(0, ParsedShortcut::pack), Ordering::Release);
+    CONFIG_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(super) fn active_shortcut_label() -> Option<String> {
+    ParsedShortcut::unpack(ACTIVE_CHORD.load(Ordering::Acquire)).and_then(ParsedShortcut::format)
+}
+
+pub(super) fn uses_plain_win_prefix() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+        && ParsedShortcut::unpack(ACTIVE_CHORD.load(Ordering::Acquire))
+            .is_some_and(|chord| chord.modifiers == MOD_WIN)
+}
+
+pub(super) fn set_recording(active: bool) {
+    RECORDING.store(active, Ordering::Release);
+    if !active {
+        CONFIG_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 thread_local! {
     static KEY: Cell<KeyState> = const { Cell::new(KeyState::new(false)) };
+    static LAST_GEN: Cell<u32> = const { Cell::new(0) };
+    static SWALLOW_RECORDED_VK: Cell<u16> = const { Cell::new(0) };
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
     static POSTED: Cell<bool> = const { Cell::new(false) };
     static MASK_RELEASE_PENDING: Cell<bool> = const { Cell::new(false) };
@@ -69,7 +114,7 @@ impl KeyState {
         }
     }
 
-    fn handle(&mut self, down: bool, plain_win: bool) -> Decision {
+    fn handle(&mut self, down: bool, chord_matched: bool) -> Decision {
         if !down {
             let captured = self.captured;
             *self = Self::new(false);
@@ -87,8 +132,8 @@ impl KeyState {
             };
         }
         self.down = true;
-        self.captured = plain_win;
-        if plain_win {
+        self.captured = chord_matched;
+        if chord_matched {
             Decision::Capture
         } else {
             Decision::Pass
@@ -160,25 +205,50 @@ impl Shortcut {
                         if message.message == WM_QUIT || worker_stopping.load(Ordering::Acquire) {
                             break 'messages;
                         }
-                        if message.message == ACTIVATE {
-                            POSTED.set(false);
-                            if !pending.swap(true, Ordering::AcqRel) {
-                                let owned = app.clone();
-                                let pending = pending.clone();
-                                let stopping = worker_stopping.clone();
-                                if let Err(error) = app.run_on_main_thread(move || {
-                                    if !stopping.load(Ordering::Acquire) {
-                                        super::show_or_report(&owned);
+                        match message.message {
+                            ACTIVATE => {
+                                POSTED.set(false);
+                                if !pending.swap(true, Ordering::AcqRel) {
+                                    let owned = app.clone();
+                                    let pending = pending.clone();
+                                    let stopping = worker_stopping.clone();
+                                    if let Err(error) = app.run_on_main_thread(move || {
+                                        if !stopping.load(Ordering::Acquire) {
+                                            super::show_or_report(&owned);
+                                        }
+                                        pending.store(false, Ordering::Release);
+                                    }) {
+                                        diagnostic!("Cannot dispatch launcher shortcut: {error}");
+                                        break 'messages;
                                     }
-                                    pending.store(false, Ordering::Release);
-                                }) {
-                                    diagnostic!("Cannot dispatch launcher shortcut: {error}");
-                                    break 'messages;
                                 }
                             }
-                        } else {
-                            // SAFETY: forward the initialized message as retrieved.
-                            unsafe { DispatchMessageW(&message) };
+                            RECORDED => {
+                                if let Some(formatted) =
+                                    ParsedShortcut::unpack(message.wParam.0 as u32)
+                                        .and_then(ParsedShortcut::format)
+                                {
+                                    let _ = app.emit("launcher-shortcut-recorded", formatted);
+                                }
+                            }
+                            RECORD_CLEARED => {
+                                let _ = app.emit("launcher-shortcut-recorded", "");
+                            }
+                            RECORD_CANCELLED => {
+                                let _ = app.emit("launcher-shortcut-record-cancelled", ());
+                            }
+                            RECORD_INVALID => {
+                                let mods = message.wParam.0 as u8;
+                                let vk = message.lParam.0 as u16;
+                                let reason = validate_shortcut_parts(mods, vk)
+                                    .err()
+                                    .unwrap_or_else(|| "Unsupported shortcut".into());
+                                let _ = app.emit("launcher-shortcut-record-invalid", reason);
+                            }
+                            _ => {
+                                // SAFETY: forward the initialized message as retrieved.
+                                unsafe { DispatchMessageW(&message) };
+                            }
                         }
                     }
                 }
@@ -234,11 +304,14 @@ impl Hook {
             let mut message = MSG::default();
             let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
             THREAD_ID.set(GetCurrentThreadId());
-            KEY.set(KeyState::new(is_down(VK_R)));
+            let initial_down = ParsedShortcut::unpack(ACTIVE_CHORD.load(Ordering::Acquire))
+                .is_some_and(|chord| is_down(VIRTUAL_KEY(chord.vk)));
+            KEY.set(KeyState::new(initial_down));
+            LAST_GEN.set(CONFIG_GEN.load(Ordering::Acquire));
             let module = GetModuleHandleW(None).map_err(|error| error.to_string())?;
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(module.into()), 0)
                 .map(Self)
-                .map_err(|error| format!("无法启用 Win+R 快捷键：{error}"))
+                .map_err(|error| format!("无法启用全局快捷键：{error}"))
         }
     }
 }
@@ -246,6 +319,7 @@ impl Hook {
 impl Drop for Hook {
     fn drop(&mut self) {
         INSTALLED.store(false, Ordering::Release);
+        RECORDING.store(false, Ordering::Release);
         if !release_pending_mask() {
             diagnostic!("Cannot release the launcher shortcut's non-modifier mask key");
         }
@@ -261,10 +335,43 @@ fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
+fn current_modifiers() -> u8 {
+    let mut mods = 0u8;
+    if is_down(VK_LWIN) || is_down(VK_RWIN) {
+        mods |= MOD_WIN;
+    }
+    if is_down(VK_CONTROL) {
+        mods |= MOD_CTRL;
+    }
+    if is_down(VK_MENU) {
+        mods |= MOD_ALT;
+    }
+    if is_down(VK_SHIFT) {
+        mods |= MOD_SHIFT;
+    }
+    mods
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        VIRTUAL_KEY(vk as u16),
+        VK_LWIN
+            | VK_RWIN
+            | VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+    )
+}
+
 fn mask_start_menu() -> bool {
-    // A balanced unused key prevents Win release from opening Start after R
-    // was consumed. This is the same 0xFF mask used by PowerToys Keyboard
-    // Manager; no modifier is synthesized, released, or held on our behalf.
+    // A balanced unused key prevents Win release from opening Start (and Alt
+    // release from focusing a menu bar) after the trigger key was consumed.
     let inputs = [mask_input(false), mask_input(true)];
     // SAFETY: INPUT's active union is keyboard for both fully initialized
     // records. Our tagged events bypass this hook before accessing state.
@@ -320,7 +427,82 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
             return unsafe { CallNextHookEx(None, code, word, data) };
         }
         let mask_released = release_pending_mask();
-        if matches!(word.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
+        let down = matches!(word.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+
+        // Consume repeats and the matching key-up of a key just captured in recording mode.
+        let swallow_vk = SWALLOW_RECORDED_VK.get();
+        if swallow_vk != 0 {
+            if event.vkCode == u32::from(swallow_vk) {
+                if !down {
+                    SWALLOW_RECORDED_VK.set(0);
+                }
+                return LRESULT(1);
+            } else if down && !is_modifier_vk(event.vkCode) {
+                SWALLOW_RECORDED_VK.set(0);
+            }
+        }
+
+        if RECORDING.load(Ordering::Acquire) {
+            if is_modifier_vk(event.vkCode) {
+                return unsafe { CallNextHookEx(None, code, word, data) };
+            }
+            if down {
+                let mods = current_modifiers();
+                let vk = event.vkCode as u16;
+                if mods == 0 && event.vkCode == u32::from(VK_ESCAPE.0) {
+                    RECORDING.store(false, Ordering::Release);
+                    SWALLOW_RECORDED_VK.set(vk);
+                    let _ = unsafe {
+                        PostThreadMessageW(THREAD_ID.get(), RECORD_CANCELLED, WPARAM(0), LPARAM(0))
+                    };
+                    return LRESULT(1);
+                }
+                if mods == 0
+                    && (event.vkCode == u32::from(VK_BACK.0)
+                        || event.vkCode == u32::from(VK_DELETE.0))
+                {
+                    RECORDING.store(false, Ordering::Release);
+                    SWALLOW_RECORDED_VK.set(vk);
+                    let _ = unsafe {
+                        PostThreadMessageW(THREAD_ID.get(), RECORD_CLEARED, WPARAM(0), LPARAM(0))
+                    };
+                    return LRESULT(1);
+                }
+                if mods & (MOD_WIN | MOD_ALT) != 0 {
+                    let _ = mask_start_menu();
+                }
+                match validate_shortcut_parts(mods, vk) {
+                    Ok(parsed) => {
+                        RECORDING.store(false, Ordering::Release);
+                        SWALLOW_RECORDED_VK.set(vk);
+                        let _ = unsafe {
+                            PostThreadMessageW(
+                                THREAD_ID.get(),
+                                RECORDED,
+                                WPARAM(parsed.pack() as usize),
+                                LPARAM(0),
+                            )
+                        };
+                        return LRESULT(1);
+                    }
+                    Err(_) => {
+                        SWALLOW_RECORDED_VK.set(vk);
+                        let _ = unsafe {
+                            PostThreadMessageW(
+                                THREAD_ID.get(),
+                                RECORD_INVALID,
+                                WPARAM(mods as usize),
+                                LPARAM(vk as isize),
+                            )
+                        };
+                        return LRESULT(1);
+                    }
+                }
+            }
+            return unsafe { CallNextHookEx(None, code, word, data) };
+        }
+
+        if down
             && (event.vkCode == u32::from(VK_LEFT.0) || event.vkCode == u32::from(VK_RIGHT.0))
             && !is_down(VK_MENU)
             && !is_down(VK_SHIFT)
@@ -336,35 +518,39 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                 sides,
             );
         }
-        if event.vkCode == u32::from(VK_R.0) {
-            let down = matches!(word.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            // Only R changes during this callback. Other keys' asynchronous
-            // state is already current; do not query the current R transition.
-            let plain_win = mask_released
-                && (is_down(VK_LWIN) || is_down(VK_RWIN))
-                && ![VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(is_down);
+
+        let generation = CONFIG_GEN.load(Ordering::Acquire);
+        if LAST_GEN.get() != generation {
+            LAST_GEN.set(generation);
+            let initial_down = ParsedShortcut::unpack(ACTIVE_CHORD.load(Ordering::Acquire))
+                .is_some_and(|chord| is_down(VIRTUAL_KEY(chord.vk)));
+            KEY.set(KeyState::new(initial_down));
+        }
+
+        if let Some(chord) = ParsedShortcut::unpack(ACTIVE_CHORD.load(Ordering::Acquire))
+            && event.vkCode == u32::from(chord.vk)
+        {
+            let matched = mask_released && current_modifiers() == chord.modifiers;
             let mut state = KEY.get();
-            let decision = state.handle(down, plain_win);
+            let decision = state.handle(down, matched);
             KEY.set(state);
             match decision {
                 Decision::Suppress => return LRESULT(1),
                 Decision::Capture => {
                     // Never hold a TLS borrow across SendInput: Windows may
                     // reenter this hook for the two tagged mask events.
-                    if mask_start_menu() {
-                        return LRESULT(1);
+                    if chord.modifiers & (MOD_WIN | MOD_ALT) != 0 && !mask_start_menu() {
+                        // If injection is denied (e.g. an elevated foreground),
+                        // leave native chord usable instead of swallowing input.
+                        KEY.set(KeyState {
+                            captured: false,
+                            ..KEY.get()
+                        });
+                        return unsafe { CallNextHookEx(None, code, word, data) };
                     }
-                    // If injection is denied (e.g. an elevated foreground),
-                    // leave native Win+R usable instead of swallowing input.
-                    KEY.set(KeyState {
-                        captured: false,
-                        ..KEY.get()
-                    });
+                    return LRESULT(1);
                 }
                 Decision::Activate => {
-                    // Switching foreground on R-down can make its paired UP
-                    // invisible to this hook. The pair is now consumed and
-                    // state is clear, even when Win was released before R.
                     if !POSTED.get() {
                         // SAFETY: the ID belongs to this hook's live message thread.
                         match unsafe {

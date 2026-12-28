@@ -25,6 +25,12 @@ export interface AppSettingsGateway {
   get(): Promise<AppSettings>;
   update(patch: AppSettingsUpdate): Promise<AppSettings>;
   subscribe?(listener: (settings: AppSettings) => void): Promise<() => void>;
+  setShortcutRecording?(active: boolean): Promise<void>;
+  subscribeShortcutRecord?(handlers: {
+    onRecorded: (shortcut: string) => void;
+    onCancelled: () => void;
+    onInvalid: (reason: string) => void;
+  }): Promise<() => void>;
 }
 
 export interface RemoteProfiles {

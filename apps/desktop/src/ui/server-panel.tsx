@@ -1,5 +1,12 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { Copy, Download, KeyRound, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  KeyRound,
+  RefreshCw,
+} from 'lucide-react';
 import type { LocalServerGateway, SettingsTab } from '../domain/gateway';
 import type { LocalServerSnapshot, ServerConfigDraft } from '../domain/model';
 import { useI18n } from '../i18n/context';
@@ -52,6 +59,7 @@ export function ServerPanel({
   const [exclusiveDomain, setExclusiveDomain] = useState('.');
   const [password, setPassword] = useState('');
   const [working, setWorking] = useState(false);
+  const [editingService, setEditingService] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [serviceFeedback, setServiceFeedback] = useState<{
@@ -170,6 +178,7 @@ export function ServerPanel({
       listenAddress.trim() !== snapshot.config.listenAddress);
 
   const needsExclusiveSetup = !!snapshot && !snapshot.exclusiveReadiness.ready;
+  const showServiceForm = needsExclusiveSetup || editingService;
 
   return (
     <main
@@ -341,22 +350,29 @@ export function ServerPanel({
                 className="server-section"
                 aria-labelledby={`${id}-mode`}
               >
-                <h2 id={`${id}-mode`} className="server-section-title">
-                  {t.server.sectionExclusiveTitle}
-                </h2>
+                <div className="server-section-header">
+                  <h2 id={`${id}-mode`} className="server-section-title">
+                    {t.server.sectionExclusiveTitle}
+                  </h2>
+                  {!needsExclusiveSetup && (
+                    <button
+                      type="button"
+                      className="server-collapse-toggle"
+                      aria-expanded={showServiceForm}
+                      onClick={() => setEditingService((open) => !open)}
+                    >
+                      {showServiceForm
+                        ? t.server.hideServiceSetup
+                        : t.server.editServiceSetup}
+                      {showServiceForm ? (
+                        <ChevronUp aria-hidden="true" />
+                      ) : (
+                        <ChevronDown aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                </div>
                 <div className="server-card server-service-card">
-                  <div className="server-service-header">
-                    <ShieldAlert aria-hidden="true" />
-                    <div>
-                      <div className="server-service-title">
-                        {t.server.serviceHeaderTitle}
-                      </div>
-                      <div className="server-service-sub">
-                        {t.server.serviceHeaderSub}
-                      </div>
-                    </div>
-                  </div>
-
                   <div className="server-readiness-grid">
                     <div className="server-readiness-item">
                       <span>{t.server.readinessService}</span>
@@ -399,87 +415,155 @@ export function ServerPanel({
                     </div>
                   </div>
 
-                  <div className="server-inline-fields">
-                    <div className="remote-field">
-                      <label htmlFor={`${id}-exc-user`}>
-                        {t.server.accountLabel}
-                      </label>
-                      <input
-                        id={`${id}-exc-user`}
-                        value={exclusiveUser}
-                        onChange={(e) => {
-                          setExclusiveUser(e.target.value);
-                          setServiceFeedback(null);
-                        }}
-                        placeholder={t.server.accountPlaceholder}
-                        autoComplete="off"
-                      />
-                    </div>
-                    <div className="remote-field">
-                      <label htmlFor={`${id}-exc-domain`}>
-                        {t.server.domainLabel}
-                      </label>
-                      <input
-                        id={`${id}-exc-domain`}
-                        value={exclusiveDomain}
-                        onChange={(e) => {
-                          setExclusiveDomain(e.target.value);
-                          setServiceFeedback(null);
-                        }}
-                        placeholder={t.server.domainPlaceholder}
-                        autoComplete="off"
-                      />
-                    </div>
-                    <div className="remote-field">
-                      <label htmlFor={`${id}-exc-pass`}>
-                        {t.server.passwordLabel}
-                      </label>
-                      <input
-                        id={`${id}-exc-pass`}
-                        type="password"
-                        value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value);
-                          setServiceFeedback(null);
-                        }}
-                        placeholder={
-                          snapshot.exclusiveReadiness.credentialConfigured
-                            ? t.server.passwordConfiguredPlaceholder
-                            : t.server.passwordInitialPlaceholder
-                        }
-                        autoComplete="current-password"
-                      />
-                    </div>
-                    {serviceFeedback && (
-                      <p
-                        role={
-                          serviceFeedback.kind === 'error' ? 'alert' : 'status'
-                        }
-                        className={
-                          serviceFeedback.kind === 'error'
-                            ? 'server-inline-feedback server-inline-feedback-error'
-                            : 'server-inline-feedback'
-                        }
-                      >
-                        {serviceFeedback.text}
+                  {showServiceForm && (
+                    <div className="server-inline-fields server-service-form">
+                      <p className="server-service-sub">
+                        {t.server.serviceHeaderSub}
                       </p>
-                    )}
-                    <div className="server-service-actions">
-                      {localServer.verifyCredential && (
+                      <div className="remote-field">
+                        <label htmlFor={`${id}-exc-user`}>
+                          {t.server.accountLabel}
+                        </label>
+                        <input
+                          id={`${id}-exc-user`}
+                          value={exclusiveUser}
+                          onChange={(e) => {
+                            setExclusiveUser(e.target.value);
+                            setServiceFeedback(null);
+                          }}
+                          placeholder={t.server.accountPlaceholder}
+                          autoComplete="off"
+                        />
+                      </div>
+                      <div className="remote-field">
+                        <label htmlFor={`${id}-exc-domain`}>
+                          {t.server.domainLabel}
+                        </label>
+                        <input
+                          id={`${id}-exc-domain`}
+                          value={exclusiveDomain}
+                          onChange={(e) => {
+                            setExclusiveDomain(e.target.value);
+                            setServiceFeedback(null);
+                          }}
+                          placeholder={t.server.domainPlaceholder}
+                          autoComplete="off"
+                        />
+                      </div>
+                      <div className="remote-field">
+                        <label htmlFor={`${id}-exc-pass`}>
+                          {t.server.passwordLabel}
+                        </label>
+                        <input
+                          id={`${id}-exc-pass`}
+                          type="password"
+                          value={password}
+                          onChange={(e) => {
+                            setPassword(e.target.value);
+                            setServiceFeedback(null);
+                          }}
+                          placeholder={
+                            snapshot.exclusiveReadiness.credentialConfigured
+                              ? t.server.passwordConfiguredPlaceholder
+                              : t.server.passwordInitialPlaceholder
+                          }
+                          autoComplete="current-password"
+                        />
+                      </div>
+                      {serviceFeedback && (
+                        <p
+                          role={
+                            serviceFeedback.kind === 'error'
+                              ? 'alert'
+                              : 'status'
+                          }
+                          className={
+                            serviceFeedback.kind === 'error'
+                              ? 'server-inline-feedback server-inline-feedback-error'
+                              : 'server-inline-feedback'
+                          }
+                        >
+                          {serviceFeedback.text}
+                        </p>
+                      )}
+                      <div className="server-service-actions">
+                        {localServer.verifyCredential && (
+                          <button
+                            type="button"
+                            className="launcher-footer-button"
+                            disabled={working}
+                            onClick={() => {
+                              if (!password) {
+                                setServiceFeedback({
+                                  kind: 'error',
+                                  text: t.server.verifyPasswordMissing,
+                                });
+                                return;
+                              }
+                              const verify = localServer.verifyCredential;
+                              if (!verify || busyRef.current) return;
+                              busyRef.current = true;
+                              setWorking(true);
+                              setError('');
+                              setNotice('');
+                              setServiceFeedback(null);
+                              void (async () => {
+                                try {
+                                  const verified = await verify({
+                                    password,
+                                    exclusiveUser:
+                                      exclusiveUser.trim() || undefined,
+                                    exclusiveDomain:
+                                      exclusiveDomain.trim() || undefined,
+                                  });
+                                  if (!liveRef.current) return;
+                                  setExclusiveUser(verified.user);
+                                  setExclusiveDomain(verified.domain);
+                                  setServiceFeedback({
+                                    kind: 'ok',
+                                    text: t.server.verifySuccess(
+                                      verified.domain,
+                                      verified.user,
+                                    ),
+                                  });
+                                } catch (cause: unknown) {
+                                  if (liveRef.current) {
+                                    setServiceFeedback({
+                                      kind: 'error',
+                                      text: errorMessage(cause),
+                                    });
+                                  }
+                                } finally {
+                                  busyRef.current = false;
+                                  if (liveRef.current) setWorking(false);
+                                }
+                              })();
+                            }}
+                          >
+                            {t.server.verifyButton}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className="launcher-footer-button"
+                          className={
+                            needsExclusiveSetup
+                              ? 'launcher-footer-button launcher-primary'
+                              : 'launcher-footer-button'
+                          }
                           disabled={working}
                           onClick={() => {
-                            if (!password) {
+                            if (
+                              !snapshot.exclusiveReadiness
+                                .credentialConfigured &&
+                              !password
+                            ) {
                               setServiceFeedback({
                                 kind: 'error',
-                                text: t.server.verifyPasswordMissing,
+                                text: t.server.setupPasswordMissing,
                               });
                               return;
                             }
-                            const verify = localServer.verifyCredential;
-                            if (!verify || busyRef.current) return;
+                            if (busyRef.current) return;
                             busyRef.current = true;
                             setWorking(true);
                             setError('');
@@ -487,22 +571,20 @@ export function ServerPanel({
                             setServiceFeedback(null);
                             void (async () => {
                               try {
-                                const verified = await verify({
-                                  password,
+                                const next = await localServer.setupService({
+                                  password: password || undefined,
                                   exclusiveUser:
                                     exclusiveUser.trim() || undefined,
                                   exclusiveDomain:
                                     exclusiveDomain.trim() || undefined,
+                                  enableRds: true,
                                 });
                                 if (!liveRef.current) return;
-                                setExclusiveUser(verified.user);
-                                setExclusiveDomain(verified.domain);
+                                setPassword('');
+                                applySnapshot(next, true);
                                 setServiceFeedback({
                                   kind: 'ok',
-                                  text: t.server.verifySuccess(
-                                    verified.domain,
-                                    verified.user,
-                                  ),
+                                  text: t.server.setupSuccess,
                                 });
                               } catch (cause: unknown) {
                                 if (liveRef.current) {
@@ -518,71 +600,27 @@ export function ServerPanel({
                             })();
                           }}
                         >
-                          {t.server.verifyButton}
+                          {snapshot.exclusiveReadiness.ready
+                            ? t.server.setupUpdateButton
+                            : t.server.setupEnableButton}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className={
-                          needsExclusiveSetup
-                            ? 'launcher-footer-button launcher-primary'
-                            : 'launcher-footer-button'
-                        }
-                        disabled={working}
-                        onClick={() => {
-                          if (
-                            !snapshot.exclusiveReadiness.credentialConfigured &&
-                            !password
-                          ) {
-                            setServiceFeedback({
-                              kind: 'error',
-                              text: t.server.setupPasswordMissing,
-                            });
-                            return;
-                          }
-                          if (busyRef.current) return;
-                          busyRef.current = true;
-                          setWorking(true);
-                          setError('');
-                          setNotice('');
-                          setServiceFeedback(null);
-                          void (async () => {
-                            try {
-                              const next = await localServer.setupService({
-                                password: password || undefined,
-                                exclusiveUser:
-                                  exclusiveUser.trim() || undefined,
-                                exclusiveDomain:
-                                  exclusiveDomain.trim() || undefined,
-                                enableRds: true,
-                              });
-                              if (!liveRef.current) return;
-                              setPassword('');
-                              applySnapshot(next, true);
-                              setServiceFeedback({
-                                kind: 'ok',
-                                text: t.server.setupSuccess,
-                              });
-                            } catch (cause: unknown) {
-                              if (liveRef.current) {
-                                setServiceFeedback({
-                                  kind: 'error',
-                                  text: errorMessage(cause),
-                                });
-                              }
-                            } finally {
-                              busyRef.current = false;
-                              if (liveRef.current) setWorking(false);
-                            }
-                          })();
-                        }}
-                      >
-                        {snapshot.exclusiveReadiness.ready
-                          ? t.server.setupUpdateButton
-                          : t.server.setupEnableButton}
-                      </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
+
+                  <label className="server-check server-session-check">
+                    <input
+                      type="checkbox"
+                      checked={snapshot.config.autoRearmExclusive}
+                      disabled={working}
+                      onChange={(e) =>
+                        updateConfig({
+                          autoRearmExclusive: e.target.checked,
+                        })
+                      }
+                    />
+                    {t.server.autoRearmExclusive}
+                  </label>
                 </div>
               </section>
 
@@ -590,113 +628,118 @@ export function ServerPanel({
                 className="server-section"
                 aria-labelledby={`${id}-pair`}
               >
-                <div className="server-section-header">
-                  <h2 id={`${id}-pair`} className="server-section-title">
-                    {t.server.pairSectionTitle}
-                  </h2>
-                  <div className="server-section-actions">
-                    <button
-                      type="button"
-                      className="launcher-footer-button"
-                      disabled={working}
-                      onClick={() =>
-                        void runOp(
-                          () => localServer.generatePairingCode(),
-                          t.server.generateCodeDone,
-                        )
-                      }
-                    >
-                      <KeyRound aria-hidden="true" />
-                      {t.server.generateCode}
-                    </button>
-                    <button
-                      type="button"
-                      className="launcher-footer-button"
-                      disabled={working}
-                      onClick={() =>
-                        void runOp(async () => {
-                          const savedPath =
-                            await localServer.exportPairingBundle(
-                              t.server.exportDefaultDeviceName,
-                            );
-                          if (savedPath && liveRef.current) {
-                            setNotice(t.server.exportBundleDone(savedPath));
-                          }
-                          return localServer.snapshot();
-                        })
-                      }
-                    >
-                      <Download aria-hidden="true" />
-                      {t.server.exportBundle}
-                    </button>
+                <h2 id={`${id}-pair`} className="server-section-title">
+                  {t.server.pairSectionTitle}
+                </h2>
+                <div className="server-card server-pair-box">
+                  <div className="server-pair-bar">
+                    <p className="server-service-sub">
+                      {t.server.pairCardHint}
+                    </p>
+                    <div className="server-section-actions">
+                      <button
+                        type="button"
+                        className="launcher-footer-button"
+                        disabled={working}
+                        onClick={() =>
+                          void runOp(
+                            () => localServer.generatePairingCode(),
+                            t.server.generateCodeDone,
+                          )
+                        }
+                      >
+                        <KeyRound aria-hidden="true" />
+                        {t.server.generateCode}
+                      </button>
+                      <button
+                        type="button"
+                        className="launcher-footer-button"
+                        disabled={working}
+                        onClick={() =>
+                          void runOp(async () => {
+                            const savedPath =
+                              await localServer.exportPairingBundle(
+                                t.server.exportDefaultDeviceName,
+                              );
+                            if (savedPath && liveRef.current) {
+                              setNotice(t.server.exportBundleDone(savedPath));
+                            }
+                            return localServer.snapshot();
+                          })
+                        }
+                      >
+                        <Download aria-hidden="true" />
+                        {t.server.exportBundle}
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                {snapshot.activePairing && (
-                  <div className="server-card server-pairing-card">
-                    <div className="server-pairing-top">
-                      <div>
-                        <div className="server-pairing-label">
-                          {t.server.pairingCodeHeading}
+                  {snapshot.activePairing && (
+                    <div className="server-pairing-active">
+                      <div className="server-pairing-top">
+                        <div>
+                          <div className="server-pairing-label">
+                            {t.server.pairingCodeHeading}
+                          </div>
+                          <div
+                            className="server-pairing-code"
+                            aria-label={t.server.pairingCodeAria}
+                          >
+                            {snapshot.activePairing.code}
+                          </div>
                         </div>
-                        <div
-                          className="server-pairing-code"
-                          aria-label={t.server.pairingCodeAria}
-                        >
-                          {snapshot.activePairing.code}
+                        <div className="server-pairing-buttons">
+                          <button
+                            type="button"
+                            className="launcher-footer-button"
+                            onClick={() =>
+                              void copyText(
+                                snapshot.activePairing!.code,
+                                t.server.copyCodeLabel,
+                              )
+                            }
+                          >
+                            <Copy aria-hidden="true" />
+                            {t.server.copyCode}
+                          </button>
+                          <button
+                            type="button"
+                            className="launcher-footer-button launcher-primary"
+                            onClick={() =>
+                              void copyText(
+                                snapshot.activePairing!.uri,
+                                t.server.copyLinkLabel,
+                              )
+                            }
+                          >
+                            <Copy aria-hidden="true" />
+                            {t.server.copyLink}
+                          </button>
+                          <button
+                            type="button"
+                            className="launcher-footer-button"
+                            disabled={working}
+                            onClick={() =>
+                              void runOp(
+                                () => localServer.clearPairingCode(),
+                                t.server.closeCodeDone,
+                              )
+                            }
+                          >
+                            {t.server.closeCode}
+                          </button>
                         </div>
                       </div>
-                      <div className="server-pairing-buttons">
-                        <button
-                          type="button"
-                          className="launcher-footer-button"
-                          onClick={() =>
-                            void copyText(
-                              snapshot.activePairing!.code,
-                              t.server.copyCodeLabel,
-                            )
-                          }
-                        >
-                          <Copy aria-hidden="true" />
-                          {t.server.copyCode}
-                        </button>
-                        <button
-                          type="button"
-                          className="launcher-footer-button launcher-primary"
-                          onClick={() =>
-                            void copyText(
-                              snapshot.activePairing!.uri,
-                              t.server.copyLinkLabel,
-                            )
-                          }
-                        >
-                          <Copy aria-hidden="true" />
-                          {t.server.copyLink}
-                        </button>
-                        <button
-                          type="button"
-                          className="launcher-footer-button"
-                          disabled={working}
-                          onClick={() =>
-                            void runOp(
-                              () => localServer.clearPairingCode(),
-                              t.server.closeCodeDone,
-                            )
-                          }
-                        >
-                          {t.server.closeCode}
-                        </button>
+                      <div className="server-pairing-meta">
+                        {t.server.pairingHintBeforeAddr}
+                        <code>{snapshot.activePairing.addresses[0]}</code>
+                        {t.server.pairingHintAfterAddr}
+                        {!snapshot.config.enabled &&
+                          t.server.pairingHintEnableNote}
                       </div>
                     </div>
-                    <div className="server-pairing-meta">
-                      {t.server.pairingHintBeforeAddr}
-                      <code>{snapshot.activePairing.addresses[0]}</code>
-                      {t.server.pairingHintAfterAddr}
-                      {!snapshot.config.enabled &&
-                        t.server.pairingHintEnableNote}
-                    </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </section>
 
               <section
@@ -880,32 +923,6 @@ export function ServerPanel({
                         }
                       />
                       {t.server.allowPasskey}
-                    </label>
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.autoStartUserLogin}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({
-                            autoStartUserLogin: e.target.checked,
-                          })
-                        }
-                      />
-                      {t.server.autoStartUserLogin}
-                    </label>
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.autoRearmExclusive}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({
-                            autoRearmExclusive: e.target.checked,
-                          })
-                        }
-                      />
-                      {t.server.autoRearmExclusive}
                     </label>
                   </div>
                 </div>

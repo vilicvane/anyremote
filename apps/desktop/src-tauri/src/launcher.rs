@@ -56,6 +56,27 @@ mod hotkey;
 mod mapped_keys;
 
 #[cfg(windows)]
+pub(crate) fn apply_launcher_shortcut(
+    app: &AppHandle,
+    shortcut: Option<crate::settings::ParsedShortcut>,
+) {
+    hotkey::set_active_shortcut(shortcut);
+    if SHORTCUT_UNAVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
+        report_shortcut_unavailable(app);
+    }
+}
+
+#[tauri::command]
+pub fn set_shortcut_recording(view: WebviewWindow, active: bool) -> Result<(), String> {
+    crate::host::authorize(&view, None)?;
+    #[cfg(windows)]
+    hotkey::set_recording(active);
+    #[cfg(not(windows))]
+    let _ = active;
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(crate) fn bind_mapped_shortcut(hwnd: windows::Win32::Foundation::HWND, desktop: bool) {
     if (desktop || hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire))
         && let Err(error) = mapped_keys::install(hwnd, desktop)
@@ -146,6 +167,8 @@ pub fn initialize(
             }
         }
         WindowEvent::Focused(false) => {
+            #[cfg(windows)]
+            hotkey::set_recording(false);
             if let Err(error) = dismiss_if_inactive(&owned) {
                 diagnostic!("Cannot dismiss inactive launcher: {error}");
             }
@@ -193,10 +216,14 @@ pub fn initialize(
 
     #[cfg(windows)]
     {
+        let initial_shortcut = app
+            .try_state::<crate::settings::AppSettings>()
+            .and_then(|s| s.parsed_launcher_shortcut());
+        hotkey::set_active_shortcut(initial_shortcut);
         let shortcut = match hotkey::Shortcut::start(app.clone()) {
             Ok(shortcut) => Some(shortcut),
             Err(error) => {
-                diagnostic!("Launcher remains available without Win+R: {error}");
+                diagnostic!("Launcher remains available without global shortcut: {error}");
                 SHORTCUT_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Release);
                 report_shortcut_unavailable(app);
                 None
@@ -537,12 +564,20 @@ fn round_native_corners(window: &WebviewWindow) -> Result<(), Box<dyn std::error
 
 #[cfg(windows)]
 fn report_shortcut_unavailable(app: &AppHandle) {
-    let tip = match anyremote_debug_client::ui_locale() {
-        anyremote_debug_client::UiLocale::ZhCn => "AnyRemote · Win+R 不可用",
-        anyremote_debug_client::UiLocale::En => "AnyRemote · Win+R unavailable",
+    let tip = match (
+        anyremote_debug_client::ui_locale(),
+        hotkey::active_shortcut_label(),
+    ) {
+        (anyremote_debug_client::UiLocale::ZhCn, Some(label)) => {
+            format!("AnyRemote · {label} 不可用")
+        }
+        (anyremote_debug_client::UiLocale::En, Some(label)) => {
+            format!("AnyRemote · {label} unavailable")
+        }
+        _ => "AnyRemote".into(),
     };
     if let Some(tray) = app.tray_by_id("anyremote")
-        && let Err(error) = tray.set_tooltip(Some(tip))
+        && let Err(error) = tray.set_tooltip(Some(tip.as_str()))
     {
         diagnostic!("Cannot report unavailable launcher shortcut: {error}");
     }

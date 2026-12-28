@@ -621,6 +621,7 @@ export function RemoteProfiles({
   const pendingRef = useRef('');
   const open = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const activeTabRef = useRef<HTMLButtonElement>(null);
   const afterList = useRef<string | null>(null);
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
   const consumedInitialEdit = useRef(false);
@@ -661,7 +662,9 @@ export function RemoteProfiles({
       page.kind === 'list' && afterList.current
         ? editButtons.current.get(afterList.current)
         : null;
-    (restore ?? heading.current)?.focus({ preventScroll: true });
+    (restore ?? activeTabRef.current ?? heading.current)?.focus({
+      preventScroll: true,
+    });
     afterList.current = null;
   }, [page]);
   function list(id?: string) {
@@ -765,6 +768,7 @@ export function RemoteProfiles({
             showRemotes={true}
             showServer={showServer}
             headingRef={heading}
+            activeTabRef={activeTabRef}
             onSelectTab={onSelectTab}
             onClose={close}
             trailing={
@@ -781,101 +785,115 @@ export function RemoteProfiles({
             }
           />
           <div className="remote-page-body">
-            {error && (
-              <p role="alert" className="remote-confirm remote-form-error">
-                {error}{' '}
-                <button
-                  className="remote-link"
-                  onClick={() => {
-                    setError('');
-                    refresh((n) => n + 1);
-                  }}
+            <div className="server-panel-stack">
+              {error && (
+                <p role="alert" className="server-banner server-banner-error">
+                  {error}{' '}
+                  <button
+                    className="remote-link"
+                    onClick={() => {
+                      setError('');
+                      refresh((n) => n + 1);
+                    }}
+                  >
+                    {t.profiles.refreshList}
+                  </button>
+                </p>
+              )}
+              {!rows.length && loaded && !error && (
+                <p className="server-empty-note">{t.profiles.emptyList}</p>
+              )}
+              {rows.length > 0 && (
+                <ul
+                  className="remote-profile-list"
+                  aria-label={t.profiles.listAria}
                 >
-                  {t.profiles.refreshList}
-                </button>
-              </p>
-            )}
-            {!rows.length && loaded && !error && (
-              <p className="remote-confirm">{t.profiles.emptyList}</p>
-            )}
-            <ul
-              className="remote-profile-list"
-              aria-label={t.profiles.listAria}
-            >
-              {rows.map(({ id, profile, backend }) => {
-                const name = profile?.name ?? backend!.name;
-                const status = backend?.status ?? 'offline';
-                const active = status !== 'offline';
-                const address = profile?.address ?? backend!.hostname;
-                return (
-                  <li key={id}>
-                    <RemoteMark
-                      appearance={backend?.appearance ?? profile?.appearance}
-                      size={28}
-                    />
-                    <div className="remote-profile-text">
-                      <span className="remote-profile-name">{name}</span>
-                      <span className="remote-profile-detail" title={address}>
-                        {address}
-                      </span>
-                      {backend?.description &&
-                        status !== 'online' &&
-                        !isIdleOfflineDescription(backend.description) && (
+                  {rows.map(({ id, profile, backend }) => {
+                    const name = profile?.name ?? backend!.name;
+                    const status = backend?.status ?? 'offline';
+                    const active = status !== 'offline';
+                    const address = profile?.address ?? backend!.hostname;
+                    return (
+                      <li key={id}>
+                        <RemoteMark
+                          appearance={
+                            backend?.appearance ?? profile?.appearance
+                          }
+                          size={28}
+                        />
+                        <div className="remote-profile-text">
+                          <span className="remote-profile-name">{name}</span>
                           <span
                             className="remote-profile-detail"
-                            title={localizeBackendDescription(
-                              backend.description,
-                              locale,
-                            )}
+                            title={address}
                           >
-                            {localizeBackendDescription(
-                              backend.description,
-                              locale,
-                            )}
+                            {address}
                           </span>
+                          {backend?.description &&
+                            status !== 'online' &&
+                            !isIdleOfflineDescription(backend.description) && (
+                              <span
+                                className="remote-profile-detail"
+                                title={localizeBackendDescription(
+                                  backend.description,
+                                  locale,
+                                )}
+                              >
+                                {localizeBackendDescription(
+                                  backend.description,
+                                  locale,
+                                )}
+                              </span>
+                            )}
+                        </div>
+                        <span
+                          className="remote-profile-status"
+                          data-status={status}
+                        >
+                          {statusLabel[status]}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!!pending}
+                          className="launcher-footer-button"
+                          aria-label={
+                            active
+                              ? t.profiles.disconnectAria(name)
+                              : t.profiles.connectAria(name)
+                          }
+                          onClick={() =>
+                            void command(id, () =>
+                              active
+                                ? remotes.disconnect(id)
+                                : remotes.connect(id),
+                            )
+                          }
+                        >
+                          {active ? t.profiles.disconnect : t.profiles.connect}
+                        </button>
+                        {profile && (
+                          <button
+                            ref={(el) => {
+                              if (el) editButtons.current.set(id, el);
+                              else editButtons.current.delete(id);
+                            }}
+                            className="launcher-clear"
+                            aria-label={t.profiles.editAria(name)}
+                            title={t.profiles.editTooltip}
+                            onClick={() => {
+                              setError('');
+                              setPage({ kind: 'edit', profile });
+                            }}
+                          >
+                            <Pencil aria-hidden="true" />
+                          </button>
                         )}
-                    </div>
-                    <span className="remote-profile-status">
-                      {statusLabel[status]}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={!!pending}
-                      className="launcher-footer-button"
-                      aria-label={
-                        active
-                          ? t.profiles.disconnectAria(name)
-                          : t.profiles.connectAria(name)
-                      }
-                      onClick={() =>
-                        void command(id, () =>
-                          active ? remotes.disconnect(id) : remotes.connect(id),
-                        )
-                      }
-                    >
-                      {active ? t.profiles.disconnect : t.profiles.connect}
-                    </button>
-                    {profile && (
-                      <button
-                        ref={(el) => {
-                          if (el) editButtons.current.set(id, el);
-                          else editButtons.current.delete(id);
-                        }}
-                        className="launcher-clear"
-                        aria-label={t.profiles.editAria(name)}
-                        title={t.profiles.editTooltip}
-                        onClick={() => {
-                          setError('');
-                          setPage({ kind: 'edit', profile });
-                        }}
-                      >
-                        <Pencil aria-hidden="true" />
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
           </div>
         </>
       )}

@@ -2091,7 +2091,17 @@ describe('online pairing and unified local server panel', () => {
       'rearmExclusive',
     );
 
-    // Verify Windows credentials before installing/updating the service.
+    // When exclusiveReadiness.ready is true, the credential setup form is collapsed by default
+    // and autostart is no longer duplicated in the Server tab.
+    expect(screen.queryByLabelText('Windows 密码')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/自动在后台启动 AnyRemote/),
+    ).not.toBeInTheDocument();
+
+    // Expand credential setup and verify Windows credentials.
+    await user.click(
+      screen.getByRole('button', { name: '修改凭据 / 更新服务' }),
+    );
     await user.type(screen.getByLabelText('Windows 密码'), 'demo-secret');
     await user.click(screen.getByRole('button', { name: '验证凭据' }));
     expect(localServer.verifyCredential).toHaveBeenCalledExactlyOnceWith({
@@ -2211,12 +2221,13 @@ describe('online pairing and unified local server panel', () => {
     ).toBeTruthy();
   });
 
-  it('opens unified settings via Ctrl+, and switches UI language live between zh-CN and en', async () => {
+  it('opens unified settings via Ctrl+, and switches UI language and global shortcut live', async () => {
     localStorage.clear();
     let currentSettings: AppSettings = {
       language: 'system',
       effectiveLanguage: 'zh-CN',
       autostart: false,
+      launcherShortcut: 'Win+R',
       buildId: 'test-build',
     };
     const settingsGateway: AppSettingsGateway = {
@@ -2225,6 +2236,7 @@ describe('online pairing and unified local server panel', () => {
         async (draft: {
           language?: LanguagePreference;
           autostart?: boolean;
+          launcherShortcut?: string;
         }) => {
           const nextLang = draft.language ?? currentSettings.language;
           currentSettings = {
@@ -2235,6 +2247,10 @@ describe('online pairing and unified local server panel', () => {
               typeof draft.autostart === 'boolean'
                 ? draft.autostart
                 : currentSettings.autostart,
+            launcherShortcut:
+              draft.launcherShortcut !== undefined
+                ? draft.launcherShortcut.trim() || null
+                : currentSettings.launcherShortcut,
           };
           return currentSettings;
         },
@@ -2258,6 +2274,48 @@ describe('online pairing and unified local server panel', () => {
       expect(
         await screen.findByRole('radio', { name: '跟随系统', checked: true }),
       ).toBeInTheDocument();
+
+      // Customize global launcher shortcut via recorder: invalid key stays in recording,
+      // Escape cancels without closing Settings, valid Alt+Space saves, Disable clears, Reset restores Win+R.
+      const recorder = screen.getByRole('button', {
+        name: '修改唤起窗口启动器快捷键',
+      });
+      await user.click(recorder);
+      expect(recorder).toHaveAttribute('aria-pressed', 'true');
+      await user.keyboard('a');
+      expect(
+        screen.getByText('快捷键需包含 Win、Ctrl 或 Alt 修饰键。'),
+      ).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(recorder).toHaveAttribute('aria-pressed', 'false');
+      expect(
+        screen.getByRole('tab', { name: '通用', selected: true }),
+      ).toBeInTheDocument();
+
+      await user.click(recorder);
+      await user.keyboard('{Alt>} {/Alt}');
+      await waitFor(() =>
+        expect(settingsGateway.update).toHaveBeenCalledWith({
+          launcherShortcut: 'Alt+Space',
+        }),
+      );
+      expect(recorder).toHaveTextContent('AltSpace');
+
+      await user.click(screen.getByRole('button', { name: '禁用' }));
+      await waitFor(() =>
+        expect(settingsGateway.update).toHaveBeenCalledWith({
+          launcherShortcut: '',
+        }),
+      );
+      expect(recorder).toHaveTextContent('已禁用');
+
+      await user.click(screen.getByRole('button', { name: '恢复默认' }));
+      await waitFor(() =>
+        expect(settingsGateway.update).toHaveBeenCalledWith({
+          launcherShortcut: 'Win+R',
+        }),
+      );
+      expect(recorder).toHaveTextContent('WinR');
 
       await user.click(screen.getByRole('radio', { name: 'English' }));
       await waitFor(() =>

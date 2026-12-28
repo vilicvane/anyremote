@@ -41,3 +41,31 @@ fn starting_while_r_is_already_held_waits_for_the_next_press() {
     assert_eq!(state.handle(false, true), Decision::Pass);
     assert_eq!(state.handle(true, true), Decision::Capture);
 }
+
+#[test]
+fn active_shortcut_updates_plain_win_prefix_tracking() {
+    use crate::settings::{MOD_ALT, MOD_WIN, ParsedShortcut};
+
+    super::set_active_shortcut(Some(ParsedShortcut {
+        modifiers: MOD_WIN,
+        vk: 0x52,
+    }));
+    assert_eq!(super::active_shortcut_label().as_deref(), Some("Win+R"));
+
+    super::set_active_shortcut(Some(ParsedShortcut {
+        modifiers: MOD_ALT,
+        vk: 0x20,
+    }));
+    assert_eq!(super::active_shortcut_label().as_deref(), Some("Alt+Space"));
+    assert!(!super::uses_plain_win_prefix());
+
+    super::set_active_shortcut(None);
+    assert_eq!(super::active_shortcut_label(), None);
+    assert!(!super::uses_plain_win_prefix());
+
+    // Restore default chord for subsequent test isolation.
+    super::set_active_shortcut(Some(ParsedShortcut {
+        modifiers: MOD_WIN,
+        vk: 0x52,
+    }));
+}

@@ -1,9 +1,64 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import type { SettingsTab } from '../domain/gateway';
 import type { LanguagePreference } from '../domain/model';
 import { useI18n } from '../i18n/context';
+import type { Messages } from '../i18n/messages';
 import { errorMessage } from '../state/directory';
 import { SettingsHeader } from './settings-tabs';
+
+const DEFAULT_LAUNCHER_SHORTCUT = 'Win+R';
+
+const PUNCTUATION_CODES: Record<string, string> = {
+  Backquote: '`',
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+};
+
+const MODIFIER_KEYS = new Set([
+  'Meta',
+  'OS',
+  'Control',
+  'Alt',
+  'Shift',
+  'AltGraph',
+]);
+
+function domEventKeyName(e: KeyboardEvent<HTMLElement>): string | null {
+  if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3);
+  if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+  if (e.code === 'Space') return 'Space';
+  if (/^F([1-9]|1[0-2])$/.test(e.code)) return e.code;
+  if (e.code in PUNCTUATION_CODES) return PUNCTUATION_CODES[e.code]!;
+  if (e.key === ' ') return 'Space';
+  if (/^[a-zA-Z0-9]$/.test(e.key)) return e.key.toUpperCase();
+  if (/^F([1-9]|1[0-2])$/i.test(e.key)) return e.key.toUpperCase();
+  if (Object.values(PUNCTUATION_CODES).includes(e.key)) return e.key;
+  return null;
+}
+
+function localizeShortcutError(reason: string, t: Messages['general']): string {
+  const lower = reason.toLowerCase();
+  if (lower.includes('win, ctrl, or alt')) return t.shortcutInvalidMod;
+  if (lower.includes('reserved')) return t.shortcutInvalidReserved;
+  if (lower.includes('unsupported')) return t.shortcutInvalidKey;
+  return reason;
+}
 
 export function GeneralSettingsPanel({
   showRemotes,
@@ -19,20 +74,34 @@ export function GeneralSettingsPanel({
   close: () => void;
 }) {
   const id = useId();
-  const { locale, preference, settings, t, setLanguage, setAutostart } =
-    useI18n();
+  const {
+    locale,
+    preference,
+    settings,
+    t,
+    setLanguage,
+    setAutostart,
+    setLauncherShortcut,
+    settingsGateway,
+  } = useI18n();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRef = useRef<HTMLButtonElement>(null);
+  const recorderRef = useRef<HTMLButtonElement>(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
+  const [recording, setRecording] = useState(false);
+  const [shortcutError, setShortcutError] = useState('');
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+
+  const currentShortcut =
+    settings === null ? DEFAULT_LAUNCHER_SHORTCUT : settings.launcherShortcut;
+  const usesNativeRecorder = Boolean(settingsGateway?.setShortcutRecording);
 
   useLayoutEffect(() => {
     (tabRef.current ?? headingRef.current)?.focus({ preventScroll: true });
   }, []);
 
-  async function runChange(task: () => Promise<void>) {
-    if (working) return;
+  const runChange = useCallback(async (task: () => Promise<void>) => {
     setWorking(true);
     setError('');
     try {
@@ -42,6 +111,132 @@ export function GeneralSettingsPanel({
     } finally {
       setWorking(false);
     }
+  }, []);
+
+  const stopRecording = useCallback(() => {
+    setRecording(false);
+    setShortcutError('');
+    if (settingsGateway?.setShortcutRecording) {
+      void settingsGateway.setShortcutRecording(false).catch(() => {});
+    }
+  }, [settingsGateway]);
+
+  const startRecording = useCallback(() => {
+    if (working) return;
+    setError('');
+    setShortcutError('');
+    setRecording(true);
+    recorderRef.current?.focus({ preventScroll: true });
+    if (settingsGateway?.setShortcutRecording) {
+      void settingsGateway.setShortcutRecording(true).catch((cause) => {
+        setRecording(false);
+        setError(errorMessage(cause));
+      });
+    }
+  }, [settingsGateway, working]);
+
+  useEffect(() => {
+    if (!recording) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    if (settingsGateway?.subscribeShortcutRecord) {
+      void settingsGateway
+        .subscribeShortcutRecord({
+          onRecorded: (shortcut) => {
+            if (disposed) return;
+            setRecording(false);
+            setShortcutError('');
+            void runChange(() => setLauncherShortcut(shortcut));
+          },
+          onCancelled: () => {
+            if (disposed) return;
+            setRecording(false);
+            setShortcutError('');
+          },
+          onInvalid: (reason) => {
+            if (disposed) return;
+            setShortcutError(localizeShortcutError(reason, t.general));
+          },
+        })
+        .then((stop) => {
+          if (disposed) stop();
+          else unlisten = stop;
+        })
+        .catch(() => {});
+    }
+
+    const onWindowBlur = () => {
+      if (!disposed) stopRecording();
+    };
+    window.addEventListener('blur', onWindowBlur);
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener('blur', onWindowBlur);
+      if (settingsGateway?.setShortcutRecording) {
+        void settingsGateway.setShortcutRecording(false).catch(() => {});
+      }
+    };
+  }, [
+    recording,
+    settingsGateway,
+    setLauncherShortcut,
+    runChange,
+    stopRecording,
+    t.general,
+  ]);
+
+  function handleRecorderKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
+    if (!recording || usesNativeRecorder) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (MODIFIER_KEYS.has(e.key)) return;
+
+    const noMods = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+    if (noMods && e.key === 'Escape') {
+      stopRecording();
+      return;
+    }
+    if (noMods && (e.key === 'Backspace' || e.key === 'Delete')) {
+      setRecording(false);
+      setShortcutError('');
+      void runChange(() => setLauncherShortcut(''));
+      return;
+    }
+
+    const keyName = domEventKeyName(e);
+    if (!keyName) {
+      setShortcutError(t.general.shortcutInvalidKey);
+      return;
+    }
+    if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+      setShortcutError(t.general.shortcutInvalidMod);
+      return;
+    }
+    if (
+      (e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        keyName === 'F4') ||
+      (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && keyName === 'L')
+    ) {
+      setShortcutError(t.general.shortcutInvalidReserved);
+      return;
+    }
+
+    const parts: string[] = [];
+    if (e.metaKey) parts.push('Win');
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    parts.push(keyName);
+
+    setRecording(false);
+    setShortcutError('');
+    void runChange(() => setLauncherShortcut(parts.join('+')));
   }
 
   const languageOptions: { value: LanguagePreference; label: string }[] = [
@@ -49,6 +244,10 @@ export function GeneralSettingsPanel({
     { value: 'zh-CN', label: t.general.languageZhCn },
     { value: 'en', label: t.general.languageEn },
   ];
+
+  const shortcutParts = currentShortcut
+    ? currentShortcut.split('+').filter(Boolean)
+    : [];
 
   return (
     <main
@@ -62,7 +261,11 @@ export function GeneralSettingsPanel({
           !working
         ) {
           e.preventDefault();
-          close();
+          if (recording) {
+            stopRecording();
+          } else {
+            close();
+          }
         }
       }}
     >
@@ -97,15 +300,15 @@ export function GeneralSettingsPanel({
                 <div className="general-setting-copy">
                   <div className="server-service-title">
                     {t.general.languageTitle}
+                    {preference === 'system' && (
+                      <span className="general-inline-badge">
+                        {t.general.languageCurrentSystem(locale)}
+                      </span>
+                    )}
                   </div>
                   <div className="server-service-sub">
                     {t.general.languageDesc}
                   </div>
-                  {preference === 'system' && (
-                    <div className="general-setting-meta">
-                      {t.general.languageCurrentSystem(locale)}
-                    </div>
-                  )}
                 </div>
                 <div
                   className="general-segmented"
@@ -174,12 +377,88 @@ export function GeneralSettingsPanel({
               {t.general.sectionShortcuts}
             </h2>
             <div className="server-card general-shortcuts">
-              <div className="general-kv-row">
-                <span>{t.general.shortcutOpenLauncher}</span>
-                <span className="launcher-keys">
-                  <kbd>Win</kbd>
-                  <kbd>R</kbd>
-                </span>
+              <div className="general-shortcut-row">
+                <div className="general-shortcut-copy">
+                  <div className="general-shortcut-title">
+                    {t.general.shortcutOpenLauncher}
+                  </div>
+                  <div
+                    className="general-shortcut-sub"
+                    role={shortcutError ? 'alert' : undefined}
+                    data-error={Boolean(shortcutError)}
+                    data-recording={recording && !shortcutError}
+                  >
+                    {shortcutError
+                      ? shortcutError
+                      : recording
+                        ? t.general.shortcutRecordHint
+                        : t.general.shortcutOpenLauncherSub}
+                  </div>
+                </div>
+                <div className="general-shortcut-controls">
+                  <button
+                    ref={recorderRef}
+                    type="button"
+                    className="general-shortcut-recorder"
+                    aria-label={t.general.shortcutEditAria}
+                    aria-pressed={recording}
+                    data-recording={recording}
+                    disabled={working}
+                    onClick={() => {
+                      if (recording) stopRecording();
+                      else startRecording();
+                    }}
+                    onBlur={() => {
+                      if (recording) stopRecording();
+                    }}
+                    onKeyDown={handleRecorderKeyDown}
+                  >
+                    {recording ? (
+                      <span className="general-shortcut-recording">
+                        {t.general.shortcutRecording}
+                      </span>
+                    ) : shortcutParts.length > 0 ? (
+                      <span className="launcher-keys">
+                        {shortcutParts.map((part) => (
+                          <kbd key={part}>{part}</kbd>
+                        ))}
+                      </span>
+                    ) : (
+                      <span className="general-shortcut-disabled">
+                        {t.general.shortcutDisabled}
+                      </span>
+                    )}
+                  </button>
+                  {!recording && currentShortcut && (
+                    <button
+                      type="button"
+                      className="general-shortcut-action"
+                      disabled={working}
+                      onClick={() => {
+                        setShortcutError('');
+                        void runChange(() => setLauncherShortcut(''));
+                      }}
+                    >
+                      {t.general.shortcutDisable}
+                    </button>
+                  )}
+                  {!recording &&
+                    currentShortcut !== DEFAULT_LAUNCHER_SHORTCUT && (
+                      <button
+                        type="button"
+                        className="general-shortcut-action"
+                        disabled={working}
+                        onClick={() => {
+                          setShortcutError('');
+                          void runChange(() =>
+                            setLauncherShortcut(DEFAULT_LAUNCHER_SHORTCUT),
+                          );
+                        }}
+                      >
+                        {t.general.shortcutReset}
+                      </button>
+                    )}
+                </div>
               </div>
               <div className="general-kv-row">
                 <span>{t.general.shortcutOpenSettings}</span>
@@ -204,25 +483,19 @@ export function GeneralSettingsPanel({
             </div>
           </section>
 
-          <section className="server-section" aria-labelledby={`${id}-about`}>
-            <h2 id={`${id}-about`} className="server-section-title">
-              {t.general.sectionAbout}
-            </h2>
-            <div className="server-card general-shortcuts">
-              <div className="general-kv-row">
-                <span>{t.general.sessionModeLabel}</span>
-                <span className="general-kv-value">
-                  {t.general.sessionModeValue}
-                </span>
-              </div>
-              {settings?.buildId && (
+          {settings?.buildId && (
+            <section className="server-section" aria-labelledby={`${id}-about`}>
+              <h2 id={`${id}-about`} className="server-section-title">
+                {t.general.sectionAbout}
+              </h2>
+              <div className="server-card general-shortcuts">
                 <div className="general-kv-row">
                   <span>{t.general.versionLabel}</span>
                   <code className="general-build-code">{settings.buildId}</code>
                 </div>
-              )}
-            </div>
-          </section>
+              </div>
+            </section>
+          )}
         </div>
       </div>
     </main>

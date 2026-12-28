@@ -295,6 +295,7 @@ describe('remote group menu', () => {
           t: MESSAGES.en,
           setLanguage: async () => {},
           setAutostart: async () => {},
+          setLauncherShortcut: async () => {},
         }}
       >
         <RemoteMenu

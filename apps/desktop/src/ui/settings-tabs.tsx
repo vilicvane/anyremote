@@ -63,6 +63,16 @@ export function SettingsHeader({
             className="remote-header-tabs"
             role="tablist"
             aria-label={t.settingsTabs.tabListAria}
+            onKeyDown={(e) => {
+              if (disabled || tabs.length < 2) return;
+              if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+              const current = tabs.findIndex((item) => item.id === activeTab);
+              if (current < 0) return;
+              e.preventDefault();
+              const delta = e.key === 'ArrowRight' ? 1 : -1;
+              const next = tabs[(current + delta + tabs.length) % tabs.length]!;
+              onSelectTab(next.id);
+            }}
           >
             {tabs.map((tab) => {
               const selected = tab.id === activeTab;
@@ -73,6 +83,7 @@ export function SettingsHeader({
                   type="button"
                   role="tab"
                   aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
                   className="remote-header-tab"
                   disabled={disabled}
                   onClick={() => {

@@ -187,6 +187,7 @@ export const appSettingsSchema = z.object({
   language: languagePreferenceSchema,
   effectiveLanguage: effectiveLocaleSchema,
   autostart: z.boolean(),
+  launcherShortcut: z.string().nullable().optional().default('Win+R'),
   buildId: z.string(),
 });
 export type AppSettings = z.infer<typeof appSettingsSchema>;
@@ -194,6 +195,8 @@ export type AppSettings = z.infer<typeof appSettingsSchema>;
 export interface AppSettingsUpdate {
   language?: LanguagePreference;
   autostart?: boolean;
+  /** Pass `""` to disable the global shortcut, or a canonical chord like `"Alt+Space"`. */
+  launcherShortcut?: string;
 }
 export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),

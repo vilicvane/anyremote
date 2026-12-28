@@ -311,7 +311,7 @@ unsafe extern "system" fn surface_proc(
                 && unsafe { GetMessageExtraInfo() }.0 as usize == super::hotkey::MASK_TAG;
             let mode = KeyMode {
                 desktop: desktop != 0,
-                hook: super::hotkey::INSTALLED.load(std::sync::atomic::Ordering::Acquire),
+                hook: super::hotkey::uses_plain_win_prefix(),
             };
             // SAFETY: GetKeyState and GetMessageTime refer to the current GUI message.
             let (now, time) = unsafe {

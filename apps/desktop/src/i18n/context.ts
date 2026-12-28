@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { AppSettingsGateway } from '../domain/gateway';
 import type {
   AppSettings,
   EffectiveLocale,
@@ -13,6 +14,8 @@ export interface I18nContextValue {
   t: Messages;
   setLanguage: (language: LanguagePreference) => Promise<void>;
   setAutostart: (autostart: boolean) => Promise<void>;
+  setLauncherShortcut: (shortcut: string) => Promise<void>;
+  settingsGateway?: AppSettingsGateway;
 }
 
 const defaultLocale = (): EffectiveLocale => resolveBrowserLocale();
@@ -28,6 +31,7 @@ const fallbackContext: I18nContextValue = {
   },
   setLanguage: async () => {},
   setAutostart: async () => {},
+  setLauncherShortcut: async () => {},
 };
 
 export const I18nContext = createContext<I18nContextValue>(fallbackContext);

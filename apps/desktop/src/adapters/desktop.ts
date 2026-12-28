@@ -97,6 +97,25 @@ export class DesktopGateway implements ClientGateway {
         const parsed = appSettingsSchema.safeParse(event.payload);
         if (parsed.success) listener(parsed.data);
       }),
+    setShortcutRecording: async (active) => {
+      await invoke('set_shortcut_recording', { active });
+    },
+    subscribeShortcutRecord: async ({ onRecorded, onCancelled, onInvalid }) => {
+      const [unRec, unCancel, unInv] = await Promise.all([
+        listen<unknown>('launcher-shortcut-recorded', (event) => {
+          if (typeof event.payload === 'string') onRecorded(event.payload);
+        }),
+        listen('launcher-shortcut-record-cancelled', () => onCancelled()),
+        listen<unknown>('launcher-shortcut-record-invalid', (event) => {
+          if (typeof event.payload === 'string') onInvalid(event.payload);
+        }),
+      ]);
+      return () => {
+        unRec();
+        unCancel();
+        unInv();
+      };
+    },
   };
   async setMicrophone(token: string, enabled: boolean): Promise<void> {
     await invoke('set_remote_microphone', { token, enabled });

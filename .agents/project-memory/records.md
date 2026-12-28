@@ -820,6 +820,17 @@
 
 234. [user] 反馈远端任务栏图标悬停预览卡片上的高亮样式太丑，要求优先采用 Windows 原生样式；同时批准将宿主机升级至 `738e73b`。[agent] 已通过 UAC 升级本机 `AnyRemoteServer` 至 `738e73b`；并于客户端 [launcher_previews.rs](../../apps/desktop/src-tauri/src/launcher_previews.rs)、[launcher_artwork.rs](../../apps/desktop/src-tauri/src/launcher_artwork.rs) 与 [preview_bitmap.rs](../../apps/desktop/src-tauri/src/preview_bitmap.rs) 移除缩略图像素上自绘的橙色外框、红橙圆点及底部进度条（`apply_status_overlays`），改为同时向远端任务栏锚点窗与单个未映射预览代理窗直接调用 Windows 原生 `FlashWindowEx(FLASHW_TRAY / FLASHW_STOP)` 与 `ITaskbarList3::SetProgressValue`/`SetProgressState`，保持缩略图画面完全干净。
 
+--- 1bf211b ---
+
+235. [user] 反馈更新后任务栏不再展示远端（remote）图标。[agent] 在 Windows 11 本机以 UIA 对 `Shell_TrayWnd` 实测证实，Windows 11 XAML 任务栏会静默忽略 `WS_EX_TOOLWINDOW` 窗口的 `ITaskbarList3::AddTab`（更正记录 233 的样式选择），而仅设置 `WS_EX_NOACTIVATE`（既不设 `WS_EX_TOOLWINDOW` 也不设 `WS_EX_APPWINDOW`）可同时满足移出 Alt-Tab 且由 `ITaskbarList3::AddTab` 正常挂载任务栏按钮与 `RegisterTab` 悬停预览；已于 `0fd6c37` 修复 [launcher_previews.rs](../../apps/desktop/src-tauri/src/launcher_previews.rs) `remote_anchor_ex_style()`。
+
+--- 0fd6c37 ---
+
+236. [user] 要求全面整理设置界面（移除多余项、修正排版布局问题）并补齐全局快捷键自定义设置。[agent] 审计全部三个设置标签页并完成全栈实现与双语测试：
+  - **清理冗余项与统一排版**：[server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 移除与「通用」完全重复的 `autoStartUserLogin` 开关、将「本机接回后自动重入独占待命」归入「系统服务与独占会话」卡片、在 `exclusiveReadiness.ready === true` 时默认折叠凭据/服务表单以把配对与已授权设备提至首屏、并将 3 项就绪状态改为对称三列栅格与合并配对卡片；[general-settings.tsx](../../apps/desktop/src/ui/general-settings.tsx) 移除已过时的「会话架构：本机回环 RDP」并将系统语言提示收敛为标题行内嵌徽章；[remote-profiles.tsx](../../apps/desktop/src/ui/remote-profiles.tsx)/[remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 统一三标签 `.server-panel-stack` 卡片宽度、边框与 `18px` 左右内边距，加宽表单标签列至 `124px` 防止英文换行；[settings-tabs.tsx](../../apps/desktop/src/ui/settings-tabs.tsx) 补齐 WAI-ARIA 左右方向键切页。
+  - **可自定义、可禁用的全局启动器快捷键**：[settings.rs](../../apps/desktop/src-tauri/src/settings.rs) 持久化 `launcherShortcut`（默认 `"Win+R"`，`""` 禁用，校验须含 `Win`/`Ctrl`/`Alt` 并拒绝系统保留的 `Alt+F4`/`Win+L`）；[launcher_hotkey.rs](../../apps/desktop/src-tauri/src/launcher_hotkey.rs)/[launcher_mapped_keys.rs](../../apps/desktop/src-tauri/src/launcher_mapped_keys.rs)/[launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 支持无锁实时热更新快捷键、仅在启用纯 `Win` 前缀时延迟映射窗单 `Win` 键，并新增 `WH_KEYBOARD_LL` 原生录制模式（录制期屏蔽 Windows 运行/开始/系统菜单与按键连发，`Esc` 取消、`Backspace`/`Delete` 禁用、失焦自动退出）；[general-settings.tsx](../../apps/desktop/src/ui/general-settings.tsx) 提供交互式按键录制控件（含浏览器/Vitest DOM 回退）以及一键禁用与恢复默认按钮。
+
+
 
 
 
