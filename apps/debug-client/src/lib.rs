@@ -191,13 +191,6 @@ pub fn set_diagnostic_sink(sink: DiagnosticSink) {
     let _ = DIAGNOSTIC_SINK.set(sink);
 }
 
-/// Records an external desktop-shell diagnostic line into both the local
-/// diagnostic sink and the bounded telemetry ring forwarded to the host log.
-#[cfg(windows)]
-pub fn record_diagnostic(message: &str) {
-    log_diagnostic(message);
-}
-
 #[cfg(windows)]
 pub(crate) fn log_diagnostic(message: &str) {
     if let Some(clean) = sanitize_diagnostic_line(message) {

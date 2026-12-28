@@ -467,9 +467,13 @@ export function Launcher({
       '.launcher-group-heading',
     );
     let stuckDividerY: number | null = null;
+    let firstHeadingHeight: number | null = null;
     for (const heading of headings) {
       const body = heading.nextElementSibling as HTMLElement | null;
       const headingRect = heading.getBoundingClientRect();
+      if (firstHeadingHeight === null && headingRect.height > 0) {
+        firstHeadingHeight = Math.round(headingRect.height);
+      }
       const stuck =
         !!body && body.getBoundingClientRect().top < headingRect.bottom - 0.5;
       if (stuck) {
@@ -485,8 +489,13 @@ export function Launcher({
       if (stuckDividerY !== null) {
         if (pane.dataset.hasStuck !== 'true') pane.dataset.hasStuck = 'true';
         pane.style.setProperty('--stuck-divider-y', `${stuckDividerY}px`);
-      } else if (pane.dataset.hasStuck) {
-        delete pane.dataset.hasStuck;
+      } else {
+        if (pane.dataset.hasStuck) {
+          delete pane.dataset.hasStuck;
+        }
+        if (firstHeadingHeight !== null) {
+          pane.style.setProperty('--stuck-divider-y', `${firstHeadingHeight}px`);
+        }
       }
     }
   }, []);

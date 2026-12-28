@@ -108,7 +108,7 @@
 
 .launcher-main-pane[data-has-groups='true']
   > .launcher-main::-webkit-scrollbar-track {
-  margin-top: var(--stuck-divider-y, 42px);
+  margin-top: calc(var(--stuck-divider-y, 42px) + 4px);
   margin-bottom: 6px;
 }
 
@@ -828,22 +828,6 @@
     column-gap: 12px;
     padding-right: 13px;
     padding-left: 13px;
-  }
-}
-
-@media (pointer: coarse) {
-  .launcher-group-menu,
-  .remote-menu-more {
-    flex-basis: 44px;
-    height: 44px;
-  }
-  .launcher-footer-button,
-  .launcher-action {
-    min-height: 44px;
-  }
-  .launcher-clear {
-    width: 44px;
-    height: 44px;
   }
 }
 
