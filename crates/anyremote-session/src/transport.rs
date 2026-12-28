@@ -131,6 +131,20 @@ fn bind_udp_socket(address: SocketAddr) -> Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
+/// Terminal error returned by [`Server::accept`] only when the underlying QUIC
+/// endpoint has actually closed (as opposed to a per-client handshake timeout
+/// or authentication error).
+#[derive(Debug)]
+pub struct EndpointClosed;
+
+impl std::fmt::Display for EndpointClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("server endpoint closed")
+    }
+}
+
+impl std::error::Error for EndpointClosed {}
+
 pub struct Server {
     endpoint: Endpoint,
     trust: Arc<ServerTrust>,
@@ -172,7 +186,7 @@ impl Server {
                 .endpoint
                 .accept()
                 .await
-                .context("server endpoint closed")?;
+                .ok_or_else(|| anyhow::Error::new(EndpointClosed))?;
             let link = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
                 let connection = incoming.await.context("authenticate QUIC client")?;
                 let alpn = tls::negotiated_alpn(&connection);

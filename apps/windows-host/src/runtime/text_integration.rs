@@ -56,12 +56,14 @@ impl Runtime {
                     // `Open` to proceed directly to live `target.snapshot_settled()`
                     // validation when the active root itself has not changed and
                     // catalog observation is not in recovery.
-                    let tolerate_bg_churn = matches!(command, TextCommand::Open { .. })
-                        && err.kind == FailureKind::Busy
+                    let tolerate_bg_churn = matches!(
+                        command,
+                        TextCommand::Open { .. } | TextCommand::Apply { .. }
+                    ) && err.kind == FailureKind::Busy
                         && self.observation_recovery.is_none()
                         && self.catalog_fault.is_none()
                         && self.window_revision_advanced()
-                        && self.active_root_visually_unchanged();
+                        && self.active_family_visually_unchanged();
                     if !tolerate_bg_churn {
                         return Err(err);
                     }

@@ -2620,9 +2620,21 @@ impl Runtime {
                                 ));
                             }
                         } else {
-                            self.check_observed().map_err(|error| {
-                                self.held_observation_error(held.as_ref(), error)
-                            })?;
+                            let allow_unrelated_churn = request.gesture.is_none()
+                                && (matches!(
+                                    &request.command,
+                                    InputCommand::BeginClick { .. }
+                                        | InputCommand::Button { down: true, .. }
+                                ) || matches!(
+                                    &request.command,
+                                    InputCommand::Keyboard { events, .. }
+                                        if matches!(
+                                            events.as_slice(),
+                                            [anyremote_session::KeyboardEvent::KeyboardReset { .. }]
+                                        )
+                                ));
+                            self.settle_observation_for_input(allow_unrelated_churn)
+                                .map_err(|error| self.held_observation_error(held.as_ref(), error))?;
                         }
                     }
                     if let Some(active) = &self.active
@@ -3492,7 +3504,7 @@ impl Runtime {
         let Some(cached) = self.catalog.members.get(&view.target.id().value()) else {
             return false;
         };
-        let Ok(live) = view.target.snapshot() else {
+        let Ok(live) = view.target.snapshot_settled() else {
             return false;
         };
         cached.snapshot.window == live.window
@@ -3502,6 +3514,61 @@ impl Runtime {
             && cached.snapshot.maximized == live.maximized
             && cached.snapshot.foreground == live.foreground
             && cached.snapshot.enabled == live.enabled
+    }
+
+    pub(in crate::runtime) fn active_family_visually_unchanged(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let Ok(view) = active.view.window() else {
+            return false;
+        };
+        let Ok(members) = self.catalog.family(view.target.id().value()) else {
+            return false;
+        };
+        for member in &members {
+            if !member.snapshot.visible || member.snapshot.minimized {
+                continue;
+            }
+            let Ok(live) = member.target.snapshot_settled() else {
+                return false;
+            };
+            if member.snapshot.window != live.window
+                || member.snapshot.client != live.client
+                || member.snapshot.visible != live.visible
+                || member.snapshot.minimized != live.minimized
+                || member.snapshot.maximized != live.maximized
+                || member.snapshot.foreground != live.foreground
+                || member.snapshot.enabled != live.enabled
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn settle_observation_for_input(&mut self, allow_unrelated_churn: bool) -> Result<()> {
+        if self.check_observed().is_ok() {
+            return Ok(());
+        }
+        if self.window_revision_advanced() {
+            self.observe();
+            if self.check_observed().is_ok() {
+                return Ok(());
+            }
+            // If an unrelated background WinEvent landed during `observe()` while
+            // every visible surface of the active window family remained visually
+            // unchanged and catalog observation is healthy, let the downstream
+            // per-surface live validation (`WindowStream` + `InputController`)
+            // decide admission instead of failing with `StateChanged`.
+            if allow_unrelated_churn
+                && self.window_revision_advanced()
+                && self.active_family_visually_unchanged()
+            {
+                return Ok(());
+            }
+        }
+        self.check_observed()
     }
 
     fn observe_with_gesture(

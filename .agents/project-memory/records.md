@@ -775,6 +775,14 @@
 
 227. [user] 反馈启动器两项界面细节：1) 远端组头 icon 上方出现一条白线；2) 滚动条截断了吸顶组头下方的分隔线；并反馈 Surface 端启动器组头与底栏按钮异常变高撑开；同时反馈按住 `Win` 连续方向键调整窗口仍未生效，确认意指阻碍了客户端本机 PowerToys 识别。[agent] 于 `25b084a` 与本提交落地：[launcher.css](../../apps/desktop/src/ui/launcher.css)/[launcher.tsx](../../apps/desktop/src/ui/launcher.tsx)/[remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 移除 `.remote-mark` 残留的顶部 1px 白色 `inset` 高光与旧渐变并放开 `.launcher .remote-mark > svg` 尺寸缩放以消除图标顶边白线，新增 `.launcher-main-pane` 承载贯穿整列宽度的 `::after` 吸顶分隔线并改用 8px 无箭头胶囊滚动条（轨道自吸顶分隔线下方 `+4px` 起算），同时移除桌面浮层内误在 Surface Pro 11 触屏上命中并将组头 `...` 与底栏主按钮撑大到 44px 的 `@media (pointer: coarse)` 规则；针对连续 `Win + 方向键`，通过 `25b084a` 临时遥测实测证伪 AnyRemote 阻断，精确捕获到按住 `Win` 满 906ms 后 Surface 上 PowerToys `Shortcut Guide V2`（`WinUIDesktopWin32WindowClass`）弹出并抢走前景焦点（上游已知冲突 `microsoft/PowerToys#50148`/`#50206`/`#52233`，关闭「按住 Windows 键」即可恢复），本提交同步移除临时 `win_hook` 诊断埋点。
 
+--- 65a7ef3 ---
+
+228. [user] 反馈微信 4.x（`Weixin.exe`）输入文字后弹出的表情联想浮层无法点击，随后反馈 AnyRemote 客户端连不上宿主机。[agent] 排查宿主机实时日志并完成两项根因修复与活体回归验证：
+  - **微信动图表情联想浮层无法点击**：日志（`run-1798417736303/host.stderr.log` 第 1765–1817 行）与本机 Windows 11 活体验证证实，微信 Qt5 `WS_EX_LAYERED` 半透明动图弹窗在播放期每次 `UpdateLayeredWindow` 重绘（即使 `pptDst=NULL, psize=NULL`、零位移）均无条件触发 `EVENT_OBJECT_LOCATIONCHANGE (0x800B, OBJID_WINDOW, 0)`，以 15–30 Hz 持续推进全局 `tracker.revision()` 与该窗 `input_revision`，导致 `Button::down`/`BeginClick`/`Reset` 与 `TextCommand::Apply` 反复撞车报 `window changed during observation`（连环 6 次 `Reset` 触发 `focus_recovery_failed`）或 `window family changed since the presented mapping`。现于 [watch.rs](../../crates/anyremote-windows-control/src/watch.rs)（PMv2 观察线程）新增 `LocationFilter` 过滤物理 `GetWindowRect` 零变化的 `WS_EX_LAYERED` 伪位移事件（保留非分层窗 ABA 检验、真实位移立即放行与显隐/销毁清缓存），于 [runtime.rs](../../apps/windows-host/src/runtime.rs)/[text_integration.rs](../../apps/windows-host/src/runtime/text_integration.rs) 补强点击、`Reset` 与 `TextCommand::Apply` 在活跃窗口家族未发生视觉变化时对无关背景 WinEvent 扰动的容错，并于 [window_stream.rs](../../apps/windows-host/src/window_stream.rs) `bind_frame` 令像素与实测几何一致的非激活弹窗直接保留于 `live_snapshots`。
+  - **独占待命 `StandbyGate` 单次握手超时导致 `UDP 47990` 永久假死**：实机核查发现服务停在 `phase=exclusiveStandby` 却已彻底关闭 `UDP 47990`；根因是 [service_exclusive.rs](../../apps/windows-host/src/service_exclusive.rs) `StandbyGate` 循环在 `server.accept()` 返回任意 `Err`（如客户端休眠/切网引发的 `session handshake deadline expired` 或未授权包）时直接 `break` 退出线程且不触发 `woken_event`，外层 [service.rs](../../apps/windows-host/src/service.rs) 也未监测线程存活。现于 [transport.rs](../../crates/anyremote-session/src/transport.rs) 区分终态 `EndpointClosed` 与单连接握手错误，`StandbyGate` 对非终态错误继续 `accept()` 并在任意线程退出时经 `SignalOnExit` 唤醒监督循环，[service.rs](../../apps/windows-host/src/service.rs) 检测到 `gate.is_exited()` 即自动重建监听。
+
+
+
 
 
 

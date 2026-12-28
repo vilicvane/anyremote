@@ -1108,6 +1108,12 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                     };
                     gate.stop();
                     exclusive_wake_pending = true;
+                } else if gate.is_exited() {
+                    let ActiveChild::ExclusiveStandby(gate) = active.take().unwrap() else {
+                        unreachable!()
+                    };
+                    gate.stop();
+                    next_retry_after = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
             Some(ActiveChild::Exclusive {

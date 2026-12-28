@@ -20,7 +20,9 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use anyremote_session::{Identity, Server, ServerTrust, pairing::unix_now_ms};
+use anyremote_session::{
+    Identity, Server, ServerTrust, pairing::unix_now_ms, transport::EndpointClosed,
+};
 use anyremote_windows_session::{
     ConnectionState, LaunchOptions, LockState, Process, Session, TokenPolicy,
 };
@@ -30,7 +32,10 @@ use std::{
     net::SocketAddr,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -99,9 +104,27 @@ impl std::error::Error for StartupLocalTakeover {}
 pub(crate) struct StandbyGate {
     pub(crate) listen_address: String,
     pub(crate) server_name: String,
-    woken_event: Arc<OwnedHandle>,
+    #[cfg(test)]
+    local_addr: SocketAddr,
+    state_event: Arc<OwnedHandle>,
+    woken: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+}
+
+struct SignalOnExit {
+    exited: Arc<AtomicBool>,
+    state_event: Arc<OwnedHandle>,
+}
+
+impl Drop for SignalOnExit {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        // SAFETY: signals owned manual-reset event so the supervisor immediately
+        // notices either normal wake or unexpected thread termination/panic.
+        let _ = unsafe { SetEvent(self.state_event.0) };
+    }
 }
 
 impl StandbyGate {
@@ -135,17 +158,43 @@ impl StandbyGate {
         )
         .context("打开服务器信任目录失败")?;
 
-        // SAFETY: manual-reset Win32 event signaled once an authorized client wakes exclusive mode.
-        let woken_event = Arc::new(OwnedHandle(unsafe {
+        Self::start_with_trust(
+            listen,
+            config.listen_address.clone(),
+            config.server_name.clone(),
+            trust,
+            wake_allowed_at,
+        )
+    }
+
+    fn start_with_trust(
+        listen: SocketAddr,
+        listen_address: String,
+        server_name: String,
+        trust: Arc<ServerTrust>,
+        wake_allowed_at: Option<Instant>,
+    ) -> Result<Self> {
+        // SAFETY: manual-reset Win32 event signaled on client wake or thread exit.
+        let state_event = Arc::new(OwnedHandle(unsafe {
             CreateEventW(None, true, false, None)?
         }));
+        let woken = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-        let woken_for_thread = Arc::clone(&woken_event);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<SocketAddr>>(1);
+        let state_event_for_thread = Arc::clone(&state_event);
+        let woken_for_thread = Arc::clone(&woken);
+        let exited_for_thread = Arc::clone(&exited);
 
         let thread = thread::Builder::new()
             .name("anyremote-exclusive-standby".into())
             .spawn(move || {
+                // Ensure the supervisor is always woken on exit (including panic),
+                // AFTER the Tokio runtime and UDP socket have been dropped below.
+                let _signal_on_exit = SignalOnExit {
+                    exited: exited_for_thread,
+                    state_event: state_event_for_thread,
+                };
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -159,7 +208,8 @@ impl StandbyGate {
                 let woke = rt.block_on(async move {
                     let server = match Server::bind_with_trust(listen, trust) {
                         Ok(srv) => {
-                            let _ = ready_tx.send(Ok(()));
+                            let bound = srv.local_addr().unwrap_or(listen);
+                            let _ = ready_tx.send(Ok(bound));
                             srv
                         }
                         Err(err) => {
@@ -187,7 +237,15 @@ impl StandbyGate {
                                         woke_exclusive = true;
                                         break;
                                     }
-                                    Err(_) => break,
+                                    Err(err) if err.is::<EndpointClosed>() => {
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        // A single client handshake timeout, unauthorized peer,
+                                        // or transient network drop must NOT tear down the
+                                        // standby UDP listener. Keep accepting subsequent clients.
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -199,27 +257,29 @@ impl StandbyGate {
                     woke_exclusive
                 });
                 // Ensure the Tokio runtime and its UDP socket driver are completely dropped
-                // BEFORE signaling woken_event so the OS releases the UDP listen port first.
+                // BEFORE `_signal_on_exit` wakes the supervisor so the OS releases the UDP port first.
                 rt.shutdown_timeout(Duration::from_millis(250));
                 if woke {
-                    // SAFETY: signals owned manual-reset event to wake supervisor thread.
-                    let _ = unsafe { SetEvent(woken_for_thread.0) };
+                    woken_for_thread.store(true, Ordering::Release);
                 }
             })
             .context("spawn exclusive standby thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                listen_address: config.listen_address.clone(),
-                server_name: config.server_name.clone(),
-                woken_event,
+            Ok(Ok(_bound_addr)) => Ok(Self {
+                listen_address,
+                server_name,
+                #[cfg(test)]
+                local_addr: _bound_addr,
+                state_event,
+                woken,
+                exited,
                 stop_tx: Some(stop_tx),
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
                 let _ = thread.join();
-                Err(err)
-                    .with_context(|| format!("在 {} 启动独占待命监听失败", config.listen_address))
+                Err(err).with_context(|| format!("在 {listen_address} 启动独占待命监听失败"))
             }
             Err(_) => {
                 let _ = thread.join();
@@ -228,15 +288,20 @@ impl StandbyGate {
         }
     }
 
-    /// Win32 event handle signaled once an authorized client requests wake.
+    /// Win32 event handle signaled once an authorized client requests wake OR
+    /// if the standby listener thread exits unexpectedly.
     pub(crate) fn woken_event(&self) -> HANDLE {
-        self.woken_event.0
+        self.state_event.0
     }
 
     /// Non-blocking check whether an authorized client has triggered wake.
     pub(crate) fn is_woken(&self) -> bool {
-        // SAFETY: zero-timeout query on owned manual-reset event handle.
-        unsafe { WaitForSingleObject(self.woken_event.0, 0) == WAIT_OBJECT_0 }
+        self.woken.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking check whether the standby listener thread exited without a wake.
+    pub(crate) fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
     }
 
     /// Stop the standby listener and wait for the OS UDP socket to be released.
@@ -1426,6 +1491,74 @@ mod tests {
                 scale_percent: 200,
             })
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standby_gate_survives_unauthorized_handshake_and_wakes_for_authorized_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-standby-gate-test-{}",
+            std::process::id()
+        ));
+        let trusted_dir = dir.join("trusted");
+        let stray_dir = dir.join("stray");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&trusted_dir).unwrap();
+        std::fs::create_dir_all(&stray_dir).unwrap();
+
+        anyremote_session::generate_identity_pair(&trusted_dir).expect("generate trusted pair");
+        anyremote_session::generate_identity_pair(&stray_dir).expect("generate stray pair");
+        let server_id = Identity::load(&trusted_dir.join("server.json")).unwrap();
+        let authorized_client_id = Identity::load(&trusted_dir.join("client.json")).unwrap();
+        let stray_client_id = Identity::load(&stray_dir.join("client.json")).unwrap();
+
+        let trust = ServerTrust::legacy_identity(server_id);
+        let gate = StandbyGate::start_with_trust(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".into(),
+            "TEST-SERVER".into(),
+            trust,
+            None,
+        )
+        .expect("start standby gate");
+        let addr = gate.local_addr;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. An untrusted/failed QUIC client handshake must NOT terminate StandbyGate.
+        let stray_result = rt.block_on(anyremote_session::connect(addr, &stray_client_id));
+        assert!(stray_result.is_err(), "untrusted client must be rejected");
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !gate.is_exited(),
+            "StandbyGate must remain alive after a failed client handshake"
+        );
+        assert!(
+            !gate.is_woken(),
+            "failed handshake must not trigger exclusive wake"
+        );
+
+        // 2. A subsequent authorized client connects and wakes StandbyGate cleanly.
+        // Keep the client link alive inside the runtime until StandbyGate closes it
+        // after confirming wake, so Quinn flushes both AR1 channel tags over UDP.
+        rt.block_on(async {
+            let link = anyremote_session::connect(addr, &authorized_client_id)
+                .await
+                .expect("authorized client connect");
+            let _ = tokio::time::timeout(Duration::from_secs(3), link.connection.closed()).await;
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !gate.is_woken() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gate.is_woken(),
+            "authorized client must still wake StandbyGate after prior handshake errors"
+        );
+        gate.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

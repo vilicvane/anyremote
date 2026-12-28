@@ -585,6 +585,10 @@ impl WindowStream {
                 match live_result {
                     Ok(live) => {
                         let live_spec = SurfaceSpec::from_snapshot(&live);
+                        let wire_matches_live = wire.geometry.window == live_spec.geometry.window
+                            && wire.geometry.client == live_spec.geometry.client
+                            && wire.enabled == live.enabled
+                            && wire.foreground == live.foreground;
                         let exact_match = if allow_translation {
                             member.snapshot.layout_matches(&live)
                                 && rect_size(wire.geometry.window)
@@ -592,13 +596,9 @@ impl WindowStream {
                                 && rect_size(wire.geometry.client)
                                     == rect_size(live_spec.geometry.client)
                         } else {
-                            same_visual_surface(&member.snapshot, &live)
-                                && wire.geometry.window == live_spec.geometry.window
-                                && wire.geometry.client == live_spec.geometry.client
-                                && wire.enabled == live.enabled
-                                && wire.foreground == live.foreground
+                            same_visual_surface(&member.snapshot, &live) && wire_matches_live
                         };
-                        if exact_match
+                        if (exact_match || (member.no_activate && wire_matches_live))
                             && crate::media_stream::has_valid_surface_geometry(&live)
                         {
                             live_snapshots.push(live);
