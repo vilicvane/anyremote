@@ -852,9 +852,9 @@ fn remote_anchor_ex_style_excludes_alt_tab() {
     };
 
     let ex = remote_anchor_ex_style();
-    assert_ne!(ex.0 & WS_EX_TOOLWINDOW.0, 0);
     assert_ne!(ex.0 & WS_EX_NOACTIVATE.0, 0);
     assert_eq!(ex.0 & WS_EX_APPWINDOW.0, 0);
+    assert_eq!(ex.0 & WS_EX_TOOLWINDOW.0, 0);
 }
 
 #[test]

@@ -94,10 +94,12 @@ fn create_taskbar_list() -> Result<ITaskbarList3> {
 }
 
 /// Extended window style for per-Remote resident taskbar anchor HWNDs:
-/// `WS_EX_TOOLWINDOW` keeps the hidden anchor out of Windows Alt-Tab / Task
-/// View while `ITaskbarList::AddTab` explicitly mounts its taskbar button.
+/// `WS_EX_NOACTIVATE` without `WS_EX_APPWINDOW` or `WS_EX_TOOLWINDOW` keeps the
+/// hidden anchor out of Alt-Tab while still allowing Windows 11's XAML taskbar
+/// to mount its button via `ITaskbarList::AddTab` (unlike `WS_EX_TOOLWINDOW`,
+/// which Windows 11 ignores even after `AddTab`).
 fn remote_anchor_ex_style() -> windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE {
-    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    WS_EX_NOACTIVATE
 }
 
 impl RemoteAnchor {
