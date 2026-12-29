@@ -925,6 +925,10 @@
 
 266. [user] 要求将默认品牌主题色改为 Logo 光谱中偏蓝的颜色，并在授权控制端授权/连接时上报客户端主机名供宿主机保存以方便识别。[agent] 1) 将 [remote-theme.ts](../../apps/desktop/src/ui/remote-theme.ts)、[styles.css](../../apps/desktop/src/styles.css) 与 [launcher.css](../../apps/desktop/src/ui/launcher.css) 中的默认品牌主题切换至方案 2 渐变偏蓝段（基色 `#4E94E1`，浅 `#2470C9` / 深 `#5AA6EB` / 主按钮 `#2873CC` / 悬停 `#1F5FB0`，均满足 WCAG AA ≥ 4.76:1）；2) 在 [protocol.rs](../../crates/anyremote-session/src/protocol.rs) 与 [validation.rs](../../crates/anyremote-session/src/protocol/validation.rs) 扩展向后兼容的 `Welcome.client_identity`、`Command::IdentifyClient` 与 `ServerEvent::ClientIdentified`，在 [pairing.rs](../../crates/anyremote-session/src/pairing.rs) 新增 `sanitize_device_name` 与 `ServerTrust::record_client_name`，宿主机 [startup.rs](../../apps/windows-host/src/startup.rs)/[runtime.rs](../../apps/windows-host/src/runtime.rs) 在控制端连接上报主机名后自动持久化更新 `authorized-clients.json`（无需重新配对即可把离线配对包的「授权控制端」占位名替换为真实主机名），客户端 [core.rs](../../apps/debug-client/src/core.rs) 与 [profile_commands.rs](../../apps/desktop/src-tauri/src/profile_commands.rs) 统一优先通过 `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`（回退 `COMPUTERNAME`/`HOSTNAME`）上报完整主机名。
 
+--- 75e32f7 ---
+
+267. [user] 要求将多远端标识预设色板也按照当前方案 2 Logo 配色风格重新挑选一组。[agent] 保留既有 8 个配置键名与槽位交替顺序以兼容已有 `profiles.json`，将 [profiles.rs](../../apps/desktop/src-tauri/src/profiles.rs)、[model.rs](../../apps/desktop/src-tauri/src/model.rs)、[model.ts](../../apps/desktop/src/domain/model.ts)、[remote-theme.ts](../../apps/desktop/src/ui/remote-theme.ts) 与 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 的 8 组远端标识色整体切换为与方案 2 Logo（`#C8E66B → #3AB6DB → #7454EC`）同色系明快清透的现代色板（晴蓝 `#3B8CE2`、森绿 `#34B36B`、暖琥珀 `#E5962E`、珊瑚红 `#E35969`、鸢尾紫 `#7454EC`、碧青 `#22B39B`、水青 `#2CAAD6`、兰紫 `#CE52B8`），并同步手工调优每组浅/深强调色与主按钮态（全员满足 WCAG AA ≥ 4.5:1）。
+
 
 
 

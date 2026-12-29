@@ -122,7 +122,7 @@ impl Default for RemoteAppearanceView {
     fn default() -> Self {
         Self {
             color: "cobalt".into(),
-            color_hex: "#0F62FE".into(),
+            color_hex: "#3B8CE2".into(),
             icon: "grid".into(),
             custom_icon_path: None,
             icon_url: None,

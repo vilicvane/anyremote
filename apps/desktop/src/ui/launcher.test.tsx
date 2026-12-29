@@ -2183,7 +2183,7 @@ describe('online pairing and unified local server panel', () => {
           status: 'online',
           description: 'alpha',
           commands: emptyCommands,
-          appearance: { color: 'emerald', colorHex: '#198038', icon: 'mark' },
+          appearance: { color: 'emerald', colorHex: '#34B36B', icon: 'mark' },
         },
         {
           ...baseBackend,
@@ -2192,7 +2192,7 @@ describe('online pairing and unified local server panel', () => {
           status: 'online',
           description: 'beta',
           commands: emptyCommands,
-          appearance: { color: 'rose', colorHex: '#DA1E28', icon: 'mark' },
+          appearance: { color: 'rose', colorHex: '#E35969', icon: 'mark' },
         },
         {
           ...baseBackend,
@@ -2201,7 +2201,7 @@ describe('online pairing and unified local server panel', () => {
           status: 'offline',
           description: 'gamma',
           commands: emptyCommands,
-          appearance: { color: 'violet', colorHex: '#8A3FFC', icon: 'mark' },
+          appearance: { color: 'violet', colorHex: '#7454EC', icon: 'mark' },
         },
       ],
       applications: [
@@ -2217,26 +2217,26 @@ describe('online pairing and unified local server panel', () => {
 
     const launcher = screen.getByRole('main', { name: 'AnyRemote 窗口启动器' });
     expect(launcher.style.getPropertyValue('--launcher-primary')).toBe(
-      '#198038',
+      '#1F844B',
     );
     expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
-      '#42BE65',
+      '#52CC86',
     );
 
     await user.keyboard('{ArrowDown}');
     expect(launcher.style.getPropertyValue('--launcher-primary')).toBe(
-      '#DA1E28',
+      '#C53B4B',
     );
     expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
-      '#FF6B72',
+      '#F47B89',
     );
 
     await user.click(screen.getByRole('button', { name: 'Gamma的远端菜单' }));
     expect(launcher.style.getPropertyValue('--launcher-primary')).toBe(
-      '#8A3FFC',
+      '#6345DC',
     );
     expect(launcher.style.getPropertyValue('--launcher-accent-dark')).toBe(
-      '#A56EFF',
+      '#9680FF',
     );
   });
 

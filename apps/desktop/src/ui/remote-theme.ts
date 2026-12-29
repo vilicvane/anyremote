@@ -1,14 +1,14 @@
 import type { RemoteAppearance, RemoteAppearanceView } from '../domain/model';
 
 export const REMOTE_COLOR_PRESETS = [
-  { key: 'cobalt', hex: '#0F62FE', label: '钴蓝' },
-  { key: 'emerald', hex: '#198038', label: '翡翠绿' },
-  { key: 'amber', hex: '#D97706', label: '琥珀橙' },
-  { key: 'rose', hex: '#DA1E28', label: '绯红' },
-  { key: 'violet', hex: '#8A3FFC', label: '紫罗兰' },
-  { key: 'teal', hex: '#007D79', label: '青碧' },
-  { key: 'cyan', hex: '#0072C3', label: '天青' },
-  { key: 'magenta', hex: '#D02670', label: '洋红' },
+  { key: 'cobalt', hex: '#3B8CE2', label: '晴蓝' },
+  { key: 'emerald', hex: '#34B36B', label: '森绿' },
+  { key: 'amber', hex: '#E5962E', label: '暖琥珀' },
+  { key: 'rose', hex: '#E35969', label: '珊瑚红' },
+  { key: 'violet', hex: '#7454EC', label: '鸢尾紫' },
+  { key: 'teal', hex: '#22B39B', label: '碧青' },
+  { key: 'cyan', hex: '#2CAAD6', label: '水青' },
+  { key: 'magenta', hex: '#CE52B8', label: '兰紫' },
 ] as const;
 
 export interface RemoteThemeTokens {
@@ -40,60 +40,60 @@ const PRESET_THEMES: Record<
   string,
   Omit<RemoteThemeTokens, 'colorHex' | 'primaryKbdBorder'>
 > = {
-  '#0F62FE': {
-    accentLight: '#0F62FE',
-    accentDark: '#4589FF',
-    primary: '#0F62FE',
-    primaryHover: '#0353E9',
+  '#3B8CE2': {
+    accentLight: '#2470C9',
+    accentDark: '#5EA9EE',
+    primary: '#2873CC',
+    primaryHover: '#1F5FB0',
     primaryInk: '#FFFFFF',
   },
-  '#198038': {
-    accentLight: '#198038',
-    accentDark: '#42BE65',
-    primary: '#198038',
-    primaryHover: '#0E6027',
+  '#34B36B': {
+    accentLight: '#1D8048',
+    accentDark: '#52CC86',
+    primary: '#1F844B',
+    primaryHover: '#176D3C',
     primaryInk: '#FFFFFF',
   },
-  '#D97706': {
-    accentLight: '#B45309',
-    accentDark: '#F59E0B',
-    primary: '#B45309',
-    primaryHover: '#92400E',
+  '#E5962E': {
+    accentLight: '#A65E0B',
+    accentDark: '#F2B14E',
+    primary: '#AC620C',
+    primaryHover: '#8E4F08',
     primaryInk: '#FFFFFF',
   },
-  '#DA1E28': {
-    accentLight: '#DA1E28',
-    accentDark: '#FF6B72',
-    primary: '#DA1E28',
-    primaryHover: '#B81921',
+  '#E35969': {
+    accentLight: '#C13848',
+    accentDark: '#F47B89',
+    primary: '#C53B4B',
+    primaryHover: '#A72E3D',
     primaryInk: '#FFFFFF',
   },
-  '#8A3FFC': {
-    accentLight: '#8A3FFC',
-    accentDark: '#A56EFF',
-    primary: '#8A3FFC',
-    primaryHover: '#6929C4',
+  '#7454EC': {
+    accentLight: '#5D40D4',
+    accentDark: '#9680FF',
+    primary: '#6345DC',
+    primaryHover: '#5235C4',
     primaryInk: '#FFFFFF',
   },
-  '#007D79': {
-    accentLight: '#007D79',
-    accentDark: '#08BDBA',
-    primary: '#007D79',
-    primaryHover: '#005D5D',
+  '#22B39B': {
+    accentLight: '#127E6C',
+    accentDark: '#42CCB5',
+    primary: '#158371',
+    primaryHover: '#0F6C5D',
     primaryInk: '#FFFFFF',
   },
-  '#0072C3': {
-    accentLight: '#0072C3',
-    accentDark: '#33B1FF',
-    primary: '#0072C3',
-    primaryHover: '#00539A',
+  '#2CAAD6': {
+    accentLight: '#147899',
+    accentDark: '#4BC2E8',
+    primary: '#177E9F',
+    primaryHover: '#116784',
     primaryInk: '#FFFFFF',
   },
-  '#D02670': {
-    accentLight: '#D02670',
-    accentDark: '#FF7EB6',
-    primary: '#D02670',
-    primaryHover: '#9F1853',
+  '#CE52B8': {
+    accentLight: '#A33090',
+    accentDark: '#E47AD1',
+    primary: '#A83495',
+    primaryHover: '#8D287D',
     primaryInk: '#FFFFFF',
   },
 };

@@ -21,14 +21,14 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const PRESET_COLORS: &[(&str, &str)] = &[
-    ("cobalt", "#0F62FE"),
-    ("emerald", "#198038"),
-    ("amber", "#D97706"),
-    ("rose", "#DA1E28"),
-    ("violet", "#8A3FFC"),
-    ("teal", "#007D79"),
-    ("cyan", "#0072C3"),
-    ("magenta", "#D02670"),
+    ("cobalt", "#3B8CE2"),
+    ("emerald", "#34B36B"),
+    ("amber", "#E5962E"),
+    ("rose", "#E35969"),
+    ("violet", "#7454EC"),
+    ("teal", "#22B39B"),
+    ("cyan", "#2CAAD6"),
+    ("magenta", "#CE52B8"),
 ];
 
 pub(crate) const DEFAULT_REMOTE_ICON: &str = "anyremote";
@@ -69,7 +69,7 @@ impl RemoteAppearance {
     }
 
     pub(crate) fn color_rgb(&self) -> [u8; 3] {
-        parse_hex_rgb(&self.color_hex()).unwrap_or([0x0F, 0x62, 0xFE])
+        parse_hex_rgb(&self.color_hex()).unwrap_or([0x3B, 0x8C, 0xE2])
     }
 
     pub(crate) fn to_view(&self) -> crate::model::RemoteAppearanceView {

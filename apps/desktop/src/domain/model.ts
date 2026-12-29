@@ -38,7 +38,7 @@ export type RemoteAppearance = z.infer<typeof remoteAppearanceSchema>;
 
 export const remoteAppearanceViewSchema = z.object({
   color: z.string().default('cobalt'),
-  colorHex: z.string().default('#0F62FE'),
+  colorHex: z.string().default('#3B8CE2'),
   icon: z.string().default('anyremote'),
   customIconPath: z.string().nullable().optional(),
   iconUrl: z.string().nullable().optional(),
