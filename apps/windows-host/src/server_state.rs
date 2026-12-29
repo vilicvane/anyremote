@@ -26,6 +26,7 @@ use windows::{
 };
 
 pub const DEFAULT_SERVICE_ROOT: &str = r"C:\ProgramData\AnyRemote\Server";
+pub const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:24946";
 pub const HOST_STATUS_FILE: &str = "host-status.json";
 pub const SERVICE_STATUS_FILE: &str = "service-status.json";
 pub const SERVER_CONFIG_FILE: &str = "server-config.json";
@@ -33,17 +34,16 @@ pub const INSTALLED_MANIFEST_FILE: &str = "installed-manifest.json";
 pub const SERVICE_COMMAND_FILE: &str = "service-command.json";
 pub const STOP_HOST_SIGNAL: &str = "stop-host.signal";
 pub const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub enabled: bool,
+    #[serde(default)]
     pub server_name: String,
+    #[serde(default)]
     pub listen_address: String,
-    pub allow_desktop: bool,
-    pub allow_app_search: bool,
-    pub allow_launch_by_path: bool,
     pub allow_app_audio: bool,
     pub allow_clipboard_exchange: bool,
     #[serde(default = "default_true")]
@@ -60,19 +60,40 @@ pub struct ServerConfig {
     pub config_schema_version: u32,
 }
 
+impl ServerConfig {
+    pub fn default_server_name() -> String {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Windows Host".to_owned())
+    }
+
+    pub fn effective_server_name(&self) -> String {
+        let trimmed = self.server_name.trim();
+        if trimmed.is_empty() {
+            Self::default_server_name()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub fn effective_listen_address(&self) -> &str {
+        let trimmed = self.listen_address.trim();
+        if trimmed.is_empty() {
+            DEFAULT_LISTEN_ADDRESS
+        } else {
+            trimmed
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
-        let server_name = std::env::var("COMPUTERNAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows Host".to_owned());
         Self {
             enabled: false,
-            server_name,
-            listen_address: "0.0.0.0:24946".to_owned(),
-            allow_desktop: true,
-            allow_app_search: true,
-            allow_launch_by_path: false,
+            server_name: String::new(),
+            listen_address: String::new(),
             allow_app_audio: true,
             allow_clipboard_exchange: true,
             allow_passkey: true,
@@ -457,5 +478,25 @@ mod tests {
         drop(watch);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn empty_server_name_and_listen_address_resolve_to_defaults() {
+        let config = ServerConfig::default();
+        assert!(config.server_name.is_empty());
+        assert!(config.listen_address.is_empty());
+        assert_eq!(
+            config.effective_server_name(),
+            ServerConfig::default_server_name()
+        );
+        assert_eq!(config.effective_listen_address(), DEFAULT_LISTEN_ADDRESS);
+
+        let custom = ServerConfig {
+            server_name: "  Studio PC  ".to_owned(),
+            listen_address: " 127.0.0.1:30000 ".to_owned(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(custom.effective_server_name(), "Studio PC");
+        assert_eq!(custom.effective_listen_address(), "127.0.0.1:30000");
     }
 }

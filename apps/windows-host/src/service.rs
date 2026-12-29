@@ -1221,8 +1221,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
         match &mut active {
             Some(ActiveChild::ExclusiveStandby(gate)) => {
                 if !config.enabled
-                    || gate.listen_address != config.listen_address
-                    || gate.server_name != config.server_name
+                    || gate.listen_address != config.effective_listen_address()
+                    || gate.server_name != config.effective_server_name()
                 {
                     let ActiveChild::ExclusiveStandby(gate) = active.take().unwrap() else {
                         unreachable!()
@@ -1250,10 +1250,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                 ..
             }) => {
                 let needs_restart = !config.enabled
-                    || run.config_snapshot.listen_address != config.listen_address
-                    || run.config_snapshot.allow_desktop != config.allow_desktop
-                    || run.config_snapshot.allow_app_search != config.allow_app_search
-                    || run.config_snapshot.allow_launch_by_path != config.allow_launch_by_path
+                    || run.config_snapshot.effective_listen_address()
+                        != config.effective_listen_address()
                     || run.config_snapshot.allow_app_audio != config.allow_app_audio
                     || run.config_snapshot.allow_clipboard_exchange
                         != config.allow_clipboard_exchange

@@ -68,13 +68,14 @@ use windows::{
 
 const SERVICE_ROOT: &str = r"C:\ProgramData\AnyRemote\Server";
 const SERVICE_NAME: &str = "AnyRemoteServer";
+const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:24946";
 const SERVER_CONFIG_FILE: &str = "server-config.json";
 const HOST_STATUS_FILE: &str = "host-status.json";
 const SERVICE_STATUS_FILE: &str = "service-status.json";
 const INSTALLED_MANIFEST_FILE: &str = "installed-manifest.json";
 const SERVICE_COMMAND_FILE: &str = "service-command.json";
 const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
-const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 const TIP_CLSID_INPROC_SUBKEY: &str =
     r"Software\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32";
 const HOST_BUNDLE_BINARIES: [&str; 4] = [
@@ -88,11 +89,10 @@ const HOST_BUNDLE_BINARIES: [&str; 4] = [
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     pub enabled: bool,
+    #[serde(default)]
     pub server_name: String,
+    #[serde(default)]
     pub listen_address: String,
-    pub allow_desktop: bool,
-    pub allow_app_search: bool,
-    pub allow_launch_by_path: bool,
     pub allow_app_audio: bool,
     pub allow_clipboard_exchange: bool,
     #[serde(default = "default_true")]
@@ -109,12 +109,36 @@ pub struct ServerConfig {
     pub config_schema_version: u32,
 }
 
+impl ServerConfig {
+    fn default_server_name() -> String {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Windows Host".to_owned())
+    }
+
+    fn effective_server_name(&self) -> String {
+        let trimmed = self.server_name.trim();
+        if trimmed.is_empty() {
+            Self::default_server_name()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    fn effective_listen_address(&self) -> &str {
+        let trimmed = self.listen_address.trim();
+        if trimmed.is_empty() {
+            DEFAULT_LISTEN_ADDRESS
+        } else {
+            trimmed
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
-        let server_name = std::env::var("COMPUTERNAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows Host".to_owned());
         let session_account = current_session_account();
         let exclusive_user = session_account
             .as_ref()
@@ -139,11 +163,8 @@ impl Default for ServerConfig {
             });
         Self {
             enabled: false,
-            server_name,
-            listen_address: "0.0.0.0:24946".to_owned(),
-            allow_desktop: true,
-            allow_app_search: true,
-            allow_launch_by_path: false,
+            server_name: String::new(),
+            listen_address: String::new(),
             allow_app_audio: true,
             allow_clipboard_exchange: true,
             allow_passkey: true,
@@ -162,9 +183,6 @@ pub struct ServerConfigDraft {
     pub enabled: bool,
     pub server_name: String,
     pub listen_address: String,
-    pub allow_desktop: bool,
-    pub allow_app_search: bool,
-    pub allow_launch_by_path: bool,
     pub allow_app_audio: bool,
     pub allow_clipboard_exchange: bool,
     #[serde(default = "default_true")]
@@ -291,6 +309,8 @@ pub struct ExclusiveReadiness {
 #[serde(rename_all = "camelCase")]
 pub struct LocalServerSnapshot {
     pub config: ServerConfig,
+    pub default_server_name: String,
+    pub default_listen_address: &'static str,
     pub status: &'static str,
     pub status_detail: String,
     pub auto_start_user_login: bool,
@@ -1020,6 +1040,28 @@ fn evaluate_service_update(
     (!reasons.is_empty(), reasons)
 }
 
+fn normalize_endpoint_fields(
+    server_name: &str,
+    listen_address: &str,
+) -> Result<(String, String), String> {
+    let name = server_name.trim().to_owned();
+    if name.chars().any(char::is_control) {
+        return Err("请填写有效的本机名称。".into());
+    }
+    let listen_trimmed = listen_address.trim();
+    let listen = if listen_trimmed.is_empty() {
+        String::new()
+    } else {
+        let addr: SocketAddr = listen_trimmed
+            .parse()
+            .ok()
+            .filter(|a: &SocketAddr| a.port() != 0)
+            .ok_or("监听地址格式无效，请输入例如 0.0.0.0:24946，或留空使用默认地址。")?;
+        addr.to_string()
+    };
+    Ok((name, listen))
+}
+
 fn candidate_endpoints(listen: &str) -> Vec<String> {
     let port = listen
         .parse::<SocketAddr>()
@@ -1370,7 +1412,9 @@ impl LocalServer {
 
     pub(crate) fn snapshot(&self) -> Result<LocalServerSnapshot, String> {
         let config = self.load_config();
-        let trust = self.open_trust(&config.server_name)?;
+        let effective_name = config.effective_server_name();
+        let effective_listen = config.effective_listen_address();
+        let trust = self.open_trust(&effective_name)?;
         let (_, state_dir) = self.active_paths();
 
         let host_status = fs::read(state_dir.join(HOST_STATUS_FILE))
@@ -1427,7 +1471,7 @@ impl LocalServer {
             ("starting", String::new())
         };
 
-        let candidate_addresses = candidate_endpoints(&config.listen_address);
+        let candidate_addresses = candidate_endpoints(effective_listen);
         let primary_addr = candidate_addresses
             .first()
             .cloned()
@@ -1451,7 +1495,7 @@ impl LocalServer {
                         &primary_addr,
                         trust.server_fingerprint(),
                         &entry.code,
-                        &config.server_name,
+                        &effective_name,
                     ),
                     addresses: candidate_addresses.clone(),
                     expires_at_ms: exp,
@@ -1484,6 +1528,8 @@ impl LocalServer {
 
         Ok(LocalServerSnapshot {
             config,
+            default_server_name: ServerConfig::default_server_name(),
+            default_listen_address: DEFAULT_LISTEN_ADDRESS,
             status,
             status_detail,
             auto_start_user_login: query_user_autostart(),
@@ -1501,20 +1547,7 @@ impl LocalServer {
         draft: ServerConfigDraft,
     ) -> Result<LocalServerSnapshot, String> {
         let _guard = self.op_lock.lock().map_err(|_| "被控配置正在更新中。")?;
-        let name = draft.server_name.trim().to_owned();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            return Err("请填写有效的本机名称。".into());
-        }
-        if !draft.allow_desktop && !draft.allow_app_search && !draft.allow_launch_by_path {
-            return Err("请至少保留一项访问权限（桌面与窗口发现、应用搜索或按路径启动）。".into());
-        }
-        let listen: SocketAddr = draft
-            .listen_address
-            .trim()
-            .parse()
-            .ok()
-            .filter(|a: &SocketAddr| a.port() != 0)
-            .ok_or("监听地址格式无效，请输入例如 0.0.0.0:24946。")?;
+        let (name, listen) = normalize_endpoint_fields(&draft.server_name, &draft.listen_address)?;
 
         if let Some(autostart) = draft.auto_start_user_login {
             set_user_autostart(autostart)?;
@@ -1524,10 +1557,7 @@ impl LocalServer {
         let next = ServerConfig {
             enabled: draft.enabled,
             server_name: name,
-            listen_address: listen.to_string(),
-            allow_desktop: draft.allow_desktop,
-            allow_app_search: draft.allow_app_search,
-            allow_launch_by_path: draft.allow_launch_by_path,
+            listen_address: listen,
             allow_app_audio: draft.allow_app_audio,
             allow_clipboard_exchange: draft.allow_clipboard_exchange,
             allow_passkey: draft.allow_passkey,
@@ -1555,7 +1585,7 @@ impl LocalServer {
     pub(crate) fn generate_pairing_code(&self) -> Result<LocalServerSnapshot, String> {
         let _guard = self.op_lock.lock().map_err(|_| "被控配置正忙。")?;
         let config = self.load_config();
-        let trust = self.open_trust(&config.server_name)?;
+        let trust = self.open_trust(&config.effective_server_name())?;
         let issued = trust
             .issue_pairing_code(Duration::from_secs(300))
             .map_err(|e| format!("生成配对码失败：{e}"))?;
@@ -1575,7 +1605,7 @@ impl LocalServer {
     pub(crate) fn clear_pairing_code(&self) -> Result<LocalServerSnapshot, String> {
         let _guard = self.op_lock.lock().map_err(|_| "被控配置正忙。")?;
         let config = self.load_config();
-        let trust = self.open_trust(&config.server_name)?;
+        let trust = self.open_trust(&config.effective_server_name())?;
         trust.clear_pairing_code().map_err(|e| e.to_string())?;
         *self
             .cached_pairing
@@ -1587,7 +1617,7 @@ impl LocalServer {
     pub(crate) fn revoke_client(&self, client_id: &str) -> Result<LocalServerSnapshot, String> {
         let _guard = self.op_lock.lock().map_err(|_| "被控配置正忙。")?;
         let config = self.load_config();
-        let trust = self.open_trust(&config.server_name)?;
+        let trust = self.open_trust(&config.effective_server_name())?;
         trust
             .revoke_client(client_id)
             .map_err(|e| format!("吊销设备失败：{e}"))?;
@@ -1682,7 +1712,7 @@ impl LocalServer {
 
         cfg.owner_sid = Some(owner_sid.clone());
         let (_, current_state_dir) = self.active_paths();
-        let _ = self.open_trust(&cfg.server_name)?;
+        let _ = self.open_trust(&cfg.effective_server_name())?;
         write_json_atomic(&current_state_dir.join(SERVER_CONFIG_FILE), &cfg)?;
 
         let cred_temp_path = if let Some(password) = verified_password {
@@ -1780,8 +1810,8 @@ pub(crate) async fn export_local_pairing_bundle(
 ) -> Result<Option<PathBuf>, String> {
     authorize(&view, None)?;
     let config = server.load_config();
-    let safe_file: String = config
-        .server_name
+    let effective_name = config.effective_server_name();
+    let safe_file: String = effective_name
         .chars()
         .map(|c| {
             if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
@@ -1802,8 +1832,8 @@ pub(crate) async fn export_local_pairing_bundle(
     let Some(destination) = save_pairing_bundle_file(view, default_name).await? else {
         return Ok(None);
     };
-    let trust = server.open_trust(&config.server_name)?;
-    let addresses = candidate_endpoints(&config.listen_address);
+    let trust = server.open_trust(&effective_name)?;
+    let addresses = candidate_endpoints(config.effective_listen_address());
     let (_, bundle) = trust
         .issue_pairing_bundle(&device_name, addresses)
         .map_err(|e| format!("生成配对包失败：{e}"))?;
@@ -2099,5 +2129,39 @@ mod tests {
             choose_newest_existing_binary(vec![stale.clone(), temp.path().join("missing.exe")]),
             Some(stale)
         );
+    }
+
+    #[test]
+    fn empty_server_name_and_listen_address_resolve_to_defaults_and_validate() {
+        let cfg = ServerConfig::default();
+        assert!(cfg.server_name.is_empty());
+        assert!(cfg.listen_address.is_empty());
+        assert_eq!(
+            cfg.effective_server_name(),
+            ServerConfig::default_server_name()
+        );
+        assert_eq!(cfg.effective_listen_address(), DEFAULT_LISTEN_ADDRESS);
+
+        let endpoints = candidate_endpoints(cfg.effective_listen_address());
+        assert!(
+            endpoints.iter().all(|addr| addr.ends_with(":24946")),
+            "default empty listen address must resolve to port 24946: {endpoints:?}"
+        );
+
+        assert_eq!(
+            normalize_endpoint_fields("", ""),
+            Ok((String::new(), String::new()))
+        );
+        assert_eq!(
+            normalize_endpoint_fields("   ", "  "),
+            Ok((String::new(), String::new()))
+        );
+        assert_eq!(
+            normalize_endpoint_fields(" Studio PC ", " 127.0.0.1:24946 "),
+            Ok(("Studio PC".to_owned(), "127.0.0.1:24946".to_owned()))
+        );
+        assert!(normalize_endpoint_fields("bad\nname", "").is_err());
+        assert!(normalize_endpoint_fields("", "not-a-socket").is_err());
+        assert!(normalize_endpoint_fields("", "0.0.0.0:0").is_err());
     }
 }

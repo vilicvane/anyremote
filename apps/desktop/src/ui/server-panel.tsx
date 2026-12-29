@@ -21,9 +21,6 @@ function toDraft(
     enabled: snapshot.config.enabled,
     serverName: snapshot.config.serverName,
     listenAddress: snapshot.config.listenAddress,
-    allowDesktop: snapshot.config.allowDesktop,
-    allowAppSearch: snapshot.config.allowAppSearch,
-    allowLaunchByPath: snapshot.config.allowLaunchByPath,
     allowAppAudio: snapshot.config.allowAppAudio,
     allowClipboardExchange: snapshot.config.allowClipboardExchange,
     allowPasskey: snapshot.config.allowPasskey,
@@ -161,15 +158,24 @@ export function ServerPanel({
 
   function updateConfig(overrides: Partial<ServerConfigDraft>) {
     if (!snapshot) return;
-    void runOp(() =>
-      localServer.saveConfig(
+    void runOp(() => localServer.saveConfig(toDraft(snapshot, overrides)));
+  }
+
+  function saveEndpoint() {
+    if (!snapshot) return;
+    void runOp(async () => {
+      const next = await localServer.saveConfig(
         toDraft(snapshot, {
-          serverName: serverName.trim() || snapshot.config.serverName,
-          listenAddress: listenAddress.trim() || snapshot.config.listenAddress,
-          ...overrides,
+          serverName: serverName.trim(),
+          listenAddress: listenAddress.trim(),
         }),
-      ),
-    );
+      );
+      if (liveRef.current) {
+        setServerName(next.config.serverName);
+        setListenAddress(next.config.listenAddress);
+      }
+      return next;
+    });
   }
 
   const endpointDirty =
@@ -867,6 +873,10 @@ export function ServerPanel({
                         id={`${id}-srv-name`}
                         value={serverName}
                         onChange={(e) => setServerName(e.target.value)}
+                        placeholder={
+                          snapshot.defaultServerName ||
+                          t.server.serverNamePlaceholder
+                        }
                         autoComplete="off"
                       />
                     </div>
@@ -878,7 +888,9 @@ export function ServerPanel({
                         id={`${id}-srv-listen`}
                         value={listenAddress}
                         onChange={(e) => setListenAddress(e.target.value)}
-                        placeholder="0.0.0.0:24946"
+                        placeholder={
+                          snapshot.defaultListenAddress || '0.0.0.0:24946'
+                        }
                         autoComplete="off"
                         spellCheck={false}
                       />
@@ -889,12 +901,7 @@ export function ServerPanel({
                           type="button"
                           className="launcher-footer-button launcher-primary"
                           disabled={working}
-                          onClick={() =>
-                            updateConfig({
-                              serverName: serverName.trim(),
-                              listenAddress: listenAddress.trim(),
-                            })
-                          }
+                          onClick={saveEndpoint}
                         >
                           {t.server.saveEndpointButton}
                         </button>
@@ -903,39 +910,6 @@ export function ServerPanel({
                   </div>
 
                   <div className="server-checks-grid">
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.allowDesktop}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({ allowDesktop: e.target.checked })
-                        }
-                      />
-                      {t.server.allowDesktop}
-                    </label>
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.allowAppSearch}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({ allowAppSearch: e.target.checked })
-                        }
-                      />
-                      {t.server.allowAppSearch}
-                    </label>
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.allowLaunchByPath}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({ allowLaunchByPath: e.target.checked })
-                        }
-                      />
-                      {t.server.allowLaunchByPath}
-                    </label>
                     <label className="server-check">
                       <input
                         type="checkbox"

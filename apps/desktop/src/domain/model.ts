@@ -76,9 +76,6 @@ export const serverConfigSchema = z.object({
   enabled: z.boolean(),
   serverName: z.string(),
   listenAddress: z.string(),
-  allowDesktop: z.boolean(),
-  allowAppSearch: z.boolean(),
-  allowLaunchByPath: z.boolean(),
   allowAppAudio: z.boolean(),
   allowClipboardExchange: z.boolean(),
   allowPasskey: z.boolean().default(true),
@@ -93,9 +90,6 @@ export interface ServerConfigDraft {
   enabled: boolean;
   serverName: string;
   listenAddress: string;
-  allowDesktop: boolean;
-  allowAppSearch: boolean;
-  allowLaunchByPath: boolean;
   allowAppAudio: boolean;
   allowClipboardExchange: boolean;
   allowPasskey: boolean;
@@ -153,6 +147,8 @@ export type LocalServerStatus = z.infer<typeof localServerStatusSchema>;
 
 export const localServerSnapshotSchema = z.object({
   config: serverConfigSchema,
+  defaultServerName: z.string().optional(),
+  defaultListenAddress: z.string().optional(),
   status: localServerStatusSchema,
   statusDetail: z.string(),
   autoStartUserLogin: z.boolean(),

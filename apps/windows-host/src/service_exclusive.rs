@@ -145,26 +145,18 @@ impl StandbyGate {
             query_rds_enabled(),
             "尚未启用本机远程桌面服务（fDenyTSConnections），请先在「本机被控」中点击「配置并启用系统服务」。"
         );
-        let listen: SocketAddr = config
-            .listen_address
+        let listen_address = config.effective_listen_address().to_owned();
+        let server_name = config.effective_server_name();
+        let listen: SocketAddr = listen_address
             .parse()
-            .with_context(|| format!("无效的监听地址：{}", config.listen_address))?;
+            .with_context(|| format!("无效的监听地址：{listen_address}"))?;
         let identity = Identity::load(&protected_dir.join("server.json"))
             .context("读取受保护的 server.json 身份文件失败")?;
-        let trust = ServerTrust::open_directory(
-            identity,
-            config.server_name.clone(),
-            state_dir.to_path_buf(),
-        )
-        .context("打开服务器信任目录失败")?;
+        let trust =
+            ServerTrust::open_directory(identity, server_name.clone(), state_dir.to_path_buf())
+                .context("打开服务器信任目录失败")?;
 
-        Self::start_with_trust(
-            listen,
-            config.listen_address.clone(),
-            config.server_name.clone(),
-            trust,
-            wake_allowed_at,
-        )
+        Self::start_with_trust(listen, listen_address, server_name, trust, wake_allowed_at)
     }
 
     fn start_with_trust(
@@ -1228,7 +1220,7 @@ impl ExclusiveRun {
         launch.token_policy = TokenPolicy::RequireNonElevatedUiAccess;
         launch.args = vec![
             "--listen".into(),
-            config.listen_address.clone().into(),
+            config.effective_listen_address().into(),
             "--identity".into(),
             protected_dir.join("server.json").into(),
             "--launchers".into(),
@@ -1236,22 +1228,16 @@ impl ExclusiveRun {
             "--state-directory".into(),
             state_dir.into(),
             "--server-name".into(),
-            config.server_name.clone().into(),
+            config.effective_server_name().into(),
             "--session-control".into(),
             agent_path.into(),
             "--log-directory".into(),
             logs_dir.into(),
+            "--desktop".into(),
+            "--workspace-drag".into(),
+            "--allow-app-search".into(),
+            "--allow-launch-by-path".into(),
         ];
-        if config.allow_desktop {
-            launch.args.push("--desktop".into());
-            launch.args.push("--workspace-drag".into());
-        }
-        if config.allow_app_search {
-            launch.args.push("--allow-app-search".into());
-        }
-        if config.allow_launch_by_path {
-            launch.args.push("--allow-launch-by-path".into());
-        }
         if config.allow_app_audio {
             launch.args.push("--allow-app-audio".into());
         }

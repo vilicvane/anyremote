@@ -1897,9 +1897,6 @@ describe('online pairing and unified local server panel', () => {
         enabled: false,
         serverName: 'WORKSTATION',
         listenAddress: '0.0.0.0:24946',
-        allowDesktop: true,
-        allowAppSearch: true,
-        allowLaunchByPath: false,
         allowAppAudio: true,
         allowClipboardExchange: true,
         allowPasskey: true,
@@ -1907,6 +1904,8 @@ describe('online pairing and unified local server panel', () => {
         exclusiveUser: 'alice',
         exclusiveDomain: '.',
       },
+      defaultServerName: 'WORKSTATION',
+      defaultListenAddress: '0.0.0.0:24946',
       status: 'stopped',
       statusDetail: '本机被控未开启',
       autoStartUserLogin: false,
@@ -2073,6 +2072,29 @@ describe('online pairing and unified local server panel', () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getByLabelText('域 / 主机')).toHaveValue('WORK-PC');
+
+    // Allow clearing both Device Name and Listen Address to fall back to defaults.
+    const serverNameInput = screen.getByLabelText('本机名称');
+    const listenAddressInput = screen.getByLabelText('监听地址');
+    expect(serverNameInput).toHaveAttribute('placeholder', 'WORKSTATION');
+    expect(listenAddressInput).toHaveAttribute('placeholder', '0.0.0.0:24946');
+    await user.clear(serverNameInput);
+    await user.clear(listenAddressInput);
+    const saveEndpoint = screen.getByRole('button', { name: '保存' });
+    await user.click(saveEndpoint);
+    expect(localServer.saveConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        serverName: '',
+        listenAddress: '',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: '保存' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(serverNameInput).toHaveValue('');
+    expect(listenAddressInput).toHaveValue('');
 
     // Switch tab to remote connections and Escape back to search.
     await user.click(screen.getByRole('tab', { name: '远端连接' }));
@@ -2319,9 +2341,6 @@ describe('online pairing and unified local server panel', () => {
         enabled: true,
         serverName: 'WORK-PC',
         listenAddress: '0.0.0.0:24946',
-        allowDesktop: true,
-        allowAppSearch: true,
-        allowLaunchByPath: false,
         allowAppAudio: true,
         allowClipboardExchange: true,
         allowPasskey: true,

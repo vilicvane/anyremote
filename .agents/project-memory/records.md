@@ -884,6 +884,10 @@
 
 257. [user] 实测反馈 Launcher 处于关闭/隐藏状态时，左键点击系统托盘图标依然无法重新打开 Launcher。[agent] 现场 Win32 探针证实点击后入口窗口在 `WS_VISIBLE == 0` 下完成了 `alpha 0→255` 淡入：根因是 [launcher_animation.rs](../../apps/desktop/src-tauri/src/launcher_animation.rs) 退场收尾仅调用原生 `ShowWindow(SW_HIDE)` 而未通知 `tao`，导致 `tao` 内部缓存的 `WindowFlags::VISIBLE` 仍停留在 `true`，后续 `window.show()` 在 `apply_diff` 中因 `old == new` 直接早退跳过 `ShowWindow(SW_SHOW)`；现由 `start_exit` 与 `handle_tick` 在隐藏完成时回传信号并由 [launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 同步调用 `window.hide()` 对齐 `tao` 状态，同时在 `present_on_ui_thread` 的 `owned.show()` 后补充 `!IsWindowVisible(hwnd)` 时显式 `ShowWindow(SW_SHOW)` 的兜底校验。
 
+--- decb96c ---
+
+258. [user] 截图要求本机被控设置中的「Device Name（本机名称）」与「Listen Address（监听地址）」均支持留空使用默认值，保存按钮文案不使用 `Save Name & Port` 这种写法；并确认在开放完整桌面的前提下，移除无实际安全边界意义的「发现桌面窗口与整桌面」「搜索本机应用」「按完整路径启动」三项冗余开关，同时将剩余开关的 `Allow ...` 措辞改为 `Stream` / `Share` / `Forward`。[agent] 1) 在 [server_state.rs](../../apps/windows-host/src/server_state.rs)、[service.rs](../../apps/windows-host/src/service.rs)、[service_exclusive.rs](../../apps/windows-host/src/service_exclusive.rs) 与 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 允许 `server_name` 与 `listen_address` 持久化为空串 `""`（通过 `effective_server_name()` / `effective_listen_address()` 实时解析为当前主机名与 `0.0.0.0:24946`），在 `LocalServerSnapshot` 下发 `defaultServerName` / `defaultListenAddress` 供 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 作为留空时的 placeholder 展示；保存留空配置后输入框保持空白并自动收起保存按钮，同时在 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 将按钮文案精简为 `Save` / `保存`；2) 将 `CURRENT_CONFIG_SCHEMA_VERSION` 升至 `3`，移除 `ServerConfig` 与 UI 中的三项冗余访问开关（`ExclusiveRun` 固定传入 `--desktop`、`--workspace-drag`、`--allow-app-search`、`--allow-launch-by-path`，保留底层 CLI 参数），本机被控权限区改为单列展示 `Stream remote app audio` / `Share clipboard and files` / `Forward passkeys (WebAuthn)`（中文「传输远端应用音频 / 共享剪贴板与文件 / 转发通行密钥（WebAuthn / Passkey）」）。
+
 
 
 
