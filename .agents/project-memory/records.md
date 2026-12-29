@@ -900,6 +900,10 @@
 
 261. [user] 确认落地首次开启被控的一步配置体验，新增重置系统服务与登录凭据的入口，移除独立的「验证凭据」按钮（由保存/更新时自动校验）、将 DPAPI 加密说明下移至按钮行左侧、去掉界面文案中不必要的「独占会话」强调，并反馈主窗口任务栏图标在高 DPI 下模糊。[agent] 1) 任务栏图标清晰度：现场探针证实 Tauri 主窗口仅设置了 32×32 `WM_SETICON(ICON_SMALL)` 而未设置 `ICON_BIG`，200% DPI 下 Explorer 被迫将 32×32 放大至 48×48；现于 [shell_windows.rs](../../apps/desktop/src-tauri/src/shell_windows.rs)、[shell.rs](../../apps/desktop/src-tauri/src/shell.rs) 与 [launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 复用 `window_icon_edges` + Lanczos3 为主窗口下发精确匹配显示器 DPI 的 `ICON_BIG`（24dp）与 `ICON_SMALL`（`SM_CXSMICON`）并在 `WM_DPICHANGED` 自动刷新；2) 首次开启流与重置入口：在 [main.rs](../../apps/windows-host/src/main.rs) 与 [service.rs](../../apps/windows-host/src/service.rs) 新增 `--reset-service`（等待服务停稳后卸载 `AnyRemoteServer`、清理防火墙规则/TIP 注册/`credential.dpapi`/托管二进制及状态文件并重置 `enabled` 与绑定账户，同时保留服务器身份与已配对设备）；在 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 新增 `reset_local_server_service` 与 `SetupServiceDraft.auto_enable`（首次配置自动开启 `enabled`），未装服务时不再误报 `error`；3) 在 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx)、[remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 与 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 收敛为单一主按钮「配置并开启被控 / Configure & Turn On」、移除独立「验证凭据」按钮、将 DPAPI 说明移至底部操作行左侧并配齐两步内联确认的「重置」入口，同时去除面向用户文案中的「独占会话」术语及 `running` / `starting` 态与徽标重复的副行说明。
 
+--- 6453b60 ---
+
+262. [user] 确认将 NSIS 安装包及向导对话框图标替换为 AnyRemote 品牌视觉，并重打最新 ARM64 安装包推送至 Surface。[agent] 生成 `164×314` 蓝渐变品牌侧边栏 [nsis-sidebar.bmp](../../apps/desktop/src-tauri/icons/nsis-sidebar.bmp) 与 `150×57` 白底品牌顶栏 [nsis-header.bmp](../../apps/desktop/src-tauri/icons/nsis-header.bmp)，并在 [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json) 的 `bundle.windows.nsis` 配置 `installerIcon` / `uninstallerIcon`（复用 `icons/icon.ico`）、`sidebarImage` 与 `headerImage`。
+
 
 
 
