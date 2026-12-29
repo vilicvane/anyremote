@@ -1,7 +1,8 @@
 //! The launcher stays resident; dismissing it never closes mapped windows.
+#[cfg(not(windows))]
+use tauri::menu::{Menu, MenuItem};
 use tauri::{
     AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     window::Color,
 };
@@ -49,6 +50,9 @@ pub(crate) fn is_owned_by(hwnd: isize, owner: isize) -> bool {
 }
 
 #[cfg(windows)]
+#[path = "launcher_animation.rs"]
+mod animation;
+#[cfg(windows)]
 #[path = "launcher_hotkey.rs"]
 mod hotkey;
 #[cfg(windows)]
@@ -91,49 +95,40 @@ pub struct Shortcut(std::sync::Mutex<Option<hotkey::Shortcut>>);
 static SHORTCUT_UNAVAILABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(not(windows))]
 fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, tauri::Error> {
-    #[cfg(windows)]
-    let en = matches!(
-        anyremote_debug_client::ui_locale(),
-        anyremote_debug_client::UiLocale::En
-    );
-    #[cfg(not(windows))]
-    let en = false;
+    let settings = MenuItem::with_id(app, "open-settings", "设置...", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    Menu::with_items(app, &[&settings, &quit])
+}
 
-    let (disconnect_label, settings_label, quit_label) = if en {
-        ("Disconnect", "Settings...", "Exit")
-    } else {
-        ("断开连接", "设置...", "退出")
-    };
-    let settings = MenuItem::with_id(app, "open-settings", settings_label, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
-    #[cfg(windows)]
-    {
-        let disconnect = MenuItem::with_id(
-            app,
-            "disconnect-remote",
-            disconnect_label,
-            true,
-            None::<&str>,
-        )?;
-        let separator = PredefinedMenuItem::separator(app)?;
-        Menu::with_items(app, &[&disconnect, &separator, &settings, &quit])
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = disconnect_label;
-        Menu::with_items(app, &[&settings, &quit])
+#[cfg(windows)]
+fn dispatch_tray_command(app: &AppHandle, command: crate::tray_menu::TrayCommand) {
+    match command {
+        crate::tray_menu::TrayCommand::Disconnect => {
+            if let Some(host) = app.try_state::<crate::host::Host>()
+                && let Err(error) = host.disconnect_all_remotes(app)
+            {
+                diagnostic!("Cannot disconnect remotes from tray menu: {error}");
+            }
+            crate::local_server::disconnect_from_tray(app);
+        }
+        crate::tray_menu::TrayCommand::OpenSettings => show_settings_or_report(app, "general"),
+        crate::tray_menu::TrayCommand::Quit => app.exit(0),
     }
 }
 
 pub(crate) fn refresh_tray_menu(app: &AppHandle) {
-    let Some(tray) = app.tray_by_id("anyremote") else {
-        return;
-    };
-    if let Ok(menu) = build_tray_menu(app)
-        && let Err(error) = tray.set_menu(Some(menu))
+    #[cfg(not(windows))]
     {
-        diagnostic!("Cannot refresh tray menu: {error}");
+        let Some(tray) = app.tray_by_id("anyremote") else {
+            return;
+        };
+        if let Ok(menu) = build_tray_menu(app)
+            && let Err(error) = tray.set_menu(Some(menu))
+        {
+            diagnostic!("Cannot refresh tray menu: {error}");
+        }
     }
     #[cfg(windows)]
     if SHORTCUT_UNAVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
@@ -149,6 +144,9 @@ pub fn initialize(
     #[cfg(windows)]
     {
         install_palette_subclass(window)?;
+        if let Ok(hwnd) = window.hwnd() {
+            animation::initialize_hwnd(hwnd);
+        }
         apply_window_mode(window, true)?;
         round_native_corners(window)?;
     }
@@ -156,7 +154,7 @@ pub fn initialize(
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            if let Err(error) = owned.hide() {
+            if let Err(error) = hide(&owned) {
                 diagnostic!("Cannot dismiss launcher: {error}");
             }
         }
@@ -171,39 +169,60 @@ pub fn initialize(
         _ => {}
     });
 
-    let menu = build_tray_menu(app)?;
-    TrayIconBuilder::with_id("anyremote")
-        .icon(crate::icons::brand())
-        .tooltip("AnyRemote")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "open-settings" => show_settings_or_report(app, "general"),
-            #[cfg(windows)]
-            "disconnect-remote" => {
-                if let Some(host) = app.try_state::<crate::host::Host>()
-                    && let Err(error) = host.disconnect_all_remotes(app)
-                {
-                    diagnostic!("Cannot disconnect remotes from tray menu: {error}");
-                }
-                crate::local_server::disconnect_from_tray(app);
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
+    #[cfg(windows)]
+    {
+        TrayIconBuilder::with_id("anyremote")
+            .icon(crate::icons::brand())
+            .tooltip("AnyRemote")
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| match event {
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
+                } => show_or_report(tray.app_handle()),
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    let app_handle = tray.app_handle().clone();
+                    crate::tray_menu::show_on_main_thread(tray.app_handle(), move |command| {
+                        dispatch_tray_command(&app_handle, command);
+                    });
                 }
-            ) {
-                show_or_report(tray.app_handle());
-            }
-        })
-        .build(app)?;
+                _ => {}
+            })
+            .build(app)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let menu = build_tray_menu(app)?;
+        TrayIconBuilder::with_id("anyremote")
+            .icon(crate::icons::brand())
+            .tooltip("AnyRemote")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, event| match event.id.as_ref() {
+                "open-settings" => show_settings_or_report(app, "general"),
+                "quit" => app.exit(0),
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) {
+                    show_or_report(tray.app_handle());
+                }
+            })
+            .build(app)?;
+    }
 
     #[cfg(windows)]
     {
@@ -254,9 +273,25 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
     #[cfg(not(windows))]
     let focused = window.is_focused()?;
     if !focused {
-        window.hide()?;
+        hide(window)?;
     }
     Ok(())
+}
+
+pub(crate) fn hide(window: &WebviewWindow) -> Result<(), tauri::Error> {
+    #[cfg(windows)]
+    {
+        let owned = window.clone();
+        window.run_on_main_thread(move || {
+            if let Ok(hwnd) = owned.hwnd() {
+                animation::start_exit(hwnd);
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        window.hide()
+    }
 }
 
 fn update_background(window: &WebviewWindow, theme: Theme) {
@@ -299,15 +334,23 @@ unsafe extern "system" fn palette_window_proc(
             SWP_NOZORDER, SetWindowPos, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
         },
     };
-    if message == WM_STYLECHANGING && FLOATING_PALETTE.load(Ordering::Acquire) && lparam.0 != 0 {
+    if message == animation::WM_APP_ANIM_STEP {
+        animation::handle_tick(hwnd, wparam.0);
+        return windows::Win32::Foundation::LRESULT(0);
+    } else if message == WM_STYLECHANGING && lparam.0 != 0 {
         // Intercept tao's WindowFlags::apply_diff SetWindowLongW(GWL_EXSTYLE) calls before Windows
-        // commits them so PowerToys FancyZones always sees WS_EX_TOOLWINDOW (never WS_EX_APPWINDOW),
-        // while keeping GWL_STYLE intact so tao's WM_NCCALCSIZE DWM shadow insets stay seamless.
+        // commits them so PowerToys FancyZones always sees WS_EX_TOOLWINDOW (never WS_EX_APPWINDOW)
+        // in palette mode and animation styles (`WS_EX_LAYERED` / click-through `WS_EX_TRANSPARENT`)
+        // are never stripped, while keeping GWL_STYLE intact so tao's DWM shadow insets stay seamless.
         // SAFETY: lparam points to a valid STYLESTRUCT supplied by User32 for WM_STYLECHANGING.
         let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
         let which = wparam.0 as i32;
         if which == GWL_EXSTYLE.0 {
-            styles.styleNew = palette_ex_style(styles.styleNew as isize) as u32;
+            let mut next = styles.styleNew as isize;
+            if FLOATING_PALETTE.load(Ordering::Acquire) {
+                next = palette_ex_style(next);
+            }
+            styles.styleNew = animation::apply_animation_ex_style(next) as u32;
         }
     } else if message == WM_DPICHANGED {
         // Let tao update its internal scale factor and WebView2 controller first,
@@ -340,6 +383,7 @@ unsafe extern "system" fn palette_window_proc(
         }
         return result;
     } else if message == WM_NCDESTROY {
+        animation::shutdown();
         // SAFETY: removes this live subclass before HWND destruction completes.
         unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(palette_window_proc), PALETTE_SUBCLASS_ID);
@@ -404,7 +448,7 @@ fn compute_centered_origin(
 }
 
 #[cfg(windows)]
-fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(), String> {
+fn apply_window_mode_on_ui_thread(window: &WebviewWindow, floating_palette: bool) {
     use std::sync::atomic::Ordering;
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -413,47 +457,53 @@ fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(
 
     FLOATING_PALETTE.store(floating_palette, Ordering::Release);
     let _ = window.set_skip_taskbar(floating_palette);
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // SAFETY: reads/updates GWL_EXSTYLE on the owned launcher HWND on its UI thread.
+    let (_, base_ex) =
+        *BASE_STYLES.get_or_init(|| unsafe { (0, GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) });
+    let target_ex = if floating_palette {
+        palette_ex_style(base_ex)
+    } else {
+        base_ex
+    };
+    // SAFETY: updates extended style bits while preserving runtime topmost and animation state.
+    unsafe {
+        let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let target_ex = animation::apply_animation_ex_style(
+            (target_ex & !(WS_EX_TOPMOST.0 as isize)) | (cur_ex & (WS_EX_TOPMOST.0 as isize)),
+        );
+        if cur_ex != target_ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    if let Err(error) = round_native_corners(window) {
+        diagnostic!("Cannot refresh launcher corner preference: {error}");
+    }
+}
+
+#[cfg(windows)]
+fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(), String> {
     let owned = window.clone();
     window
         .run_on_main_thread(move || {
-            let Ok(hwnd) = owned.hwnd() else {
-                return;
-            };
-            // SAFETY: reads/updates GWL_EXSTYLE on the owned launcher HWND on its UI thread.
-            let (_, base_ex) =
-                *BASE_STYLES.get_or_init(|| unsafe { (0, GetWindowLongPtrW(hwnd, GWL_EXSTYLE)) });
-            let target_ex = if floating_palette {
-                palette_ex_style(base_ex)
-            } else {
-                base_ex
-            };
-            // SAFETY: updates extended style bits while preserving runtime topmost state.
-            unsafe {
-                let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let target_ex = (target_ex & !(WS_EX_TOPMOST.0 as isize))
-                    | (cur_ex & (WS_EX_TOPMOST.0 as isize));
-                if cur_ex != target_ex {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
-            }
-            if let Err(error) = round_native_corners(&owned) {
-                diagnostic!("Cannot refresh launcher corner preference: {error}");
-            }
+            apply_window_mode_on_ui_thread(&owned, floating_palette);
         })
         .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn center_on_active_monitor(window: &WebviewWindow) {
+fn active_monitor_launcher_rect(hwnd: windows::Win32::Foundation::HWND) -> Option<(i32, i32, i32, i32, u32)> {
     use windows::Win32::{
         Foundation::{POINT, RECT},
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
@@ -465,14 +515,11 @@ fn center_on_active_monitor(window: &WebviewWindow) {
         },
     };
 
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
     // SAFETY: queries cursor monitor work area & DPI and sizes/centers owned launcher HWND.
     unsafe {
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_err() {
-            return;
+            return None;
         }
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -480,7 +527,7 @@ fn center_on_active_monitor(window: &WebviewWindow) {
             ..Default::default()
         };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
+            return None;
         }
         let mut dpi_x = 0u32;
         let mut dpi_y = 0u32;
@@ -511,7 +558,7 @@ fn center_on_active_monitor(window: &WebviewWindow) {
         // Moving across monitors with different DPIs (e.g. VR Glasses 100% <->
         // Surface display 200%) triggers WM_DPICHANGED synchronously inside
         // SetWindowPos, where tao may apply a stale suggested rect scaled from
-        // the prior display. Re-assert the exact DPI-scaled rect while hidden.
+        // the prior display. Re-assert the exact DPI-scaled rect before animating.
         let mut after = RECT::default();
         if GetWindowRect(hwnd, &mut after).is_ok() {
             let (nx, ny, nw, nh) = compute_launcher_rect(
@@ -528,7 +575,9 @@ fn center_on_active_monitor(window: &WebviewWindow) {
             {
                 let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            return Some((nx, ny, nw, nh, monitor_dpi));
         }
+        Some((x, y, width, height, monitor_dpi))
     }
 }
 
@@ -580,7 +629,58 @@ pub fn is_uac_prompt_active() -> bool {
     anyremote_debug_client::is_uac_viewer_window(foreground())
 }
 
+#[cfg(windows)]
+fn present_animated(
+    window: &WebviewWindow,
+    floating_palette: bool,
+    event_name: &'static str,
+    event_payload: Option<String>,
+    follow_up_event: Option<(&'static str, String)>,
+) -> Result<(), String> {
+    let owned = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let Ok(hwnd) = owned.hwnd() else {
+                return;
+            };
+            if !animation::is_visible_and_settled(hwnd) {
+                animation::capture_previous_foreground(hwnd);
+            }
+            apply_window_mode_on_ui_thread(&owned, floating_palette);
+            let _ = owned.set_always_on_top(floating_palette);
+
+            let anim_gen = active_monitor_launcher_rect(hwnd).and_then(|(x, y, w, h, dpi)| {
+                animation::prepare_enter(hwnd, x, y, w, h, dpi)
+            });
+
+            let _ = owned.unminimize();
+            let _ = owned.show();
+            let _ = owned.set_focus();
+
+            if let Some(generation) = anim_gen {
+                animation::begin_enter_pacing(hwnd, generation);
+            }
+
+            if let Some(payload) = event_payload {
+                let _ = owned.emit(event_name, payload);
+            } else {
+                let _ = owned.emit(event_name, ());
+            }
+            if let Some((extra_name, extra_payload)) = follow_up_event {
+                let _ = owned.emit(extra_name, extra_payload);
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
 pub fn show(app: &AppHandle) -> Result<(), String> {
+    show_with_follow_up(app, None)
+}
+
+fn show_with_follow_up(
+    app: &AppHandle,
+    follow_up: Option<(&'static str, String)>,
+) -> Result<(), String> {
     #[cfg(windows)]
     if anyremote_debug_client::focus_live_uac_viewer_window() {
         return Ok(());
@@ -597,21 +697,24 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
         {
             task_view.place_on_current_desktop(hwnd);
         }
+        present_animated(&window, true, "launcher-activated", None, follow_up)
     }
-    #[cfg(windows)]
+    #[cfg(not(windows))]
     {
-        apply_window_mode(&window, true)?;
-        center_on_active_monitor(&window);
+        window
+            .set_always_on_top(true)
+            .map_err(|error| error.to_string())?;
+        window.unminimize().map_err(|error| error.to_string())?;
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        window
+            .emit("launcher-activated", ())
+            .map_err(|error| error.to_string())?;
+        if let Some((extra_name, extra_payload)) = follow_up {
+            let _ = window.emit(extra_name, extra_payload);
+        }
+        Ok(())
     }
-    window
-        .set_always_on_top(true)
-        .map_err(|error| error.to_string())?;
-    window.unminimize().map_err(|error| error.to_string())?;
-    window.show().map_err(|error| error.to_string())?;
-    window.set_focus().map_err(|error| error.to_string())?;
-    window
-        .emit("launcher-activated", ())
-        .map_err(|error| error.to_string())
 }
 
 #[derive(serde::Deserialize)]
@@ -645,11 +748,7 @@ pub fn show_or_report(app: &AppHandle) {
 
 #[cfg(windows)]
 pub fn show_for_remote(app: &AppHandle, backend_id: &str) -> Result<(), String> {
-    show(app)?;
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("focus-remote", backend_id);
-    }
-    Ok(())
+    show_with_follow_up(app, Some(("focus-remote", backend_id.to_owned())))
 }
 
 #[cfg(windows)]
@@ -669,18 +768,26 @@ pub fn show_settings(app: &AppHandle, tab: &str) -> Result<(), String> {
         {
             task_view.place_on_current_desktop(hwnd);
         }
-        apply_window_mode(&window, false)?;
-        center_on_active_monitor(&window);
+        present_animated(
+            &window,
+            false,
+            "open-settings",
+            Some(tab.to_owned()),
+            None,
+        )
     }
-    window
-        .set_always_on_top(false)
-        .map_err(|error| error.to_string())?;
-    window.unminimize().map_err(|error| error.to_string())?;
-    window.show().map_err(|error| error.to_string())?;
-    window.set_focus().map_err(|error| error.to_string())?;
-    window
-        .emit("open-settings", tab)
-        .map_err(|error| error.to_string())
+    #[cfg(not(windows))]
+    {
+        window
+            .set_always_on_top(false)
+            .map_err(|error| error.to_string())?;
+        window.unminimize().map_err(|error| error.to_string())?;
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        window
+            .emit("open-settings", tab)
+            .map_err(|error| error.to_string())
+    }
 }
 
 pub fn show_settings_or_report(app: &AppHandle, tab: &str) {
@@ -691,11 +798,14 @@ pub fn show_settings_or_report(app: &AppHandle, tab: &str) {
 
 pub fn shutdown(app: &AppHandle) {
     #[cfg(windows)]
-    if let Some(shortcut) = app.try_state::<Shortcut>() {
-        // Drop joins only the independent message thread. The hook never waits
-        // for this UI thread, so shutdown cannot deadlock behind an activation.
-        if let Ok(mut guard) = shortcut.0.lock() {
-            guard.take();
+    {
+        animation::shutdown();
+        if let Some(shortcut) = app.try_state::<Shortcut>() {
+            // Drop joins only the independent message thread. The hook never waits
+            // for this UI thread, so shutdown cannot deadlock behind an activation.
+            if let Ok(mut guard) = shortcut.0.lock() {
+                guard.take();
+            }
         }
     }
     #[cfg(not(windows))]

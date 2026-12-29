@@ -1053,5 +1053,5 @@ pub async fn show_library(app: AppHandle, host: tauri::State<'_, Host>) -> Resul
 #[tauri::command]
 pub fn dismiss_launcher(view: WebviewWindow) -> Result<(), String> {
     authorize(&view, None)?;
-    view.hide().map_err(|error| error.to_string())
+    crate::launcher::hide(&view).map_err(|error| error.to_string())
 }

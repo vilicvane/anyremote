@@ -7,14 +7,32 @@ import {
   useState,
   type KeyboardEvent,
 } from 'react';
+import { Check, ChevronDown } from 'lucide-react';
 import type { SettingsTab } from '../domain/gateway';
-import type { LanguagePreference } from '../domain/model';
+import type { EffectiveLocale, LanguagePreference } from '../domain/model';
 import { useI18n } from '../i18n/context';
 import type { Messages } from '../i18n/messages';
 import { errorMessage } from '../state/directory';
 import { SettingsHeader } from './settings-tabs';
 
 const DEFAULT_LAUNCHER_SHORTCUT = 'Win+R';
+
+interface ConcreteLanguageOption {
+  value: EffectiveLocale;
+  nativeLabel: string;
+}
+
+const CONCRETE_LANGUAGES: readonly ConcreteLanguageOption[] = [
+  { value: 'zh-CN', nativeLabel: '简体中文' },
+  { value: 'en', nativeLabel: 'English' },
+];
+
+function nativeLanguageLabel(locale: EffectiveLocale): string {
+  return (
+    CONCRETE_LANGUAGES.find((entry) => entry.value === locale)?.nativeLabel ??
+    locale
+  );
+}
 
 const PUNCTUATION_CODES: Record<string, string> = {
   Backquote: '`',
@@ -87,10 +105,16 @@ export function GeneralSettingsPanel({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRef = useRef<HTMLButtonElement>(null);
   const recorderRef = useRef<HTMLButtonElement>(null);
+  const langMenuContainerRef = useRef<HTMLDivElement>(null);
+  const langTriggerRef = useRef<HTMLButtonElement>(null);
+  const langOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingLangTriggerFocusRef = useRef(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [recording, setRecording] = useState(false);
   const [shortcutError, setShortcutError] = useState('');
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [langActiveIndex, setLangActiveIndex] = useState(0);
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
   const currentShortcut =
@@ -239,11 +263,132 @@ export function GeneralSettingsPanel({
     void runChange(() => setLauncherShortcut(parts.join('+')));
   }
 
-  const languageOptions: { value: LanguagePreference; label: string }[] = [
-    { value: 'system', label: t.general.languageSystem },
-    { value: 'zh-CN', label: t.general.languageZhCn },
-    { value: 'en', label: t.general.languageEn },
+  const languageOptions: {
+    value: LanguagePreference;
+    label: string;
+    detail?: string;
+    dividerAfter?: boolean;
+  }[] = [
+    {
+      value: 'system',
+      label: t.general.languageSystem,
+      detail: nativeLanguageLabel(locale),
+      dividerAfter: true,
+    },
+    ...CONCRETE_LANGUAGES.map((entry) => ({
+      value: entry.value as LanguagePreference,
+      label: entry.nativeLabel,
+    })),
   ];
+
+  const selectedLanguageIndex = Math.max(
+    0,
+    languageOptions.findIndex((opt) => opt.value === preference),
+  );
+  const resolvedSystemLabel = nativeLanguageLabel(locale);
+
+  const closeLangMenu = useCallback((restoreFocus = false) => {
+    setLangMenuOpen(false);
+    if (restoreFocus) {
+      queueMicrotask(() => langTriggerRef.current?.focus());
+    }
+  }, []);
+
+  const openLangMenu = useCallback(
+    (initialIndex?: number) => {
+      if (working) return;
+      const idx = initialIndex ?? selectedLanguageIndex;
+      setLangActiveIndex(idx);
+      setLangMenuOpen(true);
+      queueMicrotask(() => langOptionRefs.current[idx]?.focus());
+    },
+    [working, selectedLanguageIndex],
+  );
+
+  useEffect(() => {
+    if (!langMenuOpen) return;
+
+    function handlePointerDown(event: MouseEvent) {
+      if (
+        langMenuContainerRef.current &&
+        !langMenuContainerRef.current.contains(event.target as Node)
+      ) {
+        setLangMenuOpen(false);
+      }
+    }
+
+    function handleWindowBlur() {
+      setLangMenuOpen(false);
+    }
+
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [langMenuOpen]);
+
+  useEffect(() => {
+    if (!working && !langMenuOpen && pendingLangTriggerFocusRef.current) {
+      pendingLangTriggerFocusRef.current = false;
+      langTriggerRef.current?.focus();
+    }
+  }, [working, langMenuOpen, preference]);
+
+  function selectLanguageOption(value: LanguagePreference) {
+    pendingLangTriggerFocusRef.current = true;
+    closeLangMenu(false);
+    if (value !== preference) {
+      void runChange(() => setLanguage(value));
+    }
+  }
+
+  function handleLangTriggerKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
+    if (working) return;
+    if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      openLangMenu(selectedLanguageIndex);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      openLangMenu(languageOptions.length - 1);
+    }
+  }
+
+  function handleLangListboxKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeLangMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      closeLangMenu(false);
+      return;
+    }
+    if (
+      e.key === 'ArrowDown' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'Home' ||
+      e.key === 'End'
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      const count = languageOptions.length;
+      const next =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? count - 1
+            : e.key === 'ArrowDown'
+              ? (langActiveIndex + 1) % count
+              : (langActiveIndex - 1 + count) % count;
+      setLangActiveIndex(next);
+      langOptionRefs.current[next]?.focus();
+    }
+  }
 
   const shortcutParts = currentShortcut
     ? currentShortcut.split('+').filter(Boolean)
@@ -261,7 +406,9 @@ export function GeneralSettingsPanel({
           !working
         ) {
           e.preventDefault();
-          if (recording) {
+          if (langMenuOpen) {
+            closeLangMenu(true);
+          } else if (recording) {
             stopRecording();
           } else {
             close();
@@ -300,39 +447,98 @@ export function GeneralSettingsPanel({
                 <div className="general-setting-copy">
                   <div className="server-service-title">
                     {t.general.languageTitle}
-                    {preference === 'system' && (
-                      <span className="general-inline-badge">
-                        {t.general.languageCurrentSystem(locale)}
-                      </span>
-                    )}
                   </div>
                   <div className="server-service-sub">
                     {t.general.languageDesc}
                   </div>
                 </div>
                 <div
-                  className="general-segmented"
-                  role="radiogroup"
-                  aria-label={t.general.languageTitle}
+                  ref={langMenuContainerRef}
+                  className="general-language-select"
                 >
-                  {languageOptions.map((opt) => {
-                    const checked = preference === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={checked}
-                        className="general-segment"
-                        disabled={working}
-                        onClick={() =>
-                          void runChange(() => setLanguage(opt.value))
-                        }
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
+                  <button
+                    ref={langTriggerRef}
+                    type="button"
+                    role="combobox"
+                    className="general-language-trigger"
+                    aria-label={t.general.languageTitle}
+                    aria-haspopup="listbox"
+                    aria-expanded={langMenuOpen}
+                    aria-controls={`${id}-language-listbox`}
+                    disabled={working}
+                    onClick={() => {
+                      if (langMenuOpen) closeLangMenu(false);
+                      else openLangMenu();
+                    }}
+                    onKeyDown={handleLangTriggerKeyDown}
+                  >
+                    <span className="general-language-value">
+                      {preference === 'system' ? (
+                        <>
+                          <span>{t.general.languageSystem}</span>
+                          <span className="general-language-value-detail">
+                            · {resolvedSystemLabel}
+                          </span>
+                        </>
+                      ) : (
+                        <span>{nativeLanguageLabel(preference)}</span>
+                      )}
+                    </span>
+                    <ChevronDown
+                      className="general-language-chevron"
+                      aria-hidden="true"
+                      data-open={langMenuOpen}
+                    />
+                  </button>
+                  {langMenuOpen && (
+                    <div
+                      id={`${id}-language-listbox`}
+                      role="listbox"
+                      className="general-language-menu"
+                      aria-label={t.general.languageTitle}
+                      onKeyDown={handleLangListboxKeyDown}
+                    >
+                      {languageOptions.map((opt, index) => {
+                        const checked = preference === opt.value;
+                        return (
+                          <div key={opt.value}>
+                            <button
+                              ref={(el) => {
+                                langOptionRefs.current[index] = el;
+                              }}
+                              type="button"
+                              role="option"
+                              aria-selected={checked}
+                              className="general-language-option"
+                              onMouseEnter={() => setLangActiveIndex(index)}
+                              onClick={() => selectLanguageOption(opt.value)}
+                            >
+                              <span className="general-language-option-copy">
+                                <span>{opt.label}</span>
+                                {opt.detail && (
+                                  <span className="general-language-option-detail">
+                                    {opt.detail}
+                                  </span>
+                                )}
+                              </span>
+                              <span
+                                className="general-language-option-check"
+                                aria-hidden="true"
+                              >
+                                {checked && <Check size={14} />}
+                              </span>
+                            </button>
+                            {opt.dividerAfter && (
+                              <div
+                                role="separator"
+                                className="general-language-divider"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

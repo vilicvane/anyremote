@@ -2271,8 +2271,21 @@ describe('online pairing and unified local server panel', () => {
       ).toBeInTheDocument();
 
       await user.click(screen.getByRole('tab', { name: '通用' }));
+      const langTrigger = await screen.findByRole('combobox', {
+        name: '显示语言',
+      });
+      expect(langTrigger).toHaveTextContent('跟随系统');
+      expect(langTrigger).toHaveTextContent('简体中文');
+
+      // Opening the language menu and pressing Escape closes only the dropdown, not Settings.
+      await user.click(langTrigger);
       expect(
-        await screen.findByRole('radio', { name: '跟随系统', checked: true }),
+        screen.getByRole('option', { name: /跟随系统/, selected: true }),
+      ).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+      expect(
+        screen.getByRole('tab', { name: '通用', selected: true }),
       ).toBeInTheDocument();
 
       // Customize global launcher shortcut via recorder: invalid key stays in recording,
@@ -2317,7 +2330,8 @@ describe('online pairing and unified local server panel', () => {
       );
       expect(recorder).toHaveTextContent('WinR');
 
-      await user.click(screen.getByRole('radio', { name: 'English' }));
+      await user.click(screen.getByRole('combobox', { name: '显示语言' }));
+      await user.click(screen.getByRole('option', { name: 'English' }));
       await waitFor(() =>
         expect(screen.getByRole('tab', { name: 'General' })).toHaveAttribute(
           'aria-selected',

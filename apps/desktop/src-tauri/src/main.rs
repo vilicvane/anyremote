@@ -35,6 +35,8 @@ mod shell;
 mod task_view;
 #[cfg(windows)]
 mod tray_bridge;
+#[cfg(windows)]
+mod tray_menu;
 
 use tauri::Manager;
 
