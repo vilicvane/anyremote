@@ -15,8 +15,6 @@ import type {
   RemoteSearchResults,
   ServerConfigDraft,
   SetupServiceDraft,
-  VerifiedCredentialView,
-  VerifyCredentialDraft,
 } from './model';
 
 export type SettingsTab = 'manage' | 'server' | 'general';
@@ -57,10 +55,8 @@ export interface LocalServerGateway {
   controlSession(
     action: LocalServerSessionAction,
   ): Promise<LocalServerSnapshot>;
-  verifyCredential?(
-    draft: VerifyCredentialDraft,
-  ): Promise<VerifiedCredentialView>;
   setupService(draft: SetupServiceDraft): Promise<LocalServerSnapshot>;
+  resetService?(): Promise<LocalServerSnapshot>;
   subscribeOpen?(listener: () => void): Promise<() => void>;
   subscribeChanged?(listener: () => void): Promise<() => void>;
 }

@@ -246,34 +246,33 @@ const zhCN = {
       if (detail) return detail;
       switch (snap.status) {
         case 'stopped':
-          return snap.config.enabled && !snap.exclusiveReadiness.ready
-            ? '请先完成下方的系统服务与 Windows 登录凭据配置'
+          return !snap.exclusiveReadiness.ready
+            ? '完成下方系统服务与登录凭据配置即可开启'
             : '';
         case 'starting':
-          return '正在建立独占会话…';
+          return '正在启动远程会话…';
         case 'running':
           return '等待已授权设备连接';
         case 'connected':
           return `已连接 ${Math.max(1, snap.activeClientCount)} 台控制设备`;
         case 'error':
-          return '独占会话出现异常，请检查状态后重试';
+          return '远程会话出现异常，请检查状态后重试';
       }
     },
     copied: (label: string) => `已复制${label}`,
     copyFailed: (label: string) => `无法复制${label}，请手动选择复制。`,
     retryStart: '重试启动',
-    retryStartDone: '已请求重新启动独占会话',
+    retryStartDone: '已请求重新启动远程会话',
     returnControl: '交还本机控制台',
     returnControlDone: '已将控制权交还本机控制台',
     disconnectAll: '断开所有远端',
     disconnectAllDone: '已断开当前活动的远端控制连接',
     stopServer: '停止被控',
     startServer: '开启被控',
-    sectionExclusiveTitle: '系统服务与独占会话',
+    sectionExclusiveTitle: '系统服务与登录凭据',
     editServiceSetup: '修改凭据 / 更新服务',
     hideServiceSetup: '收起',
-    serviceHeaderSub:
-      '密码仅通过本机 DPAPI 加密存入系统服务保护区，不会以明文落盘。',
+    serviceHeaderSub: '密码经本机 DPAPI 加密存储，不以明文落盘。',
     readinessService: '系统服务',
     readinessServiceRunning: '运行中',
     readinessServiceInstalled: '未运行',
@@ -289,14 +288,15 @@ const zhCN = {
     passwordLabel: 'Windows 密码',
     passwordConfiguredPlaceholder: '已配置（留空则保持现有凭据）',
     passwordInitialPlaceholder: '输入该 Windows 账户登录密码（非 PIN）',
-    verifyPasswordMissing: '请输入要验证的 Windows 登录密码。',
-    verifySuccess: (domain: string, user: string) =>
-      `凭据验证通过（${domain}\\${user}），可用于虚拟屏独占会话`,
-    verifyButton: '验证凭据',
-    setupPasswordMissing: '首次启用虚拟屏独占会话请输入当前 Windows 登录密码。',
-    setupSuccess: '已完成系统服务与独占会话凭据配置',
-    setupUpdateButton: '更新服务与登录凭据',
-    setupEnableButton: '配置并启用系统服务',
+    setupPasswordMissing: '首次开启被控请输入当前 Windows 登录密码。',
+    setupSuccess: '已完成系统服务与登录凭据配置',
+    setupUpdateButton: '更新服务与凭据',
+    setupEnableButton: '配置并开启被控',
+    resetButton: '重置',
+    resetConfirmText: '将卸载系统服务并清除登录凭据（已配对设备会保留）',
+    resetConfirmAction: '确认重置',
+    resetCancelAction: '取消',
+    resetDone: '已重置系统服务与登录凭据',
     updateBannerTitle: '本机被控服务需要更新',
     updateBannerBody: (reasons: readonly string[]) => {
       const labels = reasons
@@ -649,11 +649,11 @@ const en: Messages = {
       if (detail) return detail;
       switch (snap.status) {
         case 'stopped':
-          return snap.config.enabled && !snap.exclusiveReadiness.ready
-            ? 'Complete the system service and Windows credential setup below first.'
+          return !snap.exclusiveReadiness.ready
+            ? 'Complete service and credential setup below to turn on.'
             : '';
         case 'starting':
-          return 'Preparing the exclusive session…';
+          return 'Starting remote session…';
         case 'running':
           return 'Waiting for authorized devices.';
         case 'connected': {
@@ -663,25 +663,24 @@ const en: Messages = {
             : `${count} devices connected.`;
         }
         case 'error':
-          return 'The exclusive session needs attention. Check status and retry.';
+          return 'The remote session needs attention. Check status and retry.';
       }
     },
     copied: (label: string) => `${label} copied`,
     copyFailed: (label: string) =>
       `Unable to copy ${label}. Please copy it manually.`,
     retryStart: 'Retry Start',
-    retryStartDone: 'Requested restart of the exclusive session',
+    retryStartDone: 'Requested restart of the remote session',
     returnControl: 'Return to Local Console',
     returnControlDone: 'Returned control to the local console',
     disconnectAll: 'Disconnect All',
     disconnectAllDone: 'Disconnected all active remote clients',
     stopServer: 'Turn Off',
     startServer: 'Turn On',
-    sectionExclusiveTitle: 'System Service & Session',
+    sectionExclusiveTitle: 'System Service & Credentials',
     editServiceSetup: 'Edit Credentials / Service',
     hideServiceSetup: 'Collapse',
-    serviceHeaderSub:
-      'Password is encrypted with local DPAPI inside the protected service store and never saved in plaintext.',
+    serviceHeaderSub: 'Encrypted locally via DPAPI; never saved in plaintext.',
     readinessService: 'System Service',
     readinessServiceRunning: 'Running',
     readinessServiceInstalled: 'Stopped',
@@ -697,15 +696,17 @@ const en: Messages = {
     passwordLabel: 'Windows Password',
     passwordConfiguredPlaceholder: 'Configured (leave blank to keep current)',
     passwordInitialPlaceholder: 'Enter Windows account password (not PIN)',
-    verifyPasswordMissing: 'Enter the Windows password to verify.',
-    verifySuccess: (domain: string, user: string) =>
-      `Credential verified (${domain}\\${user}) for exclusive virtual session`,
-    verifyButton: 'Verify Credential',
     setupPasswordMissing:
-      'Enter your Windows account password to enable the exclusive virtual session for the first time.',
-    setupSuccess: 'System service and session credential configured',
-    setupUpdateButton: 'Update Service & Credential',
-    setupEnableButton: 'Configure & Enable Service',
+      'Enter your Windows account password to set up remote access.',
+    setupSuccess: 'System service and credentials configured',
+    setupUpdateButton: 'Update Service',
+    setupEnableButton: 'Configure & Turn On',
+    resetButton: 'Reset',
+    resetConfirmText:
+      'Uninstalls the service and clears credentials (paired devices stay).',
+    resetConfirmAction: 'Confirm Reset',
+    resetCancelAction: 'Cancel',
+    resetDone: 'System service and credentials reset',
     updateBannerTitle: 'Local Host Service Update Available',
     updateBannerBody: (reasons: readonly string[]) => {
       const labels = reasons

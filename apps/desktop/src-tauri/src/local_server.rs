@@ -329,23 +329,14 @@ pub struct SetupServiceDraft {
     pub exclusive_domain: Option<String>,
     #[serde(default = "default_true")]
     pub enable_rds: bool,
+    #[serde(default)]
+    pub auto_enable: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VerifyCredentialDraft {
-    pub password: String,
-    #[serde(default)]
-    pub exclusive_user: Option<String>,
-    #[serde(default)]
-    pub exclusive_domain: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VerifiedCredentialView {
-    pub user: String,
-    pub domain: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedCredential {
+    user: String,
+    domain: String,
 }
 
 fn default_true() -> bool {
@@ -660,7 +651,7 @@ fn verify_exclusive_credential_blocking(
     user: Option<&str>,
     domain: Option<&str>,
     password: &str,
-) -> Result<VerifiedCredentialView, String> {
+) -> Result<VerifiedCredential, String> {
     let mut pw_units: Vec<u16> = password.encode_utf16().collect();
     let pw_len = pw_units.len();
     let has_nul = pw_units.contains(&0);
@@ -712,7 +703,7 @@ fn verify_exclusive_credential_blocking(
         ));
     }
 
-    Ok(VerifiedCredentialView {
+    Ok(VerifiedCredential {
         user: resolved_user,
         domain: resolved_domain,
     })
@@ -1468,7 +1459,7 @@ impl LocalServer {
             .map(|h| h.active_clients.as_slice())
             .unwrap_or(&[]);
 
-        let (status, status_detail) = if !config.enabled {
+        let (status, status_detail) = if !config.enabled || !readiness.service_installed {
             ("stopped", String::new())
         } else if readiness.service_running
             && let Some(svc) = &svc_status
@@ -1670,29 +1661,6 @@ impl LocalServer {
         self.snapshot()
     }
 
-    pub(crate) async fn verify_credential(
-        &self,
-        draft: VerifyCredentialDraft,
-    ) -> Result<VerifiedCredentialView, String> {
-        let cfg = self.load_config();
-        let user = draft
-            .exclusive_user
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or(cfg.exclusive_user);
-        let domain = draft
-            .exclusive_domain
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or(cfg.exclusive_domain);
-        let password = draft.password;
-        tokio::task::spawn_blocking(move || {
-            verify_exclusive_credential_blocking(user.as_deref(), domain.as_deref(), &password)
-        })
-        .await
-        .map_err(|e| format!("等待 Windows 凭据验证失败：{e}"))?
-    }
-
     pub(crate) async fn setup_service(
         &self,
         draft: SetupServiceDraft,
@@ -1738,6 +1706,9 @@ impl LocalServer {
         };
 
         cfg.owner_sid = Some(owner_sid.clone());
+        if draft.auto_enable {
+            cfg.enabled = true;
+        }
         let (_, current_state_dir) = self.active_paths();
         let _ = self.open_trust(&cfg.effective_server_name())?;
         write_json_atomic(&current_state_dir.join(SERVER_CONFIG_FILE), &cfg)?;
@@ -1786,6 +1757,30 @@ impl LocalServer {
         if let Some(cred) = cred_for_cleanup {
             let _ = fs::remove_file(cred);
         }
+        outcome?;
+        std::thread::sleep(Duration::from_millis(250));
+        self.snapshot()
+    }
+
+    pub(crate) async fn reset_service(&self) -> Result<LocalServerSnapshot, String> {
+        let host_bin =
+            find_host_binary().ok_or("未找到 anyremote-windows-host.exe，无法重置系统服务。")?;
+        let seed_dir = self.user_root.clone();
+        fs::create_dir_all(&seed_dir).map_err(|e| e.to_string())?;
+        let error_file = seed_dir.join(format!(".reset-error-{}.txt", unix_now_ms()));
+        let error_for_cleanup = error_file.clone();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let args = format!(
+                "--reset-service --config-root \"{SERVICE_ROOT}\" --error-file \"{}\"",
+                error_file.display()
+            );
+            run_elevated_and_wait(&host_bin, &args, Some(&error_file))
+        })
+        .await
+        .map_err(|e| format!("等待重置系统服务失败：{e}"))?;
+
+        let _ = fs::remove_file(error_for_cleanup);
         outcome?;
         std::thread::sleep(Duration::from_millis(250));
         self.snapshot()
@@ -1903,16 +1898,6 @@ pub(crate) async fn control_local_server_session(
 }
 
 #[tauri::command]
-pub(crate) async fn verify_local_server_credential(
-    view: WebviewWindow,
-    server: State<'_, LocalServer>,
-    draft: VerifyCredentialDraft,
-) -> Result<VerifiedCredentialView, String> {
-    authorize(&view, None)?;
-    server.verify_credential(draft).await
-}
-
-#[tauri::command]
 pub(crate) async fn setup_local_server_service(
     view: WebviewWindow,
     server: State<'_, LocalServer>,
@@ -1920,6 +1905,17 @@ pub(crate) async fn setup_local_server_service(
 ) -> Result<LocalServerSnapshot, String> {
     authorize(&view, None)?;
     let snapshot = server.setup_service(draft).await?;
+    server.restart_watcher(view.app_handle());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub(crate) async fn reset_local_server_service(
+    view: WebviewWindow,
+    server: State<'_, LocalServer>,
+) -> Result<LocalServerSnapshot, String> {
+    authorize(&view, None)?;
+    let snapshot = server.reset_service().await?;
     server.restart_watcher(view.app_handle());
     Ok(snapshot)
 }

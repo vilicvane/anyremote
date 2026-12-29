@@ -164,19 +164,8 @@ export interface SetupServiceDraft {
   exclusiveUser?: string;
   exclusiveDomain?: string;
   enableRds: boolean;
+  autoEnable?: boolean;
 }
-
-export interface VerifyCredentialDraft {
-  password: string;
-  exclusiveUser?: string;
-  exclusiveDomain?: string;
-}
-
-export const verifiedCredentialSchema = z.object({
-  user: z.string(),
-  domain: z.string(),
-});
-export type VerifiedCredentialView = z.infer<typeof verifiedCredentialSchema>;
 
 export const languagePreferenceSchema = z.enum(['system', 'zh-CN', 'en']);
 export type LanguagePreference = z.infer<typeof languagePreferenceSchema>;

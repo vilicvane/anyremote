@@ -777,8 +777,14 @@ pub fn uninstall_service() -> Result<()> {
         let opened = unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) };
         if let Ok(service) = opened {
             let mut status = SERVICE_STATUS::default();
-            // SAFETY: request stop before deleting service.
-            let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+            // SAFETY: query current service state on owned handle before requesting stop.
+            if unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
+                && status.dwCurrentState != SERVICE_STOPPED
+            {
+                // SAFETY: send graceful stop control to the live owned service handle.
+                let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+                wait_for_service_stopped(service, Duration::from_secs(20));
+            }
             // SAFETY: mark service for deletion in SCM.
             let deleted = unsafe { DeleteService(service) };
             // SAFETY: close owned service handle.
@@ -790,6 +796,55 @@ pub fn uninstall_service() -> Result<()> {
     // SAFETY: close owned SCM handle.
     let _ = unsafe { CloseServiceHandle(scm) };
     result
+}
+
+/// Stops and removes `AnyRemoteServer`, clears the DPAPI credential, staged
+/// service binaries, and live status files, and resets service-owned fields in
+/// `server-config.json` while preserving server identity and paired devices.
+pub fn reset_service(config_root: &Path) -> Result<()> {
+    uninstall_service()?;
+
+    let _ = Command::new("netsh.exe")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            "name=AnyRemote QUIC Server",
+        ])
+        .output();
+
+    let protected_dir = config_root.join("protected");
+    let bin_dir = protected_dir.join("bin");
+    let text_svc = bin_dir.join("anyremote-windows-text-service.exe");
+    if text_svc.is_file() {
+        let _ = Command::new(&text_svc).arg("uninstall").output();
+    }
+
+    let _ = fs::remove_file(protected_dir.join("credential.dpapi"));
+    let _ = fs::remove_dir_all(&bin_dir);
+
+    let state_dir = config_root.join("state");
+    for file in [
+        HOST_STATUS_FILE,
+        SERVICE_STATUS_FILE,
+        INSTALLED_MANIFEST_FILE,
+        SERVICE_COMMAND_FILE,
+        DISCONNECT_CLIENTS_SIGNAL,
+    ] {
+        let _ = fs::remove_file(state_dir.join(file));
+    }
+
+    let config_path = state_dir.join(SERVER_CONFIG_FILE);
+    if config_path.is_file() {
+        let mut config: ServerConfig =
+            serde_json::from_slice(&fs::read(&config_path)?).unwrap_or_default();
+        config.enabled = false;
+        config.exclusive_user = None;
+        config.exclusive_domain = None;
+        write_json_atomic(&config_path, &config)?;
+    }
+    Ok(())
 }
 
 struct ServiceRuntimeContext {

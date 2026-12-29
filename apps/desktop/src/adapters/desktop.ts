@@ -19,7 +19,6 @@ import {
   localServerSnapshotSchema,
   remoteProfileSchema,
   remoteSearchResultsSchema,
-  verifiedCredentialSchema,
   type RemoteLaunchTarget,
   type DirectorySnapshot,
   type MediaAction,
@@ -75,13 +74,13 @@ export class DesktopGateway implements ClientGateway {
       localServerSnapshotSchema.parse(
         await invoke('control_local_server_session', { action }),
       ),
-    verifyCredential: async (draft) =>
-      verifiedCredentialSchema.parse(
-        await invoke('verify_local_server_credential', { draft }),
-      ),
     setupService: async (draft) =>
       localServerSnapshotSchema.parse(
         await invoke('setup_local_server_service', { draft }),
+      ),
+    resetService: async () =>
+      localServerSnapshotSchema.parse(
+        await invoke('reset_local_server_service'),
       ),
     subscribeOpen: async (listener) =>
       listen('open-local-server', () => listener()),

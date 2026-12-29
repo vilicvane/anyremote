@@ -191,6 +191,7 @@ pub fn initialize(
         }
         install_palette_subclass(window)?;
         if let Ok(hwnd) = window.hwnd() {
+            crate::shell::apply_brand_window_icon(hwnd);
             animation::initialize_hwnd(hwnd);
         }
         apply_window_mode(window, true)?;
@@ -486,6 +487,7 @@ unsafe extern "system" fn palette_window_proc(
         // leave the non-resizable launcher narrowed or clipped.
         // SAFETY: forwards WM_DPICHANGED through the remaining subclass chain.
         let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        crate::shell::apply_brand_window_icon(hwnd);
         let new_dpi = u32::from((wparam.0 & 0xFFFF) as u16).max(96);
         // SAFETY: queries and resizes only this owned launcher HWND on its UI thread.
         unsafe {
@@ -511,6 +513,7 @@ unsafe extern "system" fn palette_window_proc(
         return result;
     } else if message == WM_NCDESTROY {
         animation::shutdown();
+        crate::shell::clear_brand_window_icon();
         if let Some(slot) = MAIN_WINDOW.get()
             && let Ok(mut guard) = slot.lock()
         {
@@ -786,6 +789,7 @@ fn present_on_ui_thread(
 
     let anim_gen = active_monitor_launcher_rect(hwnd)
         .and_then(|(x, y, w, h, dpi)| animation::prepare_enter(hwnd, x, y, w, h, dpi));
+    crate::shell::apply_brand_window_icon(hwnd);
 
     LAST_PRESENT_MS.store(monotonic_ms(), std::sync::atomic::Ordering::Release);
     let _ = owned.unminimize();

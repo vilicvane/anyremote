@@ -45,6 +45,7 @@ export function ServerPanel({
   const id = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRef = useRef<HTMLButtonElement>(null);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
   const liveRef = useRef(false);
   const busyRef = useRef(false);
 
@@ -54,6 +55,7 @@ export function ServerPanel({
   const [password, setPassword] = useState('');
   const [working, setWorking] = useState(false);
   const [editingService, setEditingService] = useState(false);
+  const [confirmingReset, setConfirmingReset] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [serviceFeedback, setServiceFeedback] = useState<{
@@ -360,14 +362,19 @@ export function ServerPanel({
                   <button
                     type="button"
                     className={
-                      snapshot.config.enabled
+                      snapshot.config.enabled || needsExclusiveSetup
                         ? 'launcher-footer-button'
                         : 'launcher-footer-button launcher-primary'
                     }
                     disabled={working}
-                    onClick={() =>
-                      updateConfig({ enabled: !snapshot.config.enabled })
-                    }
+                    onClick={() => {
+                      if (!snapshot.config.enabled && needsExclusiveSetup) {
+                        setEditingService(true);
+                        passwordInputRef.current?.focus();
+                        return;
+                      }
+                      updateConfig({ enabled: !snapshot.config.enabled });
+                    }}
                   >
                     {snapshot.config.enabled
                       ? t.server.stopServer
@@ -389,7 +396,10 @@ export function ServerPanel({
                       type="button"
                       className="server-collapse-toggle"
                       aria-expanded={showServiceForm}
-                      onClick={() => setEditingService((open) => !open)}
+                      onClick={() => {
+                        setConfirmingReset(false);
+                        setEditingService((open) => !open);
+                      }}
                     >
                       {showServiceForm
                         ? t.server.hideServiceSetup
@@ -447,9 +457,6 @@ export function ServerPanel({
 
                   {showServiceForm && (
                     <div className="server-inline-fields server-service-form">
-                      <p className="server-service-sub">
-                        {t.server.serviceHeaderSub}
-                      </p>
                       {accountDisplay && (
                         <div className="remote-field">
                           <span className="remote-field-label">
@@ -465,6 +472,7 @@ export function ServerPanel({
                           {t.server.passwordLabel}
                         </label>
                         <input
+                          ref={passwordInputRef}
                           id={`${id}-exc-pass`}
                           type="password"
                           value={password}
@@ -496,113 +504,149 @@ export function ServerPanel({
                           {serviceFeedback.text}
                         </p>
                       )}
-                      <div className="server-service-actions">
-                        {localServer.verifyCredential && (
-                          <button
-                            type="button"
-                            className="launcher-footer-button"
-                            disabled={working}
-                            onClick={() => {
-                              if (!password) {
-                                setServiceFeedback({
-                                  kind: 'error',
-                                  text: t.server.verifyPasswordMissing,
-                                });
-                                return;
-                              }
-                              const verify = localServer.verifyCredential;
-                              if (!verify || busyRef.current) return;
-                              busyRef.current = true;
-                              setWorking(true);
-                              setError('');
-                              setNotice('');
-                              setServiceFeedback(null);
-                              void (async () => {
-                                try {
-                                  const verified = await verify({ password });
-                                  if (!liveRef.current) return;
-                                  setServiceFeedback({
-                                    kind: 'ok',
-                                    text: t.server.verifySuccess(
-                                      verified.domain,
-                                      verified.user,
-                                    ),
-                                  });
-                                } catch (cause: unknown) {
-                                  if (liveRef.current) {
+                      {confirmingReset ? (
+                        <div className="server-service-footer">
+                          <span className="server-reset-note">
+                            {t.server.resetConfirmText}
+                          </span>
+                          <div className="server-service-actions">
+                            <button
+                              type="button"
+                              className="launcher-footer-button"
+                              disabled={working}
+                              onClick={() => setConfirmingReset(false)}
+                            >
+                              {t.server.resetCancelAction}
+                            </button>
+                            <button
+                              type="button"
+                              className="launcher-footer-button remote-delete"
+                              disabled={working}
+                              onClick={() => {
+                                const reset = localServer.resetService;
+                                if (!reset || busyRef.current) return;
+                                busyRef.current = true;
+                                setWorking(true);
+                                setError('');
+                                setNotice('');
+                                setServiceFeedback(null);
+                                void (async () => {
+                                  try {
+                                    const next = await reset();
+                                    if (!liveRef.current) return;
+                                    setPassword('');
+                                    setConfirmingReset(false);
+                                    applySnapshot(next, true);
                                     setServiceFeedback({
-                                      kind: 'error',
-                                      text: errorMessage(cause),
+                                      kind: 'ok',
+                                      text: t.server.resetDone,
                                     });
+                                  } catch (cause: unknown) {
+                                    if (liveRef.current) {
+                                      setServiceFeedback({
+                                        kind: 'error',
+                                        text: errorMessage(cause),
+                                      });
+                                    }
+                                  } finally {
+                                    busyRef.current = false;
+                                    if (liveRef.current) setWorking(false);
                                   }
-                                } finally {
-                                  busyRef.current = false;
-                                  if (liveRef.current) setWorking(false);
-                                }
-                              })();
-                            }}
-                          >
-                            {t.server.verifyButton}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={
-                            needsExclusiveSetup
-                              ? 'launcher-footer-button launcher-primary'
-                              : 'launcher-footer-button'
-                          }
-                          disabled={working}
-                          onClick={() => {
-                            if (
-                              !snapshot.exclusiveReadiness
-                                .credentialConfigured &&
-                              !password
-                            ) {
-                              setServiceFeedback({
-                                kind: 'error',
-                                text: t.server.setupPasswordMissing,
-                              });
-                              return;
-                            }
-                            if (busyRef.current) return;
-                            busyRef.current = true;
-                            setWorking(true);
-                            setError('');
-                            setNotice('');
-                            setServiceFeedback(null);
-                            void (async () => {
-                              try {
-                                const next = await localServer.setupService({
-                                  password: password || undefined,
-                                  enableRds: true,
-                                });
-                                if (!liveRef.current) return;
-                                setPassword('');
-                                applySnapshot(next, true);
-                                setServiceFeedback({
-                                  kind: 'ok',
-                                  text: t.server.setupSuccess,
-                                });
-                              } catch (cause: unknown) {
-                                if (liveRef.current) {
+                                })();
+                              }}
+                            >
+                              {t.server.resetConfirmAction}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="server-service-footer">
+                          <p className="server-service-sub">
+                            {t.server.serviceHeaderSub}
+                          </p>
+                          <div className="server-service-actions">
+                            {localServer.resetService &&
+                              (snapshot.exclusiveReadiness.serviceInstalled ||
+                                snapshot.exclusiveReadiness
+                                  .credentialConfigured) && (
+                                <button
+                                  type="button"
+                                  className="launcher-footer-button remote-delete"
+                                  disabled={working}
+                                  onClick={() => {
+                                    setServiceFeedback(null);
+                                    setConfirmingReset(true);
+                                  }}
+                                >
+                                  {t.server.resetButton}
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              className={
+                                needsExclusiveSetup
+                                  ? 'launcher-footer-button launcher-primary'
+                                  : 'launcher-footer-button'
+                              }
+                              disabled={working}
+                              onClick={() => {
+                                if (
+                                  !snapshot.exclusiveReadiness
+                                    .credentialConfigured &&
+                                  !password
+                                ) {
                                   setServiceFeedback({
                                     kind: 'error',
-                                    text: errorMessage(cause),
+                                    text: t.server.setupPasswordMissing,
                                   });
+                                  return;
                                 }
-                              } finally {
-                                busyRef.current = false;
-                                if (liveRef.current) setWorking(false);
-                              }
-                            })();
-                          }}
-                        >
-                          {snapshot.exclusiveReadiness.ready
-                            ? t.server.setupUpdateButton
-                            : t.server.setupEnableButton}
-                        </button>
-                      </div>
+                                if (busyRef.current) return;
+                                busyRef.current = true;
+                                setWorking(true);
+                                setError('');
+                                setNotice('');
+                                setServiceFeedback(null);
+                                void (async () => {
+                                  try {
+                                    const next = await localServer.setupService(
+                                      {
+                                        password: password || undefined,
+                                        enableRds: true,
+                                        autoEnable: needsExclusiveSetup,
+                                      },
+                                    );
+                                    if (!liveRef.current) return;
+                                    setPassword('');
+                                    applySnapshot(next, true);
+                                    if (next.exclusiveReadiness.ready) {
+                                      setEditingService(false);
+                                    }
+                                    setServiceFeedback({
+                                      kind: 'ok',
+                                      text: t.server.setupSuccess,
+                                    });
+                                  } catch (cause: unknown) {
+                                    if (liveRef.current) {
+                                      setServiceFeedback({
+                                        kind: 'error',
+                                        text: errorMessage(cause),
+                                      });
+                                    }
+                                  } finally {
+                                    busyRef.current = false;
+                                    if (liveRef.current) setWorking(false);
+                                  }
+                                })();
+                              }}
+                            >
+                              {snapshot.exclusiveReadiness.ready
+                                ? t.server.setupUpdateButton
+                                : t.server.setupEnableButton}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

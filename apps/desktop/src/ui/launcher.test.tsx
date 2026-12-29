@@ -1988,11 +1988,48 @@ describe('online pairing and unified local server panel', () => {
         };
         return serverState;
       }),
-      verifyCredential: vi.fn(async () => ({
-        user: 'alice',
-        domain: 'WORK-PC',
-      })),
-      setupService: vi.fn(async () => serverState),
+      setupService: vi.fn(async (draft) => {
+        serverState = {
+          ...serverState,
+          config: {
+            ...serverState.config,
+            enabled: draft.autoEnable ? true : serverState.config.enabled,
+          },
+          status:
+            draft.autoEnable || serverState.config.enabled
+              ? 'running'
+              : 'stopped',
+          exclusiveReadiness: {
+            ...serverState.exclusiveReadiness,
+            serviceInstalled: true,
+            serviceRunning: true,
+            credentialConfigured: true,
+            ready: true,
+          },
+        };
+        return serverState;
+      }),
+      resetService: vi.fn(async () => {
+        serverState = {
+          ...serverState,
+          config: {
+            ...serverState.config,
+            enabled: false,
+            exclusiveUser: null,
+            exclusiveDomain: null,
+          },
+          status: 'stopped',
+          statusDetail: '',
+          exclusiveReadiness: {
+            ...serverState.exclusiveReadiness,
+            serviceInstalled: false,
+            serviceRunning: false,
+            credentialConfigured: false,
+            ready: false,
+          },
+        };
+        return serverState;
+      }),
       subscribeOpen: vi.fn(async (listener: () => void) => {
         openServerFromTray = listener;
         return () => {};
@@ -2058,22 +2095,33 @@ describe('online pairing and unified local server panel', () => {
       screen.queryByText(/自动在后台启动 AnyRemote/),
     ).not.toBeInTheDocument();
 
-    // Expand credential setup: current Windows account is shown read-only (no manual user/domain inputs).
+    // Expand credential setup: current Windows account is shown read-only (no manual user/domain inputs or separate verify button).
     await user.click(
       screen.getByRole('button', { name: '修改凭据 / 更新服务' }),
     );
     expect(screen.getByText('WORK-PC\\alice')).toBeInTheDocument();
     expect(screen.queryByLabelText('Windows 账户')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('域 / 主机')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: '验证凭据' }),
+    ).not.toBeInTheDocument();
+
+    // Reset service & credentials through two-step inline confirmation, then complete first-time one-click onboarding.
+    await user.click(screen.getByRole('button', { name: '重置' }));
+    await user.click(screen.getByRole('button', { name: '确认重置' }));
+    expect(localServer.resetService).toHaveBeenCalledOnce();
+    const enableBtn = await screen.findByRole('button', {
+      name: '配置并开启被控',
+    });
     await user.type(screen.getByLabelText('Windows 密码'), 'demo-secret');
-    await user.click(screen.getByRole('button', { name: '验证凭据' }));
-    expect(localServer.verifyCredential).toHaveBeenCalledExactlyOnceWith({
+    await user.click(enableBtn);
+    expect(localServer.setupService).toHaveBeenLastCalledWith({
       password: 'demo-secret',
+      enableRds: true,
+      autoEnable: true,
     });
     expect(
-      await screen.findByText(
-        '凭据验证通过（WORK-PC\\alice），可用于虚拟屏独占会话',
-      ),
+      await screen.findByRole('button', { name: '停止被控' }),
     ).toBeInTheDocument();
 
     // Allow clearing both Device Name and Listen Address to fall back to defaults.

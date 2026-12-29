@@ -22,6 +22,70 @@ use windows::{
 
 const SUBCLASS_ID: usize = 0x4152;
 
+struct OwnedBrandWindowIcon {
+    edges: (u32, u32),
+    big: isize,
+    small: isize,
+}
+
+impl Drop for OwnedBrandWindowIcon {
+    fn drop(&mut self) {
+        for raw in [self.big, self.small] {
+            if raw != 0 {
+                // SAFETY: destroys owned HICON created by `create_hicon` after replacement/shutdown.
+                unsafe {
+                    let _ = DestroyIcon(HICON(raw as *mut _));
+                }
+            }
+        }
+    }
+}
+
+static LAUNCHER_BRAND_ICON: std::sync::Mutex<Option<OwnedBrandWindowIcon>> =
+    std::sync::Mutex::new(None);
+
+/// Applies crisp, DPI-matched `ICON_BIG` (exact 24dp taskbar pixel grid, e.g.
+/// 48px at 200% DPI) and `ICON_SMALL` (`SM_CXSMICON`) brand icons to the main
+/// launcher/settings HWND so Windows never upscales a 32px default icon.
+pub(super) fn apply_brand_window_icon(hwnd: HWND) {
+    let edges @ (big_edge, small_edge) = window_icon_edges(hwnd);
+    if let Ok(guard) = LAUNCHER_BRAND_ICON.lock()
+        && guard
+            .as_ref()
+            .is_some_and(|existing| existing.edges == edges)
+    {
+        return;
+    }
+    let brand = crate::icons::brand();
+    let Some(big_img) = crate::icons::resize_lanczos3(&brand, big_edge, big_edge) else {
+        return;
+    };
+    let Some(small_img) = crate::icons::resize_lanczos3(&brand, small_edge, small_edge) else {
+        return;
+    };
+    let Ok(icon) = Icon::from_pair(&big_img, &small_img) else {
+        return;
+    };
+    icon.set_on(hwnd);
+    let big_raw = icon.big.0 as isize;
+    let small_raw = icon.small.map_or(0, |h| h.0 as isize);
+    // Transfer HICON ownership into `OwnedBrandWindowIcon` without running `Icon::drop`.
+    std::mem::forget(icon);
+    if let Ok(mut guard) = LAUNCHER_BRAND_ICON.lock() {
+        *guard = Some(OwnedBrandWindowIcon {
+            edges,
+            big: big_raw,
+            small: small_raw,
+        });
+    }
+}
+
+pub(super) fn clear_brand_window_icon() {
+    if let Ok(mut guard) = LAUNCHER_BRAND_ICON.lock() {
+        guard.take();
+    }
+}
+
 pub(super) struct Icon {
     big: HICON,
     small: Option<HICON>,

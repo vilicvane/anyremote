@@ -898,6 +898,25 @@
   color: var(--launcher-danger);
 }
 
+.server-service-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+}
+
+.server-service-footer > .server-service-sub {
+  margin: 0;
+  flex: 1 1 220px;
+}
+
+.server-reset-note {
+  flex: 1 1 220px;
+  color: var(--launcher-danger);
+  font-size: 12px;
+}
+
 .server-service-actions {
   display: flex;
   flex-wrap: wrap;

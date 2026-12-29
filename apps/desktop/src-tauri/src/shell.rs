@@ -32,6 +32,17 @@ pub fn refresh_library(window: &WebviewWindow) -> Result<(), String> {
 #[cfg(windows)]
 pub(crate) fn shutdown_library() {
     launcher::shutdown();
+    windows::clear_brand_window_icon();
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_brand_window_icon(hwnd: ::windows::Win32::Foundation::HWND) {
+    windows::apply_brand_window_icon(hwnd);
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_brand_window_icon() {
+    windows::clear_brand_window_icon();
 }
 
 /// Called on the native viewer thread before the borrowed HWND is shown.

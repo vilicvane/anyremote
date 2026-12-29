@@ -171,9 +171,9 @@ fn main() {
                 #[cfg(windows)]
                 local_server::control_local_server_session,
                 #[cfg(windows)]
-                local_server::verify_local_server_credential,
-                #[cfg(windows)]
                 local_server::setup_local_server_service,
+                #[cfg(windows)]
+                local_server::reset_local_server_service,
             ])
             .build(tauri::generate_context!())?
             .run(|app, event| {

@@ -318,6 +318,32 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         }
         return result;
     }
+    if std::env::args().nth(1).as_deref() == Some("--reset-service") {
+        args.next();
+        let mut config_root = service::default_service_root();
+        let mut error_file: Option<PathBuf> = None;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--config-root" => {
+                    config_root =
+                        PathBuf::from(args.next().context("--config-root needs a directory")?);
+                }
+                "--error-file" => {
+                    error_file = Some(PathBuf::from(
+                        args.next().context("--error-file needs a file path")?,
+                    ));
+                }
+                _ => anyhow::bail!("unknown --reset-service argument: {arg}"),
+            }
+        }
+        let result = service::reset_service(&config_root);
+        if let Err(ref error) = result
+            && let Some(path) = &error_file
+        {
+            let _ = std::fs::write(path, format!("{error:#}"));
+        }
+        return result;
+    }
     if std::env::args().nth(1).as_deref() == Some("--uninstall-service") {
         ensure!(
             std::env::args().len() == 2,
