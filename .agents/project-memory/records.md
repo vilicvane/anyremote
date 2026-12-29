@@ -888,6 +888,10 @@
 
 258. [user] 截图要求本机被控设置中的「Device Name（本机名称）」与「Listen Address（监听地址）」均支持留空使用默认值，保存按钮文案不使用 `Save Name & Port` 这种写法；并确认在开放完整桌面的前提下，移除无实际安全边界意义的「发现桌面窗口与整桌面」「搜索本机应用」「按完整路径启动」三项冗余开关，同时将剩余开关的 `Allow ...` 措辞改为 `Stream` / `Share` / `Forward`。[agent] 1) 在 [server_state.rs](../../apps/windows-host/src/server_state.rs)、[service.rs](../../apps/windows-host/src/service.rs)、[service_exclusive.rs](../../apps/windows-host/src/service_exclusive.rs) 与 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 允许 `server_name` 与 `listen_address` 持久化为空串 `""`（通过 `effective_server_name()` / `effective_listen_address()` 实时解析为当前主机名与 `0.0.0.0:24946`），在 `LocalServerSnapshot` 下发 `defaultServerName` / `defaultListenAddress` 供 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 作为留空时的 placeholder 展示；保存留空配置后输入框保持空白并自动收起保存按钮，同时在 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 将按钮文案精简为 `Save` / `保存`；2) 将 `CURRENT_CONFIG_SCHEMA_VERSION` 升至 `3`，移除 `ServerConfig` 与 UI 中的三项冗余访问开关（`ExclusiveRun` 固定传入 `--desktop`、`--workspace-drag`、`--allow-app-search`、`--allow-launch-by-path`，保留底层 CLI 参数），本机被控权限区改为单列展示 `Stream remote app audio` / `Share clipboard and files` / `Forward passkeys (WebAuthn)`（中文「传输远端应用音频 / 共享剪贴板与文件 / 转发通行密钥（WebAuthn / Passkey）」）。
 
+--- 269d9e9 ---
+
+259. [user] 截图反馈系统托盘更新圆点过大且带粗暗边导致图标右上角像缺了一块（要求让圆点自然超出原图标边缘一部分），同时报告点击「Update Service」后升级横幅（`service configuration migration`）依然残留。[agent] 1) 在 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs) 重写 `render_tray_icon_rgba` 与 `stamp_update_badge`：带更新徽标时将品牌图标向左下轻度内缩至 `88%`，去掉厚暗环并将琥珀圆点半径收紧至 `0.145 * edge`（边缘留白 `0.03 * edge`），使圆点约六成自然悬出图标右上外缘且不缺损图标蓝底；2) 定位升级横幅残留根因是开发目录下残留了早期发布构建拷贝的旧 `apps/desktop/src-tauri/target/release/host/anyremote-windows-host.exe`（schema v2），`find_bundled_host_binary_from` 直接优先命中它而未读取新编的 `target/release/anyremote-windows-host.exe`（schema v3）；已在 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 改为结合 `Cargo.toml` 根路径校验与 `choose_newest_existing_binary` 取最新二进制（正式安装包仍只查自身目录），并清理本地残留旧 `target/release/host/` 目录。
+
 
 
 

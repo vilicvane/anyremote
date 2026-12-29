@@ -409,20 +409,21 @@ fn primary_tray_icon_edge() -> u32 {
     }
 }
 
-/// Stamps a 4x4 supersampled amber update indicator dot (`#F59E0B`) with a
-/// crisp contrast rim onto the top-right corner of the tray icon RGBA buffer.
+/// Stamps a 4x4 supersampled amber update indicator dot (`#F59E0B`) onto the
+/// top-right corner of the tray icon RGBA buffer. The dot sits astride the
+/// top-right edge of the gently inset brand icon so roughly half extends beyond
+/// the icon boundary without carving a dark notch out of its corner.
 fn stamp_update_badge(rgba: &mut [u8], edge: u32) {
     let size = edge as f32;
-    let r_fill = (size * 0.21).max(2.6);
-    let rim_w = (size * 0.075).max(1.0);
-    let r_outer = r_fill + rim_w;
-    let cx = size - r_outer - 0.35;
-    let cy = r_outer + 0.35;
+    let r_fill = (size * 0.145).max(2.2);
+    let pad = (size * 0.03).max(0.45);
+    let cx = size - r_fill - pad;
+    let cy = r_fill + pad;
 
-    let min_x = (cx - r_outer - 1.0).floor().max(0.0) as u32;
-    let max_x = (cx + r_outer + 1.0).ceil().min(size) as u32;
-    let min_y = (cy - r_outer - 1.0).floor().max(0.0) as u32;
-    let max_y = (cy + r_outer + 1.0).ceil().min(size) as u32;
+    let min_x = (cx - r_fill - 1.0).floor().max(0.0) as u32;
+    let max_x = (cx + r_fill + 1.0).ceil().min(size) as u32;
+    let min_y = (cy - r_fill - 1.0).floor().max(0.0) as u32;
+    let max_y = (cy + r_fill + 1.0).ceil().min(size) as u32;
 
     const SUB: usize = 4;
     const INV_SAMPLES: f32 = 1.0 / ((SUB * SUB) as f32);
@@ -430,33 +431,21 @@ fn stamp_update_badge(rgba: &mut [u8], edge: u32) {
     for y in min_y..max_y {
         for x in min_x..max_x {
             let mut fill_hits = 0u32;
-            let mut rim_hits = 0u32;
             for sy in 0..SUB {
                 let py = y as f32 + (sy as f32 + 0.5) / SUB as f32;
                 let dy = py - cy;
                 for sx in 0..SUB {
                     let px = x as f32 + (sx as f32 + 0.5) / SUB as f32;
                     let dx = px - cx;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if dist <= r_fill {
+                    if dx * dx + dy * dy <= r_fill * r_fill {
                         fill_hits += 1;
-                    } else if dist <= r_outer {
-                        rim_hits += 1;
                     }
                 }
             }
-            let total_hits = fill_hits + rim_hits;
-            if total_hits == 0 {
+            if fill_hits == 0 {
                 continue;
             }
-            let fill_a = fill_hits as f32 * INV_SAMPLES;
-            let rim_a = rim_hits as f32 * INV_SAMPLES * 0.9;
-            // Source-over premultiplied composite of `#F59E0B` fill + dark `#1C1C1C` rim.
-            let src_a = (fill_a + rim_a).min(1.0);
-            let src_r = 245.0 * fill_a + 28.0 * rim_a;
-            let src_g = 158.0 * fill_a + 28.0 * rim_a;
-            let src_b = 11.0 * fill_a + 28.0 * rim_a;
-
+            let src_a = fill_hits as f32 * INV_SAMPLES;
             let idx = ((y * edge + x) as usize) * 4;
             let dst_a = f32::from(rgba[idx + 3]) / 255.0;
             let inv_src = 1.0 - src_a;
@@ -465,9 +454,9 @@ fn stamp_update_badge(rgba: &mut [u8], edge: u32) {
                 rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
-            let out_r = (src_r + f32::from(rgba[idx]) * dst_a * inv_src) / out_a;
-            let out_g = (src_g + f32::from(rgba[idx + 1]) * dst_a * inv_src) / out_a;
-            let out_b = (src_b + f32::from(rgba[idx + 2]) * dst_a * inv_src) / out_a;
+            let out_r = (245.0 * src_a + f32::from(rgba[idx]) * dst_a * inv_src) / out_a;
+            let out_g = (158.0 * src_a + f32::from(rgba[idx + 1]) * dst_a * inv_src) / out_a;
+            let out_b = (11.0 * src_a + f32::from(rgba[idx + 2]) * dst_a * inv_src) / out_a;
             rgba[idx] = out_r.round().clamp(0.0, 255.0) as u8;
             rgba[idx + 1] = out_g.round().clamp(0.0, 255.0) as u8;
             rgba[idx + 2] = out_b.round().clamp(0.0, 255.0) as u8;
@@ -476,17 +465,44 @@ fn stamp_update_badge(rgba: &mut [u8], edge: u32) {
     }
 }
 
-fn create_brand_hicon(edge: u32, update_badge: bool) -> Option<HICON> {
-    let brand = crate::icons::brand();
-    let resized = crate::icons::resize_lanczos3(&brand, edge, edge)?;
+fn render_tray_icon_rgba(
+    brand: &tauri::image::Image<'_>,
+    edge: u32,
+    update_badge: bool,
+) -> Option<Vec<u8>> {
     let pixel_count = (edge as usize).checked_mul(edge as usize)?;
-    if resized.rgba().len() < pixel_count * 4 {
+    if !update_badge {
+        let resized = crate::icons::resize_lanczos3(brand, edge, edge)?;
+        if resized.rgba().len() < pixel_count * 4 {
+            return None;
+        }
+        return Some(resized.rgba()[..pixel_count * 4].to_vec());
+    }
+
+    // Gently inset the brand icon toward bottom-left (~88%) so the top-right
+    // update dot naturally overhangs outside the rounded square boundary.
+    let icon_edge = ((edge as f32) * 0.88).round().clamp(1.0, edge as f32) as u32;
+    let resized = crate::icons::resize_lanczos3(brand, icon_edge, icon_edge)?;
+    let src_row_bytes = (icon_edge as usize).checked_mul(4)?;
+    if resized.rgba().len() < src_row_bytes.checked_mul(icon_edge as usize)? {
         return None;
     }
-    let mut rgba_owned = resized.rgba()[..pixel_count * 4].to_vec();
-    if update_badge {
-        stamp_update_badge(&mut rgba_owned, edge);
+    let mut canvas = vec![0u8; pixel_count * 4];
+    let oy = (edge - icon_edge) as usize;
+    for y in 0..icon_edge as usize {
+        let src_start = y * src_row_bytes;
+        let dst_start = (oy + y) * (edge as usize) * 4;
+        canvas[dst_start..dst_start + src_row_bytes]
+            .copy_from_slice(&resized.rgba()[src_start..src_start + src_row_bytes]);
     }
+    stamp_update_badge(&mut canvas, edge);
+    Some(canvas)
+}
+
+fn create_brand_hicon(edge: u32, update_badge: bool) -> Option<HICON> {
+    let brand = crate::icons::brand();
+    let rgba_owned = render_tray_icon_rgba(&brand, edge, update_badge)?;
+    let pixel_count = (edge as usize).checked_mul(edge as usize)?;
     let rgba = &rgba_owned;
 
     let header = BITMAPV5HEADER {
@@ -1661,24 +1677,29 @@ mod tests {
     #[test]
     fn stamps_amber_update_badge_in_top_right_without_touching_bottom_left() {
         let edge = 32u32;
-        let mut rgba = vec![0u8; (edge * edge * 4) as usize];
-        // Fill bottom-left pixel with known brand blue.
-        let bl = (((edge - 2) * edge + 2) as usize) * 4;
-        rgba[bl..bl + 4].copy_from_slice(&[37, 99, 235, 255]);
+        let brand = crate::icons::brand();
+        let badged = render_tray_icon_rgba(&brand, edge, true).expect("badged tray rgba");
+        assert_eq!(badged.len(), (edge * edge * 4) as usize);
 
-        stamp_update_badge(&mut rgba, edge);
+        // Top-left edge stays transparent (icon inset to bottom-left).
+        assert_eq!(badged[3], 0);
+        // Bottom-left interior of the inset brand mark remains opaque blue.
+        let bl = (((edge - 6) * edge + 6) as usize) * 4;
+        assert_eq!(badged[bl + 3], 255);
+        assert!(badged[bl + 2] > badged[bl], "bottom-left should stay blue");
 
-        // Bottom-left remains untouched.
-        assert_eq!(&rgba[bl..bl + 4], &[37, 99, 235, 255]);
-        // Center of the top-right update dot is bright amber `#F59E0B`.
-        let r_outer = (edge as f32 * 0.21).max(2.6) + (edge as f32 * 0.075).max(1.0);
-        let cx = (edge as f32 - r_outer - 0.35).round() as u32;
-        let cy = (r_outer + 0.35).round() as u32;
+        // Center of the top-right update dot is pure amber `#F59E0B` and sits
+        // outside the inset brand mark's top-right edge (`x >= 26`, `y <= 6`).
+        let r_fill = (edge as f32 * 0.145).max(2.2);
+        let pad = (edge as f32 * 0.03).max(0.45);
+        let cx = (edge as f32 - r_fill - pad).round() as u32;
+        let cy = (r_fill + pad).round() as u32;
+        assert!(cx >= 26 && cy <= 6, "dot should overhang top-right edge");
         let dot = ((cy * edge + cx) as usize) * 4;
-        assert_eq!(rgba[dot], 245);
-        assert_eq!(rgba[dot + 1], 158);
-        assert_eq!(rgba[dot + 2], 11);
-        assert_eq!(rgba[dot + 3], 255);
+        assert_eq!(badged[dot], 245);
+        assert_eq!(badged[dot + 1], 158);
+        assert_eq!(badged[dot + 2], 11);
+        assert_eq!(badged[dot + 3], 255);
     }
 
     #[test]

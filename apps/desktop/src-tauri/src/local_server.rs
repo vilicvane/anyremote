@@ -863,31 +863,29 @@ fn find_bundled_host_binary_from(
         return Some(explicit.to_path_buf());
     }
     if let Some(exe) = exe {
+        let mut candidates = Vec::new();
         if let Some(dir) = exe.parent() {
             // Packaged NSIS / release resource layout (`<install-dir>\host\anyremote-windows-host.exe`).
-            let bundled = dir.join("host").join("anyremote-windows-host.exe");
-            if bundled.is_file() {
-                return Some(bundled);
-            }
+            candidates.push(dir.join("host").join("anyremote-windows-host.exe"));
             // Flat portable directory layout (`<dir>\anyremote-windows-host.exe`).
-            let sibling = dir.join("anyremote-windows-host.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
+            candidates.push(dir.join("anyremote-windows-host.exe"));
         }
-        // Development checkout layout (`<workspace>\target\{release,debug}\anyremote-windows-host.exe`).
-        let mut dev_candidates = Vec::new();
+        // Development checkout layout (`<workspace>\target\{release,debug}\anyremote-windows-host.exe`),
+        // gated on a workspace `Cargo.toml` so clean end-user installs only inspect their own directory
+        // while dev checkouts automatically prefer fresh workspace builds over stale `target\release\host\`.
         for ancestor in exe.ancestors().take(7) {
-            for profile in ["release", "debug"] {
-                dev_candidates.push(
-                    ancestor
-                        .join("target")
-                        .join(profile)
-                        .join("anyremote-windows-host.exe"),
-                );
+            if ancestor.join("Cargo.toml").is_file() {
+                for profile in ["release", "debug"] {
+                    candidates.push(
+                        ancestor
+                            .join("target")
+                            .join(profile)
+                            .join("anyremote-windows-host.exe"),
+                    );
+                }
             }
         }
-        if let Some(found) = choose_newest_existing_binary(dev_candidates) {
+        if let Some(found) = choose_newest_existing_binary(candidates) {
             return Some(found);
         }
     }
@@ -2004,6 +2002,36 @@ mod tests {
         assert_eq!(
             find_bundled_host_binary_from(Some(&desktop_exe), None),
             Some(host_exe)
+        );
+    }
+
+    #[test]
+    fn bundled_host_lookup_prefers_fresh_workspace_build_over_stale_target_host_copy() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("Cargo.toml"), "[workspace]\n").expect("workspace cargo");
+        let desktop_dir = temp
+            .path()
+            .join("apps")
+            .join("desktop")
+            .join("src-tauri")
+            .join("target")
+            .join("release");
+        let stale_host_dir = desktop_dir.join("host");
+        let fresh_host_dir = temp.path().join("target").join("release");
+        fs::create_dir_all(&stale_host_dir).expect("stale dir");
+        fs::create_dir_all(&fresh_host_dir).expect("fresh dir");
+
+        let desktop_exe = desktop_dir.join("anyremote-desktop.exe");
+        let stale_host = stale_host_dir.join("anyremote-windows-host.exe");
+        let fresh_host = fresh_host_dir.join("anyremote-windows-host.exe");
+        fs::write(&desktop_exe, b"desktop").expect("desktop");
+        fs::write(&stale_host, b"old-host").expect("stale host");
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&fresh_host, b"new-host").expect("fresh host");
+
+        assert_eq!(
+            find_bundled_host_binary_from(Some(&desktop_exe), None),
+            Some(fresh_host)
         );
     }
 
