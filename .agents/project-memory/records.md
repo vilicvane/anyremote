@@ -959,6 +959,10 @@
 
 272. [user] 反馈更新至 `2731099` 后在纯窗口模式下点击镜像通知依然没有打开对应窗口。[agent] 现场取证定位根因是宿主机 UIAccess 主令牌（`il=0x3010, uia=1`）泄漏叠加目录准入上限误杀：此前经 `ShellExecuteExW` 激活 `ms-outlook:` 时底层 `CreateProcess` 忽略线程模拟令牌、直接以宿主机 `0x3010` 令牌拉起 `olk.exe`，而 [desktop_windows.rs](../../apps/windows-host/src/native/desktop_windows.rs) 的 `Login::permits` 写死 `target.integrity <= 0x3000` 导致同用户 `0x3010` 窗口被整窗逐出目录。已同步落地五项全链路修复：1) [desktop_windows.rs](../../apps/windows-host/src/native/desktop_windows.rs) 放宽 UIAccess 宿主准入至 `target.integrity <= self.integrity && target.integrity < 0x4000`（继续严格排除 SYSTEM 与跨登录会话）；2) [notifications_activator.rs](../../apps/windows-host/src/notifications_activator.rs) 在 UIAccess 宿主机下优先经由 `explorer.exe` 的 `IShellDispatch2::ShellExecute` 派发协议 URI 激活，使目标应用回归标准中完整性（`0x2000, uia=0`）；3) [applications.rs](../../apps/windows-host/src/applications.rs) 对 `LaunchApp`/`LaunchExecutable` 普通 Win32 进程改用降权中完整性无 UIAccess 主令牌调用 `CreateProcessAsUserW` 并在 `activate_aumid` 中显式初始化 STA COM；4) [notifications.rs](../../apps/windows-host/src/notifications.rs) 解析 KnownFolder GUID 类 Win32 通知 AUMID 以精确对齐窗口目录 `app_group_id`，[runtime.rs](../../apps/windows-host/src/runtime.rs) 拉起匹配窗口统一改走 `native::activate` 并记录脱敏通知激活诊断；5) [notification_bridge.rs](../../apps/desktop/src-tauri/src/notification_bridge.rs) 补齐 HKCU `AppUserModelId\AnyRemote.Desktop` 的 `IconUri` 注册与来源/打开结果诊断日志。
 
+--- 1db173d ---
+
+273. [user] 反馈未签名 NSIS 安装包偶发触发 Windows Defender `Trojan:Win32/Bearfoos.A!ml` 误报，要求先调整 NSIS 压缩算法。[agent] 在 [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json) 的 `bundle.windows.nsis` 中显式设置 `"compression": "zlib"`，避开默认 `lzma` 固实压缩壳最易触发的云端 ML 误报特征。
+
 
 
 

@@ -49,6 +49,7 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "compression": "zlib",
         "languages": ["English", "SimpChinese"],
         "displayLanguageSelector": false,
         "installerIcon": "icons/icon.ico",
