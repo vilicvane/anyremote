@@ -1001,6 +1001,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // External capture loss while a button is held MUST still emit ReleaseAll.
+        // SAFETY: sends synthetic input and destroys this test's own isolated HWND.
         unsafe {
             let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lparam));
             let _ = ReleaseCapture();

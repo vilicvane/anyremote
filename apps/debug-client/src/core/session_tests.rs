@@ -819,7 +819,9 @@ fn attachment_retired_with_retained_press_preserves_gesture_lease_until_up_compl
     assert!(core.attachment.is_none());
     assert!(!core.retained.contains_key(&origin.id));
     assert_eq!(core.active_input_attachment(), Some(origin.id));
-    let retained = core.retained_gesture().expect("retained gesture lease installed");
+    let retained = core
+        .retained_gesture()
+        .expect("retained gesture lease installed");
     assert_eq!(retained.attachment, origin.id);
     assert_eq!(retained.press, press_id);
     assert_eq!(retained.epoch, epoch);
@@ -837,12 +839,7 @@ fn attachment_retired_with_retained_press_preserves_gesture_lease_until_up_compl
         }),
     };
     let move_id = core
-        .continue_pointer(
-            1,
-            crate::input_state::Pointer::Move([25, 12]),
-            sample,
-            now,
-        )
+        .continue_pointer(1, crate::input_state::Pointer::Move([25, 12]), sample, now)
         .unwrap();
     let up_id = core
         .continue_pointer(

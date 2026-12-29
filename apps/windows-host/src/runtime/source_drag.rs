@@ -1477,8 +1477,7 @@ impl Runtime {
                 _ => {
                     // SAFETY: read-only foreground query on the current input desktop.
                     let fg = unsafe { GetForegroundWindow() };
-                    if fg.0.is_null()
-                        && pending_slot.is_some_and(|pending| now < pending.deadline)
+                    if fg.0.is_null() && pending_slot.is_some_and(|pending| now < pending.deadline)
                     {
                         return Err(deferred::awaiting_observation());
                     }
@@ -1554,13 +1553,11 @@ impl Runtime {
             } else {
                 ScreenPoint {
                     x: i32::try_from(
-                        i64::from(press.coord_ref_remote[0])
-                            + i64::from(delta[0])
+                        i64::from(press.coord_ref_remote[0]) + i64::from(delta[0])
                             - i64::from(press.coord_ref_delta[0]),
                     )?,
                     y: i32::try_from(
-                        i64::from(press.coord_ref_remote[1])
-                            + i64::from(delta[1])
+                        i64::from(press.coord_ref_remote[1]) + i64::from(delta[1])
                             - i64::from(press.coord_ref_delta[1]),
                     )?,
                 }

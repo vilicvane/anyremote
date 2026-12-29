@@ -59,11 +59,24 @@ fn is_exclusive_wakeup_reason(description: &str) -> bool {
     description.contains("waking exclusive session")
 }
 
+fn is_protocol_mismatch_reason(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("protocol version mismatch")
+        || lower.contains("unsupported session alpn protocol")
+        || lower.contains("invalid session welcome or protocol version")
+        || lower.contains("unsupported channel/version")
+        || lower.contains("no application protocol")
+        || lower.contains("peer doesn't support any known protocol")
+        || lower.contains("error 120")
+}
+
 /// Returns `Some(friendly_message)` when the disconnect reason represents a
 /// terminal host/local decision that must halt background auto-reconnect
 /// (empty string keeps the raw description).
 fn permanent_disconnect_message(description: &str) -> Option<&'static str> {
-    if description.contains("local session active") {
+    if is_protocol_mismatch_reason(description) {
+        Some("与宿主机协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。")
+    } else if description.contains("local session active") {
         Some("远端电脑正在本地使用此会话。")
     } else if description.contains("control returned to host") {
         Some("已将会话控制权交还给远端电脑。")

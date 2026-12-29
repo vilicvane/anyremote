@@ -235,7 +235,12 @@ fn mapped_tray_icons_persist_across_reloads_and_profile_edits() {
         store
             .set_mapped_tray_icons(
                 &profile.id,
-                vec!["tray-b".into(), "tray-a".into(), "tray-a".into(), " ".into()],
+                vec![
+                    "tray-b".into(),
+                    "tray-a".into(),
+                    "tray-a".into(),
+                    " ".into()
+                ],
             )
             .unwrap()
     );

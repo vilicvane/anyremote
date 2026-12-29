@@ -504,7 +504,9 @@ fn apply_window_mode(window: &WebviewWindow, floating_palette: bool) -> Result<(
 }
 
 #[cfg(windows)]
-fn active_monitor_launcher_rect(hwnd: windows::Win32::Foundation::HWND) -> Option<(i32, i32, i32, i32, u32)> {
+fn active_monitor_launcher_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<(i32, i32, i32, i32, u32)> {
     use windows::Win32::{
         Foundation::{POINT, RECT},
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
@@ -650,9 +652,8 @@ fn present_animated(
             apply_window_mode_on_ui_thread(&owned, floating_palette);
             let _ = owned.set_always_on_top(floating_palette);
 
-            let anim_gen = active_monitor_launcher_rect(hwnd).and_then(|(x, y, w, h, dpi)| {
-                animation::prepare_enter(hwnd, x, y, w, h, dpi)
-            });
+            let anim_gen = active_monitor_launcher_rect(hwnd)
+                .and_then(|(x, y, w, h, dpi)| animation::prepare_enter(hwnd, x, y, w, h, dpi));
 
             let _ = owned.unminimize();
             let _ = owned.show();
@@ -769,13 +770,7 @@ pub fn show_settings(app: &AppHandle, tab: &str) -> Result<(), String> {
         {
             task_view.place_on_current_desktop(hwnd);
         }
-        present_animated(
-            &window,
-            false,
-            "open-settings",
-            Some(tab.to_owned()),
-            None,
-        )
+        present_animated(&window, false, "open-settings", Some(tab.to_owned()), None)
     }
     #[cfg(not(windows))]
     {

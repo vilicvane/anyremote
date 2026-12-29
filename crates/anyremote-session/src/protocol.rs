@@ -1476,6 +1476,14 @@ pub enum ServerEvent {
         /// Older hosts omit this and implicitly encode H.264 only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         video_codecs: Vec<crate::media::VideoCodec>,
+        /// Semantic package version of the host (e.g. `"0.1.0"`).
+        /// Older v4 hosts omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_version: Option<String>,
+        /// Build identifier of the host (git commit + UTC build timestamp).
+        /// Older v4 hosts omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_build: Option<String>,
     },
     /// Remote mouse cursor shape update. `request_id` is present in reply to
     /// `Command::SetCursorWatch` and omitted for subsequent unsolicited updates.

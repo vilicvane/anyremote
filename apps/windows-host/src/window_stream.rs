@@ -336,7 +336,9 @@ impl WindowStream {
                 // publish cleanly without forced IDRs. Pure owned-popup motion
                 // or resizing is tracked live by `media_worker` at 66 Hz with
                 // zero IPC `Command::Configure` traffic.
-                self.media.borrow_mut().set_scene(Some(self.scene.clone()))?;
+                self.media
+                    .borrow_mut()
+                    .set_scene(Some(self.scene.clone()))?;
             }
         } else if input_only_changed {
             // Pure non-geometric `input_revision` advance (e.g., Chrome tab

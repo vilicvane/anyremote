@@ -220,10 +220,7 @@ impl RealtimeMediaController {
     }
 
     fn max_cwnd(&self) -> u64 {
-        if self
-            .min_rtt
-            .is_some_and(|r| r >= WAN_MIN_RTT_THRESHOLD)
-        {
+        if self.min_rtt.is_some_and(|r| r >= WAN_MIN_RTT_THRESHOLD) {
             MAX_WINDOW_WAN_BYTES
         } else {
             MAX_WINDOW_LOW_RTT_BYTES
@@ -434,9 +431,9 @@ impl Controller for RealtimeMediaController {
             // policer loss (e.g. 5G cellular cap), probe upward linearly
             // (+1 MTU/RTT) toward true BDP rather than snapping straight back
             // to 192 KiB and triggering another loss storm.
-            let policer_cautious = self.last_policer_loss_at.is_some_and(|prev| {
-                now.saturating_duration_since(prev) < POLICER_RECOVERY_WINDOW
-            });
+            let policer_cautious = self
+                .last_policer_loss_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) < POLICER_RECOVERY_WINDOW);
             let target = if policer_cautious {
                 if bdp > 0 {
                     (bdp.saturating_mul(135) / 100 + self.mtu * 6).clamp(min_cwnd, max_cwnd)
@@ -549,9 +546,7 @@ impl Controller for RealtimeMediaController {
         lost_bytes: u64,
     ) {
         self.maybe_roll_loss_window(now);
-        self.curr_win_lost = self
-            .curr_win_lost
-            .saturating_add(lost_bytes.max(self.mtu));
+        self.curr_win_lost = self.curr_win_lost.saturating_add(lost_bytes.max(self.mtu));
 
         if is_persistent_congestion {
             self.clear_stale_bw_history();
@@ -585,9 +580,10 @@ impl Controller for RealtimeMediaController {
             // packet drop without building >36 ms of standing queue). Evict any
             // stale pre-handover LAN/Wi-Fi bandwidth ceiling and back cwnd down
             // smoothly toward true policed BDP so we stop amplifying loss.
-            if self.last_policer_loss_at.is_none_or(|prev| {
-                now.saturating_duration_since(prev) >= POLICER_RECOVERY_WINDOW
-            }) {
+            if self
+                .last_policer_loss_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= POLICER_RECOVERY_WINDOW)
+            {
                 self.clear_stale_bw_history();
             }
             let bdp = self.estimated_bdp();

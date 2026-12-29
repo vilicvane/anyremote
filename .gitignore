@@ -3,3 +3,5 @@
 /artifacts/
 /target/
 /appsandbox.log
+/apps/desktop/src-tauri/host-bundle/
+/dist-windows-*/

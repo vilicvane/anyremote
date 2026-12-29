@@ -706,10 +706,7 @@ impl Catalog {
                 .applications
                 .values()
                 .any(|app| app.hidden_seeds.contains(&id))
-                || self
-                    .members
-                    .get(&id)
-                    .is_some_and(|m| !m.snapshot.visible);
+                || self.members.get(&id).is_some_and(|m| !m.snapshot.visible);
             let hidden = !window.snapshot.visible;
             let empty = !window.snapshot.minimized
                 && (window.snapshot.window.width() == 0 || window.snapshot.window.height() == 0);
@@ -1729,7 +1726,11 @@ mod tests {
             catalog.admit_transient_popup(popup_id);
 
             let obs = catalog
-                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .observe(
+                    discover(),
+                    Some(&desktop_grant),
+                    &HashSet::from([parent_id]),
+                )
                 .unwrap();
             catalog.apply(obs);
             assert!(catalog.is_transient_popup(popup_id));
@@ -1738,7 +1739,11 @@ mod tests {
             // Detach retires the transient popup before the target app finishes hiding it.
             assert!(catalog.retire_transient_popup(popup_id));
             let after_retire = catalog
-                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .observe(
+                    discover(),
+                    Some(&desktop_grant),
+                    &HashSet::from([parent_id]),
+                )
                 .unwrap();
             let changes = catalog.apply(after_retire);
             assert!(changes.closed.contains(&popup_id));
@@ -1755,7 +1760,11 @@ mod tests {
                 let _ = ShowWindow(popup.0, SW_HIDE);
             }
             let hidden = catalog
-                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .observe(
+                    discover(),
+                    Some(&desktop_grant),
+                    &HashSet::from([parent_id]),
+                )
                 .unwrap();
             catalog.apply(hidden);
             assert!(catalog.dismissed_transient_popups.is_empty());
@@ -1766,7 +1775,11 @@ mod tests {
             }
             catalog.admit_transient_popup(popup_id);
             let reopened = catalog
-                .observe(discover(), Some(&desktop_grant), &HashSet::from([parent_id]))
+                .observe(
+                    discover(),
+                    Some(&desktop_grant),
+                    &HashSet::from([parent_id]),
+                )
                 .unwrap();
             catalog.apply(reopened);
             assert!(catalog.is_transient_popup(popup_id));

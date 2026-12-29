@@ -444,7 +444,11 @@ mod tests {
                 // Emits 1 concealed PLC frame + arriving frame (2 x 10 ms).
                 assert_eq!(pcm.len(), OPUS_FRAMES as usize * FRAME_BYTES * 2);
                 // Concealed audio should remain non-zero rather than hard-muting to silence.
-                assert!(pcm[..OPUS_FRAMES as usize * FRAME_BYTES].iter().any(|&b| b != 0));
+                assert!(
+                    pcm[..OPUS_FRAMES as usize * FRAME_BYTES]
+                        .iter()
+                        .any(|&b| b != 0)
+                );
             } else {
                 assert_eq!(pcm.len(), OPUS_FRAMES as usize * FRAME_BYTES);
             }
@@ -481,6 +485,9 @@ mod tests {
         let blackout_resume = dec.decode(encoded[17].clone()).unwrap().unwrap();
         assert_eq!(blackout_resume.len(), OPUS_FRAMES as usize * FRAME_BYTES);
         assert_eq!(dec.gap_resets(), 1);
-        assert_eq!(i16::from_le_bytes([blackout_resume[0], blackout_resume[1]]), 0);
+        assert_eq!(
+            i16::from_le_bytes([blackout_resume[0], blackout_resume[1]]),
+            0
+        );
     }
 }

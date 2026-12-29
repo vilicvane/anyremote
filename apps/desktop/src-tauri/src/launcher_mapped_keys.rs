@@ -4,11 +4,40 @@ use std::cell::Cell;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT},
+        Input::KeyboardAndMouse::{
+            GetKeyState, VK_CANCEL, VK_CONTROL, VK_HOME, VK_LWIN, VK_MENU, VK_PAUSE, VK_RWIN,
+            VK_SHIFT,
+        },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopEscapeAction {
+    RevealBarOrLauncher,
+    ExitDesktop,
+}
+
+fn match_desktop_escape_key(
+    vk: usize,
+    desktop: bool,
+    ctrl: bool,
+    alt: bool,
+    win: bool,
+    shift: bool,
+) -> Option<DesktopEscapeAction> {
+    if !desktop || !ctrl || !alt || win || shift {
+        return None;
+    }
+    if vk == usize::from(VK_HOME.0) {
+        Some(DesktopEscapeAction::RevealBarOrLauncher)
+    } else if vk == usize::from(VK_PAUSE.0) || vk == usize::from(VK_CANCEL.0) {
+        Some(DesktopEscapeAction::ExitDesktop)
+    } else {
+        None
+    }
+}
 
 #[path = "launcher_desktop_switch.rs"]
 mod desktop_switch;
@@ -314,19 +343,50 @@ unsafe extern "system" fn surface_proc(
                 hook: super::hotkey::uses_plain_win_prefix(),
             };
             // SAFETY: GetKeyState and GetMessageTime refer to the current GUI message.
-            let (now, time) = unsafe {
+            let (now, time, alt_down, shift_down) = unsafe {
                 let held = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| {
                     GetKeyState(i32::from(vk.0)) < 0
                 };
+                let alt_down = held(VK_MENU);
+                let shift_down = held(VK_SHIFT);
                 (
                     Modifiers {
                         win: held(VK_LWIN) || held(VK_RWIN),
                         control: held(VK_CONTROL),
-                        alt_shift: held(VK_MENU) || held(VK_SHIFT),
+                        alt_shift: alt_down || shift_down,
                     },
                     GetMessageTime() as u32,
+                    alt_down,
+                    shift_down,
                 )
             };
+            if key_event
+                && let Some(action) = match_desktop_escape_key(
+                    key.0,
+                    mode.desktop,
+                    now.control,
+                    alt_down,
+                    now.win,
+                    shift_down,
+                )
+            {
+                let repeat = flags.0 & (1 << 30) != 0;
+                if down
+                    && !repeat
+                    // SAFETY: retrieves the owning root desktop viewer HWND on this GUI thread.
+                    && let Ok(root) = unsafe { GetParent(hwnd) }
+                {
+                    match action {
+                        DesktopEscapeAction::RevealBarOrLauncher => {
+                            crate::desktop_bar::reveal_or_open_launcher(root);
+                        }
+                        DesktopEscapeAction::ExitDesktop => {
+                            crate::desktop_bar::exit_desktop(root);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             let routed = prefix.route(
                 Message(msg, key, flags, time),
                 mode,

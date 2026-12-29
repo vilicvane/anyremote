@@ -192,10 +192,7 @@ pub(crate) fn read_shell_file_icon_wide(wide_path: &[u16], edge: u32) -> Result<
     Ok(shell_factory_icon(&factory, edge)?.map(|(icon, _)| icon))
 }
 
-fn shell_factory_icon(
-    factory: &IShellItemImageFactory,
-    edge: u32,
-) -> Result<Option<(Icon, u32)>> {
+fn shell_factory_icon(factory: &IShellItemImageFactory, edge: u32) -> Result<Option<(Icon, u32)>> {
     // SAFETY: requests an icon-only DIB scaled to fit edge x edge; returned HBITMAP is owned by Bitmap.
     let Ok(raw_bitmap) = (unsafe {
         factory.GetImage(
@@ -306,9 +303,7 @@ fn shell_factory_icon(
 
             let dst = dst_row_start + dx as usize * 4;
             if weight_sum > 0.0 && alpha_sum > 0.0 {
-                let out_a = ((alpha_sum / weight_sum) * 255.0)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                let out_a = ((alpha_sum / weight_sum) * 255.0).round().clamp(0.0, 255.0) as u8;
                 let r = (premul[0] / alpha_sum).round().clamp(0.0, 255.0) as u8;
                 let g = (premul[1] / alpha_sum).round().clamp(0.0, 255.0) as u8;
                 let b = (premul[2] / alpha_sum).round().clamp(0.0, 255.0) as u8;

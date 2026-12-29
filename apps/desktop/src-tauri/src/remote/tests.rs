@@ -76,6 +76,9 @@ pub(super) fn source() -> EmbeddedDirectory {
         microphone_enabled: false,
         tray_icons_supported: false,
         tray_icons: None,
+        host_protocol_version: Some(anyremote_session::PROTOCOL_VERSION),
+        host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        host_build: Some("test-build".to_owned()),
         mapped_window: Some(u64::MAX),
     }
 }
@@ -221,7 +224,9 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
             icon_png_unchanged: false,
         },
     ]);
-    session.observer.event(EmbeddedEvent::Directory(Box::new(online.clone())));
+    session
+        .observer
+        .event(EmbeddedEvent::Directory(Box::new(online.clone())));
     {
         let dirs = published.lock().unwrap();
         let last = dirs.last().unwrap();
@@ -234,7 +239,15 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
     session
         .observer
         .event(EmbeddedEvent::Disconnected("network reset".into()));
-    assert!(published.lock().unwrap().last().unwrap().tray_icons.is_empty());
+    assert!(
+        published
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .tray_icons
+            .is_empty()
+    );
 
     // Reconnect while remote app 1002 is temporarily closed, then reappears.
     let mut reconnected = online.clone();
@@ -669,11 +682,19 @@ fn minimized_window_ignores_iconic_rect_for_aspect_size() {
     use anyremote_session::WindowMode;
 
     assert_eq!(
-        super::window_aspect_size(true, Some(WindowMode::Minimized), [-32000, -32000, -31840, -31972]),
+        super::window_aspect_size(
+            true,
+            Some(WindowMode::Minimized),
+            [-32000, -32000, -31840, -31972]
+        ),
         None
     );
     assert_eq!(
-        super::window_aspect_size(false, Some(WindowMode::Minimized), [-32000, -32000, -31840, -31972]),
+        super::window_aspect_size(
+            false,
+            Some(WindowMode::Minimized),
+            [-32000, -32000, -31840, -31972]
+        ),
         None
     );
     assert_eq!(
@@ -684,4 +705,20 @@ fn minimized_window_ignores_iconic_rect_for_aspect_size() {
         super::window_aspect_size(false, None, [100, 100, 100, 200]),
         None
     );
+}
+
+#[test]
+fn host_compatibility_classifies_matching_older_and_newer_versions() {
+    let same = super::evaluate_host_compatibility(Some("0.1.0"), "0.1.0", Some("abc"), 4);
+    assert_eq!(same.state, "compatible");
+    assert_eq!(same.protocol_version, 4);
+
+    let legacy_missing = super::evaluate_host_compatibility(None, "0.1.0", None, 4);
+    assert_eq!(legacy_missing.state, "hostOlder");
+
+    let older_host = super::evaluate_host_compatibility(Some("0.1.0"), "0.2.0", None, 4);
+    assert_eq!(older_host.state, "hostOlder");
+
+    let newer_host = super::evaluate_host_compatibility(Some("0.3.0"), "0.2.0", None, 4);
+    assert_eq!(newer_host.state, "clientOlder");
 }

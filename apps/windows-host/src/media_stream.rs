@@ -10,7 +10,6 @@ use crate::{
     media_ipc::{DragVisualSpec, VideoTier},
     native,
 };
-use anyremote_windows_host::media_policy::BackgroundBandwidthBudget;
 use anyhow::{Context, Result};
 use anyremote_session::{
     Attachment, Geometry,
@@ -19,6 +18,7 @@ use anyremote_session::{
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
 use anyremote_windows_control::{TrackedWindow, WindowSnapshot};
 use anyremote_windows_graphics::{Device, Image};
+use anyremote_windows_host::media_policy::BackgroundBandwidthBudget;
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -55,7 +55,9 @@ fn target_fps(tier: VideoTier, refresh_hz: Option<u32>) -> u16 {
 }
 
 fn target_fps_for_hwnd(tier: VideoTier, hwnd: HWND) -> u16 {
-    let refresh_hz = (tier == VideoTier::Active).then(|| native::window_refresh_hz(hwnd)).flatten();
+    let refresh_hz = (tier == VideoTier::Active)
+        .then(|| native::window_refresh_hz(hwnd))
+        .flatten();
     target_fps(tier, refresh_hz)
 }
 
@@ -501,18 +503,15 @@ impl MediaStream {
             if let Some(surface) = self.surfaces.get_mut(&id) {
                 let moved_or_resized = surface.last_layout_revision
                     != member.snapshot.layout_revision
-                    || surface.last_observed.position_revision
-                        != member.snapshot.position_revision;
+                    || surface.last_observed.position_revision != member.snapshot.position_revision;
                 if surface.last_layout_revision != member.snapshot.layout_revision {
                     surface.last_layout_revision = member.snapshot.layout_revision;
                     surface.restarts = 0;
                 }
                 surface.last_observed = member.snapshot.clone();
                 if moved_or_resized && self.video_tier == VideoTier::Active {
-                    surface.set_max_fps(target_fps_for_hwnd(
-                        self.video_tier,
-                        surface.target.hwnd(),
-                    ));
+                    surface
+                        .set_max_fps(target_fps_for_hwnd(self.video_tier, surface.target.hwnd()));
                 }
                 self.delivery
                     .dirty(surface.observe(&member.snapshot, self.allow_translation));
@@ -656,9 +655,9 @@ impl MediaStream {
             .iter()
             .filter_map(|id| self.surfaces.get(id)?.pending_wait_ms())
             .min();
-        let settle_wait = self
-            .refinement
-            .wait_ms(self.video_tier, self.delivery.idle(), Instant::now());
+        let settle_wait =
+            self.refinement
+                .wait_ms(self.video_tier, self.delivery.idle(), Instant::now());
         match (surface_wait, settle_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -845,9 +844,8 @@ impl MediaStream {
         } else if let Some((prev_ts, prev_at)) = self.last_submitted_ts
             && base_captured <= prev_ts
         {
-            let elapsed_100ns =
-                (now.saturating_duration_since(prev_at).as_nanos() / 100).min(i64::MAX as u128)
-                    as i64;
+            let elapsed_100ns = (now.saturating_duration_since(prev_at).as_nanos() / 100)
+                .min(i64::MAX as u128) as i64;
             prev_ts.saturating_add(elapsed_100ns.max(1))
         } else {
             base_captured
@@ -888,10 +886,10 @@ impl MediaStream {
         submit
     }
     pub fn complete(&mut self, completion: Completion) -> Result<Option<(u64, VideoFrame)>> {
-        let (encoded_tier, was_settle, was_hq_bg) = self
-            .in_flight_job
-            .take()
-            .unwrap_or((self.video_tier, false, false));
+        let (encoded_tier, was_settle, was_hq_bg) =
+            self.in_flight_job
+                .take()
+                .unwrap_or((self.video_tier, false, false));
         let root_id = self.root.id().value();
         let surfaces = &self.surfaces;
         let order = &self.order;
@@ -918,11 +916,9 @@ impl MediaStream {
             let now = Instant::now();
             match encoded_tier {
                 VideoTier::Occluded | VideoTier::Background => {
-                    let recovered_hd = self.bg_budget.record_frame(
-                        frame.h264.len(),
-                        now,
-                        self.rate_scale_pct,
-                    );
+                    let recovered_hd =
+                        self.bg_budget
+                            .record_frame(frame.h264.len(), now, self.rate_scale_pct);
                     if !was_hq_bg && !was_settle {
                         self.degraded_reference = true;
                     } else if was_hq_bg && frame.header.keyframe {
@@ -1110,7 +1106,9 @@ fn composable_surface_indices(
         {
             continue;
         }
-        if (width as u64).saturating_mul(height as u64).saturating_mul(4)
+        if (width as u64)
+            .saturating_mul(height as u64)
+            .saturating_mul(4)
             > crate::compositor::MAX_BYTES
         {
             continue;
@@ -1166,7 +1164,10 @@ mod tests {
         assert!(interval_240 > 125_000 && interval_240 <= 136_000);
         assert_eq!(target_fps(VideoTier::Active, None), fps_240);
 
-        assert_eq!(target_fps(VideoTier::Background, Some(60)), BACKGROUND_MAX_FPS);
+        assert_eq!(
+            target_fps(VideoTier::Background, Some(60)),
+            BACKGROUND_MAX_FPS
+        );
         assert_eq!(target_fps(VideoTier::Occluded, Some(60)), OCCLUDED_MAX_FPS);
     }
 

@@ -31,7 +31,9 @@ use windows::{
         },
         UI::{
             Shell::{
-                PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName},
+                PropertiesSystem::{
+                    GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName,
+                },
                 SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
             },
             WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
@@ -198,7 +200,14 @@ pub(super) fn read_wpn_toast_payload(notification_id: u32) -> Option<ToastLaunch
     let mut db: *mut c_void = std::ptr::null_mut();
 
     // SAFETY: read-only SQLite open against the current user's WPN database.
-    let rc = unsafe { (api.open_v2)(path_c.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) };
+    let rc = unsafe {
+        (api.open_v2)(
+            path_c.as_ptr(),
+            &mut db,
+            SQLITE_OPEN_READONLY,
+            std::ptr::null(),
+        )
+    };
     if rc != SQLITE_OK || db.is_null() {
         if !db.is_null() {
             // SAFETY: balances sqlite3_open_v2 allocation on error.
@@ -231,7 +240,8 @@ pub(super) fn read_wpn_toast_payload(notification_id: u32) -> Option<ToastLaunch
     let sql = c"SELECT Payload FROM Notification WHERE Id = ?1";
     let mut stmt: *mut c_void = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated SQL query on live connection `db`.
-    let prep_rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
+    let prep_rc =
+        unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) };
     if prep_rc != SQLITE_OK || stmt.is_null() {
         return None;
     }
@@ -309,7 +319,11 @@ pub(super) fn parse_toast_xml_launch(xml: &str) -> Option<ToastLaunchInfo> {
             i += 1;
         }
         let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
             i += 1;
         }
         let name = &attrs[name_start..i];
@@ -404,7 +418,10 @@ fn xml_unescape(raw: &str) -> String {
 
 pub(super) fn is_safe_protocol_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_LAUNCH_ARG_BYTES || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_LAUNCH_ARG_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
         return false;
     }
     let Some((scheme, rest)) = trimmed.split_once(':') else {
@@ -453,8 +470,7 @@ pub(super) fn is_implicit_launch_uri(uri: &str) -> bool {
         return false;
     };
 
-    if scheme.eq_ignore_ascii_case("ms-settings")
-        || scheme.eq_ignore_ascii_case("windowsdefender")
+    if scheme.eq_ignore_ascii_case("ms-settings") || scheme.eq_ignore_ascii_case("windowsdefender")
     {
         return true;
     }
@@ -519,8 +535,9 @@ pub(super) fn resolve_system_toast_uri(
             Some("ms-settings:display-advancedgraphics")
         }
         "windows.systemtoast.cameratroubleshooter" => Some("ms-settings:camera"),
-        "windows.systemtoast.devicemanagement"
-        | "windows.systemtoast.deviceenrollmentactivity" => Some("ms-settings:workplace"),
+        "windows.systemtoast.devicemanagement" | "windows.systemtoast.deviceenrollmentactivity" => {
+            Some("ms-settings:workplace")
+        }
         "windows.defender" => Some("windowsdefender://"),
         _ => None,
     }
@@ -631,14 +648,16 @@ impl ToastActivatorResolver {
         if let Some(&cached) = self.resolved.get(&key) {
             return cached;
         }
-        let clsid = read_registry_custom_activator(aumid)
-            .or_else(|| self.lookup_start_menu_clsid(&key));
+        let clsid =
+            read_registry_custom_activator(aumid).or_else(|| self.lookup_start_menu_clsid(&key));
         self.resolved.insert(key, clsid);
         clsid
     }
 
     fn lookup_start_menu_clsid(&mut self, key_lower: &str) -> Option<GUID> {
-        let index = self.shortcut_index.get_or_insert_with(scan_start_menu_activators);
+        let index = self
+            .shortcut_index
+            .get_or_insert_with(scan_start_menu_activators);
         if let Some(&clsid) = index.get(key_lower) {
             return Some(clsid);
         }
@@ -668,7 +687,10 @@ fn read_registry_custom_activator(aumid: &str) -> Option<GUID> {
 
 fn read_reg_sz(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let subkey_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(Some(0)).collect();
-    let value_w: Vec<u16> = OsStr::new(value_name).encode_wide().chain(Some(0)).collect();
+    let value_w: Vec<u16> = OsStr::new(value_name)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     let mut hkey = HKEY::default();
     // SAFETY: opens read-only registry subkey under predefined HKEY root.
     if unsafe { RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), None, KEY_READ, &mut hkey) }.0 != 0 {
@@ -729,8 +751,10 @@ fn scan_start_menu_activators() -> HashMap<String, GUID> {
     let mut map = HashMap::new();
     let mut visited = 0usize;
     let roots = [
-        std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
+        std::env::var_os("ProgramData")
+            .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
+        std::env::var_os("APPDATA")
+            .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
     ];
     for root in roots.into_iter().flatten() {
         scan_shortcut_dir(&root, 0, &mut visited, &mut map);
@@ -738,7 +762,12 @@ fn scan_start_menu_activators() -> HashMap<String, GUID> {
     map
 }
 
-fn scan_shortcut_dir(dir: &Path, depth: usize, visited: &mut usize, map: &mut HashMap<String, GUID>) {
+fn scan_shortcut_dir(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    map: &mut HashMap<String, GUID>,
+) {
     if depth > MAX_START_MENU_DEPTH || *visited >= MAX_START_MENU_SHORTCUTS {
         return;
     }
@@ -768,10 +797,9 @@ fn scan_shortcut_dir(dir: &Path, depth: usize, visited: &mut usize, map: &mut Ha
 fn read_shortcut_toast_activator(path: &Path) -> Option<(String, GUID)> {
     let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: reads standard Shell properties from an existing `.lnk` file on an initialized COM thread.
-    let store: IPropertyStore = unsafe {
-        SHGetPropertyStoreFromParsingName(PCWSTR(path_w.as_ptr()), None, GPS_DEFAULT)
-    }
-    .ok()?;
+    let store: IPropertyStore =
+        unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(path_w.as_ptr()), None, GPS_DEFAULT) }
+            .ok()?;
     // SAFETY: `store` is a valid IPropertyStore; each PROPVARIANT is cleared via Drop/PropVariantClear.
     let aumid = unsafe {
         let mut pv = store.GetValue(&PKEY_AUMID).ok()?;
@@ -832,9 +860,7 @@ pub(super) fn invoke_toast_activation(
         .and_then(|info| info.launch_args.as_deref())
         .unwrap_or("");
 
-    if !is_background
-        && let Some(clsid) = resolver.resolve(aumid)
-    {
+    if !is_background && let Some(clsid) = resolver.resolve(aumid) {
         let aumid_w: Vec<u16> = OsStr::new(aumid).encode_wide().chain(Some(0)).collect();
         let args_w: Vec<u16> = OsStr::new(args_str).encode_wide().chain(Some(0)).collect();
         let _medium = crate::applications::MediumUserImpersonation::enter().ok();
@@ -882,10 +908,7 @@ pub(super) fn invoke_toast_activation(
     // `ms-settings:...`) and canonical Windows system-toast destinations
     // (such as `Windows.SystemToast.WindowsUpdate.MoNotification*`).
     if !crate::app_identity::is_packaged_aumid(aumid) {
-        if !is_background
-            && !args_str.is_empty()
-            && is_implicit_launch_uri(args_str)
-        {
+        if !is_background && !args_str.is_empty() && is_implicit_launch_uri(args_str) {
             let ok = launch_protocol_uri(aumid, args_str, "implicit-launch");
             return ToastActivationResult {
                 invoked: ok,
@@ -893,10 +916,9 @@ pub(super) fn invoke_toast_activation(
             };
         }
 
-        if let Some(uri) = resolve_system_toast_uri(
-            aumid,
-            (!args_str.is_empty()).then_some(args_str),
-        ) {
+        if let Some(uri) =
+            resolve_system_toast_uri(aumid, (!args_str.is_empty()).then_some(args_str))
+        {
             let ok = launch_protocol_uri(aumid, uri, "system-toast");
             return ToastActivationResult {
                 invoked: ok,

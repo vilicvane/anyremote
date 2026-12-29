@@ -1271,9 +1271,7 @@ impl InputController {
                 return Err(Error::StaleTarget);
             }
             let owner = match self.thread_drag_owner(original, &current) {
-                Ok(Some(owner))
-                    if owner.is_active() && (!origin_closed || owner.is_sibling()) =>
-                {
+                Ok(Some(owner)) if owner.is_active() && (!origin_closed || owner.is_sibling()) => {
                     owner
                 }
                 Ok(None) if origin_closed => return Err(Error::Closed),
@@ -1348,9 +1346,8 @@ impl InputController {
             }
             match self.thread_drag_owner(original, &current) {
                 Ok(Some(ThreadDragOwner::SiblingActive(_))) => {}
-                Ok(Some(
-                    ThreadDragOwner::SourceMove { .. } | ThreadDragOwner::SourcePending,
-                )) if !origin_closed => {}
+                Ok(Some(ThreadDragOwner::SourceMove { .. } | ThreadDragOwner::SourcePending))
+                    if !origin_closed => {}
                 Ok(None) if origin_closed => return Err(Error::Closed),
                 Ok(_) | Err(Error::StateChanged) => return Ok(false),
                 Err(error) => return Err(error),

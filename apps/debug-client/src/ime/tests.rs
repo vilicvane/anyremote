@@ -592,7 +592,12 @@ fn text_result_reply_on_same_epoch_preserves_verified_caret_placement() {
         dpi: 192,
     };
     let mut ctx = snapshot(true);
-    ctx.caret = Some([source.client[0] + 20, source.client[1] + 20, source.client[0] + 22, source.client[1] + 44]);
+    ctx.caret = Some([
+        source.client[0] + 20,
+        source.client[1] + 20,
+        source.client[0] + 22,
+        source.client[1] + 44,
+    ]);
     ime.server(&ServerEvent::TextContext {
         attachment: 10,
         generation: 9,
@@ -600,7 +605,9 @@ fn text_result_reply_on_same_epoch_preserves_verified_caret_placement() {
         geometry: g,
         context: ctx,
     });
-    let before = ime.placement_in_image(&frame, &[]).expect("initial placement");
+    let before = ime
+        .placement_in_image(&frame, &[])
+        .expect("initial placement");
 
     // Simulate a TextResult(Apply) reply whose caret was stripped by the host
     // and whose revision advanced before the companion TextContext arrives.

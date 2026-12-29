@@ -602,13 +602,19 @@ fn validate_broker_pointer_contacts(
             "duplicate broker pointer contact ID"
         );
         if let Some([w, h]) = c.contact_size {
-            ensure!((1..=512).contains(&w) && (1..=512).contains(&h), "invalid contact size");
+            ensure!(
+                (1..=512).contains(&w) && (1..=512).contains(&h),
+                "invalid contact size"
+            );
         }
         if let Some(p) = c.pressure {
             ensure!(p <= 1024, "invalid pressure");
         }
         if let Some([tx, ty]) = c.tilt {
-            ensure!((-90..=90).contains(&tx) && (-90..=90).contains(&ty), "invalid tilt");
+            ensure!(
+                (-90..=90).contains(&tx) && (-90..=90).contains(&ty),
+                "invalid tilt"
+            );
         }
         if let Some(r) = c.rotation {
             ensure!(r < 360, "invalid rotation");

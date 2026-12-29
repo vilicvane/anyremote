@@ -573,7 +573,9 @@ impl Runtime {
             // Never let a transient client occlusion report (for example while
             // a newly attached window defers ShowWindow until frame #1) downgrade
             // the actively selected view to 382 kbps Occluded.
-            let _ = window.stream.set_video_tier(crate::media_ipc::VideoTier::Active);
+            let _ = window
+                .stream
+                .set_video_tier(crate::media_ipc::VideoTier::Active);
         }
         for (&id, view) in &mut self.parallel.parked {
             if view.identity.connection_id != connection {

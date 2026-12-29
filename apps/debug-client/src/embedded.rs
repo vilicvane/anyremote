@@ -54,6 +54,12 @@ pub struct EmbeddedDirectory {
     /// `None` while observation has not completed yet; `Some(vec![])` when
     /// verified empty on the active remote desktop.
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
+    /// Host protocol version announced in `ServerEvent::Welcome`.
+    pub host_protocol_version: Option<u32>,
+    /// Semantic version announced by the host (if supported by host build).
+    pub host_version: Option<String>,
+    /// Build identifier announced by the host (if supported by host build).
+    pub host_build: Option<String>,
 }
 
 /// Local presentation of an APP viewport or a remote monitor's current geometry.

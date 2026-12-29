@@ -1,58 +1,182 @@
 # AnyRemote
 
-以单个 APP 为单位的远程交互项目。正式版从 Windows 开始，使用 Rust 开发。
+English | [简体中文](README.zh-CN.md)
 
-`main` 是正式开发分支。Windows 桌面客户端可连接已授权的 Host，搜索远端窗口并在本机打开交互映射。底层 Rust crates 采用 MIT 许可证，尚未发布到 crates.io。
+**Your apps, a little closer.**
 
-产品需求和设计决定统一记录在[项目需求记录](.agents/project-memory/records.md)。较大的需求在对应条目下维护分期和验收进度。
+AnyRemote is an application-level remote desktop system for Windows built in Rust. Instead of trapping your workflow inside a single monolithic remote desktop window, AnyRemote streams individual remote Windows applications directly onto your local desktop as native top-level windows—with their own taskbar icons, per-app grouping, live previews, native CJK IME, audio, clipboard, tray icons, notifications, and Passkeys—while letting you jump into a dedicated Full Desktop view whenever you need it.
 
-| 包 | 能力 |
+---
+
+## Features
+
+- **Native App-Level Window Remoting**
+  - Search and open remote windows or launch remote applications from a fast global Launcher (`Win+R`, customizable).
+  - Each remote app appears as a native local window with its own Windows taskbar group, high-DPI icon + remote accent badge, live taskbar hover preview, progress indicator, and background attention flash.
+  - Syncs native system titlebars, custom-chrome drag/resize hit testing, minimize/maximize/restore, borderless fullscreen, and owned popups/menus.
+  - Mirrors opted-in remote notification-area tray icons, Windows Toast notifications, and SMTC taskbar media playback controls.
+- **Seamless Full Desktop Mode**
+  - Open any remote monitor in fullscreen inside a dedicated Windows Task View virtual desktop without losing your session.
+  - Switch freely between App Mode and Full Desktop Mode on the same live remote session; exiting Full Desktop automatically restores your previously mapped app windows.
+- **Low-Latency GPU Video & Audio over QUIC**
+  - Hardware-accelerated D3D11 + Media Foundation H.264/HEVC encoding and decoding with automatic software fallback.
+  - Per-process remote application audio over Opus (`48 kHz / 10 ms`) plus optional microphone passthrough.
+- **Native Input, Local IME, Clipboard & Passkeys**
+  - Preserves raw keyboard/mouse/touch/pen semantics with clean focus, hold-key, and reconnect state handling.
+  - Remote TSF Text Input Processor (TIP) lets your local Windows IME candidate window follow the remote caret natively.
+  - Automatic bidirectional clipboard sync, drag-and-drop file transfer, and native Windows WebAuthn / Passkey forwarding.
+- **Headless Exclusive Windows Host (`AnyRemoteServer`)**
+  - Runs as a persistent Windows System Service using native loopback RDP virtual sessions.
+  - Leaves physical monitors untouched while idle (`Standby`), wakes automatically when an authorized client connects, and yields cleanly when you return to the physical console.
+- **Mutual TLS Security & Simple Pairing**
+  - All sessions authenticate via mutual TLS (mTLS) over QUIC.
+  - Authorize new clients with a 5-minute 12-character one-time pairing code (`anyremote://pair?...`) or an exported `.anyremote.json` single-file bundle, with instant live revocation.
+  - Host Windows credentials are encrypted at rest with machine-scoped DPAPI inside an ACL-protected `ProgramData` store.
+- **Bilingual UI**: Built-in English and Simplified Chinese interfaces (follows system language by default).
+
+---
+
+## Quick Start
+
+### Requirements
+
+- **Windows 10 / 11** (`x64` or `arm64`)
+- **Host PC**: Windows Pro / Enterprise / Education (Remote Desktop Services `TermService` is required for the exclusive virtual session service)
+- **Client PC**: Any Windows 10 / 11 edition with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11)
+- Network connectivity between client and host over UDP (default port `47990`, e.g. LAN or Tailscale)
+
+### 1. Set Up the Host PC
+
+1. Install and launch **AnyRemote** on the Windows PC you want to control.
+2. Open **Settings** (`Ctrl+,` or click **Settings** in the Launcher) and switch to the **Local Server** tab.
+3. Under **System Service & Session**, enter your current Windows account password (account password, not Windows Hello PIN), click **Verify Credential**, then click **Configure & Enable Service** and approve the UAC prompt.
+   - This installs and starts the `AnyRemoteServer` Windows service, enables loopback Remote Desktop, opens the UDP firewall rule, and registers the remote IME text service automatically.
+4. Click **Turn On** to enter exclusive standby.
+5. Under **Pair New Client Device**, click **Generate One-Time Code** (copy the `anyremote://pair?...` link or 12-character code) or **Export Pairing Bundle…** (`.anyremote.json`).
+
+### 2. Connect from the Client PC
+
+1. Install and launch **AnyRemote** on your client Windows PC.
+2. Open **Settings → Remotes → Add Remote**:
+   - **Pairing Code**: Paste the `anyremote://pair?...` link (or enter `host-ip:47990` + the 12-character code) and click **Pair & Connect**.
+   - **Import Bundle / Identity File**: Select the exported `.anyremote.json` bundle and click **Save & Connect**.
+3. Press **`Win+R`** (or click the AnyRemote tray icon) to open the Launcher, search any remote window or application, and press **`Enter`** to map it directly onto your desktop.
+
+> [!TIP]
+> You can launch AnyRemote minimized to the system tray using `anyremote-desktop.exe --background`, or enable **Start AnyRemote in background when signing in to Windows** under **Settings → General**.
+
+---
+
+## Full Desktop Mode & How to Exit
+
+To open a full remote desktop, press **`Win+R`**, click the **`···`** menu on the remote header, and choose **Open Desktop**. AnyRemote places the fullscreen remote desktop on its own dedicated local Windows virtual desktop.
+
+You can switch away from or exit Full Desktop mode at any time using any of the following:
+
+| Action | How |
 | --- | --- |
-| [anyremote-windows-graphics](crates/anyremote-windows-graphics/) | 共享 D3D11 设备、自有图像、GPU 颜色转换与透明度处理 |
-| [anyremote-windows-video](crates/anyremote-windows-video/) | Media Foundation H.264 编解码、流换代、关键帧与有界背压 |
-| [anyremote-windows-capture](crates/anyremote-windows-capture/) | Windows 窗口/显示器捕获与自有 GPU 帧 |
-| [anyremote-input](crates/anyremote-input/) | 原始键盘发送/接收同步与键鼠输入所有权 |
-| [anyremote-text](crates/anyremote-text/) | UTF-16 文本事务、上下文与严格组词序号 |
-| [anyremote-windows-text](crates/anyremote-windows-text/) | 异步远端 TSF 组词、文本提交、上下文与清理 |
-| [anyremote-windows-control](crates/anyremote-windows-control/) | 窗口生命周期、事件与几何观测、共享状态的原生键鼠控制 |
-| [anyremote-windows-session](crates/anyremote-windows-session/) | Windows 登录强身份、WTS 事件观测、显式会话请求与目标用户进程启动 |
-| [anyremote-windows-audio](crates/anyremote-windows-audio/) | Windows 进程音频、默认麦克风及事件取消 |
-| [anyremote-windows-webauthn](crates/anyremote-windows-webauthn/) | Windows 原生 Passkey 创建、认证与取消 |
-| [anyremote-tmux](crates/anyremote-tmux/) | Linux 上的 tmux pane 输入输出、状态快照及 tmux PTY 附着 |
+| **Top-Center Exit Bar** | On entry, a floating bar briefly appears at the top center. Afterward, hover or click the centered pull-tab at the top edge of the screen and click **Exit Desktop** (or **Launcher**). |
+| **Keyboard: Show Bar / Launcher** | Press **`Ctrl+Alt+Home`** to expand the top exit bar (press again to open the Launcher). Works even if you disabled the global Launcher hotkey. |
+| **Keyboard: Exit Immediately** | Press **`Ctrl+Alt+Pause`** (`Ctrl+Alt+Break`) to exit Full Desktop mode right away. |
+| **Switch Local Virtual Desktop** | Press **`Win+Ctrl+←`** or **`Win+Ctrl+→`** to switch back to your local Windows desktop while keeping the remote desktop open on its dedicated virtual desktop. |
+| **Launcher Remote Menu** | Press **`Win+R`**, click **`···`** next to the remote name, and click the **Exit Desktop** button next to **Focus Desktop** (or open any standalone app window to return to App Mode). |
+| **Taskbar Right-Click** | Right-click the remote desktop icon on the Windows taskbar and choose **Exit Desktop**. |
 
-模块边界、应用接入约定和验证命令见 [crates 设计](docs/crates.md)。每个包都包含独立示例；运行 `cargo test --workspace --all-targets` 检查。
+Exiting Full Desktop mode returns you to your previous local virtual desktop and automatically restores the standalone remote app windows you had open before entering Full Desktop.
 
-GPU 视频往返及实验 VM 中的输入→捕获→编解码→实际显示像素验收见 [Video Demo](demos/video/README.md)。
+---
 
-Windows host 与独立协议调试客户端的启动、JSONL 调用、可交互画面及完整链路验收见 [远程调试入口](docs/remote-debug.md)。它们使用内部 `anyremote-session` 包协调 QUIC、附着、输入租约和视频状态。
+## Upgrading & Version Compatibility
 
-运行产品入口、配置客户端身份和试用 Win+R 映射见[桌面客户端](apps/desktop/README.md#连接-windows-remote)。部署配置、线上消息、视频与输入的时序约束、清理与恢复语义见 [Windows 客户端接入契约](docs/windows-client-integration.md)。
+- **Upgrading a Host PC**: After installing a newer version of AnyRemote on a Host PC, AnyRemote automatically checks whether the installed `AnyRemoteServer` binaries, configuration schema, or remote IME registration are behind the new app. When an update is needed, a badge appears on **Settings** and **Local Server**, and a one-click **Update Service** banner lets you upgrade via UAC while preserving your encrypted Windows credential, server identity, and paired devices.
+- **Host ↔ Client Compatibility**:
+  - If the Host and Client use incompatible wire protocol versions, AnyRemote halts automatic reconnect loops and shows an explicit version-mismatch notice in **Settings → Remotes**.
+  - When both sides share the same protocol version but differ in app/host release version, AnyRemote connects normally and displays a non-blocking update hint in **Settings → Remotes** and the remote **`···`** menu.
 
-Windows 会话授权、远端显示、APP 宿主及本机归还入口见 [Windows 会话与 APP](docs/windows-session.md)。会话基础 API、特权协调器、RDS provider 和交互用户 host 分别拥有自己的状态；网络断线保留 APP，重新取得控制需要仍然有效的本机授权。
+---
 
-Windows 客户端到 Linux tmux 的可运行验证入口见 [Terminal Demo](docs/terminal-demo.md)，
-运行 `./scripts/Start-TerminalDemo.ps1` 打开；使用 QUIC 和 Windows Terminal，独立于图形桌面 Demo。
+## Building from Source
 
-## 工作目录
+### Prerequisites
+
+- **Rust** 1.90+ (`rustup`, MSVC toolchain)
+- **Node.js** 22.12+ and **pnpm** 10.29.3
+- **Visual Studio 2022 Build Tools** (Desktop development with C++ + CMake for vendored `libopus`)
+- **WebView2 Runtime**
+
+### Build a Complete Windows Release & Installer
+
+The release script compiles all four Windows Host binaries (`anyremote-windows-host.exe`, `anyremote-windows-input-broker.exe`, `anyremote-windows-text-service.exe`, `anyremote_windows_text_tip.dll`), stages them as bundled resources, builds the React frontend, and produces both `anyremote-desktop.exe` and the NSIS installer:
+
+```powershell
+pnpm --dir apps/desktop install --frozen-lockfile
+
+# Build x64 release + NSIS installer
+./scripts/Build-WindowsRelease.ps1 -Arch x64
+
+# Build ARM64 release + NSIS installer (requires aarch64-pc-windows-msvc target)
+./scripts/Build-WindowsRelease.ps1 -Arch arm64
+```
+
+Pass `-SkipInstaller` if you only need `anyremote-desktop.exe` and staged host binaries without running NSIS packaging.
+
+### Run Checks & Tests
+
+```powershell
+# Rust workspace (crates, Windows host, debug client, E2E pairing/revocation tests)
+cargo fmt --all --check
+cargo test --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Desktop frontend & Tauri backend
+pnpm --dir apps/desktop run check
+pnpm --dir apps/desktop run test
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+```
+
+---
+
+## Architecture & Reusable Rust Crates
+
+AnyRemote's core Windows and protocol building blocks are organized as standalone MIT-licensed crates under `crates/`. See [docs/crates.md](docs/crates.md) for module boundaries and packaging checks (`./scripts/Test-PublicCratePackages.ps1`).
+
+| Crate | Responsibility |
+| --- | --- |
+| [anyremote-windows-graphics](crates/anyremote-windows-graphics/) | Shared D3D11 device, owned GPU textures, color conversion, and alpha handling |
+| [anyremote-windows-video](crates/anyremote-windows-video/) | Media Foundation H.264/HEVC encode/decode, stream epochs, keyframes, and bounded backpressure |
+| [anyremote-windows-capture](crates/anyremote-windows-capture/) | Windows Graphics Capture (window & display) producing owned GPU frames |
+| [anyremote-input](crates/anyremote-input/) | Raw keyboard/pointer synchronization and input lease ownership |
+| [anyremote-text](crates/anyremote-text/) | UTF-16 text transactions, editing context, and strict composition sequencing |
+| [anyremote-windows-text](crates/anyremote-windows-text/) | Asynchronous remote TSF composition, commit, caret geometry, and cleanup |
+| [anyremote-windows-control](crates/anyremote-windows-control/) | Window lifecycle, WinEvent/geometry observation, and native input control |
+| [anyremote-windows-session](crates/anyremote-windows-session/) | Windows logon session identity, WTS observation, and target-user process launch |
+| [anyremote-windows-audio](crates/anyremote-windows-audio/) | Process-loopback app audio capture, default microphone capture, and event cancellation |
+| [anyremote-windows-webauthn](crates/anyremote-windows-webauthn/) | Native Windows WebAuthn / Passkey creation, assertion, and cancellation |
+| [anyremote-tmux](crates/anyremote-tmux/) | Linux tmux pane I/O, snapshots, and PTY attachment |
+
+### Repository Layout
 
 ```text
 anyremote/
-  .git/         正式版仓库，分支 main
-  AGENTS.md     开发约定和预研入口
-  docs/         正式版文档
-  crates/       独立可打包的 Rust 库
-  research/     独立预研仓库，分支 research/windows-app-remoting
-  research-macos/ 独立 macOS 预研仓库，分支 research/macos-app-remoting
-  artifacts/    本机实验数据，不进入 Git
+  apps/
+    desktop/                Tauri 2 + React + native Windows desktop client & Local Server UI
+    windows-host/           Windows host runtime & AnyRemoteServer Windows Service
+    debug-client/           Native Rust viewer engine, decoder pipeline & protocol CLI client
+    windows-input-broker/   Privileged input helper for elevated / UIPI boundaries
+    windows-text-service/   Remote TSF TIP DLL & registration CLI
+    windows-exchange/       Bidirectional clipboard & file exchange worker
+    windows-audio-render/   Opus audio playback & microphone capture
+    windows-passkey/        WebAuthn / Passkey bridge
+  crates/                   Reusable MIT-licensed Rust crates + internal `anyremote-session`
+  demos/                    Focused GPU video & Linux tmux terminal verification demos
+  docs/                     Architecture, protocol contracts, and design documentation
+  scripts/                  Release packaging, verification, and test helper scripts
 ```
 
-三个仓库都使用 `https://github.com/vilicvane/anyremote.git` 作为远端。Windows 旧预研与正式版历史相互独立；macOS 预研从正式版 `4f720fb` 分叉，保留实验历史和依赖快照。两个预研目录均被正式版忽略，不是子模块或 linked worktree，也不是产品构建依赖。
+---
 
-新机器需要查阅预研源码时，在正式版根目录执行：
+## License
 
-```sh
-git clone --single-branch --branch research/windows-app-remoting https://github.com/vilicvane/anyremote.git research
-git clone --single-branch --branch research/macos-app-remoting https://github.com/vilicvane/anyremote.git research-macos
-```
-
-模块位置、验证结论及本机实验数据的位置见 [预研参考](docs/research-reference.md)。
+Licensed under the [MIT License](LICENSE).

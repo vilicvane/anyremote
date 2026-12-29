@@ -19,7 +19,9 @@ fn decode_rgba(image: &Thumbnail) -> Vec<u8> {
     match info.color_type {
         png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
         png::ColorType::Rgb => buf[..info.buffer_size()]
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
             .collect(),
         other => panic!("unexpected thumbnail PNG color type: {other:?}"),
@@ -43,7 +45,12 @@ fn aspect_bound_never_upscales_or_exceeds_the_private_budget() {
         assert!(result.png.len() <= MAX_PNG_BYTES);
         let rgba = decode_rgba(&result);
         assert_eq!(rgba.len(), expected[0] as usize * expected[1] as usize * 4);
-        assert!(rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [255, 255, 255, 255])
+        );
     }
 }
 
@@ -91,8 +98,10 @@ fn lanczos_filter_reads_every_edge_preserves_solids_and_crops_invisible_border()
     assert_eq!([cropped.width, cropped.height], [8, 8]);
     assert!(
         decode_rgba(&cropped)
-            .chunks_exact(4)
-            .all(|px| px == [30, 20, 10, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [30, 20, 10, 255])
     );
 }
 

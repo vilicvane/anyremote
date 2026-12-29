@@ -132,6 +132,18 @@ impl Default for RemoteAppearanceView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BackendCompatibility {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    pub client_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_build: Option<String>,
+    pub protocol_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Backend {
     pub id: String,
     pub name: String,
@@ -147,6 +159,8 @@ pub struct Backend {
     pub tray_state: TrayCatalogState,
     pub exchange: Option<ExchangeTarget>,
     pub microphone: Option<MicrophoneTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<BackendCompatibility>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

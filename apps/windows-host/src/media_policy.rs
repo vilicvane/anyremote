@@ -187,15 +187,16 @@ impl BackgroundBandwidthBudget {
 
     fn refill(&mut self, now: Instant, rate_scale_pct: u8) {
         let (rate, floor, burst, _, high_water) = Self::params(self.tier);
-        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let dt = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         if dt <= 0.0 {
             return;
         }
         self.last_refill = now;
-        let scaled_bps = ((rate
-            .saturating_mul(u64::from(rate_scale_pct.clamp(MIN_RATE_SCALE_PCT, 100))))
-            / 100)
-            .max(floor);
+        let scaled_bps =
+            ((rate.saturating_mul(u64::from(rate_scale_pct.clamp(MIN_RATE_SCALE_PCT, 100)))) / 100)
+                .max(floor);
         self.tokens = (self.tokens + dt * scaled_bps as f64).min(burst);
         if !self.hd_allowed && self.tokens >= high_water {
             self.hd_allowed = true;
@@ -325,13 +326,21 @@ pub fn bitrate_for_size_codec_scaled(
         .div_ceil(100)
         .saturating_mul(scale)
         .div_ceil(100)
-        .max(u64::from(floor_mean).saturating_mul(codec_pct).div_ceil(100)) as u32;
+        .max(
+            u64::from(floor_mean)
+                .saturating_mul(codec_pct)
+                .div_ceil(100),
+        ) as u32;
     let peak = base_peak
         .saturating_mul(codec_pct)
         .div_ceil(100)
         .saturating_mul(scale)
         .div_ceil(100)
-        .max(u64::from(floor_peak).saturating_mul(codec_pct).div_ceil(100))
+        .max(
+            u64::from(floor_peak)
+                .saturating_mul(codec_pct)
+                .div_ceil(100),
+        )
         .max(u64::from(mean)) as u32;
     (mean, peak)
 }
@@ -567,7 +576,8 @@ impl AdaptiveRateController {
 
     /// True when the next telemetry sample should be fed.
     pub fn is_sample_due(&self, now: Instant) -> bool {
-        !self.initialized || now.saturating_duration_since(self.last_sample) >= Self::SAMPLE_INTERVAL
+        !self.initialized
+            || now.saturating_duration_since(self.last_sample) >= Self::SAMPLE_INTERVAL
     }
 
     fn cwnd_backoff_cap_pct(cwnd_bytes: u64, rtt_ms: u64) -> u8 {
@@ -592,10 +602,9 @@ impl AdaptiveRateController {
     /// Cascaded failures from the same stream reset within `400 ms` are
     /// deduplicated into a single `-25%` backoff step.
     pub fn on_delivery_failure(&mut self, now: Instant) -> Option<u8> {
-        if self
-            .last_failure_backoff
-            .is_some_and(|prev| now.saturating_duration_since(prev) < Self::FAILURE_BACKOFF_COOLDOWN)
-        {
+        if self.last_failure_backoff.is_some_and(|prev| {
+            now.saturating_duration_since(prev) < Self::FAILURE_BACKOFF_COOLDOWN
+        }) {
             return None;
         }
         self.last_sample = now;
@@ -659,11 +668,10 @@ impl AdaptiveRateController {
 
         let elapsed_ms = elapsed.as_millis().max(1) as u64;
         let sent_pps = delta_sent.saturating_mul(1_000) / elapsed_ms;
-        let active_load = delta_sent >= Self::ACTIVE_LOAD_MIN_PACKETS
-            && sent_pps >= Self::ACTIVE_LOAD_MIN_PPS;
+        let active_load =
+            delta_sent >= Self::ACTIVE_LOAD_MIN_PACKETS && sent_pps >= Self::ACTIVE_LOAD_MIN_PPS;
 
-        let clean_for_baseline =
-            delta_lost == 0 && delta_cong == 0 && rtt_ms <= Self::CLEAN_RTT_MS;
+        let clean_for_baseline = delta_lost == 0 && delta_cong == 0 && rtt_ms <= Self::CLEAN_RTT_MS;
         let min_rtt = match self.min_rtt_ms {
             Some(prev) if rtt_ms < prev => {
                 self.min_rtt_ms = Some(rtt_ms);
@@ -691,9 +699,8 @@ impl AdaptiveRateController {
         let warn_qdelay = Self::warn_qdelay_ms(min_rtt);
         let clean_qdelay = Self::clean_qdelay_ms(min_rtt);
         let cwnd_bps = Self::cwnd_capacity_bps(cwnd_bytes, rtt_ms);
-        let active_target_bps = u64::from(ACTIVE_MAX_MEAN_BITRATE)
-            .saturating_mul(u64::from(self.scale_pct))
-            / 100;
+        let active_target_bps =
+            u64::from(ACTIVE_MAX_MEAN_BITRATE).saturating_mul(u64::from(self.scale_pct)) / 100;
 
         if active_load && rtt_ms >= Self::HIGH_RTT_MS {
             self.high_rtt_streak = self.high_rtt_streak.saturating_add(1);
@@ -757,7 +764,8 @@ impl AdaptiveRateController {
                 ((u32::from(self.scale_pct) * 3) / 4).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
             // Never let a transient cwnd sample cliff-drop scale from
             // 100% -> 15% in one step; bound cwnd cap to at most a 50% step.
-            let floor_step = (u32::from(self.scale_pct) / 2).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
+            let floor_step =
+                (u32::from(self.scale_pct) / 2).max(u32::from(MIN_RATE_SCALE_PCT)) as u8;
             stepped.min(Self::cwnd_backoff_cap_pct(cwnd_bytes, rtt_ms).max(floor_step))
         } else if !high_loss
             && can_recover_bandwidth
@@ -860,7 +868,10 @@ mod tests {
                 backoffs += 1;
             }
         }
-        assert!(backoffs >= 1, "sustained airtime cap must scale down encoder bitrate");
+        assert!(
+            backoffs >= 1,
+            "sustained airtime cap must scale down encoder bitrate"
+        );
         assert!(
             (35..=65).contains(&rate.scale_pct),
             "15 Mbps airtime cap should stabilize near ~14 Mbps (35-65%), got {}%",
@@ -896,9 +907,15 @@ mod tests {
         assert_eq!(video_frame_timeout(5, true), Duration::from_millis(1_800));
         assert_eq!(video_frame_timeout(50, false), Duration::from_millis(1_200));
         assert_eq!(video_frame_timeout(50, true), Duration::from_millis(1_800));
-        assert_eq!(video_frame_timeout(120, false), Duration::from_millis(1_920));
+        assert_eq!(
+            video_frame_timeout(120, false),
+            Duration::from_millis(1_920)
+        );
         assert_eq!(video_frame_timeout(120, true), Duration::from_millis(2_400));
-        assert_eq!(video_frame_timeout(300, false), Duration::from_millis(2_500));
+        assert_eq!(
+            video_frame_timeout(300, false),
+            Duration::from_millis(2_500)
+        );
         assert_eq!(video_frame_timeout(300, true), Duration::from_millis(3_000));
     }
 
@@ -959,7 +976,10 @@ mod tests {
         assert!(!budget.record_frame(180_000, t0, 100));
         for i in 1..=10 {
             let t = t0 + Duration::from_millis(i * 500);
-            assert!(budget.hd_allowed(t, 100), "low-FPS tick {i} should remain HD");
+            assert!(
+                budget.hd_allowed(t, 100),
+                "low-FPS tick {i} should remain HD"
+            );
             assert!(!budget.record_frame(25_000, t, 100));
         }
 
@@ -980,7 +1000,10 @@ mod tests {
                 break;
             }
         }
-        assert!(throttled, "heavy background video must throttle once bucket drains");
+        assert!(
+            throttled,
+            "heavy background video must throttle once bucket drains"
+        );
 
         // Stopping motion for 700 ms refills past high-water and recovers HD cleanly.
         let t_idle = t + Duration::from_millis(700);
@@ -993,7 +1016,10 @@ mod tests {
         let mut t_occ = t_idle;
         for i in 1..=8 {
             t_occ += Duration::from_millis(500);
-            assert!(budget.hd_allowed(t_occ, 100), "low-change occluded tick {i} should stay HD");
+            assert!(
+                budget.hd_allowed(t_occ, 100),
+                "low-change occluded tick {i} should stay HD"
+            );
             assert!(!budget.record_frame(15_000, t_occ, 100));
         }
         let mut occ_throttled = false;
@@ -1005,7 +1031,10 @@ mod tests {
                 break;
             }
         }
-        assert!(occ_throttled, "heavy occluded video must throttle down to occluded cap");
+        assert!(
+            occ_throttled,
+            "heavy occluded video must throttle down to occluded cap"
+        );
     }
 
     #[test]
@@ -1028,12 +1057,26 @@ mod tests {
 
         // Clean sample 1 s later must stay held off (no immediate yo-yo).
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(1_500), 25, 192 * 1024, 175, 17, 4),
+            rate.sample(
+                t0 + Duration::from_millis(1_500),
+                25,
+                192 * 1024,
+                175,
+                17,
+                4
+            ),
             None
         );
         // After 2 s holdoff expires on a clean link, gradual +10% recovery resumes.
         assert_eq!(
-            rate.sample(t0 + Duration::from_millis(2_600), 25, 192 * 1024, 190, 17, 4),
+            rate.sample(
+                t0 + Duration::from_millis(2_600),
+                25,
+                192 * 1024,
+                190,
+                17,
+                4
+            ),
             Some((backed_off + 10).min(100))
         );
     }

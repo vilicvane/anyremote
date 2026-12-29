@@ -158,6 +158,7 @@ impl RemoteAnchor {
     }
 
     fn apply_native_progress(&self, hwnd: HWND, progress: Option<TaskbarProgress>) {
+        // SAFETY: read-only liveness check for our own HWND on this STA thread.
         if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             return;
         }

@@ -150,6 +150,7 @@ impl RemoteConfig {
                 tray_state: Default::default(),
                 exchange: None,
                 microphone: None,
+                compatibility: None,
             }],
             ..Directory::empty_remote()
         }
@@ -302,6 +303,14 @@ impl RemoteConfig {
                 });
         }
         directory.backends[0].microphone = microphone::target(source, attempt, session, connection);
+        directory.backends[0].compatibility = Some(evaluate_host_compatibility(
+            source.host_version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+            source.host_build.as_deref(),
+            source
+                .host_protocol_version
+                .unwrap_or(anyremote_session::PROTOCOL_VERSION),
+        ));
         directory.displays = source
             .displays
             .iter()
@@ -343,6 +352,39 @@ impl RemoteConfig {
             }
         }
         directory
+    }
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.trim().split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+pub(crate) fn evaluate_host_compatibility(
+    host_version: Option<&str>,
+    client_version: &str,
+    host_build: Option<&str>,
+    protocol_version: u32,
+) -> crate::model::BackendCompatibility {
+    let state = match (
+        host_version.and_then(parse_semver_triplet),
+        parse_semver_triplet(client_version),
+    ) {
+        (None, _) => "hostOlder",
+        (Some(host), Some(client)) if host < client => "hostOlder",
+        (Some(host), Some(client)) if host > client => "clientOlder",
+        _ => "compatible",
+    };
+    crate::model::BackendCompatibility {
+        state: state.to_owned(),
+        host_version: host_version.map(str::to_owned),
+        client_version: client_version.to_owned(),
+        host_build: host_build.map(str::to_owned),
+        protocol_version,
     }
 }
 
@@ -914,14 +956,13 @@ impl Observer {
                 connection_id,
                 controls,
             } => {
-                let (updates, all_sessions): (
-                    Vec<(String, Option<anyremote_session::WindowMediaControls>)>,
-                    Vec<(
-                        String,
-                        anyremote_session::WindowMediaControls,
-                        Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>,
-                    )>,
-                ) = {
+                type MediaInvoker =
+                    Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>;
+                type MediaUpdateList =
+                    Vec<(String, Option<anyremote_session::WindowMediaControls>)>;
+                type MediaSessionList =
+                    Vec<(String, anyremote_session::WindowMediaControls, MediaInvoker)>;
+                let (updates, all_sessions): (MediaUpdateList, MediaSessionList) = {
                     let mut observed = self.observed.lock().unwrap();
                     let Some((session, current)) = observed
                         .connection
@@ -1046,6 +1087,14 @@ impl Observer {
                     None,
                 ) {
                     diagnostic!("Cannot group remote desktop: {error}");
+                }
+                if let Some(key) = display_key {
+                    crate::desktop_bar::attach(
+                        windows::Win32::Foundation::HWND(hwnd as _),
+                        self.config.name.clone(),
+                        self.config.appearance.color_rgb(),
+                        key,
+                    );
                 }
             }
             EmbeddedEvent::Disconnected(reason) => {

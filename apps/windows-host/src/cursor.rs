@@ -77,6 +77,7 @@ impl CursorHook {
         if name_change.0.is_null() {
             return None;
         }
+        // SAFETY: installs an out-of-context WinEvent hook for cursor show/hide on this thread; unhooked in Drop.
         let visibility = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_SHOW,

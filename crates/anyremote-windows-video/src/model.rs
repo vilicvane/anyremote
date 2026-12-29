@@ -182,7 +182,7 @@ impl<'a> Wait<'a> {
     }
 }
 
-/// Video bitstream codec used by an [`Encoder`], [`Decoder`], and [`EncodedFrame`].
+/// Video bitstream codec used by an [`Encoder`](crate::Encoder), [`Decoder`](crate::Decoder), and [`EncodedFrame`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
     /// ITU-T H.264 / AVC Annex B.
@@ -373,9 +373,8 @@ impl EncodedFrame {
             return Err(Error::invalid("sequence and frame rate must be nonzero"));
         }
         alpha.validate(description.size)?;
-        let summary = codec::scan_nals(codec, &data).map_err(|_| {
-            Error::invalid("packet has malformed Annex B NAL headers")
-        })?;
+        let summary = codec::scan_nals(codec, &data)
+            .map_err(|_| Error::invalid("packet has malformed Annex B NAL headers"))?;
         if !summary.has_picture {
             return Err(Error::invalid("packet must contain an Annex B picture"));
         }

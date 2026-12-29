@@ -252,6 +252,7 @@ impl Audio {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_tray_process(
         &mut self,
         connection: u64,

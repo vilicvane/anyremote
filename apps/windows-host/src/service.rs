@@ -9,9 +9,11 @@
 
 use crate::{
     server_state::{
-        DEFAULT_SERVICE_ROOT, DISCONNECT_CLIENTS_SIGNAL, DirectoryWatch, HOST_STATUS_FILE,
-        HostStatus, SERVER_CONFIG_FILE, SERVICE_COMMAND_FILE, SERVICE_STATUS_FILE, ServerConfig,
-        ServiceAction, ServiceCommand, ServicePhase, ServiceStatus, write_json_atomic,
+        CURRENT_CONFIG_SCHEMA_VERSION, DEFAULT_SERVICE_ROOT, DISCONNECT_CLIENTS_SIGNAL,
+        DirectoryWatch, HOST_STATUS_FILE, HostStatus, INSTALLED_MANIFEST_FILE,
+        InstalledHostManifest, SERVER_CONFIG_FILE, SERVICE_COMMAND_FILE, SERVICE_STATUS_FILE,
+        ServerConfig, ServiceAction, ServiceCommand, ServicePhase, ServiceStatus,
+        write_json_atomic,
     },
     service_exclusive::{
         ExclusiveEnd, ExclusiveRun, InitialDisplaySpec, StandbyGate, StartupLocalTakeover,
@@ -437,27 +439,12 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         }
     }
 
-    // Ensure the registered TIP DLL (e.g.
-    // `C:\ProgramData\AnyRemote\text-service\anyremote_windows_text_tip.dll`)
-    // has a protected DACL owned by SYSTEM/Administrators while preserving
-    // read/execute for standard users and AppContainers (UWP apps).
-    if let Some(tip) = resolve_tip_dll(&protected_dir)
-        && let Some(anyremote_base) = root.parent()
-        && tip.starts_with(anyremote_base)
-        && !tip.starts_with(&bin_dir)
-    {
-        const TIP_DIR_SDDL: &str =
-            "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;AC)";
-        const TIP_FILE_SDDL: &str =
-            "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;AC)";
-        if let Some(tip_dir) = tip.parent()
-            && tip_dir != anyremote_base
-            && tip_dir.is_dir()
-        {
-            let _ = apply_sddl(tip_dir, TIP_DIR_SDDL);
-        }
-        let _ = apply_sddl(&tip, TIP_FILE_SDDL);
-    }
+    // Stage, register (on fresh installs), or atomically upgrade the remote
+    // TSF text service TIP DLL under `C:\ProgramData\AnyRemote\text-service\`.
+    // Preserves SYSTEM/Admins ownership and grants read/execute to standard
+    // users and AppContainers (UWP apps) so in-proc COM loading works across
+    // all interactive applications.
+    let tip_registered = ensure_text_service_tip(root, &bin_dir);
 
     // Migrate or initialize server.json, launchers.json, authorized-clients.json, server-config.json.
     let server_identity_path = protected_dir.join("server.json");
@@ -506,6 +493,7 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         ServerConfig::default()
     };
     config.owner_sid = Some(opts.owner_sid.clone());
+    config.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
     write_json_atomic(&config_path, &config)?;
 
     if let Some(cred_tmp) = &opts.dpapi_credential_file
@@ -532,7 +520,88 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
 
     configure_firewall_rule(&staged_host);
     install_and_start_windows_service(&staged_host, root)?;
+
+    let manifest = InstalledHostManifest {
+        host_version: env!("CARGO_PKG_VERSION").to_owned(),
+        host_build: env!("ANYREMOTE_BUILD_ID").to_owned(),
+        protocol_version: anyremote_session::PROTOCOL_VERSION,
+        config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+        tip_registered,
+        updated_at_ms: unix_now_ms(),
+    };
+    let _ = write_json_atomic(&state_dir.join(INSTALLED_MANIFEST_FILE), &manifest);
     Ok(())
+}
+
+fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
+    const TIP_DIR_SDDL: &str =
+        "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;AC)";
+    const TIP_FILE_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;AC)";
+
+    let staged_tip = bin_dir.join("anyremote_windows_text_tip.dll");
+    let staged_tool = bin_dir.join("anyremote-windows-text-service.exe");
+    let anyremote_base = root.parent().unwrap_or(root);
+
+    if let Some(registered) = registered_tip_dll_from_registry() {
+        if registered.starts_with(anyremote_base) && !registered.starts_with(bin_dir) {
+            if let Some(tip_dir) = registered.parent()
+                && tip_dir != anyremote_base
+            {
+                let _ = create_protected_dir(tip_dir, TIP_DIR_SDDL);
+                cleanup_stale_staged_binaries(tip_dir);
+            }
+            if staged_tip.is_file()
+                && staged_tip != registered
+                && let Ok(new_bytes) = fs::read(&staged_tip)
+            {
+                let needs_replace = fs::read(&registered)
+                    .map(|cur| cur != new_bytes)
+                    .unwrap_or(true);
+                if needs_replace {
+                    let _ = replace_protected_binary(&registered, &new_bytes, TIP_FILE_SDDL);
+                } else {
+                    let _ = apply_sddl(&registered, TIP_FILE_SDDL);
+                }
+            } else {
+                let _ = apply_sddl(&registered, TIP_FILE_SDDL);
+            }
+        }
+        return true;
+    }
+
+    if !staged_tip.is_file() || !staged_tool.is_file() {
+        return false;
+    }
+    let tip_dir = anyremote_base.join("text-service");
+    if create_protected_dir(&tip_dir, TIP_DIR_SDDL).is_err() {
+        return false;
+    }
+    cleanup_stale_staged_binaries(&tip_dir);
+    let target_dll = tip_dir.join("anyremote_windows_text_tip.dll");
+    let Ok(bytes) = fs::read(&staged_tip) else {
+        return false;
+    };
+    if replace_protected_binary(&target_dll, &bytes, TIP_FILE_SDDL).is_err() {
+        return false;
+    }
+    let record_path = tip_dir.join("record.json");
+    if record_path.is_file() {
+        // COM class is absent, so any stale record file from a partial cleanup can be removed.
+        let _ = fs::remove_file(&record_path);
+    }
+    let status = Command::new(&staged_tool)
+        .args(["install", "--dll"])
+        .arg(&target_dll)
+        .arg("--record")
+        .arg(&record_path)
+        .output();
+    if let Ok(output) = status
+        && output.status.success()
+    {
+        let _ = apply_sddl(&target_dll, TIP_FILE_SDDL);
+        return registered_tip_dll_from_registry().is_some();
+    }
+    false
 }
 
 fn enable_terminal_server_connections() -> Result<()> {
@@ -917,6 +986,9 @@ fn publish_service_status(
             updated_at_ms: unix_now_ms(),
             run_id,
             last_error,
+            host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
+            protocol_version: Some(anyremote_session::PROTOCOL_VERSION),
         },
     )
     .is_ok()
@@ -952,7 +1024,7 @@ pub(crate) fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session
         .context("未找到当前登录的本地用户会话")
 }
 
-pub(crate) fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn registered_tip_dll_from_registry() -> Option<PathBuf> {
     let subkey = wide(format!(
         r"Software\Classes\CLSID\{{{:?}}}\InprocServer32",
         anyremote_windows_text::service_support::CLSID
@@ -1002,6 +1074,13 @@ pub(crate) fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
                 return Some(candidate);
             }
         }
+    }
+    None
+}
+
+pub(crate) fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
+    if let Some(registered) = registered_tip_dll_from_registry() {
+        return Some(registered);
     }
     let staged = protected_dir
         .join("bin")

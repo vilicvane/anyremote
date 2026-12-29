@@ -159,30 +159,24 @@ impl Mapped {
         Icon::from_pair(&big, &small)
     }
 
-    fn build_source_icon(
-        hwnd: HWND,
-        backend_id: &str,
-        bitmap: &WindowBitmap,
-    ) -> Result<Icon> {
+    fn build_source_icon(hwnd: HWND, backend_id: &str, bitmap: &WindowBitmap) -> Result<Icon> {
         let appearance = crate::icons::remote_appearance(backend_id);
         let (big_edge, small_edge) = window_icon_edges(hwnd);
         let source = tauri::image::Image::new(&bitmap.rgba, bitmap.width, bitmap.height);
-        let big = crate::icons::mapped_for_remote(&source, &appearance, big_edge).ok_or_else(
-            || {
+        let big =
+            crate::icons::mapped_for_remote(&source, &appearance, big_edge).ok_or_else(|| {
                 Error::new(
                     windows::Win32::Foundation::E_INVALIDARG,
                     "Invalid remote icon",
                 )
-            },
-        )?;
-        let small = crate::icons::mapped_for_remote(&source, &appearance, small_edge).ok_or_else(
-            || {
+            })?;
+        let small =
+            crate::icons::mapped_for_remote(&source, &appearance, small_edge).ok_or_else(|| {
                 Error::new(
                     windows::Win32::Foundation::E_INVALIDARG,
                     "Invalid remote icon",
                 )
-            },
-        )?;
+            })?;
         Icon::from_pair(&big, &small)
     }
 
@@ -197,7 +191,11 @@ impl Mapped {
     fn refresh_icon(&self) -> Result<()> {
         let backend_id = self.backend_id.borrow().clone();
         let is_desktop = self.key.borrow().is_none();
-        let new_fallback = Rc::new(Self::build_fallback_icon(self.hwnd, &backend_id, is_desktop)?);
+        let new_fallback = Rc::new(Self::build_fallback_icon(
+            self.hwnd,
+            &backend_id,
+            is_desktop,
+        )?);
         let source = self.source_icon.borrow().clone();
         let new_icon = source
             .as_ref()
@@ -373,7 +371,11 @@ pub(super) fn bind(
         if created_message == 0 {
             return Err(Error::from_thread());
         }
-        let fallback = Rc::new(Mapped::build_fallback_icon(hwnd, backend_id, key.is_none())?);
+        let fallback = Rc::new(Mapped::build_fallback_icon(
+            hwnd,
+            backend_id,
+            key.is_none(),
+        )?);
         let mapped = Rc::new(Mapped {
             hwnd,
             created_message,
@@ -446,10 +448,7 @@ pub(super) fn attention(key: &str) -> bool {
     true
 }
 
-pub(super) fn apply_media_controls(
-    key: &str,
-    controls: Option<WindowMediaControls>,
-) -> Result<()> {
+pub(super) fn apply_media_controls(key: &str, controls: Option<WindowMediaControls>) -> Result<()> {
     let Some(mapped) = bound(key) else {
         return Ok(());
     };
@@ -472,9 +471,7 @@ pub(super) fn sync_unmapped_media_controls(
 
 fn refresh_unmapped_smtc() {
     let selected = LAST_REMOTE_CONTROLS.with_borrow(|sessions| {
-        let mut unmapped = sessions
-            .iter()
-            .filter(|(key, _, _)| bound(key).is_none());
+        let mut unmapped = sessions.iter().filter(|(key, _, _)| bound(key).is_none());
         let mut fallback = None;
         for (_, ctrl, invoker) in &mut unmapped {
             if ctrl.playing {

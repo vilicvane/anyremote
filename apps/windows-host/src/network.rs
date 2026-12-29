@@ -30,9 +30,8 @@ pub(crate) mod outbox;
 const VIDEO_DELIVERY_CHANNEL_CAPACITY: usize =
     crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize + anyremote_session::MAX_MAPPED_WINDOWS;
 
-const _: () = assert!(
-    VIDEO_DELIVERY_CHANNEL_CAPACITY > crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize
-);
+const _: () =
+    assert!(VIDEO_DELIVERY_CHANNEL_CAPACITY > crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize);
 
 /// Lock-free per-connection transport/media counters sampled only on freeze or
 /// recovery diagnostics.
@@ -1011,37 +1010,40 @@ async fn run_persistent_video_stream(
 ) {
     let mut stream: Option<ActivePersistentStream> = None;
     let mut stream_ack_rx: Option<mpsc::UnboundedReceiver<Result<Option<u64>>>> = None;
-    let mut write_task: Option<tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>> =
-        None;
+    let mut write_task: Option<
+        tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
+    > = None;
     let mut pending = PendingVideoQueue::default();
 
-    let abort_stream = |stream: &mut Option<ActivePersistentStream>,
-                        stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
-                        write_task: &mut Option<
-        tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
-    >| {
-        if let Some(task) = write_task.take() {
-            task.abort();
-        }
-        stream_ack_rx.take();
-        stream.take();
-    };
+    let abort_stream =
+        |stream: &mut Option<ActivePersistentStream>,
+         stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
+         write_task: &mut Option<
+            tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
+        >| {
+            if let Some(task) = write_task.take() {
+                task.abort();
+            }
+            stream_ack_rx.take();
+            stream.take();
+        };
 
-    let reset_stream = |stream: &mut Option<ActivePersistentStream>,
-                        stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
-                        write_task: &mut Option<
-        tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
-    >,
-                        pending: &mut PendingVideoQueue,
-                        reason: &str| {
-        abort_stream(stream, stream_ack_rx, write_task);
-        for _ in 0..pending.drain_count() {
-            let _ = ack_tx.send(PersistentAck::Failed(
-                attachment,
-                anyhow::anyhow!("{reason}"),
-            ));
-        }
-    };
+    let reset_stream =
+        |stream: &mut Option<ActivePersistentStream>,
+         stream_ack_rx: &mut Option<mpsc::UnboundedReceiver<Result<Option<u64>>>>,
+         write_task: &mut Option<
+            tokio::task::JoinHandle<Result<anyremote_session::VideoStreamWriter>>,
+        >,
+         pending: &mut PendingVideoQueue,
+         reason: &str| {
+            abort_stream(stream, stream_ack_rx, write_task);
+            for _ in 0..pending.drain_count() {
+                let _ = ack_tx.send(PersistentAck::Failed(
+                    attachment,
+                    anyhow::anyhow!("{reason}"),
+                ));
+            }
+        };
 
     loop {
         let next_deadline = pending.next_deadline();

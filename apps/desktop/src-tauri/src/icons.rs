@@ -175,7 +175,11 @@ fn render_anyremote_mark(rgb: [u8; 3], edge: u32, with_contrast_rim: bool) -> Im
     } else {
         [255.0f32, 255.0, 255.0]
     };
-    let top_rgb = mix_rgb(base, [255.0, 255.0, 255.0], if light_bg { 0.08 } else { 0.18 });
+    let top_rgb = mix_rgb(
+        base,
+        [255.0, 255.0, 255.0],
+        if light_bg { 0.08 } else { 0.18 },
+    );
     let bot_rgb = mix_rgb(base, [0.0, 0.0, 0.0], if light_bg { 0.16 } else { 0.22 });
     let title_rgb = mix_rgb(base, ink, if light_bg { 0.22 } else { 0.70 });
     let side_rgb = mix_rgb(base, ink, if light_bg { 0.12 } else { 0.45 });
@@ -195,9 +199,13 @@ fn render_anyremote_mark(rgb: [u8; 3], edge: u32, with_contrast_rim: bool) -> Im
     let bix1 = (bx1 - bar).max(bix0 + 2.0);
     let biy0 = by0 + bar;
     let biy1 = (by1 - bar).max(biy0 + 2.0);
-    let div_y0 = (biy0 + (biy1 - biy0) * 0.24).round().clamp(biy0 + 1.0, biy1 - bar - 1.0);
+    let div_y0 = (biy0 + (biy1 - biy0) * 0.24)
+        .round()
+        .clamp(biy0 + 1.0, biy1 - bar - 1.0);
     let div_y1 = div_y0 + bar;
-    let div_x0 = (bix0 + (bix1 - bix0) * 0.26).round().clamp(bix0 + 1.0, bix1 - bar - 1.0);
+    let div_x0 = (bix0 + (bix1 - bix0) * 0.26)
+        .round()
+        .clamp(bix0 + 1.0, bix1 - bar - 1.0);
     let div_x1 = div_x0 + bar;
     let b_outer_r = (1.8 * u).clamp(1.0, 3.0);
     let b_inner_r = (0.2 * u).max(0.1);
@@ -312,8 +320,7 @@ pub(crate) fn mapped_for_remote(
     if !(1..=1024).contains(&target_edge) {
         return None;
     }
-    let app_edge =
-        ((u64::from(target_edge) * 11 + 6) / 12).clamp(1, u64::from(target_edge)) as u32;
+    let app_edge = ((u64::from(target_edge) * 11 + 6) / 12).clamp(1, u64::from(target_edge)) as u32;
     let margin = target_edge.saturating_sub(app_edge);
     let app_y = i64::from(margin / 3);
     let fitted = fit_square_lanczos3(source, app_edge)?;
@@ -330,7 +337,11 @@ pub(crate) fn mapped_for_remote(
         i64::from(target_edge - badge_edge),
         i64::from(target_edge - badge_edge),
     );
-    Some(Image::new_owned(canvas.into_raw(), target_edge, target_edge))
+    Some(Image::new_owned(
+        canvas.into_raw(),
+        target_edge,
+        target_edge,
+    ))
 }
 
 /// Composite onto an owned copy preserving source dimensions. Launcher results
@@ -347,7 +358,12 @@ pub fn mapped(source: &Image<'_>) -> Option<Image<'static>> {
     let edge = (w.min(h) * 7).div_ceil(16);
     let badge = render_remote_badge(&RemoteAppearance::default(), edge);
     let badge_img = RgbaImage::from_raw(badge.width(), badge.height(), badge.rgba().to_vec())?;
-    imageops::overlay(&mut canvas, &badge_img, (w - edge).into(), (h - edge).into());
+    imageops::overlay(
+        &mut canvas,
+        &badge_img,
+        (w - edge).into(),
+        (h - edge).into(),
+    );
     Some(Image::new_owned(canvas.into_raw(), w, h))
 }
 
@@ -441,7 +457,9 @@ mod tests {
                 let badge = render_remote_badge(&appearance, edge);
                 let white_pixels = badge
                     .rgba()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|px| px[3] == 255 && px[0] >= 250 && px[1] >= 250 && px[2] >= 250)
                     .count();
                 assert!(

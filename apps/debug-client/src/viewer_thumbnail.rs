@@ -286,7 +286,7 @@ unsafe fn capture_cropped_dib(
         }
         // GDI StretchBlt zeroes the alpha byte; DWM requires opaque alpha (0xFF).
         let pixels = std::slice::from_raw_parts_mut(dst_dib.bits, dst_dib.len);
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         Some(dst_dib)

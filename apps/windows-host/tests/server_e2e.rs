@@ -57,6 +57,9 @@ struct ActiveClientEntry {
 #[serde(rename_all = "camelCase")]
 struct HostStatusFile {
     active_clients: Vec<ActiveClientEntry>,
+    host_version: Option<String>,
+    host_build: Option<String>,
+    protocol_version: Option<u32>,
 }
 
 fn wait_for_active_count(status_path: &Path, expected: usize) -> HostStatusFile {
@@ -174,7 +177,17 @@ async fn live_host_process_pairs_connects_multiple_clients_revokes_one_and_stops
     let welcome_a: ServerEvent = read_message(&mut link_a.control.recv)
         .await
         .expect("welcome A");
-    assert!(matches!(welcome_a, ServerEvent::Welcome { .. }));
+    assert!(matches!(
+        welcome_a,
+        ServerEvent::Welcome {
+            version,
+            host_version: Some(ref ver),
+            host_build: Some(ref build),
+            ..
+        } if version == anyremote_session::PROTOCOL_VERSION
+            && ver == env!("CARGO_PKG_VERSION")
+            && !build.is_empty()
+    ));
 
     let mut link_b = connect(listen_addr, &loaded_bundle_b.identity)
         .await
@@ -186,6 +199,15 @@ async fn live_host_process_pairs_connects_multiple_clients_revokes_one_and_stops
 
     let status_file = state_dir.join("host-status.json");
     let live_status = wait_for_active_count(&status_file, 2);
+    assert_eq!(
+        live_status.host_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert!(live_status.host_build.is_some());
+    assert_eq!(
+        live_status.protocol_version,
+        Some(anyremote_session::PROTOCOL_VERSION)
+    );
     assert!(live_status.active_clients.iter().all(|c| c.paired_client));
     assert!(
         live_status

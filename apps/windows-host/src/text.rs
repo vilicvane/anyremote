@@ -431,10 +431,7 @@ impl TextHost {
     /// already-running applications before the first `TextCommand::Open`.
     pub fn acquire_profile_lease(&mut self) {
         if self.profile_lease.is_none()
-            && self
-                .installation
-                .as_ref()
-                .is_some_and(|dll| dll.is_file())
+            && self.installation.as_ref().is_some_and(|dll| dll.is_file())
         {
             self.profile_lease = Some(TransientProfileLease::acquire_for_thread(0));
         }
@@ -514,8 +511,9 @@ impl TextHost {
         let session = match self.installation.clone() {
             Some(dll) => {
                 if self.profile_lease.is_none() {
-                    self.profile_lease =
-                        Some(TransientProfileLease::acquire_for_thread(snapshot.thread_id));
+                    self.profile_lease = Some(TransientProfileLease::acquire_for_thread(
+                        snapshot.thread_id,
+                    ));
                 }
                 Session::open(
                     target.clone(),

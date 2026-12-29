@@ -301,11 +301,7 @@ fn partial_caption_menu_and_mixed_dpi_geometry_stay_unknown() {
 
 #[test]
 fn bitmap_scaled_custom_caption_and_captionless_frames_classify_without_system_bar() {
-    let custom = Fixture::new(
-        WS_OVERLAPPEDWINDOW,
-        WINDOW_EX_STYLE(0),
-        Mode::ClientCaption,
-    );
+    let custom = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::ClientCaption);
     let tracker = WindowTracker::new().unwrap();
     let target = tracker.track(custom.hwnd).unwrap();
     let expected = snapshot(&target);

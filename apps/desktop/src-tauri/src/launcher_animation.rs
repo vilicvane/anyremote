@@ -119,13 +119,7 @@ impl AnimationTrack {
         }
     }
 
-    fn new_exit(
-        now: Instant,
-        anchor_x: i32,
-        rest_y: i32,
-        dpi: u32,
-        from: (u8, i32),
-    ) -> Self {
+    fn new_exit(now: Instant, anchor_x: i32, rest_y: i32, dpi: u32, from: (u8, i32)) -> Self {
         let exit_offset = scale_dip(EXIT_OFFSET_DIP, dpi);
         let (start_alpha, start_y) = from;
         let remaining = f32::from(start_alpha) / 255.0;
@@ -167,9 +161,13 @@ impl AnimationTrack {
             Phase::Exiting | Phase::Idle => (ease_out_cubic(t), ease_out_cubic(t)),
         };
 
-        let alpha = lerp_f32(f32::from(self.start_alpha), f32::from(self.end_alpha), p_alpha)
-            .round()
-            .clamp(0.0, 255.0) as u8;
+        let alpha = lerp_f32(
+            f32::from(self.start_alpha),
+            f32::from(self.end_alpha),
+            p_alpha,
+        )
+        .round()
+        .clamp(0.0, 255.0) as u8;
         let y = lerp_f32(self.start_y as f32, self.end_y as f32, p_pos).round() as i32;
 
         FrameSample {
@@ -568,13 +566,7 @@ pub(super) fn start_exit(hwnd: HWND) {
 
     guard.generation = guard.generation.wrapping_add(1);
     let generation = guard.generation;
-    let track = AnimationTrack::new_exit(
-        Instant::now(),
-        anchor_x,
-        rest_y,
-        dpi,
-        (cur_alpha, cur_y),
-    );
+    let track = AnimationTrack::new_exit(Instant::now(), anchor_x, rest_y, dpi, (cur_alpha, cur_y));
     guard.phase = Phase::Exiting;
     guard.track = Some(track);
     guard.settled_alpha = cur_alpha;

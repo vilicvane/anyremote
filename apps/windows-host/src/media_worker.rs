@@ -70,10 +70,9 @@ impl Output {
 
     fn event(&self, event: Event) -> Result<()> {
         match &self.sink {
-            OutputSink::Stdout(writer) => media_ipc::write_event(
-                &mut *writer.lock().expect("media output poisoned"),
-                &event,
-            ),
+            OutputSink::Stdout(writer) => {
+                media_ipc::write_event(&mut *writer.lock().expect("media output poisoned"), &event)
+            }
             #[cfg(test)]
             OutputSink::Channel(tx) => {
                 let _ = tx.send(event);
@@ -1309,7 +1308,10 @@ mod tests {
                 pointer_attempts += 1;
                 let px = 40 + ((pointer_attempts as i32 * 9) % 860);
                 // Tab-bar row inside root client (y=20, above hover card at y=60..296).
-                if window_stream.wheel_pointer(latest_mapping_id, [px, 20]).is_ok() {
+                if window_stream
+                    .wheel_pointer(latest_mapping_id, [px, 20])
+                    .is_ok()
+                {
                     pointer_accepted += 1;
                 }
             }
@@ -1350,7 +1352,8 @@ mod tests {
                     Event::Invalidated { .. } => {
                         invalidations += 1;
                         // Realistic parent discover() + IPC configure delay (12 ms).
-                        pending_reconfig_at.get_or_insert(Instant::now() + Duration::from_millis(12));
+                        pending_reconfig_at
+                            .get_or_insert(Instant::now() + Duration::from_millis(12));
                     }
                     _ => {}
                 }
@@ -1399,13 +1402,25 @@ mod tests {
             p95,
             max_gap,
         );
-        assert_eq!(invalidations, 0, "sliding/resizing owned hover card must cause 0 invalidations");
-        assert_eq!(rejected_binds, 0, "WindowStream::bind_frame must accept 100% of frames");
+        assert_eq!(
+            invalidations, 0,
+            "sliding/resizing owned hover card must cause 0 invalidations"
+        );
+        assert_eq!(
+            rejected_binds, 0,
+            "WindowStream::bind_frame must accept 100% of frames"
+        );
         assert_eq!(
             pointer_accepted, pointer_attempts,
             "120 Hz PointerMove over root tab bar must succeed 100% during hover-card animation"
         );
-        assert!(fps >= 45.0, "expected >= 45 FPS during 60 FPS hover-card animation, got {fps:.1}");
-        assert!(max_gap <= 80, "expected max inter-frame gap <= 80 ms, got {max_gap} ms");
+        assert!(
+            fps >= 45.0,
+            "expected >= 45 FPS during 60 FPS hover-card animation, got {fps:.1}"
+        );
+        assert!(
+            max_gap <= 80,
+            "expected max inter-frame gap <= 80 ms, got {max_gap} ms"
+        );
     }
 }

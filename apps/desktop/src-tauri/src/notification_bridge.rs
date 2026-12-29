@@ -694,12 +694,12 @@ mod tests {
             "Alice <VIP> & Bob",
             &["Hello \"world\"".into(), "Line 2 'ok'".into()],
             Some("微信"),
-            "wsh-station",
+            "work-pc",
             Some("file:///C:/cache/icon-01.png"),
             anyremote_debug_client::UiLocale::ZhCn,
         );
         assert!(xml.contains(r#"launch="r2-n-1-5-42""#));
-        assert!(xml.contains(r#"title="微信（远端 · wsh-station）""#));
+        assert!(xml.contains(r#"title="微信（远端 · work-pc）""#));
         assert!(xml.contains(
             r#"<image placement="appLogoOverride" src="file:///C:/cache/icon-01.png"/>"#
         ));
@@ -711,22 +711,22 @@ mod tests {
             "系统通知",
             &[],
             None,
-            "wsh-station",
+            "work-pc",
             None,
             anyremote_debug_client::UiLocale::ZhCn,
         );
-        assert!(untitled_app.contains("<text>系统通知（远端 · wsh-station）</text>"));
+        assert!(untitled_app.contains("<text>系统通知（远端 · work-pc）</text>"));
         assert!(!untitled_app.contains("<header "));
         let xml_en = build_toast_xml_for_locale(
             "r2-n-1-5-44",
             "New message",
             &[],
             Some("Mail"),
-            "wsh-station",
+            "work-pc",
             None,
             anyremote_debug_client::UiLocale::En,
         );
-        assert!(xml_en.contains(r#"title="Mail (Remote · wsh-station)""#));
+        assert!(xml_en.contains(r#"title="Mail (Remote · work-pc)""#));
         assert!(xml_en.contains("<text>New message</text>"));
         assert_eq!(group_for_attempt(7), "r7");
         assert_eq!(tag_for_notification(152222), "n152222");

@@ -131,6 +131,13 @@ export const exclusiveReadinessSchema = z.object({
   rdsServiceAvailable: z.boolean(),
   rdsAllowed: z.boolean(),
   ready: z.boolean(),
+  hostBinaryFound: z.boolean().default(true),
+  tipRegistered: z.boolean().default(true),
+  serviceUpdateAvailable: z.boolean().default(false),
+  serviceUpdateReasons: z.array(z.string()).default([]),
+  installedHostVersion: z.string().nullable().optional().default(null),
+  installedHostBuild: z.string().nullable().optional().default(null),
+  bundledAppVersion: z.string().optional().default(''),
 });
 export type ExclusiveReadiness = z.infer<typeof exclusiveReadinessSchema>;
 
@@ -202,6 +209,15 @@ export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),
   value: z.number().int().min(0).max(100),
 });
+export const backendCompatibilitySchema = z.object({
+  state: z.enum(['compatible', 'hostOlder', 'clientOlder']),
+  hostVersion: z.string().nullable().optional(),
+  clientVersion: z.string(),
+  hostBuild: z.string().nullable().optional(),
+  protocolVersion: z.number().int().nonnegative(),
+});
+export type BackendCompatibility = z.infer<typeof backendCompatibilitySchema>;
+
 const backendSchema = z.object({
   id,
   name: z.string(),
@@ -227,6 +243,7 @@ const backendSchema = z.object({
     .object({ targetId: id, token: id, enabled: z.boolean() })
     .nullable()
     .default(null),
+  compatibility: backendCompatibilitySchema.nullable().optional(),
 });
 const applicationSchema = z.object({
   id,

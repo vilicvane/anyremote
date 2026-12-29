@@ -188,13 +188,12 @@ fn parse_cli() -> Result<Cli> {
                 size = [w.parse()?, h.parse()?];
             }
             "--seconds" => {
-                seconds = args
-                    .next()
-                    .context("--seconds requires integer")?
-                    .parse()?;
+                seconds = args.next().context("--seconds requires integer")?.parse()?;
             }
             "--skip-terminal" => skip_terminal = true,
-            "--json" => json_out = Some(PathBuf::from(args.next().context("--json requires path")?)),
+            "--json" => {
+                json_out = Some(PathBuf::from(args.next().context("--json requires path")?))
+            }
             "--check-gates" => check_gates = true,
             other => anyhow::bail!("unknown argument: {other}"),
         }
@@ -281,10 +280,7 @@ fn make_mapping(size: [u32; 2]) -> ViewMapping {
 
 #[cfg(windows)]
 fn make_identities() -> Result<(Identity, Identity)> {
-    let dir = std::env::temp_dir().join(format!(
-        "anyremote-media-bench-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("anyremote-media-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     anyremote_session::generate_identity_pair(&dir)?;
     let server = Identity::load(&dir.join("server.json"))?;
@@ -387,7 +383,8 @@ fn run_terminal_quality_test(
         .to_bgra(dec_nv12.image())?
         .crop([0, 0], size)?
         .readback()?;
-    let background_static_psnr_db = psnr_bgra(&bg_ref, &bg_decoded, size, Some(scene.upper_static_roi));
+    let background_static_psnr_db =
+        psnr_bgra(&bg_ref, &bg_decoded, size, Some(scene.upper_static_roi));
 
     // 2. Promote Background -> Active: mirror `MediaStream::set_video_tier(Active)` +
     //    `encoder_worker`'s `major_idr_upgrade` clean reconfigure + 120 ms idle settle
@@ -445,7 +442,12 @@ fn run_terminal_quality_test(
     let popup_size = [size[0] + 10, size[1] + 6];
     let popup_scene = TerminalScene::new(popup_size);
     let popup_ref = popup_scene.render(10, 0);
-    let popup_img = device.upload(PixelFormat::Bgra8, popup_size, &popup_ref, popup_size[0] * 4)?;
+    let popup_img = device.upload(
+        PixelFormat::Bgra8,
+        popup_size,
+        &popup_ref,
+        popup_size[0] * 4,
+    )?;
     let (p_mean, p_peak) = bitrate_for_size_codec_scaled(popup_size, VideoTier::Active, codec, 100);
     enc.reconfigure(
         StreamDescription {
@@ -510,12 +512,8 @@ fn run_terminal_quality_test(
             scroll_psnrs.push(psnr_bgra(&scroll_ref, &dec_bgra, size, None));
         }
     }
-    let scroll_min_psnr_db = scroll_psnrs
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let scroll_mean_psnr_db =
-        scroll_psnrs.iter().sum::<f64>() / scroll_psnrs.len().max(1) as f64;
+    let scroll_min_psnr_db = scroll_psnrs.iter().copied().fold(f64::INFINITY, f64::min);
+    let scroll_mean_psnr_db = scroll_psnrs.iter().sum::<f64>() / scroll_psnrs.len().max(1) as f64;
 
     Ok(TerminalQualityReport {
         profile: "local-gpu".to_owned(),
@@ -664,7 +662,9 @@ async fn run_concurrent_av(
 
     let total_video_frames = seconds * 60;
     let idle_ticks = if video_pool.kind == WorkloadKind::IdleScrollBurst {
-        (total_video_frames * 2 / 5).max(120).min(total_video_frames.saturating_sub(60))
+        (total_video_frames * 2 / 5)
+            .max(120)
+            .min(total_video_frames.saturating_sub(60))
     } else {
         0
     };
@@ -680,8 +680,7 @@ async fn run_concurrent_av(
         slot: usize,
         is_active: bool,
     }
-    let capture_times: Arc<Mutex<HashMap<u64, CaptureInfo>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let capture_times: Arc<Mutex<HashMap<u64, CaptureInfo>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // ---- Client-side Audio Receiver + Production AudioReorder + AppDecoder + SoftwareSink ----
     let audio_rx_seqs = Arc::new(Mutex::new(std::collections::HashSet::<u64>::new()));
@@ -767,21 +766,19 @@ async fn run_concurrent_av(
                 match decoder.decode_native(&packet, wait) {
                     Ok(decoded) => {
                         let presented_at = Instant::now();
-                        let this_dec_ms =
-                            presented_at.saturating_duration_since(dec_start).as_secs_f64() * 1000.0;
-                        let cap_info = dec_capture_times
-                            .lock()
-                            .unwrap()
-                            .remove(&header.mapping_id);
+                        let this_dec_ms = presented_at
+                            .saturating_duration_since(dec_start)
+                            .as_secs_f64()
+                            * 1000.0;
+                        let cap_info = dec_capture_times.lock().unwrap().remove(&header.mapping_id);
                         if let Some(info) = cap_info
                             && info.is_active
                         {
                             delivered += 1;
                             dec_ms.push(this_dec_ms);
                             if let Some(prev) = last_present {
-                                gap_ms.push(
-                                    presented_at.duration_since(prev).as_secs_f64() * 1000.0,
-                                );
+                                gap_ms
+                                    .push(presented_at.duration_since(prev).as_secs_f64() * 1000.0);
                             }
                             last_present = Some(presented_at);
                             e2e_ms.push(
@@ -790,9 +787,7 @@ async fn run_concurrent_av(
                                     .as_secs_f64()
                                     * 1000.0,
                             );
-                            if (delivered == 1
-                                || delivered.is_multiple_of(20)
-                                || header.keyframe)
+                            if (delivered == 1 || delivered.is_multiple_of(20) || header.keyframe)
                                 && let Some(ref_bgra) = dec_pool.cpu_refs.get(&info.slot)
                             {
                                 let bgra = converter
@@ -1118,9 +1113,7 @@ async fn run_concurrent_av(
     let mut generated_done = false;
     let mut drain_deadline: Option<Instant> = None;
     while !generated_done || encoder_busy || in_flight_count > 0 {
-        if generated_done
-            && drain_deadline.is_some_and(|dl| Instant::now() >= dl)
-        {
+        if generated_done && drain_deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
         let in_idle = ticks_emitted < idle_ticks;
@@ -1509,7 +1502,11 @@ async fn run_concurrent_av(
         hitches_gt_33ms,
         hitches_gt_50ms,
         stalls_gt_100ms,
-        psnr_min_db: if psnr_min_db.is_finite() { psnr_min_db } else { 0.0 },
+        psnr_min_db: if psnr_min_db.is_finite() {
+            psnr_min_db
+        } else {
+            0.0
+        },
         psnr_mean_db,
         wire_mbps: (wire_bytes as f64 * 8.0) / (elapsed * 1_000_000.0),
         rate_scale_min_pct: tracker.scale_min,
@@ -1545,7 +1542,15 @@ async fn run_concurrent_av(
             buf_samples[idx.min(buf_samples.len() - 1)]
         }
     };
-    let (skipped_reorder, plc_frames, gap_resets, underruns, silence_fill_ms, overrun_ms, final_target_ms) = {
+    let (
+        skipped_reorder,
+        plc_frames,
+        gap_resets,
+        underruns,
+        silence_fill_ms,
+        overrun_ms,
+        final_target_ms,
+    ) = {
         let guard = audio_decoder_state.lock().unwrap();
         (
             guard.0.skipped_packets(),
@@ -1653,7 +1658,10 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
             run.workload, run.profile, run.video.codec, run.video.transport
         );
         if run.video.codec_fallbacks > 0 {
-            failures.push(format!("[{tag}] codec decode fallbacks = {}", run.video.codec_fallbacks));
+            failures.push(format!(
+                "[{tag}] codec decode fallbacks = {}",
+                run.video.codec_fallbacks
+            ));
         }
         if run.video.quic_stream_data_blocked > 0 {
             failures.push(format!(
@@ -1666,10 +1674,16 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
         match run.profile.as_str() {
             "lan-clean" => {
                 if run.video.delivered_fps < 55.0 {
-                    failures.push(format!("[{tag}] LAN FPS {:.1} < 55.0", run.video.delivered_fps));
+                    failures.push(format!(
+                        "[{tag}] LAN FPS {:.1} < 55.0",
+                        run.video.delivered_fps
+                    ));
                 }
                 if run.video.e2e_p95_ms > 25.0 {
-                    failures.push(format!("[{tag}] LAN E2E p95 {:.1}ms > 25ms", run.video.e2e_p95_ms));
+                    failures.push(format!(
+                        "[{tag}] LAN E2E p95 {:.1}ms > 25ms",
+                        run.video.e2e_p95_ms
+                    ));
                 }
                 if run.audio.underruns > 0 || run.audio.waveform_glitches > 0 {
                     failures.push(format!(
@@ -1695,10 +1709,16 @@ fn check_acceptance_gates(suite: &FullSuiteReport) -> Vec<String> {
                 let max_e2e_p95 = if is_photo { 65.0 } else { 55.0 };
                 let min_psnr = if is_photo { 32.0 } else { 40.0 };
                 if run.video.delivered_fps < min_fps {
-                    failures.push(format!("[{tag}] Wi-Fi FPS {:.1} < {min_fps:.1}", run.video.delivered_fps));
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi FPS {:.1} < {min_fps:.1}",
+                        run.video.delivered_fps
+                    ));
                 }
                 if run.video.e2e_p95_ms > max_e2e_p95 {
-                    failures.push(format!("[{tag}] Wi-Fi E2E p95 {:.1}ms > {max_e2e_p95:.1}ms", run.video.e2e_p95_ms));
+                    failures.push(format!(
+                        "[{tag}] Wi-Fi E2E p95 {:.1}ms > {max_e2e_p95:.1}ms",
+                        run.video.e2e_p95_ms
+                    ));
                 }
                 if !is_photo && run.video.rate_scale_min_pct < 85 {
                     failures.push(format!(
@@ -1915,7 +1935,9 @@ async fn main() -> Result<()> {
     };
 
     if !cli.skip_terminal {
-        println!("\n--- [1] High-DPI Terminal Sharpness, Background->Active Promotion & Popup Resize ---");
+        println!(
+            "\n--- [1] High-DPI Terminal Sharpness, Background->Active Promotion & Popup Resize ---"
+        );
         println!(
             "{:<6} | {:>9} | {:>10} | {:>10} | {:>7} | {:>9} | {:>10} | {:>9}",
             "Codec", "BgPSNR", "ActPSNR", "BluePSNR", "Popup", "ScrMin", "ScrMean", "IDR_KB"
@@ -1931,7 +1953,11 @@ async fn main() -> Result<()> {
                 r.background_static_psnr_db,
                 r.promoted_static_psnr_db,
                 r.promoted_blue_link_psnr_db,
-                if r.resize_popup_succeeded { "PASS" } else { "FAIL" },
+                if r.resize_popup_succeeded {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
                 r.scroll_min_psnr_db,
                 r.scroll_mean_psnr_db,
                 r.active_idr_bytes as f64 / 1024.0,

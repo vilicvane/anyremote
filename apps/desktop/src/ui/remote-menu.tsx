@@ -3,6 +3,7 @@ import {
   AppWindow,
   ArrowLeft,
   Ellipsis,
+  LogOut,
   Monitor,
   MonitorUp,
   Pencil,
@@ -25,6 +26,7 @@ interface RemoteMenuProps {
   pending: ReadonlySet<string>;
   initialDisplayId?: string;
   onDisplay: (id: string) => void;
+  onCloseDisplay?: (id: string) => void;
   onDisplayActions: (id: string) => void;
   onToggleTrayIcon?: (icon: RemoteTrayIcon) => void;
   onConnect?: (id: string) => void;
@@ -93,6 +95,7 @@ export function RemoteMenu({
   pending,
   initialDisplayId,
   onDisplay,
+  onCloseDisplay,
   onDisplayActions,
   onToggleTrayIcon,
   onConnect,
@@ -181,6 +184,21 @@ export function RemoteMenu({
       <h2 id={heading} className="remote-menu-title">
         {backend.name}
       </h2>
+      {online &&
+        backend.compatibility &&
+        backend.compatibility.state !== 'compatible' && (
+          <p className="remote-menu-compat" role="status">
+            {backend.compatibility.state === 'hostOlder'
+              ? t.profiles.compatHostOlder(
+                  backend.compatibility.hostVersion,
+                  backend.compatibility.clientVersion,
+                )
+              : t.profiles.compatClientOlder(
+                  backend.compatibility.hostVersion,
+                  backend.compatibility.clientVersion,
+                )}
+          </p>
+        )}
       <div className="launcher-action-list remote-menu-list">
         {screens.map((screen, index) => {
           const label = screen.mapped
@@ -228,6 +246,24 @@ export function RemoteMenu({
                   )}
                 </span>
               </button>
+              {screen.mapped && onCloseDisplay && (
+                <button
+                  type="button"
+                  className="remote-menu-more remote-menu-exit-desktop"
+                  aria-label={
+                    multiple
+                      ? t.remoteMenu.exitDesktopFor(identity)
+                      : t.remoteMenu.exitDesktop
+                  }
+                  title={t.remoteMenu.exitDesktop}
+                  aria-disabled={busy}
+                  onClick={() => {
+                    if (!busy) onCloseDisplay(screen.id);
+                  }}
+                >
+                  <LogOut aria-hidden="true" />
+                </button>
+              )}
               {screen.mapped && (
                 <button
                   type="button"

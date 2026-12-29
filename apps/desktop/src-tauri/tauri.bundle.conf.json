@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "../../windows-audio-render/THIRD-PARTY.txt": "licenses/opus.txt",
+      "host-bundle/anyremote-windows-host.exe": "host/anyremote-windows-host.exe",
+      "host-bundle/anyremote-windows-input-broker.exe": "host/anyremote-windows-input-broker.exe",
+      "host-bundle/anyremote-windows-text-service.exe": "host/anyremote-windows-text-service.exe",
+      "host-bundle/anyremote_windows_text_tip.dll": "host/anyremote_windows_text_tip.dll"
+    }
+  }
+}

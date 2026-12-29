@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Internal QUIC session, pairing, and control protocol for AnyRemote"
 publish = false
 
 [dependencies]

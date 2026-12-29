@@ -77,7 +77,15 @@ impl TerminalScene {
         }
         // Horizontal separator above status bar
         let sep_y = h.saturating_sub(130);
-        fill_rect(&mut bgra, size, 24, sep_y, w.saturating_sub(48), 2, [0x50, 0x50, 0x50, 0xFF]);
+        fill_rect(
+            &mut bgra,
+            size,
+            24,
+            sep_y,
+            w.saturating_sub(48),
+            2,
+            [0x50, 0x50, 0x50, 0xFF],
+        );
 
         Self {
             size,
@@ -119,9 +127,25 @@ impl TerminalScene {
         };
         // Animate bottom status bar (identical to Claude/CLI spinner in screenshot).
         let status_y = h.saturating_sub(100);
-        fill_rect(&mut out, self.size, 24, status_y, w.saturating_sub(48), 72, [0x1E, 0x1E, 0x1E, 0xFF]);
+        fill_rect(
+            &mut out,
+            self.size,
+            24,
+            status_y,
+            w.saturating_sub(48),
+            72,
+            [0x1E, 0x1E, 0x1E, 0xFF],
+        );
         let bar_x = 32 + ((index * 19) % w.saturating_sub(460).max(1));
-        fill_rect(&mut out, self.size, bar_x, status_y + 8, 220, 12, [0xF0, 0xD0, 0x60, 0xFF]);
+        fill_rect(
+            &mut out,
+            self.size,
+            bar_x,
+            status_y + 8,
+            220,
+            12,
+            [0xF0, 0xD0, 0x60, 0xFF],
+        );
         draw_glyph_run(
             &mut out,
             self.size,
@@ -204,7 +228,15 @@ impl MotionVideoGenerator {
         // High-contrast moving UI card + crisp text overlay (HUD / subtitles).
         let card_x = 80 + ((frame_idx * 9) % w.saturating_sub(720).max(1));
         let card_y = 80 + ((frame_idx * 5) % h.saturating_sub(260).max(1));
-        fill_rect(&mut bgra, self.size, card_x, card_y, 600, 140, [0x22, 0x22, 0x22, 0xFF]);
+        fill_rect(
+            &mut bgra,
+            self.size,
+            card_x,
+            card_y,
+            600,
+            140,
+            [0x22, 0x22, 0x22, 0xFF],
+        );
         draw_glyph_run(
             &mut bgra,
             self.size,
@@ -253,11 +285,27 @@ impl PhotoMasonryScrollGenerator {
         let mut chrome_bgra = vec![0u8; w as usize * h as usize * 4];
         fill_rect(&mut chrome_bgra, size, 0, 0, w, h, [0x14, 0x14, 0x14, 0xFF]);
         // Brand pill + nav items on left sidebar.
-        fill_rect(&mut chrome_bgra, size, 28, 32, 92, 38, [0x3B, 0x24, 0xFF, 0xFF]);
+        fill_rect(
+            &mut chrome_bgra,
+            size,
+            28,
+            32,
+            92,
+            38,
+            [0x3B, 0x24, 0xFF, 0xFF],
+        );
         for row in 0..8u32 {
             let y = 128 + row * 72;
             if y + 40 < h {
-                fill_rect(&mut chrome_bgra, size, 28, y, 28, 28, [0x60, 0x60, 0x60, 0xFF]);
+                fill_rect(
+                    &mut chrome_bgra,
+                    size,
+                    28,
+                    y,
+                    28,
+                    28,
+                    [0x60, 0x60, 0x60, 0xFF],
+                );
                 draw_glyph_run(
                     &mut chrome_bgra,
                     size,
@@ -435,9 +483,9 @@ fn draw_photo_card(
             let dy = ly as i32 - cy;
             let dist_sq = dx * dx + dy * dy;
             let in_subject = dist_sq < radius_sq;
-            let ripple = ((((lx.wrapping_mul(3) + ly.wrapping_mul(5) + seed * 17) >> 3) & 31) as i32
-                - 16)
-                + ((((lx ^ (ly.wrapping_mul(2))) + seed * 11) & 15) as i32 - 8);
+            let ripple =
+                ((((lx.wrapping_mul(3) + ly.wrapping_mul(5) + seed * 17) >> 3) & 31) as i32 - 16)
+                    + ((((lx ^ (ly.wrapping_mul(2))) + seed * 11) & 15) as i32 - 8);
             let blend = ((fx * 2 + fy * 3) / 5).min(255) as i32;
             let mut ch = [0u8; 3];
             for i in 0..3 {
@@ -523,7 +571,15 @@ fn draw_photo_card(
             false,
         );
         // Author avatar + name.
-        fill_rect(bgra, size, x0 + 8, cap_y + 58, 22, 22, [accent[0], accent[1], accent[2], 0xFF]);
+        fill_rect(
+            bgra,
+            size,
+            x0 + 8,
+            cap_y + 58,
+            22,
+            22,
+            [accent[0], accent[1], accent[2], 0xFF],
+        );
         draw_glyph_run(
             bgra,
             size,

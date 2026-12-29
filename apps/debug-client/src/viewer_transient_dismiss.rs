@@ -13,9 +13,9 @@ use windows::Win32::{
     Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, GetWindowRect, HC_ACTION, HHOOK, IsWindow, IsWindowVisible,
-        MSLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
-        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        CallNextHookEx, GetWindowRect, HC_ACTION, HHOOK, IsWindow, IsWindowVisible, MSLLHOOKSTRUCT,
+        PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN,
+        WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
     },
 };
 
@@ -172,9 +172,8 @@ mod tests {
             UI::{
                 HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
                 WindowsAndMessaging::{
-                    CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNA, ShowWindow,
-                    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                    WS_POPUP,
+                    CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNA, ShowWindow, WM_LBUTTONUP,
+                    WM_MOUSEMOVE, WM_MOUSEWHEEL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
                 },
             },
         },

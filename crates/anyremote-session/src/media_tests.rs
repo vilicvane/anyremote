@@ -217,8 +217,8 @@ async fn hevc_irap_and_delta_frames_roundtrip_and_validate_recovery_nals() {
     let mut idr = frame(None);
     idr.header.codec = VideoCodec::Hevc;
     idr.h264 = vec![
-        0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01,
-        0xc0, 0, 0, 0, 1, 0x26, 0x01, 0xaf,
+        0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0xc0,
+        0, 0, 0, 1, 0x26, 0x01, 0xaf,
     ];
     let mut wire = Vec::new();
     write_frame(&mut wire, &idr).await.unwrap();

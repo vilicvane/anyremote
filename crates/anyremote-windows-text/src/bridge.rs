@@ -518,7 +518,11 @@ mod tests {
     fn request_atom_reuses_released_slot_and_retires_tainted_slot() {
         let first = RequestAtom::allocate().expect("allocate first request atom");
         let first_slot = first.slot;
-        assert!(first.name.starts_with(&format!("Local\\AnyRemote.Text.{}.", std::process::id())));
+        assert!(
+            first
+                .name
+                .starts_with(&format!("Local\\AnyRemote.Text.{}.", std::process::id()))
+        );
         drop(first);
 
         let reused = RequestAtom::allocate().expect("reuse clean request slot");

@@ -425,7 +425,10 @@ fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_los
     for s in 6..=12 {
         assert!(reorder.push(pkt(s)).is_empty());
     }
-    assert_eq!(seqs(reorder.push(pkt(13))), vec![6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        seqs(reorder.push(pkt(13))),
+        vec![6, 7, 8, 9, 10, 11, 12, 13]
+    );
     // Stale packet 5 arriving afterward is ignored.
     assert!(reorder.push(pkt(5)).is_empty());
     assert_eq!(reorder.skipped_packets(), 1);

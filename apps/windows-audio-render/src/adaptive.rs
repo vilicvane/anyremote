@@ -470,8 +470,7 @@ impl AdaptivePacer {
             let hist_start = self.history.len() - OVERLAP_FRAMES;
             let hist_quiet = (hist_start..self.history.len()).all(|i| {
                 let f = self.history[i];
-                f[0].unsigned_abs() <= QUIET_SPLICE_PEAK
-                    && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
+                f[0].unsigned_abs() <= QUIET_SPLICE_PEAK && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
             });
             let queue_quiet = (0..OVERLAP_FRAMES).all(|i| {
                 queue.peek_frame(i).is_some_and(|f| {
@@ -493,7 +492,8 @@ impl AdaptivePacer {
         // Build unified timeline: [history tail (MAX_LAG_FRAMES) | queue head (OVERLAP_FRAMES)].
         self.wsola_buf.clear();
         let skip = self.history.len() - MAX_LAG_FRAMES;
-        self.wsola_buf.extend(self.history.iter().skip(skip).copied());
+        self.wsola_buf
+            .extend(self.history.iter().skip(skip).copied());
         queue.peek_frames_into(OVERLAP_FRAMES, &mut self.wsola_buf);
         if self.wsola_buf.len() < MAX_LAG_FRAMES + OVERLAP_FRAMES {
             return;
@@ -548,8 +548,7 @@ impl AdaptivePacer {
         let head_quiet = self.wsola_buf[..SILENCE_SPLICE_FRAMES + OVERLAP_FRAMES]
             .iter()
             .all(|f| {
-                f[0].unsigned_abs() <= QUIET_SPLICE_PEAK
-                    && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
+                f[0].unsigned_abs() <= QUIET_SPLICE_PEAK && f[1].unsigned_abs() <= QUIET_SPLICE_PEAK
             });
         if head_quiet {
             queue.discard_frames(SILENCE_SPLICE_FRAMES);
@@ -595,7 +594,8 @@ impl AdaptivePacer {
         }
         self.wsola_buf.clear();
         let skip = self.history.len() - HISTORY_CAPACITY_FRAMES;
-        self.wsola_buf.extend(self.history.iter().skip(skip).copied());
+        self.wsola_buf
+            .extend(self.history.iter().skip(skip).copied());
         let tail_start = HISTORY_CAPACITY_FRAMES - OVERLAP_FRAMES;
         let template = &self.wsola_buf[tail_start..HISTORY_CAPACITY_FRAMES];
         let quiet = template.iter().all(|f| {
@@ -635,7 +635,8 @@ impl AdaptivePacer {
         // so both ends are phase-matched to `history.back()`.
         let cont_start = HISTORY_CAPACITY_FRAMES - best_lag;
         for i in 0..best_lag {
-            self.pending_splice.push_back(self.wsola_buf[cont_start + i]);
+            self.pending_splice
+                .push_back(self.wsola_buf[cont_start + i]);
         }
         true
     }
@@ -748,7 +749,11 @@ fn find_best_compress_lag(buf: &[[i16; 2]], template: &[[i16; 2]]) -> (usize, f6
     let mut best_lag = best_coarse;
     let mut exact_score = f64::NEG_INFINITY;
     for candidate_lag in lo..=hi {
-        let score = stereo_ncc(template, &buf[candidate_lag..candidate_lag + OVERLAP_FRAMES], 1);
+        let score = stereo_ncc(
+            template,
+            &buf[candidate_lag..candidate_lag + OVERLAP_FRAMES],
+            1,
+        );
         if score > exact_score {
             exact_score = score;
             best_lag = candidate_lag;
@@ -839,7 +844,10 @@ impl SoftwareSink {
     ) -> SinkTick {
         let padding = (self.ring_pcm.len() / FRAME_BYTES) as u32;
         let free = self.ring_capacity.saturating_sub(padding);
-        let queued = self.queue.frames().saturating_add(self.pacer.pending_frames());
+        let queued = self
+            .queue
+            .frames()
+            .saturating_add(self.pacer.pending_frames());
 
         if self.started && padding == 0 && queued == 0 {
             let _ = self.pacer.on_empty_ring();
@@ -857,9 +865,12 @@ impl SoftwareSink {
         };
 
         if desired_fill > 0 {
-            let produced =
-                self.pacer
-                    .pull_into(&mut self.queue, desired_fill as usize, padding, &mut self.scratch);
+            let produced = self.pacer.pull_into(
+                &mut self.queue,
+                desired_fill as usize,
+                padding,
+                &mut self.scratch,
+            );
             if produced > 0 {
                 self.ring_pcm.extend(&self.scratch);
                 self.rendered_frames = self.rendered_frames.saturating_add(produced as u64);
@@ -921,7 +932,7 @@ impl SoftwareSink {
         self.overrun_dropped_frames
     }
 
-    /// Total active-audio underruns recorded by [`AdaptivePacer`].
+    /// Total active-audio underruns recorded by `AdaptivePacer`.
     pub fn underruns(&self) -> u64 {
         self.pacer.underruns()
     }
@@ -940,10 +951,10 @@ mod tests {
         (start..start + frames)
             .flat_map(|i| {
                 let t = i as f64 / 48_000.0;
-                let l = ((t * 440.0 * std::f64::consts::TAU).sin() * f64::from(amplitude))
-                    .round() as i16;
-                let r = ((t * 660.0 * std::f64::consts::TAU).sin() * f64::from(amplitude))
-                    .round() as i16;
+                let l = ((t * 440.0 * std::f64::consts::TAU).sin() * f64::from(amplitude)).round()
+                    as i16;
+                let r = ((t * 660.0 * std::f64::consts::TAU).sin() * f64::from(amplitude)).round()
+                    as i16;
                 [l, r].into_iter().flat_map(i16::to_le_bytes)
             })
             .collect()
@@ -1058,8 +1069,9 @@ mod tests {
         // Verify zero clicks/pops (adjacent delta stays far below click threshold).
         let mut max_delta = 0i32;
         for frame in 1..(rendered_i16.len() / 2) {
-            let dl = (i32::from(rendered_i16[frame * 2]) - i32::from(rendered_i16[(frame - 1) * 2]))
-                .abs();
+            let dl = (i32::from(rendered_i16[frame * 2])
+                - i32::from(rendered_i16[(frame - 1) * 2]))
+            .abs();
             let dr = (i32::from(rendered_i16[frame * 2 + 1])
                 - i32::from(rendered_i16[(frame - 1) * 2 + 1]))
             .abs();

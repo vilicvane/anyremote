@@ -13,6 +13,8 @@ macro_rules! diagnostic {
 }
 
 mod client_log;
+#[cfg(windows)]
+mod desktop_bar;
 mod host;
 mod icons;
 mod launcher;
@@ -89,6 +91,7 @@ fn main() {
                     let profiles = profile_commands::Profiles::new(config_dir);
                     profiles.initialize(app.handle());
                     app.manage(profiles);
+                    desktop_bar::init(app.handle());
                     notification_bridge::init(app.handle());
                 }
                 #[cfg(windows)]

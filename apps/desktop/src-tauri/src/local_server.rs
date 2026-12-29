@@ -7,10 +7,11 @@
 use crate::{host::authorize, profiles::save_pairing_bundle_file};
 use anyremote_session::{Identity, ServerTrust, format_pairing_uri, pairing::unix_now_ms};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -70,8 +71,18 @@ const SERVICE_NAME: &str = "AnyRemoteServer";
 const SERVER_CONFIG_FILE: &str = "server-config.json";
 const HOST_STATUS_FILE: &str = "host-status.json";
 const SERVICE_STATUS_FILE: &str = "service-status.json";
+const INSTALLED_MANIFEST_FILE: &str = "installed-manifest.json";
 const SERVICE_COMMAND_FILE: &str = "service-command.json";
 const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
+const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+const TIP_CLSID_INPROC_SUBKEY: &str =
+    r"Software\Classes\CLSID\{E09D810A-12EB-4381-9A61-11E23AC0F66D}\InprocServer32";
+const HOST_BUNDLE_BINARIES: [&str; 4] = [
+    "anyremote-windows-host.exe",
+    "anyremote-windows-input-broker.exe",
+    "anyremote-windows-text-service.exe",
+    "anyremote_windows_text_tip.dll",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +105,8 @@ pub struct ServerConfig {
     pub exclusive_domain: Option<String>,
     #[serde(default)]
     pub owner_sid: Option<String>,
+    #[serde(default)]
+    pub config_schema_version: u32,
 }
 
 impl Default for ServerConfig {
@@ -138,6 +151,7 @@ impl Default for ServerConfig {
             exclusive_user,
             exclusive_domain,
             owner_sid: current_user_sid().ok(),
+            config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
         }
     }
 }
@@ -181,6 +195,12 @@ struct HostStatusRecord {
     started_at_ms: u64,
     updated_at_ms: u64,
     active_clients: Vec<ActiveClientRecord>,
+    #[serde(default)]
+    host_version: Option<String>,
+    #[serde(default)]
+    host_build: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +225,27 @@ struct ServiceStatusRecord {
     updated_at_ms: u64,
     run_id: Option<String>,
     last_error: Option<String>,
+    #[serde(default)]
+    host_version: Option<String>,
+    #[serde(default)]
+    host_build: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledHostManifestRecord {
+    #[serde(default)]
+    host_version: Option<String>,
+    #[serde(default)]
+    host_build: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
+    #[serde(default)]
+    config_schema_version: u32,
+    #[serde(default)]
+    tip_registered: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -237,6 +278,13 @@ pub struct ExclusiveReadiness {
     pub rds_service_available: bool,
     pub rds_allowed: bool,
     pub ready: bool,
+    pub host_binary_found: bool,
+    pub tip_registered: bool,
+    pub service_update_available: bool,
+    pub service_update_reasons: Vec<String>,
+    pub installed_host_version: Option<String>,
+    pub installed_host_build: Option<String>,
+    pub bundled_app_version: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -785,21 +833,33 @@ fn choose_newest_existing_binary(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     best.map(|(path, _)| path)
 }
 
-fn find_host_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("ANYREMOTE_HOST_EXECUTABLE") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
+fn find_bundled_host_binary_from(
+    exe: Option<&Path>,
+    env_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = env_override
+        && explicit.is_file()
+    {
+        return Some(explicit.to_path_buf());
     }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("anyremote-windows-host.exe"));
+            // Packaged NSIS / release resource layout (`<install-dir>\host\anyremote-windows-host.exe`).
+            let bundled = dir.join("host").join("anyremote-windows-host.exe");
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+            // Flat portable directory layout (`<dir>\anyremote-windows-host.exe`).
+            let sibling = dir.join("anyremote-windows-host.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
         }
+        // Development checkout layout (`<workspace>\target\{release,debug}\anyremote-windows-host.exe`).
+        let mut dev_candidates = Vec::new();
         for ancestor in exe.ancestors().take(7) {
             for profile in ["release", "debug"] {
-                candidates.push(
+                dev_candidates.push(
                     ancestor
                         .join("target")
                         .join(profile)
@@ -807,15 +867,157 @@ fn find_host_binary() -> Option<PathBuf> {
                 );
             }
         }
+        if let Some(found) = choose_newest_existing_binary(dev_candidates) {
+            return Some(found);
+        }
     }
-    if let Some(found) = choose_newest_existing_binary(candidates) {
-        return Some(found);
+    None
+}
+
+fn find_bundled_host_binary() -> Option<PathBuf> {
+    let env_override = std::env::var_os("ANYREMOTE_HOST_EXECUTABLE").map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    find_bundled_host_binary_from(exe.as_deref(), env_override.as_deref())
+}
+
+fn find_host_binary() -> Option<PathBuf> {
+    if let Some(bundled) = find_bundled_host_binary() {
+        return Some(bundled);
     }
     let staged = Path::new(SERVICE_ROOT)
         .join("protected")
         .join("bin")
         .join("anyremote-windows-host.exe");
     staged.is_file().then_some(staged)
+}
+
+fn query_registered_tip_dll() -> Option<PathBuf> {
+    let subkey = wide(TIP_CLSID_INPROC_SUBKEY);
+    let mut key = HKEY::default();
+    // SAFETY: read-only open of HKLM COM registration key for the AnyRemote TIP DLL.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let mut kind = Default::default();
+    let mut bytes = vec![0u8; 2048];
+    let mut len = bytes.len() as u32;
+    // SAFETY: query default REG_SZ value into bounded local buffer and close handle.
+    let status = unsafe {
+        let res = RegQueryValueExW(
+            key,
+            PCWSTR::null(),
+            None,
+            Some(&mut kind),
+            Some(bytes.as_mut_ptr()),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(key);
+        res
+    };
+    if status.is_err() || kind != REG_SZ || len < 2 {
+        return None;
+    }
+    let words = len as usize / 2;
+    let mut u16s = Vec::with_capacity(words);
+    for &chunk in bytes[..words * 2].as_chunks::<2>().0 {
+        u16s.push(u16::from_le_bytes(chunk));
+    }
+    if let Some(end) = u16s.iter().position(|&c| c == 0) {
+        u16s.truncate(end);
+    }
+    let text = String::from_utf16_lossy(&u16s);
+    let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text).trim();
+    let candidate = PathBuf::from(cleaned);
+    candidate.is_file().then_some(candidate)
+}
+
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn evaluate_service_update(
+    service_installed: bool,
+    bundled_host: Option<&Path>,
+    installed_bin_dir: &Path,
+    service_base_dir: &Path,
+    registered_tip: Option<&Path>,
+    config_schema_version: u32,
+    installed_protocol_version: Option<u32>,
+) -> (bool, Vec<String>) {
+    if !service_installed {
+        return (false, Vec::new());
+    }
+    let mut reasons = Vec::new();
+    if let Some(bundled_dir) = bundled_host.and_then(Path::parent) {
+        let mut binary_diff = false;
+        for name in HOST_BUNDLE_BINARIES {
+            let src = bundled_dir.join(name);
+            if !src.is_file() {
+                continue;
+            }
+            let dst = installed_bin_dir.join(name);
+            let same = dst.is_file()
+                && file_sha256(&src)
+                    .zip(file_sha256(&dst))
+                    .is_some_and(|(a, b)| a == b);
+            if !same {
+                binary_diff = true;
+                break;
+            }
+        }
+        if !binary_diff
+            && let Some(tip) = registered_tip
+            && tip.starts_with(service_base_dir)
+        {
+            let bundled_tip = bundled_dir.join("anyremote_windows_text_tip.dll");
+            if bundled_tip.is_file() {
+                let same = file_sha256(&bundled_tip)
+                    .zip(file_sha256(tip))
+                    .is_some_and(|(a, b)| a == b);
+                if !same {
+                    binary_diff = true;
+                }
+            }
+        }
+        if binary_diff {
+            reasons.push("binaries".to_owned());
+        }
+        if registered_tip.is_none()
+            && bundled_dir.join("anyremote_windows_text_tip.dll").is_file()
+            && bundled_dir
+                .join("anyremote-windows-text-service.exe")
+                .is_file()
+        {
+            reasons.push("textService".to_owned());
+        }
+    }
+    if installed_protocol_version.is_some_and(|v| v != anyremote_session::PROTOCOL_VERSION) {
+        reasons.push("protocol".to_owned());
+    }
+    if config_schema_version < CURRENT_CONFIG_SCHEMA_VERSION {
+        reasons.push("config".to_owned());
+    }
+    (!reasons.is_empty(), reasons)
 }
 
 fn candidate_endpoints(listen: &str) -> Vec<String> {
@@ -1092,14 +1294,54 @@ impl LocalServer {
             .unwrap_or_default()
     }
 
-    fn readiness(&self) -> ExclusiveReadiness {
+    fn readiness(
+        &self,
+        config: &ServerConfig,
+        svc_status: Option<&ServiceStatusRecord>,
+        host_status: Option<&HostStatusRecord>,
+        manifest: Option<&InstalledHostManifestRecord>,
+    ) -> ExclusiveReadiness {
         let (service_installed, service_running) = query_windows_service();
         let rds_service_available = query_rds_service_available();
         let rds_allowed = query_rds_allowed();
-        let credential_configured = Path::new(SERVICE_ROOT)
+        let service_root = Path::new(SERVICE_ROOT);
+        let credential_configured = service_root
             .join("protected")
             .join("credential.dpapi")
             .is_file();
+
+        let bundled_host = find_bundled_host_binary();
+        let host_binary_found = bundled_host.is_some()
+            || service_root
+                .join("protected")
+                .join("bin")
+                .join("anyremote-windows-host.exe")
+                .is_file();
+        let registered_tip = query_registered_tip_dll();
+        let installed_protocol_version = svc_status
+            .and_then(|s| s.protocol_version)
+            .or_else(|| host_status.and_then(|h| h.protocol_version))
+            .or_else(|| manifest.and_then(|m| m.protocol_version));
+        let installed_host_version = svc_status
+            .and_then(|s| s.host_version.clone())
+            .or_else(|| host_status.and_then(|h| h.host_version.clone()))
+            .or_else(|| manifest.and_then(|m| m.host_version.clone()));
+        let installed_host_build = svc_status
+            .and_then(|s| s.host_build.clone())
+            .or_else(|| host_status.and_then(|h| h.host_build.clone()))
+            .or_else(|| manifest.and_then(|m| m.host_build.clone()));
+        let schema_version = config
+            .config_schema_version
+            .max(manifest.map_or(0, |m| m.config_schema_version));
+        let (service_update_available, service_update_reasons) = evaluate_service_update(
+            service_installed,
+            bundled_host.as_deref(),
+            &service_root.join("protected").join("bin"),
+            service_root.parent().unwrap_or(service_root),
+            registered_tip.as_deref(),
+            schema_version,
+            installed_protocol_version,
+        );
 
         let ready = service_installed
             && service_running
@@ -1114,6 +1356,13 @@ impl LocalServer {
             rds_service_available,
             rds_allowed,
             ready,
+            host_binary_found,
+            tip_registered: registered_tip.is_some() || manifest.is_some_and(|m| m.tip_registered),
+            service_update_available,
+            service_update_reasons,
+            installed_host_version,
+            installed_host_build,
+            bundled_app_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }
 
@@ -1121,7 +1370,6 @@ impl LocalServer {
         let config = self.load_config();
         let trust = self.open_trust(&config.server_name)?;
         let (_, state_dir) = self.active_paths();
-        let readiness = self.readiness();
 
         let host_status = fs::read(state_dir.join(HOST_STATUS_FILE))
             .ok()
@@ -1129,6 +1377,15 @@ impl LocalServer {
         let svc_status = fs::read(state_dir.join(SERVICE_STATUS_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice::<ServiceStatusRecord>(&b).ok());
+        let manifest = fs::read(state_dir.join(INSTALLED_MANIFEST_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<InstalledHostManifestRecord>(&b).ok());
+        let readiness = self.readiness(
+            &config,
+            svc_status.as_ref(),
+            host_status.as_ref(),
+            manifest.as_ref(),
+        );
 
         let active_clients_raw = host_status
             .as_ref()
@@ -1284,6 +1541,7 @@ impl LocalServer {
                 .filter(|s| !s.is_empty())
                 .or(previous.exclusive_domain),
             owner_sid: previous.owner_sid.or_else(|| current_user_sid().ok()),
+            config_schema_version: previous.config_schema_version,
         };
 
         let (_, state_dir) = self.active_paths();
@@ -1663,23 +1921,106 @@ mod tests {
 
     #[test]
     fn resolve_session_account_normalizes_dot_domain_and_rejects_mismatch() {
-        let session = ("vilicvane".to_owned(), "WSH-STATION".to_owned());
+        let session = ("alice".to_owned(), "WORK-PC".to_owned());
         assert_eq!(
-            resolve_and_check_session_account(Some("vilicvane"), Some("."), Some(&session)),
-            Ok(("vilicvane".to_owned(), "WSH-STATION".to_owned()))
+            resolve_and_check_session_account(Some("alice"), Some("."), Some(&session)),
+            Ok(("alice".to_owned(), "WORK-PC".to_owned()))
         );
         assert_eq!(
             resolve_and_check_session_account(None, None, Some(&session)),
-            Ok(("vilicvane".to_owned(), "WSH-STATION".to_owned()))
+            Ok(("alice".to_owned(), "WORK-PC".to_owned()))
         );
         let wrong_user =
-            resolve_and_check_session_account(Some("other"), Some("WSH-STATION"), Some(&session))
+            resolve_and_check_session_account(Some("other"), Some("WORK-PC"), Some(&session))
                 .expect_err("wrong user must be rejected");
-        assert!(wrong_user.contains("WSH-STATION\\vilicvane"));
+        assert!(wrong_user.contains("WORK-PC\\alice"));
         let wrong_domain =
-            resolve_and_check_session_account(Some("vilicvane"), Some("OTHER-PC"), Some(&session))
+            resolve_and_check_session_account(Some("alice"), Some("OTHER-PC"), Some(&session))
                 .expect_err("wrong domain must be rejected");
-        assert!(wrong_domain.contains("WSH-STATION\\vilicvane"));
+        assert!(wrong_domain.contains("WORK-PC\\alice"));
+    }
+
+    #[test]
+    fn bundled_host_lookup_finds_clean_install_host_subfolder_without_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let install_dir = temp.path().join("AnyRemote");
+        let host_dir = install_dir.join("host");
+        fs::create_dir_all(&host_dir).expect("host dir");
+        let desktop_exe = install_dir.join("anyremote-desktop.exe");
+        let host_exe = host_dir.join("anyremote-windows-host.exe");
+        fs::write(&desktop_exe, b"desktop").expect("desktop");
+        fs::write(&host_exe, b"host").expect("host");
+
+        assert_eq!(
+            find_bundled_host_binary_from(Some(&desktop_exe), None),
+            Some(host_exe)
+        );
+    }
+
+    #[test]
+    fn evaluate_service_update_detects_binary_config_tip_and_protocol_drift() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bundled = temp.path().join("bundled");
+        let base = temp.path().join("ProgramData").join("AnyRemote");
+        let installed_bin = base.join("Server").join("protected").join("bin");
+        let tip_dir = base.join("text-service");
+        fs::create_dir_all(&bundled).expect("bundled");
+        fs::create_dir_all(&installed_bin).expect("installed_bin");
+        fs::create_dir_all(&tip_dir).expect("tip_dir");
+
+        for name in HOST_BUNDLE_BINARIES {
+            fs::write(bundled.join(name), format!("v2-{name}")).expect("write bundled");
+            fs::write(installed_bin.join(name), format!("v2-{name}")).expect("write installed");
+        }
+        let registered_tip = tip_dir.join("anyremote_windows_text_tip.dll");
+        fs::write(&registered_tip, "v2-anyremote_windows_text_tip.dll").expect("write tip");
+        let bundled_host = bundled.join("anyremote-windows-host.exe");
+
+        // Up-to-date installation reports zero updates.
+        let (needed, reasons) = evaluate_service_update(
+            true,
+            Some(&bundled_host),
+            &installed_bin,
+            &base,
+            Some(&registered_tip),
+            CURRENT_CONFIG_SCHEMA_VERSION,
+            Some(anyremote_session::PROTOCOL_VERSION),
+        );
+        assert!(!needed, "expected clean up-to-date state: {reasons:?}");
+
+        // Outdated host binary triggers "binaries".
+        fs::write(installed_bin.join("anyremote-windows-host.exe"), "v1-old").expect("old bin");
+        let (needed, reasons) = evaluate_service_update(
+            true,
+            Some(&bundled_host),
+            &installed_bin,
+            &base,
+            Some(&registered_tip),
+            CURRENT_CONFIG_SCHEMA_VERSION,
+            Some(anyremote_session::PROTOCOL_VERSION),
+        );
+        assert!(needed);
+        assert_eq!(reasons, vec!["binaries"]);
+
+        // Matching binaries, but outdated schema + missing TIP + protocol mismatch reports all three.
+        fs::write(
+            installed_bin.join("anyremote-windows-host.exe"),
+            "v2-anyremote-windows-host.exe",
+        )
+        .expect("restore bin");
+        let (needed, reasons) = evaluate_service_update(
+            true,
+            Some(&bundled_host),
+            &installed_bin,
+            &base,
+            None,
+            1,
+            Some(anyremote_session::PROTOCOL_VERSION + 1),
+        );
+        assert!(needed);
+        assert!(reasons.contains(&"textService".to_owned()));
+        assert!(reasons.contains(&"protocol".to_owned()));
+        assert!(reasons.contains(&"config".to_owned()));
     }
 
     #[test]

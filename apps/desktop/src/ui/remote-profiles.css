@@ -70,6 +70,19 @@
   font-size: 12px;
   color: var(--launcher-muted);
 }
+.remote-compat-hint {
+  color: #f59e0b;
+}
+.remote-menu-compat {
+  margin: 0 16px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, #f59e0b 35%, var(--launcher-line));
+  background: color-mix(in srgb, #f59e0b 10%, var(--launcher-surface));
+  color: var(--launcher-fg);
+  font-size: 12px;
+  line-height: 1.45;
+}
 .remote-profile-status {
   color: var(--launcher-muted);
   font-size: 12px;
@@ -636,6 +649,43 @@
 .server-banner-error {
   border-left-color: var(--launcher-danger);
   color: var(--launcher-danger);
+}
+
+.server-banner-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  border-left-color: #d97706;
+  background: color-mix(in srgb, #d97706 10%, var(--launcher-surface));
+}
+
+.server-update-copy {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.server-update-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--launcher-fg);
+}
+
+.server-update-body {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--launcher-muted);
+}
+
+.settings-badge-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex: none;
 }
 
 .server-card {

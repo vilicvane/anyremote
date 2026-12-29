@@ -551,4 +551,28 @@ fn exclusive_wakeup_keeps_connecting_status_polls_fast_and_respects_cancel_and_t
         "远端电脑正在本地使用此会话。"
     );
     assert!(remotes.entry("first").unwrap().waking_until.is_none());
+
+    // Protocol version mismatch must halt auto-reconnect and surface a clear upgrade prompt.
+    remotes.set_desired_online("first", true).unwrap();
+    let attempt9 = remotes.allocate().unwrap();
+    {
+        let entry = remotes.entry_mut("first").unwrap();
+        entry.session = Some(session(&a, attempt9));
+        entry.directory = a.initial_directory();
+    }
+    let mismatch = remotes.observe_at(
+        "first",
+        attempt9,
+        a.directory(
+            "offline",
+            "Windows Remote 连接已断开：connection failed: protocol version mismatch (client protocol v4): no application protocol",
+        ),
+        t0 + Duration::from_secs(2),
+    );
+    assert!(mismatch.reconnect.is_none());
+    assert!(!remotes.entry("first").unwrap().desired_online);
+    assert_eq!(
+        remotes.entry("first").unwrap().directory.backends[0].description,
+        "与宿主机协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。"
+    );
 }

@@ -120,13 +120,14 @@ pub(crate) fn apply_remote_media_controls(
 }
 
 #[cfg(windows)]
-pub(crate) fn sync_unmapped_remote_media_controls(
-    sessions: Vec<(
-        String,
-        anyremote_session::WindowMediaControls,
-        std::sync::Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>,
-    )>,
-) {
+pub(crate) type RemoteMediaSessionEntry = (
+    String,
+    anyremote_session::WindowMediaControls,
+    std::sync::Arc<dyn Fn(anyremote_session::MediaControlAction) + Send + Sync>,
+);
+
+#[cfg(windows)]
+pub(crate) fn sync_unmapped_remote_media_controls(sessions: Vec<RemoteMediaSessionEntry>) {
     mapped_assets::sync_unmapped_media_controls(sessions);
 }
 

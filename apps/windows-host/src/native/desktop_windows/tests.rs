@@ -612,7 +612,12 @@ fn remote_ime_candidate_and_status_overlays_are_never_admitted() {
             "expected IME process to be excluded from overlays: {ime_proc}"
         );
     }
-    for app_proc in ["monoid-ssh-agent-ui", "1Password", "WindowsTerminal", "chrome"] {
+    for app_proc in [
+        "monoid-ssh-agent-ui",
+        "1Password",
+        "WindowsTerminal",
+        "chrome",
+    ] {
         assert!(
             !is_ime_overlay_process(app_proc),
             "legitimate overlay process must not be excluded: {app_proc}"
@@ -634,7 +639,11 @@ fn explorer_snap_layouts_and_xaml_shell_flyouts_are_excluded_from_overlays() {
             "expected explorer shell overlay class to be excluded: {shell_cls}"
         );
     }
-    for ordinary_cls in ["CabinetWClass", "OperationStatusWindow", "Chrome_WidgetWin_1"] {
+    for ordinary_cls in [
+        "CabinetWClass",
+        "OperationStatusWindow",
+        "Chrome_WidgetWin_1",
+    ] {
         assert!(
             !is_shell_overlay_class(ordinary_cls),
             "non-overlay class must not be in shell overlay exclusion list: {ordinary_cls}"

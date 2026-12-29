@@ -564,7 +564,8 @@ fn win32_focus_and_caret(root: HWND) -> (Option<HWND>, Option<[i32; 4]>, bool) {
                 // caret to trigger touch keyboards; expand sub-6px heights to
                 // a DPI-scaled line height so cLineHeight/candidate bounds stay valid.
                 if br.y.saturating_sub(tl.y) < 6 {
-                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(gui.hwndCaret).max(96) as i32;
+                    let dpi =
+                        windows::Win32::UI::HiDpi::GetDpiForWindow(gui.hwndCaret).max(96) as i32;
                     let line_h = ((dpi * 20) / 96).max(16);
                     br.y = tl.y.saturating_add(line_h);
                 }
@@ -579,12 +580,7 @@ fn win32_focus_and_caret(root: HWND) -> (Option<HWND>, Option<[i32; 4]>, bool) {
     }
 }
 
-fn enrich_context(
-    target: &TrackedWindow,
-    target_pid: u32,
-    uia: &UiaClient,
-    context: &mut Context,
-) {
+fn enrich_context(target: &TrackedWindow, target_pid: u32, uia: &UiaClient, context: &mut Context) {
     if target_pid == 0 {
         return;
     }
@@ -1476,7 +1472,8 @@ fn run_session(
                         drop(profile_guard);
                         let (mut last_ctx, initial_geo) = probe_unicode_context(&target, &uia, 1);
                         if !reason.is_empty() && last_ctx.can_insert {
-                            last_ctx.detail = format!("{} (TIP fallback: {reason})", last_ctx.detail);
+                            last_ctx.detail =
+                                format!("{} (TIP fallback: {reason})", last_ctx.detail);
                         }
                         if !shared.revoked.load(Ordering::Acquire) {
                             shared.emit(Event::Ready {

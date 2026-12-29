@@ -456,12 +456,7 @@ impl PlaybackDecoder {
         }
     }
 
-    fn decode_discard(
-        &mut self,
-        packet: &EncodedFrame,
-        wait: Wait<'_>,
-        reset: bool,
-    ) -> Result<()> {
+    fn decode_discard(&mut self, packet: &EncodedFrame, wait: Wait<'_>, reset: bool) -> Result<()> {
         let decoder = self.codec()?;
         if reset {
             decoder.reset();

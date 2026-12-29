@@ -330,9 +330,7 @@ pub(crate) fn decode_opus_datagram_batch(bytes: &[u8]) -> Result<Vec<AudioPacket
             device_position: primary_header
                 .device_position
                 .saturating_sub(delta_u64 * u64::from(OPUS_FRAMES)),
-            qpc_100ns: primary_header
-                .qpc_100ns
-                .saturating_sub(delta_u64 * 100_000),
+            qpc_100ns: primary_header.qpc_100ns.saturating_sub(delta_u64 * 100_000),
             timestamp_valid: primary_header.timestamp_valid,
             discontinuity: (flags & 1) != 0,
             silent: (flags & 2) != 0,
@@ -516,7 +514,10 @@ mod tests {
         let seqs: Vec<u64> = batch.iter().map(|p| p.header().sequence).collect();
         assert_eq!(seqs, vec![7, 9, 10]);
         assert!(batch[0].header().discontinuity);
-        assert_eq!(batch[0].header().device_position, 7 * u64::from(OPUS_FRAMES));
+        assert_eq!(
+            batch[0].header().device_position,
+            7 * u64::from(OPUS_FRAMES)
+        );
         assert!(batch[1].header().silent);
         assert_eq!(batch[2], primary);
 

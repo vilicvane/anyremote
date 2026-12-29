@@ -503,7 +503,10 @@ mod tests {
         }
         for seq in 2..=(1 + burst) {
             let queued = queue.pop().unwrap();
-            assert_eq!((queued.frame.header.sequence, queued.reset_decoder), (seq, false));
+            assert_eq!(
+                (queued.frame.header.sequence, queued.reset_decoder),
+                (seq, false)
+            );
         }
         assert!(queue.notice().is_none());
         assert_eq!(queue.dropped(), 0);

@@ -12,8 +12,8 @@ use windows::{
                 RemoveWindowSubclass, SetWindowSubclass,
             },
             WindowsAndMessaging::{
-                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXSMICON,
-                SendMessageW, WM_NCDESTROY, WM_SETICON,
+                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXSMICON, SendMessageW,
+                WM_NCDESTROY, WM_SETICON,
             },
         },
     },

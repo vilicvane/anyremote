@@ -47,17 +47,13 @@ impl Drop for OwnedCursor {
     }
 }
 
+#[derive(Default)]
 pub(super) enum RemoteCursor {
+    #[default]
     Default,
     Standard(HCURSOR),
     Hidden,
     Custom(OwnedCursor),
-}
-
-impl Default for RemoteCursor {
-    fn default() -> Self {
-        Self::Default
-    }
 }
 
 impl RemoteCursor {

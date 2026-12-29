@@ -369,7 +369,10 @@ fn cleanup(
     match manager {
         Ok(manager) => {
             for category in registered_categories {
-                let item_key = format!("{}\\Category\\Item\\{{{CLSID:?}}}\\{{{category:?}}}", tip_key());
+                let item_key = format!(
+                    "{}\\Category\\Item\\{{{CLSID:?}}}\\{{{category:?}}}",
+                    tip_key()
+                );
                 if open(HKEY_LOCAL_MACHINE, &item_key)?.is_none() {
                     continue;
                 }

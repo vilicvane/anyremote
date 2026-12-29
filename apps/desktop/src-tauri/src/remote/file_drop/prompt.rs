@@ -493,7 +493,9 @@ unsafe extern "system" fn proc(
                     pszContent: if zh {
                         w!("请检查选择的是普通本地文件，以及远端剪贴板和连接状态。")
                     } else {
-                        w!("Check that standard local files were selected and that the remote clipboard and connection are available.")
+                        w!(
+                            "Check that standard local files were selected and that the remote clipboard and connection are available."
+                        )
                     },
                     nDefaultButton: IDCLOSE.0,
                     pfCallback: Some(notification),

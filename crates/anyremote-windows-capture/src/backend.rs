@@ -312,7 +312,9 @@ impl WindowCapture {
             Err(error) => {
                 let _ = pool.Close();
                 return Err(match target {
-                    Some(target) => classify_session_start_error(target, error, "create WGC session"),
+                    Some(target) => {
+                        classify_session_start_error(target, error, "create WGC session")
+                    }
                     None => crate::Error::platform(
                         anyhow::Error::from(error).context("create WGC session"),
                     ),
@@ -488,7 +490,10 @@ impl WindowCapture {
                 // between tab heights) do not restart the WGC session on every
                 // intermediate step.
                 let next_pool = SizeInt32 {
-                    Width: self.pool_size.Width.max(content_size.Width.saturating_add(64)),
+                    Width: self
+                        .pool_size
+                        .Width
+                        .max(content_size.Width.saturating_add(64)),
                     Height: self
                         .pool_size
                         .Height
@@ -744,6 +749,10 @@ mod tests {
         let device = Device::new(DevicePolicy::HardwareOrWarp).unwrap();
         let dxgi: IDXGIDevice = device.raw().cast().unwrap();
         let flags = query_adapter_type_flags(&dxgi).unwrap();
-        assert_ne!(flags & 1, 0, "expected RenderSupported bit in 0x{flags:08x}");
+        assert_ne!(
+            flags & 1,
+            0,
+            "expected RenderSupported bit in 0x{flags:08x}"
+        );
     }
 }

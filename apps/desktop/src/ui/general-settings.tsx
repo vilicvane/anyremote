@@ -81,12 +81,14 @@ function localizeShortcutError(reason: string, t: Messages['general']): string {
 export function GeneralSettingsPanel({
   showRemotes,
   showServer,
+  serverBadge = false,
   showAutostart,
   onSelectTab,
   close,
 }: {
   showRemotes: boolean;
   showServer: boolean;
+  serverBadge?: boolean;
   showAutostart: boolean;
   onSelectTab: (tab: SettingsTab) => void;
   close: () => void;
@@ -420,6 +422,7 @@ export function GeneralSettingsPanel({
         activeTab="general"
         showRemotes={showRemotes}
         showServer={showServer}
+        serverBadge={serverBadge}
         disabled={working}
         headingRef={headingRef}
         activeTabRef={tabRef}
@@ -684,6 +687,23 @@ export function GeneralSettingsPanel({
                 <span>{t.general.shortcutDismiss}</span>
                 <span className="launcher-keys">
                   <kbd>Esc</kbd>
+                </span>
+              </div>
+              <div className="general-kv-row">
+                <span>{t.general.shortcutSwitchDesktop}</span>
+                <span className="launcher-keys">
+                  <kbd>Win</kbd>
+                  <kbd>Ctrl</kbd>
+                  <kbd>← / →</kbd>
+                </span>
+              </div>
+              <div className="general-kv-row">
+                <span>{t.general.shortcutDesktopBar}</span>
+                <span className="launcher-keys">
+                  <kbd>Ctrl</kbd>
+                  <kbd>Alt</kbd>
+                  <kbd>Home</kbd>
+                  <kbd>Pause</kbd>
                 </span>
               </div>
             </div>

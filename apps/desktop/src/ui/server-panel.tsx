@@ -200,6 +200,9 @@ export function ServerPanel({
         activeTab="server"
         showRemotes={showRemotes}
         showServer={true}
+        serverBadge={Boolean(
+          snapshot?.exclusiveReadiness.serviceUpdateAvailable,
+        )}
         disabled={working}
         headingRef={headingRef}
         activeTabRef={tabRef}
@@ -231,6 +234,52 @@ export function ServerPanel({
               {notice}
             </p>
           )}
+          {snapshot?.exclusiveReadiness.serviceUpdateAvailable && (
+            <div role="status" className="server-banner server-banner-update">
+              <div className="server-update-copy">
+                <div className="server-update-title">
+                  {t.server.updateBannerTitle}
+                </div>
+                <p className="server-update-body">
+                  {t.server.updateBannerBody(
+                    snapshot.exclusiveReadiness.serviceUpdateReasons ?? [],
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="launcher-footer-button launcher-primary"
+                disabled={working}
+                onClick={() =>
+                  void runOp(
+                    () =>
+                      localServer.setupService({
+                        exclusiveUser:
+                          exclusiveUser.trim() ||
+                          snapshot.config.exclusiveUser ||
+                          undefined,
+                        exclusiveDomain:
+                          exclusiveDomain.trim() ||
+                          snapshot.config.exclusiveDomain ||
+                          undefined,
+                        enableRds: true,
+                      }),
+                    t.server.updateBannerDone,
+                    true,
+                  )
+                }
+              >
+                {t.server.updateBannerAction}
+              </button>
+            </div>
+          )}
+          {snapshot &&
+            snapshot.exclusiveReadiness.hostBinaryFound === false &&
+            !snapshot.exclusiveReadiness.serviceInstalled && (
+              <p role="alert" className="server-banner server-banner-error">
+                {t.server.hostBinaryMissingWarning}
+              </p>
+            )}
 
           {snapshot && (
             <>

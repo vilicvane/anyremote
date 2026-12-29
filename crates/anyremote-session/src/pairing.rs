@@ -922,10 +922,17 @@ pub async fn pair_online(
     endpoint.set_default_client_config(pairing_client_config(&client_identity, expected_fp)?);
 
     tokio::time::timeout(PAIRING_TIMEOUT, async {
-        let connection = endpoint
-            .connect(address, NAME)?
-            .await
-            .context("无法连接到远端配对端口，请检查地址、防火墙或配对码状态")?;
+        let connection = endpoint.connect(address, NAME)?.await.map_err(|err| {
+            if crate::transport::is_alpn_protocol_mismatch(&err) {
+                anyhow::anyhow!(
+                    "pairing protocol version mismatch (client protocol v{}): {err}",
+                    crate::PROTOCOL_VERSION
+                )
+            } else {
+                anyhow::Error::new(err)
+                    .context("无法连接到远端配对端口，请检查地址、防火墙或配对码状态")
+            }
+        })?;
         let server_cert_der = peer_certificate_der(&connection)?;
         let server_fp = fingerprint(&server_cert_der);
         let key = derive_pairing_key(&server_fp, &normalized);

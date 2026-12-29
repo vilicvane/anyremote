@@ -82,7 +82,11 @@ impl WindowSmtc {
         *self.invoker.lock().unwrap_or_else(|e| e.into_inner()) = invoker;
     }
 
-    pub(super) fn apply(&mut self, hwnd: HWND, controls: Option<&WindowMediaControls>) -> Result<()> {
+    pub(super) fn apply(
+        &mut self,
+        hwnd: HWND,
+        controls: Option<&WindowMediaControls>,
+    ) -> Result<()> {
         let Some(ctrl) = controls else {
             return self.clear();
         };

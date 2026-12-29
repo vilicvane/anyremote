@@ -369,18 +369,16 @@ pub(crate) fn taskbar_group_id(
         ("aumid", aumid.trim().to_lowercase())
     } else if let Some(aumid) = process_aumid.filter(|s| !s.trim().is_empty()) {
         ("aumid", aumid.trim().to_lowercase())
-    } else if let Some(path) = image_path
-        .and_then(|p| p.to_str())
-        .filter(|s| !s.trim().is_empty())
-    {
+    } else {
+        let path = image_path
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.trim().is_empty())?;
         let normalized = path
             .trim()
             .strip_prefix(r"\\?\")
             .unwrap_or(path.trim())
             .to_lowercase();
         ("exe", normalized)
-    } else {
-        return None;
     };
     let mut hash = Sha256::new();
     hash.update(kind.as_bytes());

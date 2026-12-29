@@ -73,14 +73,10 @@ impl AudioReorder {
             // If the gap exceeded our bounded reorder window, skip the missing
             // sequence(s) cleanly and advance to the oldest buffered packet.
             while self.buffered.len() > limit
-                || self
-                    .buffered
-                    .keys()
-                    .next_back()
-                    .is_some_and(|&max_seq| {
-                        self.next_expected
-                            .is_some_and(|next| max_seq.saturating_sub(next) >= limit as u64)
-                    })
+                || self.buffered.keys().next_back().is_some_and(|&max_seq| {
+                    self.next_expected
+                        .is_some_and(|next| max_seq.saturating_sub(next) >= limit as u64)
+                })
             {
                 let Some((&first_seq, _)) = self.buffered.first_key_value() else {
                     break;

@@ -289,3 +289,32 @@ fn loss_of_hook_keeps_a_bare_switch_prefix_local_but_allows_an_explicit_chord() 
         Some(vec![WIN, CTRL])
     );
 }
+
+#[test]
+fn full_desktop_escape_shortcuts_only_fire_in_desktop_mode_with_exact_ctrl_alt() {
+    assert_eq!(
+        match_desktop_escape_key(usize::from(VK_HOME.0), true, true, true, false, false),
+        Some(DesktopEscapeAction::RevealBarOrLauncher)
+    );
+    assert_eq!(
+        match_desktop_escape_key(usize::from(VK_PAUSE.0), true, true, true, false, false),
+        Some(DesktopEscapeAction::ExitDesktop)
+    );
+    assert_eq!(
+        match_desktop_escape_key(usize::from(VK_CANCEL.0), true, true, true, false, false),
+        Some(DesktopEscapeAction::ExitDesktop)
+    );
+    // Standalone APP windows and extra modifiers never intercept these chords.
+    assert_eq!(
+        match_desktop_escape_key(usize::from(VK_HOME.0), false, true, true, false, false),
+        None
+    );
+    assert_eq!(
+        match_desktop_escape_key(usize::from(VK_HOME.0), true, true, true, false, true),
+        None
+    );
+    assert_eq!(
+        match_desktop_escape_key(usize::from(VK_HOME.0), true, true, false, false, false),
+        None
+    );
+}

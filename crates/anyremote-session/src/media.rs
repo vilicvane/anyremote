@@ -348,10 +348,7 @@ fn validate_hevc_nals(bytes: &[u8], expected_keyframe: bool) -> Result<()> {
             1 if zeros >= 2 => {
                 zeros = 0;
                 if let Some(&b0) = bytes.get(index + 1) {
-                    ensure!(
-                        bytes.get(index + 2).is_some(),
-                        "truncated HEVC NAL header"
-                    );
+                    ensure!(bytes.get(index + 2).is_some(), "truncated HEVC NAL header");
                     ensure!(b0 & 0x80 == 0, "invalid HEVC forbidden bit");
                     let nal_type = (b0 >> 1) & 0x3F;
                     match nal_type {
@@ -433,10 +430,7 @@ fn encode_alpha(alpha: &Option<Vec<u8>>) -> (u8, Vec<u8>, usize) {
     }
 }
 
-fn encode_frame_prefix(
-    frame: &VideoFrame,
-    include_magic: bool,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+fn encode_frame_prefix(frame: &VideoFrame, include_magic: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     frame.validate()?;
     let header = serde_json::to_vec(&frame.header)?;
     ensure!(
@@ -495,9 +489,8 @@ pub(crate) async fn write_frame_quinn(
     include_magic: bool,
 ) -> Result<()> {
     let (prefix, alpha) = encode_frame_prefix(&frame, include_magic)?;
-    let extra_chunks =
-        frame.h264.len().div_ceil(QUINN_SEND_CHUNK_BYTES)
-            + alpha.len().div_ceil(QUINN_SEND_CHUNK_BYTES);
+    let extra_chunks = frame.h264.len().div_ceil(QUINN_SEND_CHUNK_BYTES)
+        + alpha.len().div_ceil(QUINN_SEND_CHUNK_BYTES);
     let mut chunks = Vec::with_capacity(1 + extra_chunks);
     chunks.push(Bytes::from(prefix));
     push_sliced_chunks(&mut chunks, Bytes::from(frame.h264));

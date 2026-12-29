@@ -88,10 +88,7 @@ unsafe extern "system" fn win_event_proc(
             | EVENT_SYSTEM_MINIMIZEEND
     );
     if !is_system_window_event {
-        if hwnd.0.is_null()
-            || id_object != OBJID_WINDOW.0
-            || id_child != CHILDID_SELF as i32
-        {
+        if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
             return;
         }
         // Ignore child-control moves/destroys; only top-level windows can occlude.

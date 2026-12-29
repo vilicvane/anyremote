@@ -227,9 +227,9 @@ impl UiaClient {
                 || has_text_edit;
 
             if is_editable {
-                let caret = accessible_caret.or(text_caret).or_else(|| {
-                    compact_control_anchor(&element, control_type, root_hwnd)
-                });
+                let caret = accessible_caret
+                    .or(text_caret)
+                    .or_else(|| compact_control_anchor(&element, control_type, root_hwnd));
                 return FocusProbe {
                     editability: FocusEditability::Editable,
                     caret,

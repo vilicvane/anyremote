@@ -1068,6 +1068,8 @@ impl Runtime {
                             pointer_input: self.authority.allowed(),
                             client_telemetry: true,
                             video_codecs: self.video_codecs.clone(),
+                            host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                            host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
                             microphone: self.microphone_endpoint.is_some(),

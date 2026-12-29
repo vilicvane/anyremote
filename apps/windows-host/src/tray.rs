@@ -711,10 +711,8 @@ fn run_worker(
                     state.reconcile_promotions();
                     let icons: Vec<TrayIconInfo> =
                         state.scan().into_iter().map(|i| i.info).collect();
-                    let delta = diff_tray_icons_for_broadcast(
-                        state.last_published.as_deref(),
-                        &icons,
-                    );
+                    let delta =
+                        diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons);
                     state.last_published = Some(icons.clone());
                     outcomes.push(TrayOutcome::Listed {
                         connection,
@@ -833,8 +831,8 @@ fn select_root_process_id(owner_pids: &[u32]) -> Option<u32> {
             let mut exit = FILETIME::default();
             let mut kernel = FILETIME::default();
             let mut user = FILETIME::default();
-            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
-                .is_ok();
+            let ok =
+                GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
             let _ = CloseHandle(handle);
             if ok {
                 (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
@@ -1460,8 +1458,7 @@ fn click_tray_rect(rect: RECT, action: TrayIconAction) -> Result<()> {
         let tray_hwnd = FindWindowW(w!("Shell_TrayWnd"), None)?;
         ensure!(!tray_hwnd.0.is_null(), "Shell_TrayWnd not found");
         let mut tray_rect = RECT::default();
-        GetWindowRect(tray_hwnd, &mut tray_rect)
-            .context("query Shell_TrayWnd bounds")?;
+        GetWindowRect(tray_hwnd, &mut tray_rect).context("query Shell_TrayWnd bounds")?;
         ensure!(
             point_in_rect(cx, cy, tray_rect),
             "tray icon center ({cx}, {cy}) lies outside Shell_TrayWnd ({},{})..({},{})",

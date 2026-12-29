@@ -334,12 +334,8 @@ impl<S> MediaDelivery<S> {
         let timing = packet.timing();
         let keyframe = packet.is_keyframe();
         let codec = match packet.codec() {
-            anyremote_windows_video::VideoCodec::H264 => {
-                anyremote_session::media::VideoCodec::H264
-            }
-            anyremote_windows_video::VideoCodec::Hevc => {
-                anyremote_session::media::VideoCodec::Hevc
-            }
+            anyremote_windows_video::VideoCodec::H264 => anyremote_session::media::VideoCodec::H264,
+            anyremote_windows_video::VideoCodec::Hevc => anyremote_session::media::VideoCodec::Hevc,
         };
         let (h264, alpha_plane) = packet.into_parts();
         let frame = VideoFrame {
@@ -632,7 +628,10 @@ mod tests {
 
     #[test]
     fn congestion_tightens_active_in_flight_limit_and_keeps_background_at_one() {
-        assert_eq!(in_flight_limit(VideoTier::Active, 100), ACTIVE_MAX_IN_FLIGHT);
+        assert_eq!(
+            in_flight_limit(VideoTier::Active, 100),
+            ACTIVE_MAX_IN_FLIGHT
+        );
         assert_eq!(in_flight_limit(VideoTier::Active, 60), ACTIVE_MAX_IN_FLIGHT);
         assert_eq!(in_flight_limit(VideoTier::Active, 59), 4);
         assert_eq!(in_flight_limit(VideoTier::Active, 35), 4);

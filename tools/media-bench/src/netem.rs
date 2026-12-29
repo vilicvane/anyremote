@@ -503,17 +503,11 @@ impl UdpNetEm {
             loop {
                 // Flush any packets already due before waiting.
                 let now = Instant::now();
-                while dl_heap
-                    .peek()
-                    .is_some_and(|Reverse(p)| p.deliver_at <= now)
-                {
+                while dl_heap.peek().is_some_and(|Reverse(p)| p.deliver_at <= now) {
                     let Reverse(pkt) = dl_heap.pop().unwrap();
                     let _ = client_sock.send_to(&pkt.payload, pkt.target).await;
                 }
-                while ul_heap
-                    .peek()
-                    .is_some_and(|Reverse(p)| p.deliver_at <= now)
-                {
+                while ul_heap.peek().is_some_and(|Reverse(p)| p.deliver_at <= now) {
                     let Reverse(pkt) = ul_heap.pop().unwrap();
                     let _ = server_sock.send_to(&pkt.payload, pkt.target).await;
                 }

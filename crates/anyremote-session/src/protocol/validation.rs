@@ -712,12 +712,33 @@ impl ServerEvent {
                 app_audio,
                 app_audio_opus10,
                 video_codecs,
+                host_version,
+                host_build,
                 ..
             } => {
                 anyhow::ensure!(
-                    *version == super::PROTOCOL_VERSION && *session_id != 0 && *connection_id != 0,
+                    *version == super::PROTOCOL_VERSION,
+                    "protocol version mismatch: host v{version}, client v{}",
+                    super::PROTOCOL_VERSION
+                );
+                anyhow::ensure!(
+                    *session_id != 0 && *connection_id != 0,
                     "invalid session welcome or protocol version"
                 );
+                if let Some(ver) = host_version {
+                    anyhow::ensure!(
+                        !ver.is_empty() && ver.len() <= 64 && !ver.chars().any(char::is_control),
+                        "invalid host version in welcome"
+                    );
+                }
+                if let Some(build) = host_build {
+                    anyhow::ensure!(
+                        !build.is_empty()
+                            && build.len() <= 128
+                            && !build.chars().any(char::is_control),
+                        "invalid host build in welcome"
+                    );
+                }
                 anyhow::ensure!(
                     !app_audio_opus10 || *app_audio,
                     "APP audio profile without playback capability"

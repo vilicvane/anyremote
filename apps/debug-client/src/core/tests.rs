@@ -2025,6 +2025,8 @@ fn video_config_negotiates_hevc_and_arv2_and_downgrades_cleanly_to_h264() {
             pointer_input: false,
             client_telemetry: false,
             video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
+            host_version: None,
+            host_build: None,
             app_audio: false,
             app_audio_opus10: false,
             microphone: false,

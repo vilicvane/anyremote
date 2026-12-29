@@ -317,9 +317,7 @@ impl WebAuthnRelay {
         if msg.is_empty() || msg.len() > MAX_WEBAUTHN_MESSAGE_BYTES {
             return false;
         }
-        self.tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(msg).is_ok())
+        self.tx.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok())
     }
 }
 
@@ -1081,13 +1079,10 @@ fn pump_webauthn_pipe_to_dvc(
     let mut expected_total: Option<usize> = None;
     let mut buf = vec![0u8; WTS_FRAGMENT_BYTES + 64];
 
-    loop {
-        let Ok(read) = overlapped_pipe_io(&pipe, shared.stop_event.0, close_event.0, |ov| {
-            // SAFETY: buf stays alive through overlapped_pipe_io completion.
-            unsafe { ReadFile(pipe.0, Some(&mut buf), None, Some(ov)) }
-        }) else {
-            break;
-        };
+    while let Ok(read) = overlapped_pipe_io(&pipe, shared.stop_event.0, close_event.0, |ov| {
+        // SAFETY: buf stays alive through overlapped_pipe_io completion.
+        unsafe { ReadFile(pipe.0, Some(&mut buf), None, Some(ov)) }
+    }) {
         if read < 8 {
             break;
         }

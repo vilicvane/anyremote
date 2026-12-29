@@ -690,7 +690,9 @@ fn no_activate_floating_overlay_flushes_move_and_up_without_foreground() {
             },
         )
         .unwrap();
-    input.queue_pointer(&frame1, Pointer::Move([13, 12])).unwrap();
+    input
+        .queue_pointer(&frame1, Pointer::Move([13, 12]))
+        .unwrap();
     input
         .queue_pointer(
             &frame1,
@@ -714,9 +716,7 @@ fn no_activate_floating_overlay_flushes_move_and_up_without_foreground() {
         }]
     ));
 
-    let (seq, _) = input
-        .begin_click(&frame2, 20, Button::Left, now)
-        .unwrap();
+    let (seq, _) = input.begin_click(&frame2, 20, Button::Left, now).unwrap();
     input
         .snapshot(Some(seq), &state(input.epoch(), true))
         .unwrap();
@@ -726,7 +726,9 @@ fn no_activate_floating_overlay_flushes_move_and_up_without_foreground() {
         .poll(Some(&frame3), false, std::slice::from_ref(&overlay), now)
         .unwrap();
     assert_eq!(effects.len(), 2);
-    assert!(matches!(effects[0], PointerEffect::Send(ref p) if matches!(p.pointer(), Pointer::Move([13, 12]))));
+    assert!(
+        matches!(effects[0], PointerEffect::Send(ref p) if matches!(p.pointer(), Pointer::Move([13, 12])))
+    );
     assert!(matches!(
         effects[1],
         PointerEffect::Send(ref p)
@@ -739,5 +741,8 @@ fn no_activate_floating_overlay_flushes_move_and_up_without_foreground() {
                 }
             )
     ));
-    assert!(!input.arming(), "no_activate overlay must return to Ready after UP");
+    assert!(
+        !input.arming(),
+        "no_activate overlay must return to Ready after UP"
+    );
 }

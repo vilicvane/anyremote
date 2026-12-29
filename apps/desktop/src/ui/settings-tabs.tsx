@@ -7,6 +7,7 @@ export function SettingsHeader({
   activeTab,
   showRemotes,
   showServer,
+  serverBadge = false,
   disabled,
   headingRef,
   activeTabRef,
@@ -17,6 +18,7 @@ export function SettingsHeader({
   activeTab: SettingsTab;
   showRemotes: boolean;
   showServer: boolean;
+  serverBadge?: boolean;
   disabled?: boolean;
   headingRef?: RefObject<HTMLHeadingElement | null>;
   activeTabRef?: RefObject<HTMLButtonElement | null>;
@@ -90,7 +92,10 @@ export function SettingsHeader({
                     if (!selected) onSelectTab(tab.id);
                   }}
                 >
-                  {tab.label}
+                  <span>{tab.label}</span>
+                  {tab.id === 'server' && serverBadge && (
+                    <span className="settings-badge-dot" aria-hidden="true" />
+                  )}
                 </button>
               );
             })}

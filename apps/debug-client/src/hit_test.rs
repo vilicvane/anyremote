@@ -182,9 +182,8 @@ impl RecentClientHit {
         let Some((root, geometry, _)) = frame.mapping.window() else {
             return false;
         };
-        let slop =
-            ((Self::LOGICAL_SLOP_PX * i64::from(self.dpi.max(96))) / 96).max(Self::LOGICAL_SLOP_PX)
-                as i32;
+        let slop = ((Self::LOGICAL_SLOP_PX * i64::from(self.dpi.max(96))) / 96)
+            .max(Self::LOGICAL_SLOP_PX) as i32;
         now.saturating_duration_since(self.at) <= Duration::from_millis(Self::WINDOW_MS)
             && self.attachment == frame.attachment
             && self.window == window

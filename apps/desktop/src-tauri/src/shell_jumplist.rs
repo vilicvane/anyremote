@@ -478,16 +478,17 @@ fn build_tasks_for_locale(
             (UiLocale::ZhCn, UnmapTarget::Window(_)) => {
                 ("取消映射", "仅关闭本机映射窗口，远端应用保持运行")
             }
-            (UiLocale::ZhCn, UnmapTarget::Display(_)) => {
-                ("取消映射", "仅关闭本机桌面映射视图，远端会话保持运行")
-            }
+            (UiLocale::ZhCn, UnmapTarget::Display(_)) => (
+                "退出桌面",
+                "关闭本机桌面视图并返回应用模式，远端会话保持运行",
+            ),
             (UiLocale::En, UnmapTarget::Window(_)) => (
                 "Unmap",
                 "Close only this local mapped window while keeping the remote app running",
             ),
             (UiLocale::En, UnmapTarget::Display(_)) => (
-                "Unmap",
-                "Close only this local desktop view while keeping the remote session running",
+                "Exit Desktop",
+                "Close this local desktop view and return to app mode while keeping the remote session running",
             ),
         };
         return vec![JumpTask {

@@ -394,16 +394,15 @@ impl Client {
             return Ok(());
         }
         if self.core.switching.busy() || !self.input_geometry_ready() {
-            if let Some(att) = self.view.attachment {
-                if sample.phase == anyremote_session::PointerPhase::Down
-                    || self.pending_touch_replay.iter().any(|(a, _, _)| *a == att)
-                {
-                    if self.pending_touch_replay.len() >= 32 {
-                        self.pending_touch_replay.pop_front();
-                    }
-                    self.pending_touch_replay
-                        .push_back((att, sample, Instant::now()));
+            if let Some(att) = self.view.attachment
+                && (sample.phase == anyremote_session::PointerPhase::Down
+                    || self.pending_touch_replay.iter().any(|(a, _, _)| *a == att))
+            {
+                if self.pending_touch_replay.len() >= 32 {
+                    self.pending_touch_replay.pop_front();
                 }
+                self.pending_touch_replay
+                    .push_back((att, sample, Instant::now()));
             }
             return Ok(());
         }

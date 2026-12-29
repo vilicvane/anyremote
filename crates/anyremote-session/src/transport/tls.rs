@@ -545,7 +545,11 @@ mod tests {
         let legacy = client_with_alpn(&client_id, b"anyremote-session-3".to_vec())?;
         let pending = endpoint.connect_with(legacy, server.local_addr()?, NAME)?;
         let (client, host) = tokio::join!(pending, server.accept());
-        assert!(client.is_err());
+        let client_err = client.expect_err("v3 peer must be rejected by v4 server");
+        assert!(
+            crate::transport::is_alpn_protocol_mismatch(&client_err),
+            "expected ALPN mismatch classification, got: {client_err:#}"
+        );
         let error = host.err().context("v3 peer established session channels")?;
         assert!(
             format!("{error:#}").to_lowercase().contains("protocol"),

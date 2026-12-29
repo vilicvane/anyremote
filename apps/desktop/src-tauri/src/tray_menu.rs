@@ -126,22 +126,22 @@ impl ThemeColors {
         if light {
             Self {
                 dark: false,
-                bg: Rgba::new(249, 249, 249, 255),       // #F9F9F9 Win11 Light menu
-                border_dwm: rgb(224, 224, 224),          // #E0E0E0 hairline
+                bg: Rgba::new(249, 249, 249, 255), // #F9F9F9 Win11 Light menu
+                border_dwm: rgb(224, 224, 224),    // #E0E0E0 hairline
                 hover_bg: Rgba::new(238, 238, 238, 255), // #EEEEEE native hover
                 press_bg: Rgba::new(230, 230, 230, 255), // #E6E6E6 pressed
-                sep: Rgba::new(229, 229, 229, 255),      // #E5E5E5 separator
-                fg: rgb(26, 26, 26),                     // #1A1A1A
+                sep: Rgba::new(229, 229, 229, 255), // #E5E5E5 separator
+                fg: rgb(26, 26, 26),               // #1A1A1A
             }
         } else {
             Self {
                 dark: true,
-                bg: Rgba::new(44, 44, 44, 255),       // #2C2C2C Win11 Dark menu
-                border_dwm: rgb(64, 64, 64),          // #404040 hairline
+                bg: Rgba::new(44, 44, 44, 255), // #2C2C2C Win11 Dark menu
+                border_dwm: rgb(64, 64, 64),    // #404040 hairline
                 hover_bg: Rgba::new(58, 58, 58, 255), // #3A3A3A native hover
                 press_bg: Rgba::new(51, 51, 51, 255), // #333333 pressed
-                sep: Rgba::new(66, 66, 66, 255),      // #424242 separator
-                fg: rgb(255, 255, 255),               // #FFFFFF
+                sep: Rgba::new(66, 66, 66, 255), // #424242 separator
+                fg: rgb(255, 255, 255),         // #FFFFFF
             }
         }
     }
@@ -163,7 +163,7 @@ impl Surface {
     }
 
     fn clear(&mut self, c: Rgba) {
-        for chunk in self.bgra.chunks_exact_mut(4) {
+        for chunk in self.bgra.as_chunks_mut::<4>().0 {
             chunk[0] = c.b;
             chunk[1] = c.g;
             chunk[2] = c.r;
@@ -1068,8 +1068,14 @@ mod tests {
     fn selects_explicit_locale_font_and_maps_commands() {
         assert_eq!(menu_font_face(UiLocale::ZhCn), "Microsoft YaHei UI");
         assert_eq!(menu_font_face(UiLocale::En), "Segoe UI");
-        assert_eq!(command_from_id(CMD_DISCONNECT), Some(TrayCommand::Disconnect));
-        assert_eq!(command_from_id(CMD_SETTINGS), Some(TrayCommand::OpenSettings));
+        assert_eq!(
+            command_from_id(CMD_DISCONNECT),
+            Some(TrayCommand::Disconnect)
+        );
+        assert_eq!(
+            command_from_id(CMD_SETTINGS),
+            Some(TrayCommand::OpenSettings)
+        );
         assert_eq!(command_from_id(CMD_QUIT), Some(TrayCommand::Quit));
         assert_eq!(command_from_id(0), None);
     }

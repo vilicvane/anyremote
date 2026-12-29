@@ -190,6 +190,9 @@ pub(crate) struct ClientCore {
     pub workspace_origin: [i32; 2],
     /// Most recent client workspace monitor layout sent to the host.
     pub client_workspace_monitors: Vec<anyremote_session::WorkspaceMonitor>,
+    pub host_protocol_version: Option<u32>,
+    pub host_version: Option<String>,
+    pub host_build: Option<String>,
     pub tray_icons_supported: bool,
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
     pub watched_tray_icons: std::collections::BTreeSet<String>,
@@ -287,6 +290,9 @@ impl ClientCore {
             exclusive_session: false,
             workspace_origin: [0, 0],
             client_workspace_monitors: Vec::new(),
+            host_protocol_version: None,
+            host_version: None,
+            host_build: None,
             tray_icons_supported: false,
             tray_icons: None,
             watched_tray_icons: std::collections::BTreeSet::new(),
@@ -1751,6 +1757,9 @@ impl ClientCore {
         self.exclusive_session = false;
         self.workspace_origin = [0, 0];
         self.client_workspace_monitors.clear();
+        self.host_protocol_version = None;
+        self.host_version = None;
+        self.host_build = None;
         self.tray_icons_supported = false;
         self.tray_icons = None;
         self.watched_tray_icons.clear();
@@ -2099,6 +2108,7 @@ impl ClientCore {
         };
         match &event {
             ServerEvent::Welcome {
+                version,
                 session_id,
                 connection_id,
                 clipboard_exchange,
@@ -2123,10 +2133,15 @@ impl ClientCore {
                 pointer_input,
                 client_telemetry,
                 video_codecs,
+                host_version,
+                host_build,
                 desktop_text,
                 microphone,
                 ..
             } => {
+                self.host_protocol_version = Some(*version);
+                self.host_version.clone_from(host_version);
+                self.host_build.clone_from(host_build);
                 self.clipboard_exchange = *clipboard_exchange;
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;

@@ -667,6 +667,7 @@ export function RemoteProfiles({
   startWithForm,
   initialEditId,
   showServer = false,
+  serverBadge = false,
   onSelectTab,
   close,
 }: {
@@ -675,6 +676,7 @@ export function RemoteProfiles({
   startWithForm: boolean;
   initialEditId?: string;
   showServer?: boolean;
+  serverBadge?: boolean;
   onSelectTab: (tab: SettingsTab) => void;
   close: () => void;
 }) {
@@ -842,6 +844,7 @@ export function RemoteProfiles({
             activeTab="manage"
             showRemotes={true}
             showServer={showServer}
+            serverBadge={serverBadge}
             headingRef={heading}
             activeTabRef={activeTabRef}
             onSelectTab={onSelectTab}
@@ -918,6 +921,34 @@ export function RemoteProfiles({
                                   backend.description,
                                   locale,
                                 )}
+                              </span>
+                            )}
+                          {status === 'online' &&
+                            backend?.compatibility &&
+                            backend.compatibility.state !== 'compatible' && (
+                              <span
+                                className="remote-profile-detail remote-compat-hint"
+                                title={
+                                  backend.compatibility.state === 'hostOlder'
+                                    ? t.profiles.compatHostOlder(
+                                        backend.compatibility.hostVersion,
+                                        backend.compatibility.clientVersion,
+                                      )
+                                    : t.profiles.compatClientOlder(
+                                        backend.compatibility.hostVersion,
+                                        backend.compatibility.clientVersion,
+                                      )
+                                }
+                              >
+                                {backend.compatibility.state === 'hostOlder'
+                                  ? t.profiles.compatHostOlder(
+                                      backend.compatibility.hostVersion,
+                                      backend.compatibility.clientVersion,
+                                    )
+                                  : t.profiles.compatClientOlder(
+                                      backend.compatibility.hostVersion,
+                                      backend.compatibility.clientVersion,
+                                    )}
                               </span>
                             )}
                         </div>

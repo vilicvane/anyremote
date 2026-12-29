@@ -490,7 +490,9 @@ impl Runtime {
             }
             let sibling_alive = match Self::retained_drag_sibling_state(retained, original) {
                 Some(ThreadDragOwner::SiblingActive(_)) => true,
-                Some(ThreadDragOwner::SiblingPending(_)) => retained.allows_pending_thread_drag(now),
+                Some(ThreadDragOwner::SiblingPending(_)) => {
+                    retained.allows_pending_thread_drag(now)
+                }
                 _ => false,
             };
             if !sibling_alive {

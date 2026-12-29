@@ -444,6 +444,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
 
         if RECORDING.load(Ordering::Acquire) {
             if is_modifier_vk(event.vkCode) {
+                // SAFETY: passes modifier keystrokes along the low-level keyboard hook chain.
                 return unsafe { CallNextHookEx(None, code, word, data) };
             }
             if down {
@@ -452,6 +453,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                 if mods == 0 && event.vkCode == u32::from(VK_ESCAPE.0) {
                     RECORDING.store(false, Ordering::Release);
                     SWALLOW_RECORDED_VK.set(vk);
+                    // SAFETY: THREAD_ID belongs to this hook's live message thread.
                     let _ = unsafe {
                         PostThreadMessageW(THREAD_ID.get(), RECORD_CANCELLED, WPARAM(0), LPARAM(0))
                     };
@@ -463,6 +465,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                 {
                     RECORDING.store(false, Ordering::Release);
                     SWALLOW_RECORDED_VK.set(vk);
+                    // SAFETY: THREAD_ID belongs to this hook's live message thread.
                     let _ = unsafe {
                         PostThreadMessageW(THREAD_ID.get(), RECORD_CLEARED, WPARAM(0), LPARAM(0))
                     };
@@ -475,6 +478,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                     Ok(parsed) => {
                         RECORDING.store(false, Ordering::Release);
                         SWALLOW_RECORDED_VK.set(vk);
+                        // SAFETY: THREAD_ID belongs to this hook's live message thread.
                         let _ = unsafe {
                             PostThreadMessageW(
                                 THREAD_ID.get(),
@@ -487,6 +491,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                     }
                     Err(_) => {
                         SWALLOW_RECORDED_VK.set(vk);
+                        // SAFETY: THREAD_ID belongs to this hook's live message thread.
                         let _ = unsafe {
                             PostThreadMessageW(
                                 THREAD_ID.get(),
@@ -499,6 +504,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                     }
                 }
             }
+            // SAFETY: passes non-down recording keystrokes along the hook chain.
             return unsafe { CallNextHookEx(None, code, word, data) };
         }
 
@@ -546,6 +552,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                             captured: false,
                             ..KEY.get()
                         });
+                        // SAFETY: passes uncaptured chord to the next hook in the chain.
                         return unsafe { CallNextHookEx(None, code, word, data) };
                     }
                     return LRESULT(1);

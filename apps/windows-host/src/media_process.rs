@@ -348,7 +348,13 @@ impl MediaProcess {
                 command.env(name, value);
             }
         }
-        let spawned = Self::spawn(command, thread_id, wake, OPERATION_TIMEOUT, Some(Arc::clone(&heartbeat)));
+        let spawned = Self::spawn(
+            command,
+            thread_id,
+            wake,
+            OPERATION_TIMEOUT,
+            Some(Arc::clone(&heartbeat)),
+        );
         heartbeat.clear_inherit();
         spawned
     }
@@ -630,13 +636,13 @@ impl MediaProcess {
     }
 
     pub(crate) fn status_summary(&self) -> String {
-        let busy = self.progress.busy.is_some()
-            || self.heartbeat.as_ref().is_some_and(|hb| hb.is_busy());
-        let enc = self
-            .progress
-            .encoding
-            .map(|(a, _)| a)
-            .or_else(|| self.heartbeat.as_ref().and_then(|hb| hb.encoding_attachment()));
+        let busy =
+            self.progress.busy.is_some() || self.heartbeat.as_ref().is_some_and(|hb| hb.is_busy());
+        let enc = self.progress.encoding.map(|(a, _)| a).or_else(|| {
+            self.heartbeat
+                .as_ref()
+                .and_then(|hb| hb.encoding_attachment())
+        });
         format!(
             "rdy={} cfg={} q={} busy={} enc={:?} wr={} out={} fail={}",
             self.ready,

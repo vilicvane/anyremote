@@ -201,7 +201,19 @@ pub(crate) async fn pair_remote_profile(
         &local_client_device_name(),
     )
     .await
-    .map_err(|error| format!("{error:#}"))?;
+    .map_err(|error| {
+        let detail = format!("{error:#}");
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("protocol version mismatch")
+            || lower.contains("no application protocol")
+            || lower.contains("peer doesn't support any known protocol")
+            || lower.contains("error 120")
+        {
+            "与宿主机配对协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。".to_owned()
+        } else {
+            detail
+        }
+    })?;
 
     let _change = profiles.changing()?;
     let identity_path = profiles.store_managed_identity(&paired.identity)?;

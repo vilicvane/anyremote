@@ -289,6 +289,8 @@ mod tests {
                 pointer_input: false,
                 client_telemetry: false,
                 video_codecs: Vec::new(),
+                host_version: None,
+                host_build: None,
                 app_audio: false,
                 app_audio_opus10: false,
                 microphone: false,

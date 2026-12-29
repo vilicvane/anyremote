@@ -116,7 +116,11 @@ fn max_qp_for_bitrate(codec: crate::VideoCodec, coded_size: [u32; 2], bitrate: u
     }
 }
 
-fn min_qp_for_bitrate(codec: crate::VideoCodec, _coded_size: [u32; 2], _bitrate: u32) -> Option<u32> {
+fn min_qp_for_bitrate(
+    codec: crate::VideoCodec,
+    _coded_size: [u32; 2],
+    _bitrate: u32,
+) -> Option<u32> {
     match codec {
         // Prevent NVENC H.264 from burning the entire 700 KiB VBV buffer at
         // ultra-low QP (<26) on post-idle scroll bursts (450–510 KiB spikes
@@ -476,14 +480,12 @@ impl Encoder {
             for activation in media::activations(device.as_ref(), config.codec)? {
                 // SAFETY: Activation occurs inside this owner's initialized MTA.
                 let transform = unsafe { activation.ActivateObject::<IMFTransform>() };
-                let result =
-                    transform
-                        .with_context(|| format!("activate hardware {:?} MFT", config.codec))
-                        .and_then(|transform| {
-                            let core =
-                                Core::new(transform, Some(activation.clone()), runtime.clone());
-                            Self::configure(core, config.clone(), device.clone())
-                        });
+                let result = transform
+                    .with_context(|| format!("activate hardware {:?} MFT", config.codec))
+                    .and_then(|transform| {
+                        let core = Core::new(transform, Some(activation.clone()), runtime.clone());
+                        Self::configure(core, config.clone(), device.clone())
+                    });
                 match result {
                     Ok(encoder) => return Ok(encoder),
                     Err(error) => {
@@ -592,11 +594,7 @@ impl Encoder {
             if let Some(min_qp) =
                 min_qp_for_bitrate(config.codec, config.coded_size, config.bitrate)
             {
-                let _ = set(
-                    transform,
-                    &CODECAPI_AVEncVideoMinQP,
-                    VARIANT::from(min_qp),
-                );
+                let _ = set(transform, &CODECAPI_AVEncVideoMinQP, VARIANT::from(min_qp));
                 active_min_qp = Some(min_qp);
             }
         }
@@ -1073,22 +1071,23 @@ impl Decoder {
                 for activation in media::decoder_activations(device.as_ref(), codec)? {
                     // SAFETY: Activation occurs inside this owner's initialized MTA.
                     let transform = unsafe { activation.ActivateObject::<IMFTransform>() };
-                    let result = transform
-                        .context("activate HEVC decoder MFT")
-                        .and_then(|transform| {
-                            let core =
-                                Core::new(transform, Some(activation.clone()), runtime.clone());
-                            Self::configure(
-                                core,
-                                codec,
-                                size,
-                                rate,
-                                selection,
-                                device.clone(),
-                                max_sample_bytes,
-                                max_packet_bytes,
-                            )
-                        });
+                    let result =
+                        transform
+                            .context("activate HEVC decoder MFT")
+                            .and_then(|transform| {
+                                let core =
+                                    Core::new(transform, Some(activation.clone()), runtime.clone());
+                                Self::configure(
+                                    core,
+                                    codec,
+                                    size,
+                                    rate,
+                                    selection,
+                                    device.clone(),
+                                    max_sample_bytes,
+                                    max_packet_bytes,
+                                )
+                            });
                     match result {
                         Ok(decoder) => return Ok(decoder),
                         Err(error) => {
@@ -1369,8 +1368,9 @@ impl Decoder {
                                 crate::VideoCodec::H264 => "H.264",
                                 crate::VideoCodec::Hevc => "HEVC",
                             };
-                            self.backend =
-                                format!("d3d11({codec_label}): NV12 surface; acceleration requested");
+                            self.backend = format!(
+                                "d3d11({codec_label}): NV12 surface; acceleration requested"
+                            );
                         }
                     }
                     return Ok(output);
@@ -1380,8 +1380,12 @@ impl Decoder {
                         .downcast_ref::<windows::core::Error>()
                         .is_some_and(|error| error.code() == MF_E_TRANSFORM_STREAM_CHANGE) =>
                 {
-                    self.output_size =
-                        select_nv12(&self.core.transform, self.core.output, self.codec, self.size)?
+                    self.output_size = select_nv12(
+                        &self.core.transform,
+                        self.core.output,
+                        self.codec,
+                        self.size,
+                    )?
                 }
                 Err(error) => {
                     let metadata = metadata.get_or_insert_with(|| {
@@ -1562,7 +1566,11 @@ fn select_nv12(
     bail!(Failure::Protocol("decoder offers no NV12 output"))
 }
 
-fn select_compressed(transform: &IMFTransform, id: u32, subtype: &windows::core::GUID) -> Result<()> {
+fn select_compressed(
+    transform: &IMFTransform,
+    id: u32,
+    subtype: &windows::core::GUID,
+) -> Result<()> {
     for index in 0..64 {
         // SAFETY: Read-only enumeration of a live transform's available compressed output type.
         let media_type = unsafe { transform.GetOutputAvailableType(id, index)? };
@@ -1574,7 +1582,9 @@ fn select_compressed(transform: &IMFTransform, id: u32, subtype: &windows::core:
             }
         }
     }
-    bail!(Failure::Protocol("encoder offers no matching compressed output"))
+    bail!(Failure::Protocol(
+        "encoder offers no matching compressed output"
+    ))
 }
 
 #[cfg(test)]

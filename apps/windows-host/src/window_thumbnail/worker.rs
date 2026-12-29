@@ -391,7 +391,7 @@ fn resample_bgra_to_rgba(
         for y in 0..crop_h as usize {
             let row_start = ((crop_y as usize + y) * stride + crop_x as usize) * 4;
             let row = &bytes[row_start..row_start + crop_w as usize * 4];
-            for pixel in row.chunks_exact(4) {
+            for pixel in row.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&unpremultiply_bgra(
                     f32::from(pixel[0]),
                     f32::from(pixel[1]),
@@ -460,7 +460,7 @@ fn encode_png(
     rgba: &[u8],
     compression: png::Compression,
 ) -> Result<Vec<u8>> {
-    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_depth(png::BitDepth::Eight);
@@ -469,7 +469,7 @@ fn encode_png(
     if opaque {
         encoder.set_color(png::ColorType::Rgb);
         let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-        for pixel in rgba.chunks_exact(4) {
+        for pixel in rgba.as_chunks::<4>().0 {
             rgb.extend_from_slice(&pixel[..3]);
         }
         let mut writer = encoder.write_header()?;

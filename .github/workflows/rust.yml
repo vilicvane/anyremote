@@ -6,6 +6,7 @@ on:
       - '.agents/project-memory/**'
       - 'AGENTS.md'
       - 'README.md'
+      - 'README.zh-CN.md'
       - 'apps/desktop/README.md'
   pull_request:
 permissions:

@@ -5,11 +5,14 @@ on:
     paths:
       - 'apps/desktop/**'
       - 'apps/debug-client/**'
-      - 'apps/windows-lab/**'
+      - 'apps/windows-host/**'
+      - 'apps/windows-input-broker/**'
+      - 'apps/windows-text-service/**'
       - 'crates/anyremote-session/**'
       - 'crates/anyremote-input/**'
       - 'crates/anyremote-text/**'
       - 'crates/anyremote-windows-*/**'
+      - 'scripts/Build-WindowsRelease.ps1'
       - 'Cargo.toml'
       - '.github/workflows/desktop.yml'
       - '!apps/desktop/README.md'
@@ -17,11 +20,14 @@ on:
     paths:
       - 'apps/desktop/**'
       - 'apps/debug-client/**'
-      - 'apps/windows-lab/**'
+      - 'apps/windows-host/**'
+      - 'apps/windows-input-broker/**'
+      - 'apps/windows-text-service/**'
       - 'crates/anyremote-session/**'
       - 'crates/anyremote-input/**'
       - 'crates/anyremote-text/**'
       - 'crates/anyremote-windows-*/**'
+      - 'scripts/Build-WindowsRelease.ps1'
       - 'Cargo.toml'
       - '.github/workflows/desktop.yml'
 
@@ -54,8 +60,11 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
-      - run: pnpm desktop:build
+      - run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Build-WindowsRelease.ps1 -Arch x64 -SkipFrontend
+        working-directory: .
       - uses: actions/upload-artifact@v4
         with:
-          name: anyremote-desktop-windows
-          path: apps/desktop/src-tauri/target/release/anyremote-desktop.exe
+          name: anyremote-desktop-windows-x64
+          path: |
+            apps/desktop/src-tauri/target/release/anyremote-desktop.exe
+            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe

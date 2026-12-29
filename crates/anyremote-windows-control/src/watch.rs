@@ -461,12 +461,14 @@ mod tests {
         };
 
         let tracker = WindowTracker::new().expect("create window tracker");
+        // SAFETY: sets thread DPI awareness to PMv2 for the duration of this test; restored by DpiGuard.
         let prev_dpi =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         struct DpiGuard(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
         impl Drop for DpiGuard {
             fn drop(&mut self) {
                 if !self.0.0.is_null() {
+                    // SAFETY: restores the thread's original DPI awareness context saved above.
                     unsafe {
                         let _ = SetThreadDpiAwarenessContext(self.0);
                     }
@@ -497,6 +499,7 @@ mod tests {
         struct Guard(HWND);
         impl Drop for Guard {
             fn drop(&mut self) {
+                // SAFETY: destroys the private offscreen test window created above.
                 unsafe {
                     let _ = DestroyWindow(self.0);
                 }
@@ -506,6 +509,7 @@ mod tests {
 
         let target = tracker.track(hwnd).expect("track layered window");
 
+        // SAFETY: draws a 32x32 layered bitmap into the private offscreen test HWND and releases all GDI handles.
         let paint_at = |x: i32, y: i32| unsafe {
             let sdc = GetDC(None);
             let mdc = CreateCompatibleDC(Some(sdc));

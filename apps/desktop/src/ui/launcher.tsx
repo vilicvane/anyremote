@@ -141,7 +141,7 @@ function windowActions(
   if (entry.mapped || entry.window?.window.opening)
     actions.push({
       id: 'close',
-      label: text.actionUnmap,
+      label: entry.window ? text.actionUnmap : text.actionExitDesktop,
       group: text.actionGroupMapping,
       icon: X,
     });
@@ -582,6 +582,44 @@ export function Launcher({
   useLayoutEffect(() => {
     syncStickyHeadings();
   }, [syncStickyHeadings, groups.length, query, remotePage]);
+
+  const [serverUpdateFlag, setServerUpdateFlag] = useState(false);
+  const serverUpdateAvailable = Boolean(
+    gateway.localServer && serverUpdateFlag,
+  );
+
+  useEffect(() => {
+    const localServer = gateway.localServer;
+    if (!localServer) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    const refresh = () => {
+      void localServer
+        .snapshot()
+        .then((snap) => {
+          if (!disposed) {
+            setServerUpdateFlag(
+              Boolean(snap.exclusiveReadiness.serviceUpdateAvailable),
+            );
+          }
+        })
+        .catch(() => {});
+    };
+    refresh();
+    if (localServer.subscribeChanged) {
+      void localServer
+        .subscribeChanged(refresh)
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else stop = unlisten;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [gateway.localServer]);
 
   useEffect(() => {
     const localServer = gateway.localServer;
@@ -1128,6 +1166,7 @@ export function Launcher({
       <GeneralSettingsPanel
         showRemotes={!!profiles}
         showServer={!!gateway.localServer}
+        serverBadge={serverUpdateAvailable}
         showAutostart={gateway.environment === 'desktop'}
         onSelectTab={switchSettingsTab}
         close={() => navigateRemotePage(null)}
@@ -1161,6 +1200,7 @@ export function Launcher({
             : undefined
         }
         showServer={!!gateway.localServer}
+        serverBadge={serverUpdateAvailable}
         onSelectTab={switchSettingsTab}
         close={() => navigateRemotePage(null)}
       />
@@ -1232,11 +1272,18 @@ export function Launcher({
         <button
           type="button"
           className="launcher-footer-button remote-manage launcher-settings-entry"
-          title={t.launcher.settingsTooltip(modifier)}
+          title={
+            serverUpdateAvailable
+              ? t.launcher.settingsUpdateTooltip(modifier)
+              : t.launcher.settingsTooltip(modifier)
+          }
           onClick={() => navigateRemotePage(defaultSettingsTab())}
         >
           <Settings aria-hidden="true" />
           <span>{t.launcher.settingsButton}</span>
+          {serverUpdateAvailable && (
+            <span className="settings-badge-dot" aria-hidden="true" />
+          )}
         </button>
       </div>
       <div
@@ -1533,6 +1580,12 @@ export function Launcher({
                   () => gateway.selectDisplay(displayId, true),
                   true,
                 );
+            }}
+            onCloseDisplay={(displayId) => {
+              if (!pending.has(displayId))
+                run(displayId, async () => {
+                  await gateway.selectDisplay(displayId, false);
+                });
             }}
             onDisplayActions={(displayId) => {
               interaction.current++;

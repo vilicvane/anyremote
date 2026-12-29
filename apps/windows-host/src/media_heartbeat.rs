@@ -154,16 +154,16 @@ impl MediaHeartbeat {
     pub(crate) fn end_busy(&self, started: u64) {
         let elapsed = Self::now_ms().saturating_sub(started);
         let slots = self.slots();
-        slots.max_busy_duration_ms.fetch_max(elapsed, Ordering::AcqRel);
+        slots
+            .max_busy_duration_ms
+            .fetch_max(elapsed, Ordering::AcqRel);
         slots.busy_since_ms.store(0, Ordering::Release);
     }
 
     pub(crate) fn begin_encoding(&self, attachment: u64) -> u64 {
         let started = Self::now_ms();
         let slots = self.slots();
-        slots
-            .encode_attachment
-            .store(attachment, Ordering::Relaxed);
+        slots.encode_attachment.store(attachment, Ordering::Relaxed);
         slots.encode_since_ms.store(started, Ordering::Release);
         started
     }
@@ -267,12 +267,21 @@ mod tests {
         let hb = MediaHeartbeat::create().unwrap();
         assert!(!hb.is_busy());
         assert_eq!(hb.encoding_attachment(), None);
-        assert!(hb.deadline(Duration::from_secs(15), Duration::from_secs(15)).is_none());
+        assert!(
+            hb.deadline(Duration::from_secs(15), Duration::from_secs(15))
+                .is_none()
+        );
 
         let busy_start = hb.begin_busy();
         assert!(hb.is_busy());
-        assert!(hb.deadline(Duration::from_secs(15), Duration::from_secs(15)).is_some());
-        assert_eq!(hb.expired(Duration::from_secs(15), Duration::from_secs(15)), None);
+        assert!(
+            hb.deadline(Duration::from_secs(15), Duration::from_secs(15))
+                .is_some()
+        );
+        assert_eq!(
+            hb.expired(Duration::from_secs(15), Duration::from_secs(15)),
+            None
+        );
         hb.end_busy(busy_start);
         assert!(!hb.is_busy());
 

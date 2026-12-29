@@ -191,7 +191,8 @@ impl DesktopStream {
         let current = self.target.snapshot()?;
         if require_inside {
             ensure!(
-                MonitorSpec::from_snapshot(&current) == MonitorSpec::from_snapshot(&mapping.snapshot),
+                MonitorSpec::from_snapshot(&current)
+                    == MonitorSpec::from_snapshot(&mapping.snapshot),
                 "display changed since the presented mapping"
             );
         }

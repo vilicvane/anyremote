@@ -16,8 +16,8 @@ use windows::{
             StationsAndDesktops::{EnumDesktopWindows, GetThreadDesktop, HDESK},
             Threading::{
                 GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                QueryFullProcessImageNameW, WaitForSingleObject,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+                WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::*,

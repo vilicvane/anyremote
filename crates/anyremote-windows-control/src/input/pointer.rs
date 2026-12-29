@@ -100,10 +100,9 @@ impl OwnedSyntheticDevice {
     fn create(kind: POINTER_INPUT_TYPE, max_count: u32) -> Result<Self, Error> {
         // SAFETY: user32 allocates an isolated synthetic pointer device handle
         // for this process; Drop destroys it via DestroySyntheticPointerDevice.
-        let handle = unsafe {
-            CreateSyntheticPointerDevice(kind, max_count, POINTER_FEEDBACK_DEFAULT)
-        }
-        .map_err(|_| Error::InputRejected)?;
+        let handle =
+            unsafe { CreateSyntheticPointerDevice(kind, max_count, POINTER_FEEDBACK_DEFAULT) }
+                .map_err(|_| Error::InputRejected)?;
         Ok(Self(handle))
     }
 
@@ -224,10 +223,7 @@ impl SyntheticPointers {
                 }
                 PointerContactPhase::Cancel => {
                     if currently_active {
-                        frame.insert(
-                            sample.id,
-                            (record, POINTER_FLAG_UP | POINTER_FLAG_CANCELED),
-                        );
+                        frame.insert(sample.id, (record, POINTER_FLAG_UP | POINTER_FLAG_CANCELED));
                         removals.push(sample.id);
                         changed = true;
                     }
@@ -628,7 +624,15 @@ mod tests {
             )
             .expect("create pointer test window");
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
             hwnd
         };
         pump_for(Duration::from_millis(80));
@@ -755,7 +759,10 @@ mod tests {
                 &[PointerContactInput {
                     id: 10,
                     phase: PointerContactPhase::Update,
-                    screen: ScreenPoint { x: cx + 20, y: cy + 20 },
+                    screen: ScreenPoint {
+                        x: cx + 20,
+                        y: cy + 20,
+                    },
                     contact_size: None,
                     pressure: Some(820),
                     tilt: Some([12, -8]),
@@ -771,7 +778,10 @@ mod tests {
                 &[PointerContactInput {
                     id: 10,
                     phase: PointerContactPhase::Up,
-                    screen: ScreenPoint { x: cx + 20, y: cy + 20 },
+                    screen: ScreenPoint {
+                        x: cx + 20,
+                        y: cy + 20,
+                    },
                     contact_size: None,
                     pressure: Some(0),
                     tilt: Some([12, -8]),

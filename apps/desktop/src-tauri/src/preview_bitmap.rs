@@ -97,7 +97,7 @@ impl Bitmap {
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(image.rgba().chunks_exact(4))
+                .zip(image.rgba().as_chunks::<4>().0)
             {
                 let a = f64::from(src[3]) / 255.0;
                 let rgb: [u8; 3] = std::array::from_fn(|channel| {

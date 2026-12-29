@@ -154,10 +154,9 @@ impl Ime {
     pub fn active_target(&self) -> Option<Target> {
         (!self.blocked
             && !self.retiring
-            && (self.generation.is_some()
-                || matches!(self.pending, Some((_, Request::Open)))))
-            .then_some(self.target)
-            .flatten()
+            && (self.generation.is_some() || matches!(self.pending, Some((_, Request::Open)))))
+        .then_some(self.target)
+        .flatten()
     }
 
     /// True while a text lease is actively opening or backing off after a

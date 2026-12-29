@@ -1437,13 +1437,17 @@ describe('Windows Remote launcher', () => {
     expect(focus).toHaveBeenCalledOnce();
     replace({ ...remoteDirectory, displays: [{ ...display, mapped: true }] });
     await user.click(screen.getByRole('button', { name: '桌面操作' }));
-    await user.click(screen.getByRole('button', { name: '取消映射' }));
+    await user.click(screen.getByRole('button', { name: '退出桌面' }));
     expect(select).toHaveBeenLastCalledWith(display.id, false);
     expect(dismiss).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: '窗口操作' })).toBeNull();
     expect(
       screen.getByRole('dialog', { name: 'Windows Remote' }),
     ).toBeVisible();
+
+    // Direct 1-click Exit Desktop button in Remote Menu also unmaps without opening submenu.
+    await user.click(screen.getByRole('button', { name: '退出桌面' }));
+    expect(select).toHaveBeenLastCalledWith(display.id, false);
   });
 
   it('uses the full list width without thumbnails and restores it after window actions', async () => {
@@ -1955,7 +1959,7 @@ describe('online pairing and unified local server panel', () => {
         allowClipboardExchange: true,
         allowPasskey: true,
         autoRearmExclusive: false,
-        exclusiveUser: 'vilicvane',
+        exclusiveUser: 'alice',
         exclusiveDomain: '.',
       },
       status: 'stopped',
@@ -1982,6 +1986,13 @@ describe('online pairing and unified local server panel', () => {
         rdsServiceAvailable: true,
         rdsAllowed: true,
         ready: true,
+        hostBinaryFound: true,
+        tipRegistered: true,
+        serviceUpdateAvailable: false,
+        serviceUpdateReasons: [],
+        installedHostVersion: '0.1.0',
+        installedHostBuild: 'abc1234',
+        bundledAppVersion: '0.1.0',
       },
     };
 
@@ -2034,8 +2045,8 @@ describe('online pairing and unified local server panel', () => {
         return serverState;
       }),
       verifyCredential: vi.fn(async () => ({
-        user: 'vilicvane',
-        domain: 'WSH-STATION',
+        user: 'alice',
+        domain: 'WORK-PC',
       })),
       setupService: vi.fn(async () => serverState),
       subscribeOpen: vi.fn(async (listener: () => void) => {
@@ -2108,15 +2119,15 @@ describe('online pairing and unified local server panel', () => {
     await user.click(screen.getByRole('button', { name: '验证凭据' }));
     expect(localServer.verifyCredential).toHaveBeenCalledExactlyOnceWith({
       password: 'demo-secret',
-      exclusiveUser: 'vilicvane',
+      exclusiveUser: 'alice',
       exclusiveDomain: '.',
     });
     expect(
       await screen.findByText(
-        '凭据验证通过（WSH-STATION\\vilicvane），可用于虚拟屏独占会话',
+        '凭据验证通过（WORK-PC\\alice），可用于虚拟屏独占会话',
       ),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText('域 / 主机')).toHaveValue('WSH-STATION');
+    expect(screen.getByLabelText('域 / 主机')).toHaveValue('WORK-PC');
 
     // Switch tab to remote connections and Escape back to search.
     await user.click(screen.getByRole('tab', { name: '远端连接' }));
@@ -2354,5 +2365,117 @@ describe('online pairing and unified local server panel', () => {
       localStorage.clear();
       document.documentElement.lang = 'zh-CN';
     }
+  });
+
+  it('surfaces local host service update banner and remote version compatibility hints', async () => {
+    const { replace, gateway, user } = await setup();
+    let serverState: LocalServerSnapshot = {
+      config: {
+        enabled: true,
+        serverName: 'WORK-PC',
+        listenAddress: '0.0.0.0:47990',
+        allowDesktop: true,
+        allowAppSearch: true,
+        allowLaunchByPath: false,
+        allowAppAudio: true,
+        allowClipboardExchange: true,
+        allowPasskey: true,
+        autoRearmExclusive: false,
+        exclusiveUser: 'alice',
+        exclusiveDomain: 'WORK-PC',
+      },
+      status: 'running',
+      statusDetail: '',
+      autoStartUserLogin: true,
+      serverFingerprint: '0123456789abcdef0123456789abcdef',
+      candidateAddresses: ['192.168.1.50:47990'],
+      activeClientCount: 0,
+      activePairing: null,
+      authorizedClients: [],
+      exclusiveReadiness: {
+        serviceInstalled: true,
+        serviceRunning: true,
+        credentialConfigured: true,
+        rdsServiceAvailable: true,
+        rdsAllowed: true,
+        ready: true,
+        hostBinaryFound: true,
+        tipRegistered: false,
+        serviceUpdateAvailable: true,
+        serviceUpdateReasons: ['binaries', 'config', 'textService'],
+        installedHostVersion: '0.1.0',
+        installedHostBuild: 'old1234',
+        bundledAppVersion: '0.1.0',
+      },
+    };
+    const localServer: LocalServerGateway = {
+      snapshot: vi.fn(async () => serverState),
+      saveConfig: vi.fn(async () => serverState),
+      generatePairingCode: vi.fn(async () => serverState),
+      clearPairingCode: vi.fn(async () => serverState),
+      exportPairingBundle: vi.fn(async () => null),
+      revokeClient: vi.fn(async () => serverState),
+      disconnectClients: vi.fn(async () => serverState),
+      controlSession: vi.fn(async () => serverState),
+      setupService: vi.fn(async () => {
+        serverState = {
+          ...serverState,
+          exclusiveReadiness: {
+            ...serverState.exclusiveReadiness,
+            tipRegistered: true,
+            serviceUpdateAvailable: false,
+            serviceUpdateReasons: [],
+          },
+        };
+        return serverState;
+      }),
+    };
+    Object.assign(gateway, { localServer });
+
+    replace({
+      ...remoteDirectory,
+      backends: [
+        {
+          ...remoteDirectory.backends[0]!,
+          compatibility: {
+            state: 'hostOlder',
+            hostVersion: '0.1.0',
+            clientVersion: '0.2.0',
+            hostBuild: 'old1234',
+            protocolVersion: 4,
+          },
+        },
+      ],
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '设置' })).toHaveAttribute(
+        'title',
+        expect.stringContaining('本机被控服务有可用更新'),
+      ),
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: 'Windows Remote的远端菜单' }),
+    );
+    expect(
+      screen.getByText(/宿主机版本较旧（0\.1\.0 < 客户端 0\.2\.0）/),
+    ).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    await user.click(screen.getByRole('button', { name: '设置' }));
+    await user.click(await screen.findByRole('tab', { name: '本机被控' }));
+    expect(await screen.findByText('本机被控服务需要更新')).toBeInTheDocument();
+    expect(
+      screen.getByText(/新版本服务程序、服务配置迁移、远端输入法组件/),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '立即更新服务' }));
+    expect(localServer.setupService).toHaveBeenCalledWith(
+      expect.objectContaining({ enableRds: true }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText('本机被控服务需要更新')).toBeNull(),
+    );
   });
 });

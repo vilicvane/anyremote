@@ -915,7 +915,9 @@ mod tests {
                 app_group_id: taskbar_group_id(
                     None,
                     None,
-                    Some(Path::new(r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic.exe")),
+                    Some(Path::new(
+                        r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic.exe",
+                    )),
                 ),
                 app_name: Some("QQ音乐".into()),
                 exe_filename: Some("QQMusic.exe".into()),

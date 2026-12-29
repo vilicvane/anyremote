@@ -278,6 +278,14 @@ impl Link {
     }
 }
 
+pub(crate) fn is_alpn_protocol_mismatch(error: &quinn::ConnectionError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("no application protocol")
+        || text.contains("unsupported application protocol")
+        || text.contains("peer doesn't support any known protocol")
+        || text.contains("error 120")
+}
+
 pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
     let bind: SocketAddr = if address.is_ipv6() {
         "[::]:0"
@@ -291,10 +299,16 @@ pub async fn connect(address: SocketAddr, identity: &Identity) -> Result<Link> {
     let mut endpoint = Endpoint::new(EndpointConfig::default(), None, socket, runtime)?;
     endpoint.set_default_client_config(tls::client_config(identity)?);
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let connection = endpoint
-            .connect(address, tls::NAME)?
-            .await
-            .context("authenticate QUIC server")?;
+        let connection = endpoint.connect(address, tls::NAME)?.await.map_err(|err| {
+            if is_alpn_protocol_mismatch(&err) {
+                anyhow::anyhow!(
+                    "protocol version mismatch (client protocol v{}): {err}",
+                    crate::PROTOCOL_VERSION
+                )
+            } else {
+                anyhow::Error::new(err).context("authenticate QUIC server")
+            }
+        })?;
         let mut guard = ConnectionGuard(Some(connection.clone()));
         let peer_id = tls::peer_identity(&connection)?;
         let (mut send, recv) = connection.open_bi().await?;

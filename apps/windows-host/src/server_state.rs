@@ -29,9 +29,11 @@ pub const DEFAULT_SERVICE_ROOT: &str = r"C:\ProgramData\AnyRemote\Server";
 pub const HOST_STATUS_FILE: &str = "host-status.json";
 pub const SERVICE_STATUS_FILE: &str = "service-status.json";
 pub const SERVER_CONFIG_FILE: &str = "server-config.json";
+pub const INSTALLED_MANIFEST_FILE: &str = "installed-manifest.json";
 pub const SERVICE_COMMAND_FILE: &str = "service-command.json";
 pub const STOP_HOST_SIGNAL: &str = "stop-host.signal";
 pub const DISCONNECT_CLIENTS_SIGNAL: &str = "disconnect-clients.signal";
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +56,8 @@ pub struct ServerConfig {
     pub exclusive_domain: Option<String>,
     #[serde(default)]
     pub owner_sid: Option<String>,
+    #[serde(default)]
+    pub config_schema_version: u32,
 }
 
 impl Default for ServerConfig {
@@ -76,6 +80,7 @@ impl Default for ServerConfig {
             exclusive_user: None,
             exclusive_domain: None,
             owner_sid: None,
+            config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
         }
     }
 }
@@ -101,6 +106,12 @@ pub struct HostStatus {
     pub started_at_ms: u64,
     pub updated_at_ms: u64,
     pub active_clients: Vec<ActiveClientStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +134,23 @@ pub struct ServiceStatus {
     pub updated_at_ms: u64,
     pub run_id: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledHostManifest {
+    pub host_version: String,
+    pub host_build: String,
+    pub protocol_version: u32,
+    pub config_schema_version: u32,
+    pub tip_registered: bool,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +328,9 @@ impl HostStatusTracker {
             started_at_ms: self.started_at_ms,
             updated_at_ms: unix_now_ms(),
             active_clients,
+            host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
+            protocol_version: Some(anyremote_session::PROTOCOL_VERSION),
         };
         write_json_atomic(&self.state_dir.join(HOST_STATUS_FILE), &status)
     }

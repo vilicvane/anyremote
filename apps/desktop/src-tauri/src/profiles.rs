@@ -65,8 +65,7 @@ impl RemoteAppearance {
     }
 
     pub(crate) fn color_hex(&self) -> String {
-        resolve_color_hex(&self.color)
-            .unwrap_or_else(|| PRESET_COLORS[0].1.to_owned())
+        resolve_color_hex(&self.color).unwrap_or_else(|| PRESET_COLORS[0].1.to_owned())
     }
 
     pub(crate) fn color_rgb(&self) -> [u8; 3] {
@@ -216,7 +215,11 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl ProfileDraft {
-    fn normalize(self, id: String, fallback_appearance: RemoteAppearance) -> Result<Profile, String> {
+    fn normalize(
+        self,
+        id: String,
+        fallback_appearance: RemoteAppearance,
+    ) -> Result<Profile, String> {
         let name = self.name.trim().to_owned();
         if !valid_name(&name) {
             return Err("请填写有效的连接名称。".into());

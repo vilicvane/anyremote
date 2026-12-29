@@ -24,6 +24,8 @@ const zhCN = {
     clearSearch: '清除搜索',
     settingsButton: '设置',
     settingsTooltip: (modifier: string) => `设置 (${modifier}+,)`,
+    settingsUpdateTooltip: (modifier: string) =>
+      `设置 (${modifier}+,) · 本机被控服务有可用更新`,
     chooseLaunchRemoteHeading: '选择启动远端',
     chooseLaunchRemoteAria: '启动远端',
     remoteMenuAria: (label: string) => `${label}的远端菜单`,
@@ -78,6 +80,7 @@ const zhCN = {
     srResultsCount: (n: number) => `${n} 项结果`,
     actionGroupMapping: '映射',
     actionUnmap: '取消映射',
+    actionExitDesktop: '退出桌面',
     actionGroupClipboard: '剪贴板',
     actionCancelTransfer: '取消传输',
     actionPushClipboard: '发送本机剪贴板',
@@ -117,6 +120,8 @@ const zhCN = {
     primaryPrefix: '主显示器 · ',
     desktopActions: '桌面操作',
     desktopActionsFor: (identity: string) => `${identity}的桌面操作`,
+    exitDesktop: '退出桌面',
+    exitDesktopFor: (identity: string) => `退出 ${identity}`,
     connectRemote: '连接远端',
     returnControl: '将会话控制权交还远端电脑',
     editConfig: '编辑配置',
@@ -197,6 +202,20 @@ const zhCN = {
     connectAria: (name: string) => `连接 ${name}`,
     editAria: (name: string) => `编辑 ${name}`,
     editTooltip: '编辑远端',
+    compatHostOlder: (
+      hostVersion: string | null | undefined,
+      clientVersion: string,
+    ) =>
+      hostVersion
+        ? `宿主机版本较旧（${hostVersion} < 客户端 ${clientVersion}），建议升级宿主机以获得完整兼容性`
+        : `宿主机版本较旧（早于客户端 ${clientVersion}），建议升级宿主机以获得完整兼容性`,
+    compatClientOlder: (
+      hostVersion: string | null | undefined,
+      clientVersion: string,
+    ) =>
+      hostVersion
+        ? `客户端版本较旧（${clientVersion} < 宿主机 ${hostVersion}），建议升级客户端以获得完整兼容性`
+        : `客户端版本较旧，建议升级客户端以获得完整兼容性`,
     colors: {
       cobalt: '钴蓝',
       emerald: '翡翠绿',
@@ -286,6 +305,26 @@ const zhCN = {
     setupSuccess: '已完成系统服务与独占会话凭据配置',
     setupUpdateButton: '更新服务与登录凭据',
     setupEnableButton: '配置并启用系统服务',
+    updateBannerTitle: '本机被控服务需要更新',
+    updateBannerBody: (reasons: readonly string[]) => {
+      const labels = reasons
+        .map(
+          (r) =>
+            ({
+              binaries: '新版本服务程序',
+              config: '服务配置迁移',
+              textService: '远端输入法组件',
+              protocol: '协议版本同步',
+            })[r],
+        )
+        .filter((v): v is string => Boolean(v));
+      const detail = labels.length > 0 ? `（包含：${labels.join('、')}）` : '';
+      return `检测到本机 AnyRemote 系统服务或配置落后于当前客户端版本${detail}。点击右侧按钮可一键更新，不会丢失现有登录凭据与已配对设备。`;
+    },
+    updateBannerAction: '立即更新服务',
+    updateBannerDone: '已完成本机被控服务与配置更新',
+    hostBinaryMissingWarning:
+      '未在安装目录中找到 anyremote-windows-host.exe。请使用完整的 AnyRemote 安装包重新安装。',
     pairSectionTitle: '配对新控制设备',
     pairCardHint: '生成 5 分钟一次性配对码，或导出单文件配对包授权其他设备。',
     generateCode: '生成一次性配对码',
@@ -355,6 +394,8 @@ const zhCN = {
     shortcutOpenSettings: '打开设置',
     shortcutWindowActions: '打开当前窗口操作',
     shortcutDismiss: '返回上一级或关闭启动器',
+    shortcutSwitchDesktop: '整桌面模式：切换本机虚拟桌面',
+    shortcutDesktopBar: '整桌面模式：唤出顶部退出栏 / 直接退出',
     sectionAbout: '关于',
     versionLabel: '构建版本',
   },
@@ -393,6 +434,8 @@ const en: Messages = {
     clearSearch: 'Clear search',
     settingsButton: 'Settings',
     settingsTooltip: (modifier: string) => `Settings (${modifier}+,)`,
+    settingsUpdateTooltip: (modifier: string) =>
+      `Settings (${modifier}+,) · Local server update available`,
     chooseLaunchRemoteHeading: 'Choose remote to launch on',
     chooseLaunchRemoteAria: 'Launch remote',
     remoteMenuAria: (label: string) => `Remote menu for ${label}`,
@@ -449,6 +492,7 @@ const en: Messages = {
     srResultsCount: (n: number) => `${n} results`,
     actionGroupMapping: 'Mapping',
     actionUnmap: 'Unmap',
+    actionExitDesktop: 'Exit Desktop',
     actionGroupClipboard: 'Clipboard',
     actionCancelTransfer: 'Cancel transfer',
     actionPushClipboard: 'Send local clipboard',
@@ -488,6 +532,8 @@ const en: Messages = {
     primaryPrefix: 'Primary · ',
     desktopActions: 'Desktop actions',
     desktopActionsFor: (identity: string) => `Desktop actions for ${identity}`,
+    exitDesktop: 'Exit Desktop',
+    exitDesktopFor: (identity: string) => `Exit ${identity}`,
     connectRemote: 'Connect remote',
     returnControl: 'Return control to remote PC',
     editConfig: 'Edit configuration',
@@ -570,6 +616,20 @@ const en: Messages = {
     connectAria: (name: string) => `Connect ${name}`,
     editAria: (name: string) => `Edit ${name}`,
     editTooltip: 'Edit remote',
+    compatHostOlder: (
+      hostVersion: string | null | undefined,
+      clientVersion: string,
+    ) =>
+      hostVersion
+        ? `Host version is older (${hostVersion} < client ${clientVersion}). Update the host for full compatibility.`
+        : `Host build is older than this client (${clientVersion}). Update the host for full compatibility.`,
+    compatClientOlder: (
+      hostVersion: string | null | undefined,
+      clientVersion: string,
+    ) =>
+      hostVersion
+        ? `Client version is older (${clientVersion} < host ${hostVersion}). Update this client for full compatibility.`
+        : `Client version is older than the host. Update this client for full compatibility.`,
     colors: {
       cobalt: 'Cobalt',
       emerald: 'Emerald',
@@ -661,6 +721,26 @@ const en: Messages = {
     setupSuccess: 'System service and session credential configured',
     setupUpdateButton: 'Update Service & Credential',
     setupEnableButton: 'Configure & Enable Service',
+    updateBannerTitle: 'Local Host Service Update Available',
+    updateBannerBody: (reasons: readonly string[]) => {
+      const labels = reasons
+        .map(
+          (r) =>
+            ({
+              binaries: 'updated host binaries',
+              config: 'service configuration migration',
+              textService: 'remote IME text service',
+              protocol: 'protocol version sync',
+            })[r],
+        )
+        .filter((v): v is string => Boolean(v));
+      const detail = labels.length > 0 ? ` (${labels.join(', ')})` : '';
+      return `The installed AnyRemote Windows service is behind this app version${detail}. Update now to stay compatible — existing credentials and paired devices are preserved.`;
+    },
+    updateBannerAction: 'Update Service',
+    updateBannerDone: 'Local host service and configuration updated',
+    hostBinaryMissingWarning:
+      'anyremote-windows-host.exe was not found in the installation directory. Reinstall AnyRemote using the full installer.',
     pairSectionTitle: 'Pair New Client Device',
     pairCardHint:
       'Generate a 5-minute one-time code or export a pairing bundle for another device.',
@@ -737,6 +817,8 @@ const en: Messages = {
     shortcutOpenSettings: 'Open Settings',
     shortcutWindowActions: 'Open window actions',
     shortcutDismiss: 'Go back or dismiss Launcher',
+    shortcutSwitchDesktop: 'Full Desktop: switch local virtual desktop',
+    shortcutDesktopBar: 'Full Desktop: show exit bar / exit desktop',
     sectionAbout: 'About',
     versionLabel: 'Build Version',
   },
@@ -810,6 +892,10 @@ const EN_BACKEND_DESCRIPTIONS: Record<string, string> = {
     'Remote Windows session ended or disconnected.',
   '等待 Windows 会话允许远程访问。':
     'Waiting for the Windows session to allow remote access.',
+  '与宿主机协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。':
+    'Incompatible protocol version with host. Update both AnyRemote client and host to matching versions, then retry.',
+  '与宿主机配对协议版本不兼容，请将客户端与宿主机升级到一致版本后重试。':
+    'Incompatible pairing protocol version with host. Update both AnyRemote client and host to matching versions, then retry.',
   未找到当前登录的本地用户会话: 'No active local Windows user session found.',
 };
 

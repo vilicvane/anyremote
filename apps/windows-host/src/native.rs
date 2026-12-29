@@ -199,9 +199,7 @@ pub(crate) fn monitor_dpi(target: &TrackedWindow) -> Result<u32> {
 /// Read the current nominal refresh rate in Hz of a Win32 `HMONITOR` via
 /// `GetMonitorInfoW` + `EnumDisplaySettingsW`. Returns `None` if unavailable
 /// or reported as the Win32 "default" sentinel (`<= 1`).
-pub(crate) fn monitor_refresh_hz(
-    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
-) -> Option<u32> {
+pub(crate) fn monitor_refresh_hz(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<u32> {
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITORINFOEXW,
     };

@@ -530,10 +530,7 @@ mod tests {
             )
             .unwrap();
         assert!(modes.reflect.is_none());
-        assert_eq!(
-            modes.local.map(|c| c.current),
-            Some(WindowMode::Minimized)
-        );
+        assert_eq!(modes.local.map(|c| c.current), Some(WindowMode::Minimized));
 
         // Permanent refusal or Normal reply still keeps the user's local window minimized.
         modes.local.take();

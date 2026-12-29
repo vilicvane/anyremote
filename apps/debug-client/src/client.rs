@@ -642,6 +642,9 @@ impl Client {
                 microphone_enabled: state.microphone_enabled,
                 tray_icons_supported: self.core.tray_icons_supported,
                 tray_icons: self.core.tray_icons.clone(),
+                host_protocol_version: self.core.host_protocol_version,
+                host_version: self.core.host_version.clone(),
+                host_build: self.core.host_build.clone(),
             })));
             self.last_directory = Some(state);
             self.directory_dirty = false;

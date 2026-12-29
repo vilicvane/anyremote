@@ -29,10 +29,6 @@ use windows::{
     core::Interface,
 };
 
-pub(crate) use anyremote_windows_host::media_policy::{
-    ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE, FRAME_DURATION_100NS, FRAME_RATE, GOP_FRAMES,
-    MIN_HEVC_DIMENSION, MIN_RATE_SCALE_PCT, bitrate_for_size_codec_scaled,
-};
 #[cfg(test)]
 use anyremote_windows_host::media_policy::{
     ACTIVE_ADAPTIVE_FLOOR_MEAN, ACTIVE_ADAPTIVE_FLOOR_PEAK, ACTIVE_MAX_MEAN_BITRATE,
@@ -41,6 +37,10 @@ use anyremote_windows_host::media_policy::{
     BACKGROUND_MIN_PEAK_BITRATE, BACKGROUND_REFERENCE_MEAN_BITRATE,
     BACKGROUND_REFERENCE_PEAK_BITRATE, HEVC_BITRATE_PCT, OCCLUDED_MAX_MEAN_BITRATE,
     OCCLUDED_MAX_PEAK_BITRATE, OCCLUDED_MIN_MEAN_BITRATE, OCCLUDED_MIN_PEAK_BITRATE,
+};
+pub(crate) use anyremote_windows_host::media_policy::{
+    ACTIVE_MIN_MEAN_BITRATE, ACTIVE_MIN_PEAK_BITRATE, FRAME_DURATION_100NS, FRAME_RATE, GOP_FRAMES,
+    MIN_HEVC_DIMENSION, MIN_RATE_SCALE_PCT, bitrate_for_size_codec_scaled,
 };
 
 fn to_video_codec(codec: anyremote_session::media::VideoCodec) -> VideoCodec {
@@ -847,7 +847,13 @@ mod tests {
         // HEVC targets ~70% of H.264 bitrate at equal perceptual quality.
         let (hevc_mean, hevc_peak) =
             bitrate_for_size_codec_scaled([2880, 1824], VideoTier::Active, VideoCodec::Hevc, 100);
-        assert_eq!(hevc_mean, (ACTIVE_MAX_MEAN_BITRATE as u64 * HEVC_BITRATE_PCT / 100) as u32);
-        assert_eq!(hevc_peak, (ACTIVE_MAX_PEAK_BITRATE as u64 * HEVC_BITRATE_PCT / 100) as u32);
+        assert_eq!(
+            hevc_mean,
+            (ACTIVE_MAX_MEAN_BITRATE as u64 * HEVC_BITRATE_PCT / 100) as u32
+        );
+        assert_eq!(
+            hevc_peak,
+            (ACTIVE_MAX_PEAK_BITRATE as u64 * HEVC_BITRATE_PCT / 100) as u32
+        );
     }
 }
