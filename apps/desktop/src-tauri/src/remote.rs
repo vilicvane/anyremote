@@ -1426,7 +1426,7 @@ impl RemoteSession {
         app_group_id: Option<String>,
         app_name: Option<String>,
     ) -> Result<Option<(String, bool)>, String> {
-        let (session, notification_id, in_desktop, intent) = {
+        let ((session, notification_id, in_desktop), mut intent) = {
             let observed = self.observer.observed.lock().unwrap();
             let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
             if !observed.allowed {
@@ -1452,9 +1452,9 @@ impl RemoteSession {
                 allow_existing_fallback: true,
                 prior,
                 created: now,
-                expires: now + std::time::Duration::from_millis(2_500),
+                expires: now + std::time::Duration::from_millis(4_500),
             };
-            ((session, connection), notif_id, in_desktop, intent)
+            (((session, connection), notif_id, in_desktop), intent)
         };
 
         let activated_window = self
@@ -1474,6 +1474,11 @@ impl RemoteSession {
                 false,
             )));
         }
+
+        // Start the cold-launch budget AFTER the host confirms activation so
+        // slower UWP targets (such as Windows Settings from a Windows Update
+        // toast) have the full window to launch and uncloak.
+        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(4_500);
 
         if let Some((wid, is_popup)) = self.await_activation_intent(intent).await {
             return Ok(Some((

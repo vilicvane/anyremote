@@ -1943,6 +1943,7 @@ impl Runtime {
                     notification_id,
                     meta,
                     activated_by_callback,
+                    activated_target_aumid,
                     error,
                 } => {
                     if let Some(err) = error {
@@ -1958,8 +1959,9 @@ impl Runtime {
                     }
                     let activated_window = if activated_by_callback {
                         self.observed = 0;
-                        meta.as_ref()
-                            .and_then(|m| self.foreground_window_matching_notification(m))
+                        meta.as_ref().and_then(|m| {
+                            self.foreground_window_matching_notification(m, activated_target_aumid)
+                        })
                     } else {
                         meta.as_ref()
                             .and_then(|m| self.activate_notification_source(m))
@@ -2011,6 +2013,7 @@ impl Runtime {
     fn foreground_window_matching_notification(
         &self,
         meta: &crate::notifications::ActivatedNotificationMeta,
+        target_aumid: Option<&str>,
     ) -> Option<u64> {
         // SAFETY: read-only Win32 foreground HWND query.
         let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
@@ -2018,6 +2021,8 @@ impl Runtime {
             return None;
         }
         let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
+        let target_group_id = target_aumid
+            .and_then(|aumid| crate::app_identity::taskbar_group_id(Some(aumid), None, None));
         self.catalog
             .members
             .values()
@@ -2030,6 +2035,8 @@ impl Runtime {
                     && {
                         let group_match = meta.app_group_id.is_some()
                             && m.app_group_id.as_deref() == meta.app_group_id.as_deref();
+                        let target_group_match = target_group_id.is_some()
+                            && m.app_group_id.as_deref() == target_group_id.as_deref();
                         let name_match = meta
                             .app_name
                             .as_deref()
@@ -2046,7 +2053,7 @@ impl Runtime {
                                 || process_exe_filename(m.snapshot.pid)
                                     .is_some_and(|file| file.eq_ignore_ascii_case(exe))
                         });
-                        group_match || name_match || exe_match
+                        group_match || target_group_match || name_match || exe_match
                     }
             })
             .map(|m| m.target.id().value())
@@ -2147,13 +2154,14 @@ impl Runtime {
         }
 
         // Skip raw KnownFolder-GUID executable paths (`{GUID}\...\foo.exe`)
-        // that `IApplicationActivationManager::ActivateApplication` rejects
+        // and Windows internal `app:system` toast handler IDs (`Windows.SystemToast.*`)
+        // that `IApplicationActivationManager::ActivateApplication` always rejects
         // with E_INVALIDARG (0x80070057) when unregistered in AppsFolder.
-        if let Some(aumid) = meta
-            .aumid
-            .as_deref()
-            .filter(|s| !s.is_empty() && known_folder_aumid_exe_name(s).is_none())
-        {
+        if let Some(aumid) = meta.aumid.as_deref().filter(|s| {
+            !s.is_empty()
+                && known_folder_aumid_exe_name(s).is_none()
+                && !crate::notifications::is_non_activatable_system_toast_aumid(s)
+        }) {
             let aumid = aumid.to_owned();
             std::thread::spawn(move || {
                 if let Err(err) = crate::applications::activate_aumid(&aumid) {

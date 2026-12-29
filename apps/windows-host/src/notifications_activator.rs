@@ -9,6 +9,7 @@
 use std::{
     collections::HashMap,
     ffi::{CString, OsStr, c_char, c_int, c_void},
+    mem::size_of,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -18,7 +19,8 @@ use windows::{
         Foundation::{E_FAIL, HMODULE, MAX_PATH, PROPERTYKEY},
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance,
+                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+                COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoUninitialize,
                 StructuredStorage::PropVariantClear,
             },
             LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -30,7 +32,7 @@ use windows::{
         UI::{
             Shell::{
                 PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName},
-                ShellExecuteW,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
             },
             WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
         },
@@ -64,6 +66,15 @@ pub(super) enum ToastActivationType {
 pub(super) struct ToastLaunchInfo {
     pub activation_type: ToastActivationType,
     pub launch_args: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ToastActivationResult {
+    pub invoked: bool,
+    /// Canonical packaged AUMID of the target window when protocol/system-toast
+    /// activation opens a different host app than the toast sender (for example
+    /// `ms-settings:*` -> Windows Settings).
+    pub target_aumid: Option<&'static str>,
 }
 
 #[repr(C)]
@@ -429,6 +440,182 @@ pub(super) fn is_safe_protocol_uri(uri: &str) -> bool {
     !BLOCKED.iter().any(|b| scheme.eq_ignore_ascii_case(b))
 }
 
+/// Narrower URI check used when `<toast launch="...">` omits
+/// `activationType="protocol"`: avoids mistaking arbitrary `key:value` app
+/// arguments (such as `ButtonActionId::Settings` or `page:home`) for shell URIs.
+pub(super) fn is_implicit_launch_uri(uri: &str) -> bool {
+    if !is_safe_protocol_uri(uri) {
+        return false;
+    }
+
+    let trimmed = uri.trim();
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+
+    if scheme.eq_ignore_ascii_case("ms-settings")
+        || scheme.eq_ignore_ascii_case("windowsdefender")
+    {
+        return true;
+    }
+
+    rest.starts_with("//") && rest.len() > 2
+}
+
+/// Maps a protocol URI to the packaged Windows app AUMID that hosts it, so the
+/// host can immediately match an already-open Settings or Windows Security
+/// window even though the originating Toast had a `Windows.SystemToast.*` AUMID.
+pub(super) fn protocol_target_aumid(uri: &str) -> Option<&'static str> {
+    let (scheme, _) = uri.trim().split_once(':')?;
+
+    if scheme.eq_ignore_ascii_case("ms-settings") {
+        Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel")
+    } else if scheme.eq_ignore_ascii_case("windowsdefender") {
+        Some("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI")
+    } else {
+        None
+    }
+}
+
+/// Windows system Toast handlers (`app:system`) that rely on in-process
+/// `ToastNotification.Activated` callbacks without a registered `CustomActivator`
+/// COM CLSID and are absent from `FOLDERID_AppsFolder` (so
+/// `IApplicationActivationManager::ActivateApplication` rejects them with
+/// `E_INVALIDARG 0x80070057`). Maps verified handlers to their canonical
+/// `ms-settings:` / `windowsdefender:` destinations.
+pub(super) fn resolve_system_toast_uri(
+    aumid: &str,
+    launch_args: Option<&str>,
+) -> Option<&'static str> {
+    let lower = aumid.trim().to_ascii_lowercase();
+
+    if lower == "windows.systemtoast.windowsupdate.monotificationapps" {
+        return Some("ms-settings:appsfeatures");
+    }
+
+    if lower.starts_with("windows.systemtoast.windowsupdate.") {
+        if let Some(args) = launch_args {
+            let args_lower = args.to_ascii_lowercase();
+            if args_lower.contains("activehours") {
+                return Some("ms-settings:windowsupdate-activehours");
+            }
+            if args_lower.contains("restart") || args_lower.contains("reboot") {
+                return Some("ms-settings:windowsupdate-restartoptions");
+            }
+        }
+        return Some("ms-settings:windowsupdate");
+    }
+
+    match lower.as_str() {
+        "windows.systemtoast.startupapp" => Some("ms-settings:startupapps"),
+        "windows.systemtoast.autoplay" => Some("ms-settings:autoplay"),
+        "windows.systemtoast.bthprops" => Some("ms-settings:bluetooth"),
+        "windows.systemtoast.connectionmanager" => Some("ms-settings:network"),
+        "windows.systemtoast.ethernet" => Some("ms-settings:network-ethernet"),
+        "windows.systemtoast.locationmanager" => Some("ms-settings:privacy-location"),
+        "windows.systemtoast.print.notification" => Some("ms-settings:printers"),
+        "windows.systemtoast.usb.notification" => Some("ms-settings:usb"),
+        "windows.systemtoast.graphics.autohdr" | "windows.systemtoast.graphics.sr" => {
+            Some("ms-settings:display-advancedgraphics")
+        }
+        "windows.systemtoast.cameratroubleshooter" => Some("ms-settings:camera"),
+        "windows.systemtoast.devicemanagement"
+        | "windows.systemtoast.deviceenrollmentactivity" => Some("ms-settings:workplace"),
+        "windows.defender" => Some("windowsdefender://"),
+        _ => None,
+    }
+}
+
+/// Unregistered Windows internal Toast handler IDs (`app:system`) that are
+/// never present in `FOLDERID_AppsFolder` and always fail
+/// `IApplicationActivationManager::ActivateApplication` with `E_INVALIDARG`.
+pub(super) fn is_non_activatable_system_toast_aumid(aumid: &str) -> bool {
+    let lower = aumid.trim().to_ascii_lowercase();
+    lower.starts_with("windows.systemtoast.")
+        || lower.starts_with("windows.actioncenter.")
+        || lower.starts_with("windows.system.")
+        || lower == "windows.defender"
+        || lower.starts_with("windows.defender.")
+}
+
+fn launch_protocol_uri(aumid: &str, uri: &str, source: &str) -> bool {
+    let uri_owned = uri.trim().to_owned();
+    let aumid_owned = aumid.to_owned();
+    let source_owned = source.to_owned();
+
+    // `ShellExecuteExW` delegates to Shell/UWP protocol handlers (such as
+    // `ms-settings:`), which require an STA thread and standard Medium
+    // integrity without `TokenUIAccess`.
+    let handle = std::thread::Builder::new()
+        .name("anyremote-toast-uri".into())
+        .spawn(move || {
+            // SAFETY: private STA initialization for ShellExecuteExW on this short-lived thread.
+            let com_ok = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            }
+            .is_ok();
+            struct StaGuard(bool);
+            impl Drop for StaGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        // SAFETY: balances CoInitializeEx on this thread.
+                        unsafe {
+                            CoUninitialize();
+                        }
+                    }
+                }
+            }
+            let _sta = StaGuard(com_ok);
+
+            // SAFETY: grants foreground activation permission to the protocol target.
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+
+            let _medium = match crate::applications::MediumUserImpersonation::enter() {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    crate::diagnostic!(
+                        "Notification protocol medium impersonation skipped: aumid={aumid_owned} err={err:#}"
+                    );
+                    None
+                }
+            };
+
+            let uri_w: Vec<u16> = OsStr::new(&uri_owned)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+                lpVerb: w!("open"),
+                lpFile: PCWSTR(uri_w.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+
+            // SAFETY: `uri_w` and `w!("open")` outlive this synchronous ShellExecuteExW call.
+            let result = unsafe { ShellExecuteExW(&mut info) };
+            let ok = result.is_ok();
+            let code = result.as_ref().err().map_or(0, |e| e.code().0 as u32);
+            crate::diagnostic!(
+                "Notification protocol activation ({source_owned}): aumid={aumid_owned} ok={ok} hr=0x{code:08x}"
+            );
+            ok
+        });
+
+    match handle {
+        Ok(thread) => thread.join().unwrap_or(false),
+        Err(err) => {
+            crate::diagnostic!(
+                "Notification protocol activation thread spawn failed: aumid={aumid} err={err}"
+            );
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ToastActivatorResolver {
     resolved: HashMap<String, Option<GUID>>,
@@ -612,12 +799,13 @@ fn read_shortcut_toast_activator(path: &Path) -> Option<(String, GUID)> {
 
 /// Invoke the target application's native Toast activation handler on the
 /// dedicated notification worker thread so browsers/Electron/modern Win32 apps
-/// navigate straight to the target tab, message, or item.
+/// navigate straight to the target tab, message, or item, and Windows system
+/// toasts (such as Windows Update) open their target Settings page.
 pub(super) fn invoke_toast_activation(
     aumid: &str,
     launch: Option<&ToastLaunchInfo>,
     resolver: &mut ToastActivatorResolver,
-) -> bool {
+) -> ToastActivationResult {
     // SAFETY: grants foreground activation permission to the target app's COM activator.
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -629,75 +817,95 @@ pub(super) fn invoke_toast_activation(
         if let Some(uri) = info.launch_args.as_deref()
             && is_safe_protocol_uri(uri)
         {
-            let uri_w: Vec<u16> = OsStr::new(uri).encode_wide().chain(Some(0)).collect();
-            // SAFETY: invokes validated non-file URI via Windows Shell protocol handler.
-            let res = unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(uri_w.as_ptr()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                )
+            let ok = launch_protocol_uri(aumid, uri, "explicit");
+            return ToastActivationResult {
+                invoked: ok,
+                target_aumid: ok.then(|| protocol_target_aumid(uri)).flatten(),
             };
-            let ok = res.0 as isize > 32;
-            crate::diagnostic!(
-                "Notification protocol activation: aumid={aumid} ok={ok} code={}",
-                res.0 as isize
-            );
-            return ok;
         }
-        return false;
+        return ToastActivationResult::default();
     }
 
-    if launch.is_some_and(|info| info.activation_type == ToastActivationType::Background) {
-        return false;
-    }
-
-    let Some(clsid) = resolver.resolve(aumid) else {
-        return false;
-    };
-
+    let is_background =
+        launch.is_some_and(|info| info.activation_type == ToastActivationType::Background);
     let args_str = launch
         .and_then(|info| info.launch_args.as_deref())
         .unwrap_or("");
-    let aumid_w: Vec<u16> = OsStr::new(aumid).encode_wide().chain(Some(0)).collect();
-    let args_w: Vec<u16> = OsStr::new(args_str).encode_wide().chain(Some(0)).collect();
 
-    // SAFETY: activates the app's registered `INotificationActivationCallback` COM server
-    // on this MTA worker thread with NUL-terminated UTF-16 AUMID and launch arguments.
-    let hr = unsafe {
-        match CoCreateInstance::<_, INotificationActivationCallback>(
-            &clsid,
-            None,
-            CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-        ) {
-            Ok(callback) => callback.activate(
-                PCWSTR(aumid_w.as_ptr()),
-                PCWSTR(args_w.as_ptr()),
-                std::ptr::null(),
-                0,
-            ),
-            Err(err) => {
-                crate::diagnostic!(
-                    "Notification CustomActivator CoCreateInstance failed: aumid={aumid} clsid={clsid:?} err={err}"
-                );
-                return false;
+    if !is_background
+        && let Some(clsid) = resolver.resolve(aumid)
+    {
+        let aumid_w: Vec<u16> = OsStr::new(aumid).encode_wide().chain(Some(0)).collect();
+        let args_w: Vec<u16> = OsStr::new(args_str).encode_wide().chain(Some(0)).collect();
+        let _medium = crate::applications::MediumUserImpersonation::enter().ok();
+
+        // SAFETY: activates the app's registered `INotificationActivationCallback` COM server
+        // on this MTA worker thread with NUL-terminated UTF-16 AUMID and launch arguments.
+        let hr = unsafe {
+            match CoCreateInstance::<_, INotificationActivationCallback>(
+                &clsid,
+                None,
+                CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+            ) {
+                Ok(callback) => callback.activate(
+                    PCWSTR(aumid_w.as_ptr()),
+                    PCWSTR(args_w.as_ptr()),
+                    std::ptr::null(),
+                    0,
+                ),
+                Err(err) => {
+                    crate::diagnostic!(
+                        "Notification CustomActivator CoCreateInstance failed: aumid={aumid} clsid={clsid:?} err={err}"
+                    );
+                    return ToastActivationResult::default();
+                }
             }
-        }
-    };
+        };
 
-    let ok = hr.is_ok();
-    crate::diagnostic!(
-        "Notification CustomActivator invoked: aumid={aumid} clsid={clsid:?} has_args={} hr=0x{:08x}",
-        !args_str.is_empty(),
-        hr.0 as u32
-    );
-    if !ok && hr == E_FAIL {
-        return false;
+        let ok = hr.is_ok();
+        crate::diagnostic!(
+            "Notification CustomActivator invoked: aumid={aumid} clsid={clsid:?} has_args={} hr=0x{:08x}",
+            !args_str.is_empty(),
+            hr.0 as u32
+        );
+        if !ok && hr == E_FAIL {
+            return ToastActivationResult::default();
+        }
+        return ToastActivationResult {
+            invoked: ok,
+            target_aumid: None,
+        };
     }
-    ok
+
+    // For unpackaged / system handlers without a `CustomActivator`, support
+    // implicit protocol URIs in `<toast launch="...">` (e.g. `https://...` or
+    // `ms-settings:...`) and canonical Windows system-toast destinations
+    // (such as `Windows.SystemToast.WindowsUpdate.MoNotification*`).
+    if !crate::app_identity::is_packaged_aumid(aumid) {
+        if !is_background
+            && !args_str.is_empty()
+            && is_implicit_launch_uri(args_str)
+        {
+            let ok = launch_protocol_uri(aumid, args_str, "implicit-launch");
+            return ToastActivationResult {
+                invoked: ok,
+                target_aumid: ok.then(|| protocol_target_aumid(args_str)).flatten(),
+            };
+        }
+
+        if let Some(uri) = resolve_system_toast_uri(
+            aumid,
+            (!args_str.is_empty()).then_some(args_str),
+        ) {
+            let ok = launch_protocol_uri(aumid, uri, "system-toast");
+            return ToastActivationResult {
+                invoked: ok,
+                target_aumid: ok.then(|| protocol_target_aumid(uri)).flatten(),
+            };
+        }
+    }
+
+    ToastActivationResult::default()
 }
 
 #[cfg(test)]
@@ -740,5 +948,69 @@ mod tests {
         let g = parse_guid_string("{a2c6cb58-c076-425c-acb7-6d19d64428cd}").unwrap();
         assert_eq!(g, GUID::from_u128(0xa2c6cb58_c076_425c_acb7_6d19d64428cd));
         assert!(parse_guid_string("invalid-guid").is_none());
+    }
+
+    #[test]
+    fn resolves_windows_system_toast_and_implicit_protocol_uris() {
+        assert_eq!(
+            resolve_system_toast_uri("Windows.SystemToast.WindowsUpdate.MoNotification2", None),
+            Some("ms-settings:windowsupdate")
+        );
+        assert_eq!(
+            resolve_system_toast_uri(
+                "Windows.SystemToast.WindowsUpdate.MoNotification2",
+                Some("ButtonActionId::LaunchSettingsToScheduleReboot")
+            ),
+            Some("ms-settings:windowsupdate-restartoptions")
+        );
+        assert_eq!(
+            resolve_system_toast_uri(
+                "Windows.SystemToast.WindowsUpdate.MoNotification",
+                Some("ButtonActionId::ConfirmSuggestedActiveHours")
+            ),
+            Some("ms-settings:windowsupdate-activehours")
+        );
+        assert_eq!(
+            resolve_system_toast_uri("Windows.SystemToast.WindowsUpdate.MoNotificationApps", None),
+            Some("ms-settings:appsfeatures")
+        );
+        assert_eq!(
+            resolve_system_toast_uri("Windows.SystemToast.StartupApp", None),
+            Some("ms-settings:startupapps")
+        );
+        assert_eq!(
+            resolve_system_toast_uri("Windows.Defender", None),
+            Some("windowsdefender://")
+        );
+        assert_eq!(resolve_system_toast_uri("Chrome", None), None);
+
+        assert!(is_implicit_launch_uri("https://example.com/update"));
+        assert!(is_implicit_launch_uri("ms-settings:windowsupdate"));
+        assert!(is_implicit_launch_uri("windowsdefender://"));
+        assert!(!is_implicit_launch_uri("ButtonActionId::Settings"));
+        assert!(!is_implicit_launch_uri("2|0|sc:foo"));
+        assert!(!is_implicit_launch_uri("page:home"));
+        assert!(!is_implicit_launch_uri("file:///C:/Windows/cmd.exe"));
+
+        assert_eq!(
+            protocol_target_aumid("ms-settings:windowsupdate"),
+            Some(
+                "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+            )
+        );
+        assert_eq!(
+            protocol_target_aumid("windowsdefender://"),
+            Some("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI")
+        );
+        assert_eq!(protocol_target_aumid("https://example.com"), None);
+
+        assert!(is_non_activatable_system_toast_aumid(
+            "Windows.SystemToast.WindowsUpdate.MoNotification2"
+        ));
+        assert!(is_non_activatable_system_toast_aumid("Windows.Defender"));
+        assert!(!is_non_activatable_system_toast_aumid(
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+        ));
+        assert!(!is_non_activatable_system_toast_aumid("Chrome"));
     }
 }

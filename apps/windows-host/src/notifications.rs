@@ -77,6 +77,7 @@ pub(crate) enum NotificationOutcome {
         notification_id: u32,
         meta: Option<ActivatedNotificationMeta>,
         activated_by_callback: bool,
+        activated_target_aumid: Option<&'static str>,
         error: Option<String>,
     },
     Dismissed {
@@ -126,6 +127,10 @@ impl SendableEvent {
             let _ = SetEvent(self.handle());
         }
     }
+}
+
+pub(crate) fn is_non_activatable_system_toast_aumid(aumid: &str) -> bool {
+    activator::is_non_activatable_system_toast_aumid(aumid)
 }
 
 pub(crate) struct NotificationHost {
@@ -512,7 +517,7 @@ fn run_worker(
                     {
                         meta.launch = activator::read_wpn_toast_payload(notification_id);
                     }
-                    let activated_by_callback = meta_preview
+                    let activation = meta_preview
                         .as_ref()
                         .and_then(|meta| {
                             meta.aumid.as_deref().map(|aumid| {
@@ -523,7 +528,9 @@ fn run_worker(
                                 )
                             })
                         })
-                        .unwrap_or(false);
+                        .unwrap_or_default();
+                    let activated_by_callback = activation.invoked;
+                    let activated_target_aumid = activation.target_aumid;
                     match state.remove_on_host(notification_id) {
                         Ok(removed_meta) => outcomes.push(NotificationOutcome::Activated {
                             connection,
@@ -531,6 +538,7 @@ fn run_worker(
                             notification_id,
                             meta: meta_preview.or(removed_meta),
                             activated_by_callback,
+                            activated_target_aumid,
                             error: None,
                         }),
                         Err(error) => outcomes.push(NotificationOutcome::Activated {
@@ -539,6 +547,7 @@ fn run_worker(
                             notification_id,
                             meta: meta_preview,
                             activated_by_callback,
+                            activated_target_aumid,
                             error: (!activated_by_callback).then_some(error),
                         }),
                     }

@@ -13,10 +13,11 @@ use windows::{
         },
         System::{
             DataExchange::{GlobalDeleteAtom, GlobalGetAtomNameW},
-            StationsAndDesktops::{EnumDesktopWindows, HDESK},
+            StationsAndDesktops::{EnumDesktopWindows, GetThreadDesktop, HDESK},
             Threading::{
-                OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+                GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                QueryFullProcessImageNameW, WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::*,
@@ -159,7 +160,18 @@ pub(crate) fn enumerate_all_bands() -> Result<Vec<HWND>, Error> {
     if desktop_root.0.is_null() {
         return Err(Error::StateChanged);
     }
-    enumerate_band_chain(
+
+    // SAFETY: GetThreadDesktop returns the non-owning HDESK of the calling thread.
+    let thread_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+        .map_err(|error| Error::native("query thread desktop", error))?;
+
+    // Capture an atomic kernel baseline BEFORE walking `FindWindowExW`. Any
+    // standard top-level window present in this baseline that is still a live
+    // direct desktop child after the walk MUST have been visited; otherwise a
+    // concurrent Z-order mutation truncated or skipped part of the chain.
+    let baseline = enumerate(thread_desktop)?;
+
+    let ordered = enumerate_band_chain(
         |previous| {
             // SAFETY: FindWindowExW(None, prev, None, None) walks direct top-level
             // children of the calling thread's desktop in global Z-order without
@@ -175,7 +187,40 @@ pub(crate) fn enumerate_all_bands() -> Result<Vec<HWND>, Error> {
         |prev| unsafe {
             IsWindow(Some(prev)).as_bool() && GetAncestor(prev, GA_PARENT) == desktop_root
         },
-    )
+    )?;
+
+    verify_band_completeness(&ordered, &baseline, |hwnd| {
+        // SAFETY: IsWindow tolerates destroyed handles; GetAncestor is read-only.
+        unsafe { IsWindow(Some(hwnd)).as_bool() && GetAncestor(hwnd, GA_PARENT) == desktop_root }
+    })?;
+
+    Ok(ordered)
+}
+
+fn verify_band_completeness(
+    ordered: &[HWND],
+    baseline: &[HWND],
+    mut is_live_desktop_child: impl FnMut(HWND) -> bool,
+) -> Result<(), Error> {
+    let seen: HashSet<usize> = ordered.iter().map(|hwnd| hwnd.0 as usize).collect();
+
+    for &hwnd in baseline {
+        if !seen.contains(&(hwnd.0 as usize)) && is_live_desktop_child(hwnd) {
+            return Err(Error::StateChanged);
+        }
+    }
+
+    Ok(())
+}
+
+fn has_missing_live_retained<T>(
+    retained: &HashMap<usize, T>,
+    present: &HashSet<usize>,
+    mut still_live_on_desktop: impl FnMut(&T) -> bool,
+) -> bool {
+    retained
+        .iter()
+        .any(|(key, target)| !present.contains(key) && still_live_on_desktop(target))
 }
 
 fn enumerate_band_chain(
@@ -232,7 +277,8 @@ pub(crate) fn discover(
 ) -> Result<DesktopSnapshot, Error> {
     shared.check()?;
     let revision = tracker.revision();
-    let handles = match if crate::window::same_thread_desktop(shared.desktop.0)? {
+    let on_thread_desktop = crate::window::same_thread_desktop(shared.desktop.0)?;
+    let handles = match if on_thread_desktop {
         enumerate_all_bands()
     } else {
         ordered(enumerate(shared.desktop.0)?)
@@ -245,6 +291,26 @@ pub(crate) fn discover(
         }
     };
     let present: HashSet<_> = handles.iter().map(|hwnd| hwnd.0 as usize).collect();
+
+    // Belt-and-suspenders guard covering immersive/topmost bands outside
+    // `EnumDesktopWindows`: never retire a live retained `TrackedWindow` lease
+    // (which would mint a brand-new WindowId on the next sweep) if it is still
+    // valid on this desktop.
+    if on_thread_desktop {
+        // SAFETY: GetDesktopWindow returns the calling thread desktop's root.
+        let desktop_root = unsafe { GetDesktopWindow() };
+        if !desktop_root.0.is_null()
+            && has_missing_live_retained(retained, &present, |target| {
+                target.validate().is_ok()
+                    // SAFETY: Read-only parent query on a validated HWND.
+                    && unsafe { GetAncestor(target.hwnd(), GA_PARENT) == desktop_root }
+            })
+        {
+            shared.observe(0, false);
+            return Err(Error::StateChanged);
+        }
+    }
+
     retained.retain(|hwnd, _| present.contains(hwnd));
     inaccessible.retain(|hwnd, _| present.contains(hwnd));
     // Enter physical DPI context once for the entire discovery sweep instead of
@@ -667,6 +733,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res, vec![h1, h2]);
+    }
+
+    #[test]
+    fn band_completeness_and_retained_guards_reject_mid_walk_z_order_truncation() {
+        let h1 = HWND(std::ptr::dangling_mut::<u8>().cast());
+        let h2 = HWND(std::ptr::dangling_mut::<u16>().cast());
+        let h3 = HWND(std::ptr::dangling_mut::<u32>().cast());
+
+        // Mid-walk Z-order reorder truncates h2/h3 while they remain live desktop children.
+        assert!(matches!(
+            verify_band_completeness(&[h1], &[h1, h2, h3], |_| true),
+            Err(Error::StateChanged)
+        ));
+
+        // Window skipped mid-walk while still live on the desktop.
+        assert!(matches!(
+            verify_band_completeness(&[h1, h3], &[h1, h2, h3], |h| h == h2),
+            Err(Error::StateChanged)
+        ));
+
+        // Window genuinely destroyed or reparented away from desktop root is allowed.
+        assert!(verify_band_completeness(&[h1, h3], &[h1, h2, h3], |h| h != h2).is_ok());
+
+        // Retained guard rejects dropping a live window (e.g. immersive/topmost band)
+        // missing from `present`, while permitting genuinely closed ones to drop.
+        let retained = HashMap::from([
+            (h1.0 as usize, true),
+            (h2.0 as usize, true),
+            (h3.0 as usize, false),
+        ]);
+        let present = HashSet::from([h1.0 as usize]);
+        assert!(has_missing_live_retained(&retained, &present, |&live| live));
+
+        let present_with_live = HashSet::from([h1.0 as usize, h2.0 as usize]);
+        assert!(!has_missing_live_retained(
+            &retained,
+            &present_with_live,
+            |&live| live
+        ));
     }
 
     #[test]
