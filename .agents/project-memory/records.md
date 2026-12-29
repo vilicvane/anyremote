@@ -890,7 +890,7 @@
 
 --- 269d9e9 ---
 
-259. [user] 截图反馈系统托盘更新圆点过大且带粗暗边导致图标右上角像缺了一块（要求让圆点自然超出原图标边缘一部分），同时报告点击「Update Service」后升级横幅（`service configuration migration`）依然残留。[agent] 1) 在 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs) 重写 `render_tray_icon_rgba` 与 `stamp_update_badge`：带更新徽标时将品牌图标向左下轻度内缩至 `88%`，去掉厚暗环并将琥珀圆点半径收紧至 `0.145 * edge`（边缘留白 `0.03 * edge`），使圆点约六成自然悬出图标右上外缘且不缺损图标蓝底；2) 定位升级横幅残留根因是开发目录下残留了早期发布构建拷贝的旧 `apps/desktop/src-tauri/target/release/host/anyremote-windows-host.exe`（schema v2），`find_bundled_host_binary_from` 直接优先命中它而未读取新编的 `target/release/anyremote-windows-host.exe`（schema v3）；已在 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 改为结合 `Cargo.toml` 根路径校验与 `choose_newest_existing_binary` 取最新二进制（正式安装包仍只查自身目录），并清理本地残留旧 `target/release/host/` 目录。
+259. [user] 截图反馈系统托盘更新圆点过大且带粗暗边导致图标右上角像缺了一块（要求让圆点自然超出原图标边缘一部分），同时报告点击「Update Service」后升级横幅（`service configuration migration`）依然残留；随后确认不要缩小托盘图标、改为取消托盘图标更新小黄点。[agent] 1) 定位升级横幅残留根因是开发目录下残留了早期发布构建拷贝的旧 `apps/desktop/src-tauri/target/release/host/anyremote-windows-host.exe`（schema v2），`find_bundled_host_binary_from` 直接优先命中它而未读取新编的 `target/release/anyremote-windows-host.exe`（schema v3）；已在 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 改为结合 `Cargo.toml` 根路径校验与 `choose_newest_existing_binary` 取最新二进制（正式安装包仍只查自身目录），并清理本地残留旧 `target/release/host/` 目录；2) 在 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs)、[launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 与 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 移除托盘图标更新圆点及相关同步逻辑（替代记录 255 托盘角标部分），保持系统托盘图标满尺寸原样呈现，仅在 Launcher「设置」入口、「本机被控 / This PC」标签与顶部横幅展示服务更新提示。
 
 
 

@@ -748,12 +748,6 @@ pub(crate) fn refresh_tray_tooltip(app: &AppHandle) {
             anyremote_debug_client::UiLocale::En => format!("{label} unavailable"),
         });
     }
-    if crate::tray_menu::has_update_badge() {
-        parts.push(match locale {
-            anyremote_debug_client::UiLocale::ZhCn => "本机被控服务有可用更新".to_owned(),
-            anyremote_debug_client::UiLocale::En => "Local server update available".to_owned(),
-        });
-    }
     let tip = parts.join(" · ");
     crate::tray_menu::set_tooltip(app, &tip);
 }
