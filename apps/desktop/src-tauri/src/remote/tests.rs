@@ -663,3 +663,25 @@ fn restricted_session_status_reports_transient_disconnect_or_lock_without_local_
         "远端电脑正在本地使用此会话。"
     );
 }
+
+#[test]
+fn minimized_window_ignores_iconic_rect_for_aspect_size() {
+    use anyremote_session::WindowMode;
+
+    assert_eq!(
+        super::window_aspect_size(true, Some(WindowMode::Minimized), [-32000, -32000, -31840, -31972]),
+        None
+    );
+    assert_eq!(
+        super::window_aspect_size(false, Some(WindowMode::Minimized), [-32000, -32000, -31840, -31972]),
+        None
+    );
+    assert_eq!(
+        super::window_aspect_size(false, Some(WindowMode::Normal), [100, 50, 1700, 1050]),
+        Some((1600, 1000))
+    );
+    assert_eq!(
+        super::window_aspect_size(false, None, [100, 100, 100, 200]),
+        None
+    );
+}

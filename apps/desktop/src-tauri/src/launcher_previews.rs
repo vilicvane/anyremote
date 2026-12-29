@@ -51,9 +51,9 @@ use windows::{
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
                 SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
-                WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-                WS_SYSMENU,
+                WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+                WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+                WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -663,6 +663,28 @@ unsafe extern "system" fn anchor_proc(
                     }
                 }
             }
+            WM_SETTINGCHANGE => {
+                // Re-render icon placeholders when Windows switches between
+                // dark and light taskbar themes.
+                let _ = DwmInvalidateIconicBitmaps(hwnd);
+                let mut sub_data = 0;
+                if GetWindowSubclass(hwnd, Some(parent_proc), SUBCLASS_ID, Some(&mut sub_data))
+                    .as_bool()
+                {
+                    let group = Rc::clone(&*(sub_data as *const Rc<Group>));
+                    for proxy in group.proxies.borrow().clone() {
+                        let has_real_thumb = proxy
+                            .target
+                            .remote
+                            .as_ref()
+                            .and_then(RemoteArtwork::thumbnail_aspect)
+                            .is_some();
+                        if !has_real_thumb && proxy.target.preview_requested.get() {
+                            let _ = DwmInvalidateIconicBitmaps(proxy.hwnd.get());
+                        }
+                    }
+                }
+            }
             WM_CLOSE => return LRESULT(0),
             WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
             WM_DWMSENDICONICTHUMBNAIL => {
@@ -902,8 +924,11 @@ impl Group {
                     SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr()))?;
                 }
             }
-            if prev.aspect_size != entry.aspect_size && entry.aspect_size.is_some() {
-                sync_proxy_aspect_size(proxy.hwnd.get(), entry.aspect_size);
+            if let Some(aspect) = entry.aspect_size {
+                artwork::remember_aspect(&entry.window_id, aspect);
+                if prev.aspect_size != entry.aspect_size {
+                    sync_proxy_aspect_size(proxy.hwnd.get(), Some(aspect));
+                }
             }
         }
         self.entries.replace(entries.to_vec());
@@ -1023,6 +1048,9 @@ impl Group {
 
     fn create_proxy(&self, index: usize, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
         let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
+        if let Some(aspect) = entry.aspect_size {
+            artwork::remember_aspect(&entry.window_id, aspect);
+        }
         let initial_aspect =
             artwork::cached_thumbnail_aspect(&entry.window_id).or(entry.aspect_size);
         let (proxy_w, proxy_h) = fit_proxy_window_size(initial_aspect);
@@ -1458,6 +1486,28 @@ unsafe extern "system" fn proxy_proc(
             }
             // These are launch entries; closing one must never close a remote
             // application or destroy its independent mapped window.
+            WM_SETTINGCHANGE => {
+                // Re-render icon placeholders when Windows switches between
+                // dark and light taskbar themes.
+                let _ = DwmInvalidateIconicBitmaps(hwnd);
+                let mut sub_data = 0;
+                if GetWindowSubclass(hwnd, Some(parent_proc), SUBCLASS_ID, Some(&mut sub_data))
+                    .as_bool()
+                {
+                    let group = Rc::clone(&*(sub_data as *const Rc<Group>));
+                    for proxy in group.proxies.borrow().clone() {
+                        let has_real_thumb = proxy
+                            .target
+                            .remote
+                            .as_ref()
+                            .and_then(RemoteArtwork::thumbnail_aspect)
+                            .is_some();
+                        if !has_real_thumb && proxy.target.preview_requested.get() {
+                            let _ = DwmInvalidateIconicBitmaps(proxy.hwnd.get());
+                        }
+                    }
+                }
+            }
             WM_CLOSE => return LRESULT(0),
             WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
             WM_DWMSENDICONICTHUMBNAIL => {
@@ -1475,6 +1525,7 @@ unsafe extern "system" fn proxy_proc(
                     .remote
                     .as_ref()
                     .and_then(RemoteArtwork::thumbnail_aspect)
+                    .or_else(|| artwork::cached_thumbnail_aspect(&target.entry.window_id))
                     .or(target.entry.aspect_size);
                 let result = (|| {
                     if let Some(remote) = &target.remote {

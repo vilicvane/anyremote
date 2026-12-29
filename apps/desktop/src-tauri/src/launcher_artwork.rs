@@ -64,6 +64,7 @@ impl Thumbnail {
 struct CachedArtwork {
     icon: Option<Rc<Image<'static>>>,
     thumbnail: Option<Rc<Thumbnail>>,
+    last_aspect: Option<(u32, u32)>,
     last_used: Instant,
 }
 
@@ -91,6 +92,7 @@ impl ArtworkCache {
                 CachedArtwork {
                     icon,
                     thumbnail: None,
+                    last_aspect: None,
                     last_used: now,
                 },
             );
@@ -99,8 +101,10 @@ impl ArtworkCache {
 
     fn put_thumbnail(&mut self, key: String, thumbnail: Rc<Thumbnail>) {
         let now = Instant::now();
+        let aspect = thumbnail.size();
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.thumbnail = Some(thumbnail);
+            entry.last_aspect = Some(aspect);
             entry.last_used = now;
         } else {
             self.evict_if_full();
@@ -109,6 +113,29 @@ impl ArtworkCache {
                 CachedArtwork {
                     icon: None,
                     thumbnail: Some(thumbnail),
+                    last_aspect: Some(aspect),
+                    last_used: now,
+                },
+            );
+        }
+    }
+
+    fn put_aspect(&mut self, key: String, aspect: (u32, u32)) {
+        if aspect.0 == 0 || aspect.1 == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_aspect = Some(aspect);
+            entry.last_used = now;
+        } else {
+            self.evict_if_full();
+            self.entries.insert(
+                key,
+                CachedArtwork {
+                    icon: None,
+                    thumbnail: None,
+                    last_aspect: Some(aspect),
                     last_used: now,
                 },
             );
@@ -143,11 +170,18 @@ thread_local! {
     static ARTWORK_CACHE: RefCell<ArtworkCache> = RefCell::new(ArtworkCache::default());
 }
 
+pub(super) fn remember_aspect(key: &str, aspect: (u32, u32)) {
+    ARTWORK_CACHE.with_borrow_mut(|cache| cache.put_aspect(key.to_owned(), aspect));
+}
+
 pub(super) fn cached_thumbnail_aspect(key: &str) -> Option<(u32, u32)> {
     ARTWORK_CACHE.with_borrow_mut(|cache| {
-        cache
-            .get(key)
-            .and_then(|entry| entry.thumbnail.map(|thumb| thumb.size()))
+        cache.get(key).and_then(|entry| {
+            entry
+                .thumbnail
+                .map(|thumb| thumb.size())
+                .or(entry.last_aspect)
+        })
     })
 }
 
@@ -711,5 +745,14 @@ mod tests {
             Some(t0),
             t0 + THUMBNAIL_RETRY_COOLDOWN + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn artwork_cache_preserves_last_non_minimized_aspect() {
+        let mut cache = ArtworkCache::default();
+        cache.put_aspect("win-1".into(), (1920, 1080));
+        assert_eq!(cache.get("win-1").unwrap().last_aspect, Some((1920, 1080)));
+        cache.put_aspect("win-1".into(), (0, 100));
+        assert_eq!(cache.get("win-1").unwrap().last_aspect, Some((1920, 1080)));
     }
 }

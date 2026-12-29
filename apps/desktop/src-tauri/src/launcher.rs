@@ -1,7 +1,7 @@
 //! The launcher stays resident; dismissing it never closes mapped windows.
 use tauri::{
     AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent,
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     window::Color,
 };
@@ -100,35 +100,29 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, tauri::Error> {
     #[cfg(not(windows))]
     let en = false;
 
-    let (open_label, settings_label, disconnect_label, quit_label) = if en {
-        (
-            "Open Launcher…",
-            "Settings…",
-            "Disconnect Remote",
-            "Quit AnyRemote",
-        )
+    let (disconnect_label, settings_label, quit_label) = if en {
+        ("Disconnect", "Settings...", "Exit")
     } else {
-        ("打开应用启动器…", "设置…", "断开远端连接", "退出 AnyRemote")
+        ("断开连接", "设置...", "退出")
     };
-    let map = MenuItem::with_id(app, "map-remote-app", open_label, true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "open-settings", settings_label, true, None::<&str>)?;
-    #[cfg(windows)]
-    let disconnect_remote = MenuItem::with_id(
-        app,
-        "disconnect-remote",
-        disconnect_label,
-        true,
-        None::<&str>,
-    )?;
     let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
     #[cfg(windows)]
     {
-        Menu::with_items(app, &[&map, &settings, &disconnect_remote, &quit])
+        let disconnect = MenuItem::with_id(
+            app,
+            "disconnect-remote",
+            disconnect_label,
+            true,
+            None::<&str>,
+        )?;
+        let separator = PredefinedMenuItem::separator(app)?;
+        Menu::with_items(app, &[&disconnect, &separator, &settings, &quit])
     }
     #[cfg(not(windows))]
     {
         let _ = disconnect_label;
-        Menu::with_items(app, &[&map, &settings, &quit])
+        Menu::with_items(app, &[&settings, &quit])
     }
 }
 
@@ -184,12 +178,9 @@ pub fn initialize(
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "map-remote-app" => show_or_report(app),
             "open-settings" => show_settings_or_report(app, "general"),
             #[cfg(windows)]
-            "local-server-settings" => show_settings_or_report(app, "server"),
-            #[cfg(windows)]
-            "disconnect-remote" | "disconnect-local-server" => {
+            "disconnect-remote" => {
                 if let Some(host) = app.try_state::<crate::host::Host>()
                     && let Err(error) = host.disconnect_all_remotes(app)
                 {

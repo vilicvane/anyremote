@@ -106,13 +106,13 @@ h1 {
   padding: 6px;
   color: var(--launcher-muted, var(--muted));
   background: var(--launcher-footer, light-dark(#f4f4f4, #262626));
-  border-radius: 7px;
+  border-radius: var(--radius-md, 8px);
 }
 .icon-button {
   display: inline-flex;
   width: 32px;
   height: 32px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm, 6px);
   align-items: center;
   justify-content: center;
   color: #7c818c;
@@ -126,7 +126,7 @@ h1 {
   z-index: 30;
   background: #303540;
   color: #fff;
-  border-radius: 5px;
+  border-radius: var(--radius-sm, 6px);
   padding: 6px 9px;
   font-size: 12px;
 }
@@ -193,7 +193,7 @@ h1 {
 .progress-controls select {
   border: 1px solid var(--line);
   background: #fff;
-  border-radius: 5px;
+  border-radius: var(--radius-sm, 6px);
   padding: 5px;
   color: #4b5160;
 }
@@ -221,7 +221,7 @@ h1 {
   justify-content: center;
   gap: 8px;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: var(--radius-sm, 6px);
   padding: 8px 16px;
   background: #fff;
   font-size: 13px;

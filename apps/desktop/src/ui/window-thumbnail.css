@@ -19,7 +19,7 @@
   max-height: calc(100% - 2px);
   height: auto;
   border: 1px solid var(--launcher-line);
-  border-radius: 7px;
+  border-radius: var(--radius-md, 8px);
   background: light-dark(#f4f4f4, #161616);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
   object-fit: contain;

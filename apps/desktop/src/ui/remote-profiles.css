@@ -32,7 +32,9 @@
   padding: 0 18px;
   list-style: none;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-lg);
   background: var(--launcher-surface);
+  overflow: hidden;
 }
 
 .remote-profile-list li {
@@ -83,6 +85,7 @@
 
 .launcher .remote-link {
   padding: 5px 6px;
+  border-radius: var(--radius-xs);
   color: var(--launcher-accent);
   font-size: 13px;
 }
@@ -112,18 +115,25 @@
 .identity-picker {
   width: 100%;
   min-width: 0;
-  height: 38px;
-  padding: 7px 11px;
-  border: 0;
-  border-bottom: 1px solid var(--launcher-muted);
-  border-radius: 0;
+  height: 36px;
+  padding: 6px 11px;
+  border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-sm);
   background: var(--launcher-hover);
-  font-size: 14px;
+  font-size: 13.5px;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+.launcher .remote-field input:hover:not(:disabled),
+.identity-picker:hover:not(:disabled) {
+  border-color: var(--launcher-muted);
 }
 .launcher .remote-field input:focus-visible,
 .identity-picker:focus-visible {
+  border-color: var(--launcher-accent);
   outline: 2px solid var(--launcher-accent);
-  outline-offset: -2px;
+  outline-offset: -1px;
 }
 .identity-picker {
   display: flex;
@@ -217,8 +227,9 @@
   align-items: center;
   height: 20px;
   margin-left: 8px;
-  padding: 0 7px;
+  padding: 0 8px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-pill);
   background: var(--launcher-hover);
   color: var(--launcher-muted);
   font-size: 11.5px;
@@ -228,21 +239,25 @@
 .general-segmented {
   display: inline-flex;
   flex: 0 0 auto;
+  gap: 3px;
+  padding: 3px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-md);
   background: var(--launcher-hover);
 }
 .general-segment {
-  height: 32px;
-  padding: 0 12px;
+  height: 28px;
+  padding: 0 11px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--launcher-muted);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-}
-.general-segment + .general-segment {
-  border-left: 1px solid var(--launcher-line);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 .general-segment:hover {
   color: var(--launcher-text);
@@ -318,6 +333,7 @@
   height: 32px;
   padding: 0 10px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-sm);
   background: var(--launcher-hover);
   color: var(--launcher-text);
   font-size: 12.5px;
@@ -333,7 +349,7 @@
   border-color: var(--launcher-accent);
   background: var(--launcher-selected);
   outline: 2px solid var(--launcher-accent);
-  outline-offset: -2px;
+  outline-offset: -1px;
 }
 .general-shortcut-recording {
   color: var(--launcher-accent);
@@ -346,10 +362,14 @@
   height: 32px;
   padding: 0 10px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--launcher-muted);
   font-size: 12px;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 .general-shortcut-action:hover:not(:disabled) {
   background: var(--launcher-hover);
@@ -367,7 +387,8 @@
   border-top: 1px solid var(--launcher-line);
 }
 .general-build-code {
-  padding: 2px 6px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
   background: var(--launcher-hover);
   font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
   font-size: 12px;
@@ -402,22 +423,26 @@
 .remote-header-tabs {
   display: flex;
   flex: 1;
-  align-items: stretch;
-  gap: 2px;
-  height: 100%;
+  align-items: center;
+  gap: 4px;
 }
 
 .remote-header-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
-  padding: 0 14px;
+  height: 34px;
+  padding: 0 13px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--launcher-muted);
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 
 .remote-header-tab:hover {
@@ -426,27 +451,34 @@
 }
 
 .remote-header-tab[aria-selected='true'] {
+  background: var(--launcher-selected);
   color: var(--launcher-text);
   font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--launcher-accent);
 }
 
 .remote-mode-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  border-bottom: 1px solid var(--launcher-line);
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-md);
   background: var(--launcher-hover);
 }
 
 .remote-mode-tab {
-  height: 36px;
+  height: 30px;
   padding: 0 12px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--launcher-muted);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
 }
 
 .remote-mode-tab:hover {
@@ -454,10 +486,44 @@
 }
 
 .remote-mode-tab[aria-selected='true'] {
-  background: var(--launcher-selected);
+  background: var(--launcher-surface);
   color: var(--launcher-text);
   font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--launcher-accent);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.14);
+}
+
+.remote-page-heading .launcher-footer-button:not(.launcher-primary),
+.remote-page-body
+  .launcher-footer-button:not(.launcher-primary):not(.remote-danger),
+.remote-footer
+  .launcher-footer-button:not(.launcher-primary):not(.remote-danger) {
+  padding: 5px 11px;
+  border: 1px solid var(--launcher-line);
+  background: var(--launcher-hover);
+}
+
+.remote-page-heading
+  .launcher-footer-button:not(.launcher-primary):hover:not(:disabled),
+.remote-page-body
+  .launcher-footer-button:not(.launcher-primary):not(.remote-danger):hover:not(
+    :disabled
+  ),
+.remote-footer
+  .launcher-footer-button:not(.launcher-primary):not(.remote-danger):hover:not(
+    :disabled
+  ) {
+  background: var(--launcher-selected);
+}
+
+.remote-page-body .launcher-footer-button.remote-delete,
+.remote-footer .launcher-footer-button.remote-delete {
+  background: transparent;
+}
+
+.remote-page-body .launcher-footer-button.launcher-primary,
+.remote-footer .launcher-footer-button.launcher-primary,
+.remote-footer .launcher-footer-button.remote-danger {
+  padding: 5px 12px;
 }
 
 .server-panel-stack {
@@ -471,7 +537,9 @@
 .server-banner {
   margin: 0;
   padding: 10px 14px;
+  border: 1px solid var(--launcher-line);
   border-left: 3px solid var(--launcher-accent);
+  border-radius: var(--radius-md);
   background: var(--launcher-hover);
   font-size: 13px;
   overflow-wrap: anywhere;
@@ -485,6 +553,7 @@
 .server-card {
   padding: 16px 18px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-lg);
   background: var(--launcher-surface);
 }
 
@@ -518,8 +587,9 @@
   display: inline-flex;
   align-items: center;
   height: 22px;
-  padding: 0 9px;
+  padding: 0 10px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-pill);
   background: var(--launcher-surface);
   color: var(--launcher-muted);
   font-size: 12px;
@@ -583,8 +653,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 6px;
+  padding: 4px 8px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--launcher-accent);
   font-size: 12.5px;
@@ -643,6 +714,7 @@
   justify-content: space-between;
   gap: 8px;
   padding: 8px 11px;
+  border-radius: var(--radius-sm);
   background: var(--launcher-hover);
   font-size: 12px;
 }
@@ -664,7 +736,9 @@
 .server-inline-feedback {
   margin: 0;
   padding: 8px 12px;
+  border: 1px solid var(--launcher-line);
   border-left: 3px solid var(--launcher-accent);
+  border-radius: var(--radius-md);
   background: var(--launcher-hover);
   color: var(--launcher-text);
   font-size: 12.5px;
@@ -707,6 +781,7 @@
   gap: 10px;
   padding: 14px 16px;
   border: 1px solid var(--launcher-accent);
+  border-radius: var(--radius-md);
   background: var(--launcher-hover);
 }
 
@@ -744,7 +819,8 @@
 }
 
 .server-pairing-meta code {
-  padding: 1px 5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
   background: var(--launcher-surface);
   font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
 }
@@ -753,6 +829,7 @@
   margin: 0;
   padding: 16px 18px;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-lg);
   background: var(--launcher-surface);
   color: var(--launcher-muted);
   font-size: 13px;
@@ -763,7 +840,9 @@
   padding: 0 18px;
   list-style: none;
   border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-lg);
   background: var(--launcher-surface);
+  overflow: hidden;
 }
 
 .server-client-row {

@@ -254,11 +254,7 @@ impl RemoteConfig {
                     window_id: id.clone(),
                 });
             }
-            let [left, top, right, bottom] = info.geometry.window;
-            let aspect_size = u32::try_from(right.saturating_sub(left))
-                .ok()
-                .zip(u32::try_from(bottom.saturating_sub(top)).ok())
-                .filter(|&(w, h)| w > 0 && h > 0);
+            let aspect_size = window_aspect_size(info.minimized, info.mode, info.geometry.window);
             directory.windows.push(RemoteWindow {
                 id,
                 application_id: app.id.clone(),
@@ -1956,6 +1952,25 @@ impl RemoteSession {
             .await
             .map_err(|_| "Windows Remote 已关闭。".to_string())?
     }
+}
+
+/// Derives the window's aspect ratio from its geometry only when it is not
+/// minimized. Minimized Windows HWNDs report the off-screen iconic bar rect
+/// (`160x28` at `-32000,-32000`), which would squash taskbar placeholders into
+/// a thin horizontal strip.
+fn window_aspect_size(
+    minimized: bool,
+    mode: Option<anyremote_session::WindowMode>,
+    rect: [i32; 4],
+) -> Option<(u32, u32)> {
+    if minimized || mode == Some(anyremote_session::WindowMode::Minimized) {
+        return None;
+    }
+    let [left, top, right, bottom] = rect;
+    u32::try_from(right.saturating_sub(left))
+        .ok()
+        .zip(u32::try_from(bottom.saturating_sub(top)).ok())
+        .filter(|&(w, h)| w > 0 && h > 0)
 }
 
 #[cfg(test)]

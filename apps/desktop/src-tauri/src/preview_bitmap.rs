@@ -1,16 +1,53 @@
 //! Owned DWM previews for launcher tabs, bounded by the Shell's requested size.
 use windows::{
     Win32::{
-        Foundation::E_INVALIDARG,
+        Foundation::{E_INVALIDARG, ERROR_SUCCESS},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
             HBITMAP,
         },
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     },
-    core::{Error, Result},
+    core::{Error, PCWSTR, Result, w},
 };
 
-const BACKGROUND: [u8; 3] = [248, 250, 252];
+const LIGHT_BACKGROUND: [u8; 3] = [248, 250, 252];
+const DARK_BACKGROUND: [u8; 3] = [32, 32, 32];
+
+fn read_personalize_dword(value_name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: reads an optional REG_DWORD from HKCU into our stack variable.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            value_name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value)
+}
+
+fn background_for_light_theme(light: bool) -> [u8; 3] {
+    if light {
+        LIGHT_BACKGROUND
+    } else {
+        DARK_BACKGROUND
+    }
+}
+
+/// Matches the Windows taskbar hover card theme (`SystemUsesLightTheme`,
+/// falling back to `AppsUseLightTheme` on older Windows builds).
+fn taskbar_background() -> [u8; 3] {
+    let light = read_personalize_dword(w!("SystemUsesLightTheme"))
+        .or_else(|| read_personalize_dword(w!("AppsUseLightTheme")))
+        .is_none_or(|value| value != 0);
+    background_for_light_theme(light)
+}
 
 /// An exclusively owned DIB. The handle remains valid until this value is dropped.
 pub struct Bitmap {
@@ -24,6 +61,15 @@ impl Bitmap {
         image: &tauri::image::Image<'_>,
         max_width: u32,
         max_height: u32,
+    ) -> Result<Self> {
+        Self::from_thumbnail_with_background(image, max_width, max_height, taskbar_background())
+    }
+
+    fn from_thumbnail_with_background(
+        image: &tauri::image::Image<'_>,
+        max_width: u32,
+        max_height: u32,
+        background: [u8; 3],
     ) -> Result<Self> {
         let (sw, sh) = (image.width(), image.height());
         if !(1..=anyremote_session::MAX_THUMBNAIL_WIDTH).contains(&sw)
@@ -55,7 +101,7 @@ impl Bitmap {
             {
                 let a = f64::from(src[3]) / 255.0;
                 let rgb: [u8; 3] = std::array::from_fn(|channel| {
-                    (f64::from(src[channel]) * a + f64::from(BACKGROUND[channel]) * (1.0 - a))
+                    (f64::from(src[channel]) * a + f64::from(background[channel]) * (1.0 - a))
                         .round() as u8
                 });
                 *dst = [rgb[2], rgb[1], rgb[0], 255];
@@ -99,7 +145,7 @@ impl Bitmap {
                 };
                 let avg_alpha = (alpha * inv).clamp(0.0, 1.0);
                 let rgb: [u8; 3] = std::array::from_fn(|channel| {
-                    (color[channel] * inv + f64::from(BACKGROUND[channel]) * (1.0 - avg_alpha))
+                    (color[channel] * inv + f64::from(background[channel]) * (1.0 - avg_alpha))
                         .round()
                         .clamp(0.0, 255.0) as u8
                 });
@@ -128,6 +174,16 @@ impl Bitmap {
         max_height: u32,
         aspect: Option<(u32, u32)>,
     ) -> Result<Self> {
+        Self::from_icon_with_background(icon, max_width, max_height, aspect, taskbar_background())
+    }
+
+    fn from_icon_with_background(
+        icon: &tauri::image::Image<'_>,
+        max_width: u32,
+        max_height: u32,
+        aspect: Option<(u32, u32)>,
+        background: [u8; 3],
+    ) -> Result<Self> {
         let (width, height) = dimensions_for_aspect(max_width, max_height, aspect)?;
         let icon_width = icon.width() as usize;
         let icon_height = icon.height() as usize;
@@ -147,7 +203,7 @@ impl Bitmap {
         };
 
         for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&[BACKGROUND[2], BACKGROUND[1], BACKGROUND[0], 255]);
+            pixel.copy_from_slice(&[background[2], background[1], background[0], 255]);
         }
 
         let scale = (64.0 / icon_width.max(icon_height) as f64)
@@ -165,7 +221,7 @@ impl Bitmap {
                     (f64::from(x) + 0.5) * icon_width as f64 / f64::from(drawn_width) - 0.5;
                 let source_y =
                     (f64::from(y) + 0.5) * icon_height as f64 / f64::from(drawn_height) - 0.5;
-                let pixel = sample_icon(icon, source_x, source_y);
+                let pixel = sample_icon(icon, source_x, source_y, background);
                 let offset = (((top + y) * width + left + x) * 4) as usize;
                 pixels[offset..offset + 4].copy_from_slice(&pixel);
             }
@@ -238,7 +294,7 @@ fn dimensions_for_aspect(
 
 /// Interpolates premultiplied colors before compositing onto the opaque canvas,
 /// so transparent icon edges do not introduce dark or colored fringes.
-fn sample_icon(icon: &tauri::image::Image<'_>, x: f64, y: f64) -> [u8; 4] {
+fn sample_icon(icon: &tauri::image::Image<'_>, x: f64, y: f64, background: [u8; 3]) -> [u8; 4] {
     let x = x.clamp(0.0, f64::from(icon.width() - 1));
     let y = y.clamp(0.0, f64::from(icon.height() - 1));
     let x0 = x.floor() as u32;
@@ -267,7 +323,7 @@ fn sample_icon(icon: &tauri::image::Image<'_>, x: f64, y: f64) -> [u8; 4] {
     }
 
     let rgb: [u8; 3] = std::array::from_fn(|channel| {
-        (color[channel] + f64::from(BACKGROUND[channel]) * (1.0 - alpha)).round() as u8
+        (color[channel] + f64::from(background[channel]) * (1.0 - alpha)).round() as u8
     });
 
     // The canvas is opaque; its BGRA representation is also premultiplied.
@@ -315,9 +371,49 @@ mod tests {
     fn transparent_icon_edges_do_not_bleed_color_into_preview() {
         let icon = tauri::image::Image::new_owned(vec![255, 0, 0, 0, 0, 0, 0, 255], 2, 1);
 
-        assert_eq!(sample_icon(&icon, 0.0, 0.0), [252, 250, 248, 255]);
-        assert_eq!(sample_icon(&icon, 0.5, 0.0), [126, 125, 124, 255]);
-        assert_eq!(sample_icon(&icon, 1.0, 0.0), [0, 0, 0, 255]);
+        assert_eq!(
+            sample_icon(&icon, 0.0, 0.0, LIGHT_BACKGROUND),
+            [252, 250, 248, 255]
+        );
+        assert_eq!(
+            sample_icon(&icon, 0.5, 0.0, LIGHT_BACKGROUND),
+            [126, 125, 124, 255]
+        );
+        assert_eq!(
+            sample_icon(&icon, 1.0, 0.0, LIGHT_BACKGROUND),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            sample_icon(&icon, 0.0, 0.0, DARK_BACKGROUND),
+            [32, 32, 32, 255]
+        );
+        assert_eq!(
+            sample_icon(&icon, 0.5, 0.0, DARK_BACKGROUND),
+            [16, 16, 16, 255]
+        );
+    }
+
+    #[test]
+    fn placeholder_background_follows_light_and_dark_taskbar_themes() {
+        assert_eq!(background_for_light_theme(true), LIGHT_BACKGROUND);
+        assert_eq!(background_for_light_theme(false), DARK_BACKGROUND);
+
+        let icon = tauri::image::Image::new_owned(vec![20, 40, 60, 255], 1, 1);
+        let dark = Bitmap::from_icon_with_background(&icon, 16, 10, None, DARK_BACKGROUND).unwrap();
+        let mut dib = DIBSECTION::default();
+        // SAFETY: dark owns a live DIB for the readback below.
+        unsafe {
+            assert_eq!(
+                GetObjectW(
+                    dark.handle().into(),
+                    size_of::<DIBSECTION>() as i32,
+                    Some((&mut dib as *mut DIBSECTION).cast()),
+                ),
+                size_of::<DIBSECTION>() as i32
+            );
+            let pixels = std::slice::from_raw_parts(dib.dsBm.bmBits.cast::<u8>(), 16 * 10 * 4);
+            assert_eq!(&pixels[..4], &[32, 32, 32, 255]);
+        }
     }
 
     #[test]
@@ -371,7 +467,8 @@ mod tests {
     #[test]
     fn native_bitmap_has_top_down_bgra_pixels() {
         let icon = tauri::image::Image::new_owned(vec![20, 40, 60, 255, 70, 90, 110, 255], 1, 2);
-        let bitmap = Bitmap::from_icon(&icon, 16, 10).unwrap();
+        let bitmap =
+            Bitmap::from_icon_with_background(&icon, 16, 10, None, LIGHT_BACKGROUND).unwrap();
         let mut dib = DIBSECTION::default();
 
         // SAFETY: bitmap owns a live DIB; dib is sized for the queried metadata.
