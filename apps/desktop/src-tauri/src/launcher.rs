@@ -171,6 +171,7 @@ pub fn initialize(
 
     #[cfg(windows)]
     {
+        crate::tray_menu::init();
         TrayIconBuilder::with_id("anyremote")
             .icon(crate::icons::brand())
             .tooltip("AnyRemote")
@@ -187,7 +188,7 @@ pub fn initialize(
                     ..
                 } => {
                     let app_handle = tray.app_handle().clone();
-                    crate::tray_menu::show_on_main_thread(tray.app_handle(), move |command| {
+                    crate::tray_menu::show_for_tray_click(tray.app_handle(), move |command| {
                         dispatch_tray_command(&app_handle, command);
                     });
                 }
@@ -800,6 +801,7 @@ pub fn shutdown(app: &AppHandle) {
     #[cfg(windows)]
     {
         animation::shutdown();
+        crate::tray_menu::shutdown();
         if let Some(shortcut) = app.try_state::<Shortcut>() {
             // Drop joins only the independent message thread. The hook never waits
             // for this UI thread, so shutdown cannot deadlock behind an activation.

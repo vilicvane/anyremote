@@ -112,10 +112,14 @@ function RemoteForm({
   const busy = useRef(false);
   useLayoutEffect(() => {
     live.current = true;
-    first.current?.focus();
+    if (profile) first.current?.focus();
+    else if (formMode === 'pair') pairingInputRef.current?.focus();
+    else picker.current?.focus();
     return () => {
       live.current = false;
     };
+    // Focus initial primary field once on mount; mode-tab switches manage focus separately.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   async function work(action: () => Promise<void>) {
     if (busy.current) return;
@@ -327,22 +331,6 @@ function RemoteForm({
               </button>
             </div>
           )}
-          <div className="remote-field">
-            <label htmlFor={id + '-name'}>{t.profiles.nameLabel}</label>
-            <input
-              ref={first}
-              id={id + '-name'}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={
-                formMode === 'pair'
-                  ? t.profiles.namePairPlaceholder
-                  : t.profiles.nameFilePlaceholder
-              }
-              required={formMode === 'file'}
-              autoComplete="off"
-            />
-          </div>
           {formMode === 'pair' ? (
             <>
               <div className="remote-field">
@@ -392,9 +380,32 @@ function RemoteForm({
                   spellCheck={false}
                 />
               </div>
+              <div className="remote-field">
+                <label htmlFor={id + '-name'}>{t.profiles.nameLabel}</label>
+                <input
+                  ref={first}
+                  id={id + '-name'}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t.profiles.namePairPlaceholder}
+                  autoComplete="off"
+                />
+              </div>
             </>
-          ) : (
+          ) : profile ? (
             <>
+              <div className="remote-field">
+                <label htmlFor={id + '-name'}>{t.profiles.nameLabel}</label>
+                <input
+                  ref={first}
+                  id={id + '-name'}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t.profiles.nameFilePlaceholder}
+                  required
+                  autoComplete="off"
+                />
+              </div>
               <div className="remote-field">
                 <label htmlFor={id + '-address'}>
                   {t.profiles.addressLabel}
@@ -444,6 +455,70 @@ function RemoteForm({
                   {t.profiles.bundleDetectedNote}
                 </p>
               )}
+            </>
+          ) : (
+            <>
+              <div className="remote-field">
+                <label htmlFor={id + '-identity'}>
+                  {t.profiles.identityLabel}
+                </label>
+                <button
+                  ref={picker}
+                  id={id + '-identity'}
+                  type="button"
+                  className="identity-picker"
+                  title={identity || undefined}
+                  aria-label={
+                    identity
+                      ? t.profiles.changeIdentityAria
+                      : t.profiles.pickIdentityAria
+                  }
+                  disabled={active}
+                  aria-disabled={working || active}
+                  onClick={() => void pick()}
+                >
+                  <FileKey2 aria-hidden="true" />
+                  <span>
+                    {identity
+                      ? identity.split(/[\\/]/).pop()
+                      : remotes.inspectIdentity
+                        ? t.profiles.pickBundlePlaceholder
+                        : t.profiles.pickClientPlaceholder}
+                  </span>
+                </button>
+              </div>
+              {isBundle && (
+                <p className="remote-field-note">
+                  {t.profiles.bundleDetectedNote}
+                </p>
+              )}
+              <div className="remote-field">
+                <label htmlFor={id + '-name'}>{t.profiles.nameLabel}</label>
+                <input
+                  ref={first}
+                  id={id + '-name'}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t.profiles.nameFilePlaceholder}
+                  required
+                  autoComplete="off"
+                />
+              </div>
+              <div className="remote-field">
+                <label htmlFor={id + '-address'}>
+                  {t.profiles.addressLabel}
+                </label>
+                <input
+                  id={id + '-address'}
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  placeholder={t.profiles.addressPlaceholder}
+                  required
+                  disabled={active}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
             </>
           )}
           <div className="remote-field remote-field-appearance">

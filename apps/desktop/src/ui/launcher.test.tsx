@@ -842,7 +842,7 @@ describe('Windows Remote launcher', () => {
     expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('search');
     expect(query()).toHaveFocus();
     await user.keyboard('{Enter}');
-    expect(screen.getByRole('textbox', { name: '名称' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: '选择身份文件' })).toHaveFocus();
     expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('remotes');
     await user.keyboard('{Escape}');
     expect(gateway.setLauncherPage).toHaveBeenLastCalledWith('search');
@@ -892,7 +892,9 @@ describe('Windows Remote launcher', () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole('option')).toBeNull();
     await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: '选择身份文件' })).toHaveFocus();
     const name = screen.getByRole('textbox', { name: '名称' });
+    await user.click(name);
     expect(name).toHaveFocus();
     fireEvent.keyDown(name, { key: 'Escape', isComposing: true });
     expect(name).toHaveFocus();

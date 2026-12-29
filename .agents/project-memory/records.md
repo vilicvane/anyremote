@@ -847,6 +847,11 @@
 243. [user] 反馈英文 Windows 下系统托盘右键菜单中文会混杂不同字体 fallback（如日语字形），询问并要求指定托盘菜单字体。[agent] 新增 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs) 并接入 [launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs)，在 Windows 端接管托盘右键改为原生 `#32768` 自绘弹出菜单（`TrackPopupMenuEx` + `MFT_OWNERDRAW` + `MNS_NOCHECK`/`MIM_BACKGROUND` + `uxtheme` 暗/亮边框同步）：按实时 UI 语言显式通过 `CreateFontW` 指定 ClearType 字体（`zh-CN` 固定 `Microsoft YaHei UI`、`en` 使用 `Segoe UI`，后续扩展多语言可按语种映射），按光标所在屏实时 DPI 计算 9pt 字高与 `32dip` 行高并跟随 `SystemUsesLightTheme` 自适应暗/亮圆角悬停胶囊，彻底消除英文 Windows `FontLink` 混入 `Yu Gothic UI` 的问题。
 244. [user] 指出后续会扩展更多语言，要求改造设置中的语言菜单结构。[agent] 将 [general-settings.tsx](../../apps/desktop/src/ui/general-settings.tsx) 与 [remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 的语言选择器从三项分段控件重构为可扩展的 Carbon 下拉菜单（`role="combobox"` + `role="listbox"`）：触发器采用与快捷键控件一致的 `32px` 圆角形态并内联显示「跟随系统 · 当前语言」，展开层顶部固定「跟随系统」+ 分隔线 + 可滚动原生语种名列表（`CONCRETE_LANGUAGES` 单一数组可扩展任意语种），支持完整键盘方向键导航、Esc 仅收起菜单不关设置页、失焦/点外自动关闭以及切换完成后的焦点回落。
 
+--- f2b9c16 ---
+
+245. [user] 询问添加远端「Import Bundle / Identity File」标签页把身份文件选择器放到最上方是否更合理，并授权按最合理方式调整。[agent] 在 [remote-profiles.tsx](../../apps/desktop/src/ui/remote-profiles.tsx) 统一梳理新建与编辑远端的字段顺序及首焦点：1) 新建「导入配对包 / 身份文件」将 `Identity File` 置顶并设为首焦点，选中 `.anyremote.json` 后顺次自动回填下方的 `Name` 与 `Address`；2) 新建「配对码连接」同步将 `Address or Pairing URI`（首焦点）与 `Pairing Code` 置顶、选填且可自动回填的 `Name` 移至下方；3) 编辑已有远端保持 `Name → Address → Identity File` 及 `Name` 首焦点不变，并更新 [launcher.test.tsx](../../apps/desktop/src/ui/launcher.test.tsx) 焦点回归断言。
+246. [user] 截图反馈 `f2b9c16` 的自定义托盘右键菜单风格不一致（方角细框、padding 不均）且打开后点击其他位置无法关闭，要求改用 Windows 原生方式处理。[agent] 参照 `vr-companion` 已验证的原生实现重写 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs) 并接入 [launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs)（更正记录 243 的实现细节）：1) 改为在主 UI 线程启动时创建单个常驻隐藏 `WS_OVERLAPPED` 宿主窗并调用 `uxtheme` `#133`（`AllowDarkModeForWindow`）/`#135`/`#136`，在托盘右键回调中同步触发 `SetForegroundWindow` + `TrackPopupMenuEx` + `PostMessageW(WM_NULL)`，确保 Explorer 瞬态前台授权生效、点击外部稳定关闭；2) 移除破坏 Win11 圆角主题的 `MIM_BACKGROUND` 与自绘分隔线，英文（`Segoe UI`）直接走 100% 纯原生 `MF_STRING` + `MF_SEPARATOR`，中文（`Microsoft YaHei UI`）保留原生 `MF_SEPARATOR` 并以 `SPI_GETNONCLIENTMETRICS` 行高、扣除 `SM_CXMENUCHECK` 对称边距、首帧 `GetPixel` 实采 `#32768` 底色及 `OpenThemeData("DarkMode_ImmersiveStart::Menu" / "ImmersiveStart::Menu")` 原生悬停胶囊绘制，实现与 Windows 11 原生托盘菜单零色差、同圆角且无日语字形混杂。
+
 
 
 
