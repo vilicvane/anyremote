@@ -193,6 +193,18 @@ export class DesktopGateway implements ClientGateway {
     return listen('launcher-activated', listener);
   }
 
+  async subscribeLauncherVisibility(listener: (visible: boolean) => void) {
+    return listen<unknown>('launcher-visibility', (event) => {
+      if (typeof event.payload === 'boolean') {
+        listener(event.payload);
+      }
+    });
+  }
+
+  async isLauncherVisible() {
+    return Boolean(await invoke<boolean>('is_launcher_visible'));
+  }
+
   async subscribeFocusRemote(listener: (backendId: string) => void) {
     return listen<unknown>('focus-remote', (event) => {
       if (typeof event.payload === 'string' && event.payload) {

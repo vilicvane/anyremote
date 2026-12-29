@@ -1836,7 +1836,12 @@ impl RemoteSession {
                 .map(|src| {
                     src.windows
                         .iter()
-                        .filter(|w| w.role == WindowRole::Independent && (w.visible || w.minimized))
+                        .filter(|w| {
+                            w.role == WindowRole::Independent
+                                && !w.transient_popup
+                                && !w.floating_overlay
+                                && (w.visible || w.minimized)
+                        })
                         .map(|w| w.window_id)
                         .collect()
                 })
@@ -1892,7 +1897,12 @@ impl RemoteSession {
                 .map(|src| {
                     src.windows
                         .iter()
-                        .filter(|w| w.role == WindowRole::Independent && (w.visible || w.minimized))
+                        .filter(|w| {
+                            w.role == WindowRole::Independent
+                                && !w.transient_popup
+                                && !w.floating_overlay
+                                && (w.visible || w.minimized)
+                        })
                         .map(|w| w.window_id)
                         .collect()
                 })
@@ -1921,6 +1931,25 @@ impl RemoteSession {
     ) -> Result<(), String> {
         let parked: Vec<_> = {
             let mut observed = self.observer.observed.lock().unwrap();
+            let already_in_desktop = observed
+                .attachments
+                .iter()
+                .any(|a| a.connection_id == session.1 && a.target.window_id().is_none());
+            let restorable_windows: std::collections::BTreeSet<u64> = observed
+                .last_source
+                .as_ref()
+                .map(|src| {
+                    src.windows
+                        .iter()
+                        .filter(|w| {
+                            w.role == WindowRole::Independent
+                                && !w.transient_popup
+                                && !w.floating_overlay
+                        })
+                        .map(|w| w.window_id)
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut selected_window = None;
             let mut other_windows = Vec::new();
             for a in observed
@@ -1928,7 +1957,9 @@ impl RemoteSession {
                 .iter()
                 .filter(|a| a.connection_id == session.1)
             {
-                if let Some(win_id) = a.target.window_id() {
+                if let Some(win_id) = a.target.window_id()
+                    && (restorable_windows.is_empty() || restorable_windows.contains(&win_id))
+                {
                     if Some(a.id) == observed.selected {
                         selected_window = Some(win_id);
                     } else {
@@ -1947,6 +1978,8 @@ impl RemoteSession {
             }
             if !saved_windows.is_empty() {
                 observed.desktop_saved_windows = saved_windows;
+            } else if !already_in_desktop {
+                observed.desktop_saved_windows.clear();
             }
             observed
                 .attachments

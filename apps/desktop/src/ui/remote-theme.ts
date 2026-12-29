@@ -21,6 +21,20 @@ export interface RemoteThemeTokens {
   primaryKbdBorder: string;
 }
 
+/**
+ * Default brand accent tokens harmonized with the Lemon Mist -> Aqua -> Violet
+ * brand logo (`#C8E66B -> #3AB6DB -> #7454EC`) when no Remote is selected.
+ */
+export const BRAND_DEFAULT_THEME: RemoteThemeTokens = {
+  colorHex: '#6B50E6',
+  accentLight: '#5D42D6',
+  accentDark: '#9482FF',
+  primary: '#6448DF',
+  primaryHover: '#5338C9',
+  primaryInk: '#FFFFFF',
+  primaryKbdBorder: 'rgb(255 255 255 / 0.3)',
+};
+
 const PRESET_THEMES: Record<
   string,
   Omit<RemoteThemeTokens, 'colorHex' | 'primaryKbdBorder'>
@@ -183,6 +197,9 @@ function ensureContrast(
 export function resolveRemoteTheme(
   appearance?: Partial<RemoteAppearanceView> & Partial<RemoteAppearance>,
 ): RemoteThemeTokens {
+  if (!appearance?.colorHex && !appearance?.color) {
+    return BRAND_DEFAULT_THEME;
+  }
   const colorHex =
     appearance?.colorHex?.toUpperCase() ??
     resolveRemoteColorHex(appearance?.color);

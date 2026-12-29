@@ -956,12 +956,16 @@ pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplis
                             diagnostic!("Cannot unmap display from taskbar menu: {error}");
                             continue;
                         }
-                        if let Some(task_view) =
-                            handle.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-                        {
-                            task_view.leave_without_window(&backend_id);
+                        let task_view = handle
+                            .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+                            .map(|tv| tv.inner().clone());
+                        if let Some(tv) = &task_view {
+                            tv.leave_without_window(&backend_id);
                         }
-                        if let Ok(Some(_)) = remote.restore_after_desktop_close().await {
+                        if let Ok(Some(presented)) = remote.restore_after_desktop_close().await {
+                            if let Some(tv) = task_view {
+                                let _ = remote.focus_presented(&presented, tv, 0, || true).await;
+                            }
                             remote.restore_parked_after_desktop().await;
                         }
                     }

@@ -134,6 +134,7 @@ fn main() {
                 host::dismiss_launcher,
                 launcher::set_launcher_page,
                 launcher::set_shortcut_recording,
+                launcher::is_launcher_visible,
                 settings::get_app_settings,
                 settings::set_app_settings,
                 #[cfg(windows)]

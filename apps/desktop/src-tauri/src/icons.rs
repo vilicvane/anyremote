@@ -43,6 +43,84 @@ pub fn brand() -> tauri::image::Image<'static> {
     tauri::include_image!("icons/128x128.png")
 }
 
+/// Renders the AnyRemote Option 2 gradient brand mark (`#C8E66B -> #3AB6DB ->
+/// #7454EC`) directly at the exact system-tray pixel edge with zero outer
+/// margin (full-bleed squircle) and a slightly larger `1.06x` optical window
+/// glyph so the tray icon fills the same crisp visual footprint as native
+/// full-bleed tray icons like WeChat.
+pub(crate) fn render_brand_tray(edge: u32) -> Image<'static> {
+    let edge = edge.clamp(16, 128);
+    let mut canvas = RgbaImage::new(edge, edge);
+    let size = edge as f32;
+    let s = 64.0 / size;
+    const SUB: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    const C0: [f32; 3] = [200.0, 230.0, 107.0]; // #C8E66B
+    const C1: [f32; 3] = [58.0, 182.0, 219.0]; // #3AB6DB
+    const C2: [f32; 3] = [116.0, 84.0, 236.0]; // #7454EC
+    const MID: f32 = 0.46;
+    const DX: f32 = 0.78;
+    const DY: f32 = 0.92;
+    const DENOM: f32 = DX * DX + DY * DY;
+    const INV_SCALE: f32 = 1.0 / 1.06;
+
+    for y in 0..edge {
+        for x in 0..edge {
+            let mut r_acc = 0.0f32;
+            let mut g_acc = 0.0f32;
+            let mut b_acc = 0.0f32;
+            let mut a_acc = 0.0f32;
+            for &sy in &SUB {
+                let py = (y as f32 + sy) * s;
+                let v = (py / 64.0).clamp(0.0, 1.0);
+                for &sx in &SUB {
+                    let px = (x as f32 + sx) * s;
+                    let d_bg = sd_rounded_box(px - 32.0, py - 32.0, 32.0, 32.0, 14.0);
+                    if d_bg > 0.0 {
+                        continue;
+                    }
+                    let u = (px / 64.0).clamp(0.0, 1.0);
+                    let gt = ((u * DX + v * DY) / DENOM).clamp(0.0, 1.0);
+                    let mut rgb = if gt <= MID {
+                        mix_rgb(C0, C1, gt / MID)
+                    } else {
+                        mix_rgb(C1, C2, (gt - MID) / (1.0 - MID))
+                    };
+
+                    let gx = 32.0 + (px - 32.0) * INV_SCALE;
+                    let gy = 32.0 + (py - 32.0) * INV_SCALE;
+                    let d_outer = rect_sdf(gx, gy, 12.0, 13.0, 52.0, 51.0, 5.0);
+                    let d_title = rect_sdf(gx, gy, 16.0, 17.0, 48.0, 23.0, 1.0);
+                    let d_side = rect_sdf(gx, gy, 16.0, 27.0, 23.0, 47.0, 1.0);
+                    let d_main = rect_sdf(gx, gy, 27.0, 27.0, 48.0, 47.0, 1.0);
+                    let d_holes = d_title.min(d_side).min(d_main);
+                    let d_frame = d_outer.max(-d_holes);
+
+                    if d_frame <= 0.0 {
+                        rgb = [255.0, 255.0, 255.0];
+                    } else if d_title <= 0.0 {
+                        rgb = mix_rgb(rgb, [255.0, 255.0, 255.0], 0.58);
+                    } else if d_side <= 0.0 {
+                        rgb = mix_rgb(rgb, [255.0, 255.0, 255.0], 0.32);
+                    }
+
+                    r_acc += rgb[0];
+                    g_acc += rgb[1];
+                    b_acc += rgb[2];
+                    a_acc += 1.0;
+                }
+            }
+            if a_acc > 0.0 {
+                let r = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                let g = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                let b = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                let a = ((a_acc / 16.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+                canvas.put_pixel(x, y, Rgba([r, g, b, a]));
+            }
+        }
+    }
+    Image::new_owned(canvas.into_raw(), edge, edge)
+}
+
 /// Premultiplied-alpha Lanczos3 resize so transparent icon borders never bleed
 /// dark or colored fringes when downscaling to exact Windows DPI icon sizes.
 pub fn resize_lanczos3(source: &Image<'_>, target_w: u32, target_h: u32) -> Option<Image<'static>> {

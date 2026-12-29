@@ -194,6 +194,7 @@ export function Launcher({
   pending,
   onDismiss,
   activationCounter,
+  launcherVisible = true,
 }: {
   snapshot: DirectorySnapshot;
   gateway: ClientGateway;
@@ -201,6 +202,7 @@ export function Launcher({
   pending: ReadonlySet<string>;
   onDismiss: () => Promise<void>;
   activationCounter: number;
+  launcherVisible?: boolean;
 }) {
   const { t, locale } = useI18n();
   const id = useId();
@@ -236,8 +238,6 @@ export function Launcher({
   );
   const real = snapshot.mode === 'remote';
   const profiles = real ? gateway.remotes : undefined;
-  const remote =
-    real && snapshot.backends.length === 1 ? snapshot.backends[0] : undefined;
   const hasOnline =
     real && snapshot.backends.some((b) => b.status === 'online');
   const anyConnecting =
@@ -355,7 +355,7 @@ export function Launcher({
     resultsRef,
     selected?.window ? selected.id : undefined,
     assetGrants,
-    !remotePage,
+    launcherVisible && !remotePage,
     activationCounter,
   );
   const artwork = selected && assets.get(selected.id, 'Thumbnail');
@@ -383,8 +383,9 @@ export function Launcher({
   const selectedBackend = snapshot.backends.find(
     (b) => b.id === selected?.backendId,
   );
-  const activeRemote =
-    menu?.backend ?? selectedBackend ?? selectedOffline ?? remote;
+  const activeRemote = remotePage
+    ? undefined
+    : (menu?.backend ?? selectedBackend ?? selectedOffline);
   const launcherTheme = resolveRemoteTheme(activeRemote?.appearance);
   const launcherStyle = {
     '--launcher-accent-light': launcherTheme.accentLight,
@@ -1722,7 +1723,17 @@ export function Launcher({
       </div>
       <footer className="launcher-footer">
         <div className="launcher-brand" data-tauri-drag-region>
-          <RemoteMark appearance={activeRemote?.appearance} size={17} />
+          {activeRemote ? (
+            <RemoteMark appearance={activeRemote.appearance} size={17} />
+          ) : (
+            <img
+              src="/mark.svg"
+              alt=""
+              width="17"
+              height="17"
+              className="launcher-brand-mark"
+            />
+          )}
           <span>AnyRemote</span>
         </div>
         {(!menu || target) && (

@@ -41,6 +41,9 @@ function AppShell({ store }: { store: DirectoryStore }) {
     null,
   );
   const [activationCounter, setActivationCounter] = useState(0);
+  const [launcherVisible, setLauncherVisible] = useState(
+    store.gateway.environment !== 'desktop',
+  );
   useEffect(() => store.connect(), [store]);
 
   useEffect(() => {
@@ -51,6 +54,7 @@ function AppShell({ store }: { store: DirectoryStore }) {
       .subscribeLauncherActivation(() => {
         if (!disposed) {
           setNotice(null);
+          setLauncherVisible(true);
           setActivationCounter((counter) => counter + 1);
         }
       })
@@ -61,6 +65,33 @@ function AppShell({ store }: { store: DirectoryStore }) {
       .catch((error: unknown) => {
         if (!disposed) setNotice({ text: errorMessage(error), error: true });
       });
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [store, mappedId]);
+
+  useEffect(() => {
+    if (mappedId || !store.gateway.subscribeLauncherVisibility) return;
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void store.gateway
+      .subscribeLauncherVisibility((visible) => {
+        if (!disposed) setLauncherVisible(visible);
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unsubscribe = stop;
+      })
+      .catch(() => {});
+    if (store.gateway.isLauncherVisible) {
+      void store.gateway
+        .isLauncherVisible()
+        .then((visible) => {
+          if (!disposed) setLauncherVisible(visible);
+        })
+        .catch(() => {});
+    }
     return () => {
       disposed = true;
       unsubscribe?.();
@@ -141,6 +172,7 @@ function AppShell({ store }: { store: DirectoryStore }) {
                 pending={pending}
                 onDismiss={dismissLauncher}
                 activationCounter={activationCounter}
+                launcherVisible={launcherVisible}
               />
             )}
           </div>

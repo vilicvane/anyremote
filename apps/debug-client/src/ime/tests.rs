@@ -88,10 +88,9 @@ fn local_ime_needs_a_writable_current_target_and_desktop_placement() {
         );
         let editor = ime.local_editor(Some(target), caret).unwrap();
         assert!(!editor.native_composition);
-        assert_eq!(
-            ime.local_editor(Some(target), None).is_some(),
-            desktop_revision.is_none()
-        );
+        // Both window and desktop modes remain writable when caret placement is
+        // temporarily unavailable, letting native_ime fall back to last_click.
+        assert!(ime.local_editor(Some(target), None).is_some());
         assert!(ime.local_editor(None, caret).is_none());
         let other = Target {
             window: target.window + 1,
@@ -372,41 +371,53 @@ fn desktop_caret_stays_on_the_presented_monitor_and_original_foreground_editor()
     w.foreground = false;
     assert_eq!(placement(std::slice::from_ref(&w)), None);
     w.foreground = true;
+    // Title-only input_revision drift keeps desktop placement valid without
+    // tearing down an active IME composition.
     w.geometry.input_revision += 1;
+    assert_eq!(placement(std::slice::from_ref(&w)), expected);
+    // Moving off-display invalidates desktop placement.
+    w.geometry.client = [100, 100, 500, 400];
     assert_eq!(placement(std::slice::from_ref(&w)), None);
-    w.geometry.input_revision = 7;
-    w.geometry.client[2] = 1;
-    assert_eq!(placement(&[w]), None);
-    let old_editor = ime.editor().unwrap();
-    ime.enqueue(old_editor, Edit::Result(vec![0x4f60]));
-    ime.lost_placement();
+    // Maximized/partially overflowing window intersecting the display stays eligible.
+    w.geometry.client = [-1933, -213, 13, 893];
+    w.geometry.window = [-1933, -213, 13, 893];
+    assert!(desktop_window(&frame, std::slice::from_ref(&w)).is_some());
+    // Owned dialogs inside desktop mode are also eligible.
+    w.role = WindowRole::Owned;
+    assert!(desktop_window(&frame, std::slice::from_ref(&w)).is_some());
+    // Switching foreground to a different window closes the previous lease.
+    let next_target = Target {
+        window: target.window + 1,
+        ..target
+    };
     assert_eq!(
-        ime.next(Some(target), AUTH, Some(6)),
+        ime.next(Some(next_target), AUTH, Some(6)),
         Some(TextCommand::Close { generation: 9 })
     );
     assert!(ime.editor().is_none());
 }
 
 #[test]
-fn only_an_explicit_stale_desktop_open_can_retry_once_on_a_new_picture() {
+fn desktop_open_uses_bounded_backoff_for_transient_stale_context() {
+    let start = Instant::now();
     let target = Target {
         desktop_revision: Some(7),
         ..TARGET
     };
     let mut ime = Ime::default();
-    for (wire, frame) in [(1, 17), (2, 18)] {
-        let open = ime.next(Some(target), AUTH, Some(frame)).unwrap();
-        assert_eq!(
-            open,
-            TextCommand::OpenDesktop {
-                window_id: 20,
-                mapping_id: frame,
-                input_revision: 7
-            }
-        );
-        ime.sent(wire, &open);
-        ime.server(&ServerEvent::TextResult {
-            request_id: RequestId::new(wire).unwrap(),
+    let open = ime.next_at(Some(target), AUTH, Some(17), start).unwrap();
+    assert_eq!(
+        open,
+        TextCommand::OpenDesktop {
+            window_id: 20,
+            mapping_id: 17,
+            input_revision: 7
+        }
+    );
+    ime.sent(1, &open);
+    ime.server_at(
+        &ServerEvent::TextResult {
+            request_id: RequestId::new(1).unwrap(),
             attachment: 10,
             generation: None,
             outcome: Err(Failure::new(
@@ -414,10 +425,33 @@ fn only_an_explicit_stale_desktop_open_can_retry_once_on_a_new_picture() {
                 "stale presentation",
             )),
             cleanup: None,
-        });
-        assert!(ime.next(Some(target), AUTH, Some(frame)).is_none());
-    }
-    assert!(ime.next(Some(target), AUTH, Some(19)).is_none());
+        },
+        start,
+    );
+    assert!(ime.next_at(Some(target), AUTH, Some(17), start).is_none());
+    let wake = ime.deadline().expect("desktop retry scheduled");
+    let retry = ime.next_at(Some(target), AUTH, Some(18), wake).unwrap();
+    assert_eq!(
+        retry,
+        TextCommand::OpenDesktop {
+            window_id: 20,
+            mapping_id: 18,
+            input_revision: 7
+        }
+    );
+    // Title-only input_revision advance keeps the same target identity without
+    // forcing a close while the desktop lease is active.
+    ime.sent(2, &retry);
+    ime.server_at(&reply(2, snapshot(true)), wake);
+    let updated_rev = Target {
+        desktop_revision: Some(8),
+        ..target
+    };
+    assert!(
+        ime.next_at(Some(updated_rev), AUTH, Some(19), wake)
+            .is_none()
+    );
+    assert!(ime.local_editor(Some(updated_rev), None).is_some());
 }
 
 #[test]

@@ -2,13 +2,17 @@
 //!
 //! Attached on the desktop viewer's own GUI thread so lifetime, virtual-desktop
 //! membership, and visibility remain locked to the remote fullscreen desktop:
-//! - Shows briefly (4s) on entry so first-time users immediately see how to
-//!   open the Launcher or exit Full Desktop mode.
-//! - Collapses into a subtle 56×5 DIP centered top pull-tab that never obstructs
-//!   top-left browser tabs or top-right window caption buttons.
-//! - Expands on hover/click or `Ctrl+Alt+Home`; `Exit Desktop` (or `Ctrl+Alt+Pause`)
-//!   unmaps the remote display, returns from the dedicated virtual desktop, and
-//!   restores previously mapped APP windows.
+//! - Uses a per-pixel alpha layered window (`WS_EX_LAYERED` + `UpdateLayeredWindow`)
+//!   instead of DWM `DWMWCP_ROUND` so the slim collapsed pull-tab is never
+//!   stretched into Windows 11's ~32px minimum rounded-corner frame.
+//! - Both Collapsed (`64×8 DIP`) and Expanded (`auto×36 DIP`) states dock flush
+//!   to `monitor.top` (`y = 0`) with flat top edges and rounded bottom corners,
+//!   eliminating the top-pixel dead zone that caused hover/collapse oscillation.
+//! - Shows briefly (4s) on entry so first-time users immediately see how to open
+//!   the Launcher or exit Full Desktop mode; expands on hover/click or
+//!   `Ctrl+Alt+Home`; `Exit Desktop` (or `Ctrl+Alt+Pause`) unmaps the remote
+//!   display, returns from the dedicated virtual desktop, and restores
+//!   surviving previously mapped APP windows.
 
 use crate::shell::jumplist::ShellAction;
 use anyremote_debug_client::UiLocale;
@@ -24,21 +28,15 @@ use tauri::AppHandle;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::{
-            Dwm::{
-                DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-                DwmSetWindowAttribute,
-            },
-            Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-                CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-                DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-                DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-                EndPaint, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, GetTextExtentPoint32W,
-                HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-                OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor,
-                TRANSPARENT,
-            },
+        Graphics::Gdi::{
+            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+            CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
+            DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+            DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, GetDC, GetMonitorInfoW,
+            GetTextExtentPoint32W, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
+            SetTextColor, TRANSPARENT,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
@@ -53,14 +51,16 @@ use windows::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_USERDATA,
-                GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW, HWND_TOPMOST, IDC_ARROW,
-                IDC_HAND, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-                MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-                SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-                WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
-                WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CAPTION,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW,
+                GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
+                IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+                UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+                WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+                WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+                WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_POPUP,
             },
         },
     },
@@ -78,10 +78,11 @@ const INTRO_DURATION_MS: u32 = 4_000;
 const EXPAND_DWELL_MS: u32 = 160;
 const COLLAPSE_DELAY_MS: u32 = 420;
 
-const HANDLE_WIDTH_DIP: i32 = 56;
-const HANDLE_HEIGHT_DIP: i32 = 5;
+const HANDLE_WIDTH_DIP: i32 = 64;
+const HANDLE_HEIGHT_DIP: i32 = 8;
+const HANDLE_RADIUS_DIP: f32 = 4.5;
 const BAR_HEIGHT_DIP: i32 = 36;
-const BAR_TOP_MARGIN_DIP: i32 = 8;
+const BAR_RADIUS_DIP: f32 = 8.0;
 const BAR_PAD_X_DIP: i32 = 12;
 const DOT_SIZE_DIP: i32 = 8;
 const MAX_NAME_DIP: i32 = 148;
@@ -130,8 +131,9 @@ impl Rgba {
 
 struct Palette {
     bg: Rgba,
-    border_dwm: u32,
+    border: Rgba,
     handle_bg: Rgba,
+    handle_border: Rgba,
     handle_pill: Rgba,
     divider: Rgba,
     hover_bg: Rgba,
@@ -149,9 +151,10 @@ impl Palette {
         if system_uses_light_theme() {
             Self {
                 bg: Rgba::new(249, 249, 249, 255),
-                border_dwm: rgb(216, 216, 216),
-                handle_bg: Rgba::new(242, 242, 242, 255),
-                handle_pill: Rgba::new(136, 136, 136, 255),
+                border: Rgba::new(212, 212, 216, 255),
+                handle_bg: Rgba::new(246, 246, 248, 238),
+                handle_border: Rgba::new(204, 206, 212, 235),
+                handle_pill: Rgba::new(124, 128, 136, 255),
                 divider: Rgba::new(222, 222, 222, 255),
                 hover_bg: Rgba::new(234, 234, 234, 255),
                 exit_hover_bg: Rgba::new(218, 30, 40, 255),
@@ -161,9 +164,10 @@ impl Palette {
         } else {
             Self {
                 bg: Rgba::new(36, 36, 36, 255),
-                border_dwm: rgb(68, 68, 68),
-                handle_bg: Rgba::new(34, 34, 34, 255),
-                handle_pill: Rgba::new(150, 150, 150, 255),
+                border: Rgba::new(68, 68, 72, 255),
+                handle_bg: Rgba::new(32, 32, 34, 232),
+                handle_border: Rgba::new(72, 72, 78, 225),
+                handle_pill: Rgba::new(164, 168, 176, 255),
                 divider: Rgba::new(66, 66, 66, 255),
                 hover_bg: Rgba::new(58, 58, 58, 255),
                 exit_hover_bg: Rgba::new(218, 30, 40, 255),
@@ -222,6 +226,10 @@ struct BarState {
     hover: HitZone,
     tracking_mouse: bool,
     shown_intro: bool,
+    /// When collapsed while the pointer happens to rest at `y = 0`, ignore
+    /// synthetic `WM_MOUSEMOVE` events at this exact screen coordinate until
+    /// the user genuinely moves the pointer.
+    suppressed_expand_cursor: Option<POINT>,
     layout: BarLayout,
 }
 
@@ -280,6 +288,52 @@ fn owner_or_bar_active(owner: HWND, bar: HWND) -> bool {
     fg == owner || fg == bar
 }
 
+fn cursor_screen_pos() -> Option<POINT> {
+    let mut pt = POINT::default();
+    // SAFETY: read-only cursor screen coordinate query.
+    unsafe { GetCursorPos(&mut pt) }.is_ok().then_some(pt)
+}
+
+fn rect_contains(rect: RECT, pt: POINT) -> bool {
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+fn cursor_in_bar(bar: HWND) -> Option<POINT> {
+    let pt = cursor_screen_pos()?;
+    let mut rect = RECT::default();
+    // SAFETY: read-only screen bounds lookup for our live popup HWND.
+    if unsafe { GetWindowRect(bar, &mut rect) }.is_err() {
+        return None;
+    }
+    rect_contains(rect, pt).then_some(POINT {
+        x: pt.x - rect.left,
+        y: pt.y - rect.top,
+    })
+}
+
+fn arm_mouse_leave(state: &mut BarState) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: state.bar,
+        dwHoverTime: 0,
+    };
+    // SAFETY: registers WM_MOUSELEAVE on our own bar HWND.
+    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+        state.tracking_mouse = true;
+    }
+}
+
+fn should_suppress_expand(suppressed: &mut Option<POINT>, current: Option<POINT>) -> bool {
+    match (*suppressed, current) {
+        (Some(prev), Some(now)) if prev.x == now.x && prev.y == now.y => true,
+        _ => {
+            *suppressed = None;
+            false
+        }
+    }
+}
+
 /// Attach or refresh the native Full Desktop exit bar for `owner_hwnd`.
 /// Must be called on the GUI thread that owns `owner_hwnd`.
 pub(crate) fn attach(
@@ -304,10 +358,12 @@ pub(crate) fn attach(
 
     // SAFETY: current process HINSTANCE is valid for creating our popup HWND.
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-    // SAFETY: creates a top-level owned popup bar on the owner viewer's GUI thread.
+    // SAFETY: creates a top-level owned per-pixel alpha popup bar on the owner
+    // viewer's GUI thread. Omitting DWM rounded-corner attributes prevents
+    // Windows 11 from stretching the slim collapsed pull-tab to ~32px.
     let Ok(bar) = (unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             BAR_CLASS,
             w!("AnyRemote Desktop Bar"),
             WS_POPUP,
@@ -334,6 +390,7 @@ pub(crate) fn attach(
         hover: HitZone::None,
         tracking_mouse: false,
         shown_intro: false,
+        suppressed_expand_cursor: None,
         layout: BarLayout::default(),
     });
     let raw = Box::into_raw(boxed);
@@ -430,6 +487,7 @@ fn hide_bar(state: &mut BarState) {
     state.mode = BarMode::Collapsed;
     state.hover = HitZone::None;
     state.tracking_mouse = false;
+    state.suppressed_expand_cursor = None;
     // SAFETY: hides our own popup bar HWND on its GUI thread.
     unsafe {
         let _ = ShowWindow(state.bar, SW_HIDE);
@@ -445,7 +503,7 @@ fn sync_visibility(state: &mut BarState, allow_intro: bool) {
         state.shown_intro = true;
         set_mode(state, BarMode::Expanded, Some(INTRO_DURATION_MS));
     } else {
-        position_and_show(state);
+        position_and_present(state);
     }
 }
 
@@ -453,11 +511,27 @@ fn set_mode(state: &mut BarState, mode: BarMode, auto_collapse_ms: Option<u32>) 
     cancel_timers(state.bar);
     state.mode = mode;
     state.hover = HitZone::None;
+    if mode == BarMode::Expanded {
+        state.suppressed_expand_cursor = None;
+    }
     if !owner_is_fullscreen_desktop(state.owner) || !owner_or_bar_active(state.owner, state.bar) {
         hide_bar(state);
         return;
     }
-    position_and_show(state);
+    position_and_present(state);
+    if mode == BarMode::Collapsed {
+        state.suppressed_expand_cursor = cursor_in_bar(state.bar).and_then(|_| cursor_screen_pos());
+        state.tracking_mouse = false;
+    } else if let Some(local_pt) = cursor_in_bar(state.bar) {
+        arm_mouse_leave(state);
+        let next_hover = hit_test(&state.layout, state.mode, local_pt);
+        if next_hover != state.hover {
+            state.hover = next_hover;
+            position_and_present(state);
+        }
+    } else {
+        state.tracking_mouse = false;
+    }
     if mode == BarMode::Expanded
         && let Some(ms) = auto_collapse_ms
     {
@@ -577,85 +651,35 @@ fn compute_expanded_layout(remote_name: &str, dpi: u32, locale: UiLocale) -> Bar
     }
 }
 
-fn position_and_show(state: &mut BarState) {
-    let Some(monitor) = monitor_rect_for(state.owner) else {
-        return;
-    };
-    // SAFETY: read-only DPI lookup for our own live HWND.
-    let dpi = unsafe { GetDpiForWindow(state.owner) }.max(96);
-    let palette = Palette::current();
-    let corner = DWMWCP_ROUND;
-    let border = COLORREF(palette.border_dwm);
-    // SAFETY: standard DWM attributes for Win11 rounded popup corners and hairline border.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            state.bar,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner as *const windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            size_of::<windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            state.bar,
-            DWMWA_BORDER_COLOR,
-            (&border as *const COLORREF).cast(),
-            size_of::<COLORREF>() as u32,
-        );
-    }
-
-    let (w, h, y) = match state.mode {
-        BarMode::Collapsed => {
-            let w = scale(HANDLE_WIDTH_DIP, dpi);
-            let h = scale(HANDLE_HEIGHT_DIP, dpi);
-            state.layout = BarLayout {
-                width: w,
-                height: h,
-                ..Default::default()
-            };
-            (w, h, monitor.top)
-        }
-        BarMode::Expanded => {
-            let layout = compute_expanded_layout(
-                &state.remote_name,
-                dpi,
-                anyremote_debug_client::ui_locale(),
-            );
-            state.layout = layout;
-            (
-                layout.width,
-                layout.height,
-                monitor.top + scale(BAR_TOP_MARGIN_DIP, dpi),
-            )
-        }
-    };
-    let x = monitor.left + ((monitor.right - monitor.left) - w) / 2;
-    // SAFETY: repositions and shows our owned non-activating popup bar on its GUI thread.
-    unsafe {
-        let _ = SetWindowPos(
-            state.bar,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        let _ = ShowWindow(state.bar, SW_SHOWNOACTIVATE);
-        let _ = InvalidateRect(Some(state.bar), None, false);
-    }
-}
-
 fn hit_test(layout: &BarLayout, mode: BarMode, pt: POINT) -> HitZone {
     if mode != BarMode::Expanded {
         return HitZone::None;
     }
-    let contains = |r: RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
-    if contains(layout.exit_rect) {
+    if rect_contains(layout.exit_rect, pt) {
         HitZone::Exit
-    } else if contains(layout.launcher_rect) {
+    } else if rect_contains(layout.launcher_rect, pt) {
         HitZone::Launcher
     } else {
         HitZone::None
     }
+}
+
+/// Signed distance for a top-docked rectangle `[0, width] × [0, height]` with
+/// flat top corners (`r_top = 0`) and rounded bottom corners (`r_bottom`).
+fn sd_top_docked_box(px: f32, py: f32, width: f32, height: f32, bottom_radius: f32) -> f32 {
+    let r = bottom_radius.min(width * 0.5).min(height).max(0.0);
+    // Treat the top edge as extending above y = 0 for rounding purposes so the
+    // top-left and top-right corners remain crisp 90-degree edges flush with
+    // the monitor top border, then clamp against `py >= 0`.
+    let cx = width * 0.5;
+    let ext_top = -r;
+    let cy = (ext_top + height) * 0.5;
+    let hx = width * 0.5;
+    let hy = (height - ext_top) * 0.5;
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let rounded = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+    rounded.max(-py)
 }
 
 fn fill_solid(pixels: &mut [u8], color: Rgba) {
@@ -668,7 +692,7 @@ fn fill_solid(pixels: &mut [u8], color: Rgba) {
     }
 }
 
-fn blend_pixel(px: &mut [u8; 4], color: Rgba, coverage: f32) {
+fn blend_pixel_opaque(px: &mut [u8; 4], color: Rgba, coverage: f32) {
     let a = (coverage.clamp(0.0, 1.0) * (color.a as f32 / 255.0)).clamp(0.0, 1.0);
     if a <= 0.0 {
         return;
@@ -711,7 +735,7 @@ fn fill_rounded_rect_aa(
             let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
             let cov = (0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_pixel(&mut chunks[row_offset + x as usize], color, cov);
+                blend_pixel_opaque(&mut chunks[row_offset + x as usize], color, cov);
             }
         }
     }
@@ -737,27 +761,112 @@ fn fill_circle_aa(
             let dx = (x as f32 + 0.5) - center.0;
             let cov = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_pixel(&mut chunks[row_offset + x as usize], color, cov);
+                blend_pixel_opaque(&mut chunks[row_offset + x as usize], color, cov);
             }
         }
     }
 }
 
-fn paint_bar(state: &BarState) {
-    let w = state.layout.width;
-    let h = state.layout.height;
+/// Applies the flat-top bottom-rounded outer silhouette, left/bottom/right
+/// hairline border, restores opaque interior alpha after GDI `DrawTextW`, and
+/// premultiplies RGB by alpha for `UpdateLayeredWindow(ULW_ALPHA)`.
+fn apply_top_docked_shape(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    bottom_radius: f32,
+    surface_alpha: u8,
+    border_px: f32,
+    border_color: Rgba,
+) {
+    let wf = width as f32;
+    let hf = height as f32;
+    let base_alpha = f32::from(surface_alpha) / 255.0;
+    let border_alpha = f32::from(border_color.a) / 255.0;
+    let (chunks, _) = pixels.as_chunks_mut::<4>();
+    for y in 0..height {
+        let py = y as f32 + 0.5;
+        let row_offset = (y * width) as usize;
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+            let dist = sd_top_docked_box(px, py, wf, hf, bottom_radius);
+            let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
+            let slot = &mut chunks[row_offset + x as usize];
+            if outer_cov <= 0.0 {
+                *slot = [0, 0, 0, 0];
+                continue;
+            }
+            // Hairline border on left, bottom, and right edges only (keep top
+            // edge at y = 0 seamlessly flush against the monitor boundary).
+            let dist_no_top = sd_top_docked_box(px, py.max(border_px + 2.0), wf, hf, bottom_radius);
+            let border_cov = if py >= border_px + 2.0 {
+                (dist_no_top + border_px + 0.5).clamp(0.0, 1.0)
+            } else {
+                // Near the top edge, only draw the left/right vertical border strokes.
+                let side_dist = (-px).max(px - wf);
+                (side_dist + border_px + 0.5).clamp(0.0, 1.0)
+            };
+
+            let mut b = f32::from(slot[0]);
+            let mut g = f32::from(slot[1]);
+            let mut r = f32::from(slot[2]);
+            let mut a = base_alpha;
+            if border_cov > 0.0 {
+                let blend = border_cov * border_alpha;
+                let inv = 1.0 - blend;
+                b = f32::from(border_color.b) * blend + b * inv;
+                g = f32::from(border_color.g) * blend + g * inv;
+                r = f32::from(border_color.r) * blend + r * inv;
+                a = a.max(border_alpha * border_cov + a * (1.0 - border_cov));
+            }
+            let final_a = (outer_cov * a).clamp(0.0, 1.0);
+            let alpha_u8 = (final_a * 255.0 + 0.5) as u8;
+            // Premultiply RGB by final alpha as required by AC_SRC_ALPHA.
+            slot[0] = (b * final_a + 0.5).clamp(0.0, 255.0) as u8;
+            slot[1] = (g * final_a + 0.5).clamp(0.0, 255.0) as u8;
+            slot[2] = (r * final_a + 0.5).clamp(0.0, 255.0) as u8;
+            slot[3] = alpha_u8;
+        }
+    }
+}
+
+fn position_and_present(state: &mut BarState) {
+    let Some(monitor) = monitor_rect_for(state.owner) else {
+        return;
+    };
+    // SAFETY: read-only DPI lookup for our own live HWND.
+    let dpi = unsafe { GetDpiForWindow(state.owner) }.max(96);
+    let palette = Palette::current();
+
+    let (w, h) = match state.mode {
+        BarMode::Collapsed => {
+            let w = scale(HANDLE_WIDTH_DIP, dpi);
+            let h = scale(HANDLE_HEIGHT_DIP, dpi);
+            state.layout = BarLayout {
+                width: w,
+                height: h,
+                ..Default::default()
+            };
+            (w, h)
+        }
+        BarMode::Expanded => {
+            let layout = compute_expanded_layout(
+                &state.remote_name,
+                dpi,
+                anyremote_debug_client::ui_locale(),
+            );
+            state.layout = layout;
+            (layout.width, layout.height)
+        }
+    };
     if w <= 0 || h <= 0 {
         return;
     }
-    let palette = Palette::current();
-    // SAFETY: read-only DPI query for our own HWND.
-    let dpi = unsafe { GetDpiForWindow(state.owner) }.max(96);
-    let mut ps = PAINTSTRUCT::default();
-    // SAFETY: paired BeginPaint/EndPaint on our own popup HWND during WM_PAINT.
-    let hdc = unsafe { BeginPaint(state.bar, &mut ps) };
-    if hdc.is_invalid() {
-        return;
-    }
+
+    let x = monitor.left + ((monitor.right - monitor.left) - w) / 2;
+    let y = monitor.top;
+    let scale_f = dpi as f32 / 96.0;
+    let border_px = scale_f.max(1.0);
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -772,9 +881,11 @@ fn paint_bar(state: &BarState) {
         ..Default::default()
     };
     let mut bits: *mut c_void = null_mut();
-    // SAFETY: temporary compatible DC and top-down 32-bpp DIB cleaned up before EndPaint.
+    // SAFETY: creates a temporary 32-bpp top-down DIB and updates our owned
+    // WS_EX_LAYERED popup HWND atomically via UpdateLayeredWindow.
     unsafe {
-        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
         let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
         if let Ok(dib) = dib
             && !bits.is_null()
@@ -784,13 +895,14 @@ fn paint_bar(state: &BarState) {
             match state.mode {
                 BarMode::Collapsed => {
                     fill_solid(slice, palette.handle_bg);
-                    let pill_w = (w * 2 / 3).max(16);
-                    let pill_h = (h - 2).max(2);
+                    let pill_w = scale(28, dpi).min(w - scale(14, dpi)).max(12);
+                    let pill_h = ((2.5 * scale_f).round() as i32).clamp(2, (h - 3).max(2));
+                    let pill_top = ((h - pill_h) / 2).max(1);
                     let pill = RECT {
                         left: (w - pill_w) / 2,
-                        top: (h - pill_h) / 2,
+                        top: pill_top,
                         right: (w + pill_w) / 2,
-                        bottom: (h + pill_h) / 2,
+                        bottom: pill_top + pill_h,
                     };
                     fill_rounded_rect_aa(
                         slice,
@@ -799,6 +911,15 @@ fn paint_bar(state: &BarState) {
                         pill,
                         pill_h as f32 * 0.5,
                         palette.handle_pill,
+                    );
+                    apply_top_docked_shape(
+                        slice,
+                        w,
+                        h,
+                        HANDLE_RADIUS_DIP * scale_f,
+                        palette.handle_bg.a,
+                        border_px,
+                        palette.handle_border,
                     );
                 }
                 BarMode::Expanded => {
@@ -827,7 +948,7 @@ fn paint_bar(state: &BarState) {
                     };
                     fill_rounded_rect_aa(slice, w, h, div_rect, 0.0, palette.divider);
 
-                    let btn_radius = BUTTON_RADIUS_DIP * (dpi as f32 / 96.0);
+                    let btn_radius = BUTTON_RADIUS_DIP * scale_f;
                     if state.hover == HitZone::Launcher {
                         fill_rounded_rect_aa(
                             slice,
@@ -922,14 +1043,55 @@ fn paint_bar(state: &BarState) {
                     let _ = SelectObject(mem_dc, prev_font);
                     let _ = DeleteObject(HGDIOBJ(name_font.0));
                     let _ = DeleteObject(HGDIOBJ(btn_font.0));
+
+                    apply_top_docked_shape(
+                        slice,
+                        w,
+                        h,
+                        BAR_RADIUS_DIP * scale_f,
+                        palette.bg.a,
+                        border_px,
+                        palette.border,
+                    );
                 }
             }
-            let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+
+            let dst_pt = POINT { x, y };
+            let size = SIZE { cx: w, cy: h };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                state.bar,
+                Some(screen_dc),
+                Some(&dst_pt),
+                Some(&size),
+                Some(mem_dc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = SetWindowPos(
+                state.bar,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(state.bar, SW_SHOWNOACTIVATE);
+
             let _ = SelectObject(mem_dc, prev_bmp);
             let _ = DeleteObject(HGDIOBJ(dib.0));
         }
         let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(state.bar, &ps);
+        let _ = ReleaseDC(None, screen_dc);
     }
 }
 
@@ -1009,10 +1171,6 @@ unsafe extern "system" fn bar_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => return LRESULT(1),
-        WM_PAINT => {
-            paint_bar(state);
-            return LRESULT(0);
-        }
         WM_SETCURSOR => {
             let cursor_id = if state.mode == BarMode::Collapsed || state.hover != HitZone::None {
                 IDC_HAND
@@ -1029,17 +1187,7 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_MOUSEMOVE => {
             if !state.tracking_mouse {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: registers WM_MOUSELEAVE on our own bar HWND.
-                unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
-                }
-                state.tracking_mouse = true;
+                arm_mouse_leave(state);
             }
             // SAFETY: cancels pending collapse/intro timers while cursor is inside the bar.
             unsafe {
@@ -1048,9 +1196,14 @@ unsafe extern "system" fn bar_wnd_proc(
             }
             match state.mode {
                 BarMode::Collapsed => {
-                    // SAFETY: schedules brief hover-dwell expand timer.
-                    unsafe {
-                        let _ = SetTimer(Some(hwnd), TIMER_EXPAND, EXPAND_DWELL_MS, None);
+                    if !should_suppress_expand(
+                        &mut state.suppressed_expand_cursor,
+                        cursor_screen_pos(),
+                    ) {
+                        // SAFETY: schedules brief hover-dwell expand timer.
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), TIMER_EXPAND, EXPAND_DWELL_MS, None);
+                        }
                     }
                 }
                 BarMode::Expanded => {
@@ -1061,10 +1214,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     let next_hover = hit_test(&state.layout, state.mode, pt);
                     if next_hover != state.hover {
                         state.hover = next_hover;
-                        // SAFETY: invalidates our own bar HWND to redraw hover highlight.
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
+                        position_and_present(state);
                     }
                 }
             }
@@ -1072,16 +1222,14 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse = false;
+            state.suppressed_expand_cursor = None;
             // SAFETY: cancels dwell expand timer if user moved away before expanding.
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_EXPAND);
             }
             if state.hover != HitZone::None {
                 state.hover = HitZone::None;
-                // SAFETY: clears button hover highlight on our own bar HWND.
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                position_and_present(state);
             }
             if state.mode == BarMode::Expanded {
                 // SAFETY: collapses bar back to pull-tab shortly after cursor leaves.
@@ -1121,7 +1269,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_EXPAND);
                     }
-                    if state.tracking_mouse && state.mode == BarMode::Collapsed {
+                    if state.mode == BarMode::Collapsed && cursor_in_bar(state.bar).is_some() {
                         set_mode(state, BarMode::Expanded, None);
                     }
                 }
@@ -1130,8 +1278,14 @@ unsafe extern "system" fn bar_wnd_proc(
                     unsafe {
                         let _ = KillTimer(Some(hwnd), wparam.0);
                     }
-                    if !state.tracking_mouse && state.mode == BarMode::Expanded {
-                        set_mode(state, BarMode::Collapsed, None);
+                    if state.mode == BarMode::Expanded {
+                        // Never collapse while the pointer is still resting
+                        // anywhere on the top-docked bar (including y = 0).
+                        if cursor_in_bar(state.bar).is_some() {
+                            arm_mouse_leave(state);
+                        } else {
+                            set_mode(state, BarMode::Collapsed, None);
+                        }
                     }
                 }
                 _ => {}
@@ -1191,5 +1345,44 @@ mod tests {
         assert_eq!(en_font, "Segoe UI");
         assert_eq!(en_launcher, "Launcher");
         assert_eq!(en_exit, "Exit Desktop");
+    }
+
+    #[test]
+    fn top_docked_shape_keeps_top_corners_square_rounds_bottom_and_restores_text_alpha() {
+        let (w, h) = (128, 16);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        fill_solid(&mut pixels, Rgba::new(36, 36, 36, 255));
+        // Simulate GDI DrawTextW zeroing the alpha channel on an interior pixel.
+        let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+        pixels[center_idx] = 244;
+        pixels[center_idx + 1] = 244;
+        pixels[center_idx + 2] = 244;
+        pixels[center_idx + 3] = 0;
+
+        apply_top_docked_shape(&mut pixels, w, h, 9.0, 255, 1.5, Rgba::new(72, 72, 78, 255));
+
+        // Top-left corner stays square and opaque (flush with monitor top edge).
+        assert_eq!(pixels[3], 255);
+        // Bottom-left corner pixel is outside the 9px corner radius -> transparent.
+        let bottom_left_alpha = pixels[((h - 1) * w) as usize * 4 + 3];
+        assert_eq!(bottom_left_alpha, 0);
+        // Interior ClearType text pixel has full alpha restored.
+        assert_eq!(pixels[center_idx + 3], 255);
+        assert_eq!(pixels[center_idx], 244);
+    }
+
+    #[test]
+    fn collapse_suppression_ignores_same_point_synthetic_move_and_clears_on_motion() {
+        let mut suppressed = Some(POINT { x: 1440, y: 0 });
+        assert!(should_suppress_expand(
+            &mut suppressed,
+            Some(POINT { x: 1440, y: 0 })
+        ));
+        assert!(suppressed.is_some());
+        assert!(!should_suppress_expand(
+            &mut suppressed,
+            Some(POINT { x: 1441, y: 0 })
+        ));
+        assert!(suppressed.is_none());
     }
 }

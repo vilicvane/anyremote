@@ -14,13 +14,24 @@ function hexToRgb(hex: string): [number, number, number] {
 }
 
 describe('resolveRemoteTheme', () => {
-  it('defaults to Carbon Cobalt tokens when appearance is omitted', () => {
+  it('defaults to brand Iris-Violet tokens harmonized with the gradient logo when appearance is omitted', () => {
+    const white: [number, number, number] = [255, 255, 255];
+    const darkSurface: [number, number, number] = [38, 38, 38];
     const theme = resolveRemoteTheme();
-    expect(theme.accentLight).toBe('#0F62FE');
-    expect(theme.accentDark).toBe('#4589FF');
-    expect(theme.primary).toBe('#0F62FE');
-    expect(theme.primaryHover).toBe('#0353E9');
+    expect(theme.accentLight).toBe('#5D42D6');
+    expect(theme.accentDark).toBe('#9482FF');
+    expect(theme.primary).toBe('#6448DF');
+    expect(theme.primaryHover).toBe('#5338C9');
     expect(theme.primaryInk).toBe('#FFFFFF');
+    expect(
+      contrastRatio(hexToRgb(theme.accentLight), white),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(hexToRgb(theme.accentDark), darkSurface),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(hexToRgb(theme.primary), white),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 
   it('meets WCAG AA 4.5:1 contrast across all 8 Carbon presets in light and dark modes', () => {

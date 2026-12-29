@@ -1047,9 +1047,7 @@ impl Runtime {
                             connection_id: connection,
                             window_close: self.authority.allowed(),
                             window_mode_control: self.authority.allowed(),
-                            // A managed-run proof binding this Host to an existing
-                            // foreground editor is required before advertising this.
-                            desktop_text: false,
+                            desktop_text: self.desktop_authorized,
                             mapped_pointer_gestures: false,
                             mapped_window_layout: self.authority.allowed(),
                             workspace_displays,

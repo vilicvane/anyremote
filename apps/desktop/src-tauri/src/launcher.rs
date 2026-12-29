@@ -389,10 +389,12 @@ fn sync_tao_hidden() {
         .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone()));
     if let Some(window) = window {
         let _ = window.hide();
+        let _ = window.emit("launcher-visibility", false);
     }
 }
 
 pub(crate) fn hide(window: &WebviewWindow) -> Result<(), tauri::Error> {
+    let _ = window.emit("launcher-visibility", false);
     #[cfg(windows)]
     {
         if on_main_ui_thread() {
@@ -760,6 +762,18 @@ fn report_shortcut_unavailable(app: &AppHandle) {
     refresh_tray_tooltip(app);
 }
 
+#[tauri::command]
+pub fn is_launcher_visible(view: WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        view.hwnd().is_ok_and(animation::is_visible_and_settled)
+    }
+    #[cfg(not(windows))]
+    {
+        view.is_visible().unwrap_or(false)
+    }
+}
+
 #[cfg(windows)]
 #[tauri::command]
 pub fn is_uac_prompt_active() -> bool {
@@ -811,6 +825,7 @@ fn present_on_ui_thread(
         animation::begin_enter_pacing(hwnd, generation);
     }
 
+    let _ = owned.emit("launcher-visibility", true);
     if let Some(payload) = event_payload {
         let _ = owned.emit(event_name, payload);
     } else {

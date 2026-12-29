@@ -7,14 +7,14 @@
   --launcher-line: light-dark(#e0e0e0, #525252);
   --launcher-selected: light-dark(#e0e0e0, #393939);
   --launcher-hover: light-dark(#f4f4f4, #333333);
-  --launcher-accent-light: #0f62fe;
-  --launcher-accent-dark: #4589ff;
+  --launcher-accent-light: #5d42d6;
+  --launcher-accent-dark: #9482ff;
   --launcher-accent: light-dark(
     var(--launcher-accent-light),
     var(--launcher-accent-dark)
   );
-  --launcher-primary: #0f62fe;
-  --launcher-primary-hover: #0353e9;
+  --launcher-primary: #6448df;
+  --launcher-primary-hover: #5338c9;
   --launcher-primary-ink: #ffffff;
   --launcher-primary-kbd-border: rgb(255 255 255 / 0.3);
   --launcher-danger: light-dark(#a2191f, #ffb3b8);
@@ -554,6 +554,13 @@
 
 .launcher-brand > * {
   pointer-events: none;
+}
+
+.launcher-brand-mark {
+  display: block;
+  flex: 0 0 auto;
+  width: 17px;
+  height: 17px;
 }
 
 .launcher-footer-button {

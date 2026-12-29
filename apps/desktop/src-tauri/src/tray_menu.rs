@@ -408,8 +408,7 @@ fn primary_tray_icon_edge() -> u32 {
 }
 
 fn create_brand_hicon(edge: u32) -> Option<HICON> {
-    let brand = crate::icons::brand();
-    let resized = crate::icons::resize_lanczos3(&brand, edge, edge)?;
+    let resized = crate::icons::render_brand_tray(edge);
     let pixel_count = (edge as usize).checked_mul(edge as usize)?;
     if resized.rgba().len() < pixel_count * 4 {
         return None;

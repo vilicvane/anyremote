@@ -270,9 +270,11 @@ impl Client {
         };
         let target = match policy {
             pointer::PointerTextPolicy::Ready => candidate,
-            pointer::PointerTextPolicy::KeepOpen => {
-                candidate.filter(|c| self.ime.active_target() == Some(*c))
-            }
+            pointer::PointerTextPolicy::KeepOpen => candidate.filter(|c| {
+                self.ime
+                    .active_target()
+                    .is_some_and(|active| active.same_identity(*c))
+            }),
             pointer::PointerTextPolicy::Close => None,
         };
         let placement = frame.and_then(|header| {
@@ -281,9 +283,6 @@ impl Client {
                 self.ime.placement_in_image(header, &self.core.windows)?,
             )
         });
-        if self.core.is_desktop() && placement.is_none() {
-            self.ime.lost_placement();
-        }
         let previous_active = self.ime.active_target();
         if let Some(command) = self.ime.next_at(
             target,
@@ -2505,19 +2504,7 @@ impl Client {
             }
             viewer::Event::Ime(editor, edit) => {
                 if self.input_geometry_ready()
-                    && (!self.core.is_desktop()
-                        || self.core.desktop_text
-                            && self
-                                .view
-                                .video
-                                .header()
-                                .and_then(|h| {
-                                    self.view.viewer.ime_placement(
-                                        h,
-                                        self.ime.placement_in_image(h, &self.core.windows)?,
-                                    )
-                                })
-                                .is_some())
+                    && (!self.core.is_desktop() || self.core.desktop_text)
                 {
                     self.ime.enqueue(editor, edit);
                 }

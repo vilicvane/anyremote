@@ -44,7 +44,10 @@ impl Runtime {
                         "Windows session authority was revoked",
                     ));
                 }
-                let attempts = if matches!(command, TextCommand::Open { .. }) {
+                let attempts = if matches!(
+                    command,
+                    TextCommand::Open { .. } | TextCommand::OpenDesktop { .. }
+                ) {
                     2
                 } else {
                     1
@@ -53,17 +56,24 @@ impl Runtime {
                     // An unrelated background WinEvent (e.g. hover card or tray
                     // tooltip) may advance `tracker.revision()` while opening a
                     // text lease on the already-active foreground root. Allow
-                    // `Open` to proceed directly to live `target.snapshot_settled()`
-                    // validation when the active root itself has not changed and
-                    // catalog observation is not in recovery.
+                    // `Open`/`OpenDesktop`/`Apply` to proceed directly to live
+                    // `target.snapshot_settled()` validation when catalog
+                    // observation is healthy and the active view is intact.
+                    let desktop_healthy = self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| matches!(active.view, ViewResources::Desktop(_)))
+                        && self.display_fault.is_none();
                     let tolerate_bg_churn = matches!(
                         command,
-                        TextCommand::Open { .. } | TextCommand::Apply { .. }
+                        TextCommand::Open { .. }
+                            | TextCommand::OpenDesktop { .. }
+                            | TextCommand::Apply { .. }
                     ) && err.kind == FailureKind::Busy
                         && self.observation_recovery.is_none()
                         && self.catalog_fault.is_none()
                         && self.window_revision_advanced()
-                        && self.active_family_visually_unchanged();
+                        && (desktop_healthy || self.active_family_visually_unchanged());
                     if !tolerate_bg_churn {
                         return Err(err);
                     }
@@ -133,6 +143,73 @@ impl Runtime {
                     self.text
                         .open(active.identity.clone(), epoch, target, request.id)
                 }
+                TextCommand::OpenDesktop {
+                    window_id,
+                    mapping_id,
+                    input_revision,
+                } => {
+                    let ViewResources::Desktop(desktop_view) = &active.view else {
+                        return Err(crate::text::failure(
+                            FailureKind::Unavailable,
+                            "desktop text requires an active desktop view",
+                        ));
+                    };
+                    if *mapping_id == 0 || *input_revision == 0 {
+                        return Err(crate::text::failure(
+                            FailureKind::InvalidRequest,
+                            "desktop text requires a presented frame and revision",
+                        ));
+                    }
+                    if self.display_fault.is_some() {
+                        return Err(crate::text::failure(
+                            FailureKind::Unavailable,
+                            "display observation is unavailable",
+                        ));
+                    }
+                    let display_snapshot = desktop_view
+                        .target
+                        .snapshot()
+                        .map_err(crate::text::control_failure)?;
+                    let target = self
+                        .catalog
+                        .members
+                        .get(window_id)
+                        .filter(|member| member.role != WindowRole::Menu)
+                        .map(|member| member.target.clone())
+                        .ok_or_else(|| {
+                            crate::text::failure(
+                                FailureKind::StaleContext,
+                                "desktop text target is outside the observed catalog",
+                            )
+                        })?;
+                    let snapshot = target
+                        .snapshot_settled()
+                        .map_err(crate::text::control_failure)?;
+                    if !snapshot.foreground
+                        || !snapshot.enabled
+                        || !snapshot.visible
+                        || snapshot.minimized
+                    {
+                        return Err(crate::text::failure(
+                            FailureKind::FocusLost,
+                            "desktop text target must own native foreground focus",
+                        ));
+                    }
+                    let bounds = display_snapshot.bounds;
+                    let client = snapshot.client;
+                    let intersects_display = client.left < bounds.right
+                        && client.right > bounds.left
+                        && client.top < bounds.bottom
+                        && client.bottom > bounds.top;
+                    if !intersects_display {
+                        return Err(crate::text::failure(
+                            FailureKind::StaleContext,
+                            "desktop text target is outside the presented display",
+                        ));
+                    }
+                    self.text
+                        .open(active.identity.clone(), epoch, target, request.id)
+                }
                 _ => self
                     .text
                     .command(request.attachment, epoch, request.id, command),
@@ -170,38 +247,54 @@ impl Runtime {
         if self.text.closing() {
             return;
         }
+        let is_desktop_owner =
+            matches!(owner.target, anyremote_session::ViewTarget::Desktop { .. });
         let eligible_snapshot = self
             .active
             .as_ref()
             .filter(|active| active.identity == owner)
-            .and_then(|_| owner.target.window_id())
-            .and_then(|window_id| self.catalog.family(window_id).ok())
-            .and_then(|family| {
-                family
-                    .iter()
-                    .find(|member| {
-                        self.text
-                            .target()
-                            .is_some_and(|target| target.id() == member.target.id())
-                            && member.role != WindowRole::Menu
+            .and_then(|_| match owner.target {
+                anyremote_session::ViewTarget::Window { window_id, .. } => {
+                    self.catalog.family(window_id).ok().and_then(|family| {
+                        family
+                            .iter()
+                            .find(|member| {
+                                self.text
+                                    .target()
+                                    .is_some_and(|target| target.id() == member.target.id())
+                                    && member.role != WindowRole::Menu
+                                    && member.snapshot.foreground
+                                    && member.snapshot.enabled
+                                    && member.snapshot.visible
+                                    && !member.snapshot.minimized
+                                    && self.text.matches_layout(&member.snapshot)
+                            })
+                            .map(|member| member.snapshot.clone())
+                    })
+                }
+                anyremote_session::ViewTarget::Desktop { .. } => self
+                    .text
+                    .target()
+                    .and_then(|target| self.catalog.members.get(&target.id().value()))
+                    .filter(|member| {
+                        member.role != WindowRole::Menu
                             && member.snapshot.foreground
                             && member.snapshot.enabled
                             && member.snapshot.visible
                             && !member.snapshot.minimized
                             && self.text.matches_layout(&member.snapshot)
                     })
-                    .map(|member| member.snapshot.clone())
+                    .map(|member| member.snapshot.clone()),
             });
         if let Some(snapshot) = eligible_snapshot {
             // Only wake the background TSF/UIA observer when this text target's
             // own native revisions changed; unrelated desktop WinEvents never
             // re-probe the target APP.
             let _ = self.text.refresh_if_observed_changed(&snapshot);
-        } else if self.thread_drag_retained() {
-            // A same-thread window drag (primary translation or sibling handoff)
-            // remains active on this view. Revoke only the text lease so TSF
-            // cleans up without aborting the drag, even if a text open/read
-            // operation was in flight when focus moved to the sibling window.
+        } else if is_desktop_owner || self.thread_drag_retained() {
+            // In Full Desktop mode (or during a retained same-thread drag),
+            // switching foreground to another window retires only the previous
+            // window's text lease without revoking the desktop keyboard lease.
             self.text.revoke(owner.id);
         } else if self
             .active
@@ -236,7 +329,9 @@ impl Runtime {
                 == (LeaseState::Held {
                     attachment: owner.id,
                 })
-            && !(poll.revoke_focus_lost_only && self.thread_drag_retained())
+            && !(poll.revoke_focus_lost_only
+                && (self.thread_drag_retained()
+                    || matches!(owner.target, anyremote_session::ViewTarget::Desktop { .. })))
         {
             self.release_view();
         }

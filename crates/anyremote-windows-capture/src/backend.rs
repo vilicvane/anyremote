@@ -372,6 +372,10 @@ impl WindowCapture {
                 .set_cursor_capture_enabled(enabled)
                 .map_err(crate::Error::platform)?;
         }
+        // Suppress Windows 11's WGC capture indicator border whenever the OS
+        // permits it (Windows 11 21H2+ desktop apps). Older builds or strict
+        // policies may reject the property; keep capture functional either way.
+        let _ = capture.session.SetIsBorderRequired(false);
         capture
             .session
             .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
@@ -537,10 +541,7 @@ impl WindowCapture {
             .session
             .IncludeSecondaryWindows()
             .context("read WGC secondary-window policy")?;
-        let border = self
-            .session
-            .IsBorderRequired()
-            .context("read WGC border policy")?;
+        let border = self.session.IsBorderRequired().ok();
         let interval = self
             .session
             .MinUpdateInterval()
@@ -580,9 +581,9 @@ impl WindowCapture {
         self.session
             .SetIncludeSecondaryWindows(secondary)
             .context("restore WGC secondary-window policy")?;
-        self.session
-            .SetIsBorderRequired(border)
-            .context("restore WGC border policy")?;
+        if let Some(border) = border {
+            let _ = self.session.SetIsBorderRequired(border);
+        }
         self.session
             .SetMinUpdateInterval(interval)
             .context("restore WGC update interval")?;

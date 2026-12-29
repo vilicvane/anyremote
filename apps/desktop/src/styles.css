@@ -14,7 +14,7 @@
   color-scheme: light dark;
   scrollbar-gutter: auto;
   background: light-dark(#ffffff, #262626);
-  --accent: light-dark(#0f62fe, #4589ff);
+  --accent: light-dark(#5d42d6, #9482ff);
 }
 :root:has(.launcher-host.desktop),
 :root:has(.launcher-host.desktop) body,

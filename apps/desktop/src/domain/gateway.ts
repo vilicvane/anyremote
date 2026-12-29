@@ -125,6 +125,12 @@ export interface ClientGateway {
   dismissLauncher(): Promise<void>;
   /** A native shortcut or entry point requested a fresh launcher interaction. */
   subscribeLauncherActivation(listener: () => void): Promise<() => void>;
+  /** Native launcher window visibility changed (pauses background thumbnail polling when hidden). */
+  subscribeLauncherVisibility?(
+    listener: (visible: boolean) => void,
+  ): Promise<() => void>;
+  /** Current visibility of the native launcher window on mount. */
+  isLauncherVisible?(): Promise<boolean>;
   /** Clicking a Remote's taskbar icon requested focusing that Remote's group. */
   subscribeFocusRemote?(
     listener: (backendId: string) => void,

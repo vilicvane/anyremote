@@ -31,8 +31,21 @@ pub(crate) struct Target {
     pub desktop_revision: Option<u64>,
 }
 
-/// No foreground inference. Only an unambiguous catalog entry on the
-/// presented monitor can be proposed to the source for validation.
+impl Target {
+    /// Two targets refer to the same text lease identity when they share the
+    /// same attachment, keyboard epoch, remote HWND, and desktop/window mode.
+    /// In desktop mode, non-geometric `input_revision` advances (such as window
+    /// title updates while typing) must not tear down an active IME lease.
+    pub(crate) fn same_identity(self, other: Self) -> bool {
+        self.attachment == other.attachment
+            && self.keyboard_epoch == other.keyboard_epoch
+            && self.window == other.window
+            && self.desktop_revision.is_some() == other.desktop_revision.is_some()
+    }
+}
+
+/// No foreground inference. Only an unambiguous foreground catalog entry
+/// intersecting the presented monitor can be proposed to the source.
 pub(crate) fn desktop_window<'a>(
     header: &VideoHeader,
     windows: &'a [WindowInfo],
@@ -44,16 +57,16 @@ pub(crate) fn desktop_window<'a>(
     let w = candidates.next()?;
     let c = w.geometry.client;
     (candidates.next().is_none()
-        && w.role == WindowRole::Independent
+        && w.role != WindowRole::Menu
         && w.visible
         && w.enabled
         && !w.minimized
         && c[2] > c[0]
         && c[3] > c[1]
-        && c[0] >= bounds[0]
-        && c[1] >= bounds[1]
-        && c[2] <= bounds[2]
-        && c[3] <= bounds[3])
+        && c[0] < bounds[2]
+        && c[2] > bounds[0]
+        && c[1] < bounds[3]
+        && c[3] > bounds[1])
         .then_some(w)
 }
 
@@ -105,9 +118,6 @@ pub(crate) struct Ime {
     retiring: bool,
     close_failed: bool,
     input_lifetime: u64,
-    open_frame: Option<u64>,
-    retry_frame: Option<u64>,
-    retried_open: bool,
     open_retry: Option<OpenRetry>,
 }
 
@@ -121,7 +131,7 @@ impl Ime {
     fn schedule_open_retry(&mut self, target: Target, now: Instant) -> bool {
         let attempts = self
             .open_retry
-            .filter(|retry| retry.target == target)
+            .filter(|retry| retry.target.same_identity(target))
             .map_or(0, |retry| retry.attempts);
         let Some(&delay_ms) = OPEN_RETRY_BACKOFF_MS.get(usize::from(attempts)) else {
             return false;
@@ -132,24 +142,6 @@ impl Ime {
             after: now + Duration::from_millis(delay_ms),
         });
         true
-    }
-    /// A read-only OpenDesktop may be explicitly rejected because the source
-    /// focused the APP after it rendered the requested picture. Allow one new
-    /// Open on a later presentation, never replay a native text operation.
-    fn presented(&mut self, desired: Option<Target>, frame: Option<u64>) {
-        if self.target == desired
-            && self.generation.is_none()
-            && self.pending.is_none()
-            && self
-                .retry_frame
-                .zip(frame)
-                .is_some_and(|(old, new)| new > old)
-        {
-            self.target = None;
-            self.blocked = false;
-            self.retry_frame = None;
-            self.retried_open = true;
-        }
     }
     pub fn active_target(&self) -> Option<Target> {
         (!self.blocked
@@ -186,12 +178,11 @@ impl Ime {
     pub fn local_editor(
         &self,
         target: Option<Target>,
-        placement: Option<ImePlacement>,
+        _placement: Option<ImePlacement>,
     ) -> Option<Editor> {
-        self.editor().filter(|editor| {
-            Some(editor.target) == target
-                && (editor.target.desktop_revision.is_none() || placement.is_some())
-        })
+        let desired = target?;
+        self.editor()
+            .filter(|editor| editor.target.same_identity(desired))
     }
 
     pub fn context(&self) -> Option<&Context> {
@@ -216,10 +207,7 @@ impl Ime {
             }
             ViewMapping::Desktop { .. } => {
                 let w = desktop_window(frame, windows)?;
-                if w.window_id != editor.target.window
-                    || w.dpi != observed.dpi
-                    || editor.target.desktop_revision != Some(w.geometry.input_revision)
-                {
+                if w.window_id != editor.target.window || w.dpi != observed.dpi {
                     return None;
                 }
                 &w.geometry
@@ -227,17 +215,11 @@ impl Ime {
             _ => return None,
         };
         let caret = context.caret?;
-        let bounds_envelope = if editor.target.desktop_revision.is_none() {
-            g.window
-        } else {
-            g.client
-        };
+        let bounds_envelope = g.window;
         if frame.attachment != editor.target.attachment
             || context.clipped
             || g.position_revision != observed.position_revision
             || g.layout_revision != observed.layout_revision
-            || (editor.target.desktop_revision.is_some()
-                && g.input_revision != observed.input_revision)
             || g.window != observed.window
             || g.client != observed.client
             || caret[0] < bounds_envelope[0].saturating_sub(4)
@@ -283,12 +265,6 @@ impl Ime {
             self.stop_editing();
         } else {
             self.edits.push_back(edit);
-        }
-    }
-
-    pub fn lost_placement(&mut self) {
-        if !self.edits.is_empty() || self.composition.is_some() {
-            self.stop_editing();
         }
     }
 
@@ -389,15 +365,14 @@ impl Ime {
         mapping: Option<u64>,
         now: Instant,
     ) -> Option<TextCommand> {
-        self.presented(desired, mapping);
         if self
             .open_retry
-            .is_some_and(|retry| Some(retry.target) != desired)
+            .is_some_and(|retry| !desired.is_some_and(|d| retry.target.same_identity(d)))
         {
             self.open_retry = None;
         }
         if let Some(old) = self.target
-            && self.target != desired
+            && !desired.is_some_and(|d| old.same_identity(d))
         {
             if Some((old.attachment, old.keyboard_epoch)) != authority
                 || (self.generation.is_none() && self.pending.is_none())
@@ -419,7 +394,7 @@ impl Ime {
         if self.target.is_none() {
             let target = desired?;
             if let Some(retry) = self.open_retry
-                && retry.target == target
+                && retry.target.same_identity(target)
                 && now < retry.after
             {
                 return None;
@@ -444,9 +419,6 @@ impl Ime {
     }
 
     pub fn sent(&mut self, wire: u64, command: &TextCommand) {
-        if let TextCommand::OpenDesktop { mapping_id, .. } = command {
-            self.open_frame = Some(*mapping_id);
-        }
         let request = match command {
             TextCommand::Open { .. } | TextCommand::OpenDesktop { .. } => Request::Open,
             TextCommand::Close { .. } => Request::Close,
@@ -496,18 +468,6 @@ impl Ime {
                     self.open_retry = None;
                 }
                 if request == Request::Open
-                    && target.desktop_revision.is_some()
-                    && generation.is_none()
-                    && cleanup.is_none()
-                    && !self.retried_open
-                    && outcome
-                        .as_ref()
-                        .is_err_and(|f| f.kind == anyremote_text::FailureKind::StaleContext)
-                {
-                    self.retry_frame = self.open_frame;
-                }
-                if request == Request::Open
-                    && target.desktop_revision.is_none()
                     && generation.is_none()
                     && cleanup.is_none()
                     && outcome.as_ref().is_err_and(|failure| {
@@ -578,9 +538,7 @@ impl Ime {
                             }
                             anyremote_text::FailureKind::StaleContext
                             | anyremote_text::FailureKind::FocusLost
-                            | anyremote_text::FailureKind::Cancelled
-                                if target.desktop_revision.is_none() =>
-                            {
+                            | anyremote_text::FailureKind::Cancelled => {
                                 // Pre-mutation lease loss without native
                                 // mutation: reopen with bounded backoff instead
                                 // of locking IME out until refocus.
@@ -627,9 +585,7 @@ impl Ime {
                     // with bounded backoff instead of permanently bricking IME,
                     // while still honoring an explicit block after fatal errors.
                     if !self.retiring && !self.blocked {
-                        if target.desktop_revision.is_none()
-                            && self.schedule_open_retry(target, now)
-                        {
+                        if self.schedule_open_retry(target, now) {
                             self.closed();
                         } else {
                             self.blocked = true;
