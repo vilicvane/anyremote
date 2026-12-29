@@ -44,8 +44,7 @@ export interface RemoteProfiles {
   pickIdentity(): Promise<string | null>;
 }
 
-export type LocalServerSessionAction =
-  'rearmExclusive' | 'returnControl' | 'restart';
+export type LocalServerSessionAction = 'returnControl' | 'restart';
 
 export interface LocalServerGateway {
   snapshot(): Promise<LocalServerSnapshot>;

@@ -24,7 +24,6 @@ function toDraft(
     allowAppAudio: snapshot.config.allowAppAudio,
     allowClipboardExchange: snapshot.config.allowClipboardExchange,
     allowPasskey: snapshot.config.allowPasskey,
-    autoRearmExclusive: snapshot.config.autoRearmExclusive,
     exclusiveUser: snapshot.config.exclusiveUser ?? undefined,
     exclusiveDomain: snapshot.config.exclusiveDomain ?? undefined,
     ...overrides,
@@ -52,8 +51,6 @@ export function ServerPanel({
   const [snapshot, setSnapshot] = useState<LocalServerSnapshot | null>(null);
   const [serverName, setServerName] = useState('');
   const [listenAddress, setListenAddress] = useState('');
-  const [exclusiveUser, setExclusiveUser] = useState('');
-  const [exclusiveDomain, setExclusiveDomain] = useState('.');
   const [password, setPassword] = useState('');
   const [working, setWorking] = useState(false);
   const [editingService, setEditingService] = useState(false);
@@ -69,8 +66,6 @@ export function ServerPanel({
     if (syncFields) {
       setServerName(next.config.serverName);
       setListenAddress(next.config.listenAddress);
-      setExclusiveUser(next.config.exclusiveUser ?? '');
-      setExclusiveDomain(next.config.exclusiveDomain ?? '.');
     }
   }
 
@@ -185,6 +180,12 @@ export function ServerPanel({
 
   const needsExclusiveSetup = !!snapshot && !snapshot.exclusiveReadiness.ready;
   const showServiceForm = needsExclusiveSetup || editingService;
+  const heroDetail = snapshot ? t.server.statusDetail(snapshot) : '';
+  const accountDisplay =
+    snapshot?.sessionAccount ||
+    (snapshot?.config.exclusiveUser
+      ? `${snapshot.config.exclusiveDomain && snapshot.config.exclusiveDomain !== '.' ? `${snapshot.config.exclusiveDomain}\\` : ''}${snapshot.config.exclusiveUser}`
+      : '');
 
   return (
     <main
@@ -258,18 +259,7 @@ export function ServerPanel({
                 disabled={working}
                 onClick={() =>
                   void runOp(
-                    () =>
-                      localServer.setupService({
-                        exclusiveUser:
-                          exclusiveUser.trim() ||
-                          snapshot.config.exclusiveUser ||
-                          undefined,
-                        exclusiveDomain:
-                          exclusiveDomain.trim() ||
-                          snapshot.config.exclusiveDomain ||
-                          undefined,
-                        enableRds: true,
-                      }),
+                    () => localServer.setupService({ enableRds: true }),
                     t.server.updateBannerDone,
                     true,
                   )
@@ -305,9 +295,9 @@ export function ServerPanel({
                       {t.server.status[snapshot.status]}
                     </span>
                   </div>
-                  <p className="server-hero-detail">
-                    {t.server.statusDetail(snapshot)}
-                  </p>
+                  {heroDetail && (
+                    <p className="server-hero-detail">{heroDetail}</p>
+                  )}
                   {snapshot.candidateAddresses.length > 0 && (
                     <p className="server-hero-endpoints">
                       {t.server.localAddresses(
@@ -335,21 +325,6 @@ export function ServerPanel({
                         {t.server.retryStart}
                       </button>
                     )}
-                  {snapshot.status === 'pausedLocalTakeover' && (
-                    <button
-                      type="button"
-                      className="launcher-footer-button launcher-primary"
-                      disabled={working}
-                      onClick={() =>
-                        void runOp(
-                          () => localServer.controlSession('rearmExclusive'),
-                          t.server.rearmExclusiveDone,
-                        )
-                      }
-                    >
-                      {t.server.rearmExclusive}
-                    </button>
-                  )}
                   {snapshot.config.enabled &&
                     snapshot.status === 'connected' &&
                     snapshot.exclusiveReadiness.serviceRunning && (
@@ -475,36 +450,16 @@ export function ServerPanel({
                       <p className="server-service-sub">
                         {t.server.serviceHeaderSub}
                       </p>
-                      <div className="remote-field">
-                        <label htmlFor={`${id}-exc-user`}>
-                          {t.server.accountLabel}
-                        </label>
-                        <input
-                          id={`${id}-exc-user`}
-                          value={exclusiveUser}
-                          onChange={(e) => {
-                            setExclusiveUser(e.target.value);
-                            setServiceFeedback(null);
-                          }}
-                          placeholder={t.server.accountPlaceholder}
-                          autoComplete="off"
-                        />
-                      </div>
-                      <div className="remote-field">
-                        <label htmlFor={`${id}-exc-domain`}>
-                          {t.server.domainLabel}
-                        </label>
-                        <input
-                          id={`${id}-exc-domain`}
-                          value={exclusiveDomain}
-                          onChange={(e) => {
-                            setExclusiveDomain(e.target.value);
-                            setServiceFeedback(null);
-                          }}
-                          placeholder={t.server.domainPlaceholder}
-                          autoComplete="off"
-                        />
-                      </div>
+                      {accountDisplay && (
+                        <div className="remote-field">
+                          <span className="remote-field-label">
+                            {t.server.accountLabel}
+                          </span>
+                          <span className="server-account-value">
+                            {accountDisplay}
+                          </span>
+                        </div>
+                      )}
                       <div className="remote-field">
                         <label htmlFor={`${id}-exc-pass`}>
                           {t.server.passwordLabel}
@@ -564,16 +519,8 @@ export function ServerPanel({
                               setServiceFeedback(null);
                               void (async () => {
                                 try {
-                                  const verified = await verify({
-                                    password,
-                                    exclusiveUser:
-                                      exclusiveUser.trim() || undefined,
-                                    exclusiveDomain:
-                                      exclusiveDomain.trim() || undefined,
-                                  });
+                                  const verified = await verify({ password });
                                   if (!liveRef.current) return;
-                                  setExclusiveUser(verified.user);
-                                  setExclusiveDomain(verified.domain);
                                   setServiceFeedback({
                                     kind: 'ok',
                                     text: t.server.verifySuccess(
@@ -628,10 +575,6 @@ export function ServerPanel({
                               try {
                                 const next = await localServer.setupService({
                                   password: password || undefined,
-                                  exclusiveUser:
-                                    exclusiveUser.trim() || undefined,
-                                  exclusiveDomain:
-                                    exclusiveDomain.trim() || undefined,
                                   enableRds: true,
                                 });
                                 if (!liveRef.current) return;
@@ -662,20 +605,6 @@ export function ServerPanel({
                       </div>
                     </div>
                   )}
-
-                  <label className="server-check server-session-check">
-                    <input
-                      type="checkbox"
-                      checked={snapshot.config.autoRearmExclusive}
-                      disabled={working}
-                      onChange={(e) =>
-                        updateConfig({
-                          autoRearmExclusive: e.target.checked,
-                        })
-                      }
-                    />
-                    {t.server.autoRearmExclusive}
-                  </label>
                 </div>
               </section>
 

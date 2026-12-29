@@ -79,7 +79,6 @@ export const serverConfigSchema = z.object({
   allowAppAudio: z.boolean(),
   allowClipboardExchange: z.boolean(),
   allowPasskey: z.boolean().default(true),
-  autoRearmExclusive: z.boolean(),
   exclusiveUser: z.string().nullable().optional(),
   exclusiveDomain: z.string().nullable().optional(),
   ownerSid: z.string().nullable().optional(),
@@ -93,7 +92,6 @@ export interface ServerConfigDraft {
   allowAppAudio: boolean;
   allowClipboardExchange: boolean;
   allowPasskey: boolean;
-  autoRearmExclusive: boolean;
   exclusiveUser?: string | null;
   exclusiveDomain?: string | null;
   autoStartUserLogin?: boolean;
@@ -140,7 +138,6 @@ export const localServerStatusSchema = z.enum([
   'starting',
   'running',
   'connected',
-  'pausedLocalTakeover',
   'error',
 ]);
 export type LocalServerStatus = z.infer<typeof localServerStatusSchema>;
@@ -149,6 +146,7 @@ export const localServerSnapshotSchema = z.object({
   config: serverConfigSchema,
   defaultServerName: z.string().optional(),
   defaultListenAddress: z.string().optional(),
+  sessionAccount: z.string().nullable().optional(),
   status: localServerStatusSchema,
   statusDetail: z.string(),
   autoStartUserLogin: z.boolean(),

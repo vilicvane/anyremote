@@ -1175,12 +1175,6 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             {
                 last_cmd_id = cmd.id;
                 match cmd.action {
-                    ServiceAction::RearmExclusive => {
-                        last_error = None;
-                        failed_exclusive_config = None;
-                        next_retry_after = None;
-                        wake_allowed_at = None;
-                    }
                     ServiceAction::ReturnControl => {
                         if let Some(ActiveChild::Exclusive { run, .. }) = active.take() {
                             stop_exclusive_run(&state_dir, run, true);
@@ -1506,9 +1500,9 @@ mod tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), first_content);
         // Any real phase/run/error change publishes immediately.
-        assert!(publisher.publish(true, ServicePhase::PausedLocalTakeover, None, None));
+        assert!(publisher.publish(true, ServicePhase::ExclusiveStandby, None, None));
         let updated: ServiceStatus = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(updated.phase, ServicePhase::PausedLocalTakeover);
+        assert_eq!(updated.phase, ServicePhase::ExclusiveStandby);
         let _ = fs::remove_dir_all(&dir);
     }
 

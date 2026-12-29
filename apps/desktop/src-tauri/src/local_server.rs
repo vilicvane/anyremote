@@ -98,8 +98,6 @@ pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub allow_passkey: bool,
     #[serde(default)]
-    pub auto_rearm_exclusive: bool,
-    #[serde(default)]
     pub exclusive_user: Option<String>,
     #[serde(default)]
     pub exclusive_domain: Option<String>,
@@ -168,7 +166,6 @@ impl Default for ServerConfig {
             allow_app_audio: true,
             allow_clipboard_exchange: true,
             allow_passkey: true,
-            auto_rearm_exclusive: false,
             exclusive_user,
             exclusive_domain,
             owner_sid: current_user_sid().ok(),
@@ -187,7 +184,6 @@ pub struct ServerConfigDraft {
     pub allow_clipboard_exchange: bool,
     #[serde(default = "default_true")]
     pub allow_passkey: bool,
-    pub auto_rearm_exclusive: bool,
     #[serde(default)]
     pub exclusive_user: Option<String>,
     #[serde(default)]
@@ -228,7 +224,6 @@ enum ServicePhase {
     ExclusiveStandby,
     ExclusiveStarting,
     ExclusiveReady,
-    PausedLocalTakeover,
     Error,
     #[serde(other)]
     Unknown,
@@ -311,6 +306,7 @@ pub struct LocalServerSnapshot {
     pub config: ServerConfig,
     pub default_server_name: String,
     pub default_listen_address: &'static str,
+    pub session_account: Option<String>,
     pub status: &'static str,
     pub status_detail: String,
     pub auto_start_user_login: bool,
@@ -553,6 +549,44 @@ fn current_session_account() -> Option<(String, String)> {
         return None;
     }
     Some((user, domain))
+}
+
+fn current_account_display(config: &ServerConfig) -> Option<String> {
+    if let Some((user, domain)) = current_session_account() {
+        return Some(format!("{domain}\\{user}"));
+    }
+    let user = config
+        .exclusive_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("USERNAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })?;
+    let domain = config
+        .exclusive_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("USERDOMAIN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| ".".to_owned());
+    Some(format!("{domain}\\{user}"))
 }
 
 fn resolve_and_check_session_account(
@@ -1441,7 +1475,6 @@ impl LocalServer {
             && svc.service_running
         {
             match svc.phase {
-                ServicePhase::PausedLocalTakeover => ("pausedLocalTakeover", String::new()),
                 ServicePhase::Error => (
                     "error",
                     svc.last_error
@@ -1522,10 +1555,12 @@ impl LocalServer {
             })
             .collect();
 
+        let session_account = current_account_display(&config);
         Ok(LocalServerSnapshot {
             config,
             default_server_name: ServerConfig::default_server_name(),
             default_listen_address: DEFAULT_LISTEN_ADDRESS,
+            session_account,
             status,
             status_detail,
             auto_start_user_login: query_user_autostart(),
@@ -1557,7 +1592,6 @@ impl LocalServer {
             allow_app_audio: draft.allow_app_audio,
             allow_clipboard_exchange: draft.allow_clipboard_exchange,
             allow_passkey: draft.allow_passkey,
-            auto_rearm_exclusive: draft.auto_rearm_exclusive,
             exclusive_user: draft
                 .exclusive_user
                 .map(|s| s.trim().to_owned())
@@ -1667,13 +1701,18 @@ impl LocalServer {
             find_host_binary().ok_or("未找到 anyremote-windows-host.exe，无法安装系统服务。")?;
         let owner_sid = current_user_sid()?;
 
-        // Persist user/domain choice before migrating/configuring service.
+        // Always bind the exclusive session to the live Windows session account.
         let mut cfg = self.load_config();
-        if let Some(u) = draft.exclusive_user.filter(|s| !s.trim().is_empty()) {
-            cfg.exclusive_user = Some(u.trim().to_owned());
-        }
-        if let Some(d) = draft.exclusive_domain.filter(|s| !s.trim().is_empty()) {
-            cfg.exclusive_domain = Some(d.trim().to_owned());
+        if let Some((session_user, session_domain)) = current_session_account() {
+            cfg.exclusive_user = Some(session_user);
+            cfg.exclusive_domain = Some(session_domain);
+        } else {
+            if let Some(u) = draft.exclusive_user.filter(|s| !s.trim().is_empty()) {
+                cfg.exclusive_user = Some(u.trim().to_owned());
+            }
+            if let Some(d) = draft.exclusive_domain.filter(|s| !s.trim().is_empty()) {
+                cfg.exclusive_domain = Some(d.trim().to_owned());
+            }
         }
 
         // Verify password against Windows LogonUserW + current session identity
@@ -1695,14 +1734,6 @@ impl LocalServer {
             cfg.exclusive_domain = Some(verified.domain);
             Some(password)
         } else {
-            if cfg
-                .exclusive_domain
-                .as_deref()
-                .is_none_or(|d| d.trim().is_empty() || d.trim() == ".")
-                && let Some((_, session_domain)) = current_session_account()
-            {
-                cfg.exclusive_domain = Some(session_domain);
-            }
             None
         };
 
@@ -1865,10 +1896,7 @@ pub(crate) async fn control_local_server_session(
     action: String,
 ) -> Result<LocalServerSnapshot, String> {
     authorize(&view, None)?;
-    if !matches!(
-        action.as_str(),
-        "rearmExclusive" | "returnControl" | "restart"
-    ) {
+    if !matches!(action.as_str(), "returnControl" | "restart") {
         return Err("不支持的会话操作。".into());
     }
     server.send_service_action(&action)

@@ -892,6 +892,10 @@
 
 259. [user] 截图反馈系统托盘更新圆点过大且带粗暗边导致图标右上角像缺了一块（要求让圆点自然超出原图标边缘一部分），同时报告点击「Update Service」后升级横幅（`service configuration migration`）依然残留；随后确认不要缩小托盘图标、改为取消托盘图标更新小黄点。[agent] 1) 定位升级横幅残留根因是开发目录下残留了早期发布构建拷贝的旧 `apps/desktop/src-tauri/target/release/host/anyremote-windows-host.exe`（schema v2），`find_bundled_host_binary_from` 直接优先命中它而未读取新编的 `target/release/anyremote-windows-host.exe`（schema v3）；已在 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 改为结合 `Cargo.toml` 根路径校验与 `choose_newest_existing_binary` 取最新二进制（正式安装包仍只查自身目录），并清理本地残留旧 `target/release/host/` 目录；2) 在 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs)、[launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 与 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 移除托盘图标更新圆点及相关同步逻辑（替代记录 255 托盘角标部分），保持系统托盘图标满尺寸原样呈现，仅在 Launcher「设置」入口、「本机被控 / This PC」标签与顶部横幅展示服务更新提示。
 
+--- d096e3e ---
+
+260. [user] 确认移除无效遗留开关「本机接回控制台后自动重新进入独占待命」，指出「本机被控」顶部卡片状态信息重复（「未开启」徽标下又重复「本机被控未开启」）及配对卡片文案折行落单字，并确认移除手动填写的「Windows 账户」和「域 / 主机」两个输入框。[agent] 1) 在 [server_state.rs](../../apps/windows-host/src/server_state.rs)、[service.rs](../../apps/windows-host/src/service.rs)、[local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs)、[model.ts](../../apps/desktop/src/domain/model.ts)、[gateway.ts](../../apps/desktop/src/domain/gateway.ts) 与 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 清理已废弃的 `auto_rearm_exclusive` 字段与不再进入的 `PausedLocalTakeover` / `RearmExclusive` 分支；2) 在 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 与 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 精简各状态副文案（未开启且无需引导时直接隐藏副行），并精简配对条文案与按钮（「使用一次性配对码或配对包授权新设备」+「生成配对码 / 导出配对包…」，英文同步精简）在 [remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 保持正常宽度单行展示；3) 在 `LocalServerSnapshot` 下发当前 Windows 会话的只读 `sessionAccount`（`DOMAIN\User`），`setup_service` 始终自动绑定当前登录会话账户，服务配置表单移除可编辑账户与域输入框、仅保留只读账户显示与密码输入。
+
 
 
 

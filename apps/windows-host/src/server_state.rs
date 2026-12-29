@@ -49,8 +49,6 @@ pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub allow_passkey: bool,
     #[serde(default)]
-    pub auto_rearm_exclusive: bool,
-    #[serde(default)]
     pub exclusive_user: Option<String>,
     #[serde(default)]
     pub exclusive_domain: Option<String>,
@@ -97,7 +95,6 @@ impl Default for ServerConfig {
             allow_app_audio: true,
             allow_clipboard_exchange: true,
             allow_passkey: true,
-            auto_rearm_exclusive: false,
             exclusive_user: None,
             exclusive_domain: None,
             owner_sid: None,
@@ -142,7 +139,6 @@ pub enum ServicePhase {
     ExclusiveStandby,
     ExclusiveStarting,
     ExclusiveReady,
-    PausedLocalTakeover,
     Error,
 }
 
@@ -177,7 +173,6 @@ pub struct InstalledHostManifest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ServiceAction {
-    RearmExclusive,
     ReturnControl,
     DisconnectClients,
     Restart,

@@ -239,7 +239,6 @@ const zhCN = {
       starting: '启动中',
       running: '待命中',
       connected: '控制中',
-      pausedLocalTakeover: '本机已接回',
       error: '需处理',
     } satisfies Record<LocalServerStatus, string>,
     statusDetail: (snap: LocalServerSnapshot): string => {
@@ -249,25 +248,21 @@ const zhCN = {
         case 'stopped':
           return snap.config.enabled && !snap.exclusiveReadiness.ready
             ? '请先完成下方的系统服务与 Windows 登录凭据配置'
-            : '本机被控未开启';
+            : '';
         case 'starting':
-          return '正在建立虚拟屏独占会话…';
+          return '正在建立独占会话…';
         case 'running':
-          return '虚拟屏独占会话待命中，等待已授权控制端连接';
+          return '等待已授权设备连接';
         case 'connected':
-          return `虚拟屏独占会话运行中（已连接 ${Math.max(1, snap.activeClientCount)} 台控制端）`;
-        case 'pausedLocalTakeover':
-          return '本机已接回控制台，远端控制已暂停';
+          return `已连接 ${Math.max(1, snap.activeClientCount)} 台控制设备`;
         case 'error':
-          return '虚拟屏独占会话出现异常，请检查状态后重试';
+          return '独占会话出现异常，请检查状态后重试';
       }
     },
     copied: (label: string) => `已复制${label}`,
     copyFailed: (label: string) => `无法复制${label}，请手动选择复制。`,
     retryStart: '重试启动',
-    retryStartDone: '已请求重新启动虚拟屏独占会话',
-    rearmExclusive: '重新进入独占待命',
-    rearmExclusiveDone: '已请求重新进入虚拟屏独占待命',
+    retryStartDone: '已请求重新启动独占会话',
     returnControl: '交还本机控制台',
     returnControlDone: '已将控制权交还本机控制台',
     disconnectAll: '断开所有远端',
@@ -291,9 +286,6 @@ const zhCN = {
     readinessRdsReady: '已就绪',
     readinessRdsAutoEnable: '自动开启',
     accountLabel: 'Windows 账户',
-    accountPlaceholder: '当前登录用户名',
-    domainLabel: '域 / 主机',
-    domainPlaceholder: '当前主机名或域名',
     passwordLabel: 'Windows 密码',
     passwordConfiguredPlaceholder: '已配置（留空则保持现有凭据）',
     passwordInitialPlaceholder: '输入该 Windows 账户登录密码（非 PIN）',
@@ -326,10 +318,10 @@ const zhCN = {
     hostBinaryMissingWarning:
       '未在安装目录中找到 anyremote-windows-host.exe。请使用完整的 AnyRemote 安装包重新安装。',
     pairSectionTitle: '配对新控制设备',
-    pairCardHint: '生成 5 分钟一次性配对码，或导出单文件配对包授权其他设备。',
-    generateCode: '生成一次性配对码',
+    pairCardHint: '使用一次性配对码或配对包授权新设备',
+    generateCode: '生成配对码',
     generateCodeDone: '已生成 5 分钟内有效的一次性配对码',
-    exportBundle: '导出单文件配对包…',
+    exportBundle: '导出配对包…',
     exportDefaultDeviceName: '授权控制端',
     exportBundleDone: (path: string) => `已导出配对包：${path}`,
     pairingCodeHeading: '一次性配对码（单次有效）',
@@ -361,7 +353,6 @@ const zhCN = {
     allowAppAudio: '传输远端应用音频',
     allowClipboardExchange: '共享剪贴板与文件',
     allowPasskey: '转发通行密钥（WebAuthn / Passkey）',
-    autoRearmExclusive: '本机接回控制台后自动重新进入独占待命',
   },
   general: {
     pageAria: '通用设置',
@@ -651,7 +642,6 @@ const en: Messages = {
       starting: 'Starting',
       running: 'Ready',
       connected: 'Active',
-      pausedLocalTakeover: 'Local Console',
       error: 'Action Needed',
     } satisfies Record<LocalServerStatus, string>,
     statusDetail: (snap: LocalServerSnapshot): string => {
@@ -661,26 +651,26 @@ const en: Messages = {
         case 'stopped':
           return snap.config.enabled && !snap.exclusiveReadiness.ready
             ? 'Complete the system service and Windows credential setup below first.'
-            : 'Remote access to this PC is off.';
+            : '';
         case 'starting':
-          return 'Preparing the exclusive virtual display session…';
+          return 'Preparing the exclusive session…';
         case 'running':
-          return 'Exclusive virtual session ready; waiting for authorized clients.';
-        case 'connected':
-          return `Exclusive virtual session active (${Math.max(1, snap.activeClientCount)} connected).`;
-        case 'pausedLocalTakeover':
-          return 'Control returned to the local console; remote access paused.';
+          return 'Waiting for authorized devices.';
+        case 'connected': {
+          const count = Math.max(1, snap.activeClientCount);
+          return count === 1
+            ? '1 device connected.'
+            : `${count} devices connected.`;
+        }
         case 'error':
-          return 'The exclusive virtual session needs attention. Check status and retry.';
+          return 'The exclusive session needs attention. Check status and retry.';
       }
     },
     copied: (label: string) => `${label} copied`,
     copyFailed: (label: string) =>
       `Unable to copy ${label}. Please copy it manually.`,
     retryStart: 'Retry Start',
-    retryStartDone: 'Requested restart of the exclusive virtual session',
-    rearmExclusive: 'Re-arm Standby',
-    rearmExclusiveDone: 'Requested exclusive virtual standby',
+    retryStartDone: 'Requested restart of the exclusive session',
     returnControl: 'Return to Local Console',
     returnControlDone: 'Returned control to the local console',
     disconnectAll: 'Disconnect All',
@@ -704,9 +694,6 @@ const en: Messages = {
     readinessRdsReady: 'Ready',
     readinessRdsAutoEnable: 'Auto-enabled',
     accountLabel: 'Windows Account',
-    accountPlaceholder: 'Current Windows username',
-    domainLabel: 'Domain / Host',
-    domainPlaceholder: 'Hostname or domain',
     passwordLabel: 'Windows Password',
     passwordConfiguredPlaceholder: 'Configured (leave blank to keep current)',
     passwordInitialPlaceholder: 'Enter Windows account password (not PIN)',
@@ -740,11 +727,10 @@ const en: Messages = {
     hostBinaryMissingWarning:
       'anyremote-windows-host.exe was not found in the installation directory. Reinstall AnyRemote using the full installer.',
     pairSectionTitle: 'Pair New Client Device',
-    pairCardHint:
-      'Generate a 5-minute one-time code or export a pairing bundle for another device.',
-    generateCode: 'Generate One-Time Code',
+    pairCardHint: 'Authorize a device with a one-time code or bundle',
+    generateCode: 'Pairing Code',
     generateCodeDone: 'Generated a one-time pairing code valid for 5 minutes',
-    exportBundle: 'Export Pairing Bundle…',
+    exportBundle: 'Export Bundle…',
     exportDefaultDeviceName: 'Authorized Client',
     exportBundleDone: (path: string) => `Exported pairing bundle: ${path}`,
     pairingCodeHeading: 'One-Time Pairing Code (Single Use)',
@@ -778,8 +764,6 @@ const en: Messages = {
     allowAppAudio: 'Stream remote app audio',
     allowClipboardExchange: 'Share clipboard and files',
     allowPasskey: 'Forward passkeys (WebAuthn)',
-    autoRearmExclusive:
-      'Automatically re-arm exclusive standby after returning to local console',
   },
   general: {
     pageAria: 'General Settings',

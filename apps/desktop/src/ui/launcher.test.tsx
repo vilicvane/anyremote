@@ -1900,14 +1900,14 @@ describe('online pairing and unified local server panel', () => {
         allowAppAudio: true,
         allowClipboardExchange: true,
         allowPasskey: true,
-        autoRearmExclusive: false,
         exclusiveUser: 'alice',
         exclusiveDomain: '.',
       },
       defaultServerName: 'WORKSTATION',
       defaultListenAddress: '0.0.0.0:24946',
+      sessionAccount: 'WORK-PC\\alice',
       status: 'stopped',
-      statusDetail: '本机被控未开启',
+      statusDetail: '',
       autoStartUserLogin: false,
       serverFingerprint: '0123456789abcdef0123456789abcdef',
       candidateAddresses: ['192.168.1.50:24946'],
@@ -2011,6 +2011,9 @@ describe('online pairing and unified local server panel', () => {
     expect(
       await screen.findByRole('button', { name: '开启被控' }),
     ).toBeInTheDocument();
+    // Stopped state does not repeat redundant detail text below the status pill.
+    expect(screen.queryByText('本机被控未开启')).not.toBeInTheDocument();
+    expect(screen.queryByText(/自动重新进入独占待命/)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '开启被控' }));
     expect(localServer.saveConfig).toHaveBeenCalledWith(
@@ -2020,7 +2023,7 @@ describe('online pairing and unified local server panel', () => {
       await screen.findByRole('button', { name: '停止被控' }),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '生成一次性配对码' }));
+    await user.click(screen.getByRole('button', { name: '生成配对码' }));
     expect(await screen.findByLabelText('当前配对码')).toHaveTextContent(
       'ABCD-EFGH-JKLM',
     );
@@ -2033,19 +2036,19 @@ describe('online pairing and unified local server panel', () => {
       expect(screen.queryByText('MacBook')).not.toBeInTheDocument(),
     );
 
-    // Simulate local physical takeover and re-arming exclusive mode.
+    // Simulate a session error and retry starting the exclusive session.
     serverState = {
       ...serverState,
-      status: 'pausedLocalTakeover',
-      statusDetail: '本机控制台已接回',
+      status: 'error',
+      statusDetail: '会话启动异常',
     };
     await user.click(screen.getByRole('button', { name: '刷新被控状态' }));
-    const rearm = await screen.findByRole('button', {
-      name: '重新进入独占待命',
+    const retry = await screen.findByRole('button', {
+      name: '重试启动',
     });
-    await user.click(rearm);
+    await user.click(retry);
     expect(localServer.controlSession).toHaveBeenCalledExactlyOnceWith(
-      'rearmExclusive',
+      'restart',
     );
 
     // When exclusiveReadiness.ready is true, the credential setup form is collapsed by default
@@ -2055,23 +2058,23 @@ describe('online pairing and unified local server panel', () => {
       screen.queryByText(/自动在后台启动 AnyRemote/),
     ).not.toBeInTheDocument();
 
-    // Expand credential setup and verify Windows credentials.
+    // Expand credential setup: current Windows account is shown read-only (no manual user/domain inputs).
     await user.click(
       screen.getByRole('button', { name: '修改凭据 / 更新服务' }),
     );
+    expect(screen.getByText('WORK-PC\\alice')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Windows 账户')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('域 / 主机')).not.toBeInTheDocument();
     await user.type(screen.getByLabelText('Windows 密码'), 'demo-secret');
     await user.click(screen.getByRole('button', { name: '验证凭据' }));
     expect(localServer.verifyCredential).toHaveBeenCalledExactlyOnceWith({
       password: 'demo-secret',
-      exclusiveUser: 'alice',
-      exclusiveDomain: '.',
     });
     expect(
       await screen.findByText(
         '凭据验证通过（WORK-PC\\alice），可用于虚拟屏独占会话',
       ),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText('域 / 主机')).toHaveValue('WORK-PC');
 
     // Allow clearing both Device Name and Listen Address to fall back to defaults.
     const serverNameInput = screen.getByLabelText('本机名称');
@@ -2344,7 +2347,6 @@ describe('online pairing and unified local server panel', () => {
         allowAppAudio: true,
         allowClipboardExchange: true,
         allowPasskey: true,
-        autoRearmExclusive: false,
         exclusiveUser: 'alice',
         exclusiveDomain: 'WORK-PC',
       },
