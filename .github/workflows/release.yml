@@ -1,0 +1,210 @@
+name: Release Build
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/**'
+      - '.agents/**'
+      - 'AGENTS.md'
+      - 'LICENSE'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (frontend, fmt, test & clippy)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+
+      - name: Check desktop frontend
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm test
+          pnpm build
+
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+
+      - name: Run Rust clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run desktop and host tests
+        run: |
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+          cargo test -p anyremote-session -p anyremote-windows-host --locked
+
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            arch: x64
+            slug: windows-x64
+            target: x86_64-pc-windows-msvc
+          - label: Windows ARM64
+            arch: arm64
+            slug: windows-arm64
+            target: aarch64-pc-windows-msvc
+    env:
+      # Short workspace-local target directories prevent MSBuild 260-char
+      # MAX_PATH failures when CMake compiles vendored libopus for ARM64,
+      # while keeping each Cargo workspace cleanly cached by rust-cache.
+      ANYREMOTE_HOST_TARGET_DIR: ${{ github.workspace }}\th
+      ANYREMOTE_DESKTOP_TARGET_DIR: ${{ github.workspace }}\td
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-build-${{ matrix.slug }}
+          workspaces: |
+            . -> th
+            apps/desktop/src-tauri -> ../../../td
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Build bundled Windows installer & portable archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & scripts/Build-WindowsRelease.ps1 -Arch ${{ matrix.arch }} -OutputDir release-assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.slug }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: release-assets
+        run: |
+          sha256sum anyremote-windows-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-assets/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          ls -lh release-assets
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${files[@]}" --clobber
+            else
+              gh release create "$TAG" "${files[@]}" \
+                --draft \
+                --title "AnyRemote ${TAG}" \
+                --generate-notes
+            fi
+          else
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            COMMIT_MSG="$(git log -1 --pretty=%s "${GITHUB_SHA}")"
+            BUILT_AT="$(date -u '+%Y-%m-%d %H:%M UTC')"
+            NOTES="$(printf 'Rolling build from `main` (`%s`: %s).\n\nBuilt at %s.\n\n- **Windows x64**: `anyremote-windows-x64-setup.exe` (installer, includes Host service binaries) / `anyremote-windows-x64-portable.zip` (portable)\n- **Windows ARM64**: `anyremote-windows-arm64-setup.exe` (installer, e.g. Surface Pro 11) / `anyremote-windows-arm64-portable.zip` (portable)\n- **Checksums**: `SHA256SUMS.txt`\n' "$SHORT_SHA" "$COMMIT_MSG" "$BUILT_AT")"
+
+            git tag -f latest "${GITHUB_SHA}"
+            git push -f origin refs/tags/latest
+
+            if gh release view latest >/dev/null 2>&1; then
+              while IFS= read -r existing_asset; do
+                [ -n "$existing_asset" ] && gh release delete-asset latest "$existing_asset" -y
+              done < <(gh release view latest --json assets --jq '.assets[].name')
+
+              gh release upload latest "${files[@]}" --clobber
+              gh release edit latest \
+                --title "AnyRemote (latest)" \
+                --notes "$NOTES" \
+                --latest
+            else
+              gh release create latest "${files[@]}" \
+                --title "AnyRemote (latest)" \
+                --notes "$NOTES" \
+                --latest
+            fi
+          fi

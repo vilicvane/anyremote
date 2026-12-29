@@ -38,6 +38,15 @@ AnyRemote is an application-level remote desktop system for Windows built in Rus
 
 ## Quick Start
 
+### Download
+
+Prebuilt Windows releases (bundled with both the desktop client and all required Host service binaries) are published on [GitHub Releases](https://github.com/vilicvane/anyremote/releases):
+
+- **Windows x64**: `anyremote-windows-x64-setup.exe` (NSIS installer) or `anyremote-windows-x64-portable.zip`
+- **Windows ARM64**: `anyremote-windows-arm64-setup.exe` (NSIS installer, e.g. Surface Pro 11) or `anyremote-windows-arm64-portable.zip`
+
+Rolling `latest` builds are updated automatically from `main`; versioned `v*` tags publish draft releases with release notes and `SHA256SUMS.txt`.
+
 ### Requirements
 
 - **Windows 10 / 11** (`x64` or `arm64`)

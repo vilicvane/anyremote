@@ -42,7 +42,16 @@
       "icons/icon.ico",
       "icons/icon.icns"
     ],
+    "publisher": "vilicvane",
+    "homepage": "https://github.com/vilicvane/anyremote",
     "shortDescription": "Your apps, a little closer.",
-    "category": "Productivity"
+    "category": "Productivity",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": false
+      }
+    }
   }
 }

@@ -37,6 +37,15 @@ AnyRemote 是一个使用 Rust 开发的 Windows 应用级远程桌面系统。�
 
 ## 快速上手
 
+### 下载安装
+
+预编译的 Windows 发布包（已同时内置桌面客户端与全部宿主机服务二进制文件）可在 [GitHub Releases](https://github.com/vilicvane/anyremote/releases) 直接下载：
+
+- **Windows x64**：`anyremote-windows-x64-setup.exe`（NSIS 安装包）或 `anyremote-windows-x64-portable.zip`（便携压缩包）
+- **Windows ARM64**：`anyremote-windows-arm64-setup.exe`（NSIS 安装包，适用于 Surface Pro 11 等设备）或 `anyremote-windows-arm64-portable.zip`（便携压缩包）
+
+`main` 分支每次代码变更会自动刷新 `latest` 滚动构建；推送 `v*` 标签会自动创建版本草稿发布并附带 `SHA256SUMS.txt` 校验文件。
+
 ### 环境要求
 
 - **Windows 10 / 11**（`x64` 或 `arm64`）

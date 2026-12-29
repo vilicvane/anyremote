@@ -5,3 +5,6 @@
 /appsandbox.log
 /apps/desktop/src-tauri/host-bundle/
 /dist-windows-*/
+/release-assets/
+/th/
+/td/

@@ -864,6 +864,10 @@
 251. [user] 关注客户端进入整桌面模式后如何退出，确保用户不会迷路或被困。[agent] 补齐多通道、低干扰的整桌面退出体系：1) 新增原生 Win11 Fluent 顶部居中自动隐藏退出栏 [desktop_bar.rs](../../apps/desktop/src-tauri/src/desktop_bar.rs)（挂接在整桌面 viewer 所属 GUI 线程，首次进入展示 4s 提示栏后自动收起为不遮挡浏览器标签与标题栏按键的 `56×5 DIP` 顶部居中细条，悬停/点击展开「启动器」与「退出桌面」按钮）；2) 在 [launcher_mapped_keys.rs](../../apps/desktop/src-tauri/src/launcher_mapped_keys.rs) 为整桌面模式保留本机 `Ctrl+Alt+Home`（展开退出栏/再按唤起启动器，禁用全局 `Win+R` 后亦可用）与 `Ctrl+Alt+Pause`/`Break`（直接退出整桌面），与既有 `Win+Ctrl+←/→` 虚拟桌面切换互补；3) 在 [remote-menu.tsx](../../apps/desktop/src/ui/remote-menu.tsx) 的「聚焦桌面」旁增加一键「退出桌面」按钮，将动作面板与 [shell_jumplist.rs](../../apps/desktop/src-tauri/src/shell_jumplist.rs) 桌面项文案统一改为「退出桌面 / Exit Desktop」，并在 [general-settings.tsx](../../apps/desktop/src/ui/general-settings.tsx) 快捷键列表与双语 README 中清晰说明。
 252. [agent] 开源发布前整理与全量 CI/E2E 验收：撰写英文主 [README.md](../../README.md)、简体中文 [README.zh-CN.md](../../README.zh-CN.md) 并刷新 [apps/desktop/README.md](../../apps/desktop/README.md)；清理测试夹具中残留的个人主机名与用户名；修齐整个 workspace 及 `apps/desktop` 全部 `rustfmt`、`clippy -D warnings` 与 `rustdoc -D warnings` 问题，并验证完整 E2E 配对/吊销/版本检查及含 4 个宿主机二进制的 NSIS 安装包构建。
 
+--- 29f86b9 ---
+
+253. [user] 要求更新 GitHub 仓库描述与关键词，并参考 `vr-companion` 配置 `v*` 标签与 `latest` 滚动发布构建（顺便包含安装包）。[agent] 已通过 GitHub CLI 更新 `vilicvane/anyremote` 仓库描述与 12 个主题关键词；新增 [.github/workflows/release.yml](../../.github/workflows/release.yml)（对齐 `vr-companion`：`verify` 校验前后端测试/格式/Clippy，`build` 矩阵交叉构建 Windows x64 与 ARM64 捆绑 4 个宿主机二进制的 NSIS 安装包及便携压缩包并校验全部 5 个二进制 PE 架构，`publish` 在 `v*` 标签创建带自动变更说明的 Draft Release、在 `main` 推送强更 `latest` 标签与滚动 `AnyRemote (latest)` Release 并附带 `SHA256SUMS.txt`），同步增强 [Build-WindowsRelease.ps1](../../scripts/Build-WindowsRelease.ps1)（支持 `-OutputDir` 标准化产出、独立短路径目标目录规避 ARM64 `opusic-sys` 260 字符路径上限及 `vswhere -latest` 自动补全 CMake/Clang）、为 [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json) 配置中英文自适应 `currentUser` NSIS 安装包与发行商元数据，并调整 [.github/workflows/desktop.yml](../../.github/workflows/desktop.yml) 避免与 `main` 发布流重复构建。
+
 
 
 
