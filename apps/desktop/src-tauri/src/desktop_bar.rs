@@ -55,14 +55,14 @@ use windows::{
                 GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW,
                 GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
                 IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
-                SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE,
-                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-                WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER,
-                WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
+                SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+                ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE,
+                WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+                WM_NCDESTROY, WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED,
+                WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -1063,7 +1063,8 @@ fn position_and_present(state: &mut BarState) {
                 );
 
                 let div_y0 = expanded_layout.name_rect.top + scale(5, dpi) + dy;
-                let div_y1 = (expanded_layout.name_rect.bottom - scale(5, dpi) + dy).max(div_y0 + 1);
+                let div_y1 =
+                    (expanded_layout.name_rect.bottom - scale(5, dpi) + dy).max(div_y0 + 1);
                 let div_rect = RECT {
                     left: expanded_layout.divider_x + dx,
                     top: div_y0,
@@ -1139,12 +1140,12 @@ fn position_and_present(state: &mut BarState) {
                     PCWSTR(face_w.as_ptr()),
                 );
                 let fg_color = lerp_rgb_u32(bg, palette.fg, content_fade);
-                let exit_fg_color = if state.mode == BarMode::Expanded && state.hover == HitZone::Exit
-                {
-                    lerp_rgb_u32(palette.exit_hover_bg, palette.exit_hover_fg, content_fade)
-                } else {
-                    fg_color
-                };
+                let exit_fg_color =
+                    if state.mode == BarMode::Expanded && state.hover == HitZone::Exit {
+                        lerp_rgb_u32(palette.exit_hover_bg, palette.exit_hover_fg, content_fade)
+                    } else {
+                        fg_color
+                    };
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
                 let _ = SetTextColor(mem_dc, COLORREF(fg_color));
                 let prev_font = SelectObject(mem_dc, HGDIOBJ(name_font.0));

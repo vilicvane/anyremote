@@ -143,73 +143,10 @@ impl Runtime {
                     self.text
                         .open(active.identity.clone(), epoch, target, request.id)
                 }
-                TextCommand::OpenDesktop {
-                    window_id,
-                    mapping_id,
-                    input_revision,
-                } => {
-                    let ViewResources::Desktop(desktop_view) = &active.view else {
-                        return Err(crate::text::failure(
-                            FailureKind::Unavailable,
-                            "desktop text requires an active desktop view",
-                        ));
-                    };
-                    if *mapping_id == 0 || *input_revision == 0 {
-                        return Err(crate::text::failure(
-                            FailureKind::InvalidRequest,
-                            "desktop text requires a presented frame and revision",
-                        ));
-                    }
-                    if self.display_fault.is_some() {
-                        return Err(crate::text::failure(
-                            FailureKind::Unavailable,
-                            "display observation is unavailable",
-                        ));
-                    }
-                    let display_snapshot = desktop_view
-                        .target
-                        .snapshot()
-                        .map_err(crate::text::control_failure)?;
-                    let target = self
-                        .catalog
-                        .members
-                        .get(window_id)
-                        .filter(|member| member.role != WindowRole::Menu)
-                        .map(|member| member.target.clone())
-                        .ok_or_else(|| {
-                            crate::text::failure(
-                                FailureKind::StaleContext,
-                                "desktop text target is outside the observed catalog",
-                            )
-                        })?;
-                    let snapshot = target
-                        .snapshot_settled()
-                        .map_err(crate::text::control_failure)?;
-                    if !snapshot.foreground
-                        || !snapshot.enabled
-                        || !snapshot.visible
-                        || snapshot.minimized
-                    {
-                        return Err(crate::text::failure(
-                            FailureKind::FocusLost,
-                            "desktop text target must own native foreground focus",
-                        ));
-                    }
-                    let bounds = display_snapshot.bounds;
-                    let client = snapshot.client;
-                    let intersects_display = client.left < bounds.right
-                        && client.right > bounds.left
-                        && client.top < bounds.bottom
-                        && client.bottom > bounds.top;
-                    if !intersects_display {
-                        return Err(crate::text::failure(
-                            FailureKind::StaleContext,
-                            "desktop text target is outside the presented display",
-                        ));
-                    }
-                    self.text
-                        .open(active.identity.clone(), epoch, target, request.id)
-                }
+                TextCommand::OpenDesktop { .. } => Err(crate::text::failure(
+                    FailureKind::Unavailable,
+                    "full desktop mode uses remote native IME",
+                )),
                 _ => self
                     .text
                     .command(request.attachment, epoch, request.id, command),
@@ -343,8 +280,6 @@ impl Runtime {
         {
             self.poll_cleanup(true);
         }
-        if !self.text.has_lease() && (!self.authority.allowed() || self.clients.is_empty()) {
-            self.text.release_profile_lease();
-        }
+        self.sync_text_profile_lease();
     }
 }

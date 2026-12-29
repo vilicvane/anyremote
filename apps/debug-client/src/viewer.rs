@@ -2275,6 +2275,9 @@ impl Viewer {
 
     pub fn configure_desktop(&self, display: &DisplayInfo) -> Result<()> {
         let _scope = self.state.enter();
+        // Full Desktop mode uses the remote desktop's own native IMEs; detach
+        // local IMM immediately so no local IME intercepts keys as VK_PROCESSKEY.
+        crate::native_ime::sync_with_policy(self.surface, None, None, None, false);
         self.source_frame.set(None);
         if self.state.desktop.get().is_fullscreen() {
             self.clear_surface();
@@ -2764,6 +2767,7 @@ impl Viewer {
         // thread of this same process (e.g. launcher -> viewer handoff) and is
         // detached immediately after the foreground request.
         unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             let visible = IsWindowVisible(self.hwnd).as_bool();
             let iconic = IsIconic(self.hwnd).as_bool();
             let z_order = if self.state.transient_popup.get() || self.state.floating_overlay.get() {
@@ -2823,6 +2827,34 @@ impl Viewer {
                         let _ = AttachThreadInput(cur_tid, fg_tid, false);
                     }
                 }
+            }
+
+            // If Windows foreground lock or UIPI (e.g. after returning from a
+            // virtual desktop switch or dismissing a Toast banner over an
+            // elevated app) still blocked SetForegroundWindow, briefly lift
+            // and drop HWND_TOPMOST so the window always rises to the visible
+            // top of the normal Z-order instead of staying buried behind apps.
+            if GetForegroundWindow() != self.hwnd && z_order != HWND_TOPMOST {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE,
+                );
+                let _ = BringWindowToTop(self.hwnd);
+                let _ = SetForegroundWindow(self.hwnd);
             }
 
             if GetForegroundWindow() == self.hwnd {

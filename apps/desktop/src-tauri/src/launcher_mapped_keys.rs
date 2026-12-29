@@ -291,8 +291,13 @@ pub(super) fn install(root: HWND, desktop: bool) -> windows::core::Result<()> {
     // subclass ID is idempotent and carries no borrowed callback data.
     unsafe { SetWindowSubclass(surface, Some(surface_proc), SUBCLASS, usize::from(desktop)) }
         .ok()?;
-    if desktop_switch::bind(root, surface, desktop) && KEYS.get().0 == surface {
-        KEYS.set((HWND::default(), Prefix::default()));
+    if desktop_switch::bind(root, surface, desktop) {
+        if !desktop {
+            super::hotkey::reset_desktop_grab();
+        }
+        if KEYS.get().0 == surface {
+            KEYS.set((HWND::default(), Prefix::default()));
+        }
     }
     Ok(())
 }
@@ -309,6 +314,7 @@ unsafe extern "system" fn surface_proc(
     if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
         if desktop != 0 {
             desktop_switch::reset(hwnd, msg == WM_NCDESTROY);
+            super::hotkey::reset_desktop_grab();
         }
         if hwnd == owner {
             KEYS.set((HWND::default(), Prefix::default()));
@@ -391,9 +397,10 @@ unsafe extern "system" fn surface_proc(
                 return LRESULT(0);
             }
             if mode.desktop && super::hotkey::INSTALLED.load(Ordering::Acquire) {
-                // Full Desktop mode shortcuts (Alt+Tab, Win, Win+R/D/E/Tab,
-                // Win+Space local IME cycle, and Win+Ctrl+Left/Right virtual
-                // desktop switch) are routed deterministically in WH_KEYBOARD_LL.
+                // Full Desktop mode shortcuts (Alt+Tab, Ctrl+Alt+Tab, Win,
+                // Win+Space remote IME switcher, Win+R/D/E/Tab/Arrows,
+                // PrintScreen, and Win+Ctrl+Left/Right local virtual desktop
+                // switch) are routed deterministically in WH_KEYBOARD_LL.
                 // Forward all surface key messages directly without deferring
                 // Ctrl/Win or dropping modifier key-ups across focus returns.
                 // SAFETY: passes the unmodified keyboard/mouse message to the surface.

@@ -3037,14 +3037,11 @@ impl NativeKeyboard {
         {
             let snapshot = target.snapshot()?;
             let info = gui_info(snapshot.thread_id)?;
-            let global_focus_in_root = gui_info(0)
-                .ok()
-                .map(|g| g.hwndFocus)
-                .is_some_and(|focus| {
-                    !focus.0.is_null()
+            let global_focus_in_root = gui_info(0).ok().map(|g| g.hwndFocus).is_some_and(|focus| {
+                !focus.0.is_null()
                         // SAFETY: Read-only root ancestor query on live focused child HWND.
                         && unsafe { GetAncestor(focus, GA_ROOT) } == snapshot.hwnd
-                });
+            });
             let focus_ok = self.contains_native(info.hwndFocus)?
                 || global_focus_in_root
                 || (info.hwndFocus.0.is_null()

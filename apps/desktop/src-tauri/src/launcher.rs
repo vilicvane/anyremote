@@ -946,8 +946,8 @@ fn toggle_launcher(
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
     let blur_ms = LAST_TASKBAR_BLUR_MS.swap(0, std::sync::atomic::Ordering::AcqRel);
-    let blurred_recently = blur_ms != 0
-        && monotonic_ms().saturating_sub(blur_ms) < TASKBAR_TOGGLE_DEBOUNCE_MS;
+    let blurred_recently =
+        blur_ms != 0 && monotonic_ms().saturating_sub(blur_ms) < TASKBAR_TOGGLE_DEBOUNCE_MS;
     let visible = animation::is_visible_or_entering(hwnd);
     let exiting = animation::is_exiting(hwnd);
     let same_target = last_presented_remote_matches(backend_id);

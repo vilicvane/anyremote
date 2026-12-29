@@ -1093,9 +1093,7 @@ impl Runtime {
                     if self.desktop_authorized {
                         self.tray.connect(connection);
                     }
-                    if self.authority.allowed() {
-                        self.text.acquire_profile_lease();
-                    }
+                    self.sync_text_profile_lease();
                     let _ = result.send(connection);
                     crate::diagnostic!(
                         "{}",
@@ -1996,6 +1994,12 @@ impl Runtime {
                         self.observed = 0;
                         meta.as_ref().and_then(|m| {
                             self.foreground_window_matching_notification(m, activated_target_aumid)
+                                .or_else(|| {
+                                    self.raise_matching_notification_window(
+                                        m,
+                                        activated_target_aumid,
+                                    )
+                                })
                         })
                     } else {
                         meta.as_ref()
@@ -2094,19 +2098,15 @@ impl Runtime {
             .map(|m| m.target.id().value())
     }
 
-    /// Three-tier activation when the user clicks a mirrored remote Toast:
-    /// 1. Restore/focus a live matching independent window in `self.catalog`.
-    /// 2. If the app is packaged (`is_packaged_aumid`), activate its AUMID on a
-    ///    detached helper thread so `Runtime` never blocks on COM.
-    /// 3. If a live tray icon matches (e.g. Win32 app hidden to tray), invoke
-    ///    its primary click; otherwise fall back to generic AUMID activation.
-    fn activate_notification_source(
-        &mut self,
+    fn find_matching_notification_window(
+        &self,
         meta: &crate::notifications::ActivatedNotificationMeta,
-    ) -> Option<u64> {
+        target_aumid: Option<&str>,
+    ) -> Option<(u64, windows::Win32::Foundation::HWND, bool)> {
         let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
-        let matched = self
-            .catalog
+        let target_group_id = target_aumid
+            .and_then(|aumid| crate::app_identity::taskbar_group_id(Some(aumid), None, None));
+        self.catalog
             .members
             .values()
             .filter(|m| {
@@ -2118,6 +2118,8 @@ impl Runtime {
             .filter_map(|m| {
                 let group_match = meta.app_group_id.is_some()
                     && m.app_group_id.as_deref() == meta.app_group_id.as_deref();
+                let target_group_match = target_group_id.is_some()
+                    && m.app_group_id.as_deref() == target_group_id.as_deref();
                 let name_match = meta
                     .app_name
                     .as_deref()
@@ -2134,8 +2136,8 @@ impl Runtime {
                         || process_exe_filename(m.snapshot.pid)
                             .is_some_and(|file| file.eq_ignore_ascii_case(exe))
                 });
-                (group_match || name_match || exe_match).then_some((
-                    group_match,
+                (group_match || target_group_match || name_match || exe_match).then_some((
+                    group_match || target_group_match,
                     name_match,
                     !m.snapshot.minimized,
                     m.snapshot.foreground,
@@ -2145,23 +2147,45 @@ impl Runtime {
                     m.snapshot.minimized,
                 ))
             })
-            .max_by_key(|k| (k.0, k.1, k.2, k.3, k.4));
+            .max_by_key(|k| (k.0, k.1, k.2, k.3, k.4))
+            .map(|(_, _, _, _, _, window_id, hwnd, minimized)| (window_id, hwnd, minimized))
+    }
 
-        if let Some((_, _, _, _, _, window_id, hwnd, minimized)) = matched {
-            // SAFETY: restores/foregrounds an authorized live desktop window on this session.
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+    fn raise_matching_notification_window(
+        &mut self,
+        meta: &crate::notifications::ActivatedNotificationMeta,
+        target_aumid: Option<&str>,
+    ) -> Option<u64> {
+        let (window_id, hwnd, minimized) =
+            self.find_matching_notification_window(meta, target_aumid)?;
+        // SAFETY: restores/foregrounds an authorized live desktop window on this session.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+            );
+            if minimized {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
                 );
-                if minimized {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
-                        hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                    );
-                }
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
             }
-            self.observed = 0;
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        }
+        self.observed = 0;
+        Some(window_id)
+    }
+
+    /// Three-tier activation when the user clicks a mirrored remote Toast:
+    /// 1. Restore/focus a live matching independent window in `self.catalog`.
+    /// 2. If the app is packaged (`is_packaged_aumid`), activate its AUMID on a
+    ///    detached helper thread so `Runtime` never blocks on COM.
+    /// 3. If a live tray icon matches (e.g. Win32 app hidden to tray), invoke
+    ///    its primary click; otherwise fall back to generic AUMID activation.
+    fn activate_notification_source(
+        &mut self,
+        meta: &crate::notifications::ActivatedNotificationMeta,
+    ) -> Option<u64> {
+        if let Some(window_id) = self.raise_matching_notification_window(meta, None) {
             return Some(window_id);
         }
 
@@ -2375,7 +2399,30 @@ impl Runtime {
         if self.diagnostics {
             native::trace("attachment_drop_end", Some(attachment));
         }
+        self.sync_text_profile_lease();
         result
+    }
+
+    pub(super) fn is_desktop_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.view, ViewResources::Desktop(_)))
+            || matches!(self.broker_work, Some(high_input::Work::Bind { .. }))
+    }
+
+    /// Keep the hidden `AnyRemote remote text` TSF TIP profile transiently
+    /// enabled ONLY while at least one authorized client is connected in
+    /// window mode. Full Desktop mode uses the remote desktop's own native
+    /// IMEs, so the TIP must be disabled there (and when idle/disconnected) so
+    /// it never clutters the remote `Win+Space` switcher or taskbar language bar.
+    pub(super) fn sync_text_profile_lease(&mut self) {
+        let should_enable =
+            self.authority.allowed() && !self.clients.is_empty() && !self.is_desktop_active();
+        if should_enable {
+            self.text.acquire_profile_lease();
+        } else if !self.text.has_lease() {
+            self.text.release_profile_lease();
+        }
     }
 
     fn retire_unsolicited(&mut self, reason: RetirementReason) {
@@ -2494,9 +2541,7 @@ impl Runtime {
             }
         }
         self.state.disconnect(connection);
-        if self.clients.is_empty() {
-            self.text.release_profile_lease();
-        }
+        self.sync_text_profile_lease();
         if let Err(error) = self.restore_workspace_displays() {
             crate::diagnostic!("workspace display restore on disconnect: {error:#}");
         }

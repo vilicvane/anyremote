@@ -147,7 +147,7 @@ impl Runtime {
         if let Some(owner) = self.text.owner().cloned() {
             self.text.revoke(owner.id);
         }
-        self.text.release_profile_lease();
+        self.sync_text_profile_lease();
         self.broadcast(ServerEvent::WindowsSessionChanged {
             status: self.authority.info(),
         });

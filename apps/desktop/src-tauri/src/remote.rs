@@ -1541,12 +1541,50 @@ impl RemoteSession {
             (((session, connection), notif_id, in_desktop), intent)
         };
 
-        let activated_window = self
+        let activated_window = match self
             .send_notification_action(
                 session,
                 anyremote_debug_client::DesktopAction::ActivateNotification(notification_id),
             )
-            .await?;
+            .await
+        {
+            Ok(window) => window,
+            Err(err) => {
+                // If the host notification vanished right as the user clicked
+                // the local banner (for example replaced or auto-expired by the
+                // remote app), still try bringing up a live matching window
+                // using the cached app metadata rather than silently dropping
+                // the click.
+                if !in_desktop
+                    && (intent.preferred_app_group_id.is_some()
+                        || intent.preferred_app_name.is_some())
+                {
+                    let fallback = {
+                        let observed = self.observer.observed.lock().unwrap();
+                        observed.last_source.as_ref().and_then(|src| {
+                            let mut instant_intent = intent.clone();
+                            instant_intent.created = std::time::Instant::now()
+                                .checked_sub(std::time::Duration::from_secs(1))
+                                .unwrap_or(instant_intent.created);
+                            instant_intent.expires =
+                                std::time::Instant::now() + std::time::Duration::from_secs(1);
+                            activation::select_activation_target(
+                                &instant_intent,
+                                src,
+                                std::time::Instant::now(),
+                            )
+                        })
+                    };
+                    if let Some((wid, is_popup)) = fallback {
+                        return Ok(Some((
+                            self.attempt().window(session.0, session.1, wid),
+                            is_popup,
+                        )));
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         if in_desktop {
             return Ok(None);
@@ -1867,6 +1905,21 @@ impl RemoteSession {
     pub(crate) async fn restore_after_desktop_close(
         &self,
     ) -> Result<Option<PresentedView>, String> {
+        self.restore_primary_saved_window(false).await
+    }
+
+    /// Transitions directly from Full Desktop mode back to the primary
+    /// previously-mapped APP window while the fullscreen viewer still holds
+    /// local foreground rights, avoiding an intermediate desktop switch that
+    /// would surrender foreground lock to another app on the origin desktop.
+    pub(crate) async fn restore_from_desktop(&self) -> Result<Option<PresentedView>, String> {
+        self.restore_primary_saved_window(true).await
+    }
+
+    async fn restore_primary_saved_window(
+        &self,
+        allow_in_desktop: bool,
+    ) -> Result<Option<PresentedView>, String> {
         let operation = self
             .mapping_operation
             .clone()
@@ -1883,7 +1936,7 @@ impl RemoteSession {
                 .attachments
                 .iter()
                 .any(|a| a.connection_id == connection && a.target.window_id().is_none());
-            if in_desktop {
+            if in_desktop && !allow_in_desktop {
                 return Ok(None);
             }
             let live_windows: std::collections::BTreeSet<u64> = observed

@@ -214,17 +214,16 @@ impl SurfacePoint {
             .unwrap_or_default();
         let active_drag = (keys.0 & 0x73 != 0) || (!down && owner.contact.get() != 0);
         let point = if desktop {
-            crop.filter(|_| hit == hwnd || active_drag)
-                .and_then(|c| {
-                    if hit == hwnd {
-                        c.point(local, extent?)
-                    } else {
-                        // Clamp active drag motion/release at the monitor edge
-                        // (e.g. touching the top connection bar or crossing to
-                        // a second local monitor) instead of abandoning the drag.
-                        image_point(c, local, extent?)
-                    }
-                })
+            crop.filter(|_| hit == hwnd || active_drag).and_then(|c| {
+                if hit == hwnd {
+                    c.point(local, extent?)
+                } else {
+                    // Clamp active drag motion/release at the monitor edge
+                    // (e.g. touching the top connection bar or crossing to
+                    // a second local monitor) instead of abandoning the drag.
+                    image_point(c, local, extent?)
+                }
+            })
         } else {
             crop.and_then(|c| image_point(c, local, extent?))
         };

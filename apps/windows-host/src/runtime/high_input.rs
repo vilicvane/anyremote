@@ -828,6 +828,7 @@ impl Runtime {
             self.media_routes.bind(identity.id, &self.worker)?;
             Ok(identity)
         })();
+        self.sync_text_profile_lease();
         match result {
             Ok(identity) => self.control_event(
                 connection,

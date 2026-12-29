@@ -69,10 +69,11 @@ pub fn ui_locale() -> UiLocale {
 
 /// Lock-free bitmask tracking physical keys currently consumed by an
 /// in-process `WH_KEYBOARD_LL` hook (for example `VK_LWIN` / `VK_SPACE` /
-/// `VK_TAB` forwarded to a Full Desktop viewer). Because returning `1` from
-/// `WH_KEYBOARD_LL` suppresses Win32's `GetKeyState` / `GetAsyncKeyState`
-/// updates, key reconciliation consults this bitmask alongside OS state so
-/// hook-captured modifiers stay held across their full chord.
+/// `VK_TAB` / `VK_SNAPSHOT` forwarded to a Full Desktop viewer). Because
+/// returning `1` from `WH_KEYBOARD_LL` suppresses Win32's `GetKeyState` /
+/// `GetAsyncKeyState` updates, key reconciliation consults both live held keys
+/// and in-flight posted key-ups alongside OS state so fast chords (e.g. rapid
+/// `Win+Space` taps) stay intact until the viewer actually dequeues the UP.
 #[cfg(windows)]
 static HOOK_HELD_KEYS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
@@ -80,6 +81,10 @@ static HOOK_HELD_KEYS: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+#[cfg(windows)]
+static HOOK_PENDING_UPS: [std::sync::atomic::AtomicU32; 256] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 256];
 
 /// Records whether `vk` is currently physically held inside a `WH_KEYBOARD_LL`
 /// desktop grab.
@@ -97,11 +102,38 @@ pub fn set_hook_held_key(vk: u16, down: bool) {
     }
 }
 
-/// Clears all keys previously marked as physically held by `WH_KEYBOARD_LL`.
+/// Records that `WH_KEYBOARD_LL` is posting a synthetic `WM_KEYUP`/`WM_SYSKEYUP`
+/// for `vk` to the viewer surface. Call BEFORE `set_hook_held_key(vk, false)` so
+/// key reconciliation never treats `vk` as prematurely released while earlier
+/// chord messages (e.g. `Space DOWN` in a fast `Win+Space` tap) are still queued.
+#[cfg(windows)]
+pub fn note_hook_posted_key_up(vk: u16) {
+    if vk >= 256 {
+        return;
+    }
+    HOOK_PENDING_UPS[usize::from(vk)].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+#[cfg(windows)]
+pub(crate) fn consume_hook_posted_key_up(vk: u16) {
+    if vk >= 256 {
+        return;
+    }
+    let _ = HOOK_PENDING_UPS[usize::from(vk)].fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |count| count.checked_sub(1),
+    );
+}
+
+/// Clears all keys previously marked as physically held or queued by `WH_KEYBOARD_LL`.
 #[cfg(windows)]
 pub fn clear_hook_held_keys() {
     for word in &HOOK_HELD_KEYS {
         word.store(0, std::sync::atomic::Ordering::Release);
+    }
+    for count in &HOOK_PENDING_UPS {
+        count.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -113,6 +145,7 @@ pub(crate) fn is_hook_held_key(vk: u16) -> bool {
     let word = usize::from(vk >> 6);
     let bit = 1u64 << (vk & 63);
     (HOOK_HELD_KEYS[word].load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+        || HOOK_PENDING_UPS[usize::from(vk)].load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 #[cfg(any(windows, test))]

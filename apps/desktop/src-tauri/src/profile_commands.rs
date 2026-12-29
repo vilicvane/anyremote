@@ -58,7 +58,9 @@ fn local_client_device_name() -> String {
     #[cfg(windows)]
     {
         use windows::{
-            Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
+            Win32::System::SystemInformation::{
+                ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+            },
             core::PWSTR,
         };
         let mut len = 0u32;

@@ -559,6 +559,7 @@ impl Desktops for Shell<'_> {
     }
     fn switch(&self, id: Uuid, origin: Uuid) -> Result<(), String> {
         let foreground = self.foreground;
+        let moved_self = foreground == self.hwnd.0 as isize;
         let activation = self.activation;
         self.worker.call(self.deadline, move |permit| {
             if current_desktop()? != origin {
@@ -566,9 +567,13 @@ impl Desktops for Shell<'_> {
             }
             // SAFETY: this only observes the interactive foreground. The GUI
             // keeps ownership of both the launcher and the viewer HWND.
-            if unsafe { GetForegroundWindow() }.0 as isize != foreground
-                || crate::launcher::activation() != activation
-            {
+            // Note: when leaving the remote desktop with our own foreground
+            // viewer HWND (`moved_self`), `MoveWindowToDesktop` moves that HWND
+            // off `origin`, causing `GetForegroundWindow()` to drop to null/desktop;
+            // allow the matching switch to complete unless another window took focus.
+            let live_fg = unsafe { GetForegroundWindow() }.0 as isize;
+            let fg_ok = live_fg == foreground || (moved_self && live_fg == 0);
+            if !fg_ok || crate::launcher::activation() != activation {
                 return Err("当前前台窗口已变化。".into());
             }
             permit.check()?;

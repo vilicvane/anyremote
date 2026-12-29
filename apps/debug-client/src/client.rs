@@ -1615,6 +1615,9 @@ impl Client {
     fn key(&mut self, id: u64, raw: RawKey, forwarding: bool) -> Result<bool> {
         let native = id == 0;
         self.last_key_was_native = native;
+        if native && !raw.down {
+            crate::consume_hook_posted_key_up(raw.key.virtual_key);
+        }
         // If a prior key-up was consumed by the OS shell (e.g. Win+Space,
         // Alt+Tab), another window, or local IME, clear any blocker that
         // Windows confirms is no longer physically held before rejecting a

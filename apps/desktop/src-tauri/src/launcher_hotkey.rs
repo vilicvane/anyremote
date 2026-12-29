@@ -31,7 +31,7 @@ use windows::Win32::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
             SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL,
             VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_R, VK_RCONTROL, VK_RIGHT, VK_RMENU,
-            VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+            VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
         },
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT,
@@ -61,7 +61,13 @@ static ACTIVE_CHORD: AtomicU32 = AtomicU32::new(
     .pack(),
 );
 static CONFIG_GEN: AtomicU32 = AtomicU32::new(1);
+static DESKTOP_GRAB_RESET_GEN: AtomicU32 = AtomicU32::new(1);
 static RECORDING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn reset_desktop_grab() {
+    DESKTOP_GRAB_RESET_GEN.fetch_add(1, Ordering::AcqRel);
+    anyremote_debug_client::clear_hook_held_keys();
+}
 
 pub(super) fn set_active_shortcut(shortcut: Option<ParsedShortcut>) {
     ACTIVE_CHORD.store(shortcut.map_or(0, ParsedShortcut::pack), Ordering::Release);
@@ -88,6 +94,7 @@ pub(super) fn set_recording(active: bool) {
 thread_local! {
     static KEY: Cell<KeyState> = const { Cell::new(KeyState::new(false)) };
     static LAST_GEN: Cell<u32> = const { Cell::new(0) };
+    static LAST_DESKTOP_GRAB_RESET_GEN: Cell<u32> = const { Cell::new(0) };
     static SWALLOW_RECORDED_VK: Cell<u16> = const { Cell::new(0) };
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
     static POSTED: Cell<bool> = const { Cell::new(false) };
@@ -101,6 +108,7 @@ struct PostedKey {
     vk: u32,
     scan: u32,
     flags: u32,
+    repeat: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,9 +146,10 @@ impl DesktopGrab {
     fn handle(
         &mut self,
         surface: isize,
-        key: PostedKey,
+        mut key: PostedKey,
         down: bool,
         mods: u8,
+        os_key_already_down: bool,
     ) -> DesktopGrabAction {
         if self.surface != surface {
             self.reset();
@@ -152,27 +161,52 @@ impl DesktopGrab {
             if down {
                 match self.win.unwrap_or(WinGrabState::Idle) {
                     WinGrabState::Idle => {
+                        // If Windows already observed this Win key DOWN before
+                        // focus reached the desktop viewer (e.g. Win+Ctrl+Right
+                        // switching into this virtual desktop), pass repeats
+                        // through so the eventual Win UP stays balanced with OS.
+                        if os_key_already_down {
+                            return DesktopGrabAction::Pass;
+                        }
                         self.win = Some(WinGrabState::Deferred(key));
                         return DesktopGrabAction::ConsumeOnly;
                     }
-                    WinGrabState::Forwarded(_) => {
+                    WinGrabState::Forwarded(held_vk) if held_vk == vk => {
+                        key.repeat = true;
                         return DesktopGrabAction::ForwardToRemote(vec![key]);
                     }
-                    WinGrabState::Deferred(_) | WinGrabState::ConsumedLocal(_) => {
+                    WinGrabState::Deferred(_)
+                    | WinGrabState::ConsumedLocal(_)
+                    | WinGrabState::Forwarded(_) => {
                         return DesktopGrabAction::ConsumeOnly;
                     }
                 }
             } else {
-                let prev = self.win.take().unwrap_or(WinGrabState::Idle);
-                return match prev {
-                    WinGrabState::Deferred(win_down) => {
-                        DesktopGrabAction::ForwardToRemote(vec![win_down, key])
+                match self.win.unwrap_or(WinGrabState::Idle) {
+                    WinGrabState::Idle => {
+                        // Never swallow a Win UP whose matching DOWN belonged
+                        // to Windows OS (otherwise local VK_LWIN stays stuck
+                        // down and blocks subsequent viewer keyboard input).
+                        return DesktopGrabAction::Pass;
                     }
-                    WinGrabState::Forwarded(_) => DesktopGrabAction::ForwardToRemote(vec![key]),
-                    WinGrabState::ConsumedLocal(_) | WinGrabState::Idle => {
-                        DesktopGrabAction::ConsumeOnly
+                    WinGrabState::Deferred(win_down) if win_down.vk == vk => {
+                        self.win = None;
+                        return DesktopGrabAction::ForwardToRemote(vec![win_down, key]);
                     }
-                };
+                    WinGrabState::Forwarded(held_vk) if held_vk == vk => {
+                        self.win = None;
+                        return DesktopGrabAction::ForwardToRemote(vec![key]);
+                    }
+                    WinGrabState::ConsumedLocal(held_vk) if held_vk == vk => {
+                        self.win = None;
+                        return DesktopGrabAction::ConsumeOnly;
+                    }
+                    WinGrabState::Deferred(_)
+                    | WinGrabState::Forwarded(_)
+                    | WinGrabState::ConsumedLocal(_) => {
+                        return DesktopGrabAction::ConsumeOnly;
+                    }
+                }
             }
         }
 
@@ -183,7 +217,9 @@ impl DesktopGrab {
             return DesktopGrabAction::ConsumeOnly;
         }
         if let Some(pos) = self.captured_remote_vks.iter().position(|&k| k == vk) {
-            if !down {
+            if down {
+                key.repeat = true;
+            } else {
                 self.captured_remote_vks.remove(pos);
             }
             return DesktopGrabAction::ForwardToRemote(vec![key]);
@@ -215,8 +251,9 @@ impl DesktopGrab {
                     return DesktopGrabAction::Pass;
                 }
                 // Any other Win+<key> (Win+Space remote IME switch, Win+R,
-                // Win+D, Win+E, Win+S, Win+Tab, Win+Shift+S, Win+Arrows, etc.)
-                // flushes Win DOWN and forwards cleanly to the remote desktop.
+                // Win+D, Win+E, Win+S, Win+Tab, Win+Shift+S, Win+Arrows,
+                // Win+PrtSc, etc.) flushes Win DOWN and forwards cleanly to
+                // the remote desktop.
                 self.win = Some(WinGrabState::Forwarded(win_down.vk));
                 self.captured_remote_vks.push(vk);
                 return DesktopGrabAction::ForwardToRemote(vec![win_down, key]);
@@ -247,19 +284,27 @@ impl DesktopGrab {
         }
 
         if down {
-            // Forward Alt+Tab / Alt+Shift+Tab / Alt+Esc / Alt+Space to remote
-            // desktop instead of triggering the local Windows switcher/menu.
-            if alt
-                && !ctrl
-                && (vk == u32::from(VK_TAB.0)
-                    || vk == u32::from(VK_ESCAPE.0)
-                    || vk == u32::from(VK_SPACE.0))
-            {
+            // Forward Alt+Tab / Alt+Shift+Tab / Ctrl+Alt+Tab to remote desktop
+            // instead of triggering the local Windows task switcher.
+            if alt && vk == u32::from(VK_TAB.0) {
+                self.captured_remote_vks.push(vk);
+                return DesktopGrabAction::ForwardToRemote(vec![key]);
+            }
+            // Forward Alt+Esc / Alt+Shift+Esc / Alt+Space to remote desktop
+            // instead of triggering local window cycling or system menu.
+            if alt && !ctrl && (vk == u32::from(VK_ESCAPE.0) || vk == u32::from(VK_SPACE.0)) {
                 self.captured_remote_vks.push(vk);
                 return DesktopGrabAction::ForwardToRemote(vec![key]);
             }
             // Forward Ctrl+Shift+Esc (Task Manager) to remote desktop.
             if ctrl && shift && !alt && vk == u32::from(VK_ESCAPE.0) {
+                self.captured_remote_vks.push(vk);
+                return DesktopGrabAction::ForwardToRemote(vec![key]);
+            }
+            // Forward PrintScreen / Alt+PrintScreen / Shift+PrintScreen to the
+            // remote desktop so Windows 11's local Snipping Tool hotkey does
+            // not hijack remote screenshots.
+            if vk == u32::from(VK_SNAPSHOT.0) {
                 self.captured_remote_vks.push(vk);
                 return DesktopGrabAction::ForwardToRemote(vec![key]);
             }
@@ -280,10 +325,19 @@ fn post_desktop_key(surface: HWND, key: PostedKey) {
     }
     if up {
         lparam |= (1 << 30) | (1 << 31);
+    } else if key.repeat {
+        lparam |= 1 << 30;
     }
     // SAFETY: posts a synthetic WM_KEY*/WM_SYSKEY* message to our own live
     // desktop video surface HWND after consuming it in WH_KEYBOARD_LL.
-    let _ = unsafe { PostMessageW(Some(surface), key.msg, WPARAM(key.vk as usize), LPARAM(lparam as isize)) };
+    let _ = unsafe {
+        PostMessageW(
+            Some(surface),
+            key.msg,
+            WPARAM(key.vk as usize),
+            LPARAM(lparam as isize),
+        )
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -714,11 +768,18 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
             return unsafe { CallNextHookEx(None, code, word, data) };
         }
 
+        let reset_gen = DESKTOP_GRAB_RESET_GEN.load(Ordering::Acquire);
+        if LAST_DESKTOP_GRAB_RESET_GEN.get() != reset_gen {
+            LAST_DESKTOP_GRAB_RESET_GEN.set(reset_gen);
+            DESKTOP_GRAB.with(|grab| grab.borrow_mut().reset());
+        }
+
         // SAFETY: reads the foreground HWND to check whether a Full Desktop
         // viewer currently owns interactive keyboard focus.
         let foreground = unsafe { GetForegroundWindow() };
         if let Some(surface) = super::mapped_keys::active_desktop_surface(foreground) {
             let mods = current_modifiers();
+            let os_key_already_down = down && is_down(VIRTUAL_KEY(event.vkCode as u16));
             let action = DESKTOP_GRAB.with(|grab| {
                 grab.borrow_mut().handle(
                     surface.0 as isize,
@@ -727,9 +788,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                         vk: event.vkCode,
                         scan: event.scanCode,
                         flags: event.flags.0,
+                        repeat: false,
                     },
                     down,
                     mods,
+                    os_key_already_down,
                 )
             });
             match action {
@@ -744,8 +807,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                     return LRESULT(1);
                 }
                 DesktopGrabAction::ForwardToRemote(keys) => {
-                    anyremote_debug_client::set_hook_held_key(event.vkCode as u16, down);
                     for key in keys {
+                        let key_up = matches!(key.msg, WM_KEYUP | WM_SYSKEYUP);
+                        if key_up {
+                            anyremote_debug_client::note_hook_posted_key_up(key.vk as u16);
+                            anyremote_debug_client::set_hook_held_key(key.vk as u16, false);
+                        } else {
+                            anyremote_debug_client::set_hook_held_key(key.vk as u16, true);
+                        }
                         post_desktop_key(surface, key);
                     }
                     return LRESULT(1);

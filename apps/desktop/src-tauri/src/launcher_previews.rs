@@ -670,12 +670,7 @@ unsafe extern "system" fn anchor_proc(
                 }
                 return LRESULT(0);
             }
-            WM_SYSCOMMAND
-                if matches!(
-                    (word.0 & 0xfff0) as u32,
-                    SC_RESTORE | SC_MINIMIZE
-                ) =>
-            {
+            WM_SYSCOMMAND if matches!((word.0 & 0xfff0) as u32, SC_RESTORE | SC_MINIMIZE) => {
                 if !data.is_null() {
                     dispatch_anchor_click(hwnd, &*data);
                 }

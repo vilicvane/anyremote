@@ -957,16 +957,24 @@ async fn finish_desktop_exit(
     let task_view = app
         .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
         .map(|tv| tv.inner().clone());
-    if let Some(tv) = &task_view {
-        tv.leave_without_window(backend_id);
-    }
+    // When saved windows exist, restore and focus the primary window BEFORE
+    // leaving the remote virtual desktop so `leave_for_window` moves the
+    // window onto the origin desktop and activates it without surrendering
+    // foreground lock first.
     if let Some(remote) = restore_session
         && let Ok(Some(presented)) = remote.restore_after_desktop_close().await
     {
-        if let Some(tv) = task_view {
-            let _ = remote.focus_presented(&presented, tv, 0, || true).await;
+        if let Some(tv) = &task_view {
+            let _ = remote
+                .focus_presented(&presented, tv.clone(), 0, || true)
+                .await;
+            tv.leave_without_window(backend_id);
         }
         remote.restore_parked_after_desktop().await;
+        return;
+    }
+    if let Some(tv) = &task_view {
+        tv.leave_without_window(backend_id);
     }
 }
 
@@ -1057,11 +1065,36 @@ pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplis
                         let backend_id = remote.backend_id().to_owned();
                         let local = local.to_owned();
                         let _exit_guard = remote.begin_explicit_desktop_exit();
+                        // SAFETY: grants foreground transfer right while the
+                        // fullscreen desktop viewer still owns local foreground.
+                        unsafe {
+                            let _ =
+                                windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                    windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                                );
+                        }
+                        let task_view = handle
+                            .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+                            .map(|tv| tv.inner().clone());
+                        // If windows were mapped before entering desktop mode,
+                        // transition directly from desktop -> primary window
+                        // while preserving foreground rights across the Task View
+                        // switch back to the origin desktop.
+                        if let Ok(Some(presented)) = remote.restore_from_desktop().await {
+                            if let Some(tv) = &task_view {
+                                let _ = remote
+                                    .focus_presented(&presented, tv.clone(), 0, || true)
+                                    .await;
+                                tv.leave_without_window(&backend_id);
+                            }
+                            remote.restore_parked_after_desktop().await;
+                            continue;
+                        }
                         if let Err(error) = remote.select_display(&local, false).await {
                             diagnostic!("Cannot unmap display from taskbar menu: {error}");
                             continue;
                         }
-                        finish_desktop_exit(&handle, &backend_id, Some(remote)).await;
+                        finish_desktop_exit(&handle, &backend_id, None).await;
                     }
                 }
             }

@@ -1041,8 +1041,9 @@ pub struct TransientProfileLease {
 }
 
 impl TransientProfileLease {
-    /// Enable one registered language of our hidden TIP if none is enabled yet.
-    /// Releasing the returned lease disables only the language it enabled.
+    /// Enable registered user languages of our hidden TIP for window-mode
+    /// remote text sessions. Dropping the last lease disables all enabled
+    /// languages of our hidden TIP and switches away if it was active.
     pub fn acquire_for_thread(tid: u32) -> Self {
         let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let guard = if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) == 0 {
@@ -1055,13 +1056,33 @@ impl TransientProfileLease {
         ACTIVE_PROFILE_LEASES.fetch_add(1, Ordering::AcqRel);
         Self { guard: Some(guard) }
     }
+
+    /// Cleanly disable every enabled language profile of our hidden TIP for
+    /// the current user when no active lease is held (for example on host
+    /// startup after a prior ungraceful exit, or on entering Full Desktop mode
+    /// where the remote desktop uses its own native IMEs).
+    pub fn disable_all_for_current_user() {
+        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) == 0 {
+            let _ = TransientProfileGuard::run_sta(|| {
+                TransientProfileGuard::try_disable_all(Vec::new())
+            });
+        }
+    }
 }
 
 impl Drop for TransientProfileLease {
     fn drop(&mut self) {
         let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = ACTIVE_PROFILE_LEASES.fetch_sub(1, Ordering::AcqRel) - 1;
         drop(self.guard.take());
-        ACTIVE_PROFILE_LEASES.fetch_sub(1, Ordering::AcqRel);
+        if remaining == 0 {
+            // Ensure no stale enabled language profile (e.g. from an earlier
+            // ungraceful restart) lingers in the user's Win+Space switcher.
+            let _ = TransientProfileGuard::run_sta(|| {
+                TransientProfileGuard::try_disable_all(Vec::new())
+            });
+        }
     }
 }
 
@@ -1201,34 +1222,134 @@ impl TransientProfileGuard {
                         &mut profile,
                     )
                     .is_ok()
-                    && !profiles
-                        .IsEnabledLanguageProfile(&CLSID, lang, &PROFILE)
-                        .is_ok_and(|yes| yes.as_bool())
-                    && profiles
-                        .EnableLanguageProfile(&CLSID, lang, &PROFILE, true)
-                        .is_ok()
                 {
-                    enabled_by_us.push(lang);
+                    let already_enabled = profiles
+                        .IsEnabledLanguageProfile(&CLSID, lang, &PROFILE)
+                        .is_ok_and(|yes| yes.as_bool());
+                    if already_enabled
+                        || profiles
+                            .EnableLanguageProfile(&CLSID, lang, &PROFILE, true)
+                            .is_ok()
+                    {
+                        enabled_by_us.push(lang);
+                    }
                 }
             }
             enabled_by_us
         }
     }
 
-    fn try_disable_all(langs: Vec<u16>) {
+    fn try_disable_all(mut langs: Vec<u16>) {
         use crate::service_support::{CLSID, PROFILE};
         use windows::Win32::{
-            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-            UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfiles},
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+            UI::{
+                Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL},
+                TextServices::{
+                    CLSID_TF_InputProcessorProfiles, GUID_TFCAT_TIP_KEYBOARD,
+                    ITfInputProcessorProfileMgr, ITfInputProcessorProfiles,
+                    TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ENABLED,
+                    TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORSESSION,
+                },
+            },
         };
-        // SAFETY: STA COM call disabling only the profiles transiently enabled above.
+        use windows::core::Interface;
+        // SAFETY: STA COM calls scoped to this helper thread; disables only
+        // our own hidden `(CLSID, PROFILE)` entries and switches away first if
+        // our TIP happens to be the session's active keyboard profile.
         unsafe {
-            if let Ok(profiles) = CoCreateInstance::<_, ITfInputProcessorProfiles>(
+            let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
                 &CLSID_TF_InputProcessorProfiles,
                 None,
                 CLSCTX_INPROC_SERVER,
-            ) {
-                for lang in langs {
+            ) else {
+                return;
+            };
+            let Ok(profiles) = mgr.cast::<ITfInputProcessorProfiles>() else {
+                return;
+            };
+
+            let mut active = TF_INPUTPROCESSORPROFILE::default();
+            if mgr
+                .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)
+                .is_ok()
+                && active.clsid == CLSID
+            {
+                let mut fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
+                let mut same_lang_fallback: Option<TF_INPUTPROCESSORPROFILE> = None;
+                if let Ok(enumerator) = mgr.EnumProfiles(0) {
+                    for _ in 0..512 {
+                        let mut items = [TF_INPUTPROCESSORPROFILE::default()];
+                        let mut fetched = 0u32;
+                        if enumerator.Next(&mut items, &mut fetched).is_err() || fetched == 0 {
+                            break;
+                        }
+                        let item = items[0];
+                        if item.clsid == CLSID
+                            || item.catid != GUID_TFCAT_TIP_KEYBOARD
+                            || (item.dwFlags & TF_IPP_FLAG_ENABLED) == 0
+                        {
+                            continue;
+                        }
+                        if item.langid == active.langid && same_lang_fallback.is_none() {
+                            same_lang_fallback = Some(item);
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(item);
+                        }
+                    }
+                }
+                if let Some(target) = same_lang_fallback.or(fallback) {
+                    let _ = (mgr.vtable().ActivateProfile)(
+                        mgr.as_raw(),
+                        target.dwProfileType,
+                        target.langid,
+                        &target.clsid,
+                        &target.guidProfile,
+                        target.hkl,
+                        TF_IPPMF_FORSESSION | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+                    );
+                }
+            }
+
+            // Merge every registered/loaded language so stale Enable=1 entries
+            // from any prior ungraceful host exit are also cleaned up.
+            let mut ptr = std::ptr::null_mut();
+            let mut count = 0u32;
+            if profiles.GetLanguageList(&mut ptr, &mut count).is_ok() {
+                if !ptr.is_null() && count > 0 {
+                    let slice = std::slice::from_raw_parts(ptr, (count as usize).min(64));
+                    for &lang in slice {
+                        if lang != 0 && !langs.contains(&lang) {
+                            langs.push(lang);
+                        }
+                    }
+                }
+                CoTaskMemFree(Some(ptr.cast()));
+            }
+            let mut hkls = [HKL::default(); 32];
+            let hkl_count = GetKeyboardLayoutList(Some(&mut hkls));
+            if hkl_count > 0 {
+                for hkl in &hkls[..(hkl_count as usize).min(hkls.len())] {
+                    let lang = (hkl.0 as usize & 0xffff) as u16;
+                    if lang != 0 && !langs.contains(&lang) {
+                        langs.push(lang);
+                    }
+                }
+            }
+            if let Ok(cur) = profiles.GetCurrentLanguage()
+                && cur != 0
+                && !langs.contains(&cur)
+            {
+                langs.push(cur);
+            }
+
+            for lang in langs {
+                if profiles
+                    .IsEnabledLanguageProfile(&CLSID, lang, &PROFILE)
+                    .is_ok_and(|yes| yes.as_bool())
+                {
                     let _ = profiles.EnableLanguageProfile(&CLSID, lang, &PROFILE, false);
                 }
             }

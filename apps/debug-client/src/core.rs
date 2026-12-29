@@ -2233,9 +2233,7 @@ impl ClientCore {
                         now,
                     )?;
                 }
-                if *client_identity
-                    && let Some(name) = self.client_device_name.clone()
-                {
+                if *client_identity && let Some(name) = self.client_device_name.clone() {
                     self.control(0, Command::IdentifyClient { name }, now)?;
                 }
                 self.control(0, Command::WindowsSessionStatus, now)?;
@@ -2919,7 +2917,9 @@ fn local_client_hostname() -> Option<String> {
     #[cfg(windows)]
     {
         use windows::{
-            Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
+            Win32::System::SystemInformation::{
+                ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+            },
             core::PWSTR,
         };
         let mut len = 0u32;

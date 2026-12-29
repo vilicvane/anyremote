@@ -227,6 +227,7 @@ fn dispatch_activation(token: &str) {
         let mut map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(token)
     }) else {
+        diagnostic!("Toast activation ignored (no active metadata for token={token})");
         return;
     };
     {
@@ -255,7 +256,11 @@ fn dispatch_activation(token: &str) {
                         diagnostic!("Notification window open failed: {err}");
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    diagnostic!(
+                        "Remote notification activated with no matching window to open (token={tok})"
+                    );
+                }
                 Err(err) => {
                     diagnostic!("Remote notification activation failed: {err}");
                 }
@@ -495,10 +500,9 @@ pub(crate) fn remove(attempt: u64, notification_id: u32) {
         let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&(group.clone(), notification_id));
     }
-    {
-        let mut meta_map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
-        meta_map.retain(|_, m| !(m.group == group && m.notification_id == notification_id));
-    }
+    // Intentionally keep `active_meta` bounded until activation, user dismiss,
+    // or `clear_attempt`: clicking a Toast banner right as the remote app
+    // replaces or auto-clears it must still route the activation cleanly.
     if let Ok(history) = ToastNotificationManager::History() {
         let _ = history.RemoveGroupedTagWithId(
             &HSTRING::from(&tag),

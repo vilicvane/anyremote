@@ -412,6 +412,11 @@ fn failed_cleanup(failure: Option<&Failure>) -> CleanupResult {
 
 impl TextHost {
     pub fn new(installation: Option<PathBuf>) -> Self {
+        if installation.as_ref().is_some_and(|dll| dll.is_file()) {
+            // Clean up any stale enabled flag left behind in HKCU if a prior
+            // host process terminated while a client was connected.
+            TransientProfileLease::disable_all_for_current_user();
+        }
         Self {
             installation,
             next_generation: 1,
@@ -427,8 +432,9 @@ impl TextHost {
     }
 
     /// Proactively warm the session-scoped transient TSF TIP profile when a
-    /// client connects so `ctfmon.exe` propagates the enabled profile across
-    /// already-running applications before the first `TextCommand::Open`.
+    /// client connects in window mode so `ctfmon.exe` propagates the enabled
+    /// profile across already-running applications before the first
+    /// `TextCommand::Open`.
     pub fn acquire_profile_lease(&mut self) {
         if self.profile_lease.is_none()
             && self.installation.as_ref().is_some_and(|dll| dll.is_file())
@@ -439,7 +445,10 @@ impl TextHost {
 
     pub fn release_profile_lease(&mut self) {
         if self.lease.is_none() {
-            self.profile_lease = None;
+            let had_lease = self.profile_lease.take().is_some();
+            if !had_lease && self.installation.as_ref().is_some_and(|dll| dll.is_file()) {
+                TransientProfileLease::disable_all_for_current_user();
+            }
         }
     }
 

@@ -56,6 +56,7 @@ impl Runtime {
                 let snapshot = target.snapshot()?;
                 if self.input_broker.is_some() {
                     self.begin_broker_bind(connection, request.id, target, snapshot)?;
+                    self.sync_text_profile_lease();
                     return Ok(true);
                 }
                 let display = info(&snapshot);
@@ -85,6 +86,7 @@ impl Runtime {
                     })),
                 });
                 self.media_routes.bind(identity.id, &self.worker)?;
+                self.sync_text_profile_lease();
                 self.advance_input_scene("desktop attachment committed");
                 self.control_event(
                     connection,
