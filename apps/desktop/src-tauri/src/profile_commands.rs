@@ -185,7 +185,7 @@ pub(crate) async fn pair_remote_profile(
             .parse()
             .ok()
             .filter(|addr: &SocketAddr| addr.port() != 0)
-            .ok_or("请输入有效的连接地址（例如 192.168.1.10:47990）或粘贴 anyremote://pair?... 配对链接。")?;
+            .ok_or("请输入有效的连接地址（例如 192.168.1.10:24946）或粘贴 anyremote://pair?... 配对链接。")?;
         let code = if !draft.pairing_code.trim().is_empty() {
             draft.pairing_code.trim().to_owned()
         } else {

@@ -118,7 +118,7 @@ fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
     let config = RemoteConfig::profile(
         "windows".into(),
         "First".into(),
-        "127.0.0.1:47990".parse().unwrap(),
+        "127.0.0.1:24946".parse().unwrap(),
         PathBuf::new(),
     );
     let attempt = Attempt(3);
@@ -188,7 +188,7 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
     let config = RemoteConfig::profile(
         "windows".into(),
         "First".into(),
-        "127.0.0.1:47990".parse().unwrap(),
+        "127.0.0.1:24946".parse().unwrap(),
         PathBuf::new(),
     )
     .with_mapped_tray_icons(vec!["1002".into()]);
@@ -273,7 +273,7 @@ fn projected_ids_keep_host_precision_and_only_independent_windows_are_candidates
     let config = RemoteConfig::profile(
         "windows".into(),
         "First".into(),
-        "127.0.0.1:47990".parse().unwrap(),
+        "127.0.0.1:24946".parse().unwrap(),
         PathBuf::new(),
     );
     let attempt = Attempt(2);

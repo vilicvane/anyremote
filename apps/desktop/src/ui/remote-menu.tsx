@@ -8,7 +8,6 @@ import {
   MonitorUp,
   Pencil,
   Plug,
-  Settings2,
   Unplug,
 } from 'lucide-react';
 import type {
@@ -34,7 +33,6 @@ interface RemoteMenuProps {
   onDisconnect?: (id: string) => void;
   onReturn?: (token: string) => void;
   onEdit?: () => void;
-  onManage?: () => void;
   onInteract?: () => void;
   onDismiss: () => void;
 }
@@ -104,7 +102,6 @@ export function RemoteMenu({
   onDisconnect,
   onReturn,
   onEdit,
-  onManage,
   onInteract,
   onDismiss,
 }: RemoteMenuProps) {
@@ -137,8 +134,7 @@ export function RemoteMenu({
     !connect &&
     !disconnect &&
     !handoff &&
-    !onEdit &&
-    !onManage;
+    !onEdit;
 
   useLayoutEffect(() => {
     const root = panel.current;
@@ -291,7 +287,7 @@ export function RemoteMenu({
             </div>
           );
         })}
-        {(connect || disconnect || handoff || onEdit || onManage) && (
+        {(connect || disconnect || handoff || onEdit) && (
           <div className="remote-menu-commands">
             {connect && (
               <button
@@ -347,18 +343,6 @@ export function RemoteMenu({
                 <Pencil aria-hidden="true" />
                 <span className="launcher-title">
                   {t.remoteMenu.editConfig}
-                </span>
-              </button>
-            )}
-            {onManage && (
-              <button
-                type="button"
-                className="launcher-row launcher-action"
-                onClick={onManage}
-              >
-                <Settings2 aria-hidden="true" />
-                <span className="launcher-title">
-                  {t.remoteMenu.manageRemotes}
                 </span>
               </button>
             )}

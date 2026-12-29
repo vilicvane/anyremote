@@ -914,7 +914,7 @@ describe('Windows Remote launcher', () => {
     });
     await user.click(screen.getByRole('button', { name: '添加远端' }));
     await user.type(screen.getByLabelText('名称'), '工作站');
-    await user.type(screen.getByLabelText('连接地址'), '192.0.2.4:47990');
+    await user.type(screen.getByLabelText('连接地址'), '192.0.2.4:24946');
     const identity = screen.getByRole('button', { name: '选择身份文件' });
     await user.click(screen.getByRole('button', { name: '保存并连接' }));
     expect(identity).toHaveFocus();
@@ -930,7 +930,7 @@ describe('Windows Remote launcher', () => {
     await user.click(screen.getByRole('button', { name: '保存并连接' }));
     expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
       name: '工作站',
-      address: '192.0.2.4:47990',
+      address: '192.0.2.4:24946',
       identityPath: 'C:/test/workstation.json',
       autoConnect: true,
       appearance: {
@@ -948,7 +948,7 @@ describe('Windows Remote launcher', () => {
     const profile = {
       id: 'remote-1',
       name: '工作站',
-      address: '192.0.2.4:47990',
+      address: '192.0.2.4:24946',
       identityPath: 'C:/test/workstation.json',
       autoConnect: true,
     };
@@ -1027,7 +1027,7 @@ describe('Windows Remote launcher', () => {
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('remote-2');
 
     await user.click(groupMenu('工作站'));
-    await user.click(screen.getByRole('button', { name: '断开连接' }));
+    await user.click(screen.getByRole('button', { name: '断开' }));
     expect(gateway.remotes.disconnect).toHaveBeenCalledExactlyOnceWith(
       'remote-1',
     );
@@ -1895,7 +1895,7 @@ describe('online pairing and unified local server panel', () => {
       async (draft: PairRemoteDraft): Promise<RemoteProfile> => ({
         id: 'paired-1',
         name: draft.name ?? '客厅主机',
-        address: '192.168.1.25:47990',
+        address: '192.168.1.25:24946',
         identityPath: 'C:/managed/paired-1.json',
         autoConnect: draft.autoConnect,
       }),
@@ -1905,7 +1905,7 @@ describe('online pairing and unified local server panel', () => {
         path,
         isBundle: true,
         suggestedName: '工作室渲染机',
-        suggestedAddress: '10.0.0.8:47990',
+        suggestedAddress: '10.0.0.8:24946',
       }),
     );
     Object.assign(gateway.remotes, { pair, inspectIdentity });
@@ -1923,7 +1923,7 @@ describe('online pairing and unified local server panel', () => {
     ).toBeInTheDocument();
 
     const uri =
-      'anyremote://pair?addr=192.168.1.25:47990&fp=abcd1234&code=wxyz-2345-6789&name=%E5%AE%A2%E5%8E%85%E4%B8%BB%E6%9C%BA';
+      'anyremote://pair?addr=192.168.1.25:24946&fp=abcd1234&code=wxyz-2345-6789&name=%E5%AE%A2%E5%8E%85%E4%B8%BB%E6%9C%BA';
     const addrField = screen.getByLabelText('地址或链接');
     fireEvent.change(addrField, { target: { value: uri } });
     expect(screen.getByLabelText('一次性配对码')).toHaveValue('WXYZ-2345-6789');
@@ -1955,11 +1955,11 @@ describe('online pairing and unified local server panel', () => {
     await waitFor(() =>
       expect(screen.getByLabelText('名称')).toHaveValue('工作室渲染机'),
     );
-    expect(screen.getByLabelText('连接地址')).toHaveValue('10.0.0.8:47990');
+    expect(screen.getByLabelText('连接地址')).toHaveValue('10.0.0.8:24946');
     await user.click(screen.getByRole('button', { name: '保存并连接' }));
     expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
       name: '工作室渲染机',
-      address: '10.0.0.8:47990',
+      address: '10.0.0.8:24946',
       identityPath: 'C:/downloads/studio.anyremote.json',
       autoConnect: true,
       appearance: {
@@ -1976,7 +1976,7 @@ describe('online pairing and unified local server panel', () => {
       config: {
         enabled: false,
         serverName: 'WORKSTATION',
-        listenAddress: '0.0.0.0:47990',
+        listenAddress: '0.0.0.0:24946',
         allowDesktop: true,
         allowAppSearch: true,
         allowLaunchByPath: false,
@@ -1991,7 +1991,7 @@ describe('online pairing and unified local server panel', () => {
       statusDetail: '本机被控未开启',
       autoStartUserLogin: false,
       serverFingerprint: '0123456789abcdef0123456789abcdef',
-      candidateAddresses: ['192.168.1.50:47990'],
+      candidateAddresses: ['192.168.1.50:24946'],
       activeClientCount: 0,
       activePairing: null,
       authorizedClients: [
@@ -2037,8 +2037,8 @@ describe('online pairing and unified local server panel', () => {
           ...serverState,
           activePairing: {
             code: 'ABCD-EFGH-JKLM',
-            uri: 'anyremote://pair?addr=192.168.1.50:47990&fp=0123&code=ABCD-EFGH-JKLM&name=WORKSTATION',
-            addresses: ['192.168.1.50:47990'],
+            uri: 'anyremote://pair?addr=192.168.1.50:24946&fp=0123&code=ABCD-EFGH-JKLM&name=WORKSTATION',
+            addresses: ['192.168.1.50:24946'],
             expiresAtMs: Date.now() + 300_000,
           },
         };
@@ -2398,7 +2398,7 @@ describe('online pairing and unified local server panel', () => {
       config: {
         enabled: true,
         serverName: 'WORK-PC',
-        listenAddress: '0.0.0.0:47990',
+        listenAddress: '0.0.0.0:24946',
         allowDesktop: true,
         allowAppSearch: true,
         allowLaunchByPath: false,
@@ -2413,7 +2413,7 @@ describe('online pairing and unified local server panel', () => {
       statusDetail: '',
       autoStartUserLogin: true,
       serverFingerprint: '0123456789abcdef0123456789abcdef',
-      candidateAddresses: ['192.168.1.50:47990'],
+      candidateAddresses: ['192.168.1.50:24946'],
       activeClientCount: 0,
       activePairing: null,
       authorizedClients: [],

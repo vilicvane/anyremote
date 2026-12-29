@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Identity', 'Host', 'Client')]
     [string]$Mode = 'Client',
-    [string]$Endpoint = '127.0.0.1:47990',
+    [string]$Endpoint = '127.0.0.1:24946',
     [string]$IdentityDirectory,
     [UInt64[]]$Window = @(),
     [UInt64[]]$AppWindow = @(),

@@ -164,9 +164,7 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle) {
         }
     }
     #[cfg(windows)]
-    if SHORTCUT_UNAVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
-        report_shortcut_unavailable(app);
-    }
+    refresh_tray_tooltip(app);
 }
 
 pub fn initialize(
@@ -706,20 +704,30 @@ fn round_native_corners(window: &WebviewWindow) -> Result<(), Box<dyn std::error
 }
 
 #[cfg(windows)]
-fn report_shortcut_unavailable(app: &AppHandle) {
-    let tip = match (
-        anyremote_debug_client::ui_locale(),
-        hotkey::active_shortcut_label(),
-    ) {
-        (anyremote_debug_client::UiLocale::ZhCn, Some(label)) => {
-            format!("AnyRemote · {label} 不可用")
-        }
-        (anyremote_debug_client::UiLocale::En, Some(label)) => {
-            format!("AnyRemote · {label} unavailable")
-        }
-        _ => "AnyRemote".into(),
-    };
+pub(crate) fn refresh_tray_tooltip(app: &AppHandle) {
+    let locale = anyremote_debug_client::ui_locale();
+    let mut parts = vec!["AnyRemote".to_owned()];
+    if SHORTCUT_UNAVAILABLE.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(label) = hotkey::active_shortcut_label()
+    {
+        parts.push(match locale {
+            anyremote_debug_client::UiLocale::ZhCn => format!("{label} 不可用"),
+            anyremote_debug_client::UiLocale::En => format!("{label} unavailable"),
+        });
+    }
+    if crate::tray_menu::has_update_badge() {
+        parts.push(match locale {
+            anyremote_debug_client::UiLocale::ZhCn => "本机被控服务有可用更新".to_owned(),
+            anyremote_debug_client::UiLocale::En => "Local server update available".to_owned(),
+        });
+    }
+    let tip = parts.join(" · ");
     crate::tray_menu::set_tooltip(app, &tip);
+}
+
+#[cfg(windows)]
+fn report_shortcut_unavailable(app: &AppHandle) {
+    refresh_tray_tooltip(app);
 }
 
 #[cfg(windows)]

@@ -110,24 +110,24 @@ describe('remote group menu', () => {
   it('keeps a pending desktop open without repeating the request and allows keyboard exit', async () => {
     const user = userEvent.setup();
     const menu = props();
-    const manage = vi.fn();
-    const view = render(<RemoteMenu {...menu} onManage={manage} />);
+    const edit = vi.fn();
+    const view = render(<RemoteMenu {...menu} onEdit={edit} />);
     await user.keyboard('{Enter}');
     view.rerender(
-      <RemoteMenu {...menu} onManage={manage} pending={new Set(['main'])} />,
+      <RemoteMenu {...menu} onEdit={edit} pending={new Set(['main'])} />,
     );
     expect(screen.getByText('正在打开桌面…')).toBeVisible();
     expect(screen.getByRole('button', { name: '打开桌面' })).toHaveFocus();
     await user.keyboard('{Enter}{ArrowDown}');
     expect(menu.onDisplay).toHaveBeenCalledTimes(1);
-    const settings = screen.getByRole('button', { name: '管理远端' });
-    expect(settings).toHaveFocus();
+    const editButton = screen.getByRole('button', { name: '编辑' });
+    expect(editButton).toHaveFocus();
     await user.tab();
     expect(screen.getByRole('button', { name: '返回列表' })).toHaveFocus();
     await user.tab({ shift: true });
-    expect(settings).toHaveFocus();
+    expect(editButton).toHaveFocus();
     await user.keyboard('{Enter}');
-    expect(manage).toHaveBeenCalledOnce();
+    expect(edit).toHaveBeenCalledOnce();
   });
 
   it('revokes desktop commands offline and preserves a restricted session’s real handoff', async () => {
@@ -256,16 +256,21 @@ describe('remote group menu', () => {
     expect(toggleTray).toHaveBeenLastCalledWith({ ...trayOne, mapped: true });
   });
 
-  it('offers direct remote configuration editing when onEdit is supplied', async () => {
+  it('offers direct single-word Edit and Disconnect actions in the remote menu', async () => {
     const user = userEvent.setup();
     const menu = props();
     const onEdit = vi.fn();
-    const onManage = vi.fn();
-    render(<RemoteMenu {...menu} onEdit={onEdit} onManage={onManage} />);
-    const edit = screen.getByRole('button', { name: '编辑配置' });
-    await user.click(edit);
+    const onDisconnect = vi.fn();
+    render(
+      <RemoteMenu {...menu} onEdit={onEdit} onDisconnect={onDisconnect} />,
+    );
+    expect(
+      screen.queryByRole('button', { name: /管理|Manage/ }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '编辑' }));
     expect(onEdit).toHaveBeenCalledOnce();
-    expect(onManage).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '断开' }));
+    expect(onDisconnect).toHaveBeenCalledExactlyOnceWith('studio');
   });
 
   it('localizes Rust connection status descriptions in English mode', () => {

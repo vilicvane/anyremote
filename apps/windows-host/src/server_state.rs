@@ -69,7 +69,7 @@ impl Default for ServerConfig {
         Self {
             enabled: false,
             server_name,
-            listen_address: "0.0.0.0:47990".to_owned(),
+            listen_address: "0.0.0.0:24946".to_owned(),
             allow_desktop: true,
             allow_app_search: true,
             allow_launch_by_path: false,
@@ -437,7 +437,7 @@ mod tests {
             unix_now_ms()
         ));
         let mut watch = DirectoryWatch::start(&dir)?;
-        let tracker = HostStatusTracker::new(dir.clone(), "0.0.0.0:47990".into())?;
+        let tracker = HostStatusTracker::new(dir.clone(), "0.0.0.0:24946".into())?;
 
         tokio::time::timeout(Duration::from_secs(3), watch.receiver.changed())
             .await
@@ -445,7 +445,7 @@ mod tests {
 
         let raw = fs::read(dir.join(HOST_STATUS_FILE))?;
         let status: HostStatus = serde_json::from_slice(&raw)?;
-        assert_eq!(status.listen, "0.0.0.0:47990");
+        assert_eq!(status.listen, "0.0.0.0:24946");
         assert!(status.active_clients.is_empty());
 
         fs::write(dir.join(STOP_HOST_SIGNAL), b"stop")?;

@@ -878,7 +878,7 @@ export function ServerPanel({
                         id={`${id}-srv-listen`}
                         value={listenAddress}
                         onChange={(e) => setListenAddress(e.target.value)}
-                        placeholder="0.0.0.0:47990"
+                        placeholder="0.0.0.0:24946"
                         autoComplete="off"
                         spellCheck={false}
                       />

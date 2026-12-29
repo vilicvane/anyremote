@@ -1704,7 +1704,6 @@ export function Launcher({
                     })
                 : undefined
             }
-            onManage={profiles ? () => navigateRemotePage('manage') : undefined}
             onConnect={
               profiles
                 ? (backendId) =>

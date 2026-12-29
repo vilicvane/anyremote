@@ -9,7 +9,7 @@ param(
     [string]$Record,
     [string]$SessionRecord,
     [string]$AppId = 'Appid: AnyRemote.Lab.Tabs.Source',
-    [ValidateRange(1024, 65535)][int]$AppPort = 47990,
+    [ValidateRange(1024, 65535)][int]$AppPort = 24946,
     [ValidateRange(1024, 65535)][int]$PreviewPort = 48765,
     [switch]$NoClient,
     [switch]$Frameless

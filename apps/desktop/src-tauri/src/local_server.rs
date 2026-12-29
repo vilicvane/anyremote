@@ -140,7 +140,7 @@ impl Default for ServerConfig {
         Self {
             enabled: false,
             server_name,
-            listen_address: "0.0.0.0:47990".to_owned(),
+            listen_address: "0.0.0.0:24946".to_owned(),
             allow_desktop: true,
             allow_app_search: true,
             allow_launch_by_path: false,
@@ -1024,7 +1024,7 @@ fn candidate_endpoints(listen: &str) -> Vec<String> {
     let port = listen
         .parse::<SocketAddr>()
         .map(|a| a.port())
-        .unwrap_or(47990);
+        .unwrap_or(24946);
     if let Ok(addr) = listen.parse::<SocketAddr>()
         && !addr.ip().is_unspecified()
     {
@@ -1189,6 +1189,7 @@ impl LocalServer {
         let user_dir = self.user_root.clone();
         let svc_dir = Path::new(SERVICE_ROOT).join("state");
         let thread = std::thread::spawn(move || {
+            sync_tray_update_badge(&app);
             let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
             let mut watches = Vec::new();
             for dir in [user_dir, svc_dir] {
@@ -1216,6 +1217,7 @@ impl LocalServer {
                 let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
                 let watch_idx = idx.saturating_sub(1);
                 if idx >= 1 && watch_idx < watches.len() {
+                    sync_tray_update_badge(&app);
                     let _ = app.emit("local-server-changed", ());
                     // SAFETY: re-arm notification handle before next wait iteration.
                     if unsafe { FindNextChangeNotification(watches[watch_idx]) }.is_err() {
@@ -1429,7 +1431,7 @@ impl LocalServer {
         let primary_addr = candidate_addresses
             .first()
             .cloned()
-            .unwrap_or_else(|| "127.0.0.1:47990".to_owned());
+            .unwrap_or_else(|| "127.0.0.1:24946".to_owned());
 
         let now = unix_now_ms();
         let live_expiry = trust.active_pairing_expiry_ms();
@@ -1512,7 +1514,7 @@ impl LocalServer {
             .parse()
             .ok()
             .filter(|a: &SocketAddr| a.port() != 0)
-            .ok_or("监听地址格式无效，请输入例如 0.0.0.0:47990。")?;
+            .ok_or("监听地址格式无效，请输入例如 0.0.0.0:24946。")?;
 
         if let Some(autostart) = draft.auto_start_user_login {
             set_user_autostart(autostart)?;
@@ -1864,8 +1866,20 @@ pub(crate) async fn setup_local_server_service(
 ) -> Result<LocalServerSnapshot, String> {
     authorize(&view, None)?;
     let snapshot = server.setup_service(draft).await?;
+    crate::tray_menu::set_update_badge(
+        view.app_handle(),
+        snapshot.exclusive_readiness.service_update_available,
+    );
     server.restart_watcher(view.app_handle());
     Ok(snapshot)
+}
+
+pub(crate) fn sync_tray_update_badge(app: &AppHandle) {
+    let available = app
+        .try_state::<LocalServer>()
+        .and_then(|server| server.snapshot().ok())
+        .is_some_and(|snapshot| snapshot.exclusive_readiness.service_update_available);
+    crate::tray_menu::set_update_badge(app, available);
 }
 
 pub(crate) fn has_active_client(app: &AppHandle) -> bool {
@@ -1915,7 +1929,7 @@ mod tests {
         assert!(trust.active_pairing_expiry_ms().is_some());
 
         let (client, bundle) = trust
-            .issue_pairing_bundle("Laptop", vec!["192.168.1.9:47990".to_owned()])
+            .issue_pairing_bundle("Laptop", vec!["192.168.1.9:24946".to_owned()])
             .expect("issue bundle");
         assert_eq!(bundle.name, "LAB-HOST");
         assert_eq!(trust.list_clients().expect("list").len(), 1);

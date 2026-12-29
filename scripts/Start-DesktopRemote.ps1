@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $address = $null
 if (-not [Net.IPEndPoint]::TryParse($Endpoint, [ref]$address) -or $address.Port -eq 0) {
-    throw 'Endpoint must be an IP address and a nonzero UDP port, for example 127.0.0.1:47990 or [::1]:47990.'
+    throw 'Endpoint must be an IP address and a nonzero UDP port, for example 127.0.0.1:24946 or [::1]:24946.'
 }
 if (-not (Test-Path -LiteralPath $ClientIdentity -PathType Leaf)) {
     throw 'Client identity file not found. Use the client.json issued for this host.'

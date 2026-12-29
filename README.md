@@ -52,7 +52,7 @@ Rolling `latest` builds are updated automatically from `main`; versioned `v*` ta
 - **Windows 10 / 11** (`x64` or `arm64`)
 - **Host PC**: Windows Pro / Enterprise / Education (Remote Desktop Services `TermService` is required for the exclusive virtual session service)
 - **Client PC**: Any Windows 10 / 11 edition with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11)
-- Network connectivity between client and host over UDP (default port `47990`, e.g. LAN or Tailscale)
+- Network connectivity between client and host over UDP (default port `24946`, e.g. LAN or Tailscale)
 
 ### 1. Set Up the Host PC
 
@@ -67,7 +67,7 @@ Rolling `latest` builds are updated automatically from `main`; versioned `v*` ta
 
 1. Install and launch **AnyRemote** on your client Windows PC.
 2. Open **Settings → Remotes → Add Remote**:
-   - **Pairing Code**: Paste the `anyremote://pair?...` link (or enter `host-ip:47990` + the 12-character code) and click **Pair & Connect**.
+   - **Pairing Code**: Paste the `anyremote://pair?...` link (or enter `host-ip:24946` + the 12-character code) and click **Pair & Connect**.
    - **Import Bundle / Identity File**: Select the exported `.anyremote.json` bundle and click **Save & Connect**.
 3. Press **`Win+R`** (or click the AnyRemote tray icon) to open the Launcher, search any remote window or application, and press **`Enter`** to map it directly onto your desktop.
 

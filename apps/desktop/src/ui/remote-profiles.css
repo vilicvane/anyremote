@@ -532,6 +532,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
+  gap: 7px;
   height: 34px;
   padding: 0 13px;
   border: 0;
@@ -686,6 +687,10 @@
   border-radius: 50%;
   background: #f59e0b;
   flex: none;
+}
+
+.launcher-settings-entry .settings-badge-dot {
+  margin-inline-start: 1px;
 }
 
 .server-card {

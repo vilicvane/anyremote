@@ -95,6 +95,8 @@ static HOST_TID: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON_EDGE: AtomicU32 = AtomicU32::new(0);
+static TRAY_UPDATE_BADGE: AtomicBool = AtomicBool::new(false);
+static TRAY_ICON_BADGED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static TRAY_APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static TRAY_TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
@@ -407,14 +409,85 @@ fn primary_tray_icon_edge() -> u32 {
     }
 }
 
-fn create_brand_hicon(edge: u32) -> Option<HICON> {
+/// Stamps a 4x4 supersampled amber update indicator dot (`#F59E0B`) with a
+/// crisp contrast rim onto the top-right corner of the tray icon RGBA buffer.
+fn stamp_update_badge(rgba: &mut [u8], edge: u32) {
+    let size = edge as f32;
+    let r_fill = (size * 0.21).max(2.6);
+    let rim_w = (size * 0.075).max(1.0);
+    let r_outer = r_fill + rim_w;
+    let cx = size - r_outer - 0.35;
+    let cy = r_outer + 0.35;
+
+    let min_x = (cx - r_outer - 1.0).floor().max(0.0) as u32;
+    let max_x = (cx + r_outer + 1.0).ceil().min(size) as u32;
+    let min_y = (cy - r_outer - 1.0).floor().max(0.0) as u32;
+    let max_y = (cy + r_outer + 1.0).ceil().min(size) as u32;
+
+    const SUB: usize = 4;
+    const INV_SAMPLES: f32 = 1.0 / ((SUB * SUB) as f32);
+
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let mut fill_hits = 0u32;
+            let mut rim_hits = 0u32;
+            for sy in 0..SUB {
+                let py = y as f32 + (sy as f32 + 0.5) / SUB as f32;
+                let dy = py - cy;
+                for sx in 0..SUB {
+                    let px = x as f32 + (sx as f32 + 0.5) / SUB as f32;
+                    let dx = px - cx;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= r_fill {
+                        fill_hits += 1;
+                    } else if dist <= r_outer {
+                        rim_hits += 1;
+                    }
+                }
+            }
+            let total_hits = fill_hits + rim_hits;
+            if total_hits == 0 {
+                continue;
+            }
+            let fill_a = fill_hits as f32 * INV_SAMPLES;
+            let rim_a = rim_hits as f32 * INV_SAMPLES * 0.9;
+            // Source-over premultiplied composite of `#F59E0B` fill + dark `#1C1C1C` rim.
+            let src_a = (fill_a + rim_a).min(1.0);
+            let src_r = 245.0 * fill_a + 28.0 * rim_a;
+            let src_g = 158.0 * fill_a + 28.0 * rim_a;
+            let src_b = 11.0 * fill_a + 28.0 * rim_a;
+
+            let idx = ((y * edge + x) as usize) * 4;
+            let dst_a = f32::from(rgba[idx + 3]) / 255.0;
+            let inv_src = 1.0 - src_a;
+            let out_a = src_a + dst_a * inv_src;
+            if out_a <= 0.0005 {
+                rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let out_r = (src_r + f32::from(rgba[idx]) * dst_a * inv_src) / out_a;
+            let out_g = (src_g + f32::from(rgba[idx + 1]) * dst_a * inv_src) / out_a;
+            let out_b = (src_b + f32::from(rgba[idx + 2]) * dst_a * inv_src) / out_a;
+            rgba[idx] = out_r.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = out_g.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = out_b.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn create_brand_hicon(edge: u32, update_badge: bool) -> Option<HICON> {
     let brand = crate::icons::brand();
     let resized = crate::icons::resize_lanczos3(&brand, edge, edge)?;
-    let rgba = resized.rgba();
     let pixel_count = (edge as usize).checked_mul(edge as usize)?;
-    if rgba.len() < pixel_count * 4 {
+    if resized.rgba().len() < pixel_count * 4 {
         return None;
     }
+    let mut rgba_owned = resized.rgba()[..pixel_count * 4].to_vec();
+    if update_badge {
+        stamp_update_badge(&mut rgba_owned, edge);
+    }
+    let rgba = &rgba_owned;
 
     let header = BITMAPV5HEADER {
         bV5Size: size_of::<BITMAPV5HEADER>() as u32,
@@ -494,14 +567,21 @@ fn create_brand_hicon(edge: u32) -> Option<HICON> {
 
 fn ensure_tray_hicon(force_refresh: bool) -> HICON {
     let target_edge = primary_tray_icon_edge();
+    let want_badge = TRAY_UPDATE_BADGE.load(Ordering::Acquire);
     let existing = TRAY_ICON_HANDLE.load(Ordering::Acquire);
     let existing_edge = TRAY_ICON_EDGE.load(Ordering::Acquire);
-    if existing != 0 && !force_refresh && existing_edge == target_edge {
+    let existing_badge = TRAY_ICON_BADGED.load(Ordering::Acquire);
+    if existing != 0
+        && !force_refresh
+        && existing_edge == target_edge
+        && existing_badge == want_badge
+    {
         return HICON(existing as *mut c_void);
     }
-    if let Some(new_icon) = create_brand_hicon(target_edge) {
+    if let Some(new_icon) = create_brand_hicon(target_edge, want_badge) {
         let prev = TRAY_ICON_HANDLE.swap(new_icon.0 as isize, Ordering::AcqRel);
         TRAY_ICON_EDGE.store(target_edge, Ordering::Release);
+        TRAY_ICON_BADGED.store(want_badge, Ordering::Release);
         if prev != 0 {
             // SAFETY: destroys the superseded `HICON` created by `create_brand_hicon`.
             unsafe {
@@ -678,7 +758,22 @@ pub(crate) fn init(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Updates the native system tray icon tooltip text.
+/// Returns whether the native tray icon currently displays the update badge dot.
+pub(crate) fn has_update_badge() -> bool {
+    TRAY_UPDATE_BADGE.load(Ordering::Acquire)
+}
+
+/// Shows or clears the amber update indicator dot on the native system tray icon
+/// and refreshes the tray tooltip to match.
+pub(crate) fn set_update_badge(app: &AppHandle, available: bool) {
+    let prev = TRAY_UPDATE_BADGE.swap(available, Ordering::AcqRel);
+    if prev == available {
+        return;
+    }
+    crate::launcher::refresh_tray_tooltip(app);
+}
+
+/// Updates the native system tray icon tooltip text (and icon if badge/DPI changed).
 pub(crate) fn set_tooltip(app: &AppHandle, tooltip: &str) {
     {
         let slot = TRAY_TOOLTIP.get_or_init(|| Mutex::new("AnyRemote".to_owned()));
@@ -729,6 +824,8 @@ pub(crate) fn shutdown() {
     }
     let icon_raw = TRAY_ICON_HANDLE.swap(0, Ordering::AcqRel);
     TRAY_ICON_EDGE.store(0, Ordering::Release);
+    TRAY_ICON_BADGED.store(false, Ordering::Release);
+    TRAY_UPDATE_BADGE.store(false, Ordering::Release);
     if icon_raw != 0 {
         // SAFETY: destroys owned tray `HICON` created via `CreateIconIndirect`.
         unsafe {
@@ -1559,6 +1656,29 @@ mod tests {
         let truncated = truncate_remote_label(long_name);
         assert_eq!(truncated.chars().count(), MAX_REMOTE_LABEL_CHARS);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn stamps_amber_update_badge_in_top_right_without_touching_bottom_left() {
+        let edge = 32u32;
+        let mut rgba = vec![0u8; (edge * edge * 4) as usize];
+        // Fill bottom-left pixel with known brand blue.
+        let bl = (((edge - 2) * edge + 2) as usize) * 4;
+        rgba[bl..bl + 4].copy_from_slice(&[37, 99, 235, 255]);
+
+        stamp_update_badge(&mut rgba, edge);
+
+        // Bottom-left remains untouched.
+        assert_eq!(&rgba[bl..bl + 4], &[37, 99, 235, 255]);
+        // Center of the top-right update dot is bright amber `#F59E0B`.
+        let r_outer = (edge as f32 * 0.21).max(2.6) + (edge as f32 * 0.075).max(1.0);
+        let cx = (edge as f32 - r_outer - 0.35).round() as u32;
+        let cy = (r_outer + 0.35).round() as u32;
+        let dot = ((cy * edge + cx) as usize) * 4;
+        assert_eq!(rgba[dot], 245);
+        assert_eq!(rgba[dot + 1], 158);
+        assert_eq!(rgba[dot + 2], 11);
+        assert_eq!(rgba[dot + 3], 255);
     }
 
     #[test]

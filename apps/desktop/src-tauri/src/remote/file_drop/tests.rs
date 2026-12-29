@@ -155,7 +155,7 @@ fn native_surface_drop_requires_consent_and_revocation_dismisses_the_private_dia
     }
     let session = RemoteSession::new(
         RemoteConfig {
-            address: "127.0.0.1:47990".parse().unwrap(),
+            address: "127.0.0.1:24946".parse().unwrap(),
             identity: PathBuf::new(),
             software: true,
             backend_id: "private".into(),

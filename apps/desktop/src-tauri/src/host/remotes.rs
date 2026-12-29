@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 const RECONNECT_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 /// Grace window after the exclusive-mode standby gate acknowledges mTLS and
 /// closes with `"waking exclusive session"` while loopback RDP and the host
-/// process start on UDP 47990. Keeps UI status steadily `"connecting"`.
+/// process start on UDP 24946. Keeps UI status steadily `"connecting"`.
 const EXCLUSIVE_WAKEUP_GRACE: Duration = Duration::from_secs(20);
 /// Steady poll interval while waiting for an exclusive host session to bind.
 const EXCLUSIVE_WAKEUP_POLL_DELAY: Duration = Duration::from_millis(600);

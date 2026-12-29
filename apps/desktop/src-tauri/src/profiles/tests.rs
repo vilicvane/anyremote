@@ -227,7 +227,7 @@ fn mapped_tray_icons_persist_across_reloads_and_profile_edits() {
     fs::write(&identity, "{}").unwrap();
     let store = ProfileStore::new(temp.path().into());
     let profile = store
-        .save(None, draft(&identity, "127.0.0.1:47990"), |_| Ok(()))
+        .save(None, draft(&identity, "127.0.0.1:24946"), |_| Ok(()))
         .unwrap();
     assert!(profile.mapped_tray_icons.is_empty());
 
@@ -253,7 +253,7 @@ fn mapped_tray_icons_persist_across_reloads_and_profile_edits() {
             Some(&profile.id),
             ProfileDraft {
                 name: "Renamed".into(),
-                ..draft(&identity, "127.0.0.1:47990")
+                ..draft(&identity, "127.0.0.1:24946")
             },
             |_| Ok(()),
         )
@@ -281,7 +281,7 @@ fn appearance_auto_assigns_distinct_colors_and_persists_custom_overrides() {
 
     let store = ProfileStore::new(temp.path().join("cfg"));
     let first = store
-        .save(None, draft(&id1, "127.0.0.1:47990"), |_| Ok(()))
+        .save(None, draft(&id1, "127.0.0.1:24946"), |_| Ok(()))
         .unwrap();
     let second = store
         .save(None, draft(&id2, "127.0.0.1:47991"), |_| Ok(()))
