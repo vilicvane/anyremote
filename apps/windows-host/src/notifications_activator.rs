@@ -21,25 +21,28 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
                 COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoUninitialize,
-                StructuredStorage::PropVariantClear,
+                IDispatch, IServiceProvider, StructuredStorage::PropVariantClear,
             },
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Registry::{
                 HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey,
                 RegOpenKeyExW, RegQueryValueExW,
             },
+            Variant::{VARIANT, VT_BSTR, VT_I4, VariantClear},
         },
         UI::{
             Shell::{
+                IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
                 PropertiesSystem::{
                     GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName,
                 },
-                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SID_STopLevelBrowser,
+                SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows,
             },
             WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
         },
     },
-    core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR, s, w},
+    core::{BSTR, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, s, w},
 };
 
 const MAX_LAUNCH_ARG_BYTES: usize = 4_096;
@@ -555,6 +558,75 @@ pub(super) fn is_non_activatable_system_toast_aumid(aumid: &str) -> bool {
         || lower.starts_with("windows.defender.")
 }
 
+struct OwnedVariant(VARIANT);
+
+impl OwnedVariant {
+    fn empty() -> Self {
+        Self(VARIANT::default())
+    }
+
+    fn bstr(value: &str) -> Self {
+        let mut var = VARIANT::default();
+        // SAFETY: initializes a valid VT_BSTR variant whose BSTR is freed by VariantClear on Drop.
+        unsafe {
+            let inner = &mut *var.Anonymous.Anonymous;
+            inner.vt = VT_BSTR;
+            inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(value));
+        }
+        Self(var)
+    }
+
+    fn i32(value: i32) -> Self {
+        let mut var = VARIANT::default();
+        // SAFETY: initializes a valid VT_I4 variant.
+        unsafe {
+            let inner = &mut *var.Anonymous.Anonymous;
+            inner.vt = VT_I4;
+            inner.Anonymous.lVal = value;
+        }
+        Self(var)
+    }
+}
+
+impl Drop for OwnedVariant {
+    fn drop(&mut self) {
+        // SAFETY: clears any COM-owned payload (such as VT_BSTR) in this variant.
+        unsafe {
+            let _ = VariantClear(&mut self.0);
+        }
+    }
+}
+
+/// Delegates protocol URI execution to the interactive desktop shell
+/// (`explorer.exe`) via `IShellDispatch2::ShellExecute` so target apps (such as
+/// New Outlook `olk.exe` via `ms-outlook:` or a cold-started browser) always
+/// spawn with standard Medium integrity instead of inheriting the host's
+/// `TokenUIAccess` primary token (`0x3010`).
+fn shell_execute_via_explorer(uri: &str) -> windows::core::Result<()> {
+    // SAFETY: called on a dedicated STA thread initialized by `launch_protocol_uri`.
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let empty = OwnedVariant::empty();
+        let mut hwnd = 0i32;
+        let desktop: IDispatch = windows.FindWindowSW(
+            &empty.0,
+            &empty.0,
+            SWC_DESKTOP,
+            &mut hwnd,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let provider: IServiceProvider = desktop.cast()?;
+        let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser)?;
+        let view: IShellView = browser.QueryActiveShellView()?;
+        let folder_view: IShellFolderViewDual = view.GetItemObject(SVGIO_BACKGROUND)?;
+        let shell_dispatch: IShellDispatch2 = folder_view.Application()?.cast()?;
+        let file = BSTR::from(uri);
+        let verb = OwnedVariant::bstr("open");
+        let show = OwnedVariant::i32(SW_SHOWNORMAL.0);
+        shell_dispatch.ShellExecute(&file, &empty.0, &empty.0, &verb.0, &show.0)
+    }
+}
+
 fn launch_protocol_uri(aumid: &str, uri: &str, source: &str) -> bool {
     let uri_owned = uri.trim().to_owned();
     let aumid_owned = aumid.to_owned();
@@ -562,11 +634,14 @@ fn launch_protocol_uri(aumid: &str, uri: &str, source: &str) -> bool {
 
     // `ShellExecuteExW` delegates to Shell/UWP protocol handlers (such as
     // `ms-settings:`), which require an STA thread and standard Medium
-    // integrity without `TokenUIAccess`.
+    // integrity without `TokenUIAccess`. When running with `TokenUIAccess`,
+    // prefer Explorer's `IShellDispatch2::ShellExecute` so Win32 protocol
+    // handlers (like `ms-outlook:` -> `olk.exe`) do not inherit our process's
+    // UIAccess primary token via `CreateProcess`.
     let handle = std::thread::Builder::new()
         .name("anyremote-toast-uri".into())
         .spawn(move || {
-            // SAFETY: private STA initialization for ShellExecuteExW on this short-lived thread.
+            // SAFETY: private STA initialization for ShellExecute on this short-lived thread.
             let com_ok = unsafe {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
             }
@@ -587,6 +662,22 @@ fn launch_protocol_uri(aumid: &str, uri: &str, source: &str) -> bool {
             // SAFETY: grants foreground activation permission to the protocol target.
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+
+            if com_ok && crate::applications::is_non_elevated_uiaccess() {
+                match shell_execute_via_explorer(&uri_owned) {
+                    Ok(()) => {
+                        crate::diagnostic!(
+                            "Notification protocol activation (explorer/{source_owned}): aumid={aumid_owned} ok=true"
+                        );
+                        return true;
+                    }
+                    Err(err) => {
+                        crate::diagnostic!(
+                            "Notification explorer ShellExecute fallback ({source_owned}): aumid={aumid_owned} err={err}"
+                        );
+                    }
+                }
             }
 
             let _medium = match crate::applications::MediumUserImpersonation::enter() {

@@ -52,12 +52,14 @@ impl Login {
         }
         // A non-elevated UIAccess host provisioned by LocalSystem in this user's
         // split-token session may also admit the same user's own High-IL (0x3000)
-        // windows while continuing to exclude SYSTEM (0x4000) and foreign logons.
+        // and UIAccess (e.g. 0x3010) windows up to its own integrity ceiling
+        // while continuing to exclude SYSTEM (0x4000) and foreign logons.
         !self.elevated
             && self.ui_access
             && self.integrity >= 0x3000
             && (same_token || self.linked == Some((target.low, target.high)))
-            && target.integrity <= 0x3000
+            && target.integrity <= self.integrity
+            && target.integrity < 0x4000
     }
 }
 

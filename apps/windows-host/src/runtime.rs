@@ -1980,6 +1980,9 @@ impl Runtime {
                     error,
                 } => {
                     if let Some(err) = error {
+                        crate::diagnostic!(
+                            "Notification activation error: conn={connection} id={notification_id} err={err}"
+                        );
                         self.control_event(
                             connection,
                             ServerEvent::Error {
@@ -1996,15 +1999,24 @@ impl Runtime {
                             self.foreground_window_matching_notification(m, activated_target_aumid)
                                 .or_else(|| {
                                     self.raise_matching_notification_window(
+                                        connection,
+                                        request_id,
                                         m,
                                         activated_target_aumid,
                                     )
                                 })
                         })
                     } else {
-                        meta.as_ref()
-                            .and_then(|m| self.activate_notification_source(m))
+                        meta.as_ref().and_then(|m| {
+                            self.activate_notification_source(connection, request_id, m)
+                        })
                     };
+                    crate::diagnostic!(
+                        "Notification activated: conn={connection} id={notification_id} aumid={} by_callback={activated_by_callback} window_id={activated_window:?}",
+                        meta.as_ref()
+                            .and_then(|m| m.aumid.as_deref())
+                            .unwrap_or("<none>"),
+                    );
                     self.control_event(
                         connection,
                         ServerEvent::NotificationActivated {
@@ -2102,7 +2114,7 @@ impl Runtime {
         &self,
         meta: &crate::notifications::ActivatedNotificationMeta,
         target_aumid: Option<&str>,
-    ) -> Option<(u64, windows::Win32::Foundation::HWND, bool)> {
+    ) -> Option<(u64, TrackedWindow)> {
         let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
         let target_group_id = target_aumid
             .and_then(|aumid| crate::app_identity::taskbar_group_id(Some(aumid), None, None));
@@ -2137,40 +2149,36 @@ impl Runtime {
                             .is_some_and(|file| file.eq_ignore_ascii_case(exe))
                 });
                 (group_match || target_group_match || name_match || exe_match).then_some((
-                    group_match || target_group_match,
-                    name_match,
-                    !m.snapshot.minimized,
-                    m.snapshot.foreground,
-                    std::cmp::Reverse(m.z_order),
-                    m.target.id().value(),
-                    m.target.hwnd(),
-                    m.snapshot.minimized,
+                    (
+                        group_match || target_group_match,
+                        name_match,
+                        !m.snapshot.minimized,
+                        m.snapshot.foreground,
+                        std::cmp::Reverse(m.z_order),
+                        m.target.id().value(),
+                    ),
+                    m.target.clone(),
                 ))
             })
-            .max_by_key(|k| (k.0, k.1, k.2, k.3, k.4))
-            .map(|(_, _, _, _, _, window_id, hwnd, minimized)| (window_id, hwnd, minimized))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(rank, target)| (rank.5, target))
     }
 
     fn raise_matching_notification_window(
         &mut self,
+        connection: u64,
+        request_id: RequestId,
         meta: &crate::notifications::ActivatedNotificationMeta,
         target_aumid: Option<&str>,
     ) -> Option<u64> {
-        let (window_id, hwnd, minimized) =
-            self.find_matching_notification_window(meta, target_aumid)?;
-        // SAFETY: restores/foregrounds an authorized live desktop window on this session.
+        let (window_id, target) = self.find_matching_notification_window(meta, target_aumid)?;
+        // SAFETY: permits foreground handoff for the authorized remote target window.
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
                 windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
             );
-            if minimized {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
-            }
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         }
+        let _ = crate::native::activate(&target, connection, request_id.get());
         self.observed = 0;
         Some(window_id)
     }
@@ -2183,9 +2191,13 @@ impl Runtime {
     ///    its primary click; otherwise fall back to generic AUMID activation.
     fn activate_notification_source(
         &mut self,
+        connection: u64,
+        request_id: RequestId,
         meta: &crate::notifications::ActivatedNotificationMeta,
     ) -> Option<u64> {
-        if let Some(window_id) = self.raise_matching_notification_window(meta, None) {
+        if let Some(window_id) =
+            self.raise_matching_notification_window(connection, request_id, meta, None)
+        {
             return Some(window_id);
         }
 

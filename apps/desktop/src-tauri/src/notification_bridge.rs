@@ -55,6 +55,7 @@ use windows::{
 
 const TOAST_AUMID: &str = "AnyRemote.Desktop";
 const TOAST_DISPLAY_NAME: &str = "AnyRemote";
+const TOAST_APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 const TOAST_ACTIVATOR_CLSID_STR: &str = "{9E4B7C2D-5A31-4F8E-8B62-1D4C7A9E3F10}";
 const TOAST_ACTIVATOR_CLSID: GUID = GUID::from_u128(0x9E4B7C2D_5A31_4F8E_8B62_1D4C7A9E3F10);
 const MAX_ACTIVE_TOASTS: usize = 64;
@@ -92,7 +93,7 @@ impl INotificationActivationCallback_Impl for DesktopToastActivator_Impl {
             && let Ok(token) = unsafe { invoked_args.to_string() }
             && !token.is_empty()
         {
-            dispatch_activation(&token);
+            dispatch_activation(&token, "com");
         }
         HRESULT(0)
     }
@@ -220,20 +221,23 @@ fn ensure_com_activator_registered() {
     });
 }
 
-fn dispatch_activation(token: &str) {
+fn dispatch_activation(token: &str, source: &str) {
     // Deduplicate WinRT `ToastNotification::Activated` and COM
     // `INotificationActivationCallback::Activate` so each click executes once.
     let Some(meta) = ({
         let mut map = active_meta().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(token)
     }) else {
-        diagnostic!("Toast activation ignored (no active metadata for token={token})");
+        diagnostic!(
+            "Toast activation ignored (source={source} no active metadata for token={token})"
+        );
         return;
     };
     {
         let mut map = active_toasts().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&(meta.group.clone(), meta.notification_id));
     }
+    diagnostic!("Toast activation dispatched (source={source} token={token})");
     // SAFETY: allows our process's viewer thread to foreground the mapped window
     // while Windows Shell foreground activation rights are active from the Toast click.
     unsafe {
@@ -251,9 +255,15 @@ fn dispatch_activation(token: &str) {
             match window_to_open {
                 Ok(Some((window_token, is_popup))) => {
                     if let Err(err) =
-                        crate::host::open_tray_window(app, window_token, is_popup).await
+                        crate::host::open_tray_window(app, window_token.clone(), is_popup).await
                     {
-                        diagnostic!("Notification window open failed: {err}");
+                        diagnostic!(
+                            "Notification window open failed (token={tok} window={window_token}): {err}"
+                        );
+                    } else {
+                        diagnostic!(
+                            "Notification window opened (token={tok} window={window_token} popup={is_popup})"
+                        );
                     }
                 }
                 Ok(None) => {
@@ -262,7 +272,7 @@ fn dispatch_activation(token: &str) {
                     );
                 }
                 Err(err) => {
-                    diagnostic!("Remote notification activation failed: {err}");
+                    diagnostic!("Remote notification activation failed (token={tok}): {err}");
                 }
             }
         });
@@ -324,6 +334,19 @@ fn write_hkcu_reg_sz(subkey: &str, value_name: Option<&str>, value: &str) -> Res
     Ok(())
 }
 
+fn write_brand_aumid_icon() -> Option<String> {
+    let dir = ICON_DIR.get()?;
+    let path = dir.join("anyremote-aumid-icon.png");
+    let needs_write = std::fs::read(&path)
+        .map(|existing| existing.as_slice() != TOAST_APP_ICON_PNG)
+        .unwrap_or(true);
+    if needs_write {
+        let _ = std::fs::write(&path, TOAST_APP_ICON_PNG);
+    }
+    let raw = path.to_str()?;
+    Some(raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned())
+}
+
 fn register_hkcu_aumid(aumid: &str, display_name: &str) -> Result<(), String> {
     let aumid_key = format!(r"Software\Classes\AppUserModelId\{aumid}");
     write_hkcu_reg_sz(&aumid_key, Some("DisplayName"), display_name)?;
@@ -332,6 +355,9 @@ fn register_hkcu_aumid(aumid: &str, display_name: &str) -> Result<(), String> {
         Some("CustomActivator"),
         TOAST_ACTIVATOR_CLSID_STR,
     )?;
+    if let Some(icon_path) = write_brand_aumid_icon() {
+        let _ = write_hkcu_reg_sz(&aumid_key, Some("IconUri"), &icon_path);
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_str) = exe.to_str()
     {
@@ -423,7 +449,7 @@ pub(crate) fn post(
     let act_token = token.clone();
     let _ = toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_sender, _args| {
-            dispatch_activation(&act_token);
+            dispatch_activation(&act_token, "winrt");
             Ok(())
         },
     ));

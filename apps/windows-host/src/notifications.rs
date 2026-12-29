@@ -17,6 +17,7 @@ use anyremote_session::{RequestId, SystemNotification};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
@@ -31,9 +32,10 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0},
         System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
         },
+        UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath},
     },
 };
 
@@ -638,7 +640,11 @@ fn extract_notification(
         .and_then(|disp| disp.DisplayName().ok())
         .and_then(|s| sanitize_app_name(&s.to_string()));
 
-    let app_group_id = taskbar_group_id(aumid.as_deref(), None, None);
+    let app_group_id = aumid
+        .as_deref()
+        .and_then(resolve_known_folder_aumid_path)
+        .and_then(|path| taskbar_group_id(None, None, Some(&path)))
+        .or_else(|| taskbar_group_id(aumid.as_deref(), None, None));
 
     let (title, body) = extract_toast_texts(raw)?;
 
@@ -730,6 +736,34 @@ fn is_self_aumid(aumid: &str) -> bool {
     aumid.to_ascii_lowercase().starts_with("anyremote.")
 }
 
+/// Resolves a Win32 KnownFolder-GUID Toast AUMID (such as
+/// `{6D809377-6AF0-444B-8957-A3773F02200E}\Tencent\Weixin\Weixin.exe`) to its
+/// canonical filesystem path so `taskbar_group_id` matches the live window
+/// catalog's executable path hash on both host and client.
+fn resolve_known_folder_aumid_path(aumid: &str) -> Option<PathBuf> {
+    let trimmed = aumid.trim();
+    let rest = trimmed.strip_prefix('{')?;
+    let (guid_part, rel) = rest.split_once("}\\")?;
+    let rel = rel.trim_start_matches(['\\', '/']);
+    if rel.is_empty() || rel.contains("..") {
+        return None;
+    }
+    let folder_id = activator::parse_guid_string(guid_part)?;
+    // SAFETY: queries a read-only KnownFolder path allocated by COM and freed below.
+    let raw = unsafe { SHGetKnownFolderPath(&folder_id, KF_FLAG_DEFAULT, None) }.ok()?;
+    // SAFETY: `raw` is a NUL-terminated UTF-16 string valid until `CoTaskMemFree`.
+    let base = unsafe { raw.to_string() }.ok();
+    // SAFETY: balances the COM allocation returned by `SHGetKnownFolderPath`.
+    unsafe {
+        CoTaskMemFree(Some(raw.0.cast()));
+    }
+    let base = base?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(base).join(rel))
+}
+
 fn windows_ticks_to_unix_ms(universal_time: i64) -> i64 {
     (universal_time / 10_000).saturating_sub(WINDOWS_TO_UNIX_EPOCH_MS)
 }
@@ -791,5 +825,32 @@ mod tests {
         .unwrap();
         assert_eq!(title, "微信消息");
         assert_eq!(body, vec!["第一行", "第二行", "第三行", "第四行"]);
+    }
+
+    #[test]
+    fn resolves_known_folder_aumid_to_matching_executable_group_id() {
+        let aumid = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+        let resolved = resolve_known_folder_aumid_path(aumid).expect("System32 known folder");
+        assert!(
+            resolved
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"),
+            "unexpected resolved path: {resolved:?}"
+        );
+        let from_aumid = taskbar_group_id(None, None, Some(&resolved));
+        let from_exe = taskbar_group_id(None, None, Some(resolved.as_path()));
+        assert_eq!(from_aumid, from_exe);
+        assert!(from_aumid.is_some());
+        assert_eq!(
+            resolve_known_folder_aumid_path(
+                "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_known_folder_aumid_path(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\..\cmd.exe"),
+            None
+        );
     }
 }

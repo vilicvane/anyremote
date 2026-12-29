@@ -17,14 +17,14 @@ use windows::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED, HANDLE, HLOCAL,
-            INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            INVALID_HANDLE_VALUE, LocalFree, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::ConvertStringSidToSidW, DuplicateTokenEx, GetLengthSid,
             GetTokenInformation, PSID, SID_AND_ATTRIBUTES, SecurityImpersonation,
             SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenImpersonation,
-            TokenIntegrityLevel, TokenUIAccess,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_TYPE, TokenElevation, TokenImpersonation,
+            TokenIntegrityLevel, TokenPrimary, TokenUIAccess,
         },
         System::{
             Com::*,
@@ -923,29 +923,56 @@ impl Applications {
             wShowWindow: windows::Win32::UI::WindowsAndMessaging::SW_HIDE.0 as u16,
             ..startup
         };
-        // Impersonating a Medium-IL non-UIAccess token ensures AppExecLink /
-        // packaged COM broker handoffs (such as Windows 11 Notepad and Windows
-        // Terminal) never inherit the host's UIAccess integrity level.
+        // Lower both thread impersonation (for AppExecLink / packaged COM broker
+        // handoffs such as Windows 11 Notepad and Windows Terminal) and the
+        // child primary token (for direct Win32 executables) to Medium IL
+        // without TokenUIAccess so launched apps never inherit the host's
+        // UIAccess integrity level (0x3010).
         {
             let _medium = MediumUserImpersonation::enter()?;
-            // SAFETY: explicit executable and bounded Windows-quoted command line;
-            // generic handle inheritance is disabled.
-            unsafe {
-                CreateProcessW(
-                    PCWSTR(executable.as_ptr()),
-                    Some(PWSTR(command.as_mut_ptr())),
-                    None,
-                    None,
-                    false,
-                    CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
-                    None,
-                    directory
-                        .as_ref()
-                        .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-                    &startup,
-                    &mut process,
-                )?;
-            }
+            let medium_primary = medium_primary_token().ok().flatten();
+            let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE;
+            let dir = directory
+                .as_ref()
+                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
+            let created = if let Some(primary) = medium_primary.as_ref() {
+                // SAFETY: explicit executable, bounded Windows-quoted command line,
+                // and a lowered Medium-IL primary copy of our own user token;
+                // generic handle inheritance is disabled.
+                unsafe {
+                    CreateProcessAsUserW(
+                        Some(primary.0),
+                        PCWSTR(executable.as_ptr()),
+                        Some(PWSTR(command.as_mut_ptr())),
+                        None,
+                        None,
+                        false,
+                        flags,
+                        None,
+                        dir,
+                        &startup,
+                        &mut process,
+                    )
+                }
+            } else {
+                // SAFETY: explicit executable and bounded Windows-quoted command line;
+                // generic handle inheritance is disabled.
+                unsafe {
+                    CreateProcessW(
+                        PCWSTR(executable.as_ptr()),
+                        Some(PWSTR(command.as_mut_ptr())),
+                        None,
+                        None,
+                        false,
+                        flags,
+                        None,
+                        dir,
+                        &startup,
+                        &mut process,
+                    )
+                }
+            };
+            created?;
         }
         let root = Handle(process.hProcess);
         let thread = Handle(process.hThread);
@@ -1047,6 +1074,32 @@ pub(crate) fn activate_aumid(aumid: &str) -> Result<u32> {
         "invalid AppUserModelId"
     );
     let wide = wide(OsStr::new(trimmed))?;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: balances CoInitializeEx initialized by this helper.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    // Ensure COM is initialized even on ad-hoc helper threads (such as
+    // notification fallback activation); tolerate RPC_E_CHANGED_MODE when a
+    // caller already initialized COM in another apartment model.
+    // SAFETY: pairs CoInitializeEx with CoUninitialize on this thread only when S_OK/S_FALSE.
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let _com = if com_hr.is_ok() {
+        ComGuard(true)
+    } else if com_hr == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return Err(windows::core::Error::from(com_hr))
+            .context("initialize COM for AUMID activation");
+    };
 
     // SAFETY: permits the Windows activation broker to foreground the newly activated app.
     unsafe {
@@ -1211,6 +1264,150 @@ fn run_shell_elevate(
     }
 }
 
+/// Returns `true` when the host process runs with `TokenUIAccess = 1` on a
+/// non-elevated split-token logon (`0x3010` / `0x2010`), so shell launches
+/// should drop back to standard Medium integrity without UIAccess.
+pub(crate) fn is_non_elevated_uiaccess() -> bool {
+    let mut proc_token = HANDLE::default();
+    // SAFETY: read-only query of the current process primary token.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token) }.is_err() {
+        return false;
+    }
+    let proc_token = Handle(proc_token);
+    is_non_elevated_uiaccess_token(proc_token.0).unwrap_or(false)
+}
+
+fn is_non_elevated_uiaccess_token(proc_token: HANDLE) -> Result<bool> {
+    use std::mem::size_of;
+    let mut ui_access = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: read 4-byte TokenUIAccess flag.
+    unsafe {
+        GetTokenInformation(
+            proc_token,
+            TokenUIAccess,
+            Some((&raw mut ui_access).cast()),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+        .context("query host TokenUIAccess")?;
+    }
+    if ui_access == 0 {
+        return Ok(false);
+    }
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    // SAFETY: read TokenElevation structure.
+    unsafe {
+        GetTokenInformation(
+            proc_token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .context("query host TokenElevation")?;
+    }
+    Ok(elevation.TokenIsElevated == 0)
+}
+
+fn duplicate_lowered_medium_token(token_type: TOKEN_TYPE) -> Result<Option<Handle>> {
+    use std::mem::size_of;
+    let mut proc_token = HANDLE::default();
+    // SAFETY: open current process primary token for read + duplicate.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut proc_token,
+        )
+        .context("open current process token")?;
+    }
+    let proc_token = Handle(proc_token);
+    if !is_non_elevated_uiaccess_token(proc_token.0)? {
+        return Ok(None);
+    }
+
+    let mut dup = HANDLE::default();
+    // SAFETY: duplicate process token into the requested impersonation or primary token.
+    unsafe {
+        DuplicateTokenEx(
+            proc_token.0,
+            TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+            None,
+            SecurityImpersonation,
+            token_type,
+            &mut dup,
+        )
+        .context("duplicate medium token")?;
+    }
+    let dup = Handle(dup);
+
+    let zero = 0u32;
+    // SAFETY: clear TokenUIAccess on the duplicated token.
+    unsafe {
+        SetTokenInformation(
+            dup.0,
+            TokenUIAccess,
+            (&raw const zero).cast(),
+            size_of::<u32>() as u32,
+        )
+        .context("clear TokenUIAccess on lowered medium token")?;
+    }
+
+    let sid_wide = wide(OsStr::new("S-1-16-8192"))?;
+    let mut raw_sid = PSID::default();
+    // SAFETY: parse Medium mandatory integrity SID; freed via LocalFree on drop.
+    unsafe {
+        ConvertStringSidToSidW(PCWSTR(sid_wide.as_ptr()), &mut raw_sid)
+            .context("parse Medium integrity SID")?;
+    }
+    struct SidGuard(PSID);
+    impl Drop for SidGuard {
+        fn drop(&mut self) {
+            // SAFETY: ConvertStringSidToSidW allocated raw_sid with LocalAlloc.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.0)));
+            }
+        }
+    }
+    let _sid_guard = SidGuard(raw_sid);
+
+    // SAFETY: raw_sid is valid for GetLengthSid.
+    let sid_len = unsafe { GetLengthSid(raw_sid) } as usize;
+    let header_len = size_of::<TOKEN_MANDATORY_LABEL>();
+    let total_bytes = header_len + sid_len;
+    let mut storage = vec![0usize; total_bytes.div_ceil(size_of::<usize>())];
+    // SAFETY: contiguous aligned buffer containing TOKEN_MANDATORY_LABEL + SID bytes.
+    unsafe {
+        let base_ptr = storage.as_mut_ptr().cast::<u8>();
+        let sid_dst = base_ptr.add(header_len);
+        std::ptr::copy_nonoverlapping(raw_sid.0.cast::<u8>(), sid_dst, sid_len);
+        storage
+            .as_mut_ptr()
+            .cast::<TOKEN_MANDATORY_LABEL>()
+            .write(TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES {
+                    Sid: PSID(sid_dst.cast()),
+                    Attributes: SE_GROUP_INTEGRITY as u32,
+                },
+            });
+        SetTokenInformation(
+            dup.0,
+            TokenIntegrityLevel,
+            storage.as_ptr().cast(),
+            total_bytes as u32,
+        )
+        .context("lower duplicated token to Medium integrity")?;
+    }
+
+    Ok(Some(dup))
+}
+
+fn medium_primary_token() -> Result<Option<Handle>> {
+    duplicate_lowered_medium_token(TokenPrimary)
+}
+
 /// Temporarily impersonates a Medium-integrity (`S-1-16-8192`), non-UIAccess
 /// token on the calling thread whenever the host itself runs with
 /// `TokenUIAccess = 1` (`S-1-16-12304`). This prevents `DcomLaunch` / `AppInfo`
@@ -1221,124 +1418,11 @@ pub(crate) struct MediumUserImpersonation {
 
 impl MediumUserImpersonation {
     pub(crate) fn enter() -> Result<Self> {
-        use std::mem::size_of;
-        let mut proc_token = HANDLE::default();
-        // SAFETY: open current process primary token for read + duplicate.
-        unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_QUERY,
-                &mut proc_token,
-            )
-            .context("open current process token")?;
-        }
-        let proc_token = Handle(proc_token);
-
-        let mut ui_access = 0u32;
-        let mut ret_len = 0u32;
-        // SAFETY: read 4-byte TokenUIAccess flag.
-        unsafe {
-            GetTokenInformation(
-                proc_token.0,
-                TokenUIAccess,
-                Some((&raw mut ui_access).cast()),
-                size_of::<u32>() as u32,
-                &mut ret_len,
-            )
-            .context("query host TokenUIAccess")?;
-        }
-        if ui_access == 0 {
+        let Some(imp) = duplicate_lowered_medium_token(TokenImpersonation)? else {
             return Ok(Self { active: false });
-        }
-
-        let mut elevation = TOKEN_ELEVATION::default();
-        // SAFETY: read TokenElevation structure.
+        };
+        // SAFETY: applies the lowered Medium impersonation token to the calling thread.
         unsafe {
-            GetTokenInformation(
-                proc_token.0,
-                TokenElevation,
-                Some((&raw mut elevation).cast()),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut ret_len,
-            )
-            .context("query host TokenElevation")?;
-        }
-        if elevation.TokenIsElevated != 0 {
-            return Ok(Self { active: false });
-        }
-
-        let mut imp = HANDLE::default();
-        // SAFETY: duplicate process token into a thread impersonation token.
-        unsafe {
-            DuplicateTokenEx(
-                proc_token.0,
-                TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
-                None,
-                SecurityImpersonation,
-                TokenImpersonation,
-                &mut imp,
-            )
-            .context("duplicate medium impersonation token")?;
-        }
-        let imp = Handle(imp);
-
-        let zero = 0u32;
-        // SAFETY: clear TokenUIAccess on the duplicated impersonation token.
-        unsafe {
-            SetTokenInformation(
-                imp.0,
-                TokenUIAccess,
-                (&raw const zero).cast(),
-                size_of::<u32>() as u32,
-            )
-            .context("clear TokenUIAccess on application impersonation token")?;
-        }
-
-        let sid_wide = wide(OsStr::new("S-1-16-8192"))?;
-        let mut raw_sid = PSID::default();
-        // SAFETY: parse Medium mandatory integrity SID; freed via LocalFree on drop.
-        unsafe {
-            ConvertStringSidToSidW(PCWSTR(sid_wide.as_ptr()), &mut raw_sid)
-                .context("parse Medium integrity SID")?;
-        }
-        struct SidGuard(PSID);
-        impl Drop for SidGuard {
-            fn drop(&mut self) {
-                // SAFETY: ConvertStringSidToSidW allocated raw_sid with LocalAlloc.
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
-                }
-            }
-        }
-        let _sid_guard = SidGuard(raw_sid);
-
-        // SAFETY: raw_sid is valid for GetLengthSid.
-        let sid_len = unsafe { GetLengthSid(raw_sid) } as usize;
-        let header_len = size_of::<TOKEN_MANDATORY_LABEL>();
-        let total_bytes = header_len + sid_len;
-        let mut storage = vec![0usize; total_bytes.div_ceil(size_of::<usize>())];
-        // SAFETY: contiguous aligned buffer containing TOKEN_MANDATORY_LABEL + SID bytes.
-        unsafe {
-            let base_ptr = storage.as_mut_ptr().cast::<u8>();
-            let sid_dst = base_ptr.add(header_len);
-            std::ptr::copy_nonoverlapping(raw_sid.0.cast::<u8>(), sid_dst, sid_len);
-            storage
-                .as_mut_ptr()
-                .cast::<TOKEN_MANDATORY_LABEL>()
-                .write(TOKEN_MANDATORY_LABEL {
-                    Label: SID_AND_ATTRIBUTES {
-                        Sid: PSID(sid_dst.cast()),
-                        Attributes: SE_GROUP_INTEGRITY as u32,
-                    },
-                });
-            SetTokenInformation(
-                imp.0,
-                TokenIntegrityLevel,
-                storage.as_ptr().cast(),
-                total_bytes as u32,
-            )
-            .context("lower application impersonation token to Medium integrity")?;
-
             SetThreadToken(None, Some(imp.0)).context("apply Medium thread impersonation")?;
         }
         Ok(Self { active: true })

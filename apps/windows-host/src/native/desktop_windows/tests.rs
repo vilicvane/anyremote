@@ -323,6 +323,24 @@ fn integrity_is_an_access_ceiling_not_a_logon_identity() {
         elevated: true,
         ..host.clone()
     }));
+    assert!(uiaccess_host.permits(&Login {
+        integrity: 0x3010,
+        ui_access: true,
+        ..host.clone()
+    }));
+    assert!(uiaccess_host.permits(&Login {
+        low: 8,
+        integrity: 0x3010,
+        elevated: true,
+        ui_access: true,
+        ..host.clone()
+    }));
+    assert!(!uiaccess_host.permits(&Login {
+        low: 8,
+        integrity: 0x3011,
+        elevated: true,
+        ..host.clone()
+    }));
     assert!(!uiaccess_host.permits(&Login {
         low: 8,
         integrity: 0x4000,
