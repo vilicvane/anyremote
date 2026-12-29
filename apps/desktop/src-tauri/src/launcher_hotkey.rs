@@ -116,7 +116,6 @@ enum DesktopGrabAction {
     Pass,
     ConsumeOnly,
     ForwardToRemote(Vec<PostedKey>),
-    CycleLocalIme { backward: bool },
     SwitchVirtualDesktop { delta: isize },
 }
 
@@ -199,12 +198,6 @@ impl DesktopGrab {
                 if !down {
                     return DesktopGrabAction::Pass;
                 }
-                // Local IME switch: Win+Space (or Win+Shift+Space).
-                if vk == u32::from(VK_SPACE.0) && !ctrl && !alt {
-                    self.win = Some(WinGrabState::ConsumedLocal(win_down.vk));
-                    self.consumed_local_vks.push(vk);
-                    return DesktopGrabAction::CycleLocalIme { backward: shift };
-                }
                 // Local virtual desktop switch: Win+Ctrl+Left/Right.
                 if (vk == u32::from(VK_LEFT.0) || vk == u32::from(VK_RIGHT.0))
                     && ctrl
@@ -221,9 +214,9 @@ impl DesktopGrab {
                 if is_modifier_vk(vk) {
                     return DesktopGrabAction::Pass;
                 }
-                // Any other Win+<key> (Win+R, Win+D, Win+E, Win+S, Win+Tab,
-                // Win+Shift+S, Win+Arrows, etc.) flushes Win DOWN and forwards
-                // the chord cleanly to the remote desktop.
+                // Any other Win+<key> (Win+Space remote IME switch, Win+R,
+                // Win+D, Win+E, Win+S, Win+Tab, Win+Shift+S, Win+Arrows, etc.)
+                // flushes Win DOWN and forwards cleanly to the remote desktop.
                 self.win = Some(WinGrabState::Forwarded(win_down.vk));
                 self.captured_remote_vks.push(vk);
                 return DesktopGrabAction::ForwardToRemote(vec![win_down, key]);
@@ -238,10 +231,6 @@ impl DesktopGrab {
                 return DesktopGrabAction::ForwardToRemote(vec![key]);
             }
             WinGrabState::ConsumedLocal(_) => {
-                if down && vk == u32::from(VK_SPACE.0) && !ctrl && !alt {
-                    self.consumed_local_vks.push(vk);
-                    return DesktopGrabAction::CycleLocalIme { backward: shift };
-                }
                 if down
                     && (vk == u32::from(VK_LEFT.0) || vk == u32::from(VK_RIGHT.0))
                     && ctrl
@@ -754,18 +743,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                     for key in keys {
                         post_desktop_key(surface, key);
                     }
-                    return LRESULT(1);
-                }
-                DesktopGrabAction::CycleLocalIme { backward } => {
-                    // SAFETY: posts local layout cycle request to our own live surface HWND.
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(surface),
-                            super::mapped_keys::WM_APP_CYCLE_LOCAL_IME,
-                            WPARAM(usize::from(backward)),
-                            LPARAM(0),
-                        )
-                    };
                     return LRESULT(1);
                 }
                 DesktopGrabAction::SwitchVirtualDesktop { delta } => {

@@ -5,15 +5,13 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            ActivateKeyboardLayout, GetKeyState, HKL, KLF_SETFORPROCESS, VK_CANCEL, VK_CONTROL,
-            VK_HOME, VK_LWIN, VK_MENU, VK_PAUSE, VK_RWIN, VK_SHIFT,
+            GetKeyState, VK_CANCEL, VK_CONTROL, VK_HOME, VK_LWIN, VK_MENU, VK_PAUSE, VK_RWIN,
+            VK_SHIFT,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
-
-pub(super) const WM_APP_CYCLE_LOCAL_IME: u32 = WM_APP + 0x49;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DesktopEscapeAction {
@@ -308,14 +306,6 @@ unsafe extern "system" fn surface_proc(
     desktop: usize,
 ) -> LRESULT {
     let (owner, mut prefix) = KEYS.get();
-    if msg == WM_APP_CYCLE_LOCAL_IME {
-        // HKL_NEXT = 1, HKL_PREV = 0: cycle local IME / keyboard layout on the
-        // viewer thread without losing foreground focus or tearing down sync.
-        let target = HKL(if key.0 != 0 { 0usize } else { 1usize } as *mut _);
-        // SAFETY: ActivateKeyboardLayout cycles installed layouts for this GUI thread.
-        let _ = unsafe { ActivateKeyboardLayout(target, KLF_SETFORPROCESS) };
-        return LRESULT(0);
-    }
     if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
         if desktop != 0 {
             desktop_switch::reset(hwnd, msg == WM_NCDESTROY);

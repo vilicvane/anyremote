@@ -209,9 +209,7 @@ impl Client {
             .core
             .attached()
             .ok()
-            .filter(|_| {
-                self.core.remote_allowed() && (!self.core.is_desktop() || self.core.desktop_text)
-            })
+            .filter(|_| self.core.remote_allowed() && !self.core.is_desktop())
             .map(|attachment| (attachment, self.core.input.epoch()));
         let frame = self.view.video.header();
         let policy = match self.pointer_route.text_input_policy() {
@@ -308,8 +306,7 @@ impl Client {
             }
         }
         let editor = self.ime.local_editor(target, placement);
-        let keep_ime_attached = (target.is_some() && self.ime.is_opening_or_retrying())
-            || (self.core.is_desktop() && self.core.desktop_text && self.core.input.focused());
+        let keep_ime_attached = target.is_some() && self.ime.is_opening_or_retrying();
         crate::native_ime::sync_with_policy(
             self.view.viewer.surface_hwnd(),
             editor,
@@ -2508,9 +2505,7 @@ impl Client {
                 }
             }
             viewer::Event::Ime(editor, edit) => {
-                if self.input_geometry_ready()
-                    && (!self.core.is_desktop() || self.core.desktop_text)
-                {
+                if self.input_geometry_ready() && !self.core.is_desktop() {
                     self.ime.enqueue(editor, edit);
                 }
             }

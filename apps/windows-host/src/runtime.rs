@@ -1050,7 +1050,7 @@ impl Runtime {
                             connection_id: connection,
                             window_close: self.authority.allowed(),
                             window_mode_control: self.authority.allowed(),
-                            desktop_text: self.desktop_authorized,
+                            desktop_text: false,
                             mapped_pointer_gestures: false,
                             mapped_window_layout: self.authority.allowed(),
                             workspace_displays,
