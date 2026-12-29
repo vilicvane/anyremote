@@ -233,11 +233,16 @@ fn should_refresh_thumbnail(
     true
 }
 
+fn should_notify_dwm_thumbnail(unchanged: bool, delivered_thumbnail: bool) -> bool {
+    !unchanged || !delivered_thumbnail
+}
+
 pub(super) struct RemoteArtwork {
     reader: Reader,
     icon: Cell<Demand>,
     thumb: Cell<Demand>,
     progress: Cell<Demand>,
+    delivered_thumbnail: Cell<bool>,
     last_thumb_failure: Cell<Option<Instant>>,
     icon_image: RefCell<Option<Rc<Image<'static>>>>,
     installed: RefCell<Option<Icon>>,
@@ -251,11 +256,24 @@ impl RemoteArtwork {
             icon: Default::default(),
             thumb: Default::default(),
             progress: Default::default(),
+            delivered_thumbnail: Cell::new(false),
             last_thumb_failure: Cell::new(None),
             icon_image: Default::default(),
             installed: Default::default(),
             thumbnail: Default::default(),
         }
+    }
+
+    pub(super) fn has_thumbnail(&self) -> bool {
+        self.thumbnail.borrow().is_some()
+    }
+
+    pub(super) fn mark_thumbnail_delivered(&self) {
+        self.delivered_thumbnail.set(true);
+    }
+
+    pub(super) fn clear_thumbnail_delivered(&self) {
+        self.delivered_thumbnail.set(false);
     }
 
     /// Synchronously seeds this newly created proxy from the UI-thread artwork
@@ -377,7 +395,7 @@ impl RemoteArtwork {
         }
         state.set(Demand::Pending);
         let reader = self.reader.clone();
-        let key = target.entry.window_id.clone();
+        let key = target.window_id.clone();
         let alive = target.alive.clone();
         tauri::async_runtime::spawn(async move {
             // A catalog WGC capture is single-flight on the Windows host.
@@ -390,7 +408,7 @@ impl RemoteArtwork {
             let Ok(slot) = available.acquire().await else {
                 return;
             };
-            if !alive.load(Ordering::Acquire) && kind != WindowAssetKind::Thumbnail {
+            if !alive.load(Ordering::Acquire) {
                 return;
             }
             let result = reader
@@ -450,8 +468,11 @@ impl RemoteArtwork {
         self.thumbnail.replace(Some(thumb));
         self.last_thumb_failure.set(None);
         self.thumb.set(Demand::Known);
-        if notify_dwm && !unchanged {
+        let needs_dwm = should_notify_dwm_thumbnail(unchanged, self.delivered_thumbnail.get());
+        if needs_dwm {
             super::sync_proxy_aspect_size(hwnd, Some((tw, th)));
+        }
+        if notify_dwm && needs_dwm {
             // SAFETY: the current UI-thread group still owns this proxy HWND.
             if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
                 diagnostic!("Cannot refresh taskbar thumbnail: {error}");
@@ -526,7 +547,7 @@ impl RemoteArtwork {
                 self.installed.take();
                 self.icon_image.take();
                 ARTWORK_CACHE.with_borrow_mut(|cache| {
-                    cache.put_icon(target.entry.window_id.clone(), None);
+                    cache.put_icon(target.window_id.clone(), None);
                 });
                 state.set(Demand::Known);
                 target.preview_requested.get() && self.thumbnail.borrow().is_none()
@@ -535,7 +556,7 @@ impl RemoteArtwork {
                 state.set(Demand::Known);
                 let _ = super::set_window_progress(
                     &target.backend_id,
-                    &target.entry.window_id,
+                    &target.window_id,
                     Some(hwnd),
                     Some(progress),
                 );
@@ -545,7 +566,7 @@ impl RemoteArtwork {
                 state.set(Demand::Known);
                 let _ = super::set_window_progress(
                     &target.backend_id,
-                    &target.entry.window_id,
+                    &target.window_id,
                     Some(hwnd),
                     None,
                 );
@@ -611,7 +632,7 @@ pub(in crate::shell) fn seed_asset(app: &AppHandle, key: String, asset: WindowAs
         };
         match prepared {
             Some(PreparedAsset::Thumbnail(thumb)) => {
-                remote.apply_prepared_thumbnail(hwnd, thumb, target.preview_requested.get());
+                remote.apply_prepared_thumbnail(hwnd, thumb, true);
             }
             Some(PreparedAsset::Icon(image)) => {
                 if remote.install_icon_image(hwnd, image) {
@@ -683,7 +704,7 @@ pub(super) fn lookup(_app: &AppHandle, key: &str) -> Option<(String, HWND, Rc<Ta
             continue;
         }
         let proxies = group.proxies.borrow();
-        if let Some(proxy) = proxies.iter().find(|p| p.target.entry.window_id == key) {
+        if let Some(proxy) = proxies.iter().find(|p| p.target.window_id == key) {
             return Some((backend_id, proxy.hwnd.get(), proxy.target.clone()));
         }
     }
@@ -754,5 +775,13 @@ mod tests {
         assert_eq!(cache.get("win-1").unwrap().last_aspect, Some((1920, 1080)));
         cache.put_aspect("win-1".into(), (0, 100));
         assert_eq!(cache.get("win-1").unwrap().last_aspect, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn dwm_thumbnail_notification_still_fires_until_real_thumbnail_is_delivered() {
+        assert!(should_notify_dwm_thumbnail(true, false));
+        assert!(should_notify_dwm_thumbnail(false, false));
+        assert!(should_notify_dwm_thumbnail(false, true));
+        assert!(!should_notify_dwm_thumbnail(true, true));
     }
 }

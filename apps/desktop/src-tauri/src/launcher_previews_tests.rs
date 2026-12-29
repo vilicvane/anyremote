@@ -277,6 +277,7 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
                 entries: RefCell::new(Vec::new()),
                 parent: window.handle(),
                 proxies: RefCell::default(),
+                tabs: RefCell::default(),
                 activate: Rc::new(|_, _| {}),
                 close: Rc::new(|_, _| {}),
                 reader: None,
@@ -531,6 +532,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
 #[derive(Default)]
 struct TestTabs {
     attempted: Cell<usize>,
+    order_calls: Cell<usize>,
     capacity: Cell<Option<usize>>,
     // A registration failure with no partial Shell relation.
     skip: Cell<Option<usize>>,
@@ -556,17 +558,31 @@ impl Tabs for TestTabs {
         self.registered.borrow_mut().push(hwnd);
         Ok(())
     }
-    fn append(&self, hwnd: HWND) -> Result<()> {
-        if self.unorderable.get() == Some(self.attempted.get() - 1) {
-            return Err(Error::new(E_INVALIDARG, "cannot order this tab"));
+    fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()> {
+        self.order_calls.set(self.order_calls.get() + 1);
+        let mut ordered = self.ordered.borrow_mut();
+        let already_ordered = ordered.contains(&hwnd);
+        if !already_ordered {
+            if self.unorderable.get() == Some(self.attempted.get().saturating_sub(1)) {
+                return Err(Error::new(E_INVALIDARG, "cannot order this tab"));
+            }
+            if self.capacity.get() == Some(ordered.len()) {
+                return Err(Error::new(
+                    self.order_error.get().unwrap_or(E_INVALIDARG),
+                    "full",
+                ));
+            }
         }
-        if self.capacity.get() == Some(self.ordered.borrow().len()) {
-            return Err(Error::new(
-                self.order_error.get().unwrap_or(E_INVALIDARG),
-                "full",
-            ));
+        if let Some(pos) = ordered.iter().position(|&h| h == hwnd) {
+            ordered.remove(pos);
         }
-        self.ordered.borrow_mut().push(hwnd);
+        if insert_before.is_invalid() {
+            ordered.push(hwnd);
+        } else if let Some(pos) = ordered.iter().position(|&h| h == insert_before) {
+            ordered.insert(pos, hwnd);
+        } else {
+            return Err(Error::new(E_INVALIDARG, "unknown insert_before sibling"));
+        }
         Ok(())
     }
     fn remove(&self, hwnd: HWND) {
@@ -632,7 +648,7 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
     assert_eq!(tabs.removed.borrow().len(), 3);
     assert_eq!(group.proxies.borrow().len(), 25);
     assert_eq!(group.entries.borrow().len(), 40);
-    assert_eq!(group.proxies.borrow()[3].target.entry.window_id, "target-4");
+    assert_eq!(group.proxies.borrow()[3].target.window_id, "target-4");
     // SAFETY: both HWNDs belong to the current test thread.
     unsafe {
         assert!(!IsWindow(Some(tabs.removed.borrow()[0])).as_bool());
@@ -690,8 +706,257 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
         next.proxies
             .borrow()
             .iter()
-            .all(|p| p.target.entry.window_id != "target-26")
+            .all(|p| p.target.window_id != "target-26")
     );
+    parent.destroy();
+    assert!(tabs.registered.borrow().is_empty());
+}
+
+#[test]
+fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies() {
+    let _apartment = Apartment::new();
+    let mut parent = HiddenWindow::new();
+    let aumid = remote_anchor_id("studio");
+    super::super::windows::install(parent.handle(), &aumid, false).unwrap();
+    let activated = Rc::new(RefCell::new(Vec::new()));
+    let observed = activated.clone();
+    let callbacks = PreviewCallbacks {
+        activate: Rc::new(move |id, live| observed.borrow_mut().push((id, live))),
+        close: Rc::new(|_, _| {}),
+    };
+    let make = |id: &str, title: &str| Entry {
+        window_id: id.into(),
+        title: title.into(),
+        application_id: "code".into(),
+        aspect_size: None,
+    };
+    let initial = vec![
+        make("win-a", "A"),
+        make("win-b", "B"),
+        make("win-c", "C"),
+        make("win-d", "D"),
+    ];
+    install_group(
+        parent.handle(),
+        "studio",
+        &aumid,
+        initial,
+        callbacks,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut data = 0;
+    // SAFETY: clone the live Group from the owned hidden test parent.
+    let group = unsafe {
+        assert!(
+            GetWindowSubclass(
+                parent.handle(),
+                Some(parent_proc),
+                SUBCLASS_ID,
+                Some(&mut data)
+            )
+            .as_bool()
+        );
+        Rc::clone(&*(data as *const Rc<Group>))
+    };
+    let tabs = Rc::new(TestTabs::default());
+    group.populate(|| true, tabs.clone());
+    let initial_hwnds: Vec<HWND> = group
+        .proxies
+        .borrow()
+        .iter()
+        .map(|p| p.hwnd.get())
+        .collect();
+    assert_eq!(initial_hwnds.len(), 4);
+    assert_eq!(*tabs.ordered.borrow(), initial_hwnds);
+
+    // Record activation lifetime tokens on both a closed tab and a surviving tab.
+    // SAFETY: test-owned HWNDs on the same STA.
+    unsafe {
+        SendMessageW(
+            initial_hwnds[1],
+            WM_ACTIVATE,
+            Some(WPARAM(WA_ACTIVE as usize)),
+            None,
+        );
+        SendMessageW(
+            initial_hwnds[2],
+            WM_ACTIVATE,
+            Some(WPARAM(WA_ACTIVE as usize)),
+            None,
+        );
+    }
+    assert_eq!(activated.borrow().len(), 2);
+    let closed_token = activated.borrow()[0].1.clone();
+    let kept_token = activated.borrow()[1].1.clone();
+    assert!(closed_token.load(Ordering::Acquire));
+    assert!(kept_token.load(Ordering::Acquire));
+
+    let attempted_before = tabs.attempted.get();
+    let orders_before = tabs.order_calls.get();
+
+    // Closing only win-b must unregister and destroy ONLY win-b, without
+    // churning RegisterTab / SetTabOrder or destroying any surviving HWND.
+    group.reconcile_with(
+        || true,
+        tabs.clone(),
+        &[
+            make("win-a", "A"),
+            make("win-c", "C renamed"),
+            make("win-d", "D"),
+        ],
+    );
+
+    assert_eq!(tabs.attempted.get(), attempted_before);
+    assert_eq!(tabs.order_calls.get(), orders_before);
+    assert_eq!(*tabs.removed.borrow(), [initial_hwnds[1]]);
+    assert_eq!(
+        *tabs.ordered.borrow(),
+        [initial_hwnds[0], initial_hwnds[2], initial_hwnds[3]]
+    );
+    assert!(!closed_token.load(Ordering::Acquire));
+    assert!(kept_token.load(Ordering::Acquire));
+    // SAFETY: validity-only HWND queries on this STA.
+    unsafe {
+        assert!(!IsWindow(Some(initial_hwnds[1])).as_bool());
+        assert!(IsWindow(Some(initial_hwnds[0])).as_bool());
+        assert!(IsWindow(Some(initial_hwnds[2])).as_bool());
+        assert!(IsWindow(Some(initial_hwnds[3])).as_bool());
+        let mut buf = [0u16; 32];
+        let len =
+            windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(initial_hwnds[2], &mut buf);
+        assert_eq!(
+            String::from_utf16(&buf[..len as usize]).unwrap(),
+            "C renamed"
+        );
+    }
+
+    parent.destroy();
+    assert!(tabs.registered.borrow().is_empty());
+}
+
+#[test]
+fn incremental_reconcile_inserts_reorders_and_backfills_capacity_without_rebuilding_survivors() {
+    let _apartment = Apartment::new();
+    let mut parent = HiddenWindow::new();
+    let aumid = remote_anchor_id("studio");
+    super::super::windows::install(parent.handle(), &aumid, false).unwrap();
+    let callbacks = PreviewCallbacks {
+        activate: Rc::new(|_, _| {}),
+        close: Rc::new(|_, _| {}),
+    };
+    let make = |id: &str| Entry {
+        window_id: id.into(),
+        title: id.into(),
+        application_id: "code".into(),
+        aspect_size: None,
+    };
+    install_group(
+        parent.handle(),
+        "studio",
+        &aumid,
+        vec![make("a"), make("b"), make("c")],
+        callbacks,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut data = 0;
+    // SAFETY: clone the live Group from the owned hidden test parent.
+    let group = unsafe {
+        assert!(
+            GetWindowSubclass(
+                parent.handle(),
+                Some(parent_proc),
+                SUBCLASS_ID,
+                Some(&mut data)
+            )
+            .as_bool()
+        );
+        Rc::clone(&*(data as *const Rc<Group>))
+    };
+    let tabs = Rc::new(TestTabs::default());
+    group.populate(|| true, tabs.clone());
+    let hwnd_a = group.proxies.borrow()[0].hwnd.get();
+    let hwnd_b = group.proxies.borrow()[1].hwnd.get();
+    let hwnd_c = group.proxies.borrow()[2].hwnd.get();
+
+    // Insert at front, twice in the middle, and at the end simultaneously.
+    group.reconcile_with(
+        || true,
+        tabs.clone(),
+        &[
+            make("n0"),
+            make("a"),
+            make("n1"),
+            make("n2"),
+            make("b"),
+            make("c"),
+            make("n3"),
+        ],
+    );
+    let ids: Vec<String> = group
+        .proxies
+        .borrow()
+        .iter()
+        .map(|p| p.target.window_id.clone())
+        .collect();
+    assert_eq!(ids, ["n0", "a", "n1", "n2", "b", "c", "n3"]);
+    let proxy_hwnds: Vec<HWND> = group
+        .proxies
+        .borrow()
+        .iter()
+        .map(|p| p.hwnd.get())
+        .collect();
+    assert_eq!(*tabs.ordered.borrow(), proxy_hwnds);
+    assert_eq!(proxy_hwnds[1], hwnd_a);
+    assert_eq!(proxy_hwnds[4], hwnd_b);
+    assert_eq!(proxy_hwnds[5], hwnd_c);
+
+    // Drop inserted entries and reorder surviving [a, b, c] -> [c, a, b]
+    // without recreating any surviving HWND.
+    let attempted_before = tabs.attempted.get();
+    let orders_before = tabs.order_calls.get();
+    group.reconcile_with(|| true, tabs.clone(), &[make("c"), make("a"), make("b")]);
+    assert_eq!(tabs.attempted.get(), attempted_before);
+    assert_eq!(*tabs.ordered.borrow(), [hwnd_c, hwnd_a, hwnd_b]);
+    assert!(tabs.order_calls.get() - orders_before <= 2);
+
+    // Enforce capacity = 3 and verify closing a tab backfills the freed slot
+    // without disturbing surviving HWNDs.
+    tabs.capacity.set(Some(3));
+    group.reconcile_with(
+        || true,
+        tabs.clone(),
+        &[make("c"), make("a"), make("b"), make("d"), make("e")],
+    );
+    assert_eq!(*tabs.ordered.borrow(), [hwnd_c, hwnd_a, hwnd_b]);
+
+    group.reconcile_with(
+        || true,
+        tabs.clone(),
+        &[make("c"), make("b"), make("d"), make("e")],
+    );
+    let after_ids: Vec<String> = group
+        .proxies
+        .borrow()
+        .iter()
+        .map(|p| p.target.window_id.clone())
+        .collect();
+    assert_eq!(after_ids, ["c", "b", "d"]);
+    assert_eq!(group.proxies.borrow()[0].hwnd.get(), hwnd_c);
+    assert_eq!(group.proxies.borrow()[1].hwnd.get(), hwnd_b);
+    assert_eq!(
+        *tabs.ordered.borrow(),
+        group
+            .proxies
+            .borrow()
+            .iter()
+            .map(|p| p.hwnd.get())
+            .collect::<Vec<_>>()
+    );
+
     parent.destroy();
     assert!(tabs.registered.borrow().is_empty());
 }

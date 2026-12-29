@@ -963,6 +963,10 @@
 
 273. [user] 反馈未签名 NSIS 安装包偶发触发 Windows Defender `Trojan:Win32/Bearfoos.A!ml` 误报，要求先调整 NSIS 压缩算法。[agent] 在 [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json) 的 `bundle.windows.nsis` 中显式设置 `"compression": "zlib"`，避开默认 `lzma` 固实压缩壳最易触发的云端 ML 误报特征。
 
+--- 91a0c61 ---
+
+274. [user] 反馈在任务栏预览列表关闭单个远端窗口后（及随后窗口变化时），整个预览列表中所有卡片的缩略图会一起消失并退化为仅图标显示（且再次悬停仍只有图标，而 `Win+R` 启动器内窗口预览仍正常）。[agent] 定位到客户端任务栏预览与 DWM 位图状态四处根因并修复：1) [launcher_previews.rs](../../apps/desktop/src-tauri/src/launcher_previews.rs) 此前每逢目录窗口增删、映射/取消映射或重排即整组 `old.stop()` 销毁全部代理 HWND 再重建，在预览浮层展开期间把锚点标签清零再批量重注册会令 Windows 11 `Taskbar.View` 丢失全部已缓存的 DWM 缩略图表面；现将 `Tabs` 扩展为 `order(hwnd, insert_before)` 并把 `Group` 改为增量对账（`reconcile_with` / `reconcile_entries`），仅销毁离开目录的单个代理 HWND、原地更新标题与宽高比、最小化 `SetTabOrder` 换序、按目录位置插入新标签并在容量空出时自动回填，同时清理 `proxy_proc` 中复制残留的 `WM_SETTINGCHANGE` 误失效逻辑与 `AnyRemote.LauncherPreview` 类样式上过时的 `CS_NOCLOSE`；2) [launcher_artwork.rs](../../apps/desktop/src-tauri/src/launcher_artwork.rs) 新增 `delivered_thumbnail` 标志（仅在 `WM_DWMSENDICONICTHUMBNAIL` 用真实缩略图成功调用 `DwmSetIconicThumbnail` 后置 `true`，绘制图标占位符或失败时不置位），使 `apply_prepared_thumbnail` 在缩略图尚未实际交付 DWM 时即使像素未变也继续调用 `DwmInvalidateIconicBitmaps` 并同步代理宽高比，新注册且已命中缓存的标签在 `SetTabOrder` 后主动通知 DWM，且已退役代理不再占用单通道 `reader.captures` 抓取槽位；3) [launcher_previews_tests.rs](../../apps/desktop/src-tauri/src/launcher_previews_tests.rs) 与 [launcher_artwork.rs](../../apps/desktop/src-tauri/src/launcher_artwork.rs) 补齐增量删插/换序/容量回填及 DWM 交付态回归单测。
+
 
 
 

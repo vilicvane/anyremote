@@ -861,7 +861,10 @@ fn entries(directory: &Directory) -> Vec<Entry> {
 struct Target {
     backend_id: String,
     preview_requested: Cell<bool>,
-    entry: Entry,
+    window_id: String,
+    application_id: String,
+    title: RefCell<String>,
+    aspect_size: Cell<Option<(u32, u32)>>,
     icon: Icon,
     remote: Option<RemoteArtwork>,
     alive: Arc<AtomicBool>,
@@ -871,7 +874,6 @@ struct Target {
 }
 
 struct Proxy {
-    index: usize,
     hwnd: Cell<HWND>,
     target: Rc<Target>,
     registered: Cell<bool>,
@@ -882,7 +884,7 @@ struct Proxy {
 /// operations distinct so partial registrations can always be rolled back.
 trait Tabs {
     fn register(&self, hwnd: HWND, parent: HWND) -> Result<()>;
-    fn append(&self, hwnd: HWND) -> Result<()>;
+    fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()>;
     fn remove(&self, hwnd: HWND);
 }
 
@@ -891,9 +893,10 @@ impl Tabs for ITaskbarList3 {
         // SAFETY: both handles belong to the launcher STA.
         unsafe { self.RegisterTab(hwnd, parent) }
     }
-    fn append(&self, hwnd: HWND) -> Result<()> {
-        // SAFETY: the caller registered this proxy with the current button.
-        unsafe { self.SetTabOrder(hwnd, HWND::default()) }
+    fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()> {
+        // SAFETY: the caller registered this proxy (and any non-null sibling)
+        // with the current taskbar button.
+        unsafe { self.SetTabOrder(hwnd, insert_before) }
     }
     fn remove(&self, hwnd: HWND) {
         // SAFETY: the HWND is still owned by the proxy during cleanup.
@@ -935,6 +938,7 @@ struct Group {
     entries: RefCell<Vec<Entry>>,
     parent: HWND,
     proxies: RefCell<Vec<Rc<Proxy>>>,
+    tabs: RefCell<Option<Rc<dyn Tabs>>>,
     alive: Arc<AtomicBool>,
     activate: Activate,
     close: ClosePreview,
@@ -956,14 +960,25 @@ impl Group {
                 return Ok(false);
             }
         }
+        let entry_by_key: HashMap<(&str, &str), &Entry> = entries
+            .iter()
+            .map(|e| ((e.window_id.as_str(), e.application_id.as_str()), e))
+            .collect();
         let proxies = self.proxies.borrow().clone();
         for proxy in proxies {
             if !self.alive.load(Ordering::Acquire) {
                 break;
             }
-            let entry = &entries[proxy.index];
-            let prev = self.entries.borrow()[proxy.index].clone();
-            if prev.title != entry.title {
+            let key = (
+                proxy.target.window_id.as_str(),
+                proxy.target.application_id.as_str(),
+            );
+            let Some(entry) = entry_by_key.get(&key) else {
+                continue;
+            };
+            let title_changed = *proxy.target.title.borrow() != entry.title;
+            if title_changed {
+                proxy.target.title.replace(entry.title.clone());
                 let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
                 // SAFETY: this STA owns the HWND. No borrow spans native calls.
                 unsafe {
@@ -972,9 +987,11 @@ impl Group {
             }
             if let Some(aspect) = entry.aspect_size {
                 artwork::remember_aspect(&entry.window_id, aspect);
-                if prev.aspect_size != entry.aspect_size {
+                if proxy.target.aspect_size.replace(Some(aspect)) != Some(aspect) {
                     sync_proxy_aspect_size(proxy.hwnd.get(), Some(aspect));
                 }
+            } else {
+                proxy.target.aspect_size.set(None);
             }
         }
         self.entries.replace(entries.to_vec());
@@ -986,38 +1003,245 @@ impl Group {
         self.alive.load(Ordering::Acquire) && unsafe { IsWindowVisible(self.parent).as_bool() }
     }
 
+    fn ensure_tabs(&self) -> Result<Rc<dyn Tabs>> {
+        if let Some(tabs) = self.tabs.borrow().clone() {
+            return Ok(tabs);
+        }
+        // SAFETY: this is the parent window's initialized COM STA.
+        let list: ITaskbarList3 =
+            unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)? };
+        // SAFETY: a fresh taskbar interface is initialized before registration.
+        unsafe { list.HrInit()? };
+        let tabs: Rc<dyn Tabs> = Rc::new(list);
+        self.tabs.replace(Some(tabs.clone()));
+        Ok(tabs)
+    }
+
     fn register(&self) -> Result<()> {
         if !self.can_register() {
             return Ok(());
         }
-        if self.entries.borrow().is_empty() {
+        let entries = self.entries.borrow().clone();
+        if entries.is_empty() {
             diagnostic!(
                 "Remote taskbar previews ready ({}): 0 of 0",
                 self.backend_id
             );
             return Ok(());
         }
-        // SAFETY: this is the parent window's initialized COM STA.
-        let tabs: ITaskbarList3 =
-            unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)? };
-        // SAFETY: a fresh taskbar interface is initialized before registration.
-        unsafe { tabs.HrInit()? };
-        self.populate(|| self.can_register(), Rc::new(tabs));
+        let tabs = self.ensure_tabs()?;
+        self.reconcile_with(|| self.can_register(), tabs, &entries);
         Ok(())
     }
 
-    /// Called on a new projection, in catalog order. Only accepted targets
-    /// retain HWNDs. Explorer chooses the available capacity for this button.
+    fn reconcile_entries(&self, entries: &[Entry]) -> Result<()> {
+        if !self.can_register() {
+            return Ok(());
+        }
+        let unchanged = *self.entries.borrow() == entries
+            && (entries.is_empty() || self.tabs.borrow().is_some());
+        if unchanged {
+            return Ok(());
+        }
+        if entries.is_empty() && self.proxies.borrow().is_empty() {
+            self.entries.replace(Vec::new());
+            return Ok(());
+        }
+        let tabs = self.ensure_tabs()?;
+        self.reconcile_with(|| self.can_register(), tabs, entries);
+        Ok(())
+    }
+
+    /// Populates a newly created group in catalog order using the supplied
+    /// `Tabs` implementation.
+    #[cfg(test)]
     fn populate(&self, available: impl Fn() -> bool, tabs: Rc<dyn Tabs>) {
         let entries = self.entries.borrow().clone();
-        let count = entries.len();
+        self.reconcile_with(available, tabs, &entries);
+    }
+
+    /// Incrementally reconciles the live taskbar tab proxies against
+    /// `next_entries` without tearing down surviving HWNDs (so open taskbar
+    /// preview flyouts keep their DWM thumbnails intact while individual tabs
+    /// are closed, added, renamed, or reordered).
+    fn reconcile_with(
+        &self,
+        available: impl Fn() -> bool,
+        tabs: Rc<dyn Tabs>,
+        next_entries: &[Entry],
+    ) {
         let current = || self.alive.load(Ordering::Acquire) && available();
-        let mut invalid_slot = None;
-        for (index, entry) in entries.into_iter().enumerate() {
+        if !current() {
+            return;
+        }
+        let was_empty = self.proxies.borrow().is_empty();
+        self.tabs.replace(Some(tabs.clone()));
+
+        let mut desired_keys: HashSet<(&str, &str)> = HashSet::with_capacity(next_entries.len());
+        let mut desired_entries: Vec<&Entry> = Vec::with_capacity(next_entries.len());
+        for entry in next_entries {
+            let key = (entry.window_id.as_str(), entry.application_id.as_str());
+            if desired_keys.insert(key) {
+                desired_entries.push(entry);
+            }
+        }
+        let count = desired_entries.len();
+
+        // 1. Retire ONLY proxies whose remote window left the unmapped catalog.
+        let mut removed = Vec::new();
+        {
+            let mut proxies = self.proxies.borrow_mut();
+            let mut kept = Vec::with_capacity(proxies.len());
+            for proxy in proxies.drain(..) {
+                let key = (
+                    proxy.target.window_id.as_str(),
+                    proxy.target.application_id.as_str(),
+                );
+                if desired_keys.contains(&key) {
+                    kept.push(proxy);
+                } else {
+                    proxy.target.alive.store(false, Ordering::Release);
+                    removed.push(proxy);
+                }
+            }
+            *proxies = kept;
+        }
+        let removed_count = removed.len();
+        for proxy in removed {
+            proxy.retire();
+        }
+        if !current() {
+            return;
+        }
+
+        // 2. Update title and aspect ratio in-place on surviving proxies.
+        let entry_by_key: HashMap<(&str, &str), &Entry> = desired_entries
+            .iter()
+            .map(|e| ((e.window_id.as_str(), e.application_id.as_str()), *e))
+            .collect();
+        let surviving_snapshot = self.proxies.borrow().clone();
+        for proxy in &surviving_snapshot {
             if !current() {
                 return;
             }
-            let proxy = match self.create_proxy(index, entry, tabs.clone()) {
+            let key = (
+                proxy.target.window_id.as_str(),
+                proxy.target.application_id.as_str(),
+            );
+            let Some(entry) = entry_by_key.get(&key) else {
+                continue;
+            };
+            let title_changed = *proxy.target.title.borrow() != entry.title;
+            if title_changed {
+                proxy.target.title.replace(entry.title.clone());
+                let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
+                // SAFETY: this STA owns the live proxy HWND. No borrow spans native calls.
+                let _ = unsafe { SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr())) };
+            }
+            if !current() {
+                return;
+            }
+            if let Some(aspect) = entry.aspect_size {
+                artwork::remember_aspect(&entry.window_id, aspect);
+                if proxy.target.aspect_size.replace(Some(aspect)) != Some(aspect) {
+                    sync_proxy_aspect_size(proxy.hwnd.get(), Some(aspect));
+                }
+            } else {
+                proxy.target.aspect_size.set(None);
+            }
+        }
+        if !current() {
+            return;
+        }
+
+        // 3. Reorder surviving proxies with minimal SetTabOrder calls only when
+        //    their relative order actually changed.
+        let surviving_map: HashMap<(String, String), Rc<Proxy>> = self
+            .proxies
+            .borrow()
+            .iter()
+            .map(|p| {
+                (
+                    (p.target.window_id.clone(), p.target.application_id.clone()),
+                    p.clone(),
+                )
+            })
+            .collect();
+        let mut current_order: Vec<HWND> =
+            self.proxies.borrow().iter().map(|p| p.hwnd.get()).collect();
+        let desired_surviving: Vec<Rc<Proxy>> = desired_entries
+            .iter()
+            .filter_map(|e| {
+                surviving_map
+                    .get(&(e.window_id.clone(), e.application_id.clone()))
+                    .cloned()
+            })
+            .collect();
+        let desired_surviving_hwnds: Vec<HWND> =
+            desired_surviving.iter().map(|p| p.hwnd.get()).collect();
+        if current_order != desired_surviving_hwnds {
+            for i in (0..desired_surviving_hwnds.len().saturating_sub(1)).rev() {
+                if !current() {
+                    return;
+                }
+                let hwnd = desired_surviving_hwnds[i];
+                let next_hwnd = desired_surviving_hwnds[i + 1];
+                let already_before = current_order
+                    .iter()
+                    .position(|&h| h == hwnd)
+                    .zip(current_order.iter().position(|&h| h == next_hwnd))
+                    .is_some_and(|(pos, next_pos)| pos + 1 == next_pos);
+                if already_before {
+                    continue;
+                }
+                if let Err(error) = tabs.order(hwnd, next_hwnd) {
+                    diagnostic!("Cannot reorder launcher preview: {error}");
+                    continue;
+                }
+                if let Some(pos) = current_order.iter().position(|&h| h == hwnd) {
+                    current_order.remove(pos);
+                }
+                if let Some(next_pos) = current_order.iter().position(|&h| h == next_hwnd) {
+                    current_order.insert(next_pos, hwnd);
+                } else {
+                    current_order.push(hwnd);
+                }
+            }
+            if !current() {
+                return;
+            }
+            let by_hwnd: HashMap<usize, Rc<Proxy>> = desired_surviving
+                .into_iter()
+                .map(|p| (p.hwnd.get().0 as usize, p))
+                .collect();
+            let ordered_proxies: Vec<Rc<Proxy>> = current_order
+                .iter()
+                .filter_map(|h| by_hwnd.get(&(h.0 as usize)).cloned())
+                .collect();
+            self.proxies.replace(ordered_proxies);
+        }
+
+        // 4. Create, register, and place newly added entries at their exact
+        //    catalog position while respecting Explorer's per-button capacity.
+        let mut added_count = 0usize;
+        let mut invalid_slot = None;
+        for (index, entry) in desired_entries.iter().enumerate() {
+            if surviving_map.contains_key(&(entry.window_id.clone(), entry.application_id.clone()))
+            {
+                continue;
+            }
+            if !current() {
+                return;
+            }
+            let insert_before = desired_entries[index + 1..]
+                .iter()
+                .find_map(|later| {
+                    surviving_map
+                        .get(&(later.window_id.clone(), later.application_id.clone()))
+                        .map(|p| p.hwnd.get())
+                })
+                .unwrap_or_default();
+            let proxy = match self.create_proxy((*entry).clone(), tabs.clone()) {
                 Ok(proxy) => Rc::new(proxy),
                 Err(error) => {
                     diagnostic!(
@@ -1033,7 +1257,8 @@ impl Group {
             if !current() {
                 return;
             }
-            if let Err(error) = tabs.register(proxy.hwnd.get(), self.parent) {
+            let proxy_hwnd = proxy.hwnd.get();
+            if let Err(error) = tabs.register(proxy_hwnd, self.parent) {
                 diagnostic!(
                     "Cannot register launcher preview {} of {count}: {error}",
                     index + 1
@@ -1047,7 +1272,7 @@ impl Group {
             if !current() {
                 return;
             }
-            if let Err(error) = tabs.append(proxy.hwnd.get()) {
+            if let Err(error) = tabs.order(proxy_hwnd, insert_before) {
                 diagnostic!(
                     "Cannot order launcher preview {} of {count}: {error}",
                     index + 1
@@ -1066,17 +1291,37 @@ impl Group {
                 return;
             }
             let target = proxy.target.clone();
-            self.proxies.borrow_mut().push(proxy);
+            {
+                let mut proxies = self.proxies.borrow_mut();
+                if !insert_before.is_invalid()
+                    && let Some(pos) = proxies.iter().position(|p| p.hwnd.get() == insert_before)
+                {
+                    proxies.insert(pos, proxy);
+                } else {
+                    proxies.push(proxy);
+                }
+            }
+            added_count += 1;
             target.alive.store(true, Ordering::Release);
             if let Some(remote) = &target.remote {
                 remote.admitted(&target);
+                if remote.has_thumbnail() {
+                    // SAFETY: proxy_hwnd was just registered and is owned by this STA.
+                    let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
+                }
             }
         }
-        diagnostic!(
-            "Remote taskbar previews ready ({}): {} of {count}",
-            self.backend_id,
-            self.proxies.borrow().len()
-        );
+        if !current() {
+            return;
+        }
+        self.entries.replace(next_entries.to_vec());
+        if was_empty || removed_count > 0 || added_count > 0 {
+            diagnostic!(
+                "Remote taskbar previews ready ({}): {} of {count}",
+                self.backend_id,
+                self.proxies.borrow().len()
+            );
+        }
     }
 
     fn stop(&self) {
@@ -1090,9 +1335,10 @@ impl Group {
         for proxy in proxies {
             proxy.retire();
         }
+        self.tabs.take();
     }
 
-    fn create_proxy(&self, index: usize, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
+    fn create_proxy(&self, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
         let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
         if let Some(aspect) = entry.aspect_size {
             artwork::remember_aspect(&entry.window_id, aspect);
@@ -1105,7 +1351,10 @@ impl Group {
             preview_requested: Cell::new(false),
             icon: Icon::from_image(&icons::application(&entry.application_id))?,
             remote: self.reader.clone().map(RemoteArtwork::new),
-            entry,
+            window_id: entry.window_id,
+            application_id: entry.application_id,
+            title: RefCell::new(entry.title),
+            aspect_size: Cell::new(entry.aspect_size),
             alive: Arc::new(AtomicBool::new(false)),
             activate: self.activate.clone(),
             close: self.close.clone(),
@@ -1129,7 +1378,6 @@ impl Group {
                 Some((&target as *const Rc<Target>).cast()),
             )?;
             let proxy = Proxy {
-                index,
                 hwnd: Cell::new(hwnd),
                 target: target.clone(),
                 registered: Cell::new(false),
@@ -1138,7 +1386,7 @@ impl Group {
             super::windows::install(hwnd, &self.aumid, false)?;
             target.icon.set_on(hwnd);
             if let Some(remote) = &target.remote {
-                remote.seed_from_cache(hwnd, &target.entry.window_id);
+                remote.seed_from_cache(hwnd, &target.window_id);
             }
             let yes = BOOL(1);
             for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
@@ -1420,9 +1668,16 @@ fn install_group(
         let mut data = 0;
         if GetWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID, Some(&mut data)).as_bool() {
             let old = Rc::clone(&*(data as *const Rc<Group>));
+            let same_reader = old.reader.is_some() == reader.is_some();
             // A hidden parent's late Shell message has no new button to bind.
-            if (!replay || !old.can_register()) && old.refresh_titles(&entries)? {
-                return Ok(());
+            if same_reader {
+                if !replay && old.can_register() {
+                    old.reconcile_entries(&entries)?;
+                    return Ok(());
+                }
+                if (!replay || !old.can_register()) && old.refresh_titles(&entries)? {
+                    return Ok(());
+                }
             }
             if !RemoveWindowSubclass(parent, Some(parent_proc), SUBCLASS_ID).as_bool() {
                 return Err(Error::new(E_FAIL, "Cannot replace launcher previews"));
@@ -1432,7 +1687,6 @@ fn install_group(
         }
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
-            style: CS_NOCLOSE,
             lpfnWndProc: Some(proxy_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
@@ -1447,6 +1701,7 @@ fn install_group(
             entries: RefCell::new(entries),
             parent,
             proxies: RefCell::default(),
+            tabs: RefCell::default(),
             alive: Arc::new(AtomicBool::new(true)),
             activate: callbacks.activate,
             close: callbacks.close,
@@ -1503,7 +1758,7 @@ fn dispatch_preview_close(target: &Target) {
         return;
     }
     target.last_close.set(Some(now));
-    (target.close)(target.entry.window_id.clone(), target.alive.clone());
+    (target.close)(target.window_id.clone(), target.alive.clone());
 }
 
 unsafe extern "system" fn proxy_proc(
@@ -1540,7 +1795,7 @@ unsafe extern "system" fn proxy_proc(
                     let cleared = anchor
                         .attention_windows
                         .borrow_mut()
-                        .remove(&target.entry.window_id);
+                        .remove(&target.window_id);
                     if cleared {
                         anchor.sync_attention(false);
                         let _ = FlashWindowEx(&FLASHWINFO {
@@ -1553,30 +1808,21 @@ unsafe extern "system" fn proxy_proc(
                     }
                 }
                 if target.alive.load(Ordering::Acquire) {
-                    (target.activate)(target.entry.window_id.clone(), target.alive.clone());
+                    (target.activate)(target.window_id.clone(), target.alive.clone());
                 }
                 return LRESULT(0);
             }
             WM_SETTINGCHANGE => {
                 // Re-render icon placeholders when Windows switches between
-                // dark and light taskbar themes.
-                let _ = DwmInvalidateIconicBitmaps(hwnd);
-                let mut sub_data = 0;
-                if GetWindowSubclass(hwnd, Some(parent_proc), SUBCLASS_ID, Some(&mut sub_data))
-                    .as_bool()
-                {
-                    let group = Rc::clone(&*(sub_data as *const Rc<Group>));
-                    for proxy in group.proxies.borrow().clone() {
-                        let has_real_thumb = proxy
-                            .target
-                            .remote
-                            .as_ref()
-                            .and_then(RemoteArtwork::thumbnail_aspect)
-                            .is_some();
-                        if !has_real_thumb && proxy.target.preview_requested.get() {
-                            let _ = DwmInvalidateIconicBitmaps(proxy.hwnd.get());
-                        }
-                    }
+                // dark and light taskbar themes, without invalidating real
+                // thumbnails or proxies that have not been hovered yet.
+                let has_real_thumb = target
+                    .remote
+                    .as_ref()
+                    .and_then(RemoteArtwork::thumbnail_aspect)
+                    .is_some();
+                if !has_real_thumb && target.preview_requested.get() {
+                    let _ = DwmInvalidateIconicBitmaps(hwnd);
                 }
             }
             // Forward thumbnail close (`×`) as a normal `WM_CLOSE` request to
@@ -1598,7 +1844,7 @@ unsafe extern "system" fn proxy_proc(
                     remote.request(&target, WindowAssetKind::TaskbarProgress);
                 }
                 if !target.preview_requested.replace(true) {
-                    diagnostic!("Launcher preview requested: {}", target.entry.window_id);
+                    diagnostic!("Launcher preview requested: {}", target.window_id);
                 }
                 let width = ((long.0 >> 16) & 0xffff) as u32;
                 let height = (long.0 & 0xffff) as u32;
@@ -1606,11 +1852,13 @@ unsafe extern "system" fn proxy_proc(
                     .remote
                     .as_ref()
                     .and_then(RemoteArtwork::thumbnail_aspect)
-                    .or_else(|| artwork::cached_thumbnail_aspect(&target.entry.window_id))
-                    .or(target.entry.aspect_size);
+                    .or_else(|| artwork::cached_thumbnail_aspect(&target.window_id))
+                    .or(target.aspect_size.get());
+                let mut is_real_thumbnail = false;
                 let result = (|| {
                     if let Some(remote) = &target.remote {
                         if let Some(bitmap) = remote.thumbnail(width, height)? {
+                            is_real_thumbnail = true;
                             return Ok(bitmap);
                         }
                         if let Some(image) = remote.icon_image() {
@@ -1620,15 +1868,29 @@ unsafe extern "system" fn proxy_proc(
                         }
                     }
                     Ok(Rc::new(Bitmap::from_icon_with_aspect(
-                        &icons::application(&target.entry.application_id),
+                        &icons::application(&target.application_id),
                         width,
                         height,
                         aspect,
                     )?))
                 })()
                 .and_then(|bitmap| DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0));
-                if let Err(error) = result {
-                    diagnostic!("Cannot render launcher preview: {error}");
+                match result {
+                    Ok(()) => {
+                        if let Some(remote) = &target.remote {
+                            if is_real_thumbnail {
+                                remote.mark_thumbnail_delivered();
+                            } else {
+                                remote.clear_thumbnail_delivered();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(remote) = &target.remote {
+                            remote.clear_thumbnail_delivered();
+                        }
+                        diagnostic!("Cannot render launcher preview: {error}");
+                    }
                 }
                 return LRESULT(0);
             }
