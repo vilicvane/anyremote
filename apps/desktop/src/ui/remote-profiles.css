@@ -153,7 +153,7 @@
 }
 .remote-check {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   margin-left: 136px;
   font-size: 13px;
@@ -161,6 +161,8 @@
 .launcher .remote-check input {
   width: 16px;
   height: 16px;
+  margin-top: 2px;
+  flex: 0 0 auto;
   accent-color: var(--launcher-accent);
 }
 .launcher .remote-check input:focus-visible {
@@ -356,8 +358,8 @@
 .general-autostart-check {
   align-items: flex-start;
 }
-.general-autostart-check input {
-  margin-top: 3px;
+.launcher .general-autostart-check input {
+  margin-top: 2px;
 }
 .general-check-title {
   display: block;
@@ -967,7 +969,7 @@
 
 .server-check {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   font-size: 13px;
 }
@@ -975,6 +977,7 @@
 .launcher .server-check input {
   width: 16px;
   height: 16px;
+  margin-top: 2px;
   flex: 0 0 auto;
   accent-color: var(--launcher-accent);
 }

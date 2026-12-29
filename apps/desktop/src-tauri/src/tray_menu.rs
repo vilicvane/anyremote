@@ -1,4 +1,5 @@
-//! Native Windows 11 tray popup menu with deterministic CJK font linking.
+//! Native Windows 11 tray popup menu with deterministic CJK font linking and
+//! symmetric four-sided padding.
 //!
 //! Design invariants:
 //! - Uses a single persistent hidden `WS_OVERLAPPED` controller HWND created
@@ -8,13 +9,17 @@
 //!   Explorer's foreground grant is active so clicking outside always dismisses.
 //! - Never calls `SetMenuInfo(MIM_BACKGROUND)`, preserving Windows 11's native
 //!   rounded `#32768` popup chrome, border, and DWM shadow.
-//! - Pure Latin menus (`Segoe UI`) use 100% native `MF_STRING` + `MF_SEPARATOR`
-//!   with zero owner-drawing.
-//! - CJK menus (`Microsoft YaHei UI`) keep native `MF_SEPARATOR` dividers and
-//!   use `MFT_OWNERDRAW` only for text rows, matching native Win11 metrics via
-//!   `SPI_GETNONCLIENTMETRICS`, sampling the live `#32768` surface pixel for
-//!   zero-seam backgrounds, and painting hover states via
-//!   `OpenThemeData("DarkMode_ImmersiveStart::Menu" / "ImmersiveStart::Menu")`.
+//! - Keeps native `MF_SEPARATOR` dividers and uses `MFT_OWNERDRAW` for text
+//!   rows across all locales so:
+//!   1. CJK locales select `Microsoft YaHei UI` explicitly (no `Yu Gothic UI`
+//!      FontLink mixing on English Windows),
+//!   2. The first and last items receive `EDGE_PAD_DIP` top/bottom breathing
+//!      room to match `ImmersiveStart::Menu` `MPI_HOT`'s native ~3.5 dip
+//!      horizontal inset (eliminating Win11's cramped 1 px top/bottom gap),
+//!   3. Text omits the unused checkmark gutter and uses symmetric horizontal
+//!      padding, with live `#32768` background pixel sampling and native
+//!      `OpenThemeData("DarkMode_ImmersiveStart::Menu" / "ImmersiveStart::Menu")`
+//!      hover rendering.
 
 use anyremote_debug_client::UiLocale;
 use std::{
@@ -47,7 +52,7 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, GetCursorPos, InsertMenuItemW, MENUITEMINFOW, MF_SEPARATOR,
-                MF_STRING, MFS_ENABLED, MFT_OWNERDRAW, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
+                MFS_ENABLED, MFT_OWNERDRAW, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
                 NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SM_CXMENUCHECK,
                 SPI_GETNONCLIENTMETRICS, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
                 TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_MEASUREITEM,
@@ -69,6 +74,7 @@ const MPI_HOT: i32 = 2;
 
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
 const HORIZONTAL_PAD_DIP: f32 = 14.0;
+const EDGE_PAD_DIP: f32 = 3.0;
 const MIN_WIDTH_DIP: f32 = 132.0;
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -99,6 +105,7 @@ struct ActiveMenu {
     detected_bg: Option<COLORREF>,
     min_width_px: u32,
     item_height_px: u32,
+    edge_pad_px: i32,
     base_logfont: LOGFONTW,
 }
 
@@ -245,58 +252,10 @@ fn track_popup_at_cursor() -> Option<TrayCommand> {
     let dpi = monitor_dpi_at(pt);
     let flags = TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN;
 
-    let needs_custom_font = entries.iter().any(|entry| {
-        matches!(
-            entry,
-            PopupEntry::Item { font_face, .. } if *font_face != "Segoe UI"
-        )
-    });
-
-    let chosen = if !needs_custom_font {
-        show_pure_native_menu(owner, &entries, pt.x, pt.y, flags.0)
-    } else {
-        show_cjk_themed_menu(owner, entries, pt.x, pt.y, flags.0, dpi)
-    };
-
-    chosen.and_then(command_from_id)
+    show_themed_native_menu(owner, entries, pt.x, pt.y, flags.0, dpi).and_then(command_from_id)
 }
 
-fn show_pure_native_menu(
-    owner: HWND,
-    entries: &[PopupEntry],
-    x: i32,
-    y: i32,
-    flags: u32,
-) -> Option<usize> {
-    // SAFETY: standard Win32 native MF_STRING + MF_SEPARATOR popup menu.
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return None;
-        };
-
-        for entry in entries {
-            match entry {
-                PopupEntry::Separator => {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-                PopupEntry::Item { id, label, .. } => {
-                    let label_w = wide(label);
-                    let _ = AppendMenuW(menu, MF_STRING, *id, PCWSTR(label_w.as_ptr()));
-                }
-            }
-        }
-
-        let _ = SetForegroundWindow(owner);
-        let chosen = TrackPopupMenuEx(menu, flags | TPM_RETURNCMD.0, x, y, owner, None);
-        // Microsoft KB135788: finalize notification-area focus handoff.
-        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-
-        (chosen.0 > 0).then_some(chosen.0 as usize)
-    }
-}
-
-fn show_cjk_themed_menu(
+fn show_themed_native_menu(
     owner: HWND,
     entries: Vec<PopupEntry>,
     x: i32,
@@ -309,6 +268,7 @@ fn show_cjk_themed_menu(
     let dark_mode = apps_use_dark_mode();
     let (base_logfont, item_height_px) = native_menu_metrics(dpi);
     let min_width_px = (MIN_WIDTH_DIP * scale).round() as u32;
+    let edge_pad_px = (EDGE_PAD_DIP * scale).round() as i32;
 
     ACTIVE_MENU.with(|slot| {
         *slot.borrow_mut() = Some(ActiveMenu {
@@ -318,6 +278,7 @@ fn show_cjk_themed_menu(
             detected_bg: None,
             min_width_px,
             item_height_px,
+            edge_pad_px,
             base_logfont,
         });
     });
@@ -412,10 +373,21 @@ fn handle_measure_item(hwnd: HWND, lparam: LPARAM) -> bool {
         // SAFETY: read-only DPI-scaled system metric query.
         let sys_check_w = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, active.dpi) }.max(0) as u32;
         let desired_total_w = (pad_x * 2 + text_w).max(active.min_width_px);
+        let (top_pad, bottom_pad) = edge_padding(mis.itemData, active.items.len(), active.edge_pad_px);
         mis.itemWidth = desired_total_w.saturating_sub(sys_check_w);
-        mis.itemHeight = active.item_height_px;
+        mis.itemHeight = active.item_height_px + (top_pad + bottom_pad).max(0) as u32;
         true
     })
+}
+
+fn edge_padding(index: usize, total: usize, edge_pad_px: i32) -> (i32, i32) {
+    let top = if index == 0 { edge_pad_px } else { 0 };
+    let bottom = if total > 0 && index + 1 == total {
+        edge_pad_px
+    } else {
+        0
+    };
+    (top, bottom)
 }
 
 fn handle_draw_item(lparam: LPARAM) -> bool {
@@ -457,6 +429,13 @@ fn handle_draw_item(lparam: LPARAM) -> bool {
         let scale = active.dpi as f32 / 96.0;
         let dark_mode = active.dark_mode;
         let detected_bg = active.detected_bg;
+        let (top_pad, bottom_pad) = edge_padding(dis.itemData, active.items.len(), active.edge_pad_px);
+        let content_rc = RECT {
+            left: rc.left,
+            top: rc.top + top_pad,
+            right: rc.right,
+            bottom: (rc.bottom - bottom_pad).max(rc.top + top_pad + 1),
+        };
         let theme_class = if dark_mode {
             w!("DarkMode_ImmersiveStart::Menu")
         } else {
@@ -486,23 +465,26 @@ fn handle_draw_item(lparam: LPARAM) -> bool {
             }
 
             if selected {
-                let inset_x = (3.0 * scale).round() as i32;
-                let inset_y = (1.0 * scale).round() as i32;
-                let hot_rc = RECT {
-                    left: rc.left + inset_x,
-                    top: rc.top + inset_y,
-                    right: (rc.right - inset_x).max(rc.left + inset_x + 1),
-                    bottom: (rc.bottom - inset_y).max(rc.top + inset_y + 1),
-                };
-
+                // `ImmersiveStart::Menu` `MPI_HOT` already bakes ~3.5 dip
+                // horizontal inset into its native pill bitmap; passing
+                // `content_rc` directly aligns left/right with our top/bottom
+                // `edge_pad_px` so all four borders around the pill match.
                 let light_classic_base =
                     !dark_mode && detected_bg.is_some_and(|c| color_luma(c) < 245);
                 let hot_drawn = !light_classic_base
                     && has_theme
-                    && DrawThemeBackground(theme, hdc, MENU_POPUPITEM, MPI_HOT, &hot_rc, None)
+                    && DrawThemeBackground(theme, hdc, MENU_POPUPITEM, MPI_HOT, &content_rc, None)
                         .is_ok();
 
                 if !hot_drawn {
+                    let inset_x = (3.0 * scale).round() as i32;
+                    let inset_y = (1.0 * scale).round() as i32;
+                    let hot_rc = RECT {
+                        left: content_rc.left + inset_x,
+                        top: content_rc.top + inset_y,
+                        right: (content_rc.right - inset_x).max(content_rc.left + inset_x + 1),
+                        bottom: (content_rc.bottom - inset_y).max(content_rc.top + inset_y + 1),
+                    };
                     let hot_col = if light_classic_base {
                         rgb(224, 224, 224)
                     } else {
@@ -537,10 +519,10 @@ fn handle_draw_item(lparam: LPARAM) -> bool {
 
             let pad_x = (HORIZONTAL_PAD_DIP * scale).round() as i32;
             let mut text_rc = RECT {
-                left: rc.left + pad_x,
-                top: rc.top,
-                right: (rc.right - pad_x).max(rc.left + pad_x),
-                bottom: rc.bottom,
+                left: content_rc.left + pad_x,
+                top: content_rc.top,
+                right: (content_rc.right - pad_x).max(content_rc.left + pad_x),
+                bottom: content_rc.bottom,
             };
             let mut text_u16: Vec<u16> = label.encode_utf16().collect();
             let _ = DrawTextW(
@@ -741,10 +723,6 @@ fn command_from_id(id: usize) -> Option<TrayCommand> {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
@@ -769,6 +747,10 @@ mod tests {
         assert_eq!(command_from_id(CMD_SETTINGS), Some(TrayCommand::OpenSettings));
         assert_eq!(command_from_id(CMD_QUIT), Some(TrayCommand::Quit));
         assert_eq!(command_from_id(0), None);
+        assert_eq!(edge_padding(0, 4, 6), (6, 0));
+        assert_eq!(edge_padding(2, 4, 6), (0, 0));
+        assert_eq!(edge_padding(3, 4, 6), (0, 6));
+        assert_eq!(edge_padding(0, 1, 6), (6, 6));
     }
 
     #[test]
