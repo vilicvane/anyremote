@@ -5,7 +5,6 @@ import {
   Ellipsis,
   LogOut,
   Monitor,
-  MonitorUp,
   Pencil,
   Plug,
   Unplug,
@@ -31,7 +30,6 @@ interface RemoteMenuProps {
   onToggleTrayIcon?: (icon: RemoteTrayIcon) => void;
   onConnect?: (id: string) => void;
   onDisconnect?: (id: string) => void;
-  onReturn?: (token: string) => void;
   onEdit?: () => void;
   onInteract?: () => void;
   onDismiss: () => void;
@@ -100,7 +98,6 @@ export function RemoteMenu({
   onToggleTrayIcon,
   onConnect,
   onDisconnect,
-  onReturn,
   onEdit,
   onInteract,
   onDismiss,
@@ -123,18 +120,8 @@ export function RemoteMenu({
     : [];
   const connect = backend.status === 'offline' && onConnect;
   const disconnect = backend.status !== 'offline' && onDisconnect;
-  // A restricted session can explicitly offer to give remote control back.
-  const handoff =
-    (online || backend.status === 'restricted') &&
-    onReturn &&
-    backend.commands.returnControl;
   const statusOnly =
-    !screens.length &&
-    !showTrays &&
-    !connect &&
-    !disconnect &&
-    !handoff &&
-    !onEdit;
+    !screens.length && !showTrays && !connect && !disconnect && !onEdit;
 
   useLayoutEffect(() => {
     const root = panel.current;
@@ -287,7 +274,7 @@ export function RemoteMenu({
             </div>
           );
         })}
-        {(connect || disconnect || handoff || onEdit) && (
+        {(connect || disconnect || onEdit) && (
           <div className="remote-menu-commands">
             {connect && (
               <button
@@ -316,21 +303,6 @@ export function RemoteMenu({
                 <Unplug aria-hidden="true" />
                 <span className="launcher-title">
                   {t.remoteMenu.disconnectRemote}
-                </span>
-              </button>
-            )}
-            {handoff && (
-              <button
-                type="button"
-                className="launcher-row launcher-action"
-                aria-disabled={pending.has(handoff)}
-                onClick={() => {
-                  if (!pending.has(handoff)) onReturn(handoff);
-                }}
-              >
-                <MonitorUp aria-hidden="true" />
-                <span className="launcher-title">
-                  {t.remoteMenu.returnControl}
                 </span>
               </button>
             )}

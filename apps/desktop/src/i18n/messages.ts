@@ -95,8 +95,6 @@ const zhCN = {
     actionMicOn: '开启本机麦克风',
     actionGroupRemoteApp: '远端应用',
     actionCloseApp: '请求关闭远端应用',
-    actionGroupSession: 'Windows 会话',
-    actionReturnControl: '将会话控制权交还远端电脑',
   },
   items: {
     primaryDisplay: '主显示器',
@@ -127,7 +125,6 @@ const zhCN = {
     exitDesktopFor: (identity: string) => `退出 ${identity}`,
     connectRemote: '连接',
     disconnectRemote: '断开',
-    returnControl: '将会话控制权交还远端电脑',
     editConfig: '编辑',
     traySectionTitle: '远端托盘图标',
     trayLoading: '正在读取远端托盘图标…',
@@ -510,8 +507,6 @@ const en: Messages = {
     actionMicOn: 'Turn on local microphone',
     actionGroupRemoteApp: 'Remote App',
     actionCloseApp: 'Request closing remote app',
-    actionGroupSession: 'Windows Session',
-    actionReturnControl: 'Return control to remote PC',
   },
   items: {
     primaryDisplay: 'Primary Display',
@@ -542,7 +537,6 @@ const en: Messages = {
     exitDesktopFor: (identity: string) => `Exit ${identity}`,
     connectRemote: 'Connect',
     disconnectRemote: 'Disconnect',
-    returnControl: 'Return control to remote PC',
     editConfig: 'Edit',
     traySectionTitle: 'Remote Tray Icons',
     trayLoading: 'Loading remote tray icons…',

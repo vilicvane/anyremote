@@ -29,7 +29,6 @@ export interface LauncherItem {
   window?: WindowEntry;
   launch?: { scope: string | null; target: RemoteLaunchTarget };
   closeApp?: string;
-  returnControl?: string;
 }
 
 type AppCandidate = Backend['commands']['launchers'][number];
@@ -76,7 +75,6 @@ export function displayItem(
     title: display.name,
     subtitle: `${display.primary ? itemsText.primaryDisplay : itemsText.display} · ${display.width} × ${display.height}`,
     mapped: display.mapped,
-    returnControl: backend.commands.returnControl ?? undefined,
   };
 }
 
@@ -102,10 +100,6 @@ export function launcherGroups(
     };
     if (backend.status !== 'online') return group;
 
-    // APP-only sessions also expose the control handoff in their item actions.
-    const returnControl = displays.length
-      ? undefined
-      : (backend.commands.returnControl ?? undefined);
     const backendWindows = windows.filter(
       (entry) => entry.backend.id === backend.id,
     );
@@ -123,7 +117,6 @@ export function launcherGroups(
         window: entry,
         iconId: entry.window.id,
         closeApp: backend.commands.closeApps[entry.application.id],
-        returnControl,
       });
     }
     const scope = backend.commands.launchScope ?? null;
@@ -146,7 +139,6 @@ export function launcherGroups(
         launch: { scope, target: { kind: 'launcher', token } },
         iconId: iconWindowId ?? token,
         fallbackIconId: iconWindowId ? token : undefined,
-        returnControl,
       });
     }
     return group;

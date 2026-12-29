@@ -22,7 +22,6 @@ import {
   Mic,
   MicOff,
   Monitor,
-  MonitorUp,
   Ellipsis,
   Search,
   Settings,
@@ -64,13 +63,7 @@ import {
 import './launcher.css';
 
 interface LauncherAction {
-  id:
-    | 'closeApp'
-    | 'returnControl'
-    | 'close'
-    | ExchangeAction
-    | 'cancelExchange'
-    | 'microphone';
+  id: 'closeApp' | 'close' | ExchangeAction | 'cancelExchange' | 'microphone';
   label: string;
   group: string;
   icon: LucideIcon;
@@ -122,12 +115,7 @@ function primaryLabel(
 }
 
 function hasWindowActions(entry?: LauncherItem) {
-  return !!(
-    entry?.mapped ||
-    entry?.window?.window.opening ||
-    entry?.closeApp ||
-    entry?.returnControl
-  );
+  return !!(entry?.mapped || entry?.window?.window.opening || entry?.closeApp);
 }
 
 function windowActions(
@@ -195,13 +183,6 @@ function windowActions(
       label: text.actionCloseApp,
       group: text.actionGroupRemoteApp,
       icon: LogOut,
-    });
-  if (entry.returnControl)
-    actions.push({
-      id: 'returnControl',
-      label: text.actionReturnControl,
-      group: text.actionGroupSession,
-      icon: MonitorUp,
     });
   return actions;
 }
@@ -813,9 +794,8 @@ export function Launcher({
       }
       return;
     }
-    if (action?.id === 'closeApp' || action?.id === 'returnControl') {
-      const token =
-        action.id === 'closeApp' ? entry.closeApp : entry.returnControl;
+    if (action?.id === 'closeApp') {
+      const token = entry.closeApp;
       const send = gateway.runRemoteCommand?.bind(gateway);
       if (!send || !token || pending.has(token)) return;
       run(token, async () => {
@@ -1609,9 +1589,7 @@ export function Launcher({
                   !!microphone &&
                   pending.has(microphone.token);
                 const commandToken =
-                  action.id === 'returnControl' || action.id === 'closeApp'
-                    ? target[action.id]
-                    : undefined;
+                  action.id === 'closeApp' ? target.closeApp : undefined;
                 const busy =
                   pending.has(target.id) ||
                   micBusy ||
@@ -1714,11 +1692,6 @@ export function Launcher({
               profiles
                 ? (backendId) =>
                     run(backendId, () => profiles.disconnect(backendId))
-                : undefined
-            }
-            onReturn={
-              gateway.runRemoteCommand
-                ? (token) => run(token, () => gateway.runRemoteCommand!(token))
                 : undefined
             }
             onDismiss={dismissRemoteMenu}

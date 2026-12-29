@@ -876,6 +876,10 @@
 
 255. [user] 截图反馈远端 `···` 菜单优先使用单个单词且移除语义模糊的 `Manage remotes`，同时要求给「本机被控 / This PC」更新提示圆点留白、在系统托盘图标上同步显示更新提示角标，并将默认 UDP 端口改为 `24946`（`0x6172`，对应 `"ar"`）。[agent] 1) 在 [remote-menu.tsx](../../apps/desktop/src/ui/remote-menu.tsx)、[launcher.tsx](../../apps/desktop/src/ui/launcher.tsx) 与 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 将远端 `···` 菜单收束为单词项（`Connect` / `Disconnect` / `Edit`，中文「连接 / 断开 / 编辑」）并移除 `Manage remotes`；2) 在 [remote-profiles.css](../../apps/desktop/src/ui/remote-profiles.css) 为 `.remote-header-tab` 增设 `gap: 7px` 并微调 `.launcher-settings-entry .settings-badge-dot` 间距；3) 在 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs)、[launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 与 [local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs) 为原生托盘图标新增右上角 4×4 超采样琥珀色更新提示圆点（`#F59E0B` + 对比细边）及动态 tooltip，随 `AnyRemoteServer` 状态监听与服务升级实时亮灭；4) 将全仓库默认监听与配对端口由 `47990` 统一更新为 `24946`（`0x6172`），同步更新 [server_state.rs](../../apps/windows-host/src/server_state.rs)、[local_server.rs](../../apps/desktop/src-tauri/src/local_server.rs)、前后端提示文案、脚本及双语 README。
 
+--- 38510c0 ---
+
+256. [user] 确认在纯 Loopback RDP 独占模式下无需保留客户端「交还控制权（`Return control`）」操作，要求直接移除。[agent] 在 [remote-menu.tsx](../../apps/desktop/src/ui/remote-menu.tsx)、[launcher.tsx](../../apps/desktop/src/ui/launcher.tsx)、[launcher-items.ts](../../apps/desktop/src/ui/launcher-items.ts) 与 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 移除客户端 `···` 菜单与窗口 `Ctrl+K` 面板中的 `returnControl` 动作（保留底层协议字段兼容性），日常连接控制统一收敛为安全的 `Connect` / `Disconnect`。
+
 
 
 

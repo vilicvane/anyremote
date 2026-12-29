@@ -130,17 +130,17 @@ describe('remote group menu', () => {
     expect(edit).toHaveBeenCalledOnce();
   });
 
-  it('revokes desktop commands offline and preserves a restricted session’s real handoff', async () => {
+  it('revokes desktop commands offline and offers Disconnect when restricted without return-control clutter', async () => {
     const user = userEvent.setup();
     const menu = props();
     const connect = vi.fn();
-    const handoff = vi.fn();
+    const disconnect = vi.fn();
     const view = render(
       <RemoteMenu
         {...menu}
         backend={{ ...backend, status: 'offline' }}
         onConnect={connect}
-        onReturn={handoff}
+        onDisconnect={disconnect}
       />,
     );
     expect(
@@ -154,10 +154,13 @@ describe('remote group menu', () => {
       commands: { ...backend.commands, returnControl: 'return-session-a' },
     };
     view.rerender(
-      <RemoteMenu {...menu} backend={restricted} onReturn={handoff} />,
+      <RemoteMenu {...menu} backend={restricted} onDisconnect={disconnect} />,
     );
+    expect(
+      screen.queryByRole('button', { name: /交还|Return control/ }),
+    ).not.toBeInTheDocument();
     await user.keyboard('{Enter}');
-    expect(handoff).toHaveBeenCalledWith('return-session-a');
+    expect(disconnect).toHaveBeenCalledWith('studio');
     view.rerender(
       <RemoteMenu
         {...menu}
@@ -166,7 +169,6 @@ describe('remote group menu', () => {
           status: 'offline',
           description: '连接已断开',
         }}
-        onReturn={handoff}
       />,
     );
     expect(screen.getByRole('status')).toHaveTextContent('连接已断开');

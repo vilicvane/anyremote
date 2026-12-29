@@ -1087,11 +1087,6 @@ describe('Windows Remote launcher', () => {
     expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
       'r2-launch-11-21-Code.Stable_2',
     );
-    fireEvent.contextMenu(b);
-    await user.click(
-      screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
-    );
-    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('return-b');
     replace({ ...base, backends: [{ ...first, status: 'offline' }, second] });
     await user.type(query(), '书房');
     await user.keyboard('{Enter}');
@@ -1210,7 +1205,7 @@ describe('Windows Remote launcher', () => {
       vi.unstubAllGlobals();
     }
   });
-  it('uses host-scoped commands for launch, normal APP close and session return', async () => {
+  it('uses host-scoped commands for launch and normal APP close without surfacing return control', async () => {
     const { gateway, replace, user } = await setup();
     const commands = {
       launchers: [{ token: 'launch-1-3-notes', label: '远端记事本' }],
@@ -1240,12 +1235,11 @@ describe('Windows Remote launcher', () => {
     await user.click(screen.getByRole('button', { name: '请求关闭远端应用' }));
     expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('close-1-3-2');
     await user.click(groupMenu());
-    await user.click(
-      screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
-    );
-    expect(gateway.runRemoteCommand).toHaveBeenLastCalledWith('return-1-3-4');
+    expect(
+      screen.queryByRole('button', { name: /交还|Return control/ }),
+    ).not.toBeInTheDocument();
   });
-  it('keeps detach, APP close, and session return distinct without desktop access', async () => {
+  it('keeps detach and APP close distinct without surfacing return control', async () => {
     const { user, replace, gateway } = await setup();
     replace({
       ...remoteDirectory,
@@ -1260,91 +1254,17 @@ describe('Windows Remote launcher', () => {
     const detach = vi
       .spyOn(gateway, 'closeWindow')
       .mockResolvedValue(undefined);
-    for (const label of [
-      '取消映射',
-      '请求关闭远端应用',
-      '将会话控制权交还远端电脑',
-    ]) {
+    for (const label of ['取消映射', '请求关闭远端应用']) {
       await user.keyboard('{Control>}k{/Control}');
+      expect(
+        screen.queryByRole('button', { name: /交还|Return control/ }),
+      ).not.toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: label }));
     }
     expect(detach).toHaveBeenCalledExactlyOnceWith(
       remoteDirectory.windows[0]!.id,
     );
-    expect(gateway.runRemoteCommand.mock.calls).toEqual([
-      ['close-app'],
-      ['return-session'],
-    ]);
-  });
-
-  it('can return control from a launcher before an APP starts using the current grant', async () => {
-    const { user, replace, gateway } = await setup();
-    const directory = {
-      ...remoteDirectory,
-      windows: [],
-      mappings: [],
-      backends: backend({
-        commands: {
-          launchers: [{ token: 'launch-editor', label: '远端编辑器' }],
-          closeApps: {},
-          returnControl: 'previous-session',
-        },
-      }),
-    };
-    replace(directory);
-    await user.keyboard('{Control>}k{/Control}');
-    replace({
-      ...directory,
-      revision: 2,
-      backends: backend({
-        commands: {
-          ...directory.backends[0]!.commands,
-          returnControl: 'current-session',
-        },
-      }),
-    });
-    expect(
-      screen.getByRole('button', { name: '将会话控制权交还远端电脑' }),
-    ).toHaveFocus();
-    await user.keyboard('{Enter}');
-    expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
-      'current-session',
-    );
-  });
-
-  it('offers session return in an empty online directory until the grant is withdrawn', async () => {
-    const { user, replace, gateway } = await setup();
-    const empty = { ...remoteDirectory, windows: [], mappings: [] };
-    replace({
-      ...empty,
-      backends: backend({
-        commands: {
-          ...empty.backends[0]!.commands,
-          returnControl: 'return-empty',
-        },
-      }),
-    });
-    const button = { name: '将会话控制权交还远端电脑' };
-    await user.click(groupMenu());
-    await user.click(screen.getByRole('button', button));
-    expect(gateway.runRemoteCommand).toHaveBeenCalledExactlyOnceWith(
-      'return-empty',
-    );
-    replace({ ...empty, revision: 2 });
-    expect(screen.queryByRole('button', button)).toBeNull();
-    await user.keyboard('{Escape}');
-    replace({
-      ...remoteDirectory,
-      revision: 3,
-      backends: backend({
-        commands: {
-          ...empty.backends[0]!.commands,
-          returnControl: 'return-full',
-        },
-      }),
-    });
-    await user.type(query(), 'not-in-directory');
-    expect(screen.queryByRole('button', button)).toBeNull();
+    expect(gateway.runRemoteCommand.mock.calls).toEqual([['close-app']]);
   });
 
   it('sends microphone changes only on request for the selected authorized attachment', async () => {
