@@ -497,10 +497,13 @@ pub(super) fn begin_enter_pacing(hwnd: HWND, generation: usize) {
 }
 
 /// Starts a click-through, focus-returning exit transition on the UI thread.
-pub(super) fn start_exit(hwnd: HWND) {
+/// Returns `true` when the window is already hidden or was hidden immediately
+/// (without animation) so the caller can synchronize `tao`'s cached
+/// `WindowFlags::VISIBLE` state.
+pub(super) fn start_exit(hwnd: HWND) -> bool {
     // SAFETY: read-only visibility query on UI thread.
     if unsafe { !IsWindowVisible(hwnd).as_bool() } {
-        return;
+        return true;
     }
 
     // If the launcher is still the foreground window (e.g. Esc or Alt+F4),
@@ -529,7 +532,7 @@ pub(super) fn start_exit(hwnd: HWND) {
     let anim = animator();
     let mut guard = anim.state.lock().unwrap_or_else(|e| e.into_inner());
     if guard.phase == Phase::Exiting {
-        return;
+        return false;
     }
 
     let (anchor_x, rest_y, cur_alpha, cur_y) = match guard.track {
@@ -558,7 +561,7 @@ pub(super) fn start_exit(hwnd: HWND) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        return;
+        return true;
     }
 
     CLICK_THROUGH.store(true, Ordering::Release);
@@ -577,21 +580,23 @@ pub(super) fn start_exit(hwnd: HWND) {
 
     ensure_pacer_thread();
     anim.wake.notify_one();
+    false
 }
 
 /// Advances the active entrance or exit animation on the UI thread in response
 /// to a coalesced `WM_APP_ANIM_STEP` message.
-pub(super) fn handle_tick(hwnd: HWND, generation: usize) {
+/// Returns `true` when an exit animation just finished hiding the window.
+pub(super) fn handle_tick(hwnd: HWND, generation: usize) -> bool {
     TICK_PENDING.store(false, Ordering::Release);
 
     let step = {
         let mut guard = animator().state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.generation != generation {
-            return;
+            return false;
         }
         let Some(mut track) = guard.track else {
             guard.pacer_hwnd = 0;
-            return;
+            return false;
         };
 
         let sample = track.sample(Instant::now());
@@ -669,7 +674,9 @@ pub(super) fn handle_tick(hwnd: HWND, generation: usize) {
         }
         CLICK_THROUGH.store(false, Ordering::Release);
         sync_ex_style(hwnd);
+        return true;
     }
+    false
 }
 
 /// Cancels any active animation and stops the background vsync pacer thread.

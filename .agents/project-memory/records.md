@@ -880,6 +880,10 @@
 
 256. [user] 确认在纯 Loopback RDP 独占模式下无需保留客户端「交还控制权（`Return control`）」操作，要求直接移除。[agent] 在 [remote-menu.tsx](../../apps/desktop/src/ui/remote-menu.tsx)、[launcher.tsx](../../apps/desktop/src/ui/launcher.tsx)、[launcher-items.ts](../../apps/desktop/src/ui/launcher-items.ts) 与 [messages.ts](../../apps/desktop/src/i18n/messages.ts) 移除客户端 `···` 菜单与窗口 `Ctrl+K` 面板中的 `returnControl` 动作（保留底层协议字段兼容性），日常连接控制统一收敛为安全的 `Connect` / `Disconnect`。
 
+--- 982738b ---
+
+257. [user] 实测反馈 Launcher 处于关闭/隐藏状态时，左键点击系统托盘图标依然无法重新打开 Launcher。[agent] 现场 Win32 探针证实点击后入口窗口在 `WS_VISIBLE == 0` 下完成了 `alpha 0→255` 淡入：根因是 [launcher_animation.rs](../../apps/desktop/src-tauri/src/launcher_animation.rs) 退场收尾仅调用原生 `ShowWindow(SW_HIDE)` 而未通知 `tao`，导致 `tao` 内部缓存的 `WindowFlags::VISIBLE` 仍停留在 `true`，后续 `window.show()` 在 `apply_diff` 中因 `old == new` 直接早退跳过 `ShowWindow(SW_SHOW)`；现由 `start_exit` 与 `handle_tick` 在隐藏完成时回传信号并由 [launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 同步调用 `window.hide()` 对齐 `tao` 状态，同时在 `present_on_ui_thread` 的 `owned.show()` 后补充 `!IsWindowVisible(hwnd)` 时显式 `ShowWindow(SW_SHOW)` 的兜底校验。
+
 
 
 

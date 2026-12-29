@@ -13,6 +13,10 @@ static ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static MAIN_UI_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(windows)]
+static MAIN_WINDOW: std::sync::OnceLock<std::sync::Mutex<Option<WebviewWindow>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
 static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
@@ -179,6 +183,12 @@ pub fn initialize(
             unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
             std::sync::atomic::Ordering::Release,
         );
+        if let Ok(mut guard) = MAIN_WINDOW
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            *guard = Some(window.clone());
+        }
         install_palette_subclass(window)?;
         if let Ok(hwnd) = window.hwnd() {
             animation::initialize_hwnd(hwnd);
@@ -371,19 +381,33 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn sync_tao_hidden() {
+    let window = MAIN_WINDOW
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone()));
+    if let Some(window) = window {
+        let _ = window.hide();
+    }
+}
+
 pub(crate) fn hide(window: &WebviewWindow) -> Result<(), tauri::Error> {
     #[cfg(windows)]
     {
         if on_main_ui_thread() {
-            if let Ok(hwnd) = window.hwnd() {
-                animation::start_exit(hwnd);
+            if let Ok(hwnd) = window.hwnd()
+                && animation::start_exit(hwnd)
+            {
+                let _ = window.hide();
             }
             return Ok(());
         }
         let owned = window.clone();
         window.run_on_main_thread(move || {
-            if let Ok(hwnd) = owned.hwnd() {
-                animation::start_exit(hwnd);
+            if let Ok(hwnd) = owned.hwnd()
+                && animation::start_exit(hwnd)
+            {
+                let _ = owned.hide();
             }
         })
     }
@@ -434,7 +458,11 @@ unsafe extern "system" fn palette_window_proc(
         },
     };
     if message == animation::WM_APP_ANIM_STEP {
-        animation::handle_tick(hwnd, wparam.0);
+        if animation::handle_tick(hwnd, wparam.0) {
+            // Keep tao's cached WindowFlags::VISIBLE in sync with raw SW_HIDE so
+            // subsequent window.show() calls actually re-apply WS_VISIBLE.
+            sync_tao_hidden();
+        }
         return windows::Win32::Foundation::LRESULT(0);
     } else if message == WM_STYLECHANGING && lparam.0 != 0 {
         // Intercept tao's WindowFlags::apply_diff SetWindowLongW(GWL_EXSTYLE) calls before Windows
@@ -483,6 +511,11 @@ unsafe extern "system" fn palette_window_proc(
         return result;
     } else if message == WM_NCDESTROY {
         animation::shutdown();
+        if let Some(slot) = MAIN_WINDOW.get()
+            && let Ok(mut guard) = slot.lock()
+        {
+            guard.take();
+        }
         // SAFETY: removes this live subclass before HWND destruction completes.
         unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(palette_window_proc), PALETTE_SUBCLASS_ID);
@@ -763,6 +796,16 @@ fn present_on_ui_thread(
     LAST_PRESENT_MS.store(monotonic_ms(), std::sync::atomic::Ordering::Release);
     let _ = owned.unminimize();
     let _ = owned.show();
+    // SAFETY: belt-and-suspenders guard ensuring Win32 WS_VISIBLE is actually set
+    // even if tao's internal WindowFlags::VISIBLE cache ever drifted from the HWND.
+    unsafe {
+        if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+            );
+        }
+    }
     claim_foreground(hwnd);
     let _ = owned.set_focus();
 
@@ -933,6 +976,11 @@ pub fn show_settings_or_report(app: &AppHandle, tab: &str) {
 pub fn shutdown(app: &AppHandle) {
     #[cfg(windows)]
     {
+        if let Some(slot) = MAIN_WINDOW.get()
+            && let Ok(mut guard) = slot.lock()
+        {
+            guard.take();
+        }
         animation::shutdown();
         crate::tray_menu::shutdown();
         if let Some(shortcut) = app.try_state::<Shortcut>() {
