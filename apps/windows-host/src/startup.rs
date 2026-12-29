@@ -10,7 +10,7 @@ use anyremote_session::{CleanupResult, Identity, Server, ServerTrust};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 pub(crate) fn run(
-    settings: runtime::Settings,
+    mut settings: runtime::Settings,
     identity: Option<PathBuf>,
     state_directory: Option<PathBuf>,
     server_name: Option<String>,
@@ -117,6 +117,7 @@ pub(crate) fn run(
             !supervision.is_cancelled(),
             "session authority ended before native initialization"
         );
+        settings.trust = Some(std::sync::Arc::clone(server.trust()));
         let (ready, response) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("anyremote-windows".into())

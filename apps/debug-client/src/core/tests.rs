@@ -2024,6 +2024,7 @@ fn video_config_negotiates_hevc_and_arv2_and_downgrades_cleanly_to_h264() {
             tray_audio: false,
             pointer_input: false,
             client_telemetry: false,
+            client_identity: false,
             video_codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
             host_version: None,
             host_build: None,
@@ -2078,4 +2079,68 @@ fn video_config_negotiates_hevc_and_arv2_and_downgrades_cleanly_to_h264() {
             ..
         })
     )));
+}
+
+#[test]
+fn welcome_with_client_identity_reports_hostname() {
+    let now = Instant::now();
+    let mut core = ClientCore::new(None);
+    core.set_client_device_name(Some("WSH-SURFACE".into()));
+    core.connect(1).unwrap();
+    core.on_connected();
+    core.server(
+        ServerEvent::Welcome {
+            version: anyremote_session::PROTOCOL_VERSION,
+            session_id: 1,
+            connection_id: 1,
+            window_close: true,
+            window_mode_control: true,
+            desktop_text: false,
+            mapped_pointer_gestures: false,
+            mapped_window_layout: true,
+            workspace_displays: false,
+            workspace_launch: false,
+            exclusive_session: false,
+            tray_icons: false,
+            hover_pointer: false,
+            cursor_shape: false,
+            clipboard_exchange: false,
+            clipboard_sync: false,
+            notifications: false,
+            media_controls: false,
+            window_occlusion: false,
+            video_config: false,
+            tray_audio: false,
+            pointer_input: false,
+            client_telemetry: false,
+            client_identity: true,
+            video_codecs: Vec::new(),
+            host_version: None,
+            host_build: None,
+            app_audio: false,
+            app_audio_opus10: false,
+            microphone: false,
+        },
+        now,
+    )
+    .unwrap();
+    let effects = core.take_effects();
+    let identify_id = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Control(ControlRequest {
+                id,
+                command: Command::IdentifyClient { name },
+            }) if name == "WSH-SURFACE" => Some(*id),
+            _ => None,
+        })
+        .expect("IdentifyClient sent on Welcome when client_identity is advertised");
+
+    core.server(
+        ServerEvent::ClientIdentified {
+            request_id: identify_id,
+        },
+        now,
+    )
+    .unwrap();
 }

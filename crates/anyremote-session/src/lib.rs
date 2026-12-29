@@ -16,7 +16,7 @@ pub mod uac;
 pub use pairing::{
     AuthorizedClient, ImportedCredential, IssuedPairingCode, PAIRING_ALPN, PAIRING_BUNDLE_FORMAT,
     PairedRemote, PairingBundle, ParsedPairingUri, ServerTrust, format_pairing_uri,
-    normalize_pairing_code, pair_online, parse_pairing_uri,
+    normalize_pairing_code, pair_online, parse_pairing_uri, sanitize_device_name,
 };
 pub use protocol::*;
 pub use state::SessionState;

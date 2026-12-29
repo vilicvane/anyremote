@@ -410,6 +410,7 @@ fn broker_runtime_with_supervisor(
         broker_attach_wait: None,
         last_stall_dump: None,
         watchdog: None,
+        trust: None,
     };
     let display = if live {
         let target = runtime

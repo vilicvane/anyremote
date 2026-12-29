@@ -921,6 +921,10 @@
   - **全桌面模式原生中文输入法（`desktop_text` / `OpenDesktop`）**：宿主机 [runtime.rs](../../apps/windows-host/src/runtime.rs) 放开 `desktop_text: self.desktop_authorized`，[text_integration.rs](../../apps/windows-host/src/runtime/text_integration.rs) 实现 `TextCommand::OpenDesktop` 实窗前台校验与相交显示器校验，扩展 `observe_text`/`poll_text` 在桌面内切换前台窗口时仅优雅回收旧窗文本租约而不撤销桌面键盘租约；客户端 [ime.rs](../../apps/debug-client/src/ime.rs) 与 [client.rs](../../apps/debug-client/src/client.rs) 放宽 `desktop_window` 以兼容最大化溢边窗口与 `Owned` 对话框、按窗体身份忽略打字标题刷新导致的 `input_revision` 抖动、移除光标暂空时的桌面阻断并复用统一有界退避重试。
   - **进出全桌面模式转发窗口收口与还原焦点修复**：[remote.rs](../../apps/desktop/src-tauri/src/remote.rs) 在进桌面记录 `desktop_saved_windows` 及退桌面恢复时过滤 `transient_popup`/`floating_overlay` 并在无映射窗口进桌面时清空陈旧记录；修复 [host.rs](../../apps/desktop/src-tauri/src/host.rs) 通过顶栏「退出桌面」或 `Ctrl+Alt+Pause` 退出桌面恢复原主窗口后漏调 `focus_presented` 导致主窗口保持隐藏的问题。
 
+--- d834691 ---
+
+266. [user] 要求将默认品牌主题色改为 Logo 光谱中偏蓝的颜色，并在授权控制端授权/连接时上报客户端主机名供宿主机保存以方便识别。[agent] 1) 将 [remote-theme.ts](../../apps/desktop/src/ui/remote-theme.ts)、[styles.css](../../apps/desktop/src/styles.css) 与 [launcher.css](../../apps/desktop/src/ui/launcher.css) 中的默认品牌主题切换至方案 2 渐变偏蓝段（基色 `#4E94E1`，浅 `#2470C9` / 深 `#5AA6EB` / 主按钮 `#2873CC` / 悬停 `#1F5FB0`，均满足 WCAG AA ≥ 4.76:1）；2) 在 [protocol.rs](../../crates/anyremote-session/src/protocol.rs) 与 [validation.rs](../../crates/anyremote-session/src/protocol/validation.rs) 扩展向后兼容的 `Welcome.client_identity`、`Command::IdentifyClient` 与 `ServerEvent::ClientIdentified`，在 [pairing.rs](../../crates/anyremote-session/src/pairing.rs) 新增 `sanitize_device_name` 与 `ServerTrust::record_client_name`，宿主机 [startup.rs](../../apps/windows-host/src/startup.rs)/[runtime.rs](../../apps/windows-host/src/runtime.rs) 在控制端连接上报主机名后自动持久化更新 `authorized-clients.json`（无需重新配对即可把离线配对包的「授权控制端」占位名替换为真实主机名），客户端 [core.rs](../../apps/debug-client/src/core.rs) 与 [profile_commands.rs](../../apps/desktop/src-tauri/src/profile_commands.rs) 统一优先通过 `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`（回退 `COMPUTERNAME`/`HOSTNAME`）上报完整主机名。
+
 
 
 

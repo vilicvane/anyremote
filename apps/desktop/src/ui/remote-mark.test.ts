@@ -14,14 +14,14 @@ function hexToRgb(hex: string): [number, number, number] {
 }
 
 describe('resolveRemoteTheme', () => {
-  it('defaults to brand Iris-Violet tokens harmonized with the gradient logo when appearance is omitted', () => {
+  it('defaults to brand Azure tokens from the gradient logo spectrum when appearance is omitted', () => {
     const white: [number, number, number] = [255, 255, 255];
     const darkSurface: [number, number, number] = [38, 38, 38];
     const theme = resolveRemoteTheme();
-    expect(theme.accentLight).toBe('#5D42D6');
-    expect(theme.accentDark).toBe('#9482FF');
-    expect(theme.primary).toBe('#6448DF');
-    expect(theme.primaryHover).toBe('#5338C9');
+    expect(theme.accentLight).toBe('#2470C9');
+    expect(theme.accentDark).toBe('#5AA6EB');
+    expect(theme.primary).toBe('#2873CC');
+    expect(theme.primaryHover).toBe('#1F5FB0');
     expect(theme.primaryInk).toBe('#FFFFFF');
     expect(
       contrastRatio(hexToRgb(theme.accentLight), white),

@@ -22,15 +22,16 @@ export interface RemoteThemeTokens {
 }
 
 /**
- * Default brand accent tokens harmonized with the Lemon Mist -> Aqua -> Violet
- * brand logo (`#C8E66B -> #3AB6DB -> #7454EC`) when no Remote is selected.
+ * Default brand accent tokens sampled from the blue band of the Lemon Mist ->
+ * Aqua -> Violet brand logo (`#C8E66B -> #3AB6DB -> #7454EC`) when no Remote is
+ * selected.
  */
 export const BRAND_DEFAULT_THEME: RemoteThemeTokens = {
-  colorHex: '#6B50E6',
-  accentLight: '#5D42D6',
-  accentDark: '#9482FF',
-  primary: '#6448DF',
-  primaryHover: '#5338C9',
+  colorHex: '#4E94E1',
+  accentLight: '#2470C9',
+  accentDark: '#5AA6EB',
+  primary: '#2873CC',
+  primaryHover: '#1F5FB0',
   primaryInk: '#FFFFFF',
   primaryKbdBorder: 'rgb(255 255 255 / 0.3)',
 };

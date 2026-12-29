@@ -195,7 +195,46 @@ async fn live_host_process_pairs_connects_multiple_clients_revokes_one_and_stops
     let welcome_b: ServerEvent = read_message(&mut link_b.control.recv)
         .await
         .expect("welcome B");
-    assert!(matches!(welcome_b, ServerEvent::Welcome { .. }));
+    assert!(matches!(
+        welcome_b,
+        ServerEvent::Welcome {
+            client_identity: true,
+            ..
+        }
+    ));
+
+    // Client B reports its hostname over the control channel; host persists it on disk.
+    let identify_req = anyremote_session::ControlRequest {
+        id: anyremote_session::RequestId::new(1).expect("nonzero request id"),
+        command: anyremote_session::Command::IdentifyClient {
+            name: "WSH-SURFACE".to_owned(),
+        },
+    };
+    anyremote_session::write_message(&mut link_b.control.send, &identify_req)
+        .await
+        .expect("send IdentifyClient");
+    let identify_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < identify_deadline,
+            "timed out waiting for ClientIdentified"
+        );
+        let event: ServerEvent = read_message(&mut link_b.control.recv)
+            .await
+            .expect("read control event on B");
+        if matches!(
+            event,
+            ServerEvent::ClientIdentified { request_id } if request_id == identify_req.id
+        ) {
+            break;
+        }
+    }
+    let updated_clients = trust.list_clients().expect("reload clients after identify");
+    let updated_b = updated_clients
+        .iter()
+        .find(|c| c.id == client_b_record.id)
+        .expect("client B still authorized");
+    assert_eq!(updated_b.name, "WSH-SURFACE");
 
     let status_file = state_dir.join("host-status.json");
     let live_status = wait_for_active_count(&status_file, 2);

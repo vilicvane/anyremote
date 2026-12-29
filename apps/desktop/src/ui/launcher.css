@@ -7,14 +7,14 @@
   --launcher-line: light-dark(#e0e0e0, #525252);
   --launcher-selected: light-dark(#e0e0e0, #393939);
   --launcher-hover: light-dark(#f4f4f4, #333333);
-  --launcher-accent-light: #5d42d6;
-  --launcher-accent-dark: #9482ff;
+  --launcher-accent-light: #2470c9;
+  --launcher-accent-dark: #5aa6eb;
   --launcher-accent: light-dark(
     var(--launcher-accent-light),
     var(--launcher-accent-dark)
   );
-  --launcher-primary: #6448df;
-  --launcher-primary-hover: #5338c9;
+  --launcher-primary: #2873cc;
+  --launcher-primary-hover: #1f5fb0;
   --launcher-primary-ink: #ffffff;
   --launcher-primary-kbd-border: rgb(255 255 255 / 0.3);
   --launcher-danger: light-dark(#a2191f, #ffb3b8);

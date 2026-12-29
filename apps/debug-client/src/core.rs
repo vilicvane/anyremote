@@ -206,6 +206,8 @@ pub(crate) struct ClientCore {
     pub media_controls: Vec<anyremote_session::WindowMediaControls>,
     pub window_occlusion_supported: bool,
     pub client_telemetry_supported: bool,
+    pub client_identity_supported: bool,
+    client_device_name: Option<String>,
     pub video_config_supported: bool,
     pub pointer_input: bool,
     pub host_video_codecs: Vec<anyremote_session::media::VideoCodec>,
@@ -306,6 +308,8 @@ impl ClientCore {
             media_controls: Vec::new(),
             window_occlusion_supported: false,
             client_telemetry_supported: false,
+            client_identity_supported: false,
+            client_device_name: local_client_hostname(),
             video_config_supported: false,
             pointer_input: false,
             host_video_codecs: Vec::new(),
@@ -702,6 +706,12 @@ impl ClientCore {
             ensure!(
                 self.client_telemetry_supported,
                 "remote does not support client telemetry reporting"
+            );
+        }
+        if matches!(command, Command::IdentifyClient { .. }) {
+            ensure!(
+                self.client_identity_supported,
+                "remote does not support client identity reporting"
             );
         }
         if matches!(
@@ -1773,6 +1783,7 @@ impl ClientCore {
         self.media_controls.clear();
         self.window_occlusion_supported = false;
         self.client_telemetry_supported = false;
+        self.client_identity_supported = false;
         self.video_config_supported = false;
         self.host_video_codecs.clear();
         self.active_video_codec = anyremote_session::media::VideoCodec::H264;
@@ -2132,6 +2143,7 @@ impl ClientCore {
                 video_config,
                 pointer_input,
                 client_telemetry,
+                client_identity,
                 video_codecs,
                 host_version,
                 host_build,
@@ -2167,6 +2179,7 @@ impl ClientCore {
                 self.media_controls.clear();
                 self.window_occlusion_supported = *window_occlusion;
                 self.client_telemetry_supported = *client_telemetry;
+                self.client_identity_supported = *client_identity;
                 self.video_config_supported = *video_config;
                 self.pointer_input = *pointer_input;
                 self.host_video_codecs = video_codecs.clone();
@@ -2207,6 +2220,11 @@ impl ClientCore {
                         },
                         now,
                     )?;
+                }
+                if *client_identity
+                    && let Some(name) = self.client_device_name.clone()
+                {
+                    self.control(0, Command::IdentifyClient { name }, now)?;
                 }
                 self.control(0, Command::WindowsSessionStatus, now)?;
                 self.control(0, Command::ListWindows, now)?;
@@ -2867,6 +2885,51 @@ impl ClientCore {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub fn set_client_device_name(&mut self, name: Option<String>) {
+        self.client_device_name = name
+            .map(|raw| anyremote_session::sanitize_device_name(&raw))
+            .filter(|s| !s.is_empty());
+    }
+}
+
+fn local_client_hostname() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::{
+            Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
+            core::PWSTR,
+        };
+        let mut len = 0u32;
+        // SAFETY: probes required UTF-16 buffer length for the local DNS hostname.
+        let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
+        if len > 1 && len <= 256 {
+            let mut buf = vec![0u16; len as usize];
+            // SAFETY: buffer is sized to the reported UTF-16 length.
+            if unsafe {
+                GetComputerNameExW(
+                    ComputerNamePhysicalDnsHostname,
+                    Some(PWSTR(buf.as_mut_ptr())),
+                    &mut len,
+                )
+            }
+            .is_ok()
+            {
+                let name = anyremote_session::sanitize_device_name(&String::from_utf16_lossy(
+                    &buf[..len as usize],
+                ));
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| anyremote_session::sanitize_device_name(&s))
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

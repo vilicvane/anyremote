@@ -304,6 +304,15 @@ impl ControlRequest {
                     );
                 }
             }
+            Command::IdentifyClient { ref name } => {
+                anyhow::ensure!(
+                    !name.trim().is_empty()
+                        && name.len() <= 256
+                        && name.chars().count() <= 64
+                        && !name.chars().any(char::is_control),
+                    "invalid client identity name"
+                );
+            }
             _ => (),
         }
         Ok(())

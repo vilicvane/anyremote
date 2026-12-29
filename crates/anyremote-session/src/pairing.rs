@@ -190,6 +190,14 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .into())
 }
 
+pub fn sanitize_device_name(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizedClient {
@@ -662,11 +670,11 @@ impl ServerTrust {
         let client_identity = Identity::generate_client(self.identity.certificate_der().to_vec())?;
         let client_fp = client_identity.fingerprint();
         let clean_label = {
-            let trimmed = device_label.trim();
-            if trimmed.is_empty() {
+            let clean = sanitize_device_name(device_label);
+            if clean.is_empty() {
                 "导出配对设备".to_owned()
             } else {
-                trimmed.chars().filter(|c| !c.is_control()).collect()
+                clean
             }
         };
         let authorized = AuthorizedClient {
@@ -708,6 +716,32 @@ impl ServerTrust {
             .clients
             .iter()
             .any(|c| c.fingerprint.eq_ignore_ascii_case(peer_fingerprint))
+    }
+
+    /// Updates the stored display name of an already-authorized client (for
+    /// example, replacing the placeholder label of an exported pairing bundle
+    /// with the client's reported hostname upon connection). Returns `Ok(true)`
+    /// if the persisted entry changed.
+    pub fn record_client_name(&self, peer_fingerprint: &str, name: &str) -> Result<bool> {
+        let clean_name = sanitize_device_name(name);
+        if clean_name.is_empty() {
+            return Ok(false);
+        }
+        let _ = self.reload_from_disk();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = guard
+            .clients
+            .iter_mut()
+            .find(|c| c.fingerprint.eq_ignore_ascii_case(peer_fingerprint))
+        else {
+            return Ok(false);
+        };
+        if entry.name == clean_name {
+            return Ok(false);
+        }
+        entry.name = clean_name;
+        self.persist_clients_locked(&mut guard)?;
+        Ok(true)
     }
 
     pub(crate) fn has_active_pairing_window(&self) -> bool {
@@ -758,13 +792,7 @@ impl ServerTrust {
         request: &PairRequest,
     ) -> Result<(String, Vec<u8>)> {
         ensure!(self.allows_pairing, "server pairing is not enabled");
-        let clean_name: String = request
-            .client_name
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
+        let clean_name = sanitize_device_name(&request.client_name);
         let client_name = if clean_name.is_empty() {
             "AnyRemote 客户端".to_owned()
         } else {
@@ -1080,13 +1108,32 @@ mod tests {
 
         // 3. Export an offline single-file pairing bundle for Client B.
         let (client_b_record, bundle_b) =
-            trust.issue_pairing_bundle("家里台式机", vec![addr.to_string()])?;
+            trust.issue_pairing_bundle("授权控制端", vec![addr.to_string()])?;
         let bundle_path = dir.join("office.anyremote.json");
         bundle_b.save_atomic(&bundle_path)?;
         let ImportedCredential::Bundle(loaded_b) = ImportedCredential::load(&bundle_path)? else {
             panic!("expected bundle");
         };
         assert_eq!(loaded_b.name, "办公室主机");
+
+        // Updating Client B's stored name when it reports its hostname persists across reloads.
+        assert!(trust.record_client_name(&client_b_record.fingerprint, "  WSH-SURFACE\n ")?);
+        assert!(!trust.record_client_name(&client_b_record.fingerprint, "WSH-SURFACE")?);
+        assert!(!trust.record_client_name(&client_b_record.fingerprint, "   \r\n")?);
+        assert!(!trust.record_client_name("0".repeat(64).as_str(), "Ghost")?);
+        let reloaded = ServerTrust::open_directory(
+            trust.server_identity().clone(),
+            "办公室主机",
+            dir.clone(),
+        )?;
+        assert_eq!(
+            reloaded
+                .list_clients()?
+                .iter()
+                .find(|c| c.fingerprint == client_b_record.fingerprint)
+                .map(|c| c.name.as_str()),
+            Some("WSH-SURFACE")
+        );
 
         // Both Client A and Client B can establish authenticated session channels.
         let link_a = connect(addr, &paired_a.identity).await?;

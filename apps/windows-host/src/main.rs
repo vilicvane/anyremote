@@ -373,6 +373,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         launchers: None,
         session_control: None,
         input_broker: input_broker::BrokerSlot::default(),
+        trust: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {

@@ -55,9 +55,41 @@ fn config(profile: &Profile) -> RemoteConfig {
 }
 
 fn local_client_device_name() -> String {
+    #[cfg(windows)]
+    {
+        use windows::{
+            Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
+            core::PWSTR,
+        };
+        let mut len = 0u32;
+        // SAFETY: probes required UTF-16 buffer length for the local DNS hostname.
+        let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
+        if len > 1 && len <= 256 {
+            let mut buf = vec![0u16; len as usize];
+            // SAFETY: buffer is sized to the reported UTF-16 length.
+            if unsafe {
+                GetComputerNameExW(
+                    ComputerNamePhysicalDnsHostname,
+                    Some(PWSTR(buf.as_mut_ptr())),
+                    &mut len,
+                )
+            }
+            .is_ok()
+            {
+                let name = anyremote_session::sanitize_device_name(&String::from_utf16_lossy(
+                    &buf[..len as usize],
+                ));
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+    }
     std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| anyremote_session::sanitize_device_name(&s))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Windows 客户端".to_owned())
 }
 

@@ -209,6 +209,7 @@ pub(crate) struct Settings {
     pub(crate) launchers: Option<std::path::PathBuf>,
     pub(crate) session_control: Option<std::path::PathBuf>,
     pub(crate) input_broker: crate::input_broker::BrokerSlot,
+    pub(crate) trust: Option<std::sync::Arc<anyremote_session::ServerTrust>>,
 }
 
 struct Client {
@@ -326,6 +327,7 @@ struct Runtime {
     broker_attach_wait: Option<high_input::AttachWait>,
     last_stall_dump: Option<Instant>,
     watchdog: Option<stall_watchdog::Watchdog>,
+    trust: Option<std::sync::Arc<anyremote_session::ServerTrust>>,
 }
 
 impl Drop for Runtime {
@@ -554,6 +556,7 @@ pub(crate) fn run(
             broker_attach_wait: None,
             last_stall_dump: None,
             watchdog: Some(stall_watchdog::Watchdog::start()),
+            trust: settings.trust,
         };
         let (sender, receiver) = mpsc::channel(64);
         // The startup slot retains C across every fallible native allocation.
@@ -1065,6 +1068,7 @@ impl Runtime {
                             tray_audio: self.app_audio && self.desktop_authorized,
                             pointer_input: self.authority.allowed(),
                             client_telemetry: true,
+                            client_identity: true,
                             video_codecs: self.video_codecs.clone(),
                             host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                             host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
@@ -1658,6 +1662,34 @@ impl Runtime {
                 self.control_event(
                     connection,
                     ServerEvent::ClientDiagnosticsRecorded {
+                        request_id: request.id,
+                    },
+                );
+            }
+            Command::IdentifyClient { name } => {
+                if let (Some(trust), Some(client)) = (&self.trust, self.clients.get(&connection)) {
+                    match trust.record_client_name(&client.peer, &name) {
+                        Ok(true) => {
+                            crate::diagnostic!(
+                                "{}",
+                                serde_json::json!({
+                                    "event": "client_identified",
+                                    "connection_id": connection,
+                                    "name": name,
+                                })
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            crate::diagnostic!(
+                                "failed to persist client identity for conn={connection}: {error:#}"
+                            );
+                        }
+                    }
+                }
+                self.control_event(
+                    connection,
+                    ServerEvent::ClientIdentified {
                         request_id: request.id,
                     },
                 );

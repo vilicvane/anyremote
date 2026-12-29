@@ -288,6 +288,7 @@ mod tests {
                 tray_audio: false,
                 pointer_input: false,
                 client_telemetry: false,
+                client_identity: false,
                 video_codecs: Vec::new(),
                 host_version: None,
                 host_build: None,

@@ -262,3 +262,47 @@ fn client_telemetry_capability_is_backwards_compatible_and_validates_batches() {
         assert!(bad.validate().is_err());
     }
 }
+
+#[test]
+fn client_identity_capability_is_backwards_compatible_and_validates_name() {
+    let legacy: ServerEvent = from_value(welcome()).unwrap();
+    assert!(matches!(
+        legacy,
+        ServerEvent::Welcome {
+            client_identity: false,
+            ..
+        }
+    ));
+    assert!(
+        to_value(legacy).unwrap()["Welcome"]
+            .get("client_identity")
+            .is_none()
+    );
+
+    let ok = ControlRequest {
+        id: RequestId::new(14).unwrap(),
+        command: Command::IdentifyClient {
+            name: "WSH-SURFACE".into(),
+        },
+    };
+    ok.validate().unwrap();
+    let ack = ServerEvent::ClientIdentified {
+        request_id: RequestId::new(14).unwrap(),
+    };
+    assert_eq!(ack.request_id(), RequestId::new(14));
+    ack.validate().unwrap();
+
+    for bad_name in [
+        "".into(),
+        "   ".into(),
+        "host\nname".into(),
+        "host\0name".into(),
+        "a".repeat(65),
+    ] {
+        let bad = ControlRequest {
+            id: RequestId::new(15).unwrap(),
+            command: Command::IdentifyClient { name: bad_name },
+        };
+        assert!(bad.validate().is_err());
+    }
+}

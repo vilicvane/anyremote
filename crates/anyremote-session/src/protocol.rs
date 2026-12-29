@@ -708,6 +708,13 @@ pub enum Command {
     ReportClientDiagnostics {
         lines: Vec<String>,
     },
+    /// Report the connecting client's hostname / device display name so the
+    /// host can persist a recognizable label in its authorized-client registry
+    /// (for example, replacing the placeholder label of an exported pairing
+    /// bundle). Requires `Welcome.client_identity`.
+    IdentifyClient {
+        name: String,
+    },
     Status,
 }
 
@@ -1472,6 +1479,10 @@ pub enum ServerEvent {
         /// decoder/present telemetry into the host diagnostic log.
         #[serde(default, skip_serializing_if = "is_false")]
         client_telemetry: bool,
+        /// Supports `Command::IdentifyClient` for recording the client's
+        /// hostname in the host's authorized-device registry.
+        #[serde(default, skip_serializing_if = "is_false")]
+        client_identity: bool,
         /// Ordered downlink video codecs supported by this host (preferred first).
         /// Older hosts omit this and implicitly encode H.264 only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1720,6 +1731,10 @@ pub enum ServerEvent {
     ClientDiagnosticsRecorded {
         request_id: RequestId,
     },
+    /// Acknowledges `Command::IdentifyClient`.
+    ClientIdentified {
+        request_id: RequestId,
+    },
     Status {
         request_id: RequestId,
         status: SessionSnapshot,
@@ -1839,6 +1854,7 @@ impl ServerEvent {
             | Self::WindowOcclusionSet { request_id }
             | Self::VideoConfigured { request_id, .. }
             | Self::ClientDiagnosticsRecorded { request_id }
+            | Self::ClientIdentified { request_id }
             | Self::TrayIcons { request_id, .. }
             | Self::TrayIconActivated { request_id, .. }
             | Self::NotificationWatchSet { request_id, .. }
