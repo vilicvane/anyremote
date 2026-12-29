@@ -941,6 +941,13 @@
 
 269. [user] 明确全桌面模式应直接使用远端桌面原生输入法（而非客户端侧输入法），以便直接在远端任务栏和光标处查看并切换输入法状态。[agent] 1) 在 [client.rs](../../apps/debug-client/src/client.rs) 令 `sync_ime` 与 `Event::Ime` 仅在独立 APP 窗口模式启用客户端原生 IME，全桌面模式主动解除本地 HIMC 附着（`keep_ime_attached = false`）并将所有按键原样直传远端桌面；2) 宿主机 [runtime.rs](../../apps/windows-host/src/runtime.rs) 关闭 `Welcome.desktop_text: false` 防止旧客户端接管桌面输入法；3) [launcher_hotkey.rs](../../apps/desktop/src-tauri/src/launcher_hotkey.rs) 与 [launcher_mapped_keys.rs](../../apps/desktop/src-tauri/src/launcher_mapped_keys.rs) 撤销 `Win+Space` 本地切输入法劫持，将其与其余 `Win+<key>` 一同直接转发至远端桌面切换远端输入法，仅保留 `Win+Ctrl+Left/Right` 与 `Ctrl+Alt+Home/Pause` 在本地。
 
+--- 1b8ae7c ---
+
+270. [user] 反馈首次连接后偶尔出现全列表无图标且右侧显示「No window preview」，以及全桌面模式下 `Win+Space` 仍不可用。[agent] 定位到两处确切根因并修复：
+  - **首次启动/首连全列表无图标与无预览**：首次启动 `launcher::show` 在 WebView 完成挂载前发出 `launcher-visibility(true)`，随后前端调用的 `is_launcher_visible` 查的是 `animation::is_visible_and_settled`，在 150ms 入场动画（`Phase::Entering`）期间返回 `false`，把 `launcherVisible` 钉死为 `false` 导致 `useWindowAssets` 停在 `browsing = false` 永不拉取图标与预览；现于 [launcher.rs](../../apps/desktop/src-tauri/src/launcher.rs) 改为 `animation::is_visible_or_entering`，在 [app.tsx](../../apps/desktop/src/app.tsx) 防止在途 `isLauncherVisible()` 覆盖已到达的可见性事件并在窗口获焦时兜底置 `true`，并在 [window-assets.ts](../../apps/desktop/src/state/window-assets.ts)/[use-window-assets.ts](../../apps/desktop/src/ui/use-window-assets.ts) 补齐 `retryUnresolved()` 避免首连瞬态失败永久卡空。
+  - **全桌面模式 `Win+Space` / `Win+<key>` 组合键被提前松开**：`WH_KEYBOARD_LL` 消费 `VK_LWIN` DOWN 返回 `1` 后，Win32 `GetKeyState`/`GetAsyncKeyState(VK_LWIN)` 保持 `0`，导致 [client.rs](../../apps/debug-client/src/client.rs) 在收到随后的 `VK_SPACE` DOWN（及 80ms 后的 `reconcile_stale_owned_keys`）时误判 `VK_LWIN` 已物理松开而合成 `VK_LWIN UP`（日志连续出现 `keyboard_reconciled_stale_owned released=1`），宿主机从未收到真正的 `Win+Space` 组合键；现于 [lib.rs](../../apps/debug-client/src/lib.rs) 新增无锁 256 位原子 `HOOK_HELD_KEYS` 位图由 [launcher_hotkey.rs](../../apps/desktop/src-tauri/src/launcher_hotkey.rs) 实时维护并在 [client.rs](../../apps/debug-client/src/client.rs) 的 `physical_key_down()` 中与 OS 硬件态联合判定，确保 `Win` 在整个 `Win+Space` / `Win+R` / `Win+D` 组合键及多次 `Space` 切换期间持续保持按下。
+
+
 
 
 

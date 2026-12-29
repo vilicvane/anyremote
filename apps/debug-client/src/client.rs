@@ -1505,15 +1505,22 @@ impl Client {
             .begin_click(id, header, point, button, Instant::now())?;
         Ok(())
     }
+    fn physical_key_down(vk: u16) -> bool {
+        // Keys consumed in WH_KEYBOARD_LL (e.g. Win / Space / Tab in Full
+        // Desktop mode) never update Win32 GetKeyState / GetAsyncKeyState, so
+        // consult the hook's live held-key bitmask alongside OS hardware state.
+        // SAFETY: read-only physical key state query for a validated VK.
+        crate::is_hook_held_key(vk) || unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    }
+
     pub(super) fn reconcile_keyboard_blockers(&mut self, context: &'static str) {
         let before = self.core.input.keyboard_blocker_counts();
         if before == (0, 0) {
             return;
         }
-        // SAFETY: read-only physical state; release-only reconciliation never synthesizes input.
         self.core
             .input
-            .reconcile_released(|key| unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0);
+            .reconcile_released(|key| Self::physical_key_down(key.virtual_key));
         let after = self.core.input.keyboard_blocker_counts();
         if after != before {
             crate::log_diagnostic(&format!(
@@ -1575,8 +1582,7 @@ impl Client {
             let mut found = false;
             // Probe without mutating while within the grace window.
             let _ = self.core.input.reconcile_released_owned(false, |key| {
-                // SAFETY: read-only hardware key state query for a validated VK.
-                let down = unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) } < 0;
+                let down = Self::physical_key_down(key.virtual_key);
                 if !down {
                     found = true;
                 }
@@ -1593,11 +1599,10 @@ impl Client {
             return Ok(());
         }
         self.stale_owned_since = None;
-        let released = self.core.input.reconcile_released_owned(true, |key| {
-            // SAFETY: read-only hardware key state query for a validated VK.
-            let state = unsafe { GetAsyncKeyState(i32::from(key.virtual_key)) };
-            state < 0
-        })?;
+        let released = self
+            .core
+            .input
+            .reconcile_released_owned(true, |key| Self::physical_key_down(key.virtual_key))?;
         if released > 0 {
             crate::log_diagnostic(&format!(
                 "keyboard_reconciled_stale_owned released={released}"
@@ -1648,11 +1653,9 @@ impl Client {
                         if held.same_physical_key(raw.key) {
                             return true;
                         }
-                        // SAFETY: read-only thread and hardware state queries for a validated VK.
-                        unsafe {
-                            GetKeyState(i32::from(held.virtual_key)) < 0
-                                || GetAsyncKeyState(i32::from(held.virtual_key)) < 0
-                        }
+                        Self::physical_key_down(held.virtual_key)
+                            // SAFETY: read-only thread state query for a validated VK.
+                            || unsafe { GetKeyState(i32::from(held.virtual_key)) < 0 }
                     })?;
             }
         }

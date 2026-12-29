@@ -67,6 +67,54 @@ pub fn ui_locale() -> UiLocale {
     }
 }
 
+/// Lock-free bitmask tracking physical keys currently consumed by an
+/// in-process `WH_KEYBOARD_LL` hook (for example `VK_LWIN` / `VK_SPACE` /
+/// `VK_TAB` forwarded to a Full Desktop viewer). Because returning `1` from
+/// `WH_KEYBOARD_LL` suppresses Win32's `GetKeyState` / `GetAsyncKeyState`
+/// updates, key reconciliation consults this bitmask alongside OS state so
+/// hook-captured modifiers stay held across their full chord.
+#[cfg(windows)]
+static HOOK_HELD_KEYS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Records whether `vk` is currently physically held inside a `WH_KEYBOARD_LL`
+/// desktop grab.
+#[cfg(windows)]
+pub fn set_hook_held_key(vk: u16, down: bool) {
+    if vk >= 256 {
+        return;
+    }
+    let word = usize::from(vk >> 6);
+    let bit = 1u64 << (vk & 63);
+    if down {
+        HOOK_HELD_KEYS[word].fetch_or(bit, std::sync::atomic::Ordering::Release);
+    } else {
+        HOOK_HELD_KEYS[word].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Clears all keys previously marked as physically held by `WH_KEYBOARD_LL`.
+#[cfg(windows)]
+pub fn clear_hook_held_keys() {
+    for word in &HOOK_HELD_KEYS {
+        word.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_hook_held_key(vk: u16) -> bool {
+    if vk >= 256 {
+        return false;
+    }
+    let word = usize::from(vk >> 6);
+    let bit = 1u64 << (vk & 63);
+    (HOOK_HELD_KEYS[word].load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+}
+
 #[cfg(any(windows, test))]
 mod attachment_switch;
 
@@ -308,5 +356,24 @@ mod diagnostic_ring_tests {
                 .any(|l| l.contains("video decoder active: attachment=6"))
         );
         assert_eq!(peek_diagnostics_since(cursor).0, 0);
+    }
+
+    #[test]
+    fn hook_held_keys_bitmask_tracks_individual_vks_and_clears_cleanly() {
+        clear_hook_held_keys();
+        assert!(!is_hook_held_key(0x5b));
+        set_hook_held_key(0x5b, true); // VK_LWIN
+        set_hook_held_key(0x20, true); // VK_SPACE
+        set_hook_held_key(0x09, true); // VK_TAB
+        assert!(is_hook_held_key(0x5b));
+        assert!(is_hook_held_key(0x20));
+        assert!(is_hook_held_key(0x09));
+        assert!(!is_hook_held_key(0x5c));
+        set_hook_held_key(0x20, false);
+        assert!(!is_hook_held_key(0x20));
+        assert!(is_hook_held_key(0x5b));
+        clear_hook_held_keys();
+        assert!(!is_hook_held_key(0x5b));
+        assert!(!is_hook_held_key(0x09));
     }
 }

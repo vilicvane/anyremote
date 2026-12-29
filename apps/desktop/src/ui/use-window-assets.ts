@@ -47,8 +47,10 @@ export function useWindowAssets(
 
   useEffect(() => {
     if (!source || !browsing) return;
-    const select = () =>
+    const select = () => {
+      if (!document.hidden) store.retryUnresolved();
       store.highlight(document.hidden ? undefined : selectedId);
+    };
     select();
     document.addEventListener('visibilitychange', select);
     return () => {

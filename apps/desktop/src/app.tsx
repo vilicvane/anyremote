@@ -74,10 +74,21 @@ function AppShell({ store }: { store: DirectoryStore }) {
   useEffect(() => {
     if (mappedId || !store.gateway.subscribeLauncherVisibility) return;
     let disposed = false;
+    let receivedVisibilityEvent = false;
     let unsubscribe: (() => void) | undefined;
+    const onFocus = () => {
+      if (!disposed) {
+        receivedVisibilityEvent = true;
+        setLauncherVisible(true);
+      }
+    };
+    window.addEventListener('focus', onFocus);
     void store.gateway
       .subscribeLauncherVisibility((visible) => {
-        if (!disposed) setLauncherVisible(visible);
+        if (!disposed) {
+          receivedVisibilityEvent = true;
+          setLauncherVisible(visible);
+        }
       })
       .then((stop) => {
         if (disposed) stop();
@@ -88,12 +99,15 @@ function AppShell({ store }: { store: DirectoryStore }) {
       void store.gateway
         .isLauncherVisible()
         .then((visible) => {
-          if (!disposed) setLauncherVisible(visible);
+          if (!disposed && !receivedVisibilityEvent) {
+            setLauncherVisible(visible);
+          }
         })
         .catch(() => {});
     }
     return () => {
       disposed = true;
+      window.removeEventListener('focus', onFocus);
       unsubscribe?.();
     };
   }, [store, mappedId]);

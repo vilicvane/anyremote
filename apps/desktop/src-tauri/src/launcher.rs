@@ -800,7 +800,10 @@ fn report_shortcut_unavailable(app: &AppHandle) {
 pub fn is_launcher_visible(view: WebviewWindow) -> bool {
     #[cfg(windows)]
     {
-        view.hwnd().is_ok_and(animation::is_visible_and_settled)
+        // Treat the entrance animation (`Phase::Entering`) as visible so a
+        // startup IPC check that completes during the 150 ms fade-in never
+        // overwrites `launcherVisible` to `false` and stalls initial icons.
+        view.hwnd().is_ok_and(animation::is_visible_or_entering)
     }
     #[cfg(not(windows))]
     {

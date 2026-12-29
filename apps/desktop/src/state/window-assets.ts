@@ -122,15 +122,29 @@ export class VisibleWindowAssets {
     const now = performance.now();
     for (const request of this.requests.values()) {
       if (
-        request.kind === 'Thumbnail' &&
         request.state === 'ready' &&
-        now - (request.readAt ?? 0) >= previewRefreshMs
+        (request.value === undefined ||
+          (request.kind === 'Thumbnail' &&
+            now - (request.readAt ?? 0) >= previewRefreshMs))
       ) {
         request.state = 'queued';
+        if (request.value === undefined) request.failures = 0;
       }
     }
     this.pump();
   };
+
+  retryUnresolved() {
+    let requeued = false;
+    for (const request of this.requests.values()) {
+      if (request.state === 'ready' && request.value === undefined) {
+        request.state = 'queued';
+        request.failures = 0;
+        requeued = true;
+      }
+    }
+    if (requeued) this.pump();
+  }
 
   private update() {
     const next = new Map<string, Request>();

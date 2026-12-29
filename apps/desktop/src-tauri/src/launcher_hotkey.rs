@@ -525,6 +525,7 @@ impl Drop for Hook {
     fn drop(&mut self) {
         INSTALLED.store(false, Ordering::Release);
         RECORDING.store(false, Ordering::Release);
+        anyremote_debug_client::clear_hook_held_keys();
         if !release_pending_mask() {
             diagnostic!("Cannot release the launcher shortcut's non-modifier mask key");
         }
@@ -738,14 +739,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                     // SAFETY: passes non-grabbed desktop key along the hook chain.
                     return unsafe { CallNextHookEx(None, code, word, data) };
                 }
-                DesktopGrabAction::ConsumeOnly => return LRESULT(1),
+                DesktopGrabAction::ConsumeOnly => {
+                    anyremote_debug_client::set_hook_held_key(event.vkCode as u16, down);
+                    return LRESULT(1);
+                }
                 DesktopGrabAction::ForwardToRemote(keys) => {
+                    anyremote_debug_client::set_hook_held_key(event.vkCode as u16, down);
                     for key in keys {
                         post_desktop_key(surface, key);
                     }
                     return LRESULT(1);
                 }
                 DesktopGrabAction::SwitchVirtualDesktop { delta } => {
+                    anyremote_debug_client::clear_hook_held_keys();
                     // SAFETY: THREAD_ID belongs to this hook's live message thread.
                     let _ = unsafe {
                         PostThreadMessageW(
@@ -763,6 +769,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
                 let mut g = grab.borrow_mut();
                 if g.surface != 0 {
                     g.reset();
+                    anyremote_debug_client::clear_hook_held_keys();
                 }
             });
         }
