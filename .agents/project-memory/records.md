@@ -908,6 +908,10 @@
 
 263. [user] 询问凭据与配对包中证书和私钥为何未采用 Base64 编码并确认调整。[agent] 在 [tls.rs](../../crates/anyremote-session/src/transport/tls.rs) 为 `Identity` 的 `certificate` / `key` / `authority` 字段接入自定义 `base64_bytes` serde：序列化统一输出紧凑标准 Base64 字符串，反序列化同时兼容 Base64 字符串与既有磁盘上的旧版 `Vec<u8>` 整数数组，避免已配对设备失效。
 
+--- 79b0d89 ---
+
+264. [user] 选择绿蓝渐变方案 C（Mint → Sky Blue：`#4FD1B7 → #43A6E6 → #3E70F0`）作为 AnyRemote 品牌 Logo 新配色，并明确仅调整品牌 Logo 而不改变多色远端（Remote）纯色图标。[agent] 以三段平滑绿蓝渐变（`x2=.75, y2=.95`）叠加半透明白色内窗格（标题栏 58% / 侧栏 32%）同步更新全部品牌视觉资产：[mark.svg](../../apps/desktop/public/mark.svg)、[32x32.png](../../apps/desktop/src-tauri/icons/32x32.png)、[128x128.png](../../apps/desktop/src-tauri/icons/128x128.png)、[128x128@2x.png](../../apps/desktop/src-tauri/icons/128x128@2x.png)、[icon.ico](../../apps/desktop/src-tauri/icons/icon.ico)（16–256px 6 档 4×4 超采样）、[icon.icns](../../apps/desktop/src-tauri/icons/icon.icns)、NSIS 向导图 [nsis-sidebar.bmp](../../apps/desktop/src-tauri/icons/nsis-sidebar.bmp) / [nsis-header.bmp](../../apps/desktop/src-tauri/icons/nsis-header.bmp) 及本地 `artifacts/brand-avatars/` 512×512 方形／圆形头像素材；多色远端图标渲染（[icons.rs](../../apps/desktop/src-tauri/src/icons.rs) 与 [remote-mark.tsx](../../apps/desktop/src/ui/remote-mark.tsx)）保持原纯色体系不变。
+
 
 
 
