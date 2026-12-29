@@ -985,7 +985,7 @@ describe('Windows Remote launcher', () => {
     await user.click(screen.getByRole('button', { name: '确认删除' }));
     expect(gateway.remotes.remove).toHaveBeenCalledExactlyOnceWith('remote-1');
   });
-  it('opens management from an entirely offline directory and can reconnect an unsaved launch target', async () => {
+  it('selects among multiple offline remotes with arrow keys and connects the chosen one on Enter', async () => {
     const { replace, user, gateway } = await setup();
     const [one] = backend({ status: 'offline', name: '工作站' });
     replace({
@@ -998,14 +998,39 @@ describe('Windows Remote launcher', () => {
     expect(groupMenu('工作站')).toBeVisible();
     expect(groupMenu('临时远端')).toBeVisible();
     expect(screen.queryByRole('option')).toBeNull();
-    await user.keyboard('{Enter}');
-    expect(screen.queryByRole('button', { name: '编辑 临时远端' })).toBeNull();
-    await user.click(screen.getByRole('button', { name: '连接 临时远端' }));
+    expect(
+      screen.getByRole('button', { name: '连接 工作站' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '连接 临时远端' }),
+    ).toBeInTheDocument();
+    await user.keyboard('{ArrowDown}{Enter}');
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith(
       'session-only',
     );
-    await user.keyboard('{Escape}');
     expect(query()).toHaveFocus();
+  });
+
+  it('offers inline Connect on offline group headers and Disconnect inside the online remote menu', async () => {
+    const { replace, user, gateway } = await setup();
+    const [online] = backend({ status: 'online', name: '工作站' });
+    const [offline] = backend({
+      id: 'remote-2',
+      status: 'offline',
+      name: '书房',
+    });
+    replace({
+      ...remoteDirectory,
+      backends: [online!, offline!],
+    });
+    await user.click(screen.getByRole('button', { name: '连接 书房' }));
+    expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('remote-2');
+
+    await user.click(groupMenu('工作站'));
+    await user.click(screen.getByRole('button', { name: '断开连接' }));
+    expect(gateway.remotes.disconnect).toHaveBeenCalledExactlyOnceWith(
+      'remote-1',
+    );
   });
   it('uses the selected source for duplicate titles even when the other host is offline or has a display', async () => {
     const { replace, user, gateway } = await setup();
@@ -1502,7 +1527,7 @@ describe('Windows Remote launcher', () => {
       'title',
       '与远端的连接已断开。',
     );
-    expect(screen.getByRole('button', { name: /重新连接/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /^连接$/ })).toBeEnabled();
     expect(query()).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(gateway.remotes.connect).toHaveBeenCalledExactlyOnceWith('remote-1');

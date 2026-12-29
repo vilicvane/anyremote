@@ -1,45 +1,50 @@
-//! Native Windows 11 DWM-rounded tray popup menu with deterministic CJK font
-//! linking, aligned with `vr-companion`'s Fluent popup menu architecture.
+//! Native Windows system tray icon (`Shell_NotifyIconW`) and Windows 11
+//! DWM-rounded Fluent popup menu with deterministic CJK font linking, aligned
+//! with `vr-companion`.
+//!
+//! Why own the tray icon directly via `Shell_NotifyIconW` instead of
+//! `tauri::tray::TrayIconBuilder`?
+//! - `tray-icon 0.25` calls `Shell_NotifyIconGetRect` on every click and drops
+//!   the event if it fails (common in Windows 11's `^` overflow tray as the
+//!   flyout closes, or across monitor/DPI switches).
+//! - Handling `WM_LBUTTONUP` / `WM_LBUTTONDBLCLK` / `WM_RBUTTONUP` directly on
+//!   the main UI thread WndProc preserves Explorer's synchronous foreground
+//!   grant so both left-click Launcher activation and right-click popup focus
+//!   work deterministically.
 //!
 //! Why a DWM-rounded `WS_POPUP` instead of Win32 `HMENU` (`TrackPopupMenuEx`)?
 //! - Standard `MF_STRING` `HMENU` hardcodes `Segoe UI`, whose `FontLink` table
 //!   on English Windows 11 mixes Japanese glyphs with `Microsoft YaHei UI`.
 //! - Switching any `HMENU` item to `MFT_OWNERDRAW` drops Windows 11's outer
 //!   `#32768` menu window back to classic square borders and uneven padding.
-//!
-//! This module renders a lightweight native `WS_POPUP` backed by Windows 11
-//! DWM (`DWMWCP_ROUND` 8 DIP rounded corners + native DWM drop shadow + 1px
-//! `DWMWA_BORDER_COLOR`), exact `SPI_GETNONCLIENTMETRICS.lfMenuFont` sizing,
-//! symmetric 4 DIP outer padding with concentric 4 DIP anti-aliased hover
-//! pills (`8 - 4 = 4`), live `SystemUsesLightTheme` dark/light palette, and
-//! immediate `WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS` outside-click
-//! dismissal.
 
 use anyremote_debug_client::UiLocale;
 use std::{
+    ffi::c_void,
     mem::size_of,
     sync::{
-        Once,
+        Mutex, Once, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
     },
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WPARAM},
         Graphics::{
             Dwm::{
                 DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-                CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, DEFAULT_CHARSET,
+                BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BeginPaint,
+                BitBlt, CLEARTYPE_QUALITY, CreateBitmap, CreateCompatibleBitmap,
+                CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET,
                 DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
                 DeleteObject, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
-                HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-                MonitorFromPoint, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
-                SetDIBitsToDevice, SetTextColor, TRANSPARENT,
+                HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST,
+                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, ReleaseDC,
+                SRCCOPY, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, TRANSPARENT,
             },
         },
         System::{
@@ -48,49 +53,80 @@ use windows::{
             Threading::GetCurrentThreadId,
         },
         UI::{
-            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SystemParametersInfoForDpi},
+            HiDpi::{
+                GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI,
+                SystemParametersInfoForDpi,
+            },
             Input::KeyboardAndMouse::{
                 TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN,
                 VK_SPACE, VK_UP,
             },
+            Shell::{
+                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
+            },
             WindowsAndMessaging::{
-                ASFW_ANY, AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
-                DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-                GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG,
-                NONCLIENTMETRICSW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_SHOW,
+                ASFW_ANY, AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW,
+                ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
+                DestroyIcon, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+                GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, ICONINFO, IDC_ARROW,
+                LoadCursorW, MSG, MSGFLT_ALLOW, NONCLIENTMETRICSW, PostMessageW, RegisterClassExW,
+                RegisterWindowMessageW, SM_CXSMICON, SPI_GETNONCLIENTMETRICS, SW_SHOW,
                 SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE,
-                WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
+                WM_ACTIVATE, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+                WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
             },
         },
     },
     core::{BOOL, PCWSTR, w},
 };
 
-const CMD_DISCONNECT: usize = 1;
-const CMD_SETTINGS: usize = 2;
-const CMD_QUIT: usize = 3;
-
+const TRAY_UID: u32 = 1;
+const WM_APP_TRAY: u32 = WM_APP + 0x51;
+const WM_APP_OPEN_LAUNCHER: u32 = WM_APP + 0x52;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const MAX_REMOTE_LABEL_CHARS: usize = 28;
 
 static REGISTER_POPUP_CLASS: Once = Once::new();
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOST_TID: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ICON_EDGE: AtomicU32 = AtomicU32::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static TRAY_APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
+static TRAY_TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrayRemoteItem {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrayMenuSnapshot {
+    pub remotes: Vec<TrayRemoteItem>,
+    pub local_server_connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TrayCommand {
-    Disconnect,
+    ConnectRemote(String),
+    DisconnectRemote(String),
+    DisconnectAllRemotes,
+    DisconnectLocalServer,
     OpenSettings,
     Quit,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PopupEntry {
     Item {
-        id: usize,
-        label: &'static str,
+        command: TrayCommand,
+        label: String,
         font_face: &'static str,
     },
     Separator,
@@ -272,7 +308,7 @@ struct PopupState {
     pressed: Option<usize>,
     tracking_leave: bool,
     armed: bool,
-    chosen: Option<usize>,
+    chosen: Option<TrayCommand>,
     done: bool,
 }
 
@@ -318,9 +354,9 @@ impl PopupState {
     fn activate_row(&mut self, row_idx: usize) {
         if let Some(row) = self.rows.get(row_idx)
             && row.selectable
-            && let Some(PopupEntry::Item { id, .. }) = self.items.get(row.entry_index)
+            && let Some(PopupEntry::Item { command, .. }) = self.items.get(row.entry_index)
         {
-            self.chosen = Some(*id);
+            self.chosen = Some(command.clone());
             self.done = true;
         }
     }
@@ -335,29 +371,274 @@ pub(crate) fn menu_font_face(locale: UiLocale) -> &'static str {
     }
 }
 
+fn stored_app() -> Option<AppHandle> {
+    TRAY_APP
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|guard| guard.clone()))
+}
+
+fn current_tooltip() -> String {
+    TRAY_TOOLTIP
+        .get_or_init(|| Mutex::new("AnyRemote".to_owned()))
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| "AnyRemote".to_owned())
+}
+
+fn primary_tray_icon_edge() -> u32 {
+    // SAFETY: queries primary monitor DPI and exact system small-icon pixel width.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 96
+        {
+            dpi_x
+        } else {
+            96
+        };
+        let metric = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        if metric > 0 {
+            (metric as u32).clamp(16, 128)
+        } else {
+            ((16 * dpi + 48) / 96).clamp(16, 128)
+        }
+    }
+}
+
+fn create_brand_hicon(edge: u32) -> Option<HICON> {
+    let brand = crate::icons::brand();
+    let resized = crate::icons::resize_lanczos3(&brand, edge, edge)?;
+    let rgba = resized.rgba();
+    let pixel_count = (edge as usize).checked_mul(edge as usize)?;
+    if rgba.len() < pixel_count * 4 {
+        return None;
+    }
+
+    let header = BITMAPV5HEADER {
+        bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: edge as i32,
+        bV5Height: -(edge as i32), // top-down DIB
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        ..Default::default()
+    };
+
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: allocates a 32bpp top-down DIB section and receives its pixel buffer.
+    let color_bmp = unsafe {
+        CreateDIBSection(
+            None,
+            (&raw const header).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .ok()?
+    };
+    if bits.is_null() {
+        // SAFETY: frees temporary DIB bitmap on null pixel buffer.
+        unsafe {
+            let _ = DeleteObject(color_bmp.into());
+        }
+        return None;
+    }
+
+    // SAFETY: `bits` points to `pixel_count * 4` writable bytes owned by `color_bmp`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixel_count * 4) };
+    for (src_px, dst_px) in rgba[..pixel_count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst_px[0] = src_px[2]; // B
+        dst_px[1] = src_px[1]; // G
+        dst_px[2] = src_px[0]; // R
+        dst_px[3] = src_px[3]; // A
+    }
+
+    // SAFETY: allocates matching 1bpp mask bitmap for `CreateIconIndirect`.
+    let mask_bmp = unsafe { CreateBitmap(edge as i32, edge as i32, 1, 1, None) };
+    if mask_bmp.is_invalid() {
+        // SAFETY: frees temporary DIB bitmap on failure.
+        unsafe {
+            let _ = DeleteObject(color_bmp.into());
+        }
+        return None;
+    }
+
+    let info = ICONINFO {
+        fIcon: TRUE,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    // SAFETY: `CreateIconIndirect` clones both bitmaps into an owned `HICON`.
+    let hicon = unsafe { CreateIconIndirect(&info) }.ok();
+    // SAFETY: temporary GDI bitmaps are no longer needed after `CreateIconIndirect`.
+    unsafe {
+        let _ = DeleteObject(mask_bmp.into());
+        let _ = DeleteObject(color_bmp.into());
+    }
+    hicon.filter(|icon| !icon.is_invalid())
+}
+
+fn ensure_tray_hicon(force_refresh: bool) -> HICON {
+    let target_edge = primary_tray_icon_edge();
+    let existing = TRAY_ICON_HANDLE.load(Ordering::Acquire);
+    let existing_edge = TRAY_ICON_EDGE.load(Ordering::Acquire);
+    if existing != 0 && !force_refresh && existing_edge == target_edge {
+        return HICON(existing as *mut c_void);
+    }
+    if let Some(new_icon) = create_brand_hicon(target_edge) {
+        let prev = TRAY_ICON_HANDLE.swap(new_icon.0 as isize, Ordering::AcqRel);
+        TRAY_ICON_EDGE.store(target_edge, Ordering::Release);
+        if prev != 0 {
+            // SAFETY: destroys the superseded `HICON` created by `create_brand_hicon`.
+            unsafe {
+                let _ = DestroyIcon(HICON(prev as *mut c_void));
+            }
+        }
+        return new_icon;
+    }
+    HICON(existing as *mut c_void)
+}
+
+fn build_notify_icon_data(hwnd: HWND, hicon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: hicon,
+        ..Default::default()
+    };
+    let wide: Vec<u16> = tooltip.encode_utf16().take(nid.szTip.len() - 1).collect();
+    nid.szTip[..wide.len()].copy_from_slice(&wide);
+    nid
+}
+
+fn register_native_tray_icon(hwnd: HWND, modify_only: bool) {
+    let hicon = ensure_tray_hicon(false);
+    if hicon.is_invalid() {
+        return;
+    }
+    let tooltip = current_tooltip();
+    let nid = build_notify_icon_data(hwnd, hicon, &tooltip);
+    // SAFETY: registers or updates the process's own shell notification icon.
+    unsafe {
+        if modify_only {
+            if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            }
+        } else if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+}
+
+fn collect_tray_snapshot(app: &AppHandle) -> TrayMenuSnapshot {
+    let remotes = app
+        .try_state::<crate::host::Host>()
+        .map(|host| host.tray_remotes())
+        .unwrap_or_default();
+    let local_server_connected = crate::local_server::has_active_client(app);
+    TrayMenuSnapshot {
+        remotes,
+        local_server_connected,
+    }
+}
+
 unsafe extern "system" fn owner_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: default Win32 message processing for the hidden owner HWND.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if taskbar_created != 0 && msg == taskbar_created {
+        register_native_tray_icon(hwnd, false);
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_DISPLAYCHANGE => {
+            let prev_edge = TRAY_ICON_EDGE.load(Ordering::Acquire);
+            if primary_tray_icon_edge() != prev_edge {
+                register_native_tray_icon(hwnd, true);
+            }
+            LRESULT(0)
+        }
+        WM_APP_OPEN_LAUNCHER => {
+            if let Some(app) = stored_app() {
+                crate::launcher::show_or_report(&app);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    if MENU_OPEN.load(Ordering::Acquire) {
+                        // Let the modal tray popup unwind and destroy cleanly before opening.
+                        // SAFETY: posts a wakeup message to our own persistent tray owner HWND.
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(hwnd),
+                                WM_APP_OPEN_LAUNCHER,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    } else if let Some(app) = stored_app() {
+                        crate::launcher::show_or_report(&app);
+                    }
+                }
+                WM_RBUTTONUP => {
+                    if let Some(app) = stored_app() {
+                        let snapshot = collect_tray_snapshot(&app);
+                        if let Some(command) = show_popup_at_cursor(&snapshot) {
+                            crate::launcher::dispatch_tray_command(&app, command);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        // SAFETY: default Win32 message processing for the hidden owner HWND.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
-/// Creates the persistent hidden owner HWND on the main UI thread.
-pub(crate) fn init() {
+/// Creates the persistent hidden owner HWND and native `Shell_NotifyIconW` tray
+/// icon on the main UI thread.
+pub(crate) fn init(app: AppHandle) -> Result<(), String> {
+    {
+        let slot = TRAY_APP.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(app);
+        }
+    }
     if HOST_HWND.load(Ordering::Acquire) != 0 {
-        return;
+        return Ok(());
     }
 
     let class_name = w!("AnyRemote.TrayMenuOwner");
-    // SAFETY: registers a hidden owner window class and creates one persistent
-    // owner HWND on the main UI thread for the DWM-rounded popup menu.
+    // SAFETY: registers a hidden owner window class, creates one persistent
+    // owner HWND on the main UI thread, and registers the system tray icon.
     unsafe {
-        let Ok(module) = GetModuleHandleW(None) else {
-            return;
-        };
+        let module = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let hinstance = HINSTANCE(module.0);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -368,7 +649,7 @@ pub(crate) fn init() {
         };
         let _ = RegisterClassExW(&wc);
 
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class_name,
             PCWSTR::null(),
@@ -381,52 +662,78 @@ pub(crate) fn init() {
             None,
             Some(hinstance),
             None,
-        ) else {
-            return;
-        };
+        )
+        .map_err(|e| format!("CreateWindowExW(TrayMenuOwner): {e}"))?;
+
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Release);
+        if taskbar_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+        }
+
         HOST_TID.store(GetCurrentThreadId(), Ordering::Release);
         HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
+        register_native_tray_icon(hwnd, false);
     }
+    Ok(())
 }
 
-/// Destroys the persistent owner HWND during app shutdown.
-pub(crate) fn shutdown() {
-    let raw = HOST_HWND.swap(0, Ordering::AcqRel);
-    if raw != 0 {
-        // SAFETY: destroys the persistent HWND created in `init()`.
-        unsafe {
-            let _ = DestroyWindow(HWND(raw as *mut _));
+/// Updates the native system tray icon tooltip text.
+pub(crate) fn set_tooltip(app: &AppHandle, tooltip: &str) {
+    {
+        let slot = TRAY_TOOLTIP.get_or_init(|| Mutex::new("AnyRemote".to_owned()));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = tooltip.to_owned();
         }
     }
-}
-
-/// Displays the Windows 11 Fluent DWM-rounded tray menu at the cursor.
-/// Runs synchronously when invoked on the UI thread (the standard Win32
-/// `WM_RBUTTONUP` path) so Explorer's transient foreground grant stays active.
-pub(crate) fn show_for_tray_click(
-    app: &AppHandle,
-    on_select: impl FnOnce(TrayCommand) + Send + 'static,
-) {
+    let raw = HOST_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
     let host_tid = HOST_TID.load(Ordering::Acquire);
     // SAFETY: read-only current thread ID query.
     let current_tid = unsafe { GetCurrentThreadId() };
-
     if host_tid != 0 && current_tid == host_tid {
-        if let Some(command) = show_popup_at_cursor() {
-            on_select(command);
-        }
-        return;
+        register_native_tray_icon(HWND(raw as *mut c_void), true);
+    } else {
+        let _ = app.run_on_main_thread(move || {
+            let live = HOST_HWND.load(Ordering::Acquire);
+            if live != 0 {
+                register_native_tray_icon(HWND(live as *mut c_void), true);
+            }
+        });
     }
+}
 
-    if let Err(error) = app.run_on_main_thread(move || {
-        if HOST_HWND.load(Ordering::Acquire) == 0 {
-            init();
+/// Removes the tray icon and destroys the persistent owner HWND during shutdown.
+pub(crate) fn shutdown() {
+    if let Some(slot) = TRAY_APP.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        guard.take();
+    }
+    let raw = HOST_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut c_void);
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        // SAFETY: removes our own tray icon and destroys our persistent owner HWND.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyWindow(hwnd);
         }
-        if let Some(command) = show_popup_at_cursor() {
-            on_select(command);
+    }
+    let icon_raw = TRAY_ICON_HANDLE.swap(0, Ordering::AcqRel);
+    TRAY_ICON_EDGE.store(0, Ordering::Release);
+    if icon_raw != 0 {
+        // SAFETY: destroys owned tray `HICON` created via `CreateIconIndirect`.
+        unsafe {
+            let _ = DestroyIcon(HICON(icon_raw as *mut c_void));
         }
-    }) {
-        diagnostic!("Cannot open tray context menu: {error}");
     }
 }
 
@@ -454,7 +761,7 @@ fn ensure_popup_class_registered() {
     });
 }
 
-fn show_popup_at_cursor() -> Option<TrayCommand> {
+fn show_popup_at_cursor(snapshot: &TrayMenuSnapshot) -> Option<TrayCommand> {
     let owner_raw = HOST_HWND.load(Ordering::Acquire);
     if owner_raw == 0 {
         return None;
@@ -483,7 +790,7 @@ fn show_popup_at_cursor() -> Option<TrayCommand> {
     let s = |dip: f32| (dip * scale).round() as i32;
 
     let locale = anyremote_debug_client::ui_locale();
-    let items = menu_entries(locale);
+    let items = menu_entries(locale, snapshot);
     let colors = ThemeColors::fluent(system_uses_light_theme());
     let base_logfont = native_menu_logfont(dpi);
 
@@ -610,10 +917,10 @@ fn show_popup_at_cursor() -> Option<TrayCommand> {
             DispatchMessageW(&msg);
         }
 
-        let chosen = state.chosen;
+        let chosen = state.chosen.take();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
-        chosen.and_then(command_from_id)
+        chosen
     }
 }
 
@@ -1021,39 +1328,93 @@ fn monitor_dpi_at(point: POINT) -> u32 {
     }
 }
 
-fn menu_entries(locale: UiLocale) -> Vec<PopupEntry> {
-    let font_face = menu_font_face(locale);
-    let (disconnect, settings, quit) = match locale {
-        UiLocale::En => ("Disconnect", "Settings...", "Exit"),
-        UiLocale::ZhCn => ("断开连接", "设置...", "退出"),
-    };
-    vec![
-        PopupEntry::Item {
-            id: CMD_DISCONNECT,
-            label: disconnect,
-            font_face,
-        },
-        PopupEntry::Separator,
-        PopupEntry::Item {
-            id: CMD_SETTINGS,
-            label: settings,
-            font_face,
-        },
-        PopupEntry::Item {
-            id: CMD_QUIT,
-            label: quit,
-            font_face,
-        },
-    ]
+fn truncate_remote_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.chars().count() <= MAX_REMOTE_LABEL_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(MAX_REMOTE_LABEL_CHARS - 1).collect();
+    out.push('…');
+    out
 }
 
-fn command_from_id(id: usize) -> Option<TrayCommand> {
-    match id {
-        CMD_DISCONNECT => Some(TrayCommand::Disconnect),
-        CMD_SETTINGS => Some(TrayCommand::OpenSettings),
-        CMD_QUIT => Some(TrayCommand::Quit),
-        _ => None,
+fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry> {
+    let font_face = menu_font_face(locale);
+    let mut entries = Vec::new();
+    let multi_remote = snapshot.remotes.len() > 1;
+    let include_remote_name = multi_remote || snapshot.local_server_connected;
+
+    for remote in &snapshot.remotes {
+        let label = if include_remote_name {
+            let name = truncate_remote_label(&remote.label);
+            match (locale, remote.active) {
+                (UiLocale::En, true) => format!("Disconnect {name}"),
+                (UiLocale::En, false) => format!("Connect {name}"),
+                (UiLocale::ZhCn, true) => format!("断开 {name}"),
+                (UiLocale::ZhCn, false) => format!("连接 {name}"),
+            }
+        } else {
+            match (locale, remote.active) {
+                (UiLocale::En, true) => "Disconnect".to_owned(),
+                (UiLocale::En, false) => "Connect".to_owned(),
+                (UiLocale::ZhCn, true) => "断开连接".to_owned(),
+                (UiLocale::ZhCn, false) => "连接".to_owned(),
+            }
+        };
+        let command = if remote.active {
+            TrayCommand::DisconnectRemote(remote.id.clone())
+        } else {
+            TrayCommand::ConnectRemote(remote.id.clone())
+        };
+        entries.push(PopupEntry::Item {
+            command,
+            label,
+            font_face,
+        });
     }
+
+    let active_remote_count = snapshot.remotes.iter().filter(|r| r.active).count();
+    if active_remote_count >= 2 {
+        entries.push(PopupEntry::Item {
+            command: TrayCommand::DisconnectAllRemotes,
+            label: match locale {
+                UiLocale::En => "Disconnect All".to_owned(),
+                UiLocale::ZhCn => "全部断开".to_owned(),
+            },
+            font_face,
+        });
+    }
+
+    if snapshot.local_server_connected {
+        entries.push(PopupEntry::Item {
+            command: TrayCommand::DisconnectLocalServer,
+            label: match locale {
+                UiLocale::En => "Disconnect This PC".to_owned(),
+                UiLocale::ZhCn => "断开本机被控".to_owned(),
+            },
+            font_face,
+        });
+    }
+
+    if !entries.is_empty() {
+        entries.push(PopupEntry::Separator);
+    }
+
+    let (settings, quit) = match locale {
+        UiLocale::En => ("Settings...", "Exit"),
+        UiLocale::ZhCn => ("设置...", "退出"),
+    };
+    entries.push(PopupEntry::Item {
+        command: TrayCommand::OpenSettings,
+        label: settings.to_owned(),
+        font_face,
+    });
+    entries.push(PopupEntry::Item {
+        command: TrayCommand::Quit,
+        label: quit.to_owned(),
+        font_face,
+    });
+    entries
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -1064,85 +1425,150 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 mod tests {
     use super::*;
 
-    #[test]
-    fn selects_explicit_locale_font_and_maps_commands() {
-        assert_eq!(menu_font_face(UiLocale::ZhCn), "Microsoft YaHei UI");
-        assert_eq!(menu_font_face(UiLocale::En), "Segoe UI");
-        assert_eq!(
-            command_from_id(CMD_DISCONNECT),
-            Some(TrayCommand::Disconnect)
-        );
-        assert_eq!(
-            command_from_id(CMD_SETTINGS),
-            Some(TrayCommand::OpenSettings)
-        );
-        assert_eq!(command_from_id(CMD_QUIT), Some(TrayCommand::Quit));
-        assert_eq!(command_from_id(0), None);
+    fn remote(id: &str, label: &str, active: bool) -> TrayRemoteItem {
+        TrayRemoteItem {
+            id: id.into(),
+            label: label.into(),
+            active,
+        }
     }
 
     #[test]
-    fn builds_concise_localized_entries_with_separator() {
-        let zh = menu_entries(UiLocale::ZhCn);
-        assert_eq!(zh.len(), 4);
-        assert!(matches!(
-            zh[0],
-            PopupEntry::Item {
-                label: "断开连接",
-                font_face: "Microsoft YaHei UI",
-                ..
-            }
-        ));
-        assert!(matches!(zh[1], PopupEntry::Separator));
-        assert!(matches!(
-            zh[2],
-            PopupEntry::Item {
-                label: "设置...",
-                font_face: "Microsoft YaHei UI",
-                ..
-            }
-        ));
-        assert!(matches!(
-            zh[3],
-            PopupEntry::Item {
-                label: "退出",
-                font_face: "Microsoft YaHei UI",
-                ..
-            }
-        ));
+    fn selects_explicit_locale_font() {
+        assert_eq!(menu_font_face(UiLocale::ZhCn), "Microsoft YaHei UI");
+        assert_eq!(menu_font_face(UiLocale::En), "Segoe UI");
+    }
 
-        let en = menu_entries(UiLocale::En);
-        assert_eq!(en.len(), 4);
-        assert!(matches!(
-            en[0],
+    #[test]
+    fn omits_connection_section_when_no_remotes_and_no_local_client() {
+        let empty = TrayMenuSnapshot::default();
+        let zh = menu_entries(UiLocale::ZhCn, &empty);
+        assert_eq!(
+            zh,
+            vec![
+                PopupEntry::Item {
+                    command: TrayCommand::OpenSettings,
+                    label: "设置...".into(),
+                    font_face: "Microsoft YaHei UI",
+                },
+                PopupEntry::Item {
+                    command: TrayCommand::Quit,
+                    label: "退出".into(),
+                    font_face: "Microsoft YaHei UI",
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn single_remote_flips_between_connect_and_disconnect() {
+        let offline = TrayMenuSnapshot {
+            remotes: vec![remote("r1", "Work PC", false)],
+            local_server_connected: false,
+        };
+        let zh_off = menu_entries(UiLocale::ZhCn, &offline);
+        assert_eq!(
+            zh_off[0],
             PopupEntry::Item {
-                label: "Disconnect",
-                font_face: "Segoe UI",
-                ..
+                command: TrayCommand::ConnectRemote("r1".into()),
+                label: "连接".into(),
+                font_face: "Microsoft YaHei UI",
             }
-        ));
-        assert!(matches!(en[1], PopupEntry::Separator));
-        assert!(matches!(
-            en[2],
+        );
+        assert_eq!(zh_off[1], PopupEntry::Separator);
+
+        let en_off = menu_entries(UiLocale::En, &offline);
+        assert_eq!(
+            en_off[0],
             PopupEntry::Item {
-                label: "Settings...",
+                command: TrayCommand::ConnectRemote("r1".into()),
+                label: "Connect".into(),
                 font_face: "Segoe UI",
-                ..
             }
-        ));
-        assert!(matches!(
-            en[3],
+        );
+
+        let online = TrayMenuSnapshot {
+            remotes: vec![remote("r1", "Work PC", true)],
+            local_server_connected: false,
+        };
+        let en_on = menu_entries(UiLocale::En, &online);
+        assert_eq!(
+            en_on[0],
             PopupEntry::Item {
-                label: "Exit",
+                command: TrayCommand::DisconnectRemote("r1".into()),
+                label: "Disconnect".into(),
                 font_face: "Segoe UI",
-                ..
             }
-        ));
+        );
+    }
+
+    #[test]
+    fn multi_remote_lists_per_remote_actions_and_disconnect_all_when_two_active() {
+        let mixed = TrayMenuSnapshot {
+            remotes: vec![remote("r1", "Work PC", true), remote("r2", "Studio", false)],
+            local_server_connected: false,
+        };
+        let en_mixed = menu_entries(UiLocale::En, &mixed);
+        assert_eq!(en_mixed.len(), 5);
+        assert_eq!(
+            en_mixed[0],
+            PopupEntry::Item {
+                command: TrayCommand::DisconnectRemote("r1".into()),
+                label: "Disconnect Work PC".into(),
+                font_face: "Segoe UI",
+            }
+        );
+        assert_eq!(
+            en_mixed[1],
+            PopupEntry::Item {
+                command: TrayCommand::ConnectRemote("r2".into()),
+                label: "Connect Studio".into(),
+                font_face: "Segoe UI",
+            }
+        );
+        assert_eq!(en_mixed[2], PopupEntry::Separator);
+
+        let both_active = TrayMenuSnapshot {
+            remotes: vec![remote("r1", "Work PC", true), remote("r2", "Studio", true)],
+            local_server_connected: true,
+        };
+        let zh_both = menu_entries(UiLocale::ZhCn, &both_active);
+        assert_eq!(
+            zh_both
+                .iter()
+                .map(|entry| match entry {
+                    PopupEntry::Item { label, .. } => label.as_str(),
+                    PopupEntry::Separator => "---",
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                "断开 Work PC",
+                "断开 Studio",
+                "全部断开",
+                "断开本机被控",
+                "---",
+                "设置...",
+                "退出",
+            ]
+        );
+    }
+
+    #[test]
+    fn truncates_overlong_remote_names_in_tray_menu() {
+        let long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let truncated = truncate_remote_label(long_name);
+        assert_eq!(truncated.chars().count(), MAX_REMOTE_LABEL_CHARS);
+        assert!(truncated.ends_with('…'));
     }
 
     #[test]
     fn popup_state_hit_test_and_keyboard_navigation_skip_separators() {
+        let snapshot = TrayMenuSnapshot {
+            remotes: vec![remote("r1", "Work PC", true)],
+            local_server_connected: false,
+        };
         let mut state = PopupState {
-            items: menu_entries(UiLocale::ZhCn),
+            items: menu_entries(UiLocale::ZhCn, &snapshot),
             rows: vec![
                 RowLayout {
                     entry_index: 0,
@@ -1199,7 +1625,7 @@ mod tests {
         assert_eq!(state.hovered, Some(3));
 
         state.activate_row(3);
-        assert_eq!(state.chosen, Some(CMD_QUIT));
+        assert_eq!(state.chosen, Some(TrayCommand::Quit));
         assert!(state.done);
     }
 }

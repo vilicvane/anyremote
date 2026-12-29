@@ -9,6 +9,7 @@ import {
   Pencil,
   Plug,
   Settings2,
+  Unplug,
 } from 'lucide-react';
 import type {
   Backend,
@@ -30,6 +31,7 @@ interface RemoteMenuProps {
   onDisplayActions: (id: string) => void;
   onToggleTrayIcon?: (icon: RemoteTrayIcon) => void;
   onConnect?: (id: string) => void;
+  onDisconnect?: (id: string) => void;
   onReturn?: (token: string) => void;
   onEdit?: () => void;
   onManage?: () => void;
@@ -99,6 +101,7 @@ export function RemoteMenu({
   onDisplayActions,
   onToggleTrayIcon,
   onConnect,
+  onDisconnect,
   onReturn,
   onEdit,
   onManage,
@@ -122,6 +125,7 @@ export function RemoteMenu({
     ? trayIcons.filter((item) => item.backendId === backend.id)
     : [];
   const connect = backend.status === 'offline' && onConnect;
+  const disconnect = backend.status !== 'offline' && onDisconnect;
   // A restricted session can explicitly offer to give remote control back.
   const handoff =
     (online || backend.status === 'restricted') &&
@@ -131,6 +135,7 @@ export function RemoteMenu({
     !screens.length &&
     !showTrays &&
     !connect &&
+    !disconnect &&
     !handoff &&
     !onEdit &&
     !onManage;
@@ -286,7 +291,7 @@ export function RemoteMenu({
             </div>
           );
         })}
-        {(connect || handoff || onEdit || onManage) && (
+        {(connect || disconnect || handoff || onEdit || onManage) && (
           <div className="remote-menu-commands">
             {connect && (
               <button
@@ -300,6 +305,21 @@ export function RemoteMenu({
                 <Plug aria-hidden="true" />
                 <span className="launcher-title">
                   {t.remoteMenu.connectRemote}
+                </span>
+              </button>
+            )}
+            {disconnect && (
+              <button
+                type="button"
+                className="launcher-row launcher-action"
+                aria-disabled={pending.has(backend.id)}
+                onClick={() => {
+                  if (!pending.has(backend.id)) disconnect(backend.id);
+                }}
+              >
+                <Unplug aria-hidden="true" />
+                <span className="launcher-title">
+                  {t.remoteMenu.disconnectRemote}
                 </span>
               </button>
             )}

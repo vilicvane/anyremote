@@ -214,6 +214,11 @@ impl Host {
     }
 
     #[cfg(windows)]
+    pub(crate) fn tray_remotes(&self) -> Vec<crate::tray_menu::TrayRemoteItem> {
+        self.remotes.lock().unwrap().tray_items()
+    }
+
+    #[cfg(windows)]
     pub(crate) fn remove_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let mut remotes = self.remotes.lock().unwrap();
         remotes.disconnect(id, true)?;

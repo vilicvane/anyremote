@@ -253,6 +253,50 @@
   background: var(--launcher-surface);
 }
 
+.launcher-group-heading[data-offline-selectable='true'] {
+  margin-inline: 0;
+  margin-top: 4px;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.launcher-group-heading[data-offline-selectable='true']:hover {
+  background: var(--launcher-hover);
+}
+
+.launcher-group-heading[data-offline-selected='true'],
+.launcher-group-heading[data-offline-selected='true']:hover {
+  background: var(--launcher-selected);
+}
+
+.launcher-group-connect {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--launcher-line);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--launcher-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.launcher-group-connect:hover:not(:disabled) {
+  border-color: var(--launcher-accent);
+  background: var(--launcher-hover);
+  color: var(--launcher-accent);
+}
+
+.launcher-group-connect:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .launcher-group-label {
   display: flex;
   flex: 1;

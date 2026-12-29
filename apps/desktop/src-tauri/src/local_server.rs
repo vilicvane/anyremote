@@ -1868,6 +1868,12 @@ pub(crate) async fn setup_local_server_service(
     Ok(snapshot)
 }
 
+pub(crate) fn has_active_client(app: &AppHandle) -> bool {
+    app.try_state::<LocalServer>()
+        .and_then(|server| server.snapshot().ok())
+        .is_some_and(|snapshot| snapshot.active_client_count > 0 || snapshot.status == "connected")
+}
+
 pub(crate) fn disconnect_from_tray(app: &AppHandle) {
     if let Some(server) = app.try_state::<LocalServer>()
         && let Ok(snapshot) = server.snapshot()

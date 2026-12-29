@@ -1,14 +1,31 @@
 //! The launcher stays resident; dismissing it never closes mapped windows.
+use tauri::{AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent, window::Color};
 #[cfg(not(windows))]
-use tauri::menu::{Menu, MenuItem};
 use tauri::{
-    AppHandle, Emitter, Manager, Theme, WebviewWindow, WindowEvent,
+    menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    window::Color,
 };
 
 #[cfg(windows)]
 static ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+static MAIN_UI_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static LAST_PRESENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+const TRAY_OVERFLOW_FOCUS_GRACE_MS: u64 = 250;
+
+#[cfg(windows)]
+fn monotonic_ms() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(std::time::Instant::now);
+    epoch.elapsed().as_millis().max(1) as u64
+}
 
 #[cfg(windows)]
 static BASE_STYLES: std::sync::OnceLock<(isize, isize)> = std::sync::OnceLock::new();
@@ -103,14 +120,30 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, tauri::Error> {
 }
 
 #[cfg(windows)]
-fn dispatch_tray_command(app: &AppHandle, command: crate::tray_menu::TrayCommand) {
+pub(crate) fn dispatch_tray_command(app: &AppHandle, command: crate::tray_menu::TrayCommand) {
     match command {
-        crate::tray_menu::TrayCommand::Disconnect => {
+        crate::tray_menu::TrayCommand::ConnectRemote(id) => {
+            if let Some(host) = app.try_state::<crate::host::Host>()
+                && let Err(error) = host.connect_remote(app, &id)
+            {
+                diagnostic!("Cannot connect remote {id} from tray menu: {error}");
+            }
+        }
+        crate::tray_menu::TrayCommand::DisconnectRemote(id) => {
+            if let Some(host) = app.try_state::<crate::host::Host>()
+                && let Err(error) = host.disconnect_remote(app, &id)
+            {
+                diagnostic!("Cannot disconnect remote {id} from tray menu: {error}");
+            }
+        }
+        crate::tray_menu::TrayCommand::DisconnectAllRemotes => {
             if let Some(host) = app.try_state::<crate::host::Host>()
                 && let Err(error) = host.disconnect_all_remotes(app)
             {
                 diagnostic!("Cannot disconnect remotes from tray menu: {error}");
             }
+        }
+        crate::tray_menu::TrayCommand::DisconnectLocalServer => {
             crate::local_server::disconnect_from_tray(app);
         }
         crate::tray_menu::TrayCommand::OpenSettings => show_settings_or_report(app, "general"),
@@ -143,6 +176,11 @@ pub fn initialize(
     update_background(window, window.theme()?);
     #[cfg(windows)]
     {
+        // SAFETY: read-only current thread ID query on the main UI thread.
+        MAIN_UI_TID.store(
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+            std::sync::atomic::Ordering::Release,
+        );
         install_palette_subclass(window)?;
         if let Ok(hwnd) = window.hwnd() {
             animation::initialize_hwnd(hwnd);
@@ -171,30 +209,7 @@ pub fn initialize(
 
     #[cfg(windows)]
     {
-        crate::tray_menu::init();
-        TrayIconBuilder::with_id("anyremote")
-            .icon(crate::icons::brand())
-            .tooltip("AnyRemote")
-            .show_menu_on_left_click(false)
-            .on_tray_icon_event(|tray, event| match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } => show_or_report(tray.app_handle()),
-                TrayIconEvent::Click {
-                    button: MouseButton::Right,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } => {
-                    let app_handle = tray.app_handle().clone();
-                    crate::tray_menu::show_for_tray_click(tray.app_handle(), move |command| {
-                        dispatch_tray_command(&app_handle, command);
-                    });
-                }
-                _ => {}
-            })
-            .build(app)?;
+        crate::tray_menu::init(app.clone())?;
     }
 
     #[cfg(not(windows))]
@@ -246,6 +261,70 @@ pub fn initialize(
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_taskbar_or_tray_overflow(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    if hwnd.0.is_null() {
+        return true;
+    }
+    let mut buf = [0u16; 96];
+    // SAFETY: read-only class name query into stack buffer.
+    let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "XamlExplorerHostIslandWindow"
+    )
+}
+
+#[cfg(windows)]
+fn claim_foreground(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::WindowsAndMessaging::{
+            ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+            GetWindowThreadProcessId, SetForegroundWindow,
+        },
+    };
+    // SAFETY: claims foreground on our own visible launcher HWND on the UI thread,
+    // using a bounded AttachThreadInput bracket only when SetForegroundWindow alone
+    // is blocked by Explorer's transient taskbar/overflow focus lock.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == hwnd {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(fg, None);
+        let cur_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != cur_tid {
+            let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn on_main_ui_thread() -> bool {
+    let ui_tid = MAIN_UI_TID.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: read-only current thread ID query.
+    ui_tid != 0 && unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } == ui_tid
+}
+
 fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
     // The search surface is topmost. Configuration uses an ordinary window
     // so another app can cover it while the user copies an address or path.
@@ -253,8 +332,8 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
         return Ok(());
     }
     // WebView focus events can be queued behind a native activation (for
-    // example the single-instance WM_COPYDATA callback). Do not hide a window
-    // that has already regained foreground by the time its old event arrives.
+    // example the single-instance WM_COPYDATA callback) or emitted briefly as
+    // Windows 11's `^` tray overflow flyout closes after a left-click.
     #[cfg(windows)]
     let focused = {
         let hwnd = window.hwnd()?;
@@ -266,9 +345,24 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
         // launcher interaction for the duration of that prompt.
         unsafe {
             let foreground = GetForegroundWindow();
-            foreground == hwnd
+            if foreground == hwnd
                 || GetAncestor(foreground, GA_ROOTOWNER) == hwnd
                 || anyremote_debug_client::is_uac_viewer_window(foreground.0 as isize)
+            {
+                true
+            } else {
+                let last_present = LAST_PRESENT_MS.load(std::sync::atomic::Ordering::Acquire);
+                let elapsed = monotonic_ms().saturating_sub(last_present);
+                if last_present != 0
+                    && elapsed < TRAY_OVERFLOW_FOCUS_GRACE_MS
+                    && is_taskbar_or_tray_overflow(foreground)
+                {
+                    claim_foreground(hwnd);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     };
     #[cfg(not(windows))]
@@ -282,6 +376,12 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
 pub(crate) fn hide(window: &WebviewWindow) -> Result<(), tauri::Error> {
     #[cfg(windows)]
     {
+        if on_main_ui_thread() {
+            if let Ok(hwnd) = window.hwnd() {
+                animation::start_exit(hwnd);
+            }
+            return Ok(());
+        }
         let owned = window.clone();
         window.run_on_main_thread(move || {
             if let Ok(hwnd) = owned.hwnd() {
@@ -619,11 +719,7 @@ fn report_shortcut_unavailable(app: &AppHandle) {
         }
         _ => "AnyRemote".into(),
     };
-    if let Some(tray) = app.tray_by_id("anyremote")
-        && let Err(error) = tray.set_tooltip(Some(tip.as_str()))
-    {
-        diagnostic!("Cannot report unavailable launcher shortcut: {error}");
-    }
+    crate::tray_menu::set_tooltip(app, &tip);
 }
 
 #[cfg(windows)]
@@ -633,44 +729,81 @@ pub fn is_uac_prompt_active() -> bool {
 }
 
 #[cfg(windows)]
+fn present_on_ui_thread(
+    app: &AppHandle,
+    owned: &WebviewWindow,
+    floating_palette: bool,
+    event_name: &'static str,
+    event_payload: Option<String>,
+    follow_up_event: Option<(&'static str, String)>,
+) {
+    let Ok(hwnd) = owned.hwnd() else {
+        return;
+    };
+    if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>() {
+        task_view.place_on_current_desktop(hwnd);
+    }
+    if !animation::is_visible_and_settled(hwnd) {
+        animation::capture_previous_foreground(hwnd);
+    }
+    apply_window_mode_on_ui_thread(owned, floating_palette);
+    let _ = owned.set_always_on_top(floating_palette);
+
+    let anim_gen = active_monitor_launcher_rect(hwnd)
+        .and_then(|(x, y, w, h, dpi)| animation::prepare_enter(hwnd, x, y, w, h, dpi));
+
+    LAST_PRESENT_MS.store(monotonic_ms(), std::sync::atomic::Ordering::Release);
+    let _ = owned.unminimize();
+    let _ = owned.show();
+    claim_foreground(hwnd);
+    let _ = owned.set_focus();
+
+    if let Some(generation) = anim_gen {
+        animation::begin_enter_pacing(hwnd, generation);
+    }
+
+    if let Some(payload) = event_payload {
+        let _ = owned.emit(event_name, payload);
+    } else {
+        let _ = owned.emit(event_name, ());
+    }
+    if let Some((extra_name, extra_payload)) = follow_up_event {
+        let _ = owned.emit(extra_name, extra_payload);
+    }
+}
+
+#[cfg(windows)]
 fn present_animated(
+    app: &AppHandle,
     window: &WebviewWindow,
     floating_palette: bool,
     event_name: &'static str,
     event_payload: Option<String>,
     follow_up_event: Option<(&'static str, String)>,
 ) -> Result<(), String> {
+    if on_main_ui_thread() {
+        present_on_ui_thread(
+            app,
+            window,
+            floating_palette,
+            event_name,
+            event_payload,
+            follow_up_event,
+        );
+        return Ok(());
+    }
+    let app_handle = app.clone();
     let owned = window.clone();
     window
         .run_on_main_thread(move || {
-            let Ok(hwnd) = owned.hwnd() else {
-                return;
-            };
-            if !animation::is_visible_and_settled(hwnd) {
-                animation::capture_previous_foreground(hwnd);
-            }
-            apply_window_mode_on_ui_thread(&owned, floating_palette);
-            let _ = owned.set_always_on_top(floating_palette);
-
-            let anim_gen = active_monitor_launcher_rect(hwnd)
-                .and_then(|(x, y, w, h, dpi)| animation::prepare_enter(hwnd, x, y, w, h, dpi));
-
-            let _ = owned.unminimize();
-            let _ = owned.show();
-            let _ = owned.set_focus();
-
-            if let Some(generation) = anim_gen {
-                animation::begin_enter_pacing(hwnd, generation);
-            }
-
-            if let Some(payload) = event_payload {
-                let _ = owned.emit(event_name, payload);
-            } else {
-                let _ = owned.emit(event_name, ());
-            }
-            if let Some((extra_name, extra_payload)) = follow_up_event {
-                let _ = owned.emit(extra_name, extra_payload);
-            }
+            present_on_ui_thread(
+                &app_handle,
+                &owned,
+                floating_palette,
+                event_name,
+                event_payload,
+                follow_up_event,
+            );
         })
         .map_err(|error| error.to_string())
 }
@@ -694,12 +827,7 @@ fn show_with_follow_up(
         if let Some(host) = app.try_state::<crate::host::Host>() {
             host.retry_pending_reconnects(app);
         }
-        if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-            && let Ok(hwnd) = window.hwnd()
-        {
-            task_view.place_on_current_desktop(hwnd);
-        }
-        present_animated(&window, true, "launcher-activated", None, follow_up)
+        present_animated(app, &window, true, "launcher-activated", None, follow_up)
     }
     #[cfg(not(windows))]
     {
@@ -765,12 +893,14 @@ pub fn show_settings(app: &AppHandle, tab: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Some(task_view) = app.try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-            && let Ok(hwnd) = window.hwnd()
-        {
-            task_view.place_on_current_desktop(hwnd);
-        }
-        present_animated(&window, false, "open-settings", Some(tab.to_owned()), None)
+        present_animated(
+            app,
+            &window,
+            false,
+            "open-settings",
+            Some(tab.to_owned()),
+            None,
+        )
     }
     #[cfg(not(windows))]
     {

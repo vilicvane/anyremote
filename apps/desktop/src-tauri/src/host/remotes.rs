@@ -393,6 +393,29 @@ impl Remotes {
         active_ids.len()
     }
 
+    pub fn tray_items(&self) -> Vec<crate::tray_menu::TrayRemoteItem> {
+        let now = Instant::now();
+        self.entries
+            .iter()
+            .map(|entry| {
+                let duplicate_name = self.entries.iter().any(|other| {
+                    other.config.backend_id != entry.config.backend_id
+                        && other.config.name == entry.config.name
+                });
+                let label = if duplicate_name {
+                    format!("{} · {}", entry.config.name, entry.config.address)
+                } else {
+                    entry.config.name.clone()
+                };
+                crate::tray_menu::TrayRemoteItem {
+                    id: entry.config.backend_id.clone(),
+                    label,
+                    active: entry.desired_online || entry.active_or_waking(now),
+                }
+            })
+            .collect()
+    }
+
     fn schedule(
         &mut self,
         address: SocketAddr,

@@ -238,6 +238,9 @@ export function Launcher({
   const [query, setQuery] = useState('');
   const [composing, setComposing] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedOfflineId, setSelectedOfflineId] = useState<string | null>(
+    null,
+  );
   const [targetId, setTargetId] = useState<string | null>(null);
   const [menuId, setMenuId] = useState<string | null>(null);
   const [menuDisplayId, setMenuDisplayId] = useState<string>();
@@ -258,15 +261,6 @@ export function Launcher({
     real && snapshot.backends.some((b) => b.status === 'online');
   const anyConnecting =
     real && snapshot.backends.some((b) => b.status === 'connecting');
-  const chooseOffline =
-    !!profiles &&
-    !query &&
-    snapshot.backends.length > 1 &&
-    snapshot.backends.every((b) => b.status === 'offline');
-  const reconnect =
-    remote?.status === 'offline' && profiles
-      ? () => profiles.connect(remote.id)
-      : undefined;
   const pathQuery = real ? executableQuery(query) : undefined;
   const asciiComposingQuery =
     composing && /^[a-z0-9\s'\u2019]+$/i.test(query)
@@ -366,6 +360,15 @@ export function Launcher({
     target ??
     visible.find((entry) => entry.id === selectedId) ??
     (chooseLaunchTarget || (selectedId && first?.launch) ? undefined : first);
+  const offlineBackends =
+    profiles && !query.trim() && !pathQuery && visible.length === 0
+      ? snapshot.backends.filter((b) => b.status === 'offline')
+      : [];
+  const selectedOffline = offlineBackends.length
+    ? (offlineBackends.find((b) => b.id === selectedOfflineId) ??
+      offlineBackends[0])
+    : undefined;
+  const multiOfflineChoice = offlineBackends.length > 1;
   const assets = useWindowAssets(
     hasOnline ? gateway.windowAssets : undefined,
     resultsRef,
@@ -399,7 +402,8 @@ export function Launcher({
   const selectedBackend = snapshot.backends.find(
     (b) => b.id === selected?.backendId,
   );
-  const activeRemote = menu?.backend ?? selectedBackend ?? remote;
+  const activeRemote =
+    menu?.backend ?? selectedBackend ?? selectedOffline ?? remote;
   const launcherTheme = resolveRemoteTheme(activeRemote?.appearance);
   const launcherStyle = {
     '--launcher-accent-light': launcherTheme.accentLight,
@@ -433,6 +437,7 @@ export function Launcher({
     setQuery('');
     setComposing(false);
     setSelectedId(null);
+    setSelectedOfflineId(null);
     setTargetId(null);
     setMenuId(null);
     setRemotePage(null);
@@ -894,6 +899,7 @@ export function Launcher({
     interaction.current++;
     setQuery(value);
     setSelectedId(null);
+    setSelectedOfflineId(null);
     if (resultsRef.current) resultsRef.current.scrollTop = 0;
   }
 
@@ -991,47 +997,72 @@ export function Launcher({
       return;
     }
     if (!target && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-      const current = visible.findIndex((entry) => entry.id === selected?.id);
-      const next =
-        visible[
-          Math.max(
-            0,
-            Math.min(
-              visible.length - 1,
-              current === -1 && event.key === 'ArrowUp'
-                ? visible.length - 1
-                : current + (event.key === 'ArrowDown' ? 1 : -1),
-            ),
-          )
-        ];
-      event.preventDefault();
-      queryRef.current?.focus({ preventScroll: true });
-      if (next) {
-        selectResult(next.id);
-        if (
-          next === visible[0] &&
-          (pathQuery || groups[0]?.backend.id === next.backendId) &&
-          resultsRef.current
-        ) {
-          resultsRef.current.scrollTop = 0;
-        } else {
+      if (visible.length > 0) {
+        const current = visible.findIndex((entry) => entry.id === selected?.id);
+        const next =
+          visible[
+            Math.max(
+              0,
+              Math.min(
+                visible.length - 1,
+                current === -1 && event.key === 'ArrowUp'
+                  ? visible.length - 1
+                  : current + (event.key === 'ArrowDown' ? 1 : -1),
+              ),
+            )
+          ];
+        event.preventDefault();
+        queryRef.current?.focus({ preventScroll: true });
+        if (next) {
+          selectResult(next.id);
+          if (
+            next === visible[0] &&
+            (pathQuery || groups[0]?.backend.id === next.backendId) &&
+            resultsRef.current
+          ) {
+            resultsRef.current.scrollTop = 0;
+          } else {
+            document
+              .getElementById(`${id}-window-${next.id}`)
+              ?.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      } else if (multiOfflineChoice) {
+        const current = offlineBackends.findIndex(
+          (backend) => backend.id === selectedOffline?.id,
+        );
+        const next =
+          offlineBackends[
+            Math.max(
+              0,
+              Math.min(
+                offlineBackends.length - 1,
+                current === -1 && event.key === 'ArrowUp'
+                  ? offlineBackends.length - 1
+                  : current + (event.key === 'ArrowDown' ? 1 : -1),
+              ),
+            )
+          ];
+        event.preventDefault();
+        queryRef.current?.focus({ preventScroll: true });
+        if (next) {
+          interaction.current++;
+          setSelectedOfflineId(next.id);
           document
-            .getElementById(`${id}-window-${next.id}`)
+            .getElementById(`${id}-group-heading-${next.id}`)
             ?.scrollIntoView({ block: 'nearest' });
         }
       }
     } else if (event.key === 'Enter' && event.target === queryRef.current) {
       event.preventDefault();
-      if (chooseOffline) {
-        navigateRemotePage('manage');
-        return;
-      }
       if (!selected && !query && profiles && !snapshot.backends.length) {
         navigateRemotePage('add');
         return;
       }
-      if (!selected && !query && reconnect) {
-        run(remote!.id, reconnect);
+      if (!selected && !query && selectedOffline && profiles) {
+        if (!pending.has(selectedOffline.id)) {
+          run(selectedOffline.id, () => profiles.connect(selectedOffline.id));
+        }
         return;
       }
       if (!selected && !query && groups.length === 1) {
@@ -1325,8 +1356,45 @@ export function Launcher({
                     aria-labelledby={`${id}-group-${backend.id}`}
                   >
                     <div
+                      id={`${id}-group-heading-${backend.id}`}
                       className="launcher-group-heading"
-                      data-tauri-drag-region
+                      data-tauri-drag-region={
+                        multiOfflineChoice && backend.status === 'offline'
+                          ? undefined
+                          : ''
+                      }
+                      data-offline-selectable={
+                        multiOfflineChoice && backend.status === 'offline'
+                          ? 'true'
+                          : undefined
+                      }
+                      data-offline-selected={
+                        multiOfflineChoice && selectedOffline?.id === backend.id
+                          ? 'true'
+                          : undefined
+                      }
+                      onPointerMove={(event) => {
+                        if (
+                          !panelOpen &&
+                          multiOfflineChoice &&
+                          backend.status === 'offline'
+                        ) {
+                          pointerSelect(event, () =>
+                            setSelectedOfflineId(backend.id),
+                          );
+                        }
+                      }}
+                      onClick={() => {
+                        if (
+                          !panelOpen &&
+                          multiOfflineChoice &&
+                          backend.status === 'offline'
+                        ) {
+                          interaction.current++;
+                          setSelectedOfflineId(backend.id);
+                          queryRef.current?.focus({ preventScroll: true });
+                        }
+                      }}
                     >
                       <div className="launcher-group-label">
                         {real && (
@@ -1360,6 +1428,32 @@ export function Launcher({
                           </span>
                         )}
                       </div>
+                      {profiles && backend.status === 'offline' && (
+                        <button
+                          type="button"
+                          className="launcher-group-connect"
+                          aria-label={t.launcher.connectRemoteAria(label)}
+                          disabled={pending.has(backend.id)}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (!pending.has(backend.id)) {
+                              setSelectedOfflineId(backend.id);
+                              run(backend.id, () =>
+                                profiles.connect(backend.id),
+                              );
+                            }
+                          }}
+                          onFocus={() => {
+                            interaction.current++;
+                            if (multiOfflineChoice)
+                              setSelectedOfflineId(backend.id);
+                          }}
+                        >
+                          {pending.has(backend.id)
+                            ? t.launcher.primaryConnecting
+                            : t.launcher.connectAction}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="launcher-group-menu"
@@ -1373,7 +1467,8 @@ export function Launcher({
                             ? `${id}-remote-menu`
                             : undefined
                         }
-                        onClick={() => {
+                        onClick={(event) => {
+                          event.stopPropagation();
                           if (menuId === backend.id && !targetId) {
                             dismissRemoteMenu();
                           } else {
@@ -1616,6 +1711,12 @@ export function Launcher({
                     run(backendId, () => profiles.connect(backendId))
                 : undefined
             }
+            onDisconnect={
+              profiles
+                ? (backendId) =>
+                    run(backendId, () => profiles.disconnect(backendId))
+                : undefined
+            }
             onReturn={
               gateway.runRemoteCommand
                 ? (token) => run(token, () => gateway.runRemoteCommand!(token))
@@ -1654,7 +1755,8 @@ export function Launcher({
         </div>
         {(!menu || target) && (
           <div className="launcher-footer-actions">
-            {first?.launch && !selected && (
+            {((first?.launch && !selected) ||
+              (!selected && multiOfflineChoice)) && (
               <span className="launcher-pick-hint">
                 <kbd>↑</kbd> <kbd>↓</kbd> {t.launcher.pickRemoteHint}
               </span>
@@ -1676,22 +1778,28 @@ export function Launcher({
                 </span>
               </button>
             )}
-            {(!!selected || (!query && reconnect)) && (
+            {(!!selected || (!query && !!selectedOffline && !!profiles)) && (
               <button
                 type="button"
                 className="launcher-footer-button launcher-primary"
                 disabled={
-                  reconnect
-                    ? pending.has(remote!.id)
+                  !selected && selectedOffline
+                    ? pending.has(selectedOffline.id)
                     : !selected || !!target || pending.has(selected.id)
                 }
                 onClick={() =>
-                  reconnect ? run(remote!.id, reconnect) : execute(selected)
+                  !selected && selectedOffline && profiles
+                    ? run(selectedOffline.id, () =>
+                        profiles.connect(selectedOffline.id),
+                      )
+                    : execute(selected)
                 }
               >
                 <span>
-                  {!selected && reconnect
-                    ? t.launcher.primaryReconnect
+                  {!selected && selectedOffline
+                    ? pending.has(selectedOffline.id)
+                      ? t.launcher.primaryConnecting
+                      : t.launcher.primaryConnect
                     : selected?.launch && pending.has(selected.id)
                       ? t.launcher.statusLaunching
                       : selected && !target && pending.has(selected.id)
