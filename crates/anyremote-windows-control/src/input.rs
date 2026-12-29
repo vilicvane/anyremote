@@ -3037,7 +3037,16 @@ impl NativeKeyboard {
         {
             let snapshot = target.snapshot()?;
             let info = gui_info(snapshot.thread_id)?;
+            let global_focus_in_root = gui_info(0)
+                .ok()
+                .map(|g| g.hwndFocus)
+                .is_some_and(|focus| {
+                    !focus.0.is_null()
+                        // SAFETY: Read-only root ancestor query on live focused child HWND.
+                        && unsafe { GetAncestor(focus, GA_ROOT) } == snapshot.hwnd
+                });
             let focus_ok = self.contains_native(info.hwndFocus)?
+                || global_focus_in_root
                 || (info.hwndFocus.0.is_null()
                     && (info.flags.contains(GUI_INMENUMODE) || info.hwndActive == snapshot.hwnd));
             if !snapshot.foreground || !focus_ok {
@@ -3063,6 +3072,33 @@ impl NativeKeyboard {
             return Err(Error::NotForeground);
         }
         self.check_foreign_modifiers(target.thread_id, owned)
+    }
+
+    fn desktop_keyboard_thread(&self) -> u32 {
+        if let Ok(info) = gui_info(0) {
+            let focus_or_active = if !info.hwndFocus.0.is_null() {
+                info.hwndFocus
+            } else {
+                info.hwndActive
+            };
+            if !focus_or_active.0.is_null() {
+                // SAFETY: Read-only thread lookup for the live foreground focus HWND.
+                let tid = unsafe { GetWindowThreadProcessId(focus_or_active, None) };
+                if tid != 0 {
+                    return tid;
+                }
+            }
+        }
+        // SAFETY: Read-only native foreground query.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            // SAFETY: Read-only thread lookup for the live foreground HWND.
+            let tid = unsafe { GetWindowThreadProcessId(fg, None) };
+            if tid != 0 {
+                return tid;
+            }
+        }
+        0
     }
 
     fn check_foreign_modifiers(&self, thread: u32, owned: &[KeyIdentity]) -> Result<(), Error> {
@@ -3118,6 +3154,16 @@ impl KeyboardBackend for NativeKeyboard {
             self.desktop.ensure_active()?;
             return self.check_foreign_modifiers(thread_id, owned);
         }
+        if let NativeTarget::Desktop { display, windows } = &self.target {
+            // Desktop mode authorizes keyboard input to the entire active
+            // unlocked Default desktop without per-HWND SetPropW or root-thread
+            // hwndFocus restrictions (so XAML Islands, UWP CoreWindow, Start
+            // Menu, Search, Terminal, Notepad, and elevated apps all work).
+            self.desktop.ensure_active()?;
+            windows.check()?;
+            display.validate()?;
+            return self.check_foreign_modifiers(self.desktop_keyboard_thread(), owned);
+        }
         self.eligible_target(&self.destination()?, owned)
     }
     fn ensure_release(&self) -> Result<(), Error> {
@@ -3132,6 +3178,9 @@ impl KeyboardBackend for NativeKeyboard {
     fn key_code(&self, key: KeyIdentity) -> Result<u16, Error> {
         if let Some(thread_id) = self.sibling_drag_thread.get() {
             return map_key(key, thread_keyboard_layout(thread_id));
+        }
+        if matches!(self.target, NativeTarget::Desktop { .. }) {
+            return map_key(key, thread_keyboard_layout(self.desktop_keyboard_thread()));
         }
         let target = self.destination()?;
         map_key(key, thread_keyboard_layout(target.thread_id))

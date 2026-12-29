@@ -371,7 +371,7 @@ impl RemoteSession {
                     presented.attachment,
                     presented.generation,
                     anyremote_debug_client::DisplayFocus {
-                        anchor: origin,
+                        anchor: (origin != 0).then_some(origin),
                         is_current: Box::new(guard),
                         enter: Box::new(move |hwnd, current| {
                             use crate::task_view::Enter;

@@ -647,8 +647,8 @@ unsafe extern "system" fn surface_proc(
                 // so Windows generates WM_APPCOMMAND -> HSHELL_APPCOMMAND locally.
                 return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
             }
-            let mapped_window =
-                current().mapped_only.get() && !current().desktop.get().is_fullscreen();
+            let mapped_window = current().mapped_only.get()
+                && matches!(current().desktop.get(), fullscreen::DesktopMode::Inactive);
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
                 frame::clear_click();
                 // SAFETY: read-only live physical key query; GetKeyState can stay
@@ -2878,7 +2878,8 @@ impl Viewer {
     }
 
     pub fn swallows_local_shell_keys(&self) -> bool {
-        self.state.mapped_only.get() && !self.state.desktop.get().is_fullscreen()
+        self.state.mapped_only.get()
+            && matches!(self.state.desktop.get(), fullscreen::DesktopMode::Inactive)
     }
 
     pub fn cancel_frame_gesture(&self) {

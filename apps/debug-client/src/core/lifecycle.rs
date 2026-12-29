@@ -6,6 +6,7 @@ pub enum DesktopAction {
     Launch(String),
     LaunchExecutable(String),
     CloseApp(u64),
+    CloseWindow(u64),
     ReturnLocal(u64),
     SetTrayIconWatch(Vec<String>),
     ActivateTrayIcon {
@@ -68,6 +69,10 @@ impl DesktopAction {
                 app.launcher_id.is_none()
             }
             (Self::CloseApp(id), ServerEvent::AppCloseRequested { app, .. }) => id == &app.app_id,
+            (
+                Self::CloseWindow(expected),
+                ServerEvent::CatalogWindowCloseRequested { window_id, .. },
+            ) => expected == window_id,
             (Self::ReturnLocal(_), ServerEvent::LocalReturnRequested { .. }) => true,
             (Self::SetTrayIconWatch(_), ServerEvent::TrayIcons { .. }) => true,
             (
@@ -149,6 +154,23 @@ impl ClientCore {
                     "managed application is no longer available"
                 );
                 self.control(id, Command::CloseApp { app_id: *app_id }, now)?
+            }
+            DesktopAction::CloseWindow(window_id) => {
+                ensure!(
+                    self.windows.iter().any(|w| {
+                        w.window_id == *window_id
+                            && w.role == anyremote_session::WindowRole::Independent
+                            && (w.visible || w.minimized)
+                    }),
+                    "remote window is no longer available"
+                );
+                self.control(
+                    id,
+                    Command::CloseWindow {
+                        window_id: *window_id,
+                    },
+                    now,
+                )?
             }
             DesktopAction::ReturnLocal(revision) => self.return_local(id, *revision, now)?,
             DesktopAction::SetTrayIconWatch(icon_ids) => self.control(

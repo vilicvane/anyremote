@@ -575,7 +575,6 @@ impl Observer {
                     observed.reads.clear();
                     observed.launcher_icon_cache.clear();
                     observed.presented_attachments.clear();
-                    observed.desktop_saved_windows.clear();
                     observed.tracked_tray_popup = None;
                     observed.followup_intent = None;
                     for (_, tx) in std::mem::take(&mut observed.notification_requests) {
@@ -601,6 +600,7 @@ impl Observer {
                     observed.synced_tray_watch = None;
                     observed.desktop_saved_windows.clear();
                 }
+                let in_desktop = source.mapped_display.is_some();
                 let mut tray_watch_sync = None;
                 if !source.remote_allowed || !source.tray_icons_supported {
                     observed.enabled_tray_icons.clear();
@@ -613,8 +613,14 @@ impl Observer {
                         .cloned()
                         .collect();
                     observed.enabled_tray_icons = active;
-                    let watch_list: Vec<String> =
-                        observed.enabled_tray_icons.iter().cloned().collect();
+                    // Pause remote tray icon watching while in Full Desktop
+                    // mode (the remote taskbar is directly visible) and resume
+                    // automatically once the user exits desktop mode.
+                    let watch_list: Vec<String> = if in_desktop {
+                        Vec::new()
+                    } else {
+                        observed.enabled_tray_icons.iter().cloned().collect()
+                    };
                     let needs_sync = (!watch_list.is_empty()
                         || observed.synced_tray_watch.is_some())
                         && observed.synced_tray_watch.as_deref() != Some(watch_list.as_slice());
@@ -1196,7 +1202,15 @@ impl Observer {
             {
                 return;
             }
-            let watch_list: Vec<String> = observed.enabled_tray_icons.iter().cloned().collect();
+            let watch_list: Vec<String> = if observed
+                .last_source
+                .as_ref()
+                .is_some_and(|s| s.mapped_display.is_some())
+            {
+                Vec::new()
+            } else {
+                observed.enabled_tray_icons.iter().cloned().collect()
+            };
             let needs_sync = (!watch_list.is_empty() || observed.synced_tray_watch.is_some())
                 && observed.synced_tray_watch.as_deref() != Some(watch_list.as_slice());
             if !needs_sync {
@@ -1216,6 +1230,15 @@ pub(crate) struct RemoteSession {
     mapping_operation: Arc<tokio::sync::Mutex<()>>,
     thumbnail_slot: Arc<tokio::sync::Semaphore>,
     metadata_slots: Arc<tokio::sync::Semaphore>,
+    explicit_desktop_exit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) struct ExplicitDesktopExitGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ExplicitDesktopExitGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -1254,7 +1277,19 @@ impl RemoteSession {
             mapping_operation: Arc::default(),
             thumbnail_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            explicit_desktop_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn begin_explicit_desktop_exit(&self) -> ExplicitDesktopExitGuard {
+        self.explicit_desktop_exit
+            .store(true, std::sync::atomic::Ordering::Release);
+        ExplicitDesktopExitGuard(self.explicit_desktop_exit.clone())
+    }
+
+    pub(crate) fn is_explicit_desktop_exit(&self) -> bool {
+        self.explicit_desktop_exit
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn attempt(&self) -> Attempt {
@@ -1782,6 +1817,27 @@ impl RemoteSession {
             c.close_view(id, session.1, attachment)
         })
         .await
+    }
+
+    pub(crate) fn request_remote_window_close(&self, id: &str) -> Result<(), String> {
+        let ((_, conn), window) = self.mapping_target(id, "w")?;
+        let req_id = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            if !observed.allowed {
+                return Err("远端当前不允许关闭窗口。".into());
+            }
+            observed.next_id = observed.next_id.wrapping_add(1).max(1);
+            observed.next_id
+        };
+        let guard = self.runtime.lock().unwrap();
+        let client = guard.client.as_ref().ok_or("Windows Remote 未连接。")?;
+        client
+            .desktop_action(
+                req_id,
+                conn,
+                anyremote_debug_client::DesktopAction::CloseWindow(window),
+            )
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn select_display(

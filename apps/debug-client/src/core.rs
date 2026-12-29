@@ -422,14 +422,7 @@ impl ClientCore {
             self.cursor_watching = true;
             self.control(0, Command::SetCursorWatch { enabled: true }, now)?;
         }
-        if self.notifications_supported
-            && self.remote_allowed()
-            && !self.notifications_watching
-            && self.ensure_request_slot().is_ok()
-        {
-            self.notifications_watching = true;
-            self.control(0, Command::SetNotificationWatch { enabled: true }, now)?;
-        }
+        self.sync_notification_watch(now)?;
         if self.media_controls_supported
             && self.remote_allowed()
             && !self.media_controls_watching
@@ -437,6 +430,19 @@ impl ClientCore {
         {
             self.media_controls_watching = true;
             self.control(0, Command::SetMediaControlsWatch { enabled: true }, now)?;
+        }
+        Ok(())
+    }
+    fn sync_notification_watch(&mut self, now: Instant) -> Result<()> {
+        if self.notifications_supported
+            && self.remote_allowed()
+            && self.ensure_request_slot().is_ok()
+        {
+            let want = !self.is_desktop();
+            if self.notifications_watching != want {
+                self.notifications_watching = want;
+                self.control(0, Command::SetNotificationWatch { enabled: want }, now)?;
+            }
         }
         Ok(())
     }
@@ -682,6 +688,7 @@ impl ClientCore {
                 | Command::LaunchExecutable { .. }
                 | Command::SearchApplications { .. }
                 | Command::RequestWindowClose { .. }
+                | Command::CloseWindow { .. }
                 | Command::CloseApp { .. }
                 | Command::ListTrayIcons
                 | Command::SetTrayIconWatch { .. }
@@ -723,12 +730,17 @@ impl ClientCore {
                 "remote does not support media controls"
             );
         }
+        if matches!(command, Command::SetCursorWatch { .. }) {
+            ensure!(
+                self.cursor_shape,
+                "remote does not support cursor shape observation"
+            );
+        }
         if matches!(
             command,
             Command::ListTrayIcons
                 | Command::SetTrayIconWatch { .. }
                 | Command::ActivateTrayIcon { .. }
-                | Command::SetCursorWatch { .. }
         ) {
             ensure!(
                 self.tray_icons_supported,
@@ -2356,6 +2368,7 @@ impl ClientCore {
                         }
                     }
                     self.select_effect(attachment.target.into());
+                    self.sync_notification_watch(now)?;
                     self.drive_switch(Some(&event), now)?;
                     if !self.remote_allowed() {
                         self.effects.push(Effect::ClearVideo { queue: true });
@@ -2449,6 +2462,7 @@ impl ClientCore {
                     .is_some_and(|a| !display_exists(a.target.into()))
                 {
                     self.clear_attachment(true)?;
+                    self.sync_notification_watch(now)?;
                 }
             }
             ServerEvent::WindowViewport {
@@ -2483,6 +2497,7 @@ impl ClientCore {
                 self.forget_view(*attachment);
                 if was_current {
                     self.clear_attachment(true)?;
+                    self.sync_notification_watch(now)?;
                 }
                 if confirmed && matches!(cleanup, CleanupResult::Complete) {
                     self.drive_switch(Some(&event), now)?;
@@ -2534,15 +2549,18 @@ impl ClientCore {
             }
             ServerEvent::ViewSelectionChanged {
                 selected_attachment,
-            } => match selected_attachment {
-                Some(id) if self.retained.contains_key(id) => self.select_retained(*id)?,
-                _ => {
-                    self.clear_attachment(false)?;
-                    self.text_observation = None;
-                    self.remembered = None;
-                    self.effects.push(Effect::WindowsChanged);
+            } => {
+                match selected_attachment {
+                    Some(id) if self.retained.contains_key(id) => self.select_retained(*id)?,
+                    _ => {
+                        self.clear_attachment(false)?;
+                        self.text_observation = None;
+                        self.remembered = None;
+                        self.effects.push(Effect::WindowsChanged);
+                    }
                 }
-            },
+                self.sync_notification_watch(now)?;
+            }
             ServerEvent::Lease { lease } => {
                 self.lease = lease.clone();
                 if matches!(self.lease, LeaseState::Available)
@@ -2591,6 +2609,7 @@ impl ClientCore {
                         );
                         self.clear_attachment(true)?;
                     }
+                    self.sync_notification_watch(now)?;
                 }
             }
             ServerEvent::Activation {
@@ -2633,11 +2652,13 @@ impl ClientCore {
                         InputOutcome::Rejected { error } if matches!(error.code,
                             anyremote_session::ErrorCode::InputRejected | anyremote_session::ErrorCode::StaleGeometry));
                     let idle_hover = input_or_geometry_rejected
-                        && pending.input_kind == PendingInput::Hover
+                        && (pending.input_kind == PendingInput::Hover
+                            || (self.is_desktop() && pending.input_kind == PendingInput::Other))
                         && sequence.is_none()
                         && cleanup.is_none()
                         && state.as_ref().is_some_and(|s| {
-                            s.buttons.is_empty()
+                            s.keyboard.synchronized
+                                && s.buttons.is_empty()
                                 && self.input.matches_acknowledged_keyboard(&s.keyboard)
                         });
                     if invalid || (matches!(outcome, InputOutcome::Rejected { .. }) && !idle_hover)

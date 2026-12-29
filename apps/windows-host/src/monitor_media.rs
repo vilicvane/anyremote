@@ -59,7 +59,7 @@ impl MonitorMedia {
             device.clone(),
             Target::Monitor(target.monitor),
             Options {
-                cursor: true,
+                cursor: false,
                 max_fps: monitor_wgc_max_fps(target.monitor),
                 ..Default::default()
             },

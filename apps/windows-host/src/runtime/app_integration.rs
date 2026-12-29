@@ -90,6 +90,51 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) fn close_catalog_window(
+        &mut self,
+        connection: u64,
+        request_id: RequestId,
+        window_id: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.authority.allowed() && self.ordinary_desktop_ready(),
+            "window control unavailable"
+        );
+        self.require_observed()?;
+        let target = &self
+            .catalog
+            .members
+            .get(&window_id)
+            .filter(|m| m.role == WindowRole::Independent)
+            .context("independent window no longer available")?
+            .target;
+        let root = target.snapshot()?;
+        ensure!(
+            root.enabled && (root.visible || root.minimized),
+            "window is disabled or hidden"
+        );
+        target.validate()?;
+        // SAFETY: the live authorized session targets an independent catalog
+        // window. Sending WM_CLOSE requests normal close and lets the app
+        // prompt, defer, or decline without terminating its process.
+        unsafe {
+            PostMessageW(
+                Some(target.hwnd()),
+                WM_CLOSE,
+                Default::default(),
+                Default::default(),
+            )
+        }?;
+        self.control_event(
+            connection,
+            ServerEvent::CatalogWindowCloseRequested {
+                request_id,
+                window_id,
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn app_control(
         &mut self,
         connection: u64,

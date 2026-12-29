@@ -19,9 +19,9 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::{
-    Foundation::{HANDLE, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
         Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent},
@@ -31,13 +31,14 @@ use windows::Win32::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
             SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LCONTROL,
             VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_R, VK_RCONTROL, VK_RIGHT, VK_RMENU,
-            VK_RSHIFT, VK_RWIN, VK_SHIFT,
+            VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT, MSG,
-            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-            PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx,
-            WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, DispatchMessageW, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT,
+            LLKHF_ALTDOWN, LLKHF_EXTENDED, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+            PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, QS_ALLINPUT,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
+            WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -47,6 +48,7 @@ const RECORDED: u32 = WM_APP + 2;
 const RECORD_CANCELLED: u32 = WM_APP + 3;
 const RECORD_CLEARED: u32 = WM_APP + 4;
 const RECORD_INVALID: u32 = WM_APP + 5;
+const SWITCH_DESKTOP: u32 = WM_APP + 6;
 
 pub(super) const MASK_TAG: usize = 0x4152_5749;
 pub(super) static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -90,6 +92,209 @@ thread_local! {
     static THREAD_ID: Cell<u32> = const { Cell::new(0) };
     static POSTED: Cell<bool> = const { Cell::new(false) };
     static MASK_RELEASE_PENDING: Cell<bool> = const { Cell::new(false) };
+    static DESKTOP_GRAB: std::cell::RefCell<DesktopGrab> = std::cell::RefCell::new(DesktopGrab::default());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PostedKey {
+    msg: u32,
+    vk: u32,
+    scan: u32,
+    flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinGrabState {
+    Idle,
+    Deferred(PostedKey),
+    Forwarded(u32),
+    ConsumedLocal(u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopGrabAction {
+    Pass,
+    ConsumeOnly,
+    ForwardToRemote(Vec<PostedKey>),
+    CycleLocalIme { backward: bool },
+    SwitchVirtualDesktop { delta: isize },
+}
+
+#[derive(Default)]
+struct DesktopGrab {
+    surface: isize,
+    win: Option<WinGrabState>,
+    captured_remote_vks: Vec<u32>,
+    consumed_local_vks: Vec<u32>,
+}
+
+impl DesktopGrab {
+    fn reset(&mut self) {
+        self.surface = 0;
+        self.win = None;
+        self.captured_remote_vks.clear();
+        self.consumed_local_vks.clear();
+    }
+
+    fn handle(
+        &mut self,
+        surface: isize,
+        key: PostedKey,
+        down: bool,
+        mods: u8,
+    ) -> DesktopGrabAction {
+        if self.surface != surface {
+            self.reset();
+            self.surface = surface;
+        }
+        let vk = key.vk;
+        let is_win = vk == u32::from(VK_LWIN.0) || vk == u32::from(VK_RWIN.0);
+        if is_win {
+            if down {
+                match self.win.unwrap_or(WinGrabState::Idle) {
+                    WinGrabState::Idle => {
+                        self.win = Some(WinGrabState::Deferred(key));
+                        return DesktopGrabAction::ConsumeOnly;
+                    }
+                    WinGrabState::Forwarded(_) => {
+                        return DesktopGrabAction::ForwardToRemote(vec![key]);
+                    }
+                    WinGrabState::Deferred(_) | WinGrabState::ConsumedLocal(_) => {
+                        return DesktopGrabAction::ConsumeOnly;
+                    }
+                }
+            } else {
+                let prev = self.win.take().unwrap_or(WinGrabState::Idle);
+                return match prev {
+                    WinGrabState::Deferred(win_down) => {
+                        DesktopGrabAction::ForwardToRemote(vec![win_down, key])
+                    }
+                    WinGrabState::Forwarded(_) => DesktopGrabAction::ForwardToRemote(vec![key]),
+                    WinGrabState::ConsumedLocal(_) | WinGrabState::Idle => {
+                        DesktopGrabAction::ConsumeOnly
+                    }
+                };
+            }
+        }
+
+        if let Some(pos) = self.consumed_local_vks.iter().position(|&k| k == vk)
+            && !down
+        {
+            self.consumed_local_vks.remove(pos);
+            return DesktopGrabAction::ConsumeOnly;
+        }
+        if let Some(pos) = self.captured_remote_vks.iter().position(|&k| k == vk) {
+            if !down {
+                self.captured_remote_vks.remove(pos);
+            }
+            return DesktopGrabAction::ForwardToRemote(vec![key]);
+        }
+
+        let ctrl = mods & MOD_CTRL != 0;
+        let alt = mods & MOD_ALT != 0;
+        let shift = mods & MOD_SHIFT != 0;
+
+        match self.win.unwrap_or(WinGrabState::Idle) {
+            WinGrabState::Deferred(win_down) => {
+                if !down {
+                    return DesktopGrabAction::Pass;
+                }
+                // Local IME switch: Win+Space (or Win+Shift+Space).
+                if vk == u32::from(VK_SPACE.0) && !ctrl && !alt {
+                    self.win = Some(WinGrabState::ConsumedLocal(win_down.vk));
+                    self.consumed_local_vks.push(vk);
+                    return DesktopGrabAction::CycleLocalIme { backward: shift };
+                }
+                // Local virtual desktop switch: Win+Ctrl+Left/Right.
+                if (vk == u32::from(VK_LEFT.0) || vk == u32::from(VK_RIGHT.0))
+                    && ctrl
+                    && !alt
+                    && !shift
+                {
+                    self.win = Some(WinGrabState::ConsumedLocal(win_down.vk));
+                    self.consumed_local_vks.push(vk);
+                    let delta = if vk == u32::from(VK_LEFT.0) { -1 } else { 1 };
+                    return DesktopGrabAction::SwitchVirtualDesktop { delta };
+                }
+                // Modifiers (Ctrl, Shift, Alt) pass through so chords like
+                // Win+Ctrl+Left or Win+Shift+S compose cleanly.
+                if is_modifier_vk(vk) {
+                    return DesktopGrabAction::Pass;
+                }
+                // Any other Win+<key> (Win+R, Win+D, Win+E, Win+S, Win+Tab,
+                // Win+Shift+S, Win+Arrows, etc.) flushes Win DOWN and forwards
+                // the chord cleanly to the remote desktop.
+                self.win = Some(WinGrabState::Forwarded(win_down.vk));
+                self.captured_remote_vks.push(vk);
+                return DesktopGrabAction::ForwardToRemote(vec![win_down, key]);
+            }
+            WinGrabState::Forwarded(_) => {
+                if is_modifier_vk(vk) {
+                    return DesktopGrabAction::Pass;
+                }
+                if down {
+                    self.captured_remote_vks.push(vk);
+                }
+                return DesktopGrabAction::ForwardToRemote(vec![key]);
+            }
+            WinGrabState::ConsumedLocal(_) => {
+                if down && vk == u32::from(VK_SPACE.0) && !ctrl && !alt {
+                    self.consumed_local_vks.push(vk);
+                    return DesktopGrabAction::CycleLocalIme { backward: shift };
+                }
+                if down
+                    && (vk == u32::from(VK_LEFT.0) || vk == u32::from(VK_RIGHT.0))
+                    && ctrl
+                    && !alt
+                    && !shift
+                {
+                    self.consumed_local_vks.push(vk);
+                    let delta = if vk == u32::from(VK_LEFT.0) { -1 } else { 1 };
+                    return DesktopGrabAction::SwitchVirtualDesktop { delta };
+                }
+                return DesktopGrabAction::Pass;
+            }
+            WinGrabState::Idle => {}
+        }
+
+        if down {
+            // Forward Alt+Tab / Alt+Shift+Tab / Alt+Esc / Alt+Space to remote
+            // desktop instead of triggering the local Windows switcher/menu.
+            if alt
+                && !ctrl
+                && (vk == u32::from(VK_TAB.0)
+                    || vk == u32::from(VK_ESCAPE.0)
+                    || vk == u32::from(VK_SPACE.0))
+            {
+                self.captured_remote_vks.push(vk);
+                return DesktopGrabAction::ForwardToRemote(vec![key]);
+            }
+            // Forward Ctrl+Shift+Esc (Task Manager) to remote desktop.
+            if ctrl && shift && !alt && vk == u32::from(VK_ESCAPE.0) {
+                self.captured_remote_vks.push(vk);
+                return DesktopGrabAction::ForwardToRemote(vec![key]);
+            }
+        }
+        DesktopGrabAction::Pass
+    }
+}
+
+fn post_desktop_key(surface: HWND, key: PostedKey) {
+    let up = matches!(key.msg, WM_KEYUP | WM_SYSKEYUP);
+    let mut lparam: usize = 1; // repeat count = 1
+    lparam |= ((key.scan & 0xff) as usize) << 16;
+    if (key.flags & LLKHF_EXTENDED.0) != 0 {
+        lparam |= 1 << 24;
+    }
+    if (key.flags & LLKHF_ALTDOWN.0) != 0 {
+        lparam |= 1 << 29;
+    }
+    if up {
+        lparam |= (1 << 30) | (1 << 31);
+    }
+    // SAFETY: posts a synthetic WM_KEY*/WM_SYSKEY* message to our own live
+    // desktop video surface HWND after consuming it in WH_KEYBOARD_LL.
+    let _ = unsafe { PostMessageW(Some(surface), key.msg, WPARAM(key.vk as usize), LPARAM(lparam as isize)) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,6 +449,17 @@ impl Shortcut {
                                     .err()
                                     .unwrap_or_else(|| "Unsupported shortcut".into());
                                 let _ = app.emit("launcher-shortcut-record-invalid", reason);
+                            }
+                            SWITCH_DESKTOP => {
+                                let delta = message.lParam.0;
+                                if delta != 0 {
+                                    let task_view = Arc::clone(
+                                        &*app.state::<Arc<crate::task_view::TaskView>>(),
+                                    );
+                                    let _ = thread::Builder::new()
+                                        .name("desktop-switch".into())
+                                        .spawn(move || task_view.switch_adjacent(delta));
+                                }
                             }
                             _ => {
                                 // SAFETY: forward the initialized message as retrieved.
@@ -506,6 +722,72 @@ unsafe extern "system" fn keyboard_proc(code: i32, word: WPARAM, data: LPARAM) -
             }
             // SAFETY: passes non-down recording keystrokes along the hook chain.
             return unsafe { CallNextHookEx(None, code, word, data) };
+        }
+
+        // SAFETY: reads the foreground HWND to check whether a Full Desktop
+        // viewer currently owns interactive keyboard focus.
+        let foreground = unsafe { GetForegroundWindow() };
+        if let Some(surface) = super::mapped_keys::active_desktop_surface(foreground) {
+            let mods = current_modifiers();
+            let action = DESKTOP_GRAB.with(|grab| {
+                grab.borrow_mut().handle(
+                    surface.0 as isize,
+                    PostedKey {
+                        msg: word.0 as u32,
+                        vk: event.vkCode,
+                        scan: event.scanCode,
+                        flags: event.flags.0,
+                    },
+                    down,
+                    mods,
+                )
+            });
+            match action {
+                DesktopGrabAction::Pass => {
+                    // Do NOT hijack local launcher chord (e.g. Win+R) while in
+                    // Full Desktop mode; pass non-grabbed keys straight through.
+                    // SAFETY: passes non-grabbed desktop key along the hook chain.
+                    return unsafe { CallNextHookEx(None, code, word, data) };
+                }
+                DesktopGrabAction::ConsumeOnly => return LRESULT(1),
+                DesktopGrabAction::ForwardToRemote(keys) => {
+                    for key in keys {
+                        post_desktop_key(surface, key);
+                    }
+                    return LRESULT(1);
+                }
+                DesktopGrabAction::CycleLocalIme { backward } => {
+                    // SAFETY: posts local layout cycle request to our own live surface HWND.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(surface),
+                            super::mapped_keys::WM_APP_CYCLE_LOCAL_IME,
+                            WPARAM(usize::from(backward)),
+                            LPARAM(0),
+                        )
+                    };
+                    return LRESULT(1);
+                }
+                DesktopGrabAction::SwitchVirtualDesktop { delta } => {
+                    // SAFETY: THREAD_ID belongs to this hook's live message thread.
+                    let _ = unsafe {
+                        PostThreadMessageW(
+                            THREAD_ID.get(),
+                            SWITCH_DESKTOP,
+                            WPARAM(0),
+                            LPARAM(delta),
+                        )
+                    };
+                    return LRESULT(1);
+                }
+            }
+        } else {
+            DESKTOP_GRAB.with(|grab| {
+                let mut g = grab.borrow_mut();
+                if g.surface != 0 {
+                    g.reset();
+                }
+            });
         }
 
         if down

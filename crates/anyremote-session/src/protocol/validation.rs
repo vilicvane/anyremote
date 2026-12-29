@@ -173,6 +173,9 @@ impl ControlRequest {
             Command::RequestWindowClose { attachment } => {
                 anyhow::ensure!(attachment != 0, "missing close attachment")
             }
+            Command::CloseWindow { window_id } => {
+                anyhow::ensure!(window_id != 0, "window ID must be nonzero")
+            }
             Command::CloseApp { app_id } => anyhow::ensure!(app_id != 0, "APP ID must be nonzero"),
             Command::ReturnLocal { expected_revision } => anyhow::ensure!(
                 expected_revision != 0,
@@ -815,6 +818,9 @@ impl ServerEvent {
             }
             Self::WindowCloseRequested { attachment, .. } => {
                 anyhow::ensure!(*attachment != 0, "missing close attachment")
+            }
+            Self::CatalogWindowCloseRequested { window_id, .. } => {
+                anyhow::ensure!(*window_id != 0, "window ID must be nonzero")
             }
             Self::WindowModeResult {
                 attachment,

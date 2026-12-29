@@ -278,6 +278,7 @@ fn taskbar_button_created_returns_when_launcher_stderr_reader_has_closed() {
                 parent: window.handle(),
                 proxies: RefCell::default(),
                 activate: Rc::new(|_, _| {}),
+                close: Rc::new(|_, _| {}),
                 reader: None,
                 alive: Arc::new(AtomicBool::new(true)),
             };
@@ -326,6 +327,11 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
     let callback: Activate = Rc::new(move |window_id, alive| {
         captured.borrow_mut().push((window_id, alive));
     });
+    let closed = Rc::new(RefCell::new(Vec::new()));
+    let captured_close = closed.clone();
+    let close_callback: ClosePreview = Rc::new(move |window_id, alive| {
+        captured_close.borrow_mut().push((window_id, alive));
+    });
     install_group(
         parent.handle(),
         "studio",
@@ -344,7 +350,10 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
                 aspect_size: None,
             },
         ],
-        callback,
+        PreviewCallbacks {
+            activate: callback,
+            close: close_callback,
+        },
         false,
         None,
     )
@@ -430,8 +439,9 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         assert!(calls.iter().all(|(_, alive)| alive.load(Ordering::Acquire)));
     }
 
-    // SAFETY: close messages are sent only to our hidden owned proxies. They
-    // must remain launch entries, with no callback or destruction side effect.
+    // SAFETY: close messages on thumbnail previews forward a remote WM_CLOSE
+    // request without prematurely destroying the local proxy HWND (it retires
+    // when the remote catalog confirms close).
     unsafe {
         for hwnd in &proxies {
             SendMessageW(*hwnd, WM_CLOSE, None, None);
@@ -441,15 +451,22 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         }
     }
     assert_eq!(activated.borrow().len(), 2);
+    assert_eq!(closed.borrow().len(), 2);
+    assert_eq!(closed.borrow()[0].0, "editor-window");
+    assert_eq!(closed.borrow()[1].0, "music-window");
     assert!(group.alive.load(Ordering::Acquire));
 
+    let noop = || PreviewCallbacks {
+        activate: Rc::new(|_, _| {}),
+        close: Rc::new(|_, _| {}),
+    };
     let entries = group.entries.borrow().clone();
     install_group(
         parent.handle(),
         "studio",
         &aumid,
         entries.clone(),
-        Rc::new(|_, _| {}),
+        noop(),
         false,
         None,
     )
@@ -462,7 +479,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         "studio",
         &aumid,
         updated.clone(),
-        Rc::new(|_, _| {}),
+        noop(),
         false,
         None,
     )
@@ -482,7 +499,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
         "studio",
         &aumid,
         updated,
-        Rc::new(|_, _| {}),
+        noop(),
         false,
         None,
     )
@@ -573,14 +590,17 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
         .collect();
     let clicked = Rc::new(RefCell::new(Vec::new()));
     let observed = clicked.clone();
-    let activate: Activate = Rc::new(move |id, live| observed.borrow_mut().push((id, live)));
+    let callbacks = PreviewCallbacks {
+        activate: Rc::new(move |id, live| observed.borrow_mut().push((id, live))),
+        close: Rc::new(|_, _| {}),
+    };
     let aumid = remote_anchor_id("studio");
     install_group(
         parent.handle(),
         "studio",
         &aumid,
         entries.clone(),
-        activate.clone(),
+        callbacks.clone(),
         false,
         None,
     )
@@ -632,7 +652,7 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
         "studio",
         &aumid,
         replacement,
-        activate,
+        callbacks,
         false,
         None,
     )

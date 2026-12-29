@@ -25,12 +25,13 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use windows::{
     Win32::{
         Foundation::{
-            E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+            COLORREF, E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
             GetLastError, HWND, LPARAM, LRESULT, WPARAM,
         },
         Graphics::Dwm::{
-            DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_FORCE_ICONIC_REPRESENTATION,
-            DWMWA_HAS_ICONIC_BITMAP, DwmInvalidateIconicBitmaps, DwmSetIconicThumbnail,
+            DWMNCRP_DISABLED, DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK,
+            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DWMWA_NCRENDERING_POLICY,
+            DWMWA_TRANSITIONS_FORCEDISABLED, DwmInvalidateIconicBitmaps, DwmSetIconicThumbnail,
             DwmSetWindowAttribute,
         },
         System::{
@@ -46,14 +47,15 @@ use windows::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWLP_USERDATA,
-                GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-                RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_RESTORE, SW_SHOWMINNOACTIVE,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-                SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
+                GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LWA_ALPHA,
+                RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
+                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+                ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
                 WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
-                WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
-                WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+                WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -65,11 +67,18 @@ const SHELL_WATCH_ID: usize = 0x4155;
 const CLASS_NAME: PCWSTR = w!("AnyRemote.LauncherPreview");
 const ANCHOR_CLASS_NAME: PCWSTR = w!("AnyRemote.TaskbarAnchor");
 type Activate = Rc<dyn Fn(String, Arc<AtomicBool>)>;
+type ClosePreview = Rc<dyn Fn(String, Arc<AtomicBool>)>;
+
+#[derive(Clone)]
+struct PreviewCallbacks {
+    activate: Activate,
+    close: ClosePreview,
+}
 
 struct WatchContext {
     app: AppHandle,
     reader: Reader,
-    activate: Activate,
+    callbacks: PreviewCallbacks,
 }
 
 struct RemoteAnchor {
@@ -94,12 +103,15 @@ fn create_taskbar_list() -> Result<ITaskbarList3> {
 }
 
 /// Extended window style for per-Remote resident taskbar anchor HWNDs:
-/// `WS_EX_NOACTIVATE` without `WS_EX_APPWINDOW` or `WS_EX_TOOLWINDOW` keeps the
-/// hidden anchor out of Alt-Tab while still allowing Windows 11's XAML taskbar
-/// to mount its button via `ITaskbarList::AddTab` (unlike `WS_EX_TOOLWINDOW`,
-/// which Windows 11 ignores even after `AddTab`).
+/// - `WS_EX_NOACTIVATE` without `WS_EX_APPWINDOW` or `WS_EX_TOOLWINDOW` keeps
+///   the anchor out of Alt-Tab while still allowing Windows 11's XAML taskbar
+///   to mount its button via `ITaskbarList::AddTab`.
+/// - `WS_EX_LAYERED | WS_EX_TRANSPARENT` paired with `LWA_ALPHA = 0` and
+///   `WS_POPUP` + `DWMNCRP_DISABLED` ensures the anchor renders zero pixels,
+///   zero drop shadow, and never produces a visible minimized titlebar stub on
+///   the desktop or in Windows 11 Task View virtual desktop thumbnails.
 fn remote_anchor_ex_style() -> windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE {
-    WS_EX_NOACTIVATE
+    WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT
 }
 
 impl RemoteAnchor {
@@ -421,6 +433,22 @@ struct AnchorData {
     backend_id: String,
     appearance: RefCell<RemoteAppearance>,
     icon: RefCell<Icon>,
+    last_click: Cell<Option<std::time::Instant>>,
+}
+
+const ANCHOR_CLICK_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+
+fn dispatch_anchor_click(hwnd: HWND, data: &AnchorData) {
+    let now = std::time::Instant::now();
+    if data
+        .last_click
+        .get()
+        .is_some_and(|prev| now.saturating_duration_since(prev) < ANCHOR_CLICK_DEBOUNCE)
+    {
+        return;
+    }
+    data.last_click.set(Some(now));
+    crate::launcher::toggle_for_remote_or_report(&data.app, &data.backend_id, hwnd);
 }
 
 fn build_remote_icon_for_hwnd(hwnd: HWND, appearance: &RemoteAppearance) -> Result<Icon> {
@@ -498,17 +526,18 @@ fn create_remote_anchor(
             backend_id: backend_id.to_owned(),
             appearance: RefCell::new(appearance.clone()),
             icon: RefCell::new(initial_icon),
+            last_click: Cell::new(None),
         });
         let raw = Box::into_raw(data);
         let hwnd = match CreateWindowExW(
             remote_anchor_ex_style(),
             ANCHOR_CLASS_NAME,
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            WS_POPUP,
             0,
             0,
-            640,
-            400,
+            1,
+            1,
             None,
             None,
             Some(instance.into()),
@@ -520,10 +549,19 @@ fn create_remote_anchor(
                 return Err(error);
             }
         };
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
         super::windows::install(hwnd, &aumid, false)?;
         update_anchor_visual(hwnd, &appearance);
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&raw const ncrp).cast(),
+            size_of_val(&ncrp) as u32,
+        );
         let yes = BOOL(1);
         for attribute in [
+            DWMWA_TRANSITIONS_FORCEDISABLED,
             DWMWA_FORCE_ICONIC_REPRESENTATION,
             DWMWA_HAS_ICONIC_BITMAP,
             DWMWA_DISALLOW_PEEK,
@@ -553,7 +591,7 @@ fn create_remote_anchor(
 
     let app = ctx.app.clone();
     let reader = ctx.reader.clone();
-    let activate = ctx.activate.clone();
+    let callbacks = ctx.callbacks.clone();
     let target_backend = backend_id.to_owned();
     let target_aumid = aumid.clone();
     // SAFETY: installs STA-owned ShellWatch subclass on our newly created anchor HWND.
@@ -576,7 +614,7 @@ fn create_remote_anchor(
                     &target_backend,
                     &target_aumid,
                     entries_for_backend(&directory, &target_backend),
-                    activate.clone(),
+                    callbacks.clone(),
                     replay,
                     reader,
                 )
@@ -599,11 +637,11 @@ fn create_remote_anchor(
     });
     super::jumplist::register_remote_anchor(aumid, backend_id.to_owned(), has_display);
 
-    // SAFETY: reveals the minimized tool-window anchor without stealing focus,
-    // then explicitly mounts its taskbar button via ITaskbarList::AddTab so it
-    // appears on the Taskbar without polluting Alt-Tab.
+    // SAFETY: reveals the 1×1 fully-transparent (`LWA_ALPHA = 0`) frameless
+    // popup anchor without activating or minimizing it onto the desktop, then
+    // mounts its taskbar button via `ITaskbarList::AddTab`.
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     if anchor.ensure_taskbar_button() {
         trigger_shell_watch(hwnd, true);
@@ -628,22 +666,24 @@ unsafe extern "system" fn anchor_proc(
         match message {
             WM_QUERYOPEN => {
                 if !data.is_null() {
-                    crate::launcher::show_for_remote_or_report(&(*data).app, &(*data).backend_id);
+                    dispatch_anchor_click(hwnd, &*data);
                 }
                 return LRESULT(0);
             }
-            WM_SYSCOMMAND if word.0 & 0xfff0 == SC_RESTORE as usize => {
+            WM_SYSCOMMAND
+                if matches!(
+                    (word.0 & 0xfff0) as u32,
+                    SC_RESTORE | SC_MINIMIZE
+                ) =>
+            {
                 if !data.is_null() {
-                    crate::launcher::show_for_remote_or_report(&(*data).app, &(*data).backend_id);
+                    dispatch_anchor_click(hwnd, &*data);
                 }
                 return LRESULT(0);
             }
             WM_ACTIVATE if word.0 & 0xffff != WA_INACTIVE as usize => {
-                if !IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-                }
                 if !data.is_null() {
-                    crate::launcher::show_for_remote_or_report(&(*data).app, &(*data).backend_id);
+                    dispatch_anchor_click(hwnd, &*data);
                 }
                 return LRESULT(0);
             }
@@ -780,6 +820,13 @@ fn entries_for_backend(directory: &Directory, backend_id: &str) -> Vec<Entry> {
     if !online {
         return Vec::new();
     }
+    if directory
+        .displays
+        .iter()
+        .any(|display| display.backend_id == backend_id && display.mapped)
+    {
+        return Vec::new();
+    }
     let apps: HashMap<_, _> = directory
         .applications
         .iter()
@@ -824,6 +871,8 @@ struct Target {
     remote: Option<RemoteArtwork>,
     alive: Arc<AtomicBool>,
     activate: Activate,
+    close: ClosePreview,
+    last_close: Cell<Option<std::time::Instant>>,
 }
 
 struct Proxy {
@@ -893,6 +942,7 @@ struct Group {
     proxies: RefCell<Vec<Rc<Proxy>>>,
     alive: Arc<AtomicBool>,
     activate: Activate,
+    close: ClosePreview,
     reader: Option<Reader>,
 }
 
@@ -1063,6 +1113,8 @@ impl Group {
             entry,
             alive: Arc::new(AtomicBool::new(false)),
             activate: self.activate.clone(),
+            close: self.close.clone(),
+            last_close: Cell::new(None),
         });
         // SAFETY: the registered window class is STA-owned. WM_NCCREATE
         // retains its own Rc. The proxy owns the HWND before any fallible setup.
@@ -1191,6 +1243,7 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
             return;
         }
         let activation_app = app.clone();
+        let close_app = app.clone();
         let reader = Reader::new(app.clone());
         let activate: Activate = Rc::new(move |window_id, alive| {
             let app = activation_app.clone();
@@ -1203,10 +1256,15 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
                 }
             });
         });
+        let close: ClosePreview = Rc::new(move |window_id, alive| {
+            if let Err(error) = crate::host::close_taskbar_window(&close_app, &window_id, &alive) {
+                diagnostic!("Cannot close taskbar preview target: {error}");
+            }
+        });
         *slot = Some(Rc::new(WatchContext {
             app: app.clone(),
             reader,
-            activate,
+            callbacks: PreviewCallbacks { activate, close },
         }));
     });
     reconcile(&app)
@@ -1352,7 +1410,7 @@ fn install_group(
     backend_id: &str,
     aumid: &str,
     entries: Vec<Entry>,
-    activate: Activate,
+    callbacks: PreviewCallbacks,
     replay: bool,
     reader: Option<Reader>,
 ) -> Result<()> {
@@ -1395,7 +1453,8 @@ fn install_group(
             parent,
             proxies: RefCell::default(),
             alive: Arc::new(AtomicBool::new(true)),
-            activate,
+            activate: callbacks.activate,
+            close: callbacks.close,
             reader,
         });
         let data = Box::into_raw(Box::new(group.clone()));
@@ -1432,6 +1491,24 @@ unsafe extern "system" fn parent_proc(
     }
     // SAFETY: continue the original parent's message chain unchanged.
     unsafe { DefSubclassProc(hwnd, message, word, long) }
+}
+
+const PREVIEW_CLOSE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn dispatch_preview_close(target: &Target) {
+    if !target.alive.load(Ordering::Acquire) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if target
+        .last_close
+        .get()
+        .is_some_and(|prev| now.saturating_duration_since(prev) < PREVIEW_CLOSE_DEBOUNCE)
+    {
+        return;
+    }
+    target.last_close.set(Some(now));
+    (target.close)(target.entry.window_id.clone(), target.alive.clone());
 }
 
 unsafe extern "system" fn proxy_proc(
@@ -1485,8 +1562,6 @@ unsafe extern "system" fn proxy_proc(
                 }
                 return LRESULT(0);
             }
-            // These are launch entries; closing one must never close a remote
-            // application or destroy its independent mapped window.
             WM_SETTINGCHANGE => {
                 // Re-render icon placeholders when Windows switches between
                 // dark and light taskbar themes.
@@ -1509,8 +1584,18 @@ unsafe extern "system" fn proxy_proc(
                     }
                 }
             }
-            WM_CLOSE => return LRESULT(0),
-            WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => return LRESULT(0),
+            // Forward thumbnail close (`×`) as a normal `WM_CLOSE` request to
+            // the remote window without prematurely destroying the proxy HWND;
+            // the proxy retires naturally once the remote catalog observes the
+            // window close (so "Save changes?" prompts remain reachable).
+            WM_CLOSE => {
+                dispatch_preview_close(&target);
+                return LRESULT(0);
+            }
+            WM_SYSCOMMAND if word.0 & 0xfff0 == SC_CLOSE as usize => {
+                dispatch_preview_close(&target);
+                return LRESULT(0);
+            }
             WM_DWMSENDICONICTHUMBNAIL => {
                 if let Some(remote) = &target.remote {
                     remote.request(&target, WindowAssetKind::Icon);

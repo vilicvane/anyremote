@@ -263,8 +263,9 @@ pub struct EmbeddedClient {
 /// Local Shell handoff for an explicitly selected remote display. The callback
 /// runs on the viewer's GUI thread with a borrowed HWND, after frame validation.
 pub struct DisplayFocus {
-    /// Borrowed launcher HWND on the local monitor selected for fullscreen.
-    pub anchor: isize,
+    /// Borrowed launcher HWND on the local monitor selected for fullscreen, or
+    /// `None` when invoked from a shell/Jump List action without a launcher window.
+    pub anchor: Option<isize>,
     pub is_current: Box<dyn Fn() -> bool + Send>,
     pub enter: EnterDisplay,
 }
@@ -705,7 +706,7 @@ mod tests {
     fn shell_handoff_requires_the_selected_picture_and_a_current_click() {
         let focus = |current: bool, expect_enter: bool| {
             FocusAction::Display(DisplayFocus {
-                anchor: 40,
+                anchor: Some(40),
                 is_current: Box::new(move || current),
                 enter: Box::new(move |hwnd, still_current| {
                     assert!(expect_enter && still_current());

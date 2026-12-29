@@ -29,6 +29,9 @@ pub const CHANNELS: u16 = 2;
 pub enum Source {
     /// Audio rendered by this process and its descendants, isolated from other apps.
     ProcessTree(NonZeroU32),
+    /// Audio rendered by all applications in the current Windows session,
+    /// excluding the caller's own process tree.
+    SessionLoopback,
     /// Current default communications capture endpoint; changes stop the run.
     DefaultMicrophone,
     /// An explicit MMDevice capture endpoint ID.
@@ -176,6 +179,7 @@ impl Capture {
         };
         let inner = match source {
             Source::ProcessTree(pid) => backend::Capture::start(pid.get())?,
+            Source::SessionLoopback => backend::Capture::start_session_loopback()?,
             Source::DefaultMicrophone => backend::Capture::capture_device(None, policy)?,
             Source::Microphone(id) => backend::Capture::capture_device(Some(&id), policy)?,
         };

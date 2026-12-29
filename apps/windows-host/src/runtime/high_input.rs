@@ -633,6 +633,7 @@ impl Runtime {
         );
         if activity {
             self.record_user_activity();
+            self.cursor.mark_dirty(Instant::now());
         }
         // Only this request's new claim is unpublished. Release/retirement
         // publish their own transitions, even if they displace this route.

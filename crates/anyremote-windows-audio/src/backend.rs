@@ -212,6 +212,17 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
 
 pub fn activate(pid: u32) -> Result<IAudioClient> {
     ensure!(pid != 0, "process capture requires an explicit nonzero PID");
+    activate_process_loopback(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+}
+
+pub fn activate_session_loopback() -> Result<IAudioClient> {
+    activate_process_loopback(
+        std::process::id(),
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    )
+}
+
+fn activate_process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient> {
     let (sender, receiver) = mpsc::channel();
     let activation = windows::core::ComObject::new(Activation {
         sender: Mutex::new(Some(sender)),
@@ -220,7 +231,7 @@ pub fn activate(pid: u32) -> Result<IAudioClient> {
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: mode,
                 },
             },
         },
@@ -435,6 +446,36 @@ impl Capture {
             }
         }
         result
+    }
+    pub fn start_session_loopback() -> Result<Self> {
+        // SAFETY: client, format and event remain owned; GetService and Start precede publishing the complete capture.
+        unsafe {
+            let client = activate_session_loopback()?;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    0,
+                    0,
+                    &format(),
+                    None,
+                )
+                .context("initialize session loopback capture")?;
+            let ready = Event::new()?;
+            client.SetEventHandle(ready.handle())?;
+            let capture = client.GetService()?;
+            client.Start()?;
+            Ok(Self {
+                client,
+                capture,
+                ready,
+                target: None,
+                device_watch: None,
+                endpoint_info: None,
+            })
+        }
     }
     /// Opens an explicitly selected capture endpoint, or the current default
     /// communications microphone. Call only after the user enables forwarding.

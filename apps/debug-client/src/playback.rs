@@ -284,6 +284,17 @@ impl Output {
         if !core.app_audio || !core.remote_allowed() {
             return BTreeSet::new();
         }
+        if core.is_desktop() {
+            let mut desired = BTreeSet::new();
+            if let Some(att) = core
+                .attachment
+                .as_ref()
+                .filter(|att| att.connection_id == connection)
+            {
+                desired.insert(att.id);
+            }
+            return desired;
+        }
         // When a mapped tray icon owns a healthy continuous ProcessTree audio
         // route for an application, keep that single stream uninterrupted
         // across window open/close/minimize transitions instead of tearing down
@@ -367,7 +378,7 @@ impl Output {
     }
 
     fn desired_tray_icons(&self, core: &ClientCore) -> BTreeSet<(String, u32)> {
-        if !core.app_audio || !core.tray_audio || !core.remote_allowed() {
+        if !core.app_audio || !core.tray_audio || !core.remote_allowed() || core.is_desktop() {
             return BTreeSet::new();
         }
         let Some(live_icons) = &core.tray_icons else {

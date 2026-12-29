@@ -284,13 +284,23 @@ impl Host {
     }
 
     #[cfg(windows)]
+    fn session_for_backend(&self, backend_id: &str) -> Option<RemoteSession> {
+        self.remotes
+            .lock()
+            .unwrap()
+            .entry(backend_id)
+            .ok()
+            .and_then(|entry| entry.session.clone())
+    }
+
+    #[cfg(windows)]
     fn publish_remote(
         &self,
         app: &AppHandle,
         registry: std::sync::MutexGuard<'_, Remotes>,
     ) -> Result<(), String> {
         let mut directory = registry.aggregate();
-        let new_mappings = {
+        let (new_mappings, exited_desktop_backends) = {
             let mut current = self.directory.lock().map_err(|_| "工作区状态不可用。")?;
             // Remote geometry/focus can change continuously during a drag.
             // Only publish changes visible to the launcher.
@@ -305,14 +315,71 @@ impl Host {
                 .filter(|mapping| !current.mappings.contains(mapping))
                 .map(|mapping| mapping.window_id.clone())
                 .collect();
+            let exited_desktop: Vec<(String, bool)> = current
+                .displays
+                .iter()
+                .filter(|d| d.mapped)
+                .map(|d| d.backend_id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|backend_id| {
+                    !directory
+                        .displays
+                        .iter()
+                        .any(|d| d.backend_id == *backend_id && d.mapped)
+                })
+                .filter_map(|backend_id| {
+                    let status = directory
+                        .backends
+                        .iter()
+                        .find(|b| b.id == backend_id)
+                        .map(|b| b.status.as_str());
+                    match status {
+                        // Keep the user on the remote virtual desktop during
+                        // transient UAC / secure desktop interruptions.
+                        Some("restricted") => None,
+                        Some("online") => {
+                            let has_mapped_window = directory.mappings.iter().any(|m| {
+                                directory
+                                    .windows
+                                    .iter()
+                                    .find(|w| w.id == m.window_id)
+                                    .and_then(|w| {
+                                        directory
+                                            .applications
+                                            .iter()
+                                            .find(|a| a.id == w.application_id)
+                                    })
+                                    .is_some_and(|a| a.backend_id == backend_id)
+                            });
+                            (!has_mapped_window).then_some((backend_id, true))
+                        }
+                        // Disconnected or removed: leave the empty virtual desktop.
+                        _ => Some((backend_id, false)),
+                    }
+                })
+                .collect();
             *current = directory;
             app.emit("directory-changed", &*current)
                 .map_err(|e| e.to_string())?;
-            added
+            (added, exited_desktop)
         };
         // Shell/COM may reenter on the main thread. Only directory publication
         // needs to be ordered across concurrent observers.
         drop(registry);
+        for (backend_id, can_restore) in exited_desktop_backends {
+            let session = self.session_for_backend(&backend_id);
+            if session
+                .as_ref()
+                .is_some_and(RemoteSession::is_explicit_desktop_exit)
+            {
+                continue;
+            }
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                finish_desktop_exit(&handle, &backend_id, session.filter(|_| can_restore)).await;
+            });
+        }
         for window in new_mappings {
             for kind in [
                 anyremote_session::WindowAssetKind::Icon,
@@ -667,6 +734,7 @@ pub async fn select_remote_display(
         let activation = crate::launcher::activation();
         let (remote, local) = host.route(&display_id)?;
         let backend_id = remote.backend_id().to_owned();
+        let _exit_guard = (!open).then(|| remote.begin_explicit_desktop_exit());
         let result = remote
             .select_display(local, open)
             .await?
@@ -770,6 +838,20 @@ pub(crate) async fn open_taskbar_window(
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn close_taskbar_window(
+    app: &AppHandle,
+    window_id: &str,
+    alive: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    if !alive.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let host = app.state::<Host>();
+    let (remote, local) = host.route(window_id)?;
+    remote.request_remote_window_close(local)
+}
+
 async fn open_window(
     app: AppHandle,
     host: &Host,
@@ -867,6 +949,28 @@ async fn open_window(
 }
 
 #[cfg(windows)]
+async fn finish_desktop_exit(
+    app: &AppHandle,
+    backend_id: &str,
+    restore_session: Option<RemoteSession>,
+) {
+    let task_view = app
+        .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+        .map(|tv| tv.inner().clone());
+    if let Some(tv) = &task_view {
+        tv.leave_without_window(backend_id);
+    }
+    if let Some(remote) = restore_session
+        && let Ok(Some(presented)) = remote.restore_after_desktop_close().await
+    {
+        if let Some(tv) = task_view {
+            let _ = remote.focus_presented(&presented, tv, 0, || true).await;
+        }
+        remote.restore_parked_after_desktop().await;
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplist::ShellAction) {
     use crate::shell::jumplist::{ShellAction, UnmapTarget};
     let handle = app.clone();
@@ -952,22 +1056,12 @@ pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplis
                     if let Ok((remote, local)) = host.route(&display_id) {
                         let backend_id = remote.backend_id().to_owned();
                         let local = local.to_owned();
+                        let _exit_guard = remote.begin_explicit_desktop_exit();
                         if let Err(error) = remote.select_display(&local, false).await {
                             diagnostic!("Cannot unmap display from taskbar menu: {error}");
                             continue;
                         }
-                        let task_view = handle
-                            .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-                            .map(|tv| tv.inner().clone());
-                        if let Some(tv) = &task_view {
-                            tv.leave_without_window(&backend_id);
-                        }
-                        if let Ok(Some(presented)) = remote.restore_after_desktop_close().await {
-                            if let Some(tv) = task_view {
-                                let _ = remote.focus_presented(&presented, tv, 0, || true).await;
-                            }
-                            remote.restore_parked_after_desktop().await;
-                        }
+                        finish_desktop_exit(&handle, &backend_id, Some(remote)).await;
                     }
                 }
             }

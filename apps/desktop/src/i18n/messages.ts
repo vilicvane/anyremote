@@ -251,9 +251,8 @@ const zhCN = {
             : '';
         case 'starting':
         case 'running':
-          return '';
         case 'connected':
-          return `已连接 ${Math.max(1, snap.activeClientCount)} 台控制设备`;
+          return '';
         case 'error':
           return '远程会话出现异常，请检查状态后重试';
       }
@@ -653,13 +652,8 @@ const en: Messages = {
             : '';
         case 'starting':
         case 'running':
+        case 'connected':
           return '';
-        case 'connected': {
-          const count = Math.max(1, snap.activeClientCount);
-          return count === 1
-            ? '1 device connected.'
-            : `${count} devices connected.`;
-        }
         case 'error':
           return 'The remote session needs attention. Check status and retry.';
       }

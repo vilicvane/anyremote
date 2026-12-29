@@ -308,24 +308,40 @@ impl Viewer {
         Ok(())
     }
 
-    /// Fits a desktop mapping to the launcher's local monitor without activating
-    /// the window. The caller separately grants focus to the presented frame.
-    pub fn enter_desktop_fullscreen(&self, anchor: isize) -> Result<()> {
+    /// Fits a desktop mapping to the launcher's local monitor (or the pointer's
+    /// monitor when `anchor` is `None`, such as a taskbar Jump List launch)
+    /// without activating the window. The caller separately grants focus to the
+    /// presented frame.
+    pub fn enter_desktop_fullscreen(&self, anchor: Option<isize>) -> Result<()> {
         ensure!(
             self.state.mapped_only.get()
                 && !matches!(self.state.desktop.get(), DesktopMode::Inactive),
             "fullscreen requires a desktop mapping"
         );
         let _scope = self.state.enter();
-        let anchor = HWND(anchor as *mut _);
-        // SAFETY: the launcher is borrowed only for this read. A stale HWND
-        // must not silently redirect a fullscreen request to the primary display.
+        // SAFETY: when a launcher anchor HWND is provided, read its monitor and
+        // reject a stale/null handle rather than silently jumping to the primary
+        // display. When invoked from a Jump List or shell action (`None`),
+        // resolve the monitor under the current pointer (falling back to primary).
         let monitor = unsafe {
-            ensure!(
-                IsWindow(Some(anchor)).as_bool(),
-                "launcher window is no longer available"
-            );
-            MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST)
+            match anchor {
+                None => {
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+                    } else {
+                        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+                    }
+                }
+                Some(raw) => {
+                    let anchor = HWND(raw as *mut _);
+                    ensure!(
+                        IsWindow(Some(anchor)).as_bool(),
+                        "launcher window is no longer available"
+                    );
+                    MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST)
+                }
+            }
         };
         let previous = self.state.desktop.get();
         let decorations = match previous {
@@ -409,8 +425,10 @@ pub(super) fn check_on_private_desktop() {
         primary: true,
     };
     desktop.configure_desktop(&info).unwrap();
-    assert!(app.enter_desktop_fullscreen(anchor).is_err());
-    assert!(desktop.enter_desktop_fullscreen(0).is_err());
+    assert!(app.enter_desktop_fullscreen(Some(anchor)).is_err());
+    assert!(desktop.enter_desktop_fullscreen(Some(0)).is_err());
+    // Shell/Jump List entry (`None`) resolves the pointer/primary monitor cleanly.
+    desktop.enter_desktop_fullscreen(None).unwrap();
     let mut header = test_support::header(1, 1);
     header.size = size;
     header.mapping = anyremote_session::media::ViewMapping::Desktop {
@@ -436,8 +454,8 @@ pub(super) fn check_on_private_desktop() {
         assert_eq!(bounds(app.hwnd), app_rect);
         assert_eq!(style(app.hwnd), app_style);
     };
-    desktop.enter_desktop_fullscreen(anchor).unwrap();
-    desktop.enter_desktop_fullscreen(anchor).unwrap();
+    desktop.enter_desktop_fullscreen(Some(anchor)).unwrap();
+    desktop.enter_desktop_fullscreen(Some(anchor)).unwrap();
     verify();
     // SAFETY: all test windows live on a private desktop that is never
     // switched to. No changes to the host display topology or DPI are needed.
@@ -465,7 +483,7 @@ pub(super) fn check_on_private_desktop() {
         verify();
         let _ = ShowWindow(desktop.hwnd, SW_SHOWMINNOACTIVE);
         assert!(IsIconic(desktop.hwnd).as_bool());
-        desktop.enter_desktop_fullscreen(anchor).unwrap();
+        desktop.enter_desktop_fullscreen(Some(anchor)).unwrap();
         assert!(IsIconic(desktop.hwnd).as_bool());
         let _ = ShowWindow(desktop.hwnd, SW_RESTORE);
         verify();
@@ -491,7 +509,7 @@ pub(super) fn check_on_private_desktop() {
         .configure_mapping(12, &test_support::window(true, 1))
         .unwrap();
     assert!(!style(desktop.hwnd).contains(WS_POPUP));
-    assert!(desktop.enter_desktop_fullscreen(anchor).is_err());
+    assert!(desktop.enter_desktop_fullscreen(Some(anchor)).is_err());
 
     // Remote mapped APP borderless fullscreen covers rcMonitor (over taskbar)
     // and restores exact saved bounds and frame decorations upon exit.

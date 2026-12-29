@@ -101,6 +101,21 @@ pub(super) fn claimed(child: HWND, bit: u8, from: u32, until: u32) -> bool {
         .is_some_and(|s| s.chords.claimed(bit, from, until))
 }
 
+/// Returns the video surface child HWND if `foreground` is a live Full Desktop
+/// viewer root or its child video surface.
+pub(super) fn active_desktop_surface(foreground: HWND) -> Option<HWND> {
+    if foreground.0.is_null() {
+        return None;
+    }
+    let fg = foreground.0 as isize;
+    SURFACES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.root == fg || s.child == fg)
+        .map(|s| HWND(s.child as *mut _))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

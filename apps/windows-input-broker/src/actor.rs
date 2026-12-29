@@ -703,8 +703,9 @@ impl Actor {
         self.next_binding = id.checked_add(1).ok_or_else(|| {
             Failure::new(FailureKind::ObservationLost, "binding identity exhausted")
         })?;
-        let controller =
+        let mut controller =
             DesktopInputController::new(display, &self.windows).map_err(native_failure)?;
+        controller.enable_data_drags();
         self.binding = Some(Binding {
             status: BindingStatus {
                 binding_id: id,

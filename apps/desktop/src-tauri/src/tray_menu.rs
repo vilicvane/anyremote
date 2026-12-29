@@ -580,7 +580,7 @@ unsafe extern "system" fn owner_wnd_proc(
         }
         WM_APP_OPEN_LAUNCHER => {
             if let Some(app) = stored_app() {
-                crate::launcher::show_or_report(&app);
+                crate::launcher::toggle_or_report(&app);
             }
             LRESULT(0)
         }
@@ -600,7 +600,7 @@ unsafe extern "system" fn owner_wnd_proc(
                             );
                         }
                     } else if let Some(app) = stored_app() {
-                        crate::launcher::show_or_report(&app);
+                        crate::launcher::toggle_or_report(&app);
                     }
                 }
                 WM_RBUTTONUP => {

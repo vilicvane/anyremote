@@ -144,7 +144,8 @@ impl DesktopInputController {
     }
 
     /// Move to a physical screen coordinate in the presented monitor snapshot.
-    /// A stale topology invalidates synchronization and attempts owned cleanup.
+    /// Desktop mode authorizes the whole active monitor on the unlocked Default
+    /// desktop, matching `hover_desktop_pointer` and `pointer_frame`.
     pub fn move_pointer(
         &mut self,
         epoch: u64,
@@ -154,28 +155,18 @@ impl DesktopInputController {
         self.owner.check_epoch(epoch)?;
         let result = (|| {
             let current = self.geometry(geometry, point)?;
-            let mut preparation = self
+            self.check_foreign_buttons()?;
+            let preparation = match self
                 .press
                 .as_mut()
                 .map(|press| press.motion(&self.owner, epoch, &current, point))
-                .transpose()?;
-            if !preparation.as_ref().is_some_and(|p| p.system)
-                && let Err(error) = self.pointer_target(point)
             {
-                // Capture may have transferred between these read-only queries.
-                // Only a newly proved system handoff can complete this first MOVE.
-                let Some(press) = &mut self.press else {
-                    return Err(error);
-                };
-                if !matches!(error, Error::CleanupPending) {
+                Some(Ok(prep)) => Some(prep),
+                Some(Err(error @ (Error::WrongDesktop | Error::ForeignInput(_)))) => {
                     return Err(error);
                 }
-                let handed_off = press.motion(&self.owner, epoch, &current, point)?;
-                if !handed_off.system {
-                    return Err(error);
-                }
-                preparation = Some(handed_off);
-            }
+                Some(Err(_)) | None => None,
+            };
             inject_mouse(motion(&current, point)?)?;
             if let (Some(press), Some(preparation)) = (&mut self.press, preparation) {
                 press.submitted(point, preparation);
@@ -206,74 +197,20 @@ impl DesktopInputController {
             let newly_owned = down && !self.owner.buttons.contains(button);
             let prepared = if newly_owned {
                 let current = self.geometry(geometry, point)?;
-                let target = self.pointer_target(point)?;
-                let (origin, route) = match target {
-                    PointerRoute::Window {
-                        target,
-                        hit,
-                        captured,
-                    } => {
-                        self.remember(&target)?;
-                        // Retain the exact UI thread before inserting DOWN.
-                        let origin = self.owner.gesture.borrow_mut().origin(
-                            target,
-                            hit,
-                            self.owner.scope.borrow().len(),
-                        )?;
-                        (
-                            origin,
-                            if captured {
-                                DownRoute::WindowCapture
-                            } else {
-                                DownRoute::Hit
-                            },
-                        )
-                    }
-                    PointerRoute::Capture(origin, capture) => {
-                        (origin, DownRoute::OwnedCapture(capture))
-                    }
-                };
-                Some((motion(&current, point)?, origin, route))
+                self.check_foreign_buttons()?;
+                // Best-effort origin observation for OLE data drags and
+                // WM_CANCELMODE cleanup on ordinary windows. Protected Shell
+                // surfaces (Windows 11 Toast notifications, Action Center,
+                // Start Menu) and elevated/UIPI-protected apps (e.g. QQ Music,
+                // Task Manager) deny GetThreadDesktop/SetPropW to non-elevated
+                // UIAccess hosts, while SendInput still delivers cleanly.
+                let observed = self.try_observe_down_origin(point);
+                Some((motion(&current, point)?, observed))
             } else {
                 None
             };
-            if let Some((_, origin, route)) = &prepared {
-                match route {
-                    DownRoute::OwnedCapture(capture) if !capture.validate_current()? => {
-                        return Err(Error::StateChanged);
-                    }
-                    DownRoute::OwnedCapture(capture) => {
-                        let foreground_capture = gui_info(0)?.hwndCapture;
-                        if !foreground_capture.0.is_null() && foreground_capture != capture.hwnd() {
-                            return Err(Error::StateChanged);
-                        }
-                    }
-                    DownRoute::WindowCapture => {
-                        // A menu/dropdown can retain ordinary tracked-window
-                        // capture with every button up. Preserve that route,
-                        // without granting a new message-only window authority.
-                        let hit = origin.validate_hit()?;
-                        if gui_info(0)?.hwndCapture != hit || origin.capture()? != Some(hit) {
-                            return Err(Error::StateChanged);
-                        }
-                    }
-                    DownRoute::Hit => {
-                        let hit = origin.validate_hit()?;
-                        let _dpi = DpiScope::new()?;
-                        // Recheck routing after retaining process/thread/cookie.
-                        // SendInput still cannot make the remaining OS race atomic.
-                        if !gui_info(0)?.hwndCapture.0.is_null()
-                            || origin.capture()?.is_some()
-                            // SAFETY: Read-only physical hit test under scoped DPI.
-                            || unsafe { WindowFromPoint(POINT { x: point.x, y: point.y }) } != hit
-                        {
-                            return Err(Error::StateChanged);
-                        }
-                    }
-                }
-            }
             let mut press = match &prepared {
-                Some((_, origin, DownRoute::Hit))
+                Some((_, Some((origin, DownRoute::Hit))))
                     if self.observe_data_drag
                         && button == Button::Left
                         && self.owner.buttons.is_empty() =>
@@ -287,17 +224,19 @@ impl DesktopInputController {
                 down,
                 &mut NativeButtons {
                     desktop: &self.owner.desktop,
-                    motion: prepared.as_ref().map(|(motion, _, _)| *motion),
+                    motion: prepared.as_ref().map(|(motion, _)| *motion),
                 },
             )?;
-            if let Some((_, target, _)) = prepared {
+            if let Some((_, observed)) = prepared {
                 if let Some(press) = &mut press {
                     press.committed();
                 }
                 self.press = press;
-                self.owner
-                    .pointer_targets
-                    .push((button, PointerTarget::Desktop(target)));
+                if let Some((target, _)) = observed {
+                    self.owner
+                        .pointer_targets
+                        .push((button, PointerTarget::Desktop(target)));
+                }
             } else if !self.owner.buttons.contains(button) {
                 self.owner
                     .pointer_targets
@@ -327,7 +266,7 @@ impl DesktopInputController {
                 } else {
                     for (_, target) in &self.owner.pointer_targets {
                         if let PointerTarget::Desktop(origin) = target {
-                            origin.capture()?;
+                            let _ = origin.capture();
                         }
                     }
                 }
@@ -350,7 +289,7 @@ impl DesktopInputController {
         self.owner.check_epoch(epoch)?;
         let result = (|| {
             let current = self.geometry(geometry, point)?;
-            let _target = self.pointer_target(point)?;
+            self.check_foreign_buttons()?;
             let motion = motion(&current, point)?;
             inject_mouse(MOUSEINPUT {
                 mouseData: i32::from(delta) as u32,
@@ -437,8 +376,7 @@ impl DesktopInputController {
         Ok(current)
     }
 
-    fn pointer_target(&self, point: ScreenPoint) -> Result<PointerRoute, Error> {
-        let _dpi = DpiScope::new()?;
+    fn check_foreign_buttons(&self) -> Result<(), Error> {
         for button in Button::ALL {
             if !self.owner.buttons.contains(button)
                 // SAFETY: Fixed physical button key; actual owned buttons are exempt.
@@ -447,6 +385,69 @@ impl DesktopInputController {
                 return Err(Error::ForeignInput(button.virtual_key()));
             }
         }
+        Ok(())
+    }
+
+    fn try_observe_down_origin(&self, point: ScreenPoint) -> Option<(PointerOrigin, DownRoute)> {
+        let target = self.pointer_target(point).ok()?;
+        let (origin, route) = match target {
+            PointerRoute::Window {
+                target,
+                hit,
+                captured,
+            } => {
+                self.remember(&target).ok()?;
+                let origin = self
+                    .owner
+                    .gesture
+                    .borrow_mut()
+                    .origin(target, hit, self.owner.scope.borrow().len())
+                    .ok()?;
+                (
+                    origin,
+                    if captured {
+                        DownRoute::WindowCapture
+                    } else {
+                        DownRoute::Hit
+                    },
+                )
+            }
+            PointerRoute::Capture(origin, capture) => (origin, DownRoute::OwnedCapture(capture)),
+        };
+        match &route {
+            DownRoute::OwnedCapture(capture) => {
+                if !capture.validate_current().ok()? {
+                    return None;
+                }
+                let foreground_capture = gui_info(0).ok()?.hwndCapture;
+                if !foreground_capture.0.is_null() && foreground_capture != capture.hwnd() {
+                    return None;
+                }
+            }
+            DownRoute::WindowCapture => {
+                let hit = origin.validate_hit().ok()?;
+                if gui_info(0).ok()?.hwndCapture != hit || origin.capture().ok()? != Some(hit) {
+                    return None;
+                }
+            }
+            DownRoute::Hit => {
+                let hit = origin.validate_hit().ok()?;
+                let _dpi = DpiScope::new().ok()?;
+                if !gui_info(0).ok()?.hwndCapture.0.is_null()
+                    || origin.capture().ok()?.is_some()
+                    // SAFETY: Read-only physical hit test under scoped DPI.
+                    || unsafe { WindowFromPoint(POINT { x: point.x, y: point.y }) } != hit
+                {
+                    return None;
+                }
+            }
+        }
+        Some((origin, route))
+    }
+
+    fn pointer_target(&self, point: ScreenPoint) -> Result<PointerRoute, Error> {
+        let _dpi = DpiScope::new()?;
+        self.check_foreign_buttons()?;
         let mut capture = gui_info(0)?.hwndCapture;
         let mut captured_origin = None;
         for (_, origin) in &self.owner.pointer_targets {
@@ -543,7 +544,28 @@ impl DesktopInputController {
     }
 
     fn finish(&mut self, result: Result<(), Error>) -> Result<(), ControlError> {
-        let result = result.map_err(|error| self.owner.fail(error));
+        let idle = self.owner.buttons.is_empty() && self.keyboard_state().pressed.is_empty();
+        let result = result.map_err(|error| {
+            // Preserve keyboard synchronization on harmless pre-mutation
+            // rejections when no buttons or keys are held (e.g. a transient
+            // StaleGeometry frame during display refresh).
+            if idle
+                && matches!(
+                    error,
+                    Error::StaleGeometry
+                        | Error::OutsideTarget
+                        | Error::StateChanged
+                        | Error::NotForeground
+                )
+            {
+                ControlError {
+                    cause: ControlFailure::Native(error),
+                    cleanup: None,
+                }
+            } else {
+                self.owner.fail(error)
+            }
+        });
         self.prune_scope();
         result
     }

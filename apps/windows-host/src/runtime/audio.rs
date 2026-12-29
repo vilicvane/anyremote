@@ -93,6 +93,36 @@ impl Runtime {
                     self.audio_start_error(connection, request.id, attachment, error);
                     return Ok(true);
                 }
+                if self
+                    .state
+                    .attachment(connection, attachment)
+                    .is_ok_and(|id| matches!(id.target, ViewTarget::Desktop { .. }))
+                {
+                    ensure!(
+                        self.desktop_authorized
+                            && self.authority.allowed()
+                            && self.ordinary_desktop_ready()
+                            && self.display_fault.is_none(),
+                        "desktop session audio is not currently authorized"
+                    );
+                    ensure!(
+                        self.active.as_ref().is_some_and(|active| {
+                            active.identity.connection_id == connection
+                                && active.identity.id == attachment
+                                && matches!(active.view, ViewResources::Desktop(_))
+                        }),
+                        "desktop audio requires the active desktop attachment"
+                    );
+                    let direct_sender = self.clients.get(&connection).map(|c| c.audio.clone());
+                    self.audio.start_desktop(
+                        connection,
+                        request.id,
+                        attachment,
+                        profile,
+                        direct_sender,
+                    )?;
+                    return Ok(true);
+                }
                 let target = self.retained_audio_root(connection, attachment)?;
                 if self.audio_catalog_ready() {
                     let direct_sender = self.clients.get(&connection).map(|c| c.audio.clone());
@@ -381,6 +411,18 @@ impl Runtime {
                         && self.authority.allowed()
                         && self.ordinary_desktop_ready()
                         && self.tray.watched_icon_pid(scope.connection, &icon_id) == Some(pid)
+                }
+                AudioTarget::Desktop => {
+                    self.app_audio
+                        && self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready()
+                        && self.display_fault.is_none()
+                        && self.active.as_ref().is_some_and(|active| {
+                            active.identity.connection_id == scope.connection
+                                && active.identity.id == scope.attachment
+                                && matches!(active.view, ViewResources::Desktop(_))
+                        })
                 }
             };
             if !valid {

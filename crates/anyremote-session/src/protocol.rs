@@ -539,6 +539,12 @@ pub enum Command {
     RequestWindowClose {
         attachment: u64,
     },
+    /// Requests normal close (`WM_CLOSE`) on an authorized independent window
+    /// in the current catalog (for example from a taskbar preview thumbnail
+    /// before the window has been mapped). Never authorizes process termination.
+    CloseWindow {
+        window_id: u64,
+    },
     CloseApp {
         app_id: u64,
     },
@@ -1353,6 +1359,10 @@ pub enum ServerEvent {
         request_id: RequestId,
         attachment: u64,
     },
+    CatalogWindowCloseRequested {
+        request_id: RequestId,
+        window_id: u64,
+    },
     AppChanged {
         app: AppInfo,
     },
@@ -1833,6 +1843,7 @@ impl ServerEvent {
             | Self::Apps { request_id, .. }
             | Self::AppLaunched { request_id, .. }
             | Self::WindowCloseRequested { request_id, .. }
+            | Self::CatalogWindowCloseRequested { request_id, .. }
             | Self::AppCloseRequested { request_id, .. }
             | Self::WindowsSessionStatus { request_id, .. }
             | Self::LocalReturnRequested { request_id, .. }

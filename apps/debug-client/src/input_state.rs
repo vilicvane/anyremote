@@ -268,7 +268,9 @@ impl InputState {
     }
     pub fn focus_recovery(&self, now: Instant) -> Option<FocusRecovery> {
         match self.phase {
-            Handshake::FocusReset(barrier) if now < barrier.deadline => {
+            Handshake::FocusReset(barrier) | Handshake::Reset { barrier: Some(barrier) }
+                if now < barrier.deadline =>
+            {
                 Some(FocusRecovery(barrier))
             }
             _ => None,

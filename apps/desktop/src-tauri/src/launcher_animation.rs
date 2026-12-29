@@ -369,6 +369,54 @@ pub(super) fn is_visible_and_settled(hwnd: HWND) -> bool {
     guard.phase == Phase::Idle && guard.settled_alpha == 255
 }
 
+/// Returns whether the launcher is currently visible and either settled or
+/// animating into view (i.e. not hidden and not fading out).
+pub(super) fn is_visible_or_entering(hwnd: HWND) -> bool {
+    // SAFETY: read-only window visibility queries on the UI thread.
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    if !visible {
+        return false;
+    }
+    let guard = animator().state.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.phase {
+        Phase::Entering => true,
+        Phase::Idle => guard.settled_alpha > 0,
+        Phase::Exiting => false,
+    }
+}
+
+/// Returns whether the launcher is currently running its fade-out animation.
+pub(super) fn is_exiting(hwnd: HWND) -> bool {
+    // SAFETY: read-only window visibility query on the UI thread.
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let guard = animator().state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.phase == Phase::Exiting
+}
+
+/// If `current_hwnd` (for example an invisible Remote taskbar anchor) briefly
+/// received foreground during a toggle-off click, hand focus back to the
+/// window that was active before the launcher opened.
+pub(super) fn restore_previous_foreground(current_hwnd: HWND) {
+    if current_hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: foreground query and handoff from our own anchor window.
+    unsafe {
+        if GetForegroundWindow() == current_hwnd {
+            let prev = HWND(PREVIOUS_FOREGROUND.swap(0, Ordering::AcqRel) as *mut _);
+            if !prev.0.is_null()
+                && prev != current_hwnd
+                && IsWindow(Some(prev)).as_bool()
+                && IsWindowVisible(prev).as_bool()
+            {
+                let _ = SetForegroundWindow(prev);
+            }
+        }
+    }
+}
+
 /// Prepares the launcher HWND on its UI thread right BEFORE `ShowWindow(SW_SHOW)`
 /// and returns whether an animated entrance track should start once shown.
 pub(super) fn prepare_enter(

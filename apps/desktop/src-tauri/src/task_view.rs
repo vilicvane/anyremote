@@ -91,6 +91,31 @@ impl TaskView {
         }
     }
 
+    /// Switches to the adjacent Windows Task View virtual desktop (`-1` left, `+1` right).
+    pub(crate) fn switch_adjacent(&self, delta: isize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = self.worker.call(deadline, move |permit| {
+            let desktops = winvd::get_desktops().map_err(|e| format!("{e:?}"))?;
+            let current = current_desktop()?;
+            let ids: Vec<Uuid> = desktops
+                .into_iter()
+                .map(|d| desktop_id(Ok(d)))
+                .collect::<winvd::Result<Vec<_>>>()
+                .map_err(|e| format!("{e:?}"))?;
+            let Some(pos) = ids.iter().position(|&id| id == current) else {
+                return Ok(());
+            };
+            let next = pos as isize + delta;
+            if next < 0 || (next as usize) >= ids.len() {
+                return Ok(());
+            }
+            permit.check()?;
+            let target = ids[next as usize];
+            winvd::switch_desktop(winvd_core::GUID::from_u128(target.as_u128()))
+                .map_err(|e| format!("{e:?}"))
+        });
+    }
+
     /// Run on the viewer's COM-initialized GUI thread. The intent check is valid
     /// until SwitchDesktop: after a successful switch the launcher loses focus.
     pub(crate) fn enter(

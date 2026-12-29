@@ -660,10 +660,16 @@ pub(crate) fn reconcile(app: &AppHandle) {
 }
 
 fn reconcile_directory(snapshot: &Directory) {
+    let in_desktop: HashSet<&str> = snapshot
+        .displays
+        .iter()
+        .filter(|d| d.mapped)
+        .map(|d| d.backend_id.as_str())
+        .collect();
     let online_names: HashMap<&str, &str> = snapshot
         .backends
         .iter()
-        .filter(|b| b.status == "online")
+        .filter(|b| b.status == "online" && !in_desktop.contains(b.id.as_str()))
         .map(|b| (b.id.as_str(), b.name.as_str()))
         .collect();
 

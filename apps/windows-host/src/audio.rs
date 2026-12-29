@@ -32,6 +32,7 @@ const MAX_CAPTURES: usize = anyremote_session::MAX_MAPPED_WINDOWS + 16;
 pub(crate) enum AudioTarget {
     Window(TrackedWindow),
     TrayProcess { icon_id: String, pid: u32 },
+    Desktop,
 }
 
 #[derive(Debug)]
@@ -247,6 +248,25 @@ impl Audio {
             request,
             attachment,
             AudioTarget::Window(target),
+            profile,
+            direct_sender,
+        )
+    }
+
+    pub(crate) fn start_desktop(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        profile: AudioProfile,
+        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+    ) -> Result<u64> {
+        self.check_start(connection, attachment)?;
+        self.start_target(
+            connection,
+            request,
+            attachment,
+            AudioTarget::Desktop,
             profile,
             direct_sender,
         )
@@ -564,30 +584,42 @@ fn capture(
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
-    let pid = match target {
-        AudioTarget::Window(win) => native::process_id(win)?,
-        AudioTarget::TrayProcess { pid, .. } => *pid,
+    let (process, source) = match target {
+        AudioTarget::Window(win) => {
+            let pid = native::process_id(win)?;
+            let process = crate::native::ProcessLease::open(pid)?;
+            native::same_logon(process.handle())?;
+            win.validate()?;
+            ensure!(process.alive(), "APP audio process exited before capture");
+            (
+                Some(process),
+                Source::ProcessTree(NonZeroU32::new(pid).context("zero APP process")?),
+            )
+        }
+        AudioTarget::TrayProcess { pid, .. } => {
+            let process = crate::native::ProcessLease::open(*pid)?;
+            native::same_logon(process.handle())?;
+            ensure!(process.alive(), "tray audio process exited before capture");
+            (
+                Some(process),
+                Source::ProcessTree(NonZeroU32::new(*pid).context("zero tray process")?),
+            )
+        }
+        AudioTarget::Desktop => (None, Source::SessionLoopback),
     };
-    let process = crate::native::ProcessLease::open(pid)?;
-    native::same_logon(process.handle())?;
-    if let AudioTarget::Window(win) = target {
-        win.validate()?;
-    }
-    ensure!(process.alive(), "APP audio process exited before capture");
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut capture = Capture::open(
-        Source::ProcessTree(NonZeroU32::new(pid).context("zero APP process")?),
-        Processing::System,
-    )?;
+    let mut capture = Capture::open(source, Processing::System)?;
     if let AudioTarget::Window(win) = target {
         win.validate()?;
     }
-    ensure!(
-        process.alive(),
-        "APP audio process exited during activation"
-    );
+    if let Some(process) = &process {
+        ensure!(
+            process.alive(),
+            "APP audio process exited during activation"
+        );
+    }
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -613,8 +645,11 @@ fn capture(
             match target {
                 AudioTarget::Window(win) => win.validate()?,
                 AudioTarget::TrayProcess { .. } => {
-                    ensure!(process.alive(), "tray audio process exited");
+                    if let Some(process) = &process {
+                        ensure!(process.alive(), "tray audio process exited");
+                    }
                 }
+                AudioTarget::Desktop => {}
             }
             let Some(resumed) = silence_gate.admit(&packet) else {
                 return Ok(());

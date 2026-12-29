@@ -922,9 +922,19 @@ fn key_owner_with_modifiers(
         .suspended_context
         .get()
         .is_some();
+    let pending_lease = read_local(|state| state.pending_lease && state.editor.is_none());
 
-    if physical {
-        let fallback = KeyOwner::Remote(resolved_vk.unwrap_or(raw_vk));
+    if physical || pending_lease {
+        let real_vk = resolved_vk.unwrap_or(raw_vk);
+        // While HIMC stays attached without a ready remote editor (opening,
+        // retrying, or desktop idle), keep modifier/lock keys (e.g. Shift for
+        // local IME EN/CN toggle) reaching local IME via Both, while routing
+        // every ordinary key directly to the remote so no WM_CHAR is dropped.
+        let fallback = if !physical && is_modifier_or_lock_vk(real_vk) {
+            KeyOwner::Both(real_vk)
+        } else {
+            KeyOwner::Remote(real_vk)
+        };
         let owner = write_local(|state| {
             if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
                 return state.held.remove(&tag).unwrap_or(fallback);

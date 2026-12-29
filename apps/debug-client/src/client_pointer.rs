@@ -1558,6 +1558,17 @@ impl Client {
                 )
             }
             PhysicalInput::Key(raw) => {
+                if self.core.is_desktop()
+                    && raw.down
+                    && self.core.input.focused()
+                    && !self.core.input.synchronized()
+                    && !self.core.input.arming()
+                    && self.core.remote_allowed()
+                    && !self.core.switching.busy()
+                    && self.input_geometry_ready()
+                {
+                    let _ = self.activate(0);
+                }
                 if self.core.input.arming()
                     && self.core.remote_allowed()
                     && self.view.viewer.has_input_focus()

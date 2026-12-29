@@ -1,17 +1,19 @@
 //! Keep launcher and desktop-switch shortcuts local. Forward a deferred prefix
 //! to the video surface as soon as an ordinary key or mouse action identifies it.
-use std::cell::Cell;
+use std::{cell::Cell, sync::atomic::Ordering};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, VK_CANCEL, VK_CONTROL, VK_HOME, VK_LWIN, VK_MENU, VK_PAUSE, VK_RWIN,
-            VK_SHIFT,
+            ActivateKeyboardLayout, GetKeyState, HKL, KLF_SETFORPROCESS, VK_CANCEL, VK_CONTROL,
+            VK_HOME, VK_LWIN, VK_MENU, VK_PAUSE, VK_RWIN, VK_SHIFT,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
+
+pub(super) const WM_APP_CYCLE_LOCAL_IME: u32 = WM_APP + 0x49;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DesktopEscapeAction {
@@ -43,6 +45,9 @@ fn match_desktop_escape_key(
 mod desktop_switch;
 pub(super) fn observe_desktop_switch(root: HWND, time: u32, sides: [bool; 4]) {
     desktop_switch::observe(root, time, sides);
+}
+pub(super) fn active_desktop_surface(foreground: HWND) -> Option<HWND> {
+    desktop_switch::active_desktop_surface(foreground)
 }
 
 const SUBCLASS: usize = 0x4157;
@@ -303,6 +308,14 @@ unsafe extern "system" fn surface_proc(
     desktop: usize,
 ) -> LRESULT {
     let (owner, mut prefix) = KEYS.get();
+    if msg == WM_APP_CYCLE_LOCAL_IME {
+        // HKL_NEXT = 1, HKL_PREV = 0: cycle local IME / keyboard layout on the
+        // viewer thread without losing foreground focus or tearing down sync.
+        let target = HKL(if key.0 != 0 { 0usize } else { 1usize } as *mut _);
+        // SAFETY: ActivateKeyboardLayout cycles installed layouts for this GUI thread.
+        let _ = unsafe { ActivateKeyboardLayout(target, KLF_SETFORPROCESS) };
+        return LRESULT(0);
+    }
     if matches!(msg, WM_KILLFOCUS | WM_NCDESTROY) {
         if desktop != 0 {
             desktop_switch::reset(hwnd, msg == WM_NCDESTROY);
@@ -386,6 +399,15 @@ unsafe extern "system" fn surface_proc(
                     }
                 }
                 return LRESULT(0);
+            }
+            if mode.desktop && super::hotkey::INSTALLED.load(Ordering::Acquire) {
+                // Full Desktop mode shortcuts (Alt+Tab, Win, Win+R/D/E/Tab,
+                // Win+Space local IME cycle, and Win+Ctrl+Left/Right virtual
+                // desktop switch) are routed deterministically in WH_KEYBOARD_LL.
+                // Forward all surface key messages directly without deferring
+                // Ctrl/Win or dropping modifier key-ups across focus returns.
+                // SAFETY: passes the unmodified keyboard/mouse message to the surface.
+                return unsafe { DefSubclassProc(hwnd, msg, key, flags) };
             }
             let routed = prefix.route(
                 Message(msg, key, flags, time),

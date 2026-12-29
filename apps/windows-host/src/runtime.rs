@@ -1510,6 +1510,9 @@ impl Runtime {
             Command::RequestWindowClose { attachment } => {
                 self.close_mapped_root(connection, request.id, attachment)?;
             }
+            Command::CloseWindow { window_id } => {
+                self.close_catalog_window(connection, request.id, window_id)?;
+            }
             Command::WindowHitTest {
                 detached_feedback,
                 presented_landings,
@@ -2556,6 +2559,8 @@ impl Runtime {
                 | InputCommand::Button { .. }
                 | InputCommand::Wheel { .. }
                 | InputCommand::BeginClick { .. }
+                | InputCommand::BeginPointer { .. }
+                | InputCommand::PointerFrame { .. }
         ) {
             self.cursor.mark_dirty(Instant::now());
         }

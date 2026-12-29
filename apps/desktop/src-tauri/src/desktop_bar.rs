@@ -23,6 +23,7 @@ use std::{
     mem::size_of,
     ptr::null_mut,
     sync::{Once, OnceLock},
+    time::{Duration, Instant},
 };
 use tauri::AppHandle;
 use windows::{
@@ -53,18 +54,19 @@ use windows::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_USERDATA,
                 GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowLongW,
                 GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
-                IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-                SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
-                UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-                WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-                WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-                WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_POPUP,
+                IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
+                SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WM_ACTIVATE,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+                WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER,
+                WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 const BAR_CLASS: PCWSTR = w!("AnyRemoteDesktopBarClass");
@@ -73,20 +75,25 @@ const OWNER_SUBCLASS_ID: usize = 0x4152_4442; // "ARDB"
 const TIMER_INTRO: usize = 1;
 const TIMER_EXPAND: usize = 2;
 const TIMER_COLLAPSE: usize = 3;
+const TIMER_ANIM: usize = 4;
 
 const INTRO_DURATION_MS: u32 = 4_000;
 const EXPAND_DWELL_MS: u32 = 160;
 const COLLAPSE_DELAY_MS: u32 = 420;
+const ANIM_FRAME_MS: u32 = 15;
+const ANIM_DURATION_MS: f32 = 180.0;
+const MIN_ANIM_DURATION_MS: f32 = 70.0;
 
 const HANDLE_WIDTH_DIP: i32 = 64;
-const HANDLE_HEIGHT_DIP: i32 = 8;
-const HANDLE_RADIUS_DIP: f32 = 4.5;
-const BAR_HEIGHT_DIP: i32 = 36;
+const HANDLE_HEIGHT_DIP: i32 = 7;
+const HANDLE_RADIUS_DIP: f32 = 4.0;
+const BAR_HEIGHT_DIP: i32 = 31;
 const BAR_RADIUS_DIP: f32 = 8.0;
+const BAR_PAD_TOP_DIP: i32 = 2;
 const BAR_PAD_X_DIP: i32 = 12;
 const DOT_SIZE_DIP: i32 = 8;
 const MAX_NAME_DIP: i32 = 148;
-const BUTTON_HEIGHT_DIP: i32 = 26;
+const BUTTON_HEIGHT_DIP: i32 = 24;
 const BUTTON_PAD_X_DIP: i32 = 10;
 const BUTTON_GAP_DIP: i32 = 6;
 const BUTTON_RADIUS_DIP: f32 = 6.0;
@@ -226,11 +233,90 @@ struct BarState {
     hover: HitZone,
     tracking_mouse: bool,
     shown_intro: bool,
+    /// Continuous morph progress: `0.0` = collapsed pull-tab, `1.0` = expanded bar.
+    anim_progress: f32,
+    anim_from: f32,
+    anim_to: f32,
+    anim_started: Option<Instant>,
+    anim_duration: Duration,
     /// When collapsed while the pointer happens to rest at `y = 0`, ignore
     /// synthetic `WM_MOUSEMOVE` events at this exact screen coordinate until
     /// the user genuinely moves the pointer.
     suppressed_expand_cursor: Option<POINT>,
     layout: BarLayout,
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    lerp_f32(f32::from(a), f32::from(b), t)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    Rgba {
+        r: lerp_u8(a.r, b.r, t),
+        g: lerp_u8(a.g, b.g, t),
+        b: lerp_u8(a.b, b.b, t),
+        a: lerp_u8(a.a, b.a, t),
+    }
+}
+
+fn lerp_rgb_u32(bg: Rgba, fg: u32, t: f32) -> u32 {
+    let fr = (fg & 0xff) as u8;
+    let fg_g = ((fg >> 8) & 0xff) as u8;
+    let fb = ((fg >> 16) & 0xff) as u8;
+    rgb(
+        lerp_u8(bg.r, fr, t),
+        lerp_u8(bg.g, fg_g, t),
+        lerp_u8(bg.b, fb, t),
+    )
+}
+
+fn scale_alpha(c: Rgba, factor: f32) -> Rgba {
+    Rgba {
+        a: (f32::from(c.a) * factor.clamp(0.0, 1.0))
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        ..c
+    }
+}
+
+fn animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    // SAFETY: queries Windows' user-wide "Animation effects" preference into a BOOL.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    !ok || enabled.as_bool()
+}
+
+fn compute_collapsed_pill_top(height: i32, pill_h: i32, border_px: f32) -> i32 {
+    let inner_h = (height as f32 - border_px).max(pill_h as f32);
+    ((inner_h - pill_h as f32) * 0.30).round().max(1.0) as i32
+}
+
+fn shift_rect(rect: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: rect.left + dx,
+        top: rect.top + dy,
+        right: rect.right + dx,
+        bottom: rect.bottom + dy,
+    }
 }
 
 fn scale(dip: i32, dpi: u32) -> i32 {
@@ -390,6 +476,11 @@ pub(crate) fn attach(
         hover: HitZone::None,
         tracking_mouse: false,
         shown_intro: false,
+        anim_progress: 0.0,
+        anim_from: 0.0,
+        anim_to: 0.0,
+        anim_started: None,
+        anim_duration: Duration::from_millis(ANIM_DURATION_MS as u64),
         suppressed_expand_cursor: None,
         layout: BarLayout::default(),
     });
@@ -479,12 +570,17 @@ fn cancel_timers(bar: HWND) {
         let _ = KillTimer(Some(bar), TIMER_INTRO);
         let _ = KillTimer(Some(bar), TIMER_EXPAND);
         let _ = KillTimer(Some(bar), TIMER_COLLAPSE);
+        let _ = KillTimer(Some(bar), TIMER_ANIM);
     }
 }
 
 fn hide_bar(state: &mut BarState) {
     cancel_timers(state.bar);
     state.mode = BarMode::Collapsed;
+    state.anim_progress = 0.0;
+    state.anim_from = 0.0;
+    state.anim_to = 0.0;
+    state.anim_started = None;
     state.hover = HitZone::None;
     state.tracking_mouse = false;
     state.suppressed_expand_cursor = None;
@@ -517,6 +613,27 @@ fn set_mode(state: &mut BarState, mode: BarMode, auto_collapse_ms: Option<u32>) 
     if !owner_is_fullscreen_desktop(state.owner) || !owner_or_bar_active(state.owner, state.bar) {
         hide_bar(state);
         return;
+    }
+    let target = match mode {
+        BarMode::Collapsed => 0.0,
+        BarMode::Expanded => 1.0,
+    };
+    let delta = (target - state.anim_progress).abs();
+    if animations_enabled() && delta > 0.001 {
+        let ms = (delta * ANIM_DURATION_MS).max(MIN_ANIM_DURATION_MS).round() as u64;
+        state.anim_from = state.anim_progress;
+        state.anim_to = target;
+        state.anim_started = Some(Instant::now());
+        state.anim_duration = Duration::from_millis(ms);
+        // SAFETY: installs smooth transition tick timer on our own bar HWND.
+        unsafe {
+            let _ = SetTimer(Some(state.bar), TIMER_ANIM, ANIM_FRAME_MS, None);
+        }
+    } else {
+        state.anim_progress = target;
+        state.anim_from = target;
+        state.anim_to = target;
+        state.anim_started = None;
     }
     position_and_present(state);
     if mode == BarMode::Collapsed {
@@ -600,7 +717,10 @@ fn compute_expanded_layout(remote_name: &str, dpi: u32, locale: UiLocale) -> Bar
     let gap = scale(BUTTON_GAP_DIP, dpi);
     let btn_h = scale(BUTTON_HEIGHT_DIP, dpi);
     let btn_pad = scale(BUTTON_PAD_X_DIP, dpi);
-    let btn_y = (height - btn_h) / 2;
+    // Keep top padding tighter than bottom padding (+ 1 DIP bottom hairline)
+    // so the top-docked bar looks optically balanced flush against monitor.top.
+    let btn_y = scale(BAR_PAD_TOP_DIP, dpi).min((height - btn_h).max(0));
+    let content_center_y = btn_y as f32 + btn_h as f32 * 0.5;
 
     let name_measured = measure_text(face, font_px, FW_SEMIBOLD.0 as i32, remote_name);
     let name_w = name_measured.clamp(scale(36, dpi), scale(MAX_NAME_DIP, dpi));
@@ -609,14 +729,14 @@ fn compute_expanded_layout(remote_name: &str, dpi: u32, locale: UiLocale) -> Bar
 
     let mut x = pad_x;
     let dot_cx = x as f32 + dot_d as f32 * 0.5;
-    let dot_cy = height as f32 * 0.5;
+    let dot_cy = content_center_y;
     x += dot_d + scale(8, dpi);
 
     let name_rect = RECT {
         left: x,
-        top: 0,
+        top: btn_y,
         right: x + name_w,
-        bottom: height,
+        bottom: btn_y + btn_h,
     };
     x += name_w + scale(10, dpi);
 
@@ -837,28 +957,27 @@ fn position_and_present(state: &mut BarState) {
     // SAFETY: read-only DPI lookup for our own live HWND.
     let dpi = unsafe { GetDpiForWindow(state.owner) }.max(96);
     let palette = Palette::current();
+    let locale = anyremote_debug_client::ui_locale();
+    let p = state.anim_progress.clamp(0.0, 1.0);
 
-    let (w, h) = match state.mode {
-        BarMode::Collapsed => {
-            let w = scale(HANDLE_WIDTH_DIP, dpi);
-            let h = scale(HANDLE_HEIGHT_DIP, dpi);
-            state.layout = BarLayout {
-                width: w,
-                height: h,
-                ..Default::default()
-            };
-            (w, h)
-        }
-        BarMode::Expanded => {
-            let layout = compute_expanded_layout(
-                &state.remote_name,
-                dpi,
-                anyremote_debug_client::ui_locale(),
-            );
-            state.layout = layout;
-            (layout.width, layout.height)
-        }
+    let cw = scale(HANDLE_WIDTH_DIP, dpi);
+    let ch = scale(HANDLE_HEIGHT_DIP, dpi);
+    let expanded_layout = compute_expanded_layout(&state.remote_name, dpi, locale);
+    state.layout = match state.mode {
+        BarMode::Collapsed => BarLayout {
+            width: cw,
+            height: ch,
+            ..Default::default()
+        },
+        BarMode::Expanded => expanded_layout,
     };
+
+    let w = lerp_f32(cw as f32, expanded_layout.width as f32, p)
+        .round()
+        .max(1.0) as i32;
+    let h = lerp_f32(ch as f32, expanded_layout.height as f32, p)
+        .round()
+        .max(1.0) as i32;
     if w <= 0 || h <= 0 {
         return;
     }
@@ -867,6 +986,9 @@ fn position_and_present(state: &mut BarState) {
     let y = monitor.top;
     let scale_f = dpi as f32 / 96.0;
     let border_px = scale_f.max(1.0);
+    let bg = lerp_rgba(palette.handle_bg, palette.bg, p);
+    let border = lerp_rgba(palette.handle_border, palette.border, p);
+    let radius = lerp_f32(HANDLE_RADIUS_DIP, BAR_RADIUS_DIP, p) * scale_f;
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -892,169 +1014,175 @@ fn position_and_present(state: &mut BarState) {
         {
             let prev_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
             let slice = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
-            match state.mode {
-                BarMode::Collapsed => {
-                    fill_solid(slice, palette.handle_bg);
-                    let pill_w = scale(28, dpi).min(w - scale(14, dpi)).max(12);
-                    let pill_h = ((2.5 * scale_f).round() as i32).clamp(2, (h - 3).max(2));
-                    let pill_top = ((h - pill_h) / 2).max(1);
-                    let pill = RECT {
-                        left: (w - pill_w) / 2,
-                        top: pill_top,
-                        right: (w + pill_w) / 2,
-                        bottom: pill_top + pill_h,
-                    };
-                    fill_rounded_rect_aa(
-                        slice,
-                        w,
-                        h,
-                        pill,
-                        pill_h as f32 * 0.5,
-                        palette.handle_pill,
-                    );
-                    apply_top_docked_shape(
-                        slice,
-                        w,
-                        h,
-                        HANDLE_RADIUS_DIP * scale_f,
-                        palette.handle_bg.a,
-                        border_px,
-                        palette.handle_border,
-                    );
-                }
-                BarMode::Expanded => {
-                    fill_solid(slice, palette.bg);
-                    let accent = Rgba::new(
+            fill_solid(slice, bg);
+
+            if p < 0.40 {
+                let pill_fade = (1.0 - p / 0.40).clamp(0.0, 1.0);
+                let pill_w = scale(28, dpi).min(w - scale(14, dpi)).max(12);
+                let pill_h = ((2.2 * scale_f).round() as i32).clamp(2, (ch - 3).max(2));
+                let pill_top = compute_collapsed_pill_top(ch, pill_h, border_px);
+                let pill = RECT {
+                    left: (w - pill_w) / 2,
+                    top: pill_top,
+                    right: (w + pill_w) / 2,
+                    bottom: pill_top + pill_h,
+                };
+                fill_rounded_rect_aa(
+                    slice,
+                    w,
+                    h,
+                    pill,
+                    pill_h as f32 * 0.5,
+                    scale_alpha(palette.handle_pill, pill_fade),
+                );
+            }
+
+            if p > 0.25 {
+                let content_fade = ((p - 0.25) / 0.75).clamp(0.0, 1.0);
+                let dx = (w - expanded_layout.width) / 2;
+                let dy = h - expanded_layout.height;
+                let accent = scale_alpha(
+                    Rgba::new(
                         state.accent_rgb[0],
                         state.accent_rgb[1],
                         state.accent_rgb[2],
                         255,
-                    );
-                    fill_circle_aa(
+                    ),
+                    content_fade,
+                );
+                fill_circle_aa(
+                    slice,
+                    w,
+                    h,
+                    (
+                        expanded_layout.dot_center.0 + dx as f32,
+                        expanded_layout.dot_center.1 + dy as f32,
+                    ),
+                    expanded_layout.dot_radius,
+                    accent,
+                );
+
+                let div_y0 = expanded_layout.name_rect.top + scale(5, dpi) + dy;
+                let div_y1 = (expanded_layout.name_rect.bottom - scale(5, dpi) + dy).max(div_y0 + 1);
+                let div_rect = RECT {
+                    left: expanded_layout.divider_x + dx,
+                    top: div_y0,
+                    right: expanded_layout.divider_x + dx + scale(1, dpi),
+                    bottom: div_y1,
+                };
+                fill_rounded_rect_aa(
+                    slice,
+                    w,
+                    h,
+                    div_rect,
+                    0.0,
+                    scale_alpha(palette.divider, content_fade),
+                );
+
+                let launcher_rect = shift_rect(expanded_layout.launcher_rect, dx, dy);
+                let exit_rect = shift_rect(expanded_layout.exit_rect, dx, dy);
+                let btn_radius = BUTTON_RADIUS_DIP * scale_f;
+                if state.mode == BarMode::Expanded && state.hover == HitZone::Launcher {
+                    fill_rounded_rect_aa(
                         slice,
                         w,
                         h,
-                        state.layout.dot_center,
-                        state.layout.dot_radius,
-                        accent,
-                    );
-                    let div_y0 = scale(9, dpi);
-                    let div_y1 = (h - div_y0).max(div_y0 + 1);
-                    let div_rect = RECT {
-                        left: state.layout.divider_x,
-                        top: div_y0,
-                        right: state.layout.divider_x + scale(1, dpi),
-                        bottom: div_y1,
-                    };
-                    fill_rounded_rect_aa(slice, w, h, div_rect, 0.0, palette.divider);
-
-                    let btn_radius = BUTTON_RADIUS_DIP * scale_f;
-                    if state.hover == HitZone::Launcher {
-                        fill_rounded_rect_aa(
-                            slice,
-                            w,
-                            h,
-                            state.layout.launcher_rect,
-                            btn_radius,
-                            palette.hover_bg,
-                        );
-                    }
-                    if state.hover == HitZone::Exit {
-                        fill_rounded_rect_aa(
-                            slice,
-                            w,
-                            h,
-                            state.layout.exit_rect,
-                            btn_radius,
-                            palette.exit_hover_bg,
-                        );
-                    }
-
-                    let locale = anyremote_debug_client::ui_locale();
-                    let (face, launcher_label, exit_label) = locale_labels(locale);
-                    let face_w = wide(face);
-                    let font_px = -scale(12, dpi);
-                    let name_font = CreateFontW(
-                        font_px,
-                        0,
-                        0,
-                        0,
-                        FW_SEMIBOLD.0 as i32,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY,
-                        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                        PCWSTR(face_w.as_ptr()),
-                    );
-                    let btn_font = CreateFontW(
-                        font_px,
-                        0,
-                        0,
-                        0,
-                        FW_NORMAL.0 as i32,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        CLEARTYPE_QUALITY,
-                        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-                        PCWSTR(face_w.as_ptr()),
-                    );
-                    let _ = SetBkMode(mem_dc, TRANSPARENT);
-                    let _ = SetTextColor(mem_dc, COLORREF(palette.fg));
-                    let prev_font = SelectObject(mem_dc, HGDIOBJ(name_font.0));
-                    let mut name_w: Vec<u16> = state.remote_name.encode_utf16().collect();
-                    let mut name_r = state.layout.name_rect;
-                    let _ = DrawTextW(
-                        mem_dc,
-                        &mut name_w,
-                        &mut name_r,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                    );
-
-                    let _ = SelectObject(mem_dc, HGDIOBJ(btn_font.0));
-                    let mut launcher_w: Vec<u16> = launcher_label.encode_utf16().collect();
-                    let mut launcher_r = state.layout.launcher_rect;
-                    let _ = DrawTextW(
-                        mem_dc,
-                        &mut launcher_w,
-                        &mut launcher_r,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-
-                    if state.hover == HitZone::Exit {
-                        let _ = SetTextColor(mem_dc, COLORREF(palette.exit_hover_fg));
-                    }
-                    let mut exit_w: Vec<u16> = exit_label.encode_utf16().collect();
-                    let mut exit_r = state.layout.exit_rect;
-                    let _ = DrawTextW(
-                        mem_dc,
-                        &mut exit_w,
-                        &mut exit_r,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-
-                    let _ = SelectObject(mem_dc, prev_font);
-                    let _ = DeleteObject(HGDIOBJ(name_font.0));
-                    let _ = DeleteObject(HGDIOBJ(btn_font.0));
-
-                    apply_top_docked_shape(
-                        slice,
-                        w,
-                        h,
-                        BAR_RADIUS_DIP * scale_f,
-                        palette.bg.a,
-                        border_px,
-                        palette.border,
+                        launcher_rect,
+                        btn_radius,
+                        scale_alpha(palette.hover_bg, content_fade),
                     );
                 }
+                if state.mode == BarMode::Expanded && state.hover == HitZone::Exit {
+                    fill_rounded_rect_aa(
+                        slice,
+                        w,
+                        h,
+                        exit_rect,
+                        btn_radius,
+                        scale_alpha(palette.exit_hover_bg, content_fade),
+                    );
+                }
+
+                let (face, launcher_label, exit_label) = locale_labels(locale);
+                let face_w = wide(face);
+                let font_px = -scale(12, dpi);
+                let name_font = CreateFontW(
+                    font_px,
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                    PCWSTR(face_w.as_ptr()),
+                );
+                let btn_font = CreateFontW(
+                    font_px,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                    PCWSTR(face_w.as_ptr()),
+                );
+                let fg_color = lerp_rgb_u32(bg, palette.fg, content_fade);
+                let exit_fg_color = if state.mode == BarMode::Expanded && state.hover == HitZone::Exit
+                {
+                    lerp_rgb_u32(palette.exit_hover_bg, palette.exit_hover_fg, content_fade)
+                } else {
+                    fg_color
+                };
+                let _ = SetBkMode(mem_dc, TRANSPARENT);
+                let _ = SetTextColor(mem_dc, COLORREF(fg_color));
+                let prev_font = SelectObject(mem_dc, HGDIOBJ(name_font.0));
+                let mut name_w: Vec<u16> = state.remote_name.encode_utf16().collect();
+                let mut name_r = shift_rect(expanded_layout.name_rect, dx, dy);
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut name_w,
+                    &mut name_r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+
+                let _ = SelectObject(mem_dc, HGDIOBJ(btn_font.0));
+                let mut launcher_w: Vec<u16> = launcher_label.encode_utf16().collect();
+                let mut launcher_r = launcher_rect;
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut launcher_w,
+                    &mut launcher_r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let _ = SetTextColor(mem_dc, COLORREF(exit_fg_color));
+                let mut exit_w: Vec<u16> = exit_label.encode_utf16().collect();
+                let mut exit_r = exit_rect;
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut exit_w,
+                    &mut exit_r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let _ = SelectObject(mem_dc, prev_font);
+                let _ = DeleteObject(HGDIOBJ(name_font.0));
+                let _ = DeleteObject(HGDIOBJ(btn_font.0));
             }
+
+            apply_top_docked_shape(slice, w, h, radius, bg.a, border_px, border);
 
             let dst_pt = POINT { x, y };
             let size = SIZE { cx: w, cy: h };
@@ -1264,6 +1392,37 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_TIMER => {
             match wparam.0 {
+                TIMER_ANIM => {
+                    if let Some(started) = state.anim_started {
+                        let dur = state.anim_duration.as_secs_f32();
+                        let t = if dur <= 0.0 {
+                            1.0
+                        } else {
+                            (started.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0)
+                        };
+                        let eased = ease_out_cubic(t);
+                        state.anim_progress = lerp_f32(state.anim_from, state.anim_to, eased);
+                        let finished = t >= 1.0;
+                        if finished {
+                            state.anim_progress = state.anim_to;
+                            state.anim_started = None;
+                            // SAFETY: stops animation timer once target progress settles.
+                            unsafe {
+                                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                            }
+                        }
+                        position_and_present(state);
+                        if finished && state.mode == BarMode::Collapsed {
+                            state.suppressed_expand_cursor =
+                                cursor_in_bar(state.bar).and_then(|_| cursor_screen_pos());
+                        }
+                    } else {
+                        // SAFETY: stops orphaned animation timer.
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                        }
+                    }
+                }
                 TIMER_EXPAND => {
                     // SAFETY: stops one-shot dwell timer before expanding.
                     unsafe {
@@ -1384,5 +1543,24 @@ mod tests {
             Some(POINT { x: 1441, y: 0 })
         ));
         assert!(suppressed.is_none());
+    }
+
+    #[test]
+    fn top_whitespace_is_tighter_than_bottom_and_animation_curves_are_monotonic() {
+        let layout = compute_expanded_layout("Work PC", 192, UiLocale::En);
+        let top_pad = layout.launcher_rect.top;
+        let bottom_pad = layout.height - layout.launcher_rect.bottom;
+        assert!(top_pad < bottom_pad);
+
+        // Collapsed pull-tab also places the handle closer to monitor.top than
+        // the bottom edge + hairline border.
+        let ch = scale(HANDLE_HEIGHT_DIP, 192);
+        let pill_h = 4;
+        let pill_top = compute_collapsed_pill_top(ch, pill_h, 2.0);
+        assert!(pill_top < ch - (pill_top + pill_h));
+
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.5);
     }
 }

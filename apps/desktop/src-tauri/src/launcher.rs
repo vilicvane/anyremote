@@ -23,7 +23,17 @@ static MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::Onc
 static LAST_PRESENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(windows)]
+static LAST_TASKBAR_BLUR_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+static LAST_PRESENTED_REMOTE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
 const TRAY_OVERFLOW_FOCUS_GRACE_MS: u64 = 250;
+
+#[cfg(windows)]
+const TASKBAR_TOGGLE_DEBOUNCE_MS: u64 = 400;
 
 #[cfg(windows)]
 fn monotonic_ms() -> u64 {
@@ -289,6 +299,7 @@ fn is_taskbar_or_tray_overflow(hwnd: windows::Win32::Foundation::HWND) -> bool {
             | "TopLevelWindowForOverflowXamlIsland"
             | "NotifyIconOverflowWindow"
             | "XamlExplorerHostIslandWindow"
+            | "AnyRemote.TaskbarAnchor"
     )
 }
 
@@ -335,9 +346,23 @@ fn on_main_ui_thread() -> bool {
 }
 
 fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
+    // Record when focus shifts from the visible launcher directly to the
+    // taskbar, tray overflow, or a Remote taskbar anchor so the mouse-up click
+    // that triggered this blur toggles the launcher closed instead of bouncing
+    // it back open.
+    #[cfg(windows)]
+    let blurred_to_taskbar = {
+        // SAFETY: read-only foreground window query.
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        is_taskbar_or_tray_overflow(fg)
+    };
     // The search surface is topmost. Configuration uses an ordinary window
     // so another app can cover it while the user copies an address or path.
     if !window.is_always_on_top()? {
+        #[cfg(windows)]
+        if blurred_to_taskbar {
+            LAST_TASKBAR_BLUR_MS.store(monotonic_ms(), std::sync::atomic::Ordering::Release);
+        }
         return Ok(());
     }
     // WebView focus events can be queued behind a native activation (for
@@ -377,6 +402,15 @@ fn dismiss_if_inactive(window: &WebviewWindow) -> Result<(), tauri::Error> {
     #[cfg(not(windows))]
     let focused = window.is_focused()?;
     if !focused {
+        #[cfg(windows)]
+        LAST_TASKBAR_BLUR_MS.store(
+            if blurred_to_taskbar {
+                monotonic_ms()
+            } else {
+                0
+            },
+            std::sync::atomic::Ordering::Release,
+        );
         hide(window)?;
     }
     Ok(())
@@ -805,6 +839,7 @@ fn present_on_ui_thread(
         .and_then(|(x, y, w, h, dpi)| animation::prepare_enter(hwnd, x, y, w, h, dpi));
     crate::shell::apply_brand_window_icon(hwnd);
 
+    LAST_TASKBAR_BLUR_MS.store(0, std::sync::atomic::Ordering::Release);
     LAST_PRESENT_MS.store(monotonic_ms(), std::sync::atomic::Ordering::Release);
     let _ = owned.unminimize();
     let _ = owned.show();
@@ -872,7 +907,76 @@ fn present_animated(
         .map_err(|error| error.to_string())
 }
 
+#[cfg(windows)]
+fn set_last_presented_remote(remote: Option<&str>) {
+    if let Ok(mut guard) = LAST_PRESENTED_REMOTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *guard = remote.map(str::to_owned);
+    }
+}
+
+#[cfg(windows)]
+fn last_presented_remote_matches(backend_id: Option<&str>) -> bool {
+    let Some(target) = backend_id else {
+        return true;
+    };
+    let Ok(guard) = LAST_PRESENTED_REMOTE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    else {
+        return true;
+    };
+    guard.as_deref().is_none_or(|prev| prev == target)
+}
+
+#[cfg(windows)]
+fn toggle_launcher(
+    app: &AppHandle,
+    backend_id: Option<&str>,
+    anchor_hwnd: windows::Win32::Foundation::HWND,
+) -> Result<(), String> {
+    if anyremote_debug_client::focus_live_uac_viewer_window() {
+        return Ok(());
+    }
+    let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    let blur_ms = LAST_TASKBAR_BLUR_MS.swap(0, std::sync::atomic::Ordering::AcqRel);
+    let blurred_recently = blur_ms != 0
+        && monotonic_ms().saturating_sub(blur_ms) < TASKBAR_TOGGLE_DEBOUNCE_MS;
+    let visible = animation::is_visible_or_entering(hwnd);
+    let exiting = animation::is_exiting(hwnd);
+    let same_target = last_presented_remote_matches(backend_id);
+
+    if (exiting || (!visible && blurred_recently)) && same_target {
+        // Mouse-down on the taskbar/tray already dismissed the floating
+        // launcher; do not bounce it back open on mouse-up.
+        animation::restore_previous_foreground(anchor_hwnd);
+        return Ok(());
+    }
+
+    if visible && same_target {
+        let always_on_top = window.is_always_on_top().unwrap_or(true);
+        // SAFETY: read-only foreground window query.
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let was_active = always_on_top || fg == hwnd || blurred_recently;
+        if was_active {
+            hide(&window).map_err(|error| error.to_string())?;
+            animation::restore_previous_foreground(anchor_hwnd);
+            return Ok(());
+        }
+    }
+
+    match backend_id {
+        Some(id) => show_for_remote(app, id),
+        None => show(app),
+    }
+}
+
 pub fn show(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    set_last_presented_remote(None);
     show_with_follow_up(app, None)
 }
 
@@ -942,6 +1046,7 @@ pub fn show_or_report(app: &AppHandle) {
 
 #[cfg(windows)]
 pub fn show_for_remote(app: &AppHandle, backend_id: &str) -> Result<(), String> {
+    set_last_presented_remote(Some(backend_id));
     show_with_follow_up(app, Some(("focus-remote", backend_id.to_owned())))
 }
 
@@ -952,7 +1057,27 @@ pub fn show_for_remote_or_report(app: &AppHandle, backend_id: &str) {
     }
 }
 
+#[cfg(windows)]
+pub fn toggle_or_report(app: &AppHandle) {
+    if let Err(error) = toggle_launcher(app, None, windows::Win32::Foundation::HWND::default()) {
+        diagnostic!("Cannot toggle launcher: {error}");
+    }
+}
+
+#[cfg(windows)]
+pub fn toggle_for_remote_or_report(
+    app: &AppHandle,
+    backend_id: &str,
+    anchor_hwnd: windows::Win32::Foundation::HWND,
+) {
+    if let Err(error) = toggle_launcher(app, Some(backend_id), anchor_hwnd) {
+        diagnostic!("Cannot toggle launcher for remote {backend_id}: {error}");
+    }
+}
+
 pub fn show_settings(app: &AppHandle, tab: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    set_last_presented_remote(None);
     let window = app.get_webview_window("main").ok_or("入口窗口已关闭。")?;
     #[cfg(windows)]
     {

@@ -308,7 +308,8 @@ impl Client {
             }
         }
         let editor = self.ime.local_editor(target, placement);
-        let keep_ime_attached = target.is_some() && self.ime.is_opening_or_retrying();
+        let keep_ime_attached = (target.is_some() && self.ime.is_opening_or_retrying())
+            || (self.core.is_desktop() && self.core.desktop_text && self.core.input.focused());
         crate::native_ime::sync_with_policy(
             self.view.viewer.surface_hwnd(),
             editor,
@@ -1033,7 +1034,11 @@ impl Client {
                     .display(display, self.view.video.header(), true)
                 && self.defer_window_focus
             {
-                self.view.viewer.show_background_if_hidden();
+                if crate::uac_view::take_recent_uac_foreground_handoff() {
+                    self.view.viewer.show_mapping();
+                } else {
+                    self.view.viewer.show_background_if_hidden();
+                }
             }
             self.follow_source_drag();
             self.resume_viewport()?;
