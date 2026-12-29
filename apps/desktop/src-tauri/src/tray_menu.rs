@@ -1,82 +1,80 @@
-//! Native Windows 11 tray popup menu with deterministic CJK font linking and
-//! symmetric four-sided padding.
+//! Native Windows 11 DWM-rounded tray popup menu with deterministic CJK font
+//! linking, aligned with `vr-companion`'s Fluent popup menu architecture.
 //!
-//! Design invariants:
-//! - Uses a single persistent hidden `WS_OVERLAPPED` controller HWND created
-//!   on the main UI thread with `uxtheme` `#133` (`AllowDarkModeForWindow`),
-//!   `#135` (`SetPreferredAppMode(AllowDark)`), and `#136` (`FlushMenuThemes`),
-//!   and invokes `TrackPopupMenuEx` synchronously on right-click while
-//!   Explorer's foreground grant is active so clicking outside always dismisses.
-//! - Never calls `SetMenuInfo(MIM_BACKGROUND)`, preserving Windows 11's native
-//!   rounded `#32768` popup chrome, border, and DWM shadow.
-//! - Keeps native `MF_SEPARATOR` dividers and uses `MFT_OWNERDRAW` for text
-//!   rows across all locales so:
-//!   1. CJK locales select `Microsoft YaHei UI` explicitly (no `Yu Gothic UI`
-//!      FontLink mixing on English Windows),
-//!   2. The first and last items receive `EDGE_PAD_DIP` top/bottom breathing
-//!      room to match `ImmersiveStart::Menu` `MPI_HOT`'s native ~3.5 dip
-//!      horizontal inset (eliminating Win11's cramped 1 px top/bottom gap),
-//!   3. Text omits the unused checkmark gutter and uses symmetric horizontal
-//!      padding, with live `#32768` background pixel sampling and native
-//!      `OpenThemeData("DarkMode_ImmersiveStart::Menu" / "ImmersiveStart::Menu")`
-//!      hover rendering.
+//! Why a DWM-rounded `WS_POPUP` instead of Win32 `HMENU` (`TrackPopupMenuEx`)?
+//! - Standard `MF_STRING` `HMENU` hardcodes `Segoe UI`, whose `FontLink` table
+//!   on English Windows 11 mixes Japanese glyphs with `Microsoft YaHei UI`.
+//! - Switching any `HMENU` item to `MFT_OWNERDRAW` drops Windows 11's outer
+//!   `#32768` menu window back to classic square borders and uneven padding.
+//!
+//! This module renders a lightweight native `WS_POPUP` backed by Windows 11
+//! DWM (`DWMWCP_ROUND` 8 DIP rounded corners + native DWM drop shadow + 1px
+//! `DWMWA_BORDER_COLOR`), exact `SPI_GETNONCLIENTMETRICS.lfMenuFont` sizing,
+//! symmetric 4 DIP outer padding with concentric 4 DIP anti-aliased hover
+//! pills (`8 - 4 = 4`), live `SystemUsesLightTheme` dark/light palette, and
+//! immediate `WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS` outside-click
+//! dismissal.
 
 use anyremote_debug_client::UiLocale;
 use std::{
-    cell::RefCell,
     mem::size_of,
-    sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+    sync::{
+        Once,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+    },
 };
 use tauri::AppHandle;
 use windows::{
     Win32::{
-        Foundation::{COLORREF, FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            CLEARTYPE_QUALITY, CreateFontIndirectW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
-            DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect,
-            GetDC, GetMonitorInfoW, GetPixel, GetTextExtentPoint32W, HFONT, HGDIOBJ, LOGFONTW,
-            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PS_SOLID, ReleaseDC,
-            RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Graphics::{
+            Dwm::{
+                DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+            },
+            Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+                CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, DEFAULT_CHARSET,
+                DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+                DeleteObject, DrawTextW, EndPaint, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
+                HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromPoint, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
+                SetDIBitsToDevice, SetTextColor, TRANSPARENT,
+            },
         },
         System::{
-            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             Threading::GetCurrentThreadId,
         },
         UI::{
-            Controls::{
-                CloseThemeData, DRAWITEMSTRUCT, DrawThemeBackground, MEASUREITEMSTRUCT,
-                ODS_SELECTED, OpenThemeData,
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SystemParametersInfoForDpi},
+            Input::KeyboardAndMouse::{
+                TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN,
+                VK_SPACE, VK_UP,
             },
-            HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SystemParametersInfoForDpi},
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, GetCursorPos, InsertMenuItemW, MENUITEMINFOW, MF_SEPARATOR,
-                MFS_ENABLED, MFT_OWNERDRAW, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
-                NONCLIENTMETRICSW, PostMessageW, RegisterClassExW, SM_CXMENUCHECK,
-                SPI_GETNONCLIENTMETRICS, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_MEASUREITEM,
-                WM_NULL, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+                ASFW_ANY, AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW, CreateWindowExW,
+                DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+                GetCursorPos, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG,
+                NONCLIENTMETRICSW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_SHOW,
+                SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE,
+                WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
             },
         },
     },
-    core::{BOOL, PCSTR, PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 const CMD_DISCONNECT: usize = 1;
 const CMD_SETTINGS: usize = 2;
 const CMD_QUIT: usize = 3;
 
-// UxTheme `Menu` part & state IDs (vsstyle.h).
-const MENU_POPUPITEM: i32 = 14;
-const MPI_NORMAL: i32 = 1;
-const MPI_HOT: i32 = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const CLR_INVALID: u32 = 0xFFFF_FFFF;
-const HORIZONTAL_PAD_DIP: f32 = 14.0;
-const EDGE_PAD_DIP: f32 = 3.0;
-const MIN_WIDTH_DIP: f32 = 132.0;
-
+static REGISTER_POPUP_CLASS: Once = Once::new();
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOST_TID: AtomicU32 = AtomicU32::new(0);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -98,33 +96,238 @@ enum PopupEntry {
     Separator,
 }
 
-struct ActiveMenu {
+#[derive(Clone, Copy, Debug)]
+struct Rgba {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+impl Rgba {
+    const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThemeColors {
+    dark: bool,
+    bg: Rgba,
+    border_dwm: COLORREF,
+    hover_bg: Rgba,
+    press_bg: Rgba,
+    sep: Rgba,
+    fg: COLORREF,
+}
+
+impl ThemeColors {
+    const fn fluent(light: bool) -> Self {
+        if light {
+            Self {
+                dark: false,
+                bg: Rgba::new(249, 249, 249, 255),       // #F9F9F9 Win11 Light menu
+                border_dwm: rgb(224, 224, 224),          // #E0E0E0 hairline
+                hover_bg: Rgba::new(238, 238, 238, 255), // #EEEEEE native hover
+                press_bg: Rgba::new(230, 230, 230, 255), // #E6E6E6 pressed
+                sep: Rgba::new(229, 229, 229, 255),      // #E5E5E5 separator
+                fg: rgb(26, 26, 26),                     // #1A1A1A
+            }
+        } else {
+            Self {
+                dark: true,
+                bg: Rgba::new(44, 44, 44, 255),       // #2C2C2C Win11 Dark menu
+                border_dwm: rgb(64, 64, 64),          // #404040 hairline
+                hover_bg: Rgba::new(58, 58, 58, 255), // #3A3A3A native hover
+                press_bg: Rgba::new(51, 51, 51, 255), // #333333 pressed
+                sep: Rgba::new(66, 66, 66, 255),      // #424242 separator
+                fg: rgb(255, 255, 255),               // #FFFFFF
+            }
+        }
+    }
+}
+
+struct Surface {
+    width: usize,
+    height: usize,
+    bgra: Vec<u8>,
+}
+
+impl Surface {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            bgra: vec![0; width * height * 4],
+        }
+    }
+
+    fn clear(&mut self, c: Rgba) {
+        for chunk in self.bgra.chunks_exact_mut(4) {
+            chunk[0] = c.b;
+            chunk[1] = c.g;
+            chunk[2] = c.r;
+            chunk[3] = c.a;
+        }
+    }
+
+    fn fill_rect_opaque(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba) {
+        let l = x0.max(0);
+        let t = y0.max(0);
+        let r = x1.min(self.width as i32);
+        let b = y1.min(self.height as i32);
+        if l >= r || t >= b {
+            return;
+        }
+        for y in t..b {
+            let row = y as usize * self.width;
+            for x in l..r {
+                let idx = (row + x as usize) * 4;
+                self.bgra[idx] = c.b;
+                self.bgra[idx + 1] = c.g;
+                self.bgra[idx + 2] = c.r;
+                self.bgra[idx + 3] = c.a;
+            }
+        }
+    }
+
+    fn blend_pixel(&mut self, x: i32, y: i32, c: Rgba, coverage: f32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let cov = coverage.clamp(0.0, 1.0);
+        let sa = (c.a as f32 / 255.0) * cov;
+        if sa <= 0.0005 {
+            return;
+        }
+
+        let idx = (y as usize * self.width + x as usize) * 4;
+        let inv = 1.0 - sa;
+        let sr = (c.r as f32) * sa;
+        let sg = (c.g as f32) * sa;
+        let sb = (c.b as f32) * sa;
+        let sa_u8 = sa * 255.0;
+
+        let db = self.bgra[idx] as f32;
+        let dg = self.bgra[idx + 1] as f32;
+        let dr = self.bgra[idx + 2] as f32;
+        let da = self.bgra[idx + 3] as f32;
+
+        self.bgra[idx] = (sb + db * inv).round().clamp(0.0, 255.0) as u8;
+        self.bgra[idx + 1] = (sg + dg * inv).round().clamp(0.0, 255.0) as u8;
+        self.bgra[idx + 2] = (sr + dr * inv).round().clamp(0.0, 255.0) as u8;
+        self.bgra[idx + 3] = (sa_u8 + da * inv).round().clamp(0.0, 255.0) as u8;
+    }
+
+    fn fill_rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, c: Rgba) {
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hx = ((x1 - x0) * 0.5).max(0.0);
+        let hy = ((y1 - y0) * 0.5).max(0.0);
+        let r = radius.min(hx).min(hy);
+
+        let min_x = (x0.floor() as i32 - 2).max(0);
+        let max_x = (x1.ceil() as i32 + 2).min(self.width as i32);
+        let min_y = (y0.floor() as i32 - 2).max(0);
+        let max_y = (y1.ceil() as i32 + 2).min(self.height as i32);
+
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..max_x {
+                let px = x as f32 + 0.5;
+                let d = sd_rounded_box(px - cx, py - cy, hx, hy, r);
+                if d < 0.75 {
+                    let cov = (0.75 - d) / 1.5;
+                    self.blend_pixel(x, y, c, cov);
+                }
+            }
+        }
+    }
+}
+
+fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = px.abs() - hx + r;
+    let qy = py.abs() - hy + r;
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+struct RowLayout {
+    entry_index: usize,
+    top: i32,
+    bottom: i32,
+    selectable: bool,
+}
+
+struct PopupState {
     items: Vec<PopupEntry>,
-    dpi: u32,
-    dark_mode: bool,
-    detected_bg: Option<COLORREF>,
-    min_width_px: u32,
-    item_height_px: u32,
-    edge_pad_px: i32,
+    rows: Vec<RowLayout>,
+    scale: f32,
+    pad_px: i32,
+    text_pad_x: i32,
+    colors: ThemeColors,
     base_logfont: LOGFONTW,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    tracking_leave: bool,
+    armed: bool,
+    chosen: Option<usize>,
+    done: bool,
 }
 
-thread_local! {
-    static ACTIVE_MENU: RefCell<Option<ActiveMenu>> = const { RefCell::new(None) };
-}
+impl PopupState {
+    fn hit_test(&self, x: i32, y: i32, width: i32) -> Option<usize> {
+        if x < self.pad_px || x >= width - self.pad_px {
+            return None;
+        }
+        self.rows
+            .iter()
+            .position(|row| row.selectable && y >= row.top && y < row.bottom)
+    }
 
-struct ActiveMenuGuard;
+    fn move_selection(&mut self, delta: isize) {
+        let selectable: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| r.selectable.then_some(idx))
+            .collect();
+        if selectable.is_empty() {
+            return;
+        }
+        let next = match self
+            .hovered
+            .and_then(|h| selectable.iter().position(|&i| i == h))
+        {
+            Some(pos) => {
+                let len = selectable.len() as isize;
+                selectable[(pos as isize + delta).rem_euclid(len) as usize]
+            }
+            None => {
+                if delta >= 0 {
+                    selectable[0]
+                } else {
+                    *selectable.last().unwrap()
+                }
+            }
+        };
+        self.hovered = Some(next);
+    }
 
-impl Drop for ActiveMenuGuard {
-    fn drop(&mut self) {
-        ACTIVE_MENU.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
+    fn activate_row(&mut self, row_idx: usize) {
+        if let Some(row) = self.rows.get(row_idx)
+            && row.selectable
+            && let Some(PopupEntry::Item { id, .. }) = self.items.get(row.entry_index)
+        {
+            self.chosen = Some(*id);
+            self.done = true;
+        }
     }
 }
 
 /// Returns the explicit ClearType UI font face for the active UI locale so
-/// English Windows never falls back to `Yu Gothic UI` for Simplified Chinese.
+/// English Windows never falls back to Japanese glyphs for Simplified Chinese.
 pub(crate) fn menu_font_face(locale: UiLocale) -> &'static str {
     match locale {
         UiLocale::ZhCn => "Microsoft YaHei UI",
@@ -132,17 +335,25 @@ pub(crate) fn menu_font_face(locale: UiLocale) -> &'static str {
     }
 }
 
-/// Initializes dark-mode menu support and creates the persistent hidden tray
-/// menu owner HWND on the main UI thread.
+unsafe extern "system" fn owner_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: default Win32 message processing for the hidden owner HWND.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Creates the persistent hidden owner HWND on the main UI thread.
 pub(crate) fn init() {
-    enable_dark_mode_menus();
     if HOST_HWND.load(Ordering::Acquire) != 0 {
         return;
     }
 
-    let class_name = w!("AnyRemote.TrayMenuHost");
-    // SAFETY: registers a hidden controller window class and creates one persistent
-    // owner HWND on the main UI thread for native Win32 tray popup menus.
+    let class_name = w!("AnyRemote.TrayMenuOwner");
+    // SAFETY: registers a hidden owner window class and creates one persistent
+    // owner HWND on the main UI thread for the DWM-rounded popup menu.
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else {
             return;
@@ -150,7 +361,7 @@ pub(crate) fn init() {
         let hinstance = HINSTANCE(module.0);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(menu_host_wnd_proc),
+            lpfnWndProc: Some(owner_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
             ..Default::default()
@@ -173,13 +384,12 @@ pub(crate) fn init() {
         ) else {
             return;
         };
-        allow_dark_mode_for_window(hwnd);
         HOST_TID.store(GetCurrentThreadId(), Ordering::Release);
         HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
     }
 }
 
-/// Destroys the persistent tray menu owner HWND during app shutdown.
+/// Destroys the persistent owner HWND during app shutdown.
 pub(crate) fn shutdown() {
     let raw = HOST_HWND.swap(0, Ordering::AcqRel);
     if raw != 0 {
@@ -190,10 +400,9 @@ pub(crate) fn shutdown() {
     }
 }
 
-/// Displays the native tray context menu at the cursor. Runs synchronously when
-/// invoked on the UI thread (the standard Win32 `WM_RBUTTONUP` path) so
-/// Explorer's transient foreground grant stays active and clicking outside
-/// always dismisses the menu reliably.
+/// Displays the Windows 11 Fluent DWM-rounded tray menu at the cursor.
+/// Runs synchronously when invoked on the UI thread (the standard Win32
+/// `WM_RBUTTONUP` path) so Explorer's transient foreground grant stays active.
 pub(crate) fn show_for_tray_click(
     app: &AppHandle,
     on_select: impl FnOnce(TrayCommand) + Send + 'static,
@@ -203,7 +412,7 @@ pub(crate) fn show_for_tray_click(
     let current_tid = unsafe { GetCurrentThreadId() };
 
     if host_tid != 0 && current_tid == host_tid {
-        if let Some(command) = track_popup_at_cursor() {
+        if let Some(command) = show_popup_at_cursor() {
             on_select(command);
         }
         return;
@@ -213,7 +422,7 @@ pub(crate) fn show_for_tray_click(
         if HOST_HWND.load(Ordering::Acquire) == 0 {
             init();
         }
-        if let Some(command) = track_popup_at_cursor() {
+        if let Some(command) = show_popup_at_cursor() {
             on_select(command);
         }
     }) {
@@ -221,12 +430,36 @@ pub(crate) fn show_for_tray_click(
     }
 }
 
-fn track_popup_at_cursor() -> Option<TrayCommand> {
-    let raw = HOST_HWND.load(Ordering::Acquire);
-    if raw == 0 {
+fn ensure_popup_class_registered() {
+    REGISTER_POPUP_CLASS.call_once(|| {
+        // SAFETY: registers popup window class once. Omits `CS_DROPSHADOW`
+        // because Windows 11 DWM supplies native rounded shadows automatically
+        // when `DWMWCP_ROUND` is applied.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let hinstance = HINSTANCE(module.0);
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(popup_wnd_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: w!("AnyRemote.FluentTrayMenu"),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        }
+    });
+}
+
+fn show_popup_at_cursor() -> Option<TrayCommand> {
+    let owner_raw = HOST_HWND.load(Ordering::Acquire);
+    if owner_raw == 0 {
         return None;
     }
-    let owner = HWND(raw as *mut _);
+    let owner = HWND(owner_raw as *mut _);
 
     if MENU_OPEN.swap(true, Ordering::AcqRel) {
         return None;
@@ -240,315 +473,446 @@ fn track_popup_at_cursor() -> Option<TrayCommand> {
     let _open_guard = OpenGuard;
 
     let mut pt = POINT::default();
-    // SAFETY: queries current cursor coordinates on the UI thread.
+    // SAFETY: reads cursor position for tray popup anchoring.
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return None;
     }
 
-    enable_dark_mode_menus();
+    let dpi = monitor_dpi_at(pt).max(96);
+    let scale = dpi as f32 / 96.0;
+    let s = |dip: f32| (dip * scale).round() as i32;
 
     let locale = anyremote_debug_client::ui_locale();
-    let entries = menu_entries(locale);
-    let dpi = monitor_dpi_at(pt);
-    let flags = TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN;
+    let items = menu_entries(locale);
+    let colors = ThemeColors::fluent(system_uses_light_theme());
+    let base_logfont = native_menu_logfont(dpi);
 
-    show_themed_native_menu(owner, entries, pt.x, pt.y, flags.0, dpi).and_then(command_from_id)
-}
+    // Uniform 4 DIP outer padding -> concentric 4 DIP hover pills inside 8 DIP DWM corners.
+    let pad_px = s(4.0).max(2);
+    let row_h = s(28.0);
+    let sep_h = s(9.0);
+    let text_pad_x = s(12.0);
+    let min_w = s(128.0);
 
-fn show_themed_native_menu(
-    owner: HWND,
-    entries: Vec<PopupEntry>,
-    x: i32,
-    y: i32,
-    flags: u32,
-    dpi: u32,
-) -> Option<usize> {
-    let dpi = dpi.max(96);
-    let scale = dpi as f32 / 96.0;
-    let dark_mode = apps_use_dark_mode();
-    let (base_logfont, item_height_px) = native_menu_metrics(dpi);
-    let min_width_px = (MIN_WIDTH_DIP * scale).round() as u32;
-    let edge_pad_px = (EDGE_PAD_DIP * scale).round() as i32;
+    let mut max_item_w = 0i32;
+    for entry in &items {
+        if let PopupEntry::Item {
+            label, font_face, ..
+        } = entry
+        {
+            let tw = measure_text_width(owner, label, &base_logfont, font_face) as i32;
+            max_item_w = max_item_w.max(text_pad_x * 2 + tw);
+        }
+    }
+    let menu_w = (pad_px * 2 + max_item_w).max(min_w);
 
-    ACTIVE_MENU.with(|slot| {
-        *slot.borrow_mut() = Some(ActiveMenu {
-            items: entries.clone(),
-            dpi,
-            dark_mode,
-            detected_bg: None,
-            min_width_px,
-            item_height_px,
-            edge_pad_px,
-            base_logfont,
-        });
+    let mut rows = Vec::with_capacity(items.len());
+    let mut y = pad_px;
+    for (idx, entry) in items.iter().enumerate() {
+        match entry {
+            PopupEntry::Item { .. } => {
+                rows.push(RowLayout {
+                    entry_index: idx,
+                    top: y,
+                    bottom: y + row_h,
+                    selectable: true,
+                });
+                y += row_h;
+            }
+            PopupEntry::Separator => {
+                rows.push(RowLayout {
+                    entry_index: idx,
+                    top: y,
+                    bottom: y + sep_h,
+                    selectable: false,
+                });
+                y += sep_h;
+            }
+        }
+    }
+    let menu_h = y + pad_px;
+
+    let (win_x, win_y) = clamp_popup_position((pt.x, pt.y - menu_h), (menu_w, menu_h), pt, scale);
+
+    ensure_popup_class_registered();
+
+    let mut state = Box::new(PopupState {
+        items,
+        rows,
+        scale,
+        pad_px,
+        text_pad_x,
+        colors,
+        base_logfont,
+        hovered: None,
+        pressed: None,
+        tracking_leave: false,
+        armed: false,
+        chosen: None,
+        done: false,
     });
-    let _guard = ActiveMenuGuard;
 
-    // SAFETY: standard Win32 TrackPopupMenuEx with native MF_SEPARATOR and
-    // MFT_OWNERDRAW text items backed by live `#32768` UxTheme rendering.
+    // SAFETY: creates and drives a transient Win11 DWM-rounded WS_POPUP modal menu.
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return None;
+        };
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("AnyRemote.FluentTrayMenu"),
+            PCWSTR::null(),
+            WS_POPUP,
+            win_x,
+            win_y,
+            menu_w,
+            menu_h,
+            Some(owner),
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        ) else {
             return None;
         };
 
-        for (idx, entry) in entries.iter().enumerate() {
-            match entry {
-                PopupEntry::Separator => {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-                PopupEntry::Item { id, .. } => {
-                    let mii = MENUITEMINFOW {
-                        cbSize: size_of::<MENUITEMINFOW>() as u32,
-                        fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_DATA,
-                        fType: MFT_OWNERDRAW,
-                        fState: MFS_ENABLED,
-                        wID: *id as u32,
-                        dwItemData: idx,
-                        ..Default::default()
-                    };
-                    let _ = InsertMenuItemW(menu, idx as u32, true, &mii);
-                }
-            }
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let dark_val = BOOL::from(colors.dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_val).cast(),
+            size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const colors.border_dwm).cast(),
+            size_of::<COLORREF>() as u32,
+        );
+
+        let state_ptr: *mut PopupState = &mut *state;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        state.armed = true;
+
+        let mut msg = MSG::default();
+        while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
-        let _ = SetForegroundWindow(owner);
-        let chosen = TrackPopupMenuEx(menu, flags | TPM_RETURNCMD.0, x, y, owner, None);
-        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-
-        (chosen.0 > 0).then_some(chosen.0 as usize)
+        let chosen = state.chosen;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+        chosen.and_then(command_from_id)
     }
 }
 
-unsafe extern "system" fn menu_host_wnd_proc(
+fn clamp_popup_position(
+    raw: (i32, i32),
+    size: (i32, i32),
+    anchor: POINT,
+    scale: f32,
+) -> (i32, i32) {
+    let (raw_x, raw_y) = raw;
+    let (w, h) = size;
+    let margin = (4.0 * scale).round() as i32;
+    // SAFETY: queries monitor bounds containing the anchor point.
+    unsafe {
+        let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return (raw_x, raw_y);
+        }
+        let bounds = mi.rcMonitor;
+        let min_x = bounds.left + margin;
+        let max_x = (bounds.right - margin - w).max(min_x);
+        let min_y = bounds.top + margin;
+        let max_y = (bounds.bottom - margin - h).max(min_y);
+        (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: GWLP_USERDATA holds the live PopupState pointer for this modal popup.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState };
+    if ptr.is_null() {
+        // SAFETY: default Win32 message handling before/after userdata attachment.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: pointer remains valid for the lifetime of the synchronous modal loop.
+    let state = unsafe { &mut *ptr };
+
     match msg {
-        WM_MEASUREITEM => {
-            if handle_measure_item(hwnd, lparam) {
-                return LRESULT(1);
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE => {
+            if state.armed && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                state.done = true;
             }
+            LRESULT(0)
         }
-        WM_DRAWITEM => {
-            if handle_draw_item(lparam) {
-                return LRESULT(1);
+        WM_KILLFOCUS => {
+            if state.armed {
+                state.done = true;
             }
+            LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
-            enable_dark_mode_menus();
-        }
-        _ => {}
-    }
-    // SAFETY: forwards unhandled messages to default Win32 window procedure.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-fn handle_measure_item(hwnd: HWND, lparam: LPARAM) -> bool {
-    if lparam.0 == 0 {
-        return false;
-    }
-
-    ACTIVE_MENU.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(active) = borrow.as_ref() else {
-            return false;
-        };
-
-        // SAFETY: `lparam` is a valid writable `MEASUREITEMSTRUCT*` during `WM_MEASUREITEM`.
-        let mis = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
-        let Some(PopupEntry::Item {
-            label, font_face, ..
-        }) = active.items.get(mis.itemData)
-        else {
-            return false;
-        };
-
-        let scale = active.dpi as f32 / 96.0;
-        let text_w = measure_text_width(hwnd, label, &active.base_logfont, font_face);
-        let pad_x = (HORIZONTAL_PAD_DIP * scale).round() as u32;
-        // Win32 automatically adds `SM_CXMENUCHECK` to owner-draw `itemWidth`.
-        // SAFETY: read-only DPI-scaled system metric query.
-        let sys_check_w = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, active.dpi) }.max(0) as u32;
-        let desired_total_w = (pad_x * 2 + text_w).max(active.min_width_px);
-        let (top_pad, bottom_pad) = edge_padding(mis.itemData, active.items.len(), active.edge_pad_px);
-        mis.itemWidth = desired_total_w.saturating_sub(sys_check_w);
-        mis.itemHeight = active.item_height_px + (top_pad + bottom_pad).max(0) as u32;
-        true
-    })
-}
-
-fn edge_padding(index: usize, total: usize, edge_pad_px: i32) -> (i32, i32) {
-    let top = if index == 0 { edge_pad_px } else { 0 };
-    let bottom = if total > 0 && index + 1 == total {
-        edge_pad_px
-    } else {
-        0
-    };
-    (top, bottom)
-}
-
-fn handle_draw_item(lparam: LPARAM) -> bool {
-    if lparam.0 == 0 {
-        return false;
-    }
-
-    ACTIVE_MENU.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let Some(active) = borrow.as_mut() else {
-            return false;
-        };
-
-        // SAFETY: `lparam` is a valid readable `DRAWITEMSTRUCT*` during `WM_DRAWITEM`.
-        let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
-        let Some(PopupEntry::Item {
-            label, font_face, ..
-        }) = active.items.get(dis.itemData).cloned()
-        else {
-            return false;
-        };
-
-        let hdc = dis.hDC;
-        let rc = dis.rcItem;
-        let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
-
-        // Sample the untouched `#32768` menu surface pixel on the very first
-        // unselected draw so every row matches the real OS menu base with zero
-        // seam in dark, Win11 light, and classic light themes.
-        if active.detected_bg.is_none() && !selected {
-            // SAFETY: reads one pixel inside User32's valid menu item DC.
-            let sampled = unsafe { GetPixel(hdc, rc.left + 1, rc.top + 1) };
-            if sampled.0 != CLR_INVALID {
-                active.dark_mode = color_luma(sampled) < 128;
-                active.detected_bg = Some(sampled);
-            }
-        }
-
-        let scale = active.dpi as f32 / 96.0;
-        let dark_mode = active.dark_mode;
-        let detected_bg = active.detected_bg;
-        let (top_pad, bottom_pad) = edge_padding(dis.itemData, active.items.len(), active.edge_pad_px);
-        let content_rc = RECT {
-            left: rc.left,
-            top: rc.top + top_pad,
-            right: rc.right,
-            bottom: (rc.bottom - bottom_pad).max(rc.top + top_pad + 1),
-        };
-        let theme_class = if dark_mode {
-            w!("DarkMode_ImmersiveStart::Menu")
-        } else {
-            w!("ImmersiveStart::Menu")
-        };
-        let (fallback_bg, fallback_hot, fg) = if dark_mode {
-            (rgb(44, 44, 44), rgb(53, 53, 53), rgb(255, 255, 255))
-        } else {
-            (rgb(249, 249, 249), rgb(228, 228, 228), rgb(0, 0, 0))
-        };
-
-        // SAFETY: native UxTheme + GDI drawing into Win32 menu item DC (`dis.hDC`).
-        unsafe {
-            let theme = OpenThemeData(None, theme_class);
-            let has_theme = !theme.is_invalid();
-
-            if let Some(bg_col) = detected_bg {
-                let bg_brush = CreateSolidBrush(bg_col);
-                let _ = FillRect(hdc, &rc, bg_brush);
-                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-            } else if !has_theme
-                || DrawThemeBackground(theme, hdc, MENU_POPUPITEM, MPI_NORMAL, &rc, None).is_err()
-            {
-                let bg_brush = CreateSolidBrush(fallback_bg);
-                let _ = FillRect(hdc, &rc, bg_brush);
-                let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-            }
-
-            if selected {
-                // `ImmersiveStart::Menu` `MPI_HOT` already bakes ~3.5 dip
-                // horizontal inset into its native pill bitmap; passing
-                // `content_rc` directly aligns left/right with our top/bottom
-                // `edge_pad_px` so all four borders around the pill match.
-                let light_classic_base =
-                    !dark_mode && detected_bg.is_some_and(|c| color_luma(c) < 245);
-                let hot_drawn = !light_classic_base
-                    && has_theme
-                    && DrawThemeBackground(theme, hdc, MENU_POPUPITEM, MPI_HOT, &content_rc, None)
-                        .is_ok();
-
-                if !hot_drawn {
-                    let inset_x = (3.0 * scale).round() as i32;
-                    let inset_y = (1.0 * scale).round() as i32;
-                    let hot_rc = RECT {
-                        left: content_rc.left + inset_x,
-                        top: content_rc.top + inset_y,
-                        right: (content_rc.right - inset_x).max(content_rc.left + inset_x + 1),
-                        bottom: (content_rc.bottom - inset_y).max(content_rc.top + inset_y + 1),
-                    };
-                    let hot_col = if light_classic_base {
-                        rgb(224, 224, 224)
-                    } else {
-                        fallback_hot
-                    };
-                    let pen = CreatePen(PS_SOLID, 1, hot_col);
-                    let brush = CreateSolidBrush(hot_col);
-                    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-                    let rad = (8.0 * scale).round() as i32;
-                    let _ = RoundRect(
-                        hdc,
-                        hot_rc.left,
-                        hot_rc.top,
-                        hot_rc.right,
-                        hot_rc.bottom,
-                        rad,
-                        rad,
-                    );
-                    let _ = SelectObject(hdc, old_brush);
-                    let _ = SelectObject(hdc, old_pen);
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
-                    let _ = DeleteObject(HGDIOBJ(pen.0));
+        WM_MOUSEMOVE => {
+            if !state.tracking_leave {
+                state.tracking_leave = true;
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: registers WM_MOUSELEAVE tracking on this owned popup HWND.
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
                 }
             }
-
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, fg);
-
-            let font = create_font_from_base(&active.base_logfont, font_face);
-            let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-
-            let pad_x = (HORIZONTAL_PAD_DIP * scale).round() as i32;
-            let mut text_rc = RECT {
-                left: content_rc.left + pad_x,
-                top: content_rc.top,
-                right: (content_rc.right - pad_x).max(content_rc.left + pad_x),
-                bottom: content_rc.bottom,
-            };
-            let mut text_u16: Vec<u16> = label.encode_utf16().collect();
-            let _ = DrawTextW(
-                hdc,
-                &mut text_u16,
-                &mut text_rc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-
-            let _ = SelectObject(hdc, old_font);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-
-            if has_theme {
-                let _ = CloseThemeData(theme);
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut crc = RECT::default();
+            // SAFETY: reads client dimensions of owned popup HWND.
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut crc);
             }
+            let next = state.hit_test(x, y, crc.right - crc.left);
+            if next != state.hovered {
+                state.hovered = next;
+                // SAFETY: requests repaint of owned popup HWND.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
         }
-        true
-    })
+        WM_MOUSELEAVE => {
+            state.tracking_leave = false;
+            if state.hovered.is_some() || state.pressed.is_some() {
+                state.hovered = None;
+                state.pressed = None;
+                // SAFETY: requests repaint of owned popup HWND.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut crc = RECT::default();
+            // SAFETY: reads client dimensions of owned popup HWND.
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut crc);
+            }
+            state.pressed = state.hit_test(x, y, crc.right - crc.left);
+            // SAFETY: requests repaint of owned popup HWND.
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut crc = RECT::default();
+            // SAFETY: reads client dimensions of owned popup HWND.
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut crc);
+            }
+            let hit = state.hit_test(x, y, crc.right - crc.left);
+            let pressed = state.pressed.take();
+            if let Some(row_idx) = hit
+                && (pressed.is_none() || pressed == Some(row_idx))
+            {
+                state.activate_row(row_idx);
+            } else {
+                // SAFETY: requests repaint of owned popup HWND.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                state.done = true;
+            } else if vk == VK_DOWN.0 {
+                state.move_selection(1);
+                // SAFETY: requests repaint of owned popup HWND.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if vk == VK_UP.0 {
+                state.move_selection(-1);
+                // SAFETY: requests repaint of owned popup HWND.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if (vk == VK_RETURN.0 || vk == VK_SPACE.0)
+                && let Some(row_idx) = state.hovered
+            {
+                state.activate_row(row_idx);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            paint_popup_menu(hwnd, state);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            state.done = true;
+            // SAFETY: forwards WM_NCDESTROY to default Win32 handler.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        // SAFETY: forwards remaining messages to default Win32 handler.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
-fn native_menu_metrics(dpi: u32) -> (LOGFONTW, u32) {
+fn paint_popup_menu(hwnd: HWND, state: &PopupState) {
+    let mut ps = PAINTSTRUCT::default();
+    let mut crc = RECT::default();
+    let pad = state.pad_px;
+    let pill_r = 4.0 * state.scale; // Concentric with 8 DIP DWM outer corners (8 - 4 = 4 DIP).
+
+    // SAFETY: double-buffered software Surface + ClearType GDI text composite on WM_PAINT.
+    unsafe {
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let _ = GetClientRect(hwnd, &mut crc);
+        let w = (crc.right - crc.left).max(1) as usize;
+        let h = (crc.bottom - crc.top).max(1) as usize;
+
+        let mut surface = Surface::new(w, h);
+        surface.clear(state.colors.bg);
+
+        for (row_idx, row) in state.rows.iter().enumerate() {
+            match &state.items[row.entry_index] {
+                PopupEntry::Separator => {
+                    let sep_y = (row.top + row.bottom) / 2;
+                    surface.fill_rect_opaque(0, sep_y, w as i32, sep_y + 1, state.colors.sep);
+                }
+                PopupEntry::Item { .. } => {
+                    let is_pressed =
+                        state.pressed == Some(row_idx) && state.hovered == Some(row_idx);
+                    let is_hovered = state.hovered == Some(row_idx);
+                    if is_pressed || is_hovered {
+                        let fill = if is_pressed {
+                            state.colors.press_bg
+                        } else {
+                            state.colors.hover_bg
+                        };
+                        surface.fill_rounded_rect(
+                            pad as f32,
+                            row.top as f32,
+                            (w as i32 - pad) as f32,
+                            row.bottom as f32,
+                            pill_r,
+                            fill,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, w as i32, h as i32);
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = SetDIBitsToDevice(
+            mem_dc,
+            0,
+            0,
+            w as u32,
+            h as u32,
+            0,
+            0,
+            0,
+            h as u32,
+            surface.bgra.as_ptr().cast(),
+            &bmi,
+            DIB_RGB_COLORS,
+        );
+
+        let _ = SetBkMode(mem_dc, TRANSPARENT);
+        let _ = SetTextColor(mem_dc, state.colors.fg);
+
+        let text_left = pad + state.text_pad_x;
+        let text_right = (w as i32 - pad - state.text_pad_x).max(text_left);
+
+        for row in &state.rows {
+            if let PopupEntry::Item {
+                label, font_face, ..
+            } = &state.items[row.entry_index]
+            {
+                let font = create_font_from_base(&state.base_logfont, font_face);
+                let old_f = SelectObject(mem_dc, HGDIOBJ(font.0));
+                let mut text_rc = RECT {
+                    left: text_left,
+                    top: row.top,
+                    right: text_right,
+                    bottom: row.bottom,
+                };
+                let mut text_u16: Vec<u16> = label.encode_utf16().collect();
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut text_u16,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let _ = SelectObject(mem_dc, old_f);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+        }
+
+        let _ = BitBlt(hdc, 0, 0, w as i32, h as i32, Some(mem_dc), 0, 0, SRCCOPY);
+
+        let _ = SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn native_menu_logfont(dpi: u32) -> LOGFONTW {
     let mut ncm = NONCLIENTMETRICSW {
         cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
     };
-    // SAFETY: queries native DPI-scaled Win32 menu metrics into `ncm`.
+    // SAFETY: queries native DPI-scaled Win32 menu font metrics into `ncm`.
     let ok = unsafe {
         SystemParametersInfoForDpi(
             SPI_GETNONCLIENTMETRICS.0,
@@ -560,21 +924,19 @@ fn native_menu_metrics(dpi: u32) -> (LOGFONTW, u32) {
     }
     .is_ok();
 
-    let scale = dpi.max(96) as f32 / 96.0;
     if ok && ncm.lfMenuFont.lfHeight != 0 {
         let mut lf = ncm.lfMenuFont;
         lf.lfQuality = CLEARTYPE_QUALITY;
-        let row_h = (ncm.iMenuHeight.max(19) as f32 + 5.0 * scale).round() as u32;
-        (lf, row_h)
+        lf
     } else {
-        let lf = LOGFONTW {
+        let scale = dpi.max(96) as f32 / 96.0;
+        LOGFONTW {
             lfHeight: -((12.0 * scale).round() as i32),
             lfWeight: 400,
             lfCharSet: DEFAULT_CHARSET,
             lfQuality: CLEARTYPE_QUALITY,
             ..Default::default()
-        };
-        (lf, (24.0 * scale).round() as u32)
+        }
     }
 }
 
@@ -612,57 +974,28 @@ unsafe fn create_font_from_base(base: &LOGFONTW, font_face: &str) -> HFONT {
     unsafe { CreateFontIndirectW(&lf) }
 }
 
-fn enable_dark_mode_menus() {
-    // SAFETY: dynamic lookup of Windows 10/11 uxtheme ordinals #135
-    // (`SetPreferredAppMode(AllowDark)`) and #136 (`FlushMenuThemes`).
-    unsafe {
-        let Ok(hmod) = LoadLibraryW(w!("uxtheme.dll")) else {
-            return;
-        };
-        if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
-            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc_ptr);
-            let _ = set_mode(1); // AllowDark
-        }
-        if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
-            let flush: unsafe extern "system" fn() = std::mem::transmute(proc_ptr);
-            flush();
-        }
-        let _ = FreeLibrary(hmod);
-    }
+fn system_uses_light_theme() -> bool {
+    read_personalize_dword(w!("SystemUsesLightTheme"))
+        .or_else(|| read_personalize_dword(w!("AppsUseLightTheme")))
+        .is_none_or(|value| value != 0)
 }
 
-fn allow_dark_mode_for_window(hwnd: HWND) {
-    // SAFETY: dynamic lookup of Windows 10/11 uxtheme ordinal #133
-    // (`AllowDarkModeForWindow`).
-    unsafe {
-        let Ok(hmod) = LoadLibraryW(w!("uxtheme.dll")) else {
-            return;
-        };
-        if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(133usize as *const u8)) {
-            let allow_dark: unsafe extern "system" fn(HWND, BOOL) -> BOOL =
-                std::mem::transmute(proc_ptr);
-            let _ = allow_dark(hwnd, BOOL(1));
-        }
-        let _ = FreeLibrary(hmod);
-    }
-}
-
-fn apps_use_dark_mode() -> bool {
-    let mut data: u32 = 1;
+fn read_personalize_dword(name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: reads HKCU AppsUseLightTheme DWORD into a stack u32.
+    // SAFETY: reads a 4-byte REG_DWORD from HKCU Personalize into a stack u32.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("AppsUseLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
-            Some((&raw mut data).cast()),
+            Some((&raw mut value).cast()),
             Some(&mut size),
         )
     };
-    status.is_ok() && data == 0
+    (status.0 == 0 && size == size_of::<u32>() as u32).then_some(value)
 }
 
 fn monitor_dpi_at(point: POINT) -> u32 {
@@ -727,14 +1060,6 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-#[inline]
-const fn color_luma(c: COLORREF) -> u32 {
-    let r = c.0 & 0xFF;
-    let g = (c.0 >> 8) & 0xFF;
-    let b = (c.0 >> 16) & 0xFF;
-    (r * 299 + g * 587 + b * 114) / 1000
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,10 +1072,6 @@ mod tests {
         assert_eq!(command_from_id(CMD_SETTINGS), Some(TrayCommand::OpenSettings));
         assert_eq!(command_from_id(CMD_QUIT), Some(TrayCommand::Quit));
         assert_eq!(command_from_id(0), None);
-        assert_eq!(edge_padding(0, 4, 6), (6, 0));
-        assert_eq!(edge_padding(2, 4, 6), (0, 0));
-        assert_eq!(edge_padding(3, 4, 6), (0, 6));
-        assert_eq!(edge_padding(0, 1, 6), (6, 6));
     }
 
     #[test]
@@ -810,5 +1131,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn popup_state_hit_test_and_keyboard_navigation_skip_separators() {
+        let mut state = PopupState {
+            items: menu_entries(UiLocale::ZhCn),
+            rows: vec![
+                RowLayout {
+                    entry_index: 0,
+                    top: 4,
+                    bottom: 32,
+                    selectable: true,
+                },
+                RowLayout {
+                    entry_index: 1,
+                    top: 32,
+                    bottom: 41,
+                    selectable: false,
+                },
+                RowLayout {
+                    entry_index: 2,
+                    top: 41,
+                    bottom: 69,
+                    selectable: true,
+                },
+                RowLayout {
+                    entry_index: 3,
+                    top: 69,
+                    bottom: 97,
+                    selectable: true,
+                },
+            ],
+            scale: 1.0,
+            pad_px: 4,
+            text_pad_x: 12,
+            colors: ThemeColors::fluent(false),
+            base_logfont: LOGFONTW::default(),
+            hovered: None,
+            pressed: None,
+            tracking_leave: false,
+            armed: true,
+            chosen: None,
+            done: false,
+        };
+
+        assert_eq!(state.hit_test(2, 16, 140), None);
+        assert_eq!(state.hit_test(20, 16, 140), Some(0));
+        assert_eq!(state.hit_test(20, 36, 140), None);
+        assert_eq!(state.hit_test(20, 50, 140), Some(2));
+
+        state.move_selection(1);
+        assert_eq!(state.hovered, Some(0));
+        state.move_selection(1);
+        assert_eq!(state.hovered, Some(2));
+        state.move_selection(1);
+        assert_eq!(state.hovered, Some(3));
+        state.move_selection(1);
+        assert_eq!(state.hovered, Some(0));
+        state.move_selection(-1);
+        assert_eq!(state.hovered, Some(3));
+
+        state.activate_row(3);
+        assert_eq!(state.chosen, Some(CMD_QUIT));
+        assert!(state.done);
     }
 }
