@@ -904,6 +904,10 @@
 
 262. [user] 确认将 NSIS 安装包及向导对话框图标替换为 AnyRemote 品牌视觉，并重打最新 ARM64 安装包推送至 Surface。[agent] 生成 `164×314` 蓝渐变品牌侧边栏 [nsis-sidebar.bmp](../../apps/desktop/src-tauri/icons/nsis-sidebar.bmp) 与 `150×57` 白底品牌顶栏 [nsis-header.bmp](../../apps/desktop/src-tauri/icons/nsis-header.bmp)，并在 [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json) 的 `bundle.windows.nsis` 配置 `installerIcon` / `uninstallerIcon`（复用 `icons/icon.ico`）、`sidebarImage` 与 `headerImage`。
 
+--- fe7cae5 ---
+
+263. [user] 询问凭据与配对包中证书和私钥为何未采用 Base64 编码并确认调整。[agent] 在 [tls.rs](../../crates/anyremote-session/src/transport/tls.rs) 为 `Identity` 的 `certificate` / `key` / `authority` 字段接入自定义 `base64_bytes` serde：序列化统一输出紧凑标准 Base64 字符串，反序列化同时兼容 Base64 字符串与既有磁盘上的旧版 `Vec<u8>` 整数数组，避免已配对设备失效。
+
 
 
 

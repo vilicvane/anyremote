@@ -1,5 +1,6 @@
 use crate::pairing::{PAIRING_ALPN, ServerTrust};
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use quinn::{Connection, rustls};
 use rustls::{
     DigitallySignedStruct, DistinguishedName, SignatureScheme,
@@ -8,8 +9,47 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fs, io::Write, path::Path, sync::Arc};
+
+mod base64_bytes {
+    use super::*;
+    use serde::de::{self, SeqAccess, Visitor};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct BytesOrBase64;
+
+        impl<'de> Visitor<'de> for BytesOrBase64 {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a base64 string or legacy byte array")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<u8>, E> {
+                BASE64
+                    .decode(value.trim())
+                    .map_err(|err| E::custom(format!("invalid base64: {err}")))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+
+        deserializer.deserialize_any(BytesOrBase64)
+    }
+}
 
 pub(crate) const NAME: &str = "anyremote-session";
 
@@ -21,8 +61,11 @@ pub(crate) fn session_alpn() -> Vec<u8> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
+    #[serde(with = "base64_bytes")]
     certificate: Vec<u8>,
+    #[serde(with = "base64_bytes")]
     key: Vec<u8>,
+    #[serde(with = "base64_bytes")]
     authority: Vec<u8>,
 }
 
@@ -554,6 +597,41 @@ mod tests {
         assert!(
             format!("{error:#}").to_lowercase().contains("protocol"),
             "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn identity_serializes_as_base64_and_reads_legacy_byte_arrays() -> Result<()> {
+        let original = Identity::generate_server()?;
+        let json = serde_json::to_vec_pretty(&original)?;
+        let value: serde_json::Value = serde_json::from_slice(&json)?;
+        for field in ["certificate", "key", "authority"] {
+            assert!(
+                value[field].is_string(),
+                "expected base64 string for {field}, got {}",
+                value[field]
+            );
+        }
+        let roundtrip = Identity::from_json_bytes(&json)?;
+        assert_eq!(roundtrip.certificate_der(), original.certificate_der());
+        assert_eq!(roundtrip.authority_der(), original.authority_der());
+
+        // Legacy byte-array identity files already on disk continue to load seamlessly.
+        let legacy = serde_json::json!({
+            "certificate": original.certificate,
+            "key": original.key,
+            "authority": original.authority,
+        });
+        let loaded_legacy = Identity::from_json_bytes(&serde_json::to_vec(&legacy)?)?;
+        assert_eq!(loaded_legacy.certificate_der(), original.certificate_der());
+        assert_eq!(loaded_legacy.authority_der(), original.authority_der());
+
+        assert!(
+            Identity::from_json_bytes(
+                br#"{"certificate":"not!valid!b64","key":"AQID","authority":"AQID"}"#
+            )
+            .is_err()
         );
         Ok(())
     }
