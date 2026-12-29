@@ -250,9 +250,8 @@ const zhCN = {
             ? '完成下方系统服务与登录凭据配置即可开启'
             : '';
         case 'starting':
-          return '正在启动远程会话…';
         case 'running':
-          return '等待已授权设备连接';
+          return '';
         case 'connected':
           return `已连接 ${Math.max(1, snap.activeClientCount)} 台控制设备`;
         case 'error':
@@ -653,9 +652,8 @@ const en: Messages = {
             ? 'Complete service and credential setup below to turn on.'
             : '';
         case 'starting':
-          return 'Starting remote session…';
         case 'running':
-          return 'Waiting for authorized devices.';
+          return '';
         case 'connected': {
           const count = Math.max(1, snap.activeClientCount);
           return count === 1
