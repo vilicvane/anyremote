@@ -991,17 +991,9 @@
 
 278. [user] 询问缩略图是否支持半透明，并希望去掉启动器预览卡片外围的纯色背景框。[agent] 反汇编 Windows 11 `uDWM.dll`（`CBitmapSource::Create`）确认 `DwmSetIconicThumbnail` 原生按 `GUID_WICPixelFormat32bppPBGRA`（预乘 Alpha）合成；在 [preview_bitmap.rs](../../apps/desktop/src-tauri/src/preview_bitmap.rs) 将 `blend_pixel` 升级为严格满足 `B,G,R <= A` 的预乘 `SRC_OVER`，清空 `from_launcher_card` 外围画布为全透明并仅在 `search_text_rect` 内部恢复 GDI `DrawTextW` 后的不透明 Alpha，使圆角启动器微缩卡片连同柔和半透明阴影直接悬浮在 Windows 11 亚克力预览浮层上。
 
+--- 5b9dbc8 ---
 
-
-
-
-
-
-
-
-
-
-
+279. [user] 反馈窗口模式下 Chrome 任务栏预览有多媒体控制按键而 QQ 音乐没有（桌面模式里反而是 QQ 音乐有）。[agent] 现场探针证实 Windows SMTC 为 QQ 音乐上报的 `SourceAppUserModelId` 是其开始菜单快捷方式 `QQ音乐.lnk` 上的 `Tencent.QQMusic`，而其窗口无显式 `PKEY_AppUserModel_ID`、`app_group_id` 仅按 `QQMusic.exe` 路径生成，导致 [media_controls.rs](../../apps/windows-host/src/media_controls.rs) 既未匹配 `app_group_id` 也未匹配可执行文件名。现于 [media_controls.rs](../../apps/windows-host/src/media_controls.rs) 增加通用的开始菜单 `.lnk` `PKEY_AppUserModel_ID -> IShellLinkW::GetPath` 缓存索引（按规范路径和文件名匹配）及标准 Win32 `Company.Product` 点分 AUMID 词段回退匹配（排除泛词），补齐单元测试。
 
 
 

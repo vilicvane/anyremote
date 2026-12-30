@@ -15,8 +15,12 @@ use anyhow::{Context, Result};
 use anyremote_session::{MediaControlAction, RequestId, WindowMediaControls};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
+    ffi::OsStr,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
@@ -29,21 +33,38 @@ use windows::{
         PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
     },
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{HANDLE, MAX_PATH, PROPERTYKEY, WAIT_OBJECT_0},
         System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize, IPersistFile, STGM_READ, StructuredStorage::PropVariantClear,
+            },
             Threading::{
                 CreateEventW, INFINITE, PROCESS_NAME_WIN32, QueryFullProcessImageNameW, SetEvent,
                 WaitForSingleObject,
             },
         },
+        UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, ShellLink},
     },
-    core::PWSTR,
+    core::{GUID, Interface, PCWSTR, PWSTR},
+};
+
+const MAX_START_MENU_SHORTCUTS: usize = 512;
+const MAX_START_MENU_DEPTH: usize = 4;
+
+// `PKEY_AppUserModel_ID` = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
+const PKEY_AUMID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RawMediaSession {
     pub source_aumid: String,
+    /// Canonical target executable path resolved from a Start Menu `.lnk`
+    /// whose `PKEY_AppUserModel_ID` matches `source_aumid` (e.g.
+    /// `Tencent.QQMusic` -> `...\QQMusic.exe`).
+    pub resolved_target_path: Option<PathBuf>,
     pub playing: bool,
     pub can_previous: bool,
     pub can_play_pause: bool,
@@ -338,33 +359,85 @@ fn strip_exe_suffix(name: &str) -> &str {
     }
 }
 
+fn is_generic_aumid_segment(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "app"
+            | "application"
+            | "client"
+            | "desktop"
+            | "exe"
+            | "helper"
+            | "main"
+            | "media"
+            | "music"
+            | "player"
+            | "service"
+            | "tray"
+            | "win"
+            | "win32"
+            | "windows"
+    )
+}
+
+fn dotted_aumid_matches_exe_stem(aumid: &str, exe_stem: &str) -> bool {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('!')
+        || trimmed.contains('\\')
+        || !trimmed.contains('.')
+    {
+        return false;
+    }
+    trimmed.split('.').any(|segment| {
+        let seg = segment.trim();
+        seg.len() >= 3 && !is_generic_aumid_segment(seg) && seg.eq_ignore_ascii_case(exe_stem)
+    })
+}
+
 fn session_matches_window(
     session: &RawMediaSession,
     session_group_id: Option<&str>,
+    resolved_exe_group_id: Option<&str>,
     window: &WindowMatchCandidate,
 ) -> bool {
-    // 1. Exact Windows taskbar group token match (explicit AUMID / packaged UWP / Chrome / Edge).
-    if let (Some(sg), Some(wg)) = (session_group_id, window.app_group_id.as_deref())
-        && sg == wg
+    // 1. Exact Windows taskbar group token match (explicit AUMID / packaged UWP / Chrome / Edge)
+    //    or canonical executable path resolved from the app's Start Menu shortcut.
+    if let Some(wg) = window.app_group_id.as_deref()
+        && (session_group_id == Some(wg) || resolved_exe_group_id == Some(wg))
     {
         return true;
     }
-    // 2. Executable filename match (handles classic 32-bit/64-bit Win32 apps like QQMusic.exe
-    //    and KnownFolder AUMIDs like `{GUID}\App\foo.exe`).
-    if let (Some(aumid_exe), Some(win_exe)) = (
-        aumid_exe_basename(&session.source_aumid),
-        window.exe_filename.as_deref(),
-    ) && aumid_exe.eq_ignore_ascii_case(win_exe)
-    {
-        return true;
-    }
-    // 3. Fallback stem match (e.g. AUMID="Chrome" vs exe="chrome.exe" when window has no PKEY AUMID).
-    let aumid_stem = strip_exe_suffix(session.source_aumid.trim());
-    if !aumid_stem.is_empty() && !aumid_stem.contains('!') && !aumid_stem.contains('\\') {
-        if let Some(win_exe) = window.exe_filename.as_deref()
-            && strip_exe_suffix(win_exe).eq_ignore_ascii_case(aumid_stem)
+    // 2. Executable filename match from either the Start Menu `.lnk` target or a
+    //    KnownFolder / raw `.exe` SMTC AUMID.
+    if let Some(win_exe) = window.exe_filename.as_deref() {
+        if let Some(resolved_exe) = session
+            .resolved_target_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(OsStr::to_str)
+            && resolved_exe.eq_ignore_ascii_case(win_exe)
         {
             return true;
+        }
+        if let Some(aumid_exe) = aumid_exe_basename(&session.source_aumid)
+            && aumid_exe.eq_ignore_ascii_case(win_exe)
+        {
+            return true;
+        }
+    }
+    // 3. Fallback stem match (e.g. AUMID="Chrome" vs exe="chrome.exe", or
+    //    standard Win32 `Company.Product` AUMIDs like `Tencent.QQMusic` /
+    //    `Netease.CloudMusic` vs `QQMusic.exe` / `cloudmusic.exe`).
+    let aumid_stem = strip_exe_suffix(session.source_aumid.trim());
+    if !aumid_stem.is_empty() && !aumid_stem.contains('!') && !aumid_stem.contains('\\') {
+        if let Some(win_exe) = window.exe_filename.as_deref() {
+            let exe_stem = strip_exe_suffix(win_exe);
+            if exe_stem.eq_ignore_ascii_case(aumid_stem)
+                || dotted_aumid_matches_exe_stem(&session.source_aumid, exe_stem)
+            {
+                return true;
+            }
         }
         if let Some(app_name) = window.app_name.as_deref()
             && app_name.eq_ignore_ascii_case(aumid_stem)
@@ -389,6 +462,10 @@ pub(crate) fn resolve_window_controls(
             continue;
         }
         let session_group = taskbar_group_id(Some(&session.source_aumid), None, None);
+        let resolved_exe_group = session
+            .resolved_target_path
+            .as_deref()
+            .and_then(|path| taskbar_group_id(None, None, Some(path)));
         for candidate in candidates {
             if controls.len() >= 64 {
                 break;
@@ -396,7 +473,12 @@ pub(crate) fn resolve_window_controls(
             if candidate.window_id == 0 || seen_windows.contains(&candidate.window_id) {
                 continue;
             }
-            if session_matches_window(session, session_group.as_deref(), candidate) {
+            if session_matches_window(
+                session,
+                session_group.as_deref(),
+                resolved_exe_group.as_deref(),
+                candidate,
+            ) {
                 seen_windows.insert(candidate.window_id);
                 aumids.insert(candidate.window_id, session.source_aumid.clone());
                 controls.push(WindowMediaControls {
@@ -413,6 +495,105 @@ pub(crate) fn resolve_window_controls(
     }
     controls.sort_unstable_by_key(|item| item.window_id);
     (controls, aumids)
+}
+
+#[derive(Default)]
+struct ShortcutTargetIndex {
+    entries: Option<HashMap<String, PathBuf>>,
+}
+
+impl ShortcutTargetIndex {
+    fn resolve(&mut self, aumid: &str) -> Option<PathBuf> {
+        let key = aumid.trim().to_ascii_lowercase();
+        if key.is_empty() || key.contains('!') || key.contains('\\') {
+            return None;
+        }
+        let map = self.entries.get_or_insert_with(scan_start_menu_targets);
+        map.get(&key).cloned()
+    }
+}
+
+fn scan_start_menu_targets() -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    let mut visited = 0usize;
+    let roots = [
+        std::env::var_os("ProgramData")
+            .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
+        std::env::var_os("APPDATA")
+            .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
+    ];
+    for root in roots.into_iter().flatten() {
+        scan_shortcut_dir(&root, 0, &mut visited, &mut map);
+    }
+    map
+}
+
+fn scan_shortcut_dir(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    map: &mut HashMap<String, PathBuf>,
+) {
+    if depth > MAX_START_MENU_DEPTH || *visited >= MAX_START_MENU_SHORTCUTS {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *visited >= MAX_START_MENU_SHORTCUTS {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            scan_shortcut_dir(&path, depth + 1, visited, map);
+        } else if path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+        {
+            *visited += 1;
+            if let Some((aumid, target)) = read_shortcut_aumid_and_target(&path) {
+                map.entry(aumid.to_ascii_lowercase()).or_insert(target);
+            }
+        }
+    }
+}
+
+fn read_shortcut_aumid_and_target(path: &Path) -> Option<(String, PathBuf)> {
+    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: reads standard Shell link metadata from an existing `.lnk` file on an initialized COM thread.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(path_w.as_ptr()), STGM_READ).ok()?;
+
+        let store: IPropertyStore = link.cast().ok()?;
+        let mut pv = store.GetValue(&PKEY_AUMID).ok()?;
+        let aumid = (!pv.is_empty()).then(|| pv.to_string());
+        let _ = PropVariantClear(&mut pv);
+        let aumid = aumid?.trim().to_owned();
+        if aumid.is_empty() {
+            return None;
+        }
+
+        let mut target_buf = [0u16; MAX_PATH as usize * 2];
+        link.GetPath(&mut target_buf, std::ptr::null_mut(), 0)
+            .ok()?;
+        let len = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        if len == 0 {
+            return None;
+        }
+        let target_str = String::from_utf16(&target_buf[..len]).ok()?;
+        let trimmed = target_str.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some((aumid, PathBuf::from(trimmed)))
+    }
 }
 
 fn create_auto_reset_event() -> Result<OwnedHandle> {
@@ -462,6 +643,7 @@ fn read_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     wake: &Arc<OwnedHandle>,
     bound: &mut Vec<BoundSession>,
+    shortcuts: &mut ShortcutTargetIndex,
 ) -> Vec<RawMediaSession> {
     bound.clear();
     let Ok(list) = manager.GetSessions() else {
@@ -549,8 +731,10 @@ fn read_sessions(
                 (title, artist)
             })
             .unwrap_or((None, None));
+        let resolved_target_path = shortcuts.resolve(&aumid_str);
         results.push(RawMediaSession {
             source_aumid: aumid_str,
+            resolved_target_path,
             playing: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
             can_previous,
             can_play_pause,
@@ -721,6 +905,7 @@ fn run_worker(
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let mut watchers: BTreeSet<u64> = BTreeSet::new();
     let mut manager: Option<ManagerState> = None;
+    let mut shortcuts = ShortcutTargetIndex::default();
     let mut last_sessions: Vec<RawMediaSession> = Vec::new();
     let mut shutdown = false;
 
@@ -781,7 +966,12 @@ fn run_worker(
                             }
                         }
                         let sessions = if allowed && let Some(state) = &mut manager {
-                            let s = read_sessions(&state.manager, &wake, &mut state.bound_sessions);
+                            let s = read_sessions(
+                                &state.manager,
+                                &wake,
+                                &mut state.bound_sessions,
+                                &mut shortcuts,
+                            );
                             last_sessions = s.clone();
                             s
                         } else {
@@ -843,7 +1033,12 @@ fn run_worker(
                 manager = Some(state);
             }
             if let Some(state) = &mut manager {
-                let sessions = read_sessions(&state.manager, &wake, &mut state.bound_sessions);
+                let sessions = read_sessions(
+                    &state.manager,
+                    &wake,
+                    &mut state.bound_sessions,
+                    &mut shortcuts,
+                );
                 if sessions != last_sessions {
                     last_sessions = sessions.clone();
                     push_outcome(MediaControlsOutcome::SessionsChanged {
@@ -883,6 +1078,7 @@ mod tests {
         let sessions = vec![
             RawMediaSession {
                 source_aumid: "QQMusic.exe".into(),
+                resolved_target_path: None,
                 playing: true,
                 can_previous: true,
                 can_play_pause: true,
@@ -892,6 +1088,7 @@ mod tests {
             },
             RawMediaSession {
                 source_aumid: "Chrome".into(),
+                resolved_target_path: None,
                 playing: false,
                 can_previous: false,
                 can_play_pause: true,
@@ -901,6 +1098,7 @@ mod tests {
             },
             RawMediaSession {
                 source_aumid: spotify_aumid.into(),
+                resolved_target_path: None,
                 playing: true,
                 can_previous: true,
                 can_play_pause: true,
@@ -992,6 +1190,7 @@ mod tests {
             RawMediaSession {
                 source_aumid: "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\VideoLAN\\VLC\\vlc.exe"
                     .into(),
+                resolved_target_path: None,
                 playing: true,
                 can_previous: false,
                 can_play_pause: true,
@@ -1001,6 +1200,7 @@ mod tests {
             },
             RawMediaSession {
                 source_aumid: "Muted.exe".into(),
+                resolved_target_path: None,
                 playing: false,
                 can_previous: false,
                 can_play_pause: false,
@@ -1029,5 +1229,76 @@ mod tests {
         assert_eq!(controls[0].window_id, 55);
         assert!(aumids.contains_key(&55));
         assert!(!aumids.contains_key(&56));
+    }
+
+    #[test]
+    fn matches_dotted_vendor_aumids_and_shortcut_resolved_targets() {
+        let sessions = vec![
+            // Dotted Win32 AUMID matched via product segment even without shortcut path.
+            RawMediaSession {
+                source_aumid: "Tencent.QQMusic".into(),
+                resolved_target_path: None,
+                playing: true,
+                can_previous: true,
+                can_play_pause: true,
+                can_next: true,
+                title: Some("Track 1".into()),
+                artist: Some("Artist 1".into()),
+            },
+            // Arbitrary shortcut AUMID whose name differs completely from the EXE,
+            // matched via Start Menu `.lnk` target resolution.
+            RawMediaSession {
+                source_aumid: "Vendor.CustomAlias".into(),
+                resolved_target_path: Some(PathBuf::from(r"C:\Apps\AudioDeck\deck_main.exe")),
+                playing: false,
+                can_previous: false,
+                can_play_pause: true,
+                can_next: false,
+                title: None,
+                artist: None,
+            },
+        ];
+        let candidates = vec![
+            WindowMatchCandidate {
+                window_id: 71,
+                app_group_id: taskbar_group_id(
+                    None,
+                    None,
+                    Some(Path::new(
+                        r"C:\Program Files (x86)\Tencent\QQMusic\QQMusic2293\QQMusic.exe",
+                    )),
+                ),
+                app_name: Some("QQ音乐 听我想听".into()),
+                exe_filename: Some("QQMusic.exe".into()),
+            },
+            WindowMatchCandidate {
+                window_id: 72,
+                app_group_id: taskbar_group_id(
+                    None,
+                    None,
+                    Some(Path::new(r"C:\Apps\AudioDeck\deck_main.exe")),
+                ),
+                app_name: Some("Audio Deck".into()),
+                exe_filename: Some("deck_main.exe".into()),
+            },
+            // Generic segment like `.Player` must NOT falsely match unrelated `player.exe`.
+            WindowMatchCandidate {
+                window_id: 73,
+                app_group_id: None,
+                app_name: Some("Player".into()),
+                exe_filename: Some("player.exe".into()),
+            },
+        ];
+
+        let (controls, aumids) = resolve_window_controls(&sessions, &candidates);
+        assert_eq!(controls.len(), 2);
+        assert_eq!(controls[0].window_id, 71);
+        assert_eq!(controls[1].window_id, 72);
+        assert_eq!(aumids.get(&71).map(String::as_str), Some("Tencent.QQMusic"));
+        assert_eq!(
+            aumids.get(&72).map(String::as_str),
+            Some("Vendor.CustomAlias")
+        );
+        assert!(!aumids.contains_key(&73));
     }
 }
