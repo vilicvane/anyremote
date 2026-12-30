@@ -25,8 +25,8 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use windows::{
     Win32::{
         Foundation::{
-            COLORREF, E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
-            GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+            COLORREF, E_FAIL, ERROR_CLASS_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, GetLastError,
+            HWND, LPARAM, LRESULT, WPARAM,
         },
         Graphics::Dwm::{
             DWMNCRP_DISABLED, DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK,
@@ -54,8 +54,8 @@ use windows::{
                 SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
                 WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL,
                 WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_QUERYOPEN, WM_SETTINGCHANGE,
-                WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU,
+                WM_SYSCOMMAND, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+                WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -280,19 +280,16 @@ impl RemoteAnchor {
     }
 }
 
-const RETIRED_PROXY_DESTROY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
-
 thread_local! {
     static ANCHORS: RefCell<BTreeMap<String, Rc<RemoteAnchor>>> = const { RefCell::new(BTreeMap::new()) };
     static WATCH_CTX: RefCell<Option<Rc<WatchContext>>> = const { RefCell::new(None) };
-    static RETIRED_PROXIES: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
 fn flush_shell_tray_queue() {
-    // SAFETY: `ITaskbarList3` posts messages asynchronously to `Shell_TrayWnd`.
-    // A bounded `WM_NULL` barrier ensures Explorer has dequeued `RegisterTab`,
-    // `SetTabOrder`, and `UnregisterTab` before we invalidate DWM bitmaps or
-    // destroy retired proxy HWNDs, while aborting quickly if Explorer is busy.
+    // SAFETY: `ITaskbarList` posts messages asynchronously to `Shell_TrayWnd`.
+    // A bounded `WM_NULL` barrier ensures Explorer has dequeued `AddTab` /
+    // `DeleteTab` (and updated `TaskGroup::m_thumbnails`) before we invalidate
+    // DWM bitmaps or destroy retired proxy HWNDs.
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
             && !tray.is_invalid()
@@ -317,42 +314,6 @@ fn destroy_retired_hwnd(hwnd: HWND) {
             let _ = DestroyWindow(hwnd);
         }
     }
-}
-
-fn drain_retired_proxies() {
-    let hwnds = RETIRED_PROXIES.with_borrow_mut(std::mem::take);
-    for hwnd in hwnds {
-        destroy_retired_hwnd(hwnd);
-    }
-}
-
-fn schedule_retired_destroy(hwnd: HWND) {
-    if hwnd.is_invalid() {
-        return;
-    }
-    let Some(app) = WATCH_CTX.with_borrow(|slot| slot.as_ref().map(|ctx| ctx.app.clone())) else {
-        destroy_retired_hwnd(hwnd);
-        return;
-    };
-    RETIRED_PROXIES.with_borrow_mut(|list| list.push(hwnd));
-    let raw = hwnd.0 as usize;
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(RETIRED_PROXY_DESTROY_DELAY).await;
-        let _ = app.run_on_main_thread(move || {
-            let target = HWND(raw as *mut _);
-            let removed = RETIRED_PROXIES.with_borrow_mut(|list| {
-                if let Some(pos) = list.iter().position(|&h| h == target) {
-                    list.swap_remove(pos);
-                    true
-                } else {
-                    false
-                }
-            });
-            if removed {
-                destroy_retired_hwnd(target);
-            }
-        });
-    });
 }
 
 fn anchor_for_backend(backend_id: &str) -> Option<Rc<RemoteAnchor>> {
@@ -561,7 +522,6 @@ pub(in crate::shell) fn shutdown() {
             }
         }
     }
-    drain_retired_proxies();
 }
 
 fn create_remote_anchor(
@@ -600,6 +560,7 @@ fn create_remote_anchor(
             last_click: Cell::new(None),
         });
         let raw = Box::into_raw(data);
+        let (anchor_w, anchor_h) = fit_proxy_window_size(None);
         let hwnd = match CreateWindowExW(
             remote_anchor_ex_style(),
             ANCHOR_CLASS_NAME,
@@ -607,8 +568,8 @@ fn create_remote_anchor(
             WS_POPUP,
             0,
             0,
-            1,
-            1,
+            anchor_w,
+            anchor_h,
             None,
             None,
             Some(instance.into()),
@@ -708,9 +669,9 @@ fn create_remote_anchor(
     });
     super::jumplist::register_remote_anchor(aumid, backend_id.to_owned(), has_display);
 
-    // SAFETY: reveals the 1×1 fully-transparent (`LWA_ALPHA = 0`) frameless
-    // popup anchor without activating or minimizing it onto the desktop, then
-    // mounts its taskbar button via `ITaskbarList::AddTab`.
+    // SAFETY: reveals the fully-transparent (`LWA_ALPHA = 0`) frameless popup
+    // anchor without activating or minimizing it onto the desktop, then mounts
+    // its taskbar button via `ITaskbarList::AddTab`.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -941,6 +902,7 @@ struct Target {
     alive: Arc<AtomicBool>,
     activate: Activate,
     close: ClosePreview,
+    last_activate: Cell<Option<std::time::Instant>>,
     last_close: Cell<Option<std::time::Instant>>,
 }
 
@@ -951,47 +913,40 @@ struct Proxy {
     tabs: Rc<dyn Tabs>,
 }
 
-/// Explorer may accept a tab and then refuse to order it. Keep those two
-/// operations distinct so partial registrations can always be rolled back.
+/// Top-level taskbar grouping abstraction (`ITaskbarList::AddTab` / `DeleteTab`).
+///
+/// Windows 11's XAML taskbar only removes preview cards live from
+/// `TaskGroup::m_thumbnails` for top-level taskbar items (`IsTaskTopLevelUI`),
+/// whereas `ITaskbarList3::RegisterTab` / `UnregisterTab` tabs leave blank ghost
+/// cards in open flyouts. Mounting each unmapped preview proxy via `AddTab`
+/// under the Remote anchor's `PKEY_AppUserModel_ID` keeps the Launcher card
+/// permanently mounted as item #0 (preserving the Remote's taskbar slot and
+/// colored icon) while letting individual remote window cards add and close
+/// cleanly right inside an open flyout.
 trait Tabs {
-    fn register(&self, hwnd: HWND, parent: HWND) -> Result<()>;
-    fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()>;
-    fn set_active(&self, _hwnd: HWND, _parent: HWND) {}
+    fn add(&self, hwnd: HWND) -> Result<()>;
     fn remove(&self, hwnd: HWND);
     fn flush_shell(&self) {}
-    fn defer_destroy(&self) -> bool {
-        false
-    }
 }
 
 impl Tabs for ITaskbarList3 {
-    fn register(&self, hwnd: HWND, parent: HWND) -> Result<()> {
-        // SAFETY: both handles belong to the launcher STA.
-        unsafe { self.RegisterTab(hwnd, parent) }
-    }
-    fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()> {
-        // SAFETY: the caller registered this proxy (and any non-null sibling)
-        // with the current taskbar button.
-        unsafe { self.SetTabOrder(hwnd, insert_before) }
-    }
-    fn set_active(&self, hwnd: HWND, parent: HWND) {
-        // SAFETY: called on the anchor STA with a live parent HWND and either
-        // NULL (no active tab) or a registered tab HWND.
+    fn add(&self, hwnd: HWND) -> Result<()> {
+        // SAFETY: reveals the transparent click-through proxy without
+        // activating it, then mounts it into the Remote anchor's taskbar group
+        // via their shared `PKEY_AppUserModel_ID`.
         unsafe {
-            let _ = self.SetTabActive(hwnd, parent, 0);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            self.AddTab(hwnd)
         }
     }
     fn remove(&self, hwnd: HWND) {
-        // SAFETY: the HWND is still owned and live during UnregisterTab.
-        if let Err(error) = unsafe { self.UnregisterTab(hwnd) } {
-            diagnostic!("Cannot unregister launcher preview tab: {error}");
+        // SAFETY: the HWND is still owned and live during DeleteTab.
+        if let Err(error) = unsafe { self.DeleteTab(hwnd) } {
+            diagnostic!("Cannot remove launcher preview tab: {error}");
         }
     }
     fn flush_shell(&self) {
         flush_shell_tray_queue();
-    }
-    fn defer_destroy(&self) -> bool {
-        true
     }
 }
 
@@ -1013,16 +968,6 @@ impl Proxy {
         self.unregister();
         let hwnd = self.hwnd.replace(HWND::default());
         destroy_retired_hwnd(hwnd);
-    }
-
-    fn retire_deferred(&self) {
-        self.unregister();
-        let hwnd = self.hwnd.replace(HWND::default());
-        if self.tabs.defer_destroy() {
-            schedule_retired_destroy(hwnd);
-        } else {
-            destroy_retired_hwnd(hwnd);
-        }
     }
 }
 impl Drop for Proxy {
@@ -1159,10 +1104,10 @@ impl Group {
         self.reconcile_with(available, tabs, &entries);
     }
 
-    /// Incrementally reconciles the live taskbar tab proxies against
-    /// `next_entries` without tearing down surviving HWNDs (so open taskbar
-    /// preview flyouts keep their DWM thumbnails intact while individual tabs
-    /// are closed, added, renamed, or reordered).
+    /// Incrementally reconciles the live grouped taskbar preview proxies
+    /// against `next_entries` without tearing down surviving HWNDs (so open
+    /// taskbar preview flyouts keep their DWM thumbnails intact while closed
+    /// cards disappear cleanly and newly unmapped windows append smoothly).
     fn reconcile_with(
         &self,
         available: impl Fn() -> bool,
@@ -1186,10 +1131,10 @@ impl Group {
         }
         let count = desired_entries.len();
 
-        // 1. Unregister ONLY proxies whose remote window left the unmapped
-        //    catalog, flush Shell_TrayWnd while their HWNDs are still live, and
-        //    defer DestroyWindow briefly so Windows 11 Taskbar.View.dll finishes
-        //    removing the tab from an open preview flyout before the HWND is freed.
+        // 1. Delete ONLY proxies whose remote window left the unmapped catalog,
+        //    flush Shell_TrayWnd while their HWNDs and AppUserModelIDs are
+        //    still live so Explorer removes them cleanly from TaskGroup, then
+        //    destroy the retired HWNDs immediately.
         let mut removed = Vec::new();
         {
             let mut proxies = self.proxies.borrow_mut();
@@ -1213,12 +1158,9 @@ impl Group {
             for proxy in &removed {
                 proxy.unregister();
             }
-            if !self.proxies.borrow().is_empty() {
-                tabs.set_active(HWND::default(), self.parent);
-            }
             tabs.flush_shell();
             for proxy in removed {
-                proxy.retire_deferred();
+                proxy.destroy_now();
             }
         }
         if !current() {
@@ -1231,7 +1173,13 @@ impl Group {
             .map(|e| ((e.window_id.as_str(), e.application_id.as_str()), *e))
             .collect();
         let surviving_snapshot = self.proxies.borrow().clone();
+        let mut surviving_keys: HashSet<(String, String)> =
+            HashSet::with_capacity(surviving_snapshot.len());
         for proxy in &surviving_snapshot {
+            surviving_keys.insert((
+                proxy.target.window_id.clone(),
+                proxy.target.application_id.clone(),
+            ));
             if !current() {
                 return;
             }
@@ -1265,94 +1213,17 @@ impl Group {
             return;
         }
 
-        // 3. Reorder surviving proxies with minimal SetTabOrder calls only when
-        //    their relative order actually changed.
-        let surviving_map: HashMap<(String, String), Rc<Proxy>> = self
-            .proxies
-            .borrow()
-            .iter()
-            .map(|p| {
-                (
-                    (p.target.window_id.clone(), p.target.application_id.clone()),
-                    p.clone(),
-                )
-            })
-            .collect();
-        let mut current_order: Vec<HWND> =
-            self.proxies.borrow().iter().map(|p| p.hwnd.get()).collect();
-        let desired_surviving: Vec<Rc<Proxy>> = desired_entries
-            .iter()
-            .filter_map(|e| {
-                surviving_map
-                    .get(&(e.window_id.clone(), e.application_id.clone()))
-                    .cloned()
-            })
-            .collect();
-        let desired_surviving_hwnds: Vec<HWND> =
-            desired_surviving.iter().map(|p| p.hwnd.get()).collect();
-        if current_order != desired_surviving_hwnds {
-            for i in (0..desired_surviving_hwnds.len().saturating_sub(1)).rev() {
-                if !current() {
-                    return;
-                }
-                let hwnd = desired_surviving_hwnds[i];
-                let next_hwnd = desired_surviving_hwnds[i + 1];
-                let already_before = current_order
-                    .iter()
-                    .position(|&h| h == hwnd)
-                    .zip(current_order.iter().position(|&h| h == next_hwnd))
-                    .is_some_and(|(pos, next_pos)| pos + 1 == next_pos);
-                if already_before {
-                    continue;
-                }
-                if let Err(error) = tabs.order(hwnd, next_hwnd) {
-                    diagnostic!("Cannot reorder launcher preview: {error}");
-                    continue;
-                }
-                if let Some(pos) = current_order.iter().position(|&h| h == hwnd) {
-                    current_order.remove(pos);
-                }
-                if let Some(next_pos) = current_order.iter().position(|&h| h == next_hwnd) {
-                    current_order.insert(next_pos, hwnd);
-                } else {
-                    current_order.push(hwnd);
-                }
-            }
-            if !current() {
-                return;
-            }
-            let by_hwnd: HashMap<usize, Rc<Proxy>> = desired_surviving
-                .into_iter()
-                .map(|p| (p.hwnd.get().0 as usize, p))
-                .collect();
-            let ordered_proxies: Vec<Rc<Proxy>> = current_order
-                .iter()
-                .filter_map(|h| by_hwnd.get(&(h.0 as usize)).cloned())
-                .collect();
-            self.proxies.replace(ordered_proxies);
-        }
-
-        // 4. Create, register, and place newly added entries at their exact
-        //    catalog position while respecting Explorer's per-button capacity.
+        // 3. Create and mount newly added unmapped entries into the Remote's
+        //    taskbar group (`anchor` remains permanently mounted as item #0).
         let mut added_count = 0usize;
-        let mut invalid_slot = None;
         let mut cached_added_hwnds = Vec::new();
         for (index, entry) in desired_entries.iter().enumerate() {
-            if surviving_map.contains_key(&(entry.window_id.clone(), entry.application_id.clone()))
-            {
+            if surviving_keys.contains(&(entry.window_id.clone(), entry.application_id.clone())) {
                 continue;
             }
             if !current() {
                 return;
             }
-            let insert_before = desired_entries[index + 1..]
-                .iter()
-                .find_map(|later| {
-                    surviving_map
-                        .get(&(later.window_id.clone(), later.application_id.clone()))
-                        .map(|p| p.hwnd.get())
-                })
-                .unwrap_or_default();
             let proxy = match self.create_proxy((*entry).clone(), tabs.clone()) {
                 Ok(proxy) => Rc::new(proxy),
                 Err(error) => {
@@ -1370,9 +1241,9 @@ impl Group {
                 return;
             }
             let proxy_hwnd = proxy.hwnd.get();
-            if let Err(error) = tabs.register(proxy_hwnd, self.parent) {
+            if let Err(error) = tabs.add(proxy_hwnd) {
                 diagnostic!(
-                    "Cannot register launcher preview {} of {count}: {error}",
+                    "Cannot mount launcher preview {} of {count}: {error}",
                     index + 1
                 );
                 if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
@@ -1384,35 +1255,8 @@ impl Group {
             if !current() {
                 return;
             }
-            if let Err(error) = tabs.order(proxy_hwnd, insert_before) {
-                diagnostic!(
-                    "Cannot order launcher preview {} of {count}: {error}",
-                    index + 1
-                );
-                // E_INVALIDARG can also concern an individual tab. Let another
-                // valid HWND try that slot before treating it as exhausted.
-                let slot = self.proxies.borrow().len();
-                if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
-                    || (error.code() == E_INVALIDARG && invalid_slot.replace(slot) == Some(slot))
-                {
-                    break;
-                }
-                continue;
-            }
-            if !current() {
-                return;
-            }
             let target = proxy.target.clone();
-            {
-                let mut proxies = self.proxies.borrow_mut();
-                if !insert_before.is_invalid()
-                    && let Some(pos) = proxies.iter().position(|p| p.hwnd.get() == insert_before)
-                {
-                    proxies.insert(pos, proxy);
-                } else {
-                    proxies.push(proxy);
-                }
-            }
+            self.proxies.borrow_mut().push(proxy);
             added_count += 1;
             target.alive.store(true, Ordering::Release);
             if let Some(remote) = &target.remote {
@@ -1428,7 +1272,7 @@ impl Group {
         if !cached_added_hwnds.is_empty() {
             tabs.flush_shell();
             for proxy_hwnd in cached_added_hwnds {
-                // SAFETY: proxy_hwnd was registered above and is still live on this STA.
+                // SAFETY: proxy_hwnd was mounted above and is still live on this STA.
                 let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
             }
         }
@@ -1459,7 +1303,6 @@ impl Group {
             proxy.destroy_now();
         }
         self.tabs.take();
-        drain_retired_proxies();
     }
 
     fn create_proxy(&self, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
@@ -1482,16 +1325,21 @@ impl Group {
             alive: Arc::new(AtomicBool::new(false)),
             activate: self.activate.clone(),
             close: self.close.clone(),
+            last_activate: Cell::new(None),
             last_close: Cell::new(None),
         });
         // SAFETY: the registered window class is STA-owned. WM_NCCREATE
         // retains its own Rc. The proxy owns the HWND before any fallible setup.
+        // Uses the same invisible, click-through, Alt-Tab-excluded extended
+        // style as the Remote anchor (`WS_EX_NOACTIVATE | WS_EX_LAYERED |
+        // WS_EX_TRANSPARENT` + `LWA_ALPHA = 0` + `DWMNCRP_DISABLED`), while
+        // keeping `WS_SYSMENU` so the taskbar preview card shows its `×` button.
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                remote_anchor_ex_style(),
                 CLASS_NAME,
                 PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                WS_POPUP | WS_SYSMENU,
                 0,
                 0,
                 proxy_w,
@@ -1507,11 +1355,19 @@ impl Group {
                 registered: Cell::new(false),
                 tabs,
             };
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             super::windows::install(hwnd, &self.aumid, false)?;
             target.icon.set_on(hwnd);
             if let Some(remote) = &target.remote {
                 remote.seed_from_cache(hwnd, &target.window_id);
             }
+            let ncrp = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&raw const ncrp).cast(),
+                size_of_val(&ncrp) as u32,
+            );
             let yes = BOOL(1);
             for attribute in [DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP] {
                 DwmSetWindowAttribute(
@@ -1521,9 +1377,13 @@ impl Group {
                     size_of::<BOOL>() as u32,
                 )?;
             }
-            // Disable desktop Aero Peek floating frames while preserving the
-            // taskbar thumbnail strip.
-            for attribute in [DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK] {
+            // Disable desktop Aero Peek floating frames and transition animations
+            // while preserving the taskbar thumbnail strip.
+            for attribute in [
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                DWMWA_DISALLOW_PEEK,
+                DWMWA_EXCLUDED_FROM_PEEK,
+            ] {
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     attribute,
@@ -1870,7 +1730,43 @@ unsafe extern "system" fn parent_proc(
     unsafe { DefSubclassProc(hwnd, message, word, long) }
 }
 
+const PREVIEW_ACTIVATE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 const PREVIEW_CLOSE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn dispatch_preview_activate(hwnd: HWND, target: &Target) {
+    if !target.alive.load(Ordering::Acquire) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if target
+        .last_activate
+        .get()
+        .is_some_and(|prev| now.saturating_duration_since(prev) < PREVIEW_ACTIVATE_DEBOUNCE)
+    {
+        return;
+    }
+    target.last_activate.set(Some(now));
+    if let Some(anchor) = anchor_for_backend(&target.backend_id) {
+        let cleared = anchor
+            .attention_windows
+            .borrow_mut()
+            .remove(&target.window_id);
+        if cleared {
+            anchor.sync_attention(false);
+            // SAFETY: hwnd is a live UI-thread-owned proxy HWND.
+            unsafe {
+                let _ = FlashWindowEx(&FLASHWINFO {
+                    cbSize: size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_STOP,
+                    uCount: 0,
+                    dwTimeout: 0,
+                });
+            }
+        }
+    }
+    (target.activate)(target.window_id.clone(), target.alive.clone());
+}
 
 fn dispatch_preview_close(target: &Target) {
     if !target.alive.load(Ordering::Acquire) {
@@ -1917,26 +1813,16 @@ unsafe extern "system" fn proxy_proc(
                     remote.request(&target, WindowAssetKind::Icon);
                 }
             }
+            WM_QUERYOPEN => {
+                dispatch_preview_activate(hwnd, &target);
+                return LRESULT(0);
+            }
+            WM_SYSCOMMAND if matches!((word.0 & 0xfff0) as u32, SC_RESTORE | SC_MINIMIZE) => {
+                dispatch_preview_activate(hwnd, &target);
+                return LRESULT(0);
+            }
             WM_ACTIVATE if word.0 & 0xffff != WA_INACTIVE as usize => {
-                if let Some(anchor) = anchor_for_backend(&target.backend_id) {
-                    let cleared = anchor
-                        .attention_windows
-                        .borrow_mut()
-                        .remove(&target.window_id);
-                    if cleared {
-                        anchor.sync_attention(false);
-                        let _ = FlashWindowEx(&FLASHWINFO {
-                            cbSize: size_of::<FLASHWINFO>() as u32,
-                            hwnd,
-                            dwFlags: FLASHW_STOP,
-                            uCount: 0,
-                            dwTimeout: 0,
-                        });
-                    }
-                }
-                if target.alive.load(Ordering::Acquire) {
-                    (target.activate)(target.window_id.clone(), target.alive.clone());
-                }
+                dispatch_preview_activate(hwnd, &target);
                 return LRESULT(0);
             }
             WM_SETTINGCHANGE => {

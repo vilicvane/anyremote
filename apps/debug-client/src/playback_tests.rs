@@ -167,6 +167,7 @@ fn unmapping_silences_old_sink_and_waits_for_its_native_end_before_restarting_sa
         )),
         wake: Arc::new(|| {}),
         error: Default::default(),
+        endpoint_changed: AtomicBool::new(false),
     });
     output.receiver.insert(stream.clone());
     output.routes.get_mut(&A.attachment).unwrap().route = Route::Active(A);
@@ -450,6 +451,52 @@ fn audio_reorder_reassembles_out_of_order_uni_streams_and_advances_past_real_los
     assert!(opus_reorder.push(pkt(18)).is_empty());
     assert_eq!(seqs(opus_reorder.push(pkt(19))), vec![16, 17, 18, 19]);
     assert_eq!(opus_reorder.skipped_packets(), 1);
+
+    // Discontinuity after a dropped pre-silence packet (20) releases immediately
+    // without stalling 40 ms waiting for the dropped packet.
+    let mut resumed = pkt(21);
+    resumed.mark_discontinuity();
+    assert_eq!(seqs(opus_reorder.push(resumed)), vec![21]);
+    assert_eq!(opus_reorder.skipped_packets(), 2);
+}
+
+#[test]
+fn early_audio_packets_before_stream_insert_are_buffered_and_replayed() {
+    use anyremote_session::audio::{PcmFrame, PcmHeader};
+    let receiver = Receiver::default();
+    let pkt = |seq: u64| {
+        AudioPacket::Pcm(PcmFrame {
+            header: PcmHeader {
+                attachment: A.attachment,
+                generation: A.generation,
+                sequence: seq,
+                frames: 4,
+                device_position: seq * 4,
+                qpc_100ns: seq * 100_000,
+                timestamp_valid: true,
+                discontinuity: seq == 1,
+                silent: false,
+            },
+            pcm: vec![0x22; 16],
+        })
+    };
+    receiver.packet(pkt(1));
+    receiver.packet(pkt(2));
+
+    let stream = Arc::new(Stream {
+        binding: A,
+        output: Playback::new().unwrap(),
+        profile: AudioProfile::Pcm,
+        decoder: Mutex::new((
+            AudioReorder::default(),
+            AppDecoder::new(A.attachment, A.generation, AudioProfile::Pcm).unwrap(),
+        )),
+        wake: Arc::new(|| {}),
+        error: Default::default(),
+        endpoint_changed: AtomicBool::new(false),
+    });
+    receiver.insert(stream.clone());
+    assert_eq!(stream.decoder.lock().unwrap().1.sequence(), 2);
 }
 
 #[test]
@@ -524,6 +571,7 @@ fn local_render_endpoint_error_stops_and_schedules_recovery_after_host_stop() {
         )),
         wake: Arc::new(|| {}),
         error: Mutex::new(Some("render endpoint changed".into())),
+        endpoint_changed: AtomicBool::new(false),
     });
     output.receiver.insert(stream);
     output.routes.get_mut(&A.attachment).unwrap().route = Route::Active(A);

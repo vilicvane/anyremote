@@ -1,11 +1,12 @@
 use super::{
     DisconnectReason,
     protocol::{
-        DisplayMonitorSpec, ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, PROTOCOL_HYBRID, RdpSndSink,
-        ServerFrame, build_client_info_pdu, build_display_layout_dvc, build_dvc_data_packets,
-        build_mcs_connect_initial, build_rdpgfx_caps_advertise, build_x224_connection_request,
-        parse_dvc_first_len, parse_dvc_id, parse_x224_connection_confirm, push_u16_le, push_u32_le,
-        read_u16_le, read_u32_le, try_parse_server_frame, wrap_static_vc, wrap_tpkt,
+        DisplayMonitorSpec, ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, PROTOCOL_HYBRID, RdpDrSink,
+        RdpSndSink, ServerFrame, build_client_info_pdu, build_display_layout_dvc,
+        build_dvc_data_packets, build_mcs_connect_initial, build_rdpgfx_caps_advertise,
+        build_x224_connection_request, parse_dvc_first_len, parse_dvc_id,
+        parse_x224_connection_confirm, push_u16_le, push_u32_le, read_u16_le, read_u32_le,
+        try_parse_server_frame, wrap_static_vc, wrap_tpkt,
     },
     rdpgfx::{GfxBatch, RdpGfxSink, build_rdpgfx_frame_ack},
 };
@@ -32,9 +33,63 @@ fn mcs_connect_initial_advertises_dynvc_gfx_rdpsnd_and_monitor_layout() {
     let pdu = build_mcs_connect_initial(1920, 1080, 150, PROTOCOL_HYBRID);
     assert!(pdu.windows(8).any(|w| w == b"drdynvc\0"));
     assert!(pdu.windows(8).any(|w| w == b"rdpsnd\0\0"));
+    assert!(pdu.windows(8).any(|w| w == b"rdpdr\0\0\0"));
     // CS_CORE earlyCapabilityFlags = 0x0567 includes DYNVC_GFX (0x0100) and MONITOR_LAYOUT (0x0040).
     let expected = 0x0567u16.to_le_bytes();
     assert!(pdu.windows(2).any(|w| w == expected));
+}
+
+#[test]
+fn rdpdr_sink_completes_core_handshake_with_zero_redirected_devices() {
+    let mut sink = RdpDrSink::default();
+
+    let mut announce = Vec::new();
+    push_u16_le(&mut announce, 0x4472); // RDPDR_CTYP_CORE
+    push_u16_le(&mut announce, 0x496E); // PAKID_CORE_SERVER_ANNOUNCE
+    push_u16_le(&mut announce, 1);
+    push_u16_le(&mut announce, 0x000D);
+    push_u32_le(&mut announce, 0xDEAD_BEEF);
+
+    let replies = sink.handle_static_vc(&wrap_static_vc(&announce));
+    assert_eq!(replies.len(), 2);
+    let id_reply = &replies[0][8..];
+    assert_eq!(read_u16_le(id_reply, 0), 0x4472);
+    assert_eq!(read_u16_le(id_reply, 2), 0x4343); // PAKID_CORE_CLIENTID_CONFIRM
+    assert_eq!(read_u16_le(id_reply, 4), 1);
+    assert_eq!(read_u16_le(id_reply, 6), 0x000D);
+    assert_eq!(read_u32_le(id_reply, 8), 0xDEAD_BEEF);
+
+    let name_req = &replies[1][8..];
+    assert_eq!(read_u16_le(name_req, 0), 0x4472);
+    assert_eq!(read_u16_le(name_req, 2), 0x434E); // PAKID_CORE_CLIENT_NAME
+    assert_eq!(read_u32_le(name_req, 4), 1); // UnicodeFlag
+
+    let mut server_caps = Vec::new();
+    push_u16_le(&mut server_caps, 0x4472);
+    push_u16_le(&mut server_caps, 0x5350); // PAKID_CORE_SERVER_CAPABILITY
+    push_u16_le(&mut server_caps, 0);
+    push_u16_le(&mut server_caps, 0);
+    let cap_replies = sink.handle_static_vc(&wrap_static_vc(&server_caps));
+    assert_eq!(cap_replies.len(), 1);
+    let cap_body = &cap_replies[0][8..];
+    assert_eq!(read_u16_le(cap_body, 0), 0x4472);
+    assert_eq!(read_u16_le(cap_body, 2), 0x4350); // PAKID_CORE_CLIENT_CAPABILITY
+    assert_eq!(read_u16_le(cap_body, 4), 1); // 1 General capability set
+    assert_eq!(read_u16_le(cap_body, 8), 0x0001); // CAP_GENERAL_TYPE
+    assert_eq!(read_u16_le(cap_body, 10), 44); // exact General cap length
+
+    let mut confirm = Vec::new();
+    push_u16_le(&mut confirm, 0x4472);
+    push_u16_le(&mut confirm, 0x4343); // PAKID_CORE_CLIENTID_CONFIRM
+    push_u16_le(&mut confirm, 1);
+    push_u16_le(&mut confirm, 0x000D);
+    push_u32_le(&mut confirm, 0xDEAD_BEEF);
+    let dev_replies = sink.handle_static_vc(&wrap_static_vc(&confirm));
+    assert_eq!(dev_replies.len(), 1);
+    let dev_body = &dev_replies[0][8..];
+    assert_eq!(read_u16_le(dev_body, 0), 0x4472);
+    assert_eq!(read_u16_le(dev_body, 2), 0x4441); // PAKID_CORE_DEVICELIST_ANNOUNCE
+    assert_eq!(read_u32_le(dev_body, 4), 0); // zero redirected devices
 }
 
 #[test]
@@ -97,6 +152,12 @@ fn rdpsnd_sink_negotiates_48k_pcm_and_confirms_fragmented_wave2() {
     let quality = &replies[1][8..];
     assert_eq!(quality[0], 0x0C); // SNDC_QUALITYMODE
     assert_eq!(read_u16_le(quality, 4), 2); // HIGH_QUALITY
+
+    // v8 servers negotiate wVersion = 8 so Windows emits single-PDU SNDC_WAVE2.
+    server_formats[21..23].copy_from_slice(&8u16.to_le_bytes());
+    let replies_v8 = sink.handle_static_vc(&wrap_static_vc(&server_formats));
+    assert_eq!(replies_v8.len(), 2);
+    assert_eq!(read_u16_le(&replies_v8[0][8..], 21), 8);
 
     // Training PDU echoes timestamp and pack size.
     let training = [0x06, 0x00, 0x04, 0x00, 0x34, 0x12, 0x00, 0x04];

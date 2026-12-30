@@ -226,11 +226,17 @@ impl AudioRedundancyHistory {
                 continue;
             }
             if let Some(prev) = history.iter().find(|p| p.header.sequence == target_seq) {
-                let expected_pos = prev
-                    .header
-                    .device_position
-                    .saturating_add(u64::from(delta) * u64::from(audio::OPUS_FRAMES));
-                if expected_pos == header.device_position {
+                // Windows WASAPI Process Loopback reports `device_position == 0`
+                // on every capture buffer; history is already cleared on
+                // `header.discontinuity`, so contiguous zero-position sequences
+                // share the same burst timeline.
+                let contiguous = (prev.header.device_position == 0 && header.device_position == 0)
+                    || prev
+                        .header
+                        .device_position
+                        .saturating_add(u64::from(delta) * u64::from(audio::OPUS_FRAMES))
+                        == header.device_position;
+                if contiguous {
                     copies.push(audio::RedundantOpusCopy {
                         seq_delta: delta,
                         discontinuity: prev.header.discontinuity,
@@ -718,5 +724,42 @@ mod tests {
         // Idle reset restores the top of each tier cleanly.
         assert_eq!(priorities.allocate(true, true), a1);
         assert_eq!(priorities.allocate(false, false), b1);
+    }
+
+    #[test]
+    fn opus_redundancy_includes_prior_copies_when_device_position_is_zero() {
+        let mut history = AudioRedundancyHistory::default();
+        let make_pkt = |seq: u64, discontinuity: bool, tag: u8| AudioPacket::Opus {
+            header: audio::PcmHeader {
+                attachment: 7,
+                generation: 3,
+                sequence: seq,
+                frames: audio::OPUS_FRAMES,
+                device_position: 0,
+                qpc_100ns: seq * 100_000,
+                timestamp_valid: true,
+                discontinuity,
+                silent: false,
+            },
+            payload: vec![tag; audio::OPUS_BYTES],
+        };
+
+        let mut last = Vec::new();
+        for seq in 1..=5u64 {
+            last = history
+                .encode_with_redundancy(&make_pkt(seq, seq == 1, seq as u8), 1200)
+                .unwrap();
+        }
+        let decoded = audio::decode_opus_datagram_batch(&last).unwrap();
+        let seqs: Vec<u64> = decoded.iter().map(|p| p.header().sequence).collect();
+        assert_eq!(seqs, vec![2, 4, 5]);
+
+        // A discontinuity clears history so packets across a silence gap are never mixed.
+        let after_gap = history
+            .encode_with_redundancy(&make_pkt(6, true, 6), 1200)
+            .unwrap();
+        let decoded_gap = audio::decode_opus_datagram_batch(&after_gap).unwrap();
+        assert_eq!(decoded_gap.len(), 1);
+        assert_eq!(decoded_gap[0].header().sequence, 6);
     }
 }

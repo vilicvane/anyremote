@@ -3589,6 +3589,7 @@ impl Runtime {
                 && !self.viewport.busy()
                 && self.activation.is_none()
                 && self.pending_attaches.is_empty()
+                && self.pending_audio_starts.is_empty()
                 && self.pending_tray_popup.is_none()
                 && !self.thread_drag_active()
                 && !self.thread_drag_pending()

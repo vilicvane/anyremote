@@ -532,25 +532,21 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
 #[derive(Default)]
 struct TestTabs {
     attempted: Cell<usize>,
-    order_calls: Cell<usize>,
-    active_clears: Cell<usize>,
     flushes_with_live_removed: Cell<usize>,
     capacity: Cell<Option<usize>>,
-    // A registration failure with no partial Shell relation.
+    // A transient add failure on a specific index.
     skip: Cell<Option<usize>>,
-    unorderable: Cell<Option<usize>>,
-    order_error: Cell<Option<HRESULT>>,
-    ordered: RefCell<Vec<HWND>>,
+    capacity_error: Cell<Option<HRESULT>>,
     registered: RefCell<Vec<HWND>>,
     removed: RefCell<Vec<HWND>>,
     last_removed: Cell<HWND>,
 }
 
 impl Tabs for TestTabs {
-    fn register(&self, hwnd: HWND, _: HWND) -> Result<()> {
+    fn add(&self, hwnd: HWND) -> Result<()> {
         let index = self.attempted.get();
         self.attempted.set(index + 1);
-        // A synchronous activation during either Shell operation must be inert.
+        // A synchronous activation during AddTab must be inert before admission.
         // SAFETY: the HWND is owned by this STA and only gets a test notification.
         unsafe {
             SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None);
@@ -558,49 +554,25 @@ impl Tabs for TestTabs {
         if self.skip.get() == Some(index) {
             return Err(Error::new(E_FAIL, "rejected target"));
         }
-        self.registered.borrow_mut().push(hwnd);
+        let mut registered = self.registered.borrow_mut();
+        if self.capacity.get() == Some(registered.len()) {
+            return Err(Error::new(
+                self.capacity_error
+                    .get()
+                    .unwrap_or(HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)),
+                "full",
+            ));
+        }
+        registered.push(hwnd);
         Ok(())
-    }
-    fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()> {
-        self.order_calls.set(self.order_calls.get() + 1);
-        let mut ordered = self.ordered.borrow_mut();
-        let already_ordered = ordered.contains(&hwnd);
-        if !already_ordered {
-            if self.unorderable.get() == Some(self.attempted.get().saturating_sub(1)) {
-                return Err(Error::new(E_INVALIDARG, "cannot order this tab"));
-            }
-            if self.capacity.get() == Some(ordered.len()) {
-                return Err(Error::new(
-                    self.order_error.get().unwrap_or(E_INVALIDARG),
-                    "full",
-                ));
-            }
-        }
-        if let Some(pos) = ordered.iter().position(|&h| h == hwnd) {
-            ordered.remove(pos);
-        }
-        if insert_before.is_invalid() {
-            ordered.push(hwnd);
-        } else if let Some(pos) = ordered.iter().position(|&h| h == insert_before) {
-            ordered.insert(pos, hwnd);
-        } else {
-            return Err(Error::new(E_INVALIDARG, "unknown insert_before sibling"));
-        }
-        Ok(())
-    }
-    fn set_active(&self, hwnd: HWND, _: HWND) {
-        if hwnd.is_invalid() {
-            self.active_clears.set(self.active_clears.get() + 1);
-        }
     }
     fn remove(&self, hwnd: HWND) {
-        // UnregisterTab must always observe a still-live HWND.
+        // DeleteTab must always observe a still-live HWND.
         // SAFETY: read-only validity query on this STA.
         assert!(unsafe { IsWindow(Some(hwnd)).as_bool() });
         self.last_removed.set(hwnd);
         self.removed.borrow_mut().push(hwnd);
         self.registered.borrow_mut().retain(|old| *old != hwnd);
-        self.ordered.borrow_mut().retain(|old| *old != hwnd);
     }
     fn flush_shell(&self) {
         let last = self.last_removed.get();
@@ -613,7 +585,7 @@ impl Tabs for TestTabs {
 }
 
 #[test]
-fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending_clicks() {
+fn shell_capacity_preserves_mounted_proxies_and_retires_failed_tabs_and_pending_clicks() {
     let _apartment = Apartment::new();
     let mut parent = HiddenWindow::new();
     let entries: Vec<_> = (0..40)
@@ -658,20 +630,17 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
     let tabs = Rc::new(TestTabs::default());
     tabs.capacity.set(Some(25));
     tabs.skip.set(Some(3));
-    tabs.unorderable.set(Some(7));
     group.populate(|| true, tabs.clone());
     assert!(clicked.borrow().is_empty());
-    let exposed = tabs.ordered.borrow().clone();
+    let exposed = tabs.registered.borrow().clone();
     assert_eq!(exposed.len(), 25);
-    assert_eq!(tabs.attempted.get(), 29);
-    assert_eq!(*tabs.registered.borrow(), exposed);
-    assert_eq!(tabs.removed.borrow().len(), 3);
+    assert_eq!(tabs.attempted.get(), 27);
+    assert!(tabs.removed.borrow().is_empty());
     assert_eq!(group.proxies.borrow().len(), 25);
     assert_eq!(group.entries.borrow().len(), 40);
     assert_eq!(group.proxies.borrow()[3].target.window_id, "target-4");
-    // SAFETY: both HWNDs belong to the current test thread.
+    // SAFETY: test-owned HWND on the current STA.
     unsafe {
-        assert!(!IsWindow(Some(tabs.removed.borrow()[0])).as_bool());
         SendMessageW(
             exposed[24],
             WM_ACTIVATE,
@@ -679,10 +648,10 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
             None,
         );
     }
-    assert_eq!(clicked.borrow()[0].0, "target-26");
+    assert_eq!(clicked.borrow()[0].0, "target-25");
     assert!(clicked.borrow()[0].1.load(Ordering::Acquire));
     let mut replacement = entries.clone();
-    replacement.remove(26);
+    replacement.remove(25);
     install_group(
         parent.handle(),
         "studio",
@@ -715,18 +684,17 @@ fn shell_capacity_preserves_ordered_proxies_and_retires_partial_tabs_and_pending
     };
     tabs.attempted.set(0);
     tabs.skip.set(None);
-    tabs.unorderable.set(None);
     tabs.capacity.set(Some(29));
-    tabs.order_error
+    tabs.capacity_error
         .set(Some(HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)));
     next.populate(|| true, tabs.clone());
-    assert_eq!(tabs.ordered.borrow().len(), 29);
+    assert_eq!(tabs.registered.borrow().len(), 29);
     assert_eq!(tabs.attempted.get(), 30);
     assert!(
         next.proxies
             .borrow()
             .iter()
-            .all(|p| p.target.window_id != "target-26")
+            .all(|p| p.target.window_id != "target-25")
     );
     parent.destroy();
     assert!(tabs.registered.borrow().is_empty());
@@ -789,7 +757,7 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
         .map(|p| p.hwnd.get())
         .collect();
     assert_eq!(initial_hwnds.len(), 4);
-    assert_eq!(*tabs.ordered.borrow(), initial_hwnds);
+    assert_eq!(*tabs.registered.borrow(), initial_hwnds);
 
     // Record activation lifetime tokens on both a closed tab and a surviving tab.
     // SAFETY: test-owned HWNDs on the same STA.
@@ -802,8 +770,8 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
         );
         SendMessageW(
             initial_hwnds[2],
-            WM_ACTIVATE,
-            Some(WPARAM(WA_ACTIVE as usize)),
+            WM_SYSCOMMAND,
+            Some(WPARAM(SC_RESTORE as usize)),
             None,
         );
     }
@@ -814,10 +782,9 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
     assert!(kept_token.load(Ordering::Acquire));
 
     let attempted_before = tabs.attempted.get();
-    let orders_before = tabs.order_calls.get();
 
-    // Closing only win-b must unregister and destroy ONLY win-b, without
-    // churning RegisterTab / SetTabOrder or destroying any surviving HWND.
+    // Closing only win-b must DeleteTab, flush Shell_TrayWnd while live, and
+    // destroy ONLY win-b, without touching any surviving proxy HWND.
     group.reconcile_with(
         || true,
         tabs.clone(),
@@ -829,12 +796,10 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
     );
 
     assert_eq!(tabs.attempted.get(), attempted_before);
-    assert_eq!(tabs.order_calls.get(), orders_before);
-    assert_eq!(tabs.active_clears.get(), 1);
     assert_eq!(tabs.flushes_with_live_removed.get(), 1);
     assert_eq!(*tabs.removed.borrow(), [initial_hwnds[1]]);
     assert_eq!(
-        *tabs.ordered.borrow(),
+        *tabs.registered.borrow(),
         [initial_hwnds[0], initial_hwnds[2], initial_hwnds[3]]
     );
     assert!(!closed_token.load(Ordering::Acquire));
@@ -859,7 +824,7 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
 }
 
 #[test]
-fn incremental_reconcile_inserts_reorders_and_backfills_capacity_without_rebuilding_survivors() {
+fn incremental_reconcile_appends_and_backfills_capacity_without_rebuilding_survivors() {
     let _apartment = Apartment::new();
     let mut parent = HiddenWindow::new();
     let aumid = remote_anchor_id("studio");
@@ -904,19 +869,11 @@ fn incremental_reconcile_inserts_reorders_and_backfills_capacity_without_rebuild
     let hwnd_b = group.proxies.borrow()[1].hwnd.get();
     let hwnd_c = group.proxies.borrow()[2].hwnd.get();
 
-    // Insert at front, twice in the middle, and at the end simultaneously.
+    // New entries append without disturbing surviving proxy HWNDs.
     group.reconcile_with(
         || true,
         tabs.clone(),
-        &[
-            make("n0"),
-            make("a"),
-            make("n1"),
-            make("n2"),
-            make("b"),
-            make("c"),
-            make("n3"),
-        ],
+        &[make("n0"), make("a"), make("b"), make("c"), make("n1")],
     );
     let ids: Vec<String> = group
         .proxies
@@ -924,26 +881,16 @@ fn incremental_reconcile_inserts_reorders_and_backfills_capacity_without_rebuild
         .iter()
         .map(|p| p.target.window_id.clone())
         .collect();
-    assert_eq!(ids, ["n0", "a", "n1", "n2", "b", "c", "n3"]);
-    let proxy_hwnds: Vec<HWND> = group
-        .proxies
-        .borrow()
-        .iter()
-        .map(|p| p.hwnd.get())
-        .collect();
-    assert_eq!(*tabs.ordered.borrow(), proxy_hwnds);
-    assert_eq!(proxy_hwnds[1], hwnd_a);
-    assert_eq!(proxy_hwnds[4], hwnd_b);
-    assert_eq!(proxy_hwnds[5], hwnd_c);
+    assert_eq!(ids, ["a", "b", "c", "n0", "n1"]);
+    assert_eq!(group.proxies.borrow()[0].hwnd.get(), hwnd_a);
+    assert_eq!(group.proxies.borrow()[1].hwnd.get(), hwnd_b);
+    assert_eq!(group.proxies.borrow()[2].hwnd.get(), hwnd_c);
 
-    // Drop inserted entries and reorder surviving [a, b, c] -> [c, a, b]
-    // without recreating any surviving HWND.
+    // Reordering surviving entries does not recreate any proxy HWND.
     let attempted_before = tabs.attempted.get();
-    let orders_before = tabs.order_calls.get();
     group.reconcile_with(|| true, tabs.clone(), &[make("c"), make("a"), make("b")]);
     assert_eq!(tabs.attempted.get(), attempted_before);
-    assert_eq!(*tabs.ordered.borrow(), [hwnd_c, hwnd_a, hwnd_b]);
-    assert!(tabs.order_calls.get() - orders_before <= 2);
+    assert_eq!(*tabs.registered.borrow(), [hwnd_a, hwnd_b, hwnd_c]);
 
     // Enforce capacity = 3 and verify closing a tab backfills the freed slot
     // without disturbing surviving HWNDs.
@@ -953,7 +900,7 @@ fn incremental_reconcile_inserts_reorders_and_backfills_capacity_without_rebuild
         tabs.clone(),
         &[make("c"), make("a"), make("b"), make("d"), make("e")],
     );
-    assert_eq!(*tabs.ordered.borrow(), [hwnd_c, hwnd_a, hwnd_b]);
+    assert_eq!(*tabs.registered.borrow(), [hwnd_a, hwnd_b, hwnd_c]);
 
     group.reconcile_with(
         || true,
@@ -966,11 +913,11 @@ fn incremental_reconcile_inserts_reorders_and_backfills_capacity_without_rebuild
         .iter()
         .map(|p| p.target.window_id.clone())
         .collect();
-    assert_eq!(after_ids, ["c", "b", "d"]);
-    assert_eq!(group.proxies.borrow()[0].hwnd.get(), hwnd_c);
-    assert_eq!(group.proxies.borrow()[1].hwnd.get(), hwnd_b);
+    assert_eq!(after_ids, ["b", "c", "d"]);
+    assert_eq!(group.proxies.borrow()[0].hwnd.get(), hwnd_b);
+    assert_eq!(group.proxies.borrow()[1].hwnd.get(), hwnd_c);
     assert_eq!(
-        *tabs.ordered.borrow(),
+        *tabs.registered.borrow(),
         group
             .proxies
             .borrow()

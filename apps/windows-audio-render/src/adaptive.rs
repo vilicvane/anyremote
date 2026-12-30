@@ -61,17 +61,19 @@ const FADE_IN_FRAMES: u32 = FRAMES_PER_MS * 2;
 const SILENCE_PEAK_THRESHOLD: u16 = 4;
 /// 100 ms of trailing silence distinguishes legitimate pause/stop from real underrun.
 const SILENT_TAIL_FRAMES: u32 = FRAMES_PER_MS * 100;
-/// Initial pre-roll on cold start from idle/silence (matches `MIN_TARGET_MS`
-/// so steady state begins centered at 85 ms instead of at the deadband floor).
-const INITIAL_PREBUFFER_MS: u32 = 85;
+/// Initial pre-roll on cold start from idle/silence. Kept compact (40 ms,
+/// matching the `ARO2` `N-3` burst-recovery window) so playback begins
+/// promptly while pitch-preserving WSOLA expands cushion to `MIN_TARGET_MS`
+/// seamlessly during steady audio.
+const INITIAL_PREBUFFER_MS: u32 = 40;
 /// Fast resume cushion after an unavoidable extreme spike underrun so audible
 /// silence stays brief while WSOLA rebuilds full `target_ms` at exact pitch.
 const REBUFFER_RESUME_MS: u32 = 35;
 /// Flush a short UI burst (e.g. a 20 ms notification sound) once no new audio
-/// has entered the prebuffer for 40 ms, without prematurely cutting off an
+/// has entered the prebuffer for 30 ms, without prematurely cutting off an
 /// actively filling continuous stream before it reaches `INITIAL_PREBUFFER_MS`.
-const COLD_START_QUIET_FLUSH_MS: u64 = 40;
-const COLD_START_MAX_WAIT_MS: u64 = 120;
+const COLD_START_QUIET_FLUSH_MS: u64 = 30;
+const COLD_START_MAX_WAIT_MS: u64 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegulationMode {
@@ -275,6 +277,8 @@ impl AdaptivePacer {
 
     /// Reset transient state when WASAPI stops after prolonged idle silence.
     pub fn on_idle_stop(&mut self) {
+        self.target_ms = MIN_TARGET_MS;
+        self.clean_frames = 0;
         self.rebuffering = false;
         self.prebuffer_since = None;
         self.prebuffer_last_growth = None;
@@ -1125,16 +1129,16 @@ mod tests {
     fn short_cold_start_burst_flushes_after_bounded_delay() {
         let mut pacer = AdaptivePacer::default();
         let t0 = Instant::now();
-        // A 20 ms UI click sits below 85 ms cold-start prebuffer, then flushes after 40 ms quiet.
+        // A 20 ms UI click sits below 40 ms cold-start prebuffer, then flushes after 30 ms quiet.
         assert!(pacer.check_prebuffer(48 * 20, 48 * 320, t0).is_err());
         assert!(
             pacer
-                .check_prebuffer(48 * 20, 48 * 320, t0 + Duration::from_millis(20))
+                .check_prebuffer(48 * 20, 48 * 320, t0 + Duration::from_millis(15))
                 .is_err()
         );
         assert!(
             pacer
-                .check_prebuffer(48 * 20, 48 * 320, t0 + Duration::from_millis(50))
+                .check_prebuffer(48 * 20, 48 * 320, t0 + Duration::from_millis(35))
                 .is_ok()
         );
     }

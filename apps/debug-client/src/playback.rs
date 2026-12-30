@@ -12,13 +12,22 @@ use anyremote_session::{
     Command, ErrorCode, ServerEvent, ViewTarget, WindowRole,
     audio::{AudioPacket, AudioProfile},
 };
-use anyremote_windows_audio_render::{AppDecoder, AudioReorder, Endpoint, Playback};
+use anyremote_windows_audio_render::{
+    AppDecoder, AudioReorder, Endpoint, Playback, RenderEndpointChanged,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+
+const MAX_EARLY_AUDIO_STREAMS: usize = 4;
+const MAX_EARLY_AUDIO_PACKETS: usize = 16;
+const EARLY_AUDIO_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Binding {
@@ -33,29 +42,30 @@ struct Stream {
     decoder: Mutex<(AudioReorder, AppDecoder)>,
     wake: Arc<dyn Fn() + Send + Sync>,
     error: Mutex<Option<String>>,
+    endpoint_changed: AtomicBool,
+}
+
+type PendingAudioMap = HashMap<(u64, u64), VecDeque<(Instant, AudioPacket)>>;
+
+struct PendingReopen {
+    binding: Binding,
+    profile: AudioProfile,
+    tray_key: Option<(String, u32)>,
 }
 
 #[derive(Default)]
 struct Shared {
     streams: Mutex<HashMap<u64, Arc<Stream>>>,
+    /// Bounded staging queue for QUIC audio datagrams that overtake the
+    /// reliable `AppAudioStarted` control event by a few milliseconds.
+    pending: Mutex<PendingAudioMap>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Receiver(Arc<Shared>);
 
 impl Receiver {
-    pub(crate) fn packet(&self, frame: AudioPacket) {
-        let header = frame.header();
-        let stream = {
-            let streams = self.0.streams.lock().unwrap_or_else(|e| e.into_inner());
-            streams
-                .get(&header.attachment)
-                .filter(|s| s.binding.generation == header.generation)
-                .cloned()
-        };
-        let Some(stream) = stream else {
-            return;
-        };
+    fn deliver_to_stream(stream: &Stream, frame: AudioPacket) {
         let mut state = stream.decoder.lock().unwrap();
         let (reorder, decoder) = &mut *state;
         let ordered = reorder.push(frame);
@@ -80,7 +90,48 @@ impl Receiver {
         }
     }
 
+    pub(crate) fn packet(&self, frame: AudioPacket) {
+        let header = frame.header();
+        let key = (header.attachment, header.generation);
+        let stream = {
+            let streams = self.0.streams.lock().unwrap_or_else(|e| e.into_inner());
+            streams
+                .get(&header.attachment)
+                .filter(|s| s.binding.generation == header.generation)
+                .cloned()
+        };
+        let Some(stream) = stream else {
+            if key.0 != 0 && key.1 != 0 {
+                let now = Instant::now();
+                let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.retain(|_, queue| {
+                    while queue.front().is_some_and(|(at, _)| {
+                        now.saturating_duration_since(*at) >= EARLY_AUDIO_TTL
+                    }) {
+                        queue.pop_front();
+                    }
+                    !queue.is_empty()
+                });
+                if pending.len() >= MAX_EARLY_AUDIO_STREAMS && !pending.contains_key(&key) {
+                    return;
+                }
+                let queue = pending.entry(key).or_default();
+                while queue.len() >= MAX_EARLY_AUDIO_PACKETS {
+                    queue.pop_front();
+                }
+                queue.push_back((now, frame));
+            }
+            return;
+        };
+        Self::deliver_to_stream(&stream, frame);
+    }
+
     pub(crate) fn clear(&self) {
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let old: Vec<Arc<Stream>> = self
             .0
             .streams
@@ -95,18 +146,38 @@ impl Receiver {
     }
 
     fn insert(&self, stream: Arc<Stream>) {
+        let key = (stream.binding.attachment, stream.binding.generation);
+        let early = self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         let previous = self
             .0
             .streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(stream.binding.attachment, stream);
+            .insert(stream.binding.attachment, Arc::clone(&stream));
         if let Some(previous) = previous {
             let _ = previous.output.stop();
+        }
+        if let Some(early) = early {
+            let now = Instant::now();
+            for (at, frame) in early {
+                if now.saturating_duration_since(at) < EARLY_AUDIO_TTL {
+                    Self::deliver_to_stream(&stream, frame);
+                }
+            }
         }
     }
 
     fn remove(&self, attachment: u64) {
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(att, _), _| att != attachment);
         let previous = self
             .0
             .streams
@@ -477,6 +548,7 @@ impl Output {
         let now = Instant::now();
 
         let mut to_prune = Vec::new();
+        let mut to_reopen: Vec<PendingReopen> = Vec::new();
         for (&attachment, entry) in &mut self.routes {
             let is_desired = desired.contains(&attachment);
             match entry.route {
@@ -504,14 +576,36 @@ impl Output {
                     }
                 }
                 Route::Active(binding) => {
-                    let local_render_error = self
-                        .receiver
-                        .0
-                        .streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&attachment)
-                        .and_then(|stream| stream.error.lock().unwrap().take());
+                    let (local_render_error, endpoint_switched) = {
+                        let streams = self
+                            .receiver
+                            .0
+                            .streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(stream) = streams.get(&attachment) {
+                            let err = stream.error.lock().unwrap().take();
+                            let switched = stream
+                                .endpoint_changed
+                                .swap(false, Ordering::AcqRel)
+                                .then_some(stream.profile);
+                            (err, switched)
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    if entry.requested
+                        && entry.render_error.is_none()
+                        && local_render_error.is_none()
+                        && let Some(active_profile) = endpoint_switched
+                    {
+                        to_reopen.push(PendingReopen {
+                            binding,
+                            profile: active_profile,
+                            tray_key: None,
+                        });
+                        continue;
+                    }
                     let error = entry.render_error.take().or_else(|| {
                         if local_render_error.is_some() {
                             entry.retry_after_stop = true;
@@ -571,14 +665,36 @@ impl Output {
                     }
                 }
                 Route::Active(binding) => {
-                    let local_render_error = self
-                        .receiver
-                        .0
-                        .streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&binding.attachment)
-                        .and_then(|stream| stream.error.lock().unwrap().take());
+                    let (local_render_error, endpoint_switched) = {
+                        let streams = self
+                            .receiver
+                            .0
+                            .streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(stream) = streams.get(&binding.attachment) {
+                            let err = stream.error.lock().unwrap().take();
+                            let switched = stream
+                                .endpoint_changed
+                                .swap(false, Ordering::AcqRel)
+                                .then_some(stream.profile);
+                            (err, switched)
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    if entry.requested
+                        && entry.render_error.is_none()
+                        && local_render_error.is_none()
+                        && let Some(active_profile) = endpoint_switched
+                    {
+                        to_reopen.push(PendingReopen {
+                            binding,
+                            profile: active_profile,
+                            tray_key: Some(key.clone()),
+                        });
+                        continue;
+                    }
                     let error = entry.render_error.take().or_else(|| {
                         if local_render_error.is_some() {
                             entry.retry_after_stop = true;
@@ -609,6 +725,24 @@ impl Output {
         }
         for key in to_prune_tray {
             self.tray_routes.remove(&key);
+        }
+
+        for reopen in to_reopen {
+            crate::log_diagnostic(&format!(
+                "Remote audio render endpoint changed (attachment={} generation={}); reopening local speaker in-place",
+                reopen.binding.attachment, reopen.binding.generation
+            ));
+            if let Err(error) = self.start_stream(reopen.binding, reopen.profile) {
+                let entry = if let Some(ref key) = reopen.tray_key {
+                    self.tray_routes.get_mut(key)
+                } else {
+                    self.routes.get_mut(&reopen.binding.attachment)
+                };
+                if let Some(entry) = entry {
+                    entry.render_error = Some(error.to_string());
+                    entry.retry_after_stop = true;
+                }
+            }
         }
         Ok(())
     }
@@ -808,6 +942,7 @@ impl Output {
             decoder: Mutex::new((AudioReorder::for_profile(profile), decoder)),
             wake: self.wake.clone(),
             error: Default::default(),
+            endpoint_changed: AtomicBool::new(false),
         });
         let worker_stream = Arc::clone(&stream);
         let wake = self.wake.clone();
@@ -815,11 +950,17 @@ impl Output {
             .name(format!("remote-audio-{}", binding.attachment))
             .spawn(move || {
                 if let Err(error) = worker_stream.output.run(Endpoint::DefaultSpeaker, || {}) {
-                    worker_stream
-                        .error
-                        .lock()
-                        .unwrap()
-                        .replace(format!("{error:#}"));
+                    if error.is::<RenderEndpointChanged>() {
+                        worker_stream
+                            .endpoint_changed
+                            .store(true, Ordering::Release);
+                    } else {
+                        worker_stream
+                            .error
+                            .lock()
+                            .unwrap()
+                            .replace(format!("{error:#}"));
+                    }
                     wake();
                 }
             })?;

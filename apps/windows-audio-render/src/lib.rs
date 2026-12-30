@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-pub use native::{Endpoint, Playback, PlaybackStats};
+pub use native::{Endpoint, Playback, PlaybackStats, RenderEndpointChanged};
 #[cfg(windows)]
 mod packets;
 pub use packets::split_capture;

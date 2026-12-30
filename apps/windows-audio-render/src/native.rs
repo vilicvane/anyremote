@@ -26,9 +26,27 @@ const RENDER_BUFFER_100NS: i64 = 1_500_000;
 /// adaptive jitter cushion inside `Queue` where the micro-resampler regulates
 /// total buffered depth (`wasapi_padding + queue_frames`) without clicks.
 const TARGET_PADDING_FRAMES: u32 = FRAMES_PER_MS * 40;
-/// Keep WASAPI running briefly across transient silence instead of Stop/Reset
-/// thrashing; stop only after sustained idle silence.
-const IDLE_STOP_DELAY: Duration = Duration::from_millis(500);
+/// Silent wake-up prime written when the first cold-start packet arrives so
+/// Bluetooth / USB-C / DSP render hardware wakes in parallel with prebuffering.
+const WAKE_PRIME_FRAMES: u32 = FRAMES_PER_MS * 10;
+/// Keep WASAPI warm across track switches, seeks, pauses, and notifications so
+/// Bluetooth / DSP endpoints do not constantly suspend and add 0.2-2 s wake
+/// latency; stop only after 15 s of sustained silence for battery/sleep.
+const IDLE_STOP_DELAY: Duration = Duration::from_secs(15);
+
+/// Typed error returned by [`Playback::run`] when the selected render endpoint
+/// changed (e.g. default speaker/headset switch), allowing callers to reopen
+/// local WASAPI output in-place without tearing down remote host capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderEndpointChanged;
+
+impl std::fmt::Display for RenderEndpointChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("render endpoint changed")
+    }
+}
+
+impl std::error::Error for RenderEndpointChanged {}
 
 /// Lock-free runtime playback telemetry for client diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +282,7 @@ impl Playback {
         ensure!(capacity > 0, "empty WASAPI render buffer");
         let stream = Stream(client);
         let mut started = false;
+        let mut cold_starting = true;
         let mut idle_since: Option<Instant> = None;
         let mut pacer = AdaptivePacer::default();
         let mut scratch = Vec::new();
@@ -301,17 +320,35 @@ impl Playback {
                 padding.saturating_add(queued as u32) / FRAMES_PER_MS,
                 Ordering::Relaxed,
             );
-            if started && padding == 0 && queued == 0 && pacer.on_empty_ring() {
+            if started && !cold_starting && padding == 0 && queued == 0 && pacer.on_empty_ring() {
                 self.underruns.store(pacer.underruns(), Ordering::Relaxed);
                 self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
             }
             let mut prebuffer_wait: Option<Duration> = None;
-            let desired_fill = if started && !pacer.is_rebuffering() {
+            let desired_fill = if started && !cold_starting && !pacer.is_rebuffering() {
                 target_padding.saturating_sub(padding).min(free)
             } else {
                 match pacer.check_prebuffer(queued, CAPACITY_FRAMES, Instant::now()) {
-                    Ok(()) => target_padding.saturating_sub(padding).min(free),
+                    Ok(()) => {
+                        cold_starting = false;
+                        target_padding.saturating_sub(padding).min(free)
+                    }
                     Err(wait) => {
+                        // Overlap WASAPI/DSP/Bluetooth hardware wake-up with
+                        // cold-start prebuffer accumulation on the very first
+                        // arriving packet by priming one silent 10 ms quantum.
+                        if !started && queued > 0 && free > 0 {
+                            let prime = WAKE_PRIME_FRAMES.min(free);
+                            // SAFETY: stream belongs exclusively to this MTA thread.
+                            unsafe {
+                                let _ = sink.GetBuffer(prime)?;
+                                sink.ReleaseBuffer(prime, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                                if !self.stopped.load(Ordering::Acquire) {
+                                    stream.0.Start()?;
+                                    started = true;
+                                }
+                            }
+                        }
                         prebuffer_wait = wait;
                         0
                     }
@@ -344,13 +381,17 @@ impl Playback {
             } else {
                 false
             };
+            let mut wait_handles: &[HANDLE] = &events;
             let wait_timeout = if submitted {
                 idle_since = None;
                 INFINITE
             } else if let Some(delay) = prebuffer_wait {
                 idle_since = None;
+                // Do not wake on every 10 ms WASAPI buffer tick while waiting
+                // for prebuffer frames or short-burst flush timeout.
+                wait_handles = &events[..3];
                 delay.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
-            } else if started && padding == 0 && queued == 0 {
+            } else if started && !cold_starting && padding == 0 && queued == 0 {
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 let elapsed = since.elapsed();
                 if elapsed >= IDLE_STOP_DELAY {
@@ -360,10 +401,17 @@ impl Playback {
                         stream.0.Reset()?;
                     }
                     started = false;
+                    cold_starting = true;
                     idle_since = None;
                     pacer.on_idle_stop();
+                    self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+                    wait_handles = &events[..3];
                     INFINITE
                 } else {
+                    // Exclude WASAPI's periodic `writable` event during silent
+                    // warm standby so the worker sleeps at 0% CPU until the
+                    // next packet arrives or `IDLE_STOP_DELAY` expires.
+                    wait_handles = &events[..3];
                     IDLE_STOP_DELAY
                         .saturating_sub(elapsed)
                         .as_millis()
@@ -371,13 +419,16 @@ impl Playback {
                 }
             } else {
                 idle_since = None;
+                if !started {
+                    wait_handles = &events[..3];
+                }
                 INFINITE
             };
             // SAFETY: every handle is owned for this wait; cancellation has priority.
-            let wait = unsafe { WaitForMultipleObjects(&events, false, wait_timeout) };
+            let wait = unsafe { WaitForMultipleObjects(wait_handles, false, wait_timeout) };
             match wait {
                 x if x == WAIT_OBJECT_0 => return Ok(()),
-                x if x.0 == WAIT_OBJECT_0.0 + 1 => anyhow::bail!("render endpoint changed"),
+                x if x.0 == WAIT_OBJECT_0.0 + 1 => return Err(RenderEndpointChanged.into()),
                 x if x.0 == WAIT_OBJECT_0.0 + 2 || x.0 == WAIT_OBJECT_0.0 + 3 => {}
                 x if x == WAIT_TIMEOUT => {}
                 _ => anyhow::bail!("render wait failed"),

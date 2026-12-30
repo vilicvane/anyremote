@@ -53,6 +53,7 @@ impl AudioReorder {
     /// Insert a received packet and return all ready packets in strict sequence order.
     pub fn push(&mut self, packet: AudioPacket) -> Vec<AudioPacket> {
         let seq = packet.header().sequence;
+        let discontinuity = packet.header().discontinuity;
         let expected = match self.next_expected {
             Some(expected) => expected,
             None => {
@@ -65,6 +66,33 @@ impl AudioReorder {
         }
         let mut ready = Vec::new();
         if seq == expected {
+            ready.push(packet);
+            self.next_expected = seq.checked_add(1);
+        } else if discontinuity {
+            // A discontinuity marks a fresh stream segment (e.g. resuming after
+            // silence). Do not hold the new audio for 30-40 ms waiting on a
+            // dropped pre-silence packet that will never arrive.
+            let stale_keys: Vec<u64> = self
+                .buffered
+                .range(..seq)
+                .map(|(&buffered_seq, _)| buffered_seq)
+                .collect();
+            for buffered_seq in stale_keys {
+                if let Some(next) = self.next_expected {
+                    self.skipped_packets = self
+                        .skipped_packets
+                        .saturating_add(buffered_seq.saturating_sub(next));
+                }
+                if let Some(pkt) = self.buffered.remove(&buffered_seq) {
+                    ready.push(pkt);
+                    self.next_expected = buffered_seq.checked_add(1);
+                }
+            }
+            if let Some(next) = self.next_expected {
+                self.skipped_packets = self
+                    .skipped_packets
+                    .saturating_add(seq.saturating_sub(next));
+            }
             ready.push(packet);
             self.next_expected = seq.checked_add(1);
         } else {

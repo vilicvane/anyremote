@@ -431,6 +431,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let global_chan = mcs_channels.global;
     let drdynvc_chan = mcs_channels.drdynvc;
     let rdpsnd_chan = mcs_channels.rdpsnd;
+    let rdpdr_chan = mcs_channels.rdpdr;
 
     // 4. MCS Erect Domain + Attach User
     stream.write_all_encrypted(&protocol::wrap_x224_data(&[0x04, 0x01, 0x00, 0x01, 0x00]))?;
@@ -448,6 +449,9 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
         channels.push(c);
     }
     if let Some(c) = rdpsnd_chan {
+        channels.push(c);
+    }
+    if let Some(c) = rdpdr_chan {
         channels.push(c);
     }
     for chan in channels {
@@ -495,6 +499,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut ready_signaled = false;
     let mut fontmap_at: Option<Instant> = None;
     let mut rdpsnd_sink = protocol::RdpSndSink::default();
+    let mut rdpdr_sink = protocol::RdpDrSink::default();
 
     loop {
         if is_event_set(shared.stop_event.0) {
@@ -869,6 +874,12 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                 }
             } else if Some(chan) == rdpsnd_chan {
                 for reply in rdpsnd_sink.handle_static_vc(payload) {
+                    stream.write_all_encrypted(&protocol::encode_mcs_send_data(
+                        user_id, chan, &reply,
+                    ))?;
+                }
+            } else if Some(chan) == rdpdr_chan {
+                for reply in rdpdr_sink.handle_static_vc(payload) {
                     stream.write_all_encrypted(&protocol::encode_mcs_send_data(
                         user_id, chan, &reply,
                     ))?;
