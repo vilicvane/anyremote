@@ -46,16 +46,16 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWLP_USERDATA,
+                FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FindWindowW, FlashWindowEx, GWLP_USERDATA,
                 GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LWA_ALPHA,
                 RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-                SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-                ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED,
-                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_GETICON,
-                WM_NCCREATE, WM_NCDESTROY, WM_QUERYOPEN, WM_SETTINGCHANGE, WM_SYSCOMMAND,
-                WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TRANSPARENT, WS_POPUP,
+                SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+                SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+                WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL,
+                WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_QUERYOPEN, WM_SETTINGCHANGE,
+                WM_SYSCOMMAND, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -280,9 +280,79 @@ impl RemoteAnchor {
     }
 }
 
+const RETIRED_PROXY_DESTROY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
 thread_local! {
     static ANCHORS: RefCell<BTreeMap<String, Rc<RemoteAnchor>>> = const { RefCell::new(BTreeMap::new()) };
     static WATCH_CTX: RefCell<Option<Rc<WatchContext>>> = const { RefCell::new(None) };
+    static RETIRED_PROXIES: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+fn flush_shell_tray_queue() {
+    // SAFETY: `ITaskbarList3` posts messages asynchronously to `Shell_TrayWnd`.
+    // A bounded `WM_NULL` barrier ensures Explorer has dequeued `RegisterTab`,
+    // `SetTabOrder`, and `UnregisterTab` before we invalidate DWM bitmaps or
+    // destroy retired proxy HWNDs, while aborting quickly if Explorer is busy.
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            && !tray.is_invalid()
+        {
+            let _ = SendMessageTimeoutW(
+                tray,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                50,
+                None,
+            );
+        }
+    }
+}
+
+fn destroy_retired_hwnd(hwnd: HWND) {
+    // SAFETY: proxy HWNDs are created and destroyed strictly on this UI thread.
+    unsafe {
+        if !hwnd.is_invalid() && IsWindow(Some(hwnd)).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn drain_retired_proxies() {
+    let hwnds = RETIRED_PROXIES.with_borrow_mut(std::mem::take);
+    for hwnd in hwnds {
+        destroy_retired_hwnd(hwnd);
+    }
+}
+
+fn schedule_retired_destroy(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let Some(app) = WATCH_CTX.with_borrow(|slot| slot.as_ref().map(|ctx| ctx.app.clone())) else {
+        destroy_retired_hwnd(hwnd);
+        return;
+    };
+    RETIRED_PROXIES.with_borrow_mut(|list| list.push(hwnd));
+    let raw = hwnd.0 as usize;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(RETIRED_PROXY_DESTROY_DELAY).await;
+        let _ = app.run_on_main_thread(move || {
+            let target = HWND(raw as *mut _);
+            let removed = RETIRED_PROXIES.with_borrow_mut(|list| {
+                if let Some(pos) = list.iter().position(|&h| h == target) {
+                    list.swap_remove(pos);
+                    true
+                } else {
+                    false
+                }
+            });
+            if removed {
+                destroy_retired_hwnd(target);
+            }
+        });
+    });
 }
 
 fn anchor_for_backend(backend_id: &str) -> Option<Rc<RemoteAnchor>> {
@@ -491,6 +561,7 @@ pub(in crate::shell) fn shutdown() {
             }
         }
     }
+    drain_retired_proxies();
 }
 
 fn create_remote_anchor(
@@ -885,7 +956,12 @@ struct Proxy {
 trait Tabs {
     fn register(&self, hwnd: HWND, parent: HWND) -> Result<()>;
     fn order(&self, hwnd: HWND, insert_before: HWND) -> Result<()>;
+    fn set_active(&self, _hwnd: HWND, _parent: HWND) {}
     fn remove(&self, hwnd: HWND);
+    fn flush_shell(&self) {}
+    fn defer_destroy(&self) -> bool {
+        false
+    }
 }
 
 impl Tabs for ITaskbarList3 {
@@ -898,11 +974,24 @@ impl Tabs for ITaskbarList3 {
         // with the current taskbar button.
         unsafe { self.SetTabOrder(hwnd, insert_before) }
     }
-    fn remove(&self, hwnd: HWND) {
-        // SAFETY: the HWND is still owned by the proxy during cleanup.
+    fn set_active(&self, hwnd: HWND, parent: HWND) {
+        // SAFETY: called on the anchor STA with a live parent HWND and either
+        // NULL (no active tab) or a registered tab HWND.
         unsafe {
-            let _ = self.UnregisterTab(hwnd);
+            let _ = self.SetTabActive(hwnd, parent, 0);
         }
+    }
+    fn remove(&self, hwnd: HWND) {
+        // SAFETY: the HWND is still owned and live during UnregisterTab.
+        if let Err(error) = unsafe { self.UnregisterTab(hwnd) } {
+            diagnostic!("Cannot unregister launcher preview tab: {error}");
+        }
+    }
+    fn flush_shell(&self) {
+        flush_shell_tray_queue();
+    }
+    fn defer_destroy(&self) -> bool {
+        true
     }
 }
 
@@ -912,23 +1001,33 @@ use artwork::{Reader, RemoteArtwork};
 pub(super) use artwork::{invalidate, seed_asset};
 
 impl Proxy {
-    fn retire(&self) {
+    fn unregister(&self) {
         self.target.alive.store(false, Ordering::Release);
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_invalid() && self.registered.replace(false) {
+            self.tabs.remove(hwnd);
+        }
+    }
+
+    fn destroy_now(&self) {
+        self.unregister();
         let hwnd = self.hwnd.replace(HWND::default());
-        if !hwnd.is_invalid() {
-            if self.registered.replace(false) {
-                self.tabs.remove(hwnd);
-            }
-            // SAFETY: proxy creation and destruction occur on the owning UI thread.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+        destroy_retired_hwnd(hwnd);
+    }
+
+    fn retire_deferred(&self) {
+        self.unregister();
+        let hwnd = self.hwnd.replace(HWND::default());
+        if self.tabs.defer_destroy() {
+            schedule_retired_destroy(hwnd);
+        } else {
+            destroy_retired_hwnd(hwnd);
         }
     }
 }
 impl Drop for Proxy {
     fn drop(&mut self) {
-        self.retire();
+        self.destroy_now();
     }
 }
 
@@ -1087,7 +1186,10 @@ impl Group {
         }
         let count = desired_entries.len();
 
-        // 1. Retire ONLY proxies whose remote window left the unmapped catalog.
+        // 1. Unregister ONLY proxies whose remote window left the unmapped
+        //    catalog, flush Shell_TrayWnd while their HWNDs are still live, and
+        //    defer DestroyWindow briefly so Windows 11 Taskbar.View.dll finishes
+        //    removing the tab from an open preview flyout before the HWND is freed.
         let mut removed = Vec::new();
         {
             let mut proxies = self.proxies.borrow_mut();
@@ -1107,8 +1209,17 @@ impl Group {
             *proxies = kept;
         }
         let removed_count = removed.len();
-        for proxy in removed {
-            proxy.retire();
+        if removed_count > 0 {
+            for proxy in &removed {
+                proxy.unregister();
+            }
+            if !self.proxies.borrow().is_empty() {
+                tabs.set_active(HWND::default(), self.parent);
+            }
+            tabs.flush_shell();
+            for proxy in removed {
+                proxy.retire_deferred();
+            }
         }
         if !current() {
             return;
@@ -1225,6 +1336,7 @@ impl Group {
         //    catalog position while respecting Explorer's per-button capacity.
         let mut added_count = 0usize;
         let mut invalid_slot = None;
+        let mut cached_added_hwnds = Vec::new();
         for (index, entry) in desired_entries.iter().enumerate() {
             if surviving_map.contains_key(&(entry.window_id.clone(), entry.application_id.clone()))
             {
@@ -1306,13 +1418,19 @@ impl Group {
             if let Some(remote) = &target.remote {
                 remote.admitted(&target);
                 if remote.has_thumbnail() {
-                    // SAFETY: proxy_hwnd was just registered and is owned by this STA.
-                    let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
+                    cached_added_hwnds.push(proxy_hwnd);
                 }
             }
         }
         if !current() {
             return;
+        }
+        if !cached_added_hwnds.is_empty() {
+            tabs.flush_shell();
+            for proxy_hwnd in cached_added_hwnds {
+                // SAFETY: proxy_hwnd was registered above and is still live on this STA.
+                let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
+            }
         }
         self.entries.replace(next_entries.to_vec());
         if was_empty || removed_count > 0 || added_count > 0 {
@@ -1330,12 +1448,18 @@ impl Group {
         }
         let proxies = self.proxies.take();
         for proxy in &proxies {
-            proxy.target.alive.store(false, Ordering::Release);
+            proxy.unregister();
+        }
+        if !proxies.is_empty()
+            && let Some(tabs) = self.tabs.borrow().clone()
+        {
+            tabs.flush_shell();
         }
         for proxy in proxies {
-            proxy.retire();
+            proxy.destroy_now();
         }
         self.tabs.take();
+        drain_retired_proxies();
     }
 
     fn create_proxy(&self, entry: Entry, tabs: Rc<dyn Tabs>) -> Result<Proxy> {
@@ -1367,7 +1491,7 @@ impl Group {
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 CLASS_NAME,
                 PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_CAPTION,
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
                 0,
                 0,
                 proxy_w,
@@ -1500,9 +1624,12 @@ pub(super) fn watch(window: &WebviewWindow) -> std::result::Result<(), String> {
             });
         });
         let close: ClosePreview = Rc::new(move |window_id, alive| {
-            if let Err(error) = crate::host::close_taskbar_window(&close_app, &window_id, &alive) {
-                diagnostic!("Cannot close taskbar preview target: {error}");
-            }
+            let app = close_app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = crate::host::close_taskbar_window(app, window_id, alive).await {
+                    diagnostic!("Cannot close taskbar preview target: {error}");
+                }
+            });
         });
         *slot = Some(Rc::new(WatchContext {
             app: app.clone(),
@@ -1838,7 +1965,9 @@ unsafe extern "system" fn proxy_proc(
                 return LRESULT(0);
             }
             WM_DWMSENDICONICTHUMBNAIL => {
-                if let Some(remote) = &target.remote {
+                if target.alive.load(Ordering::Acquire)
+                    && let Some(remote) = &target.remote
+                {
                     remote.request(&target, WindowAssetKind::Icon);
                     remote.request_thumbnail_for_hover(&target);
                     remote.request(&target, WindowAssetKind::TaskbarProgress);

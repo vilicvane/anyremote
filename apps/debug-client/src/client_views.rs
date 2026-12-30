@@ -1712,6 +1712,31 @@ impl Client {
         self.core.request_native_view(action, Instant::now())
     }
 
+    pub(super) fn publish_visible_parked_presentations(&mut self) {
+        for (id, view) in &mut self.views.parked {
+            if !view.picture.unrestricted() || !view.viewer.is_visible() {
+                continue;
+            }
+            let Some(window_id) = self
+                .core
+                .retained
+                .get(id)
+                .and_then(|a| a.target.window_id())
+            else {
+                continue;
+            };
+            if self
+                .core
+                .windows
+                .iter()
+                .any(|w| w.window_id == window_id && !w.transient_popup && !w.floating_overlay)
+            {
+                let mapping_id = view.video.header().map_or(0, |h| h.mapping_id);
+                view.picture.present_background(mapping_id);
+            }
+        }
+    }
+
     pub(super) fn tick_parked(&mut self) -> Result<bool> {
         self.finish_related_drags();
         let local_viewer_foreground = self.view.viewer.is_foreground()
@@ -1803,6 +1828,9 @@ impl Client {
                     } else {
                         view.viewer.show_background_if_hidden();
                     }
+                }
+                if view.picture.unrestricted() && view.viewer.is_visible() {
+                    view.picture.present_background(header.mapping_id);
                 }
             }
             if let Some(revision) = update.keyframe {

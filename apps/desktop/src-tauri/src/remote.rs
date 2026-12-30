@@ -433,6 +433,7 @@ struct Observation {
     tracked_tray_popup: Option<activation::TrackedTrayPopup>,
     followup_intent: Option<activation::ActivationIntent>,
     notification_requests: BTreeMap<u64, oneshot::Sender<Result<Option<u64>, String>>>,
+    close_requests: BTreeMap<u64, oneshot::Sender<Result<(), String>>>,
     media_controls: BTreeMap<u64, anyremote_session::WindowMediaControls>,
 }
 
@@ -528,6 +529,9 @@ impl Observer {
             for (_, tx) in std::mem::take(&mut observed.notification_requests) {
                 let _ = tx.send(Err(reason.into()));
             }
+            for (_, tx) in std::mem::take(&mut observed.close_requests) {
+                let _ = tx.send(Err(reason.into()));
+            }
             observed.presentation.invalidate("远端连接已断开。");
             observed.reads.clear();
             if let Some(pending) = observed.pending.take() {
@@ -578,6 +582,9 @@ impl Observer {
                     observed.tracked_tray_popup = None;
                     observed.followup_intent = None;
                     for (_, tx) in std::mem::take(&mut observed.notification_requests) {
+                        let _ = tx.send(Err("远端连接或授权已变化。".into()));
+                    }
+                    for (_, tx) in std::mem::take(&mut observed.close_requests) {
                         let _ = tx.send(Err("远端连接或授权已变化。".into()));
                     }
                     if !source.remote_allowed || connection_changed {
@@ -808,6 +815,8 @@ impl Observer {
                         .unwrap_or_else(|| "未收到远端窗口资产。".into()))));
                 } else if let Some(tx) = observed.notification_requests.remove(&id) {
                     let _ = tx.send(result.map(|()| None));
+                } else if let Some(tx) = observed.close_requests.remove(&id) {
+                    let _ = tx.send(result);
                 } else if let Some(pending) = observed.pending.take_if(|pending| pending.id == id) {
                     let _ = pending.done.send(result);
                 }
@@ -1069,8 +1078,13 @@ impl Observer {
                         Some(invoker),
                     ) {
                         diagnostic!("Cannot group remote viewer: {error}");
-                    } else if cached_media.is_some() {
-                        crate::shell::apply_remote_media_controls(&key, cached_media);
+                    } else {
+                        if !crate::shell::has_remote_viewer_icon(&key) {
+                            (self.invalidate)(key.clone(), WindowAssetKind::Icon);
+                        }
+                        if cached_media.is_some() {
+                            crate::shell::apply_remote_media_controls(&key, cached_media);
+                        }
                     }
                 }
             }
@@ -1857,25 +1871,74 @@ impl RemoteSession {
         .await
     }
 
-    pub(crate) fn request_remote_window_close(&self, id: &str) -> Result<(), String> {
+    pub(crate) async fn request_remote_window_close(&self, id: &str) -> Result<(), String> {
+        const CLOSE_OBSERVATION_RETRIES: usize = 5;
+        const CLOSE_OBSERVATION_RETRY_DELAY: std::time::Duration =
+            std::time::Duration::from_millis(40);
+
+        for attempt in 0..=CLOSE_OBSERVATION_RETRIES {
+            match self.request_remote_window_close_once(id).await {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < CLOSE_OBSERVATION_RETRIES
+                        && error.contains("window changed during observation") =>
+                {
+                    tokio::time::sleep(CLOSE_OBSERVATION_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("bounded close retry loop always returns")
+    }
+
+    async fn request_remote_window_close_once(&self, id: &str) -> Result<(), String> {
         let ((_, conn), window) = self.mapping_target(id, "w")?;
-        let req_id = {
+        let (req_id, done) = {
             let mut observed = self.observer.observed.lock().unwrap();
             if !observed.allowed {
                 return Err("远端当前不允许关闭窗口。".into());
             }
             observed.next_id = observed.next_id.wrapping_add(1).max(1);
-            observed.next_id
+            let req_id = observed.next_id;
+            let (tx, rx) = oneshot::channel();
+            observed.close_requests.insert(req_id, tx);
+            (req_id, rx)
         };
-        let guard = self.runtime.lock().unwrap();
-        let client = guard.client.as_ref().ok_or("Windows Remote 未连接。")?;
-        client
-            .desktop_action(
-                req_id,
-                conn,
-                anyremote_debug_client::DesktopAction::CloseWindow(window),
-            )
-            .map_err(|error| error.to_string())
+        let sent = {
+            let guard = self.runtime.lock().unwrap();
+            match guard.client.as_ref() {
+                Some(client) => client
+                    .desktop_action(
+                        req_id,
+                        conn,
+                        anyremote_debug_client::DesktopAction::CloseWindow(window),
+                    )
+                    .map_err(|error| error.to_string()),
+                None => Err("Windows Remote 未连接。".into()),
+            }
+        };
+        if let Err(error) = sent {
+            self.observer
+                .observed
+                .lock()
+                .unwrap()
+                .close_requests
+                .remove(&req_id);
+            return Err(error);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), done).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("远端关闭窗口请求已取消。".into()),
+            Err(_) => {
+                self.observer
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .close_requests
+                    .remove(&req_id);
+                Err("等待远端关闭窗口响应超时。".into())
+            }
+        }
     }
 
     pub(crate) async fn select_display(

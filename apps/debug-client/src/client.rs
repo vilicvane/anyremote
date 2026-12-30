@@ -646,6 +646,14 @@ impl Client {
             self.last_directory = Some(state);
             self.directory_dirty = false;
         }
+        // Any parked window already revealed on the taskbar (e.g. minimized
+        // background restore, suspended HWND reuse, or non-deferred show) must
+        // publish a Ready presentation AFTER Directory has announced its
+        // attachment so the shell fetches its icon/progress and removes it from
+        // the unmapped preview catalog.
+        if allowed {
+            self.publish_visible_parked_presentations();
+        }
         Ok(())
     }
 

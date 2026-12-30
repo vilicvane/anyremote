@@ -73,8 +73,11 @@ pub(super) fn refresh_backend_icons(backend_id: &str) {
 
 pub(super) type MediaInvoker = Arc<dyn Fn(MediaControlAction) + Send + Sync>;
 
+const MAX_CACHED_MAPPED_ICONS: usize = 128;
+
 thread_local! {
     static MAPPED: RefCell<BTreeMap<isize,Rc<Mapped>>> = const { RefCell::new(BTreeMap::new()) };
+    static KEY_ICONS: RefCell<HashMap<String, WindowBitmap>> = RefCell::new(HashMap::new());
     static UNMAPPED_SMTC: RefCell<Option<smtc::FallbackProxy>> = const { RefCell::new(None) };
     static LAST_REMOTE_CONTROLS: RefCell<Vec<(String, WindowMediaControls, MediaInvoker)>> =
         const { RefCell::new(Vec::new()) };
@@ -403,15 +406,27 @@ pub(super) fn bind(
         mapped
     };
     mapped.key.replace(key.map(str::to_owned));
-    mapped.source_icon.replace(None);
     mapped.media_invoker.replace(invoker);
-    mapped.set_icon(None);
+    let cached_bitmap = key.and_then(|k| KEY_ICONS.with_borrow(|cache| cache.get(k).cloned()));
+    if let Some(bitmap) = cached_bitmap
+        && let Ok(icon) = Mapped::build_source_icon(hwnd, backend_id, &bitmap)
+    {
+        mapped.source_icon.replace(Some(bitmap));
+        mapped.set_icon(Some(Rc::new(icon)));
+    } else {
+        mapped.source_icon.replace(None);
+        mapped.set_icon(None);
+    }
     mapped.progress.set(None);
     mapped.media_controls.replace(None);
     mapped.update_progress()?;
     mapped.update_media_controls()?;
     refresh_unmapped_smtc();
     Ok(())
+}
+
+pub(super) fn has_icon(key: &str) -> bool {
+    bound(key).is_some_and(|mapped| mapped.source_icon.borrow().is_some())
 }
 
 fn bound(key: &str) -> Option<Rc<Mapped>> {
@@ -509,10 +524,19 @@ pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
         WindowAsset::Icon(bitmap) => {
             let backend_id = mapped.backend_id.borrow().clone();
             let icon = Mapped::build_source_icon(mapped.hwnd, &backend_id, bitmap)?;
+            KEY_ICONS.with_borrow_mut(|cache| {
+                if cache.len() >= MAX_CACHED_MAPPED_ICONS && !cache.contains_key(key) {
+                    cache.clear();
+                }
+                cache.insert(key.to_owned(), bitmap.clone());
+            });
             mapped.source_icon.replace(Some(bitmap.clone()));
             mapped.set_icon(Some(Rc::new(icon)));
         }
         WindowAsset::Unavailable(WindowAssetKind::Icon) => {
+            KEY_ICONS.with_borrow_mut(|cache| {
+                cache.remove(key);
+            });
             mapped.source_icon.replace(None);
             mapped.set_icon(None);
         }
@@ -677,6 +701,21 @@ mod tests {
         // SAFETY: this test owns the remaining hidden HWND.
         unsafe { DestroyWindow(second) }.unwrap();
         assert!(MAPPED.with_borrow(|m| m.is_empty()));
+
+        // Re-binding a fresh HWND to a window key whose icon was already
+        // fetched (e.g. reopening windows after exiting Full Desktop mode)
+        // restores its badged app icon immediately without a fallback flash.
+        let reopened = make();
+        bind(reopened, "studio", Some("w-1-5-2"), None).unwrap();
+        assert!(has_icon("w-1-5-2"));
+        // SAFETY: synchronous read & cleanup of the test's own hidden HWND.
+        unsafe {
+            let reopened_icon =
+                SendMessageW(reopened, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
+            assert_ne!(reopened_icon, fallback);
+            DestroyWindow(reopened).unwrap();
+        }
+        KEY_ICONS.with_borrow_mut(HashMap::clear);
     }
 
     #[test]

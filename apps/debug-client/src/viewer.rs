@@ -2729,6 +2729,11 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn is_visible(&self) -> bool {
+        // SAFETY: the viewer owns this root HWND on the calling thread.
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
     pub(crate) fn show_background_if_hidden(&self) {
         // SAFETY: the viewer owns this root HWND on the calling thread.
         if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {

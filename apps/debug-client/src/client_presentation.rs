@@ -273,6 +273,22 @@ impl Picture {
         false
     }
 
+    /// Marks a background-opened or restored parked window as visibly
+    /// presented on the local desktop/taskbar without requiring an active
+    /// `SetWindowViewport` round-trip. Keeps `prepare()` ready to negotiate a
+    /// fresh viewport generation when the user later activates the window.
+    pub fn present_background(&mut self, mapping_id: u64) {
+        if self.retired || self.window().is_none() || self.state.is_some() {
+            return;
+        }
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("viewport generation exhausted");
+        self.last_ready_generation = Some(self.generation);
+        self.publish(WindowPresentation::Ready { mapping_id });
+    }
+
     /// Called only after the retained HWND's local size, DPI, source layout
     /// and existing presented header match its confirmed layout.
     pub fn reuse(&mut self, floor: FrameFloor, frame: &VideoHeader) -> bool {
@@ -675,5 +691,36 @@ mod tests {
 
         picture.observe(&retired(10));
         assert!(!picture.focusable_window_generation(4));
+    }
+
+    #[test]
+    fn background_presented_parked_window_publishes_ready_and_supports_later_activation() {
+        let (mut picture, events) = fixture();
+        assert!(picture.unrestricted());
+
+        picture.present_background(7);
+        assert!(!picture.unrestricted());
+        assert_eq!(picture.ready_generation(), Some(1));
+        assert!(picture.focusable_window_generation(1));
+
+        // Duplicate background presentation notifications are idempotent.
+        picture.present_background(8);
+        assert_eq!(picture.ready_generation(), Some(1));
+
+        // Later selection negotiates a fresh viewport generation cleanly.
+        picture.prepare();
+        picture.sent(1);
+        picture.observe(&ack(1, 12));
+        assert!(picture.focusable_window_generation(1));
+        assert!(picture.presented(&header(12, 1)));
+        assert_eq!(picture.ready_generation(), Some(2));
+        assert_eq!(
+            *events.borrow(),
+            [
+                (1, WindowPresentation::Ready { mapping_id: 7 }),
+                (2, WindowPresentation::Pending),
+                (2, WindowPresentation::Ready { mapping_id: 12 }),
+            ]
+        );
     }
 }

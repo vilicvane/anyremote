@@ -125,6 +125,10 @@ impl Runtime {
                 Default::default(),
             )
         }?;
+        crate::diagnostic!(
+            "catalog_window_close window_id={window_id} hwnd=0x{:X}",
+            target.hwnd().0 as usize
+        );
         self.control_event(
             connection,
             ServerEvent::CatalogWindowCloseRequested {

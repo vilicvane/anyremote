@@ -533,6 +533,8 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
 struct TestTabs {
     attempted: Cell<usize>,
     order_calls: Cell<usize>,
+    active_clears: Cell<usize>,
+    flushes_with_live_removed: Cell<usize>,
     capacity: Cell<Option<usize>>,
     // A registration failure with no partial Shell relation.
     skip: Cell<Option<usize>>,
@@ -541,6 +543,7 @@ struct TestTabs {
     ordered: RefCell<Vec<HWND>>,
     registered: RefCell<Vec<HWND>>,
     removed: RefCell<Vec<HWND>>,
+    last_removed: Cell<HWND>,
 }
 
 impl Tabs for TestTabs {
@@ -585,10 +588,27 @@ impl Tabs for TestTabs {
         }
         Ok(())
     }
+    fn set_active(&self, hwnd: HWND, _: HWND) {
+        if hwnd.is_invalid() {
+            self.active_clears.set(self.active_clears.get() + 1);
+        }
+    }
     fn remove(&self, hwnd: HWND) {
+        // UnregisterTab must always observe a still-live HWND.
+        // SAFETY: read-only validity query on this STA.
+        assert!(unsafe { IsWindow(Some(hwnd)).as_bool() });
+        self.last_removed.set(hwnd);
         self.removed.borrow_mut().push(hwnd);
         self.registered.borrow_mut().retain(|old| *old != hwnd);
         self.ordered.borrow_mut().retain(|old| *old != hwnd);
+    }
+    fn flush_shell(&self) {
+        let last = self.last_removed.get();
+        // SAFETY: verify flush_shell drains Explorer BEFORE DestroyWindow runs.
+        if !last.is_invalid() && unsafe { IsWindow(Some(last)).as_bool() } {
+            self.flushes_with_live_removed
+                .set(self.flushes_with_live_removed.get() + 1);
+        }
     }
 }
 
@@ -810,6 +830,8 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
 
     assert_eq!(tabs.attempted.get(), attempted_before);
     assert_eq!(tabs.order_calls.get(), orders_before);
+    assert_eq!(tabs.active_clears.get(), 1);
+    assert_eq!(tabs.flushes_with_live_removed.get(), 1);
     assert_eq!(*tabs.removed.borrow(), [initial_hwnds[1]]);
     assert_eq!(
         *tabs.ordered.borrow(),

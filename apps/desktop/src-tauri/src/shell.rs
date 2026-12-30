@@ -121,6 +121,11 @@ pub(crate) fn apply_remote_viewer_asset(key: &str, asset: &anyremote_session::Wi
 }
 
 #[cfg(windows)]
+pub(crate) fn has_remote_viewer_icon(key: &str) -> bool {
+    mapped_assets::has_icon(key)
+}
+
+#[cfg(windows)]
 pub(crate) fn apply_remote_media_controls(
     key: &str,
     controls: Option<anyremote_session::WindowMediaControls>,

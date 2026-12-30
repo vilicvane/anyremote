@@ -839,17 +839,20 @@ pub(crate) async fn open_taskbar_window(
 }
 
 #[cfg(windows)]
-pub(crate) fn close_taskbar_window(
-    app: &AppHandle,
-    window_id: &str,
-    alive: &std::sync::atomic::AtomicBool,
+pub(crate) async fn close_taskbar_window(
+    app: AppHandle,
+    window_id: String,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     if !alive.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    let host = app.state::<Host>();
-    let (remote, local) = host.route(window_id)?;
-    remote.request_remote_window_close(local)
+    let (remote, local) = {
+        let host = app.state::<Host>();
+        let (remote, local) = host.route(&window_id)?;
+        (remote, local.to_owned())
+    };
+    remote.request_remote_window_close(&local).await
 }
 
 async fn open_window(
