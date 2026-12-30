@@ -1173,6 +1173,11 @@ impl Client {
                     .find(|w| Some(w.window_id) == attachment.target.window_id())
             {
                 if !view.configured {
+                    if window.transient_popup
+                        && let Some(anchor) = self.views.popup_anchors.remove(&window.window_id)
+                    {
+                        view.viewer.set_transient_popup_anchor(anchor);
+                    }
                     view.viewer.configure_mapping(attachment.id, window)?;
                     view.configured = true;
                 } else if window.fullscreen {

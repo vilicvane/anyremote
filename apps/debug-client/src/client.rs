@@ -225,7 +225,9 @@ impl Client {
             }
             policy => policy,
         };
-        let candidate = if policy == pointer::PointerTextPolicy::Close {
+        let candidate = if policy == pointer::PointerTextPolicy::Close
+            || self.view.viewer.is_transient_popup()
+        {
             None
         } else {
             authority.and_then(|(attachment, keyboard_epoch)| {
@@ -3657,6 +3659,7 @@ fn window_ime_surface_matches(
         && w.visible
         && !w.minimized
         && w.role != anyremote_session::WindowRole::Menu
+        && !w.transient_popup
         && w.geometry.layout_revision == surface.geometry.layout_revision
         && (same_active_lease
             || (w.geometry.position_revision == surface.geometry.position_revision
@@ -3747,6 +3750,13 @@ mod focus_blocker_tests {
         let mut unfocused = window.clone();
         unfocused.foreground = false;
         assert!(!window_ime_surface_matches(&unfocused, &surface, true));
+
+        // Transient popup menus (such as tray context menus) never open a TSF
+        // text lease so dismissing them cannot stall cleanup with OutcomeUnknown.
+        let mut transient = window.clone();
+        transient.transient_popup = true;
+        assert!(!window_ime_surface_matches(&transient, &surface, false));
+        assert!(!window_ime_surface_matches(&transient, &surface, true));
     }
 }
 

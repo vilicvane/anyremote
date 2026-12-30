@@ -27,7 +27,10 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -78,10 +81,10 @@ use windows::{
                 Shell_NotifyIconGetRect,
             },
             WindowsAndMessaging::{
-                EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics,
-                GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow, IsWindowVisible,
-                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                SetCursorPos, SetForegroundWindow,
+                ASFW_ANY, AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW,
+                GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+                HWND_MESSAGE, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetForegroundWindow,
             },
         },
     },
@@ -119,6 +122,9 @@ pub(crate) struct TrayActivation {
     pub click_anchor: Option<[i32; 2]>,
     pub owner_pids: Vec<u32>,
     pub pre_existing_hwnds: Vec<isize>,
+    pub click_ms: u64,
+    pub dismiss_wait_ms: u64,
+    pub fast_path: bool,
 }
 
 pub(crate) enum TrayOutcome {
@@ -151,11 +157,17 @@ enum WorkerCommand {
         request_id: RequestId,
         icon_ids: Vec<String>,
     },
+    Shutdown,
+}
+
+enum ActivateCommand {
     Activate {
         connection: u64,
         request_id: RequestId,
         icon_id: String,
         action: TrayIconAction,
+        dismissing_hwnds: Vec<isize>,
+        click_started: Option<Arc<AtomicBool>>,
     },
     ActivateInternal {
         icon_id: String,
@@ -164,20 +176,34 @@ enum WorkerCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+struct PromotionState {
+    /// Original `IsPromoted` value before AnyRemote promoted an opted-in icon.
+    original_promoted: HashMap<String, Option<u32>>,
+    /// Temporarily promoted icons awaiting delayed `IsPromoted` restoration
+    /// after a context-menu click so Explorer does not rearrange `Shell_TrayWnd`
+    /// while the remote application is opening its popup menu.
+    deferred_unpromote: HashMap<String, (Option<u32>, Instant)>,
+}
+
 struct Shared {
     inbox: VecDeque<WorkerCommand>,
+    activate_inbox: VecDeque<ActivateCommand>,
     outbox: VecDeque<TrayOutcome>,
     last_icons: Vec<TrayIconInfo>,
     allowed: bool,
     watched_by_conn: HashMap<u64, BTreeSet<String>>,
     live_pids: HashMap<String, u32>,
     live_owner_pids: HashMap<String, Vec<u32>>,
+    known_live_by_id: HashMap<String, LiveIcon>,
 }
 
 pub(crate) struct TrayHost {
     shared: Arc<Mutex<Shared>>,
     wake_event: Option<Arc<OwnedHandle>>,
+    activate_wake_event: Option<Arc<OwnedHandle>>,
     reply_event: OwnedHandle,
+    activator: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
     last_allowed: bool,
 }
@@ -186,30 +212,61 @@ impl TrayHost {
     pub(crate) fn new(initial_allowed: bool) -> Result<Self> {
         let reply_event = create_auto_event()?;
         let wake_event = Arc::new(create_auto_event()?);
+        let activate_wake_event = Arc::new(create_auto_event()?);
+        let promotions = Arc::new(Mutex::new(PromotionState::default()));
         let shared = Arc::new(Mutex::new(Shared {
             inbox: VecDeque::new(),
+            activate_inbox: VecDeque::new(),
             outbox: VecDeque::new(),
             last_icons: Vec::new(),
             allowed: initial_allowed,
             watched_by_conn: HashMap::new(),
             live_pids: HashMap::new(),
             live_owner_pids: HashMap::new(),
+            known_live_by_id: HashMap::new(),
         }));
 
         let worker_shared = Arc::clone(&shared);
+        let worker_promos = Arc::clone(&promotions);
         let worker_wake = Arc::clone(&wake_event);
-        // SAFETY: duplicate event raw value as sendable usize inside OwnedHandle via Duplicate-free Arc?
-        // Even simpler: wrap reply_event in a cloneable Arc<SendEvent> or share one Arc!
         let reply_dup = duplicate_or_new_event(&reply_event)?;
         let worker = thread::Builder::new()
             .name("anyremote-tray-observer".into())
-            .spawn(move || run_worker(worker_shared, worker_wake, reply_dup, initial_allowed))
+            .spawn(move || {
+                run_worker(
+                    worker_shared,
+                    worker_promos,
+                    worker_wake,
+                    reply_dup,
+                    initial_allowed,
+                )
+            })
             .context("spawn tray observer thread")?;
+
+        let act_shared = Arc::clone(&shared);
+        let act_promos = Arc::clone(&promotions);
+        let act_wake = Arc::clone(&activate_wake_event);
+        let act_observer_wake = Arc::clone(&wake_event);
+        let act_reply_dup = duplicate_or_new_event(&reply_event)?;
+        let activator = thread::Builder::new()
+            .name("anyremote-tray-activator".into())
+            .spawn(move || {
+                run_activator(
+                    act_shared,
+                    act_promos,
+                    act_wake,
+                    act_observer_wake,
+                    act_reply_dup,
+                )
+            })
+            .context("spawn tray activator thread")?;
 
         Ok(Self {
             shared,
             wake_event: Some(wake_event),
+            activate_wake_event: Some(activate_wake_event),
             reply_event,
+            activator: Some(activator),
             worker: Some(worker),
             last_allowed: initial_allowed,
         })
@@ -220,15 +277,19 @@ impl TrayHost {
         Ok(Self {
             shared: Arc::new(Mutex::new(Shared {
                 inbox: VecDeque::new(),
+                activate_inbox: VecDeque::new(),
                 outbox: VecDeque::new(),
                 last_icons: Vec::new(),
                 allowed: false,
                 watched_by_conn: HashMap::new(),
                 live_pids: HashMap::new(),
                 live_owner_pids: HashMap::new(),
+                known_live_by_id: HashMap::new(),
             })),
             wake_event: None,
+            activate_wake_event: None,
             reply_event: create_auto_event()?,
+            activator: None,
             worker: None,
             last_allowed: false,
         })
@@ -322,17 +383,21 @@ impl TrayHost {
         request_id: RequestId,
         icon_id: String,
         action: TrayIconAction,
+        dismissing_hwnds: Vec<isize>,
+        click_started: Option<Arc<AtomicBool>>,
     ) {
-        self.send(WorkerCommand::Activate {
+        self.send_activate(ActivateCommand::Activate {
             connection,
             request_id,
             icon_id,
             action,
+            dismissing_hwnds,
+            click_started,
         });
     }
 
     pub(crate) fn activate_internal(&self, icon_id: String, action: TrayIconAction) {
-        self.send(WorkerCommand::ActivateInternal { icon_id, action });
+        self.send_activate(ActivateCommand::ActivateInternal { icon_id, action });
     }
 
     pub(crate) fn find_matching_icon(
@@ -388,10 +453,29 @@ impl TrayHost {
             let _ = SetEvent(HANDLE(wake.as_raw_handle()));
         }
     }
+    fn send_activate(&self, cmd: ActivateCommand) {
+        let Some(wake) = &self.activate_wake_event else {
+            return;
+        };
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.activate_inbox.push_back(cmd);
+        }
+        // SAFETY: activate_wake_event is a valid live auto-reset event handle.
+        unsafe {
+            let _ = SetEvent(HANDLE(wake.as_raw_handle()));
+        }
+    }
 }
 
 impl Drop for TrayHost {
     fn drop(&mut self) {
+        // Stop the activator first so no temporary promotion writes can race
+        // with the observer's final `restore_all_promotions()` on exit.
+        self.send_activate(ActivateCommand::Shutdown);
+        if let Some(activator) = self.activator.take() {
+            let _ = activator.join();
+        }
         self.send(WorkerCommand::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -489,12 +573,7 @@ struct WorkerState {
     allowed: bool,
     connected: BTreeSet<u64>,
     watched_by_conn: HashMap<u64, BTreeSet<String>>,
-    /// Original `IsPromoted` value before AnyRemote promoted an opted-in icon.
-    original_promoted: HashMap<String, Option<u32>>,
-    /// Temporarily promoted icons awaiting delayed `IsPromoted` restoration
-    /// after a context-menu click so Explorer does not rearrange `Shell_TrayWnd`
-    /// while the remote application is opening its popup menu.
-    deferred_unpromote: HashMap<String, (Option<u32>, Instant)>,
+    promotions: Arc<Mutex<PromotionState>>,
     friendly_name_cache: HashMap<String, Option<String>>,
     /// Last verified `(hwnd, uid)` per non-GUID `icon_id` so full rescans probe
     /// the live HWND first instead of fanning out across every `HWND_MESSAGE`.
@@ -531,47 +610,49 @@ impl WorkerState {
 
     fn reconcile_promotions(&mut self) {
         let desired = self.active_watch_union();
-        let stale: Vec<String> = self
+        let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<String> = promos
             .original_promoted
             .keys()
             .filter(|id| !desired.contains(*id))
             .cloned()
             .collect();
         for id in stale {
-            if let Some(orig) = self.original_promoted.remove(&id) {
+            if let Some(orig) = promos.original_promoted.remove(&id) {
                 let _ = write_is_promoted(&id, orig);
             }
         }
         for id in desired {
-            if self.original_promoted.contains_key(&id) {
-                self.deferred_unpromote.remove(&id);
+            if promos.original_promoted.contains_key(&id) {
+                promos.deferred_unpromote.remove(&id);
                 continue;
             }
-            if let Some((orig, _)) = self.deferred_unpromote.remove(&id) {
-                self.original_promoted.insert(id, orig);
+            if let Some((orig, _)) = promos.deferred_unpromote.remove(&id) {
+                promos.original_promoted.insert(id, orig);
                 continue;
             }
             if let Ok(current) = read_is_promoted(&id)
                 && current != Some(1)
                 && write_is_promoted(&id, Some(1)).is_ok()
             {
-                self.original_promoted.insert(id, current);
+                promos.original_promoted.insert(id, current);
             }
         }
     }
 
     fn flush_deferred_unpromotions(&mut self, now: Instant) {
         let watched = self.active_watch_union();
-        let due: Vec<String> = self
+        let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
+        let due: Vec<String> = promos
             .deferred_unpromote
             .iter()
             .filter(|(_, (_, deadline))| now >= *deadline)
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
-            if let Some((orig, _)) = self.deferred_unpromote.remove(&id)
+            if let Some((orig, _)) = promos.deferred_unpromote.remove(&id)
                 && !watched.contains(&id)
-                && !self.original_promoted.contains_key(&id)
+                && !promos.original_promoted.contains_key(&id)
             {
                 let _ = write_is_promoted(&id, orig);
             }
@@ -579,17 +660,20 @@ impl WorkerState {
     }
 
     fn next_deferred_unpromote(&self) -> Option<Instant> {
-        self.deferred_unpromote
+        let promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
+        promos
+            .deferred_unpromote
             .values()
             .map(|(_, deadline)| *deadline)
             .min()
     }
 
     fn restore_all_promotions(&mut self) {
-        for (id, orig) in std::mem::take(&mut self.original_promoted) {
+        let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, orig) in std::mem::take(&mut promos.original_promoted) {
             let _ = write_is_promoted(&id, orig);
         }
-        for (id, (orig, _)) in std::mem::take(&mut self.deferred_unpromote) {
+        for (id, (orig, _)) in std::mem::take(&mut promos.deferred_unpromote) {
             let _ = write_is_promoted(&id, orig);
         }
     }
@@ -626,18 +710,7 @@ impl WorkerState {
 
         let mut next = Vec::with_capacity(self.known_live.len());
         for mut icon in self.known_live.iter().cloned() {
-            let live_rect = match icon.probe {
-                LiveTrayProbe::Guid(guid) => notify_icon_rect(HWND::default(), 0, guid),
-                LiveTrayProbe::HwndUid(hw, uid) => {
-                    let hwnd = HWND(hw as *mut _);
-                    // SAFETY: read-only HWND validity probe before querying Explorer.
-                    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
-                        notify_icon_rect(hwnd, uid, GUID::zeroed())
-                    } else {
-                        None
-                    }
-                }
-            };
+            let live_rect = probe_live_icon_rect(icon.probe);
             let Some(rect) = live_rect else {
                 self.known_hwnds.remove(&icon.info.icon_id);
                 continue;
@@ -752,15 +825,57 @@ impl WorkerState {
             }
         }
     }
+}
 
-    fn activate_icon(&mut self, icon_id: &str, action: TrayIconAction) -> Result<TrayActivation> {
+struct ActivatorState {
+    session_id: u32,
+    shared: Arc<Mutex<Shared>>,
+    promotions: Arc<Mutex<PromotionState>>,
+    observer_wake: Arc<OwnedHandle>,
+    friendly_name_cache: HashMap<String, Option<String>>,
+    known_hwnds: HashMap<String, (isize, u32)>,
+    uia: Option<IUIAutomation>,
+    com_ok: bool,
+}
+
+impl ActivatorState {
+    fn ensure_uia(&mut self) -> Option<&IUIAutomation> {
+        if self.uia.is_none() && self.com_ok {
+            // SAFETY: standard COM instantiation of Windows UIAutomation client
+            // on the activator thread's initialized STA apartment.
+            self.uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        self.uia.as_ref()
+    }
+
+    fn activate_icon(
+        &mut self,
+        icon_id: &str,
+        action: TrayIconAction,
+        dismissing_hwnds: &[isize],
+        click_started: Option<&Arc<AtomicBool>>,
+    ) -> Result<TrayActivation> {
+        let started = Instant::now();
+        let (allowed, cached_live) = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.allowed, guard.known_live_by_id.get(icon_id).cloned())
+        };
         ensure!(
-            self.allowed,
+            allowed,
             "remote session does not currently allow tray interaction"
         );
-        let temp_promoted = if !self.original_promoted.contains_key(icon_id) {
-            if let Some((orig, _)) = self.deferred_unpromote.remove(icon_id) {
+
+        let temp_promoted = {
+            let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
+            if promos.original_promoted.contains_key(icon_id) {
+                None
+            } else if let Some((orig, _)) = promos.deferred_unpromote.remove(icon_id) {
                 Some(orig)
+            } else if cached_live
+                .as_ref()
+                .is_some_and(|i| i.is_promoted == Some(1))
+            {
+                None
             } else {
                 let cur = read_is_promoted(icon_id)?;
                 if cur != Some(1) {
@@ -770,59 +885,85 @@ impl WorkerState {
                     None
                 }
             }
-        } else {
-            None
         };
 
         let result = (|| -> Result<TrayActivation> {
-            // Wait up to 400ms if we just promoted the icon onto Shell_TrayWnd,
-            // ensuring Shell_NotifyIconGetRect no longer points at the overflow
-            // chevron before injecting mouse input.
             let chevron = explorer_chevron_rect();
-            let deadline = Instant::now()
-                + Duration::from_millis(if temp_promoted.is_some() { 400 } else { 120 });
-            let live = loop {
-                let icons = self.scan(false);
-                if let Some(found) = icons.into_iter().find(|i| i.info.icon_id == icon_id) {
-                    if is_distinct_tray_rect(found.rect, chevron) || Instant::now() >= deadline {
-                        break found;
+            let mut fast_path = false;
+            let (click_rect, owner_pids) = if temp_promoted.is_none()
+                && let Some(cached) = &cached_live
+                && let Some(rect) = probe_live_icon_rect(cached.probe)
+                && is_distinct_tray_rect(rect, chevron)
+            {
+                fast_path = true;
+                (
+                    resolve_click_rect(rect, cached.tile_rect),
+                    cached.owner_pids.clone(),
+                )
+            } else {
+                // Wait up to 400ms if we just promoted the icon onto Shell_TrayWnd,
+                // ensuring Shell_NotifyIconGetRect no longer points at the overflow
+                // chevron before injecting mouse input.
+                let deadline = Instant::now()
+                    + Duration::from_millis(if temp_promoted.is_some() { 400 } else { 120 });
+                let live = loop {
+                    let icons = scan_live_icons(
+                        self.session_id,
+                        None,
+                        &mut self.friendly_name_cache,
+                        &mut self.known_hwnds,
+                    );
+                    if let Some(found) = icons.into_iter().find(|i| i.info.icon_id == icon_id) {
+                        if is_distinct_tray_rect(found.rect, chevron) || Instant::now() >= deadline
+                        {
+                            break found;
+                        }
+                    } else if Instant::now() >= deadline {
+                        bail!("remote tray icon is no longer active");
                     }
-                } else if Instant::now() >= deadline {
-                    bail!("remote tray icon is no longer active");
-                }
-                thread::sleep(Duration::from_millis(35));
+                    thread::sleep(Duration::from_millis(35));
+                };
+                ensure!(
+                    is_distinct_tray_rect(live.rect, chevron),
+                    "remote tray icon is still collapsed in the overflow chevron"
+                );
+                let cached_tile = cached_live.as_ref().and_then(|c| c.tile_rect);
+                (resolve_click_rect(live.rect, cached_tile), live.owner_pids)
             };
-            ensure!(
-                is_distinct_tray_rect(live.rect, chevron),
-                "remote tray icon is still collapsed in the overflow chevron"
-            );
-            let click_rect = self
-                .uia
-                .as_ref()
-                .and_then(|uia| find_uia_tray_button_rect(uia, live.rect))
-                .unwrap_or(live.rect);
+
             let click_anchor = Some([
                 (click_rect.left + click_rect.right) / 2,
                 (click_rect.top + click_rect.bottom) / 2,
             ]);
+
+            // Wait briefly for any previously dismissed transient popup menu to
+            // finish hiding so Windows' modal menu loop cannot swallow this click.
+            let dismiss_wait_ms =
+                wait_for_dismissed_popups(dismissing_hwnds, Duration::from_millis(120));
 
             let pre_existing_hwnds = if matches!(action, TrayIconAction::ContextClick) {
                 snapshot_visible_top_level_hwnds()
             } else {
                 Vec::new()
             };
+            if let Some(flag) = click_started {
+                flag.store(true, Ordering::Release);
+            }
 
             match action {
                 TrayIconAction::PrimaryClick => {
-                    if let Some(uia) = &self.uia
+                    if let Some(uia) = self.ensure_uia()
                         && invoke_tray_button_via_uia(uia, click_rect)
                     {
                         return Ok(TrayActivation {
                             icon_id: icon_id.to_owned(),
                             action,
                             click_anchor,
-                            owner_pids: live.owner_pids,
+                            owner_pids,
                             pre_existing_hwnds,
+                            click_ms: started.elapsed().as_millis() as u64,
+                            dismiss_wait_ms,
+                            fast_path,
                         });
                     }
                     click_tray_rect(click_rect, TrayIconAction::PrimaryClick)?;
@@ -838,18 +979,29 @@ impl WorkerState {
                 icon_id: icon_id.to_owned(),
                 action,
                 click_anchor,
-                owner_pids: live.owner_pids,
+                owner_pids,
                 pre_existing_hwnds,
+                click_ms: started.elapsed().as_millis() as u64,
+                dismiss_wait_ms,
+                fast_path,
             })
         })();
 
         if let Some(orig) = temp_promoted {
             if matches!(action, TrayIconAction::ContextClick) && result.is_ok() {
-                self.deferred_unpromote.insert(
-                    icon_id.to_owned(),
-                    (orig, Instant::now() + Duration::from_millis(1_200)),
-                );
+                {
+                    let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
+                    promos.deferred_unpromote.insert(
+                        icon_id.to_owned(),
+                        (orig, Instant::now() + Duration::from_millis(1_200)),
+                    );
+                }
+                // SAFETY: wake observer so its timeout covers the new deferred unpromotion.
+                unsafe {
+                    let _ = SetEvent(HANDLE(self.observer_wake.as_raw_handle()));
+                }
             } else {
+                let _promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = write_is_promoted(icon_id, orig);
             }
         }
@@ -857,8 +1009,91 @@ impl WorkerState {
     }
 }
 
+fn run_activator(
+    shared: Arc<Mutex<Shared>>,
+    promotions: Arc<Mutex<PromotionState>>,
+    wake_event: Arc<OwnedHandle>,
+    observer_wake: Arc<OwnedHandle>,
+    reply_event: SendableEvent,
+) {
+    let _dpi = crate::native::PhysicalPixels::new().ok();
+    // SAFETY: initialize apartment-threaded COM on dedicated tray activator thread.
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let _com = com_ok.then_some(ComGuard);
+
+    let mut session_id = 0u32;
+    // SAFETY: read-only session query for current host process.
+    let _ = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
+
+    let mut state = ActivatorState {
+        session_id,
+        shared: Arc::clone(&shared),
+        promotions,
+        observer_wake,
+        friendly_name_cache: HashMap::new(),
+        known_hwnds: HashMap::new(),
+        uia: None,
+        com_ok,
+    };
+
+    loop {
+        let commands: Vec<ActivateCommand> = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.activate_inbox.drain(..).collect()
+        };
+
+        for cmd in commands {
+            match cmd {
+                ActivateCommand::Shutdown => return,
+                ActivateCommand::Activate {
+                    connection,
+                    request_id,
+                    icon_id,
+                    action,
+                    dismissing_hwnds,
+                    click_started,
+                } => {
+                    let res = state.activate_icon(
+                        &icon_id,
+                        action,
+                        &dismissing_hwnds,
+                        click_started.as_ref(),
+                    );
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.outbox.push_back(TrayOutcome::Activated {
+                            connection,
+                            request_id,
+                            result: res,
+                        });
+                    }
+                    // SAFETY: signal live host runtime event handle immediately.
+                    unsafe {
+                        let _ = SetEvent(HANDLE(reply_event.0.as_raw_handle()));
+                    }
+                }
+                ActivateCommand::ActivateInternal { icon_id, action } => {
+                    let _ = state.activate_icon(&icon_id, action, &[], None);
+                }
+            }
+        }
+
+        {
+            let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.activate_inbox.is_empty() {
+                continue;
+            }
+        }
+
+        let handles = [HANDLE(wake_event.as_raw_handle())];
+        // SAFETY: wait on live activator wake event handle.
+        let _ = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    }
+}
+
 fn run_worker(
     shared: Arc<Mutex<Shared>>,
+    promotions: Arc<Mutex<PromotionState>>,
     wake_event: Arc<OwnedHandle>,
     reply_event: SendableEvent,
     initial_allowed: bool,
@@ -888,8 +1123,7 @@ fn run_worker(
         allowed: initial_allowed,
         connected: BTreeSet::new(),
         watched_by_conn: HashMap::new(),
-        original_promoted: HashMap::new(),
-        deferred_unpromote: HashMap::new(),
+        promotions,
         friendly_name_cache: HashMap::new(),
         known_hwnds: HashMap::new(),
         live_icon_cache: HashMap::new(),
@@ -920,6 +1154,10 @@ fn run_worker(
                     guard.live_owner_pids = live
                         .iter()
                         .map(|i| (i.info.icon_id.clone(), i.owner_pids.clone()))
+                        .collect();
+                    guard.known_live_by_id = live
+                        .iter()
+                        .map(|i| (i.info.icon_id.clone(), i.clone()))
                         .collect();
                 }
             }
@@ -1026,32 +1264,6 @@ fn run_worker(
                     if let Some(delta_icons) = delta {
                         outcomes.push(TrayOutcome::Changed { icons: delta_icons });
                     }
-                }
-                WorkerCommand::Activate {
-                    connection,
-                    request_id,
-                    icon_id,
-                    action,
-                } => {
-                    let res = state.activate_icon(&icon_id, action);
-                    // Deliver `Activated` immediately instead of stalling the
-                    // runtime behind a post-click full tray + UIA rescan.
-                    push_outcomes(
-                        vec![TrayOutcome::Activated {
-                            connection,
-                            request_id,
-                            result: res,
-                        }],
-                        None,
-                        &state.known_live,
-                    );
-                    if !state.connected.is_empty() && state.allowed {
-                        pending_activity_at.get_or_insert(Instant::now() + ACTIVITY_DEBOUNCE);
-                    }
-                }
-                WorkerCommand::ActivateInternal { icon_id, action } => {
-                    let _ = state.activate_icon(&icon_id, action);
-                    need_scan = true;
                 }
             }
         }
@@ -1641,6 +1853,51 @@ fn scan_live_icons(
     list
 }
 
+fn probe_live_icon_rect(probe: LiveTrayProbe) -> Option<RECT> {
+    match probe {
+        LiveTrayProbe::Guid(guid) => notify_icon_rect(HWND::default(), 0, guid),
+        LiveTrayProbe::HwndUid(hw, uid) => {
+            let hwnd = HWND(hw as *mut _);
+            // SAFETY: read-only HWND validity probe before querying Explorer.
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                notify_icon_rect(hwnd, uid, GUID::zeroed())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn resolve_click_rect(icon_rect: RECT, cached_tile: Option<RECT>) -> RECT {
+    let cx = (icon_rect.left + icon_rect.right) / 2;
+    let cy = (icon_rect.top + icon_rect.bottom) / 2;
+    cached_tile
+        .filter(|tile| point_in_rect(cx, cy, *tile))
+        .unwrap_or(icon_rect)
+}
+
+fn wait_for_dismissed_popups(hwnds: &[isize], max_wait: Duration) -> u64 {
+    if hwnds.is_empty() {
+        return 0;
+    }
+    let started = Instant::now();
+    let deadline = started + max_wait;
+    loop {
+        let any_visible = hwnds.iter().any(|&raw| {
+            if raw == 0 {
+                return false;
+            }
+            let hwnd = HWND(raw as *mut _);
+            // SAFETY: read-only validity and visibility checks on prior popup HWNDs.
+            unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+        });
+        if !any_visible || Instant::now() >= deadline {
+            return started.elapsed().as_millis() as u64;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn notify_icon_rect(hwnd: HWND, uid: u32, guid: GUID) -> Option<RECT> {
     let id = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -1832,14 +2089,6 @@ fn read_promoted_tray_tooltips(uia: &IUIAutomation) -> Vec<(RECT, String)> {
     }
 }
 
-fn find_uia_tray_button_rect(uia: &IUIAutomation, target_rect: RECT) -> Option<RECT> {
-    let cx = (target_rect.left + target_rect.right) / 2;
-    let cy = (target_rect.top + target_rect.bottom) / 2;
-    read_promoted_tray_tooltips(uia)
-        .into_iter()
-        .find_map(|(r, _)| point_in_rect(cx, cy, r).then_some(r))
-}
-
 fn invoke_tray_button_via_uia(uia: &IUIAutomation, target_rect: RECT) -> bool {
     // SAFETY: locate matching NotifyItemIcon on Shell_TrayWnd and invoke its InvokePattern.
     unsafe {
@@ -1917,8 +2166,10 @@ fn click_tray_rect(rect: RECT, action: TrayIconAction) -> Result<()> {
     };
     let (ax, ay) = normalize_virtual_desktop_point(cx, cy, vx, vy, vw, vh);
 
-    // SAFETY: activate Shell_TrayWnd so any context menu or activated window receives foreground permission.
+    // SAFETY: permit foreground handoff and activate Shell_TrayWnd so any
+    // context menu or activated window receives foreground permission cleanly.
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = SetForegroundWindow(tray_hwnd);
     }
 
@@ -2810,5 +3061,41 @@ mod tests {
             }
         }
         assert!(!rgba_materially_same(&cleared, &badged));
+    }
+
+    #[test]
+    fn resolve_click_rect_uses_cached_tile_only_when_it_contains_icon_center() {
+        let icon = RECT {
+            left: 1000,
+            top: 1044,
+            right: 1024,
+            bottom: 1068,
+        };
+        let matching_tile = RECT {
+            left: 992,
+            top: 1032,
+            right: 1032,
+            bottom: 1080,
+        };
+        let shifted_tile = RECT {
+            left: 940,
+            top: 1032,
+            right: 980,
+            bottom: 1080,
+        };
+
+        assert_eq!(resolve_click_rect(icon, Some(matching_tile)), matching_tile);
+        assert_eq!(resolve_click_rect(icon, Some(shifted_tile)), icon);
+        assert_eq!(resolve_click_rect(icon, None), icon);
+    }
+
+    #[test]
+    fn wait_for_dismissed_popups_returns_immediately_for_empty_or_invalid_hwnds() {
+        assert_eq!(
+            wait_for_dismissed_popups(&[], Duration::from_millis(120)),
+            0
+        );
+        let elapsed = wait_for_dismissed_popups(&[0], Duration::from_millis(120));
+        assert!(elapsed < 50, "unexpected wait for null HWND: {elapsed}ms");
     }
 }

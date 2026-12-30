@@ -105,14 +105,23 @@ impl Runtime {
             }
             match command {
                 TextCommand::Open { window_id } => {
+                    let root_window_id = active.identity.target.window_id().ok_or_else(|| {
+                        crate::text::failure(
+                            FailureKind::Unavailable,
+                            "select an APP view to use its remote text service",
+                        )
+                    })?;
+                    if self.catalog.is_transient_popup(root_window_id)
+                        || self.catalog.is_transient_popup(*window_id)
+                    {
+                        return Err(crate::text::failure(
+                            FailureKind::Unavailable,
+                            "transient popup menus do not use remote text service",
+                        ));
+                    }
                     let members = self
                         .catalog
-                        .family(active.identity.target.window_id().ok_or_else(|| {
-                            crate::text::failure(
-                                FailureKind::Unavailable,
-                                "select an APP view to use its remote text service",
-                            )
-                        })?)
+                        .family(root_window_id)
                         .map_err(crate::text::platform_failure)?;
                     let target = members
                         .iter()
