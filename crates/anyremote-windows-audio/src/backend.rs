@@ -70,6 +70,14 @@ impl Processing {
             },
         }
     }
+
+    fn default_role(self) -> ERole {
+        if self == Self::Communications {
+            eCommunications
+        } else {
+            eConsole
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +285,7 @@ fn activate_process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IA
 struct DeviceNotification {
     id: String,
     follow_default: bool,
+    default_role: ERole,
     changed: Arc<Event>,
 }
 impl DeviceNotification_Impl {
@@ -307,7 +316,8 @@ impl IMMNotificationClient_Impl for DeviceNotification_Impl {
         role: ERole,
         id: &PCWSTR,
     ) -> windows::core::Result<()> {
-        if self.follow_default && flow == eCapture && role == eCommunications && !self.matches(id) {
+        if self.follow_default && flow == eCapture && role == self.default_role && !self.matches(id)
+        {
             self.changed.signal();
         }
         Ok(())
@@ -330,6 +340,7 @@ impl DeviceWatch {
         enumerator: IMMDeviceEnumerator,
         device: &IMMDevice,
         follow_default: bool,
+        default_role: ERole,
     ) -> Result<Self> {
         // SAFETY: enumerator/device remain owned; GetId storage is copied/freed and callback registration is retained by DeviceWatch.
         unsafe {
@@ -341,6 +352,7 @@ impl DeviceWatch {
             let callback: IMMNotificationClient = DeviceNotification {
                 id: text.clone(),
                 follow_default,
+                default_role,
                 changed: changed.clone(),
             }
             .into();
@@ -359,7 +371,7 @@ impl DeviceWatch {
                 // RegisterEndpointNotificationCallback would otherwise be missed.
                 let current = watch
                     .enumerator
-                    .GetDefaultAudioEndpoint(eCapture, eCommunications)?;
+                    .GetDefaultAudioEndpoint(eCapture, default_role)?;
                 let current_id = current.GetId()?;
                 let current_text = current_id.to_string();
                 windows::Win32::System::Com::CoTaskMemFree(Some(current_id.0.cast()));
@@ -478,7 +490,9 @@ impl Capture {
         }
     }
     /// Opens an explicitly selected capture endpoint, or the current default
-    /// communications microphone. Call only after the user enables forwarding.
+    /// microphone matching `processing` (`eCommunications` for
+    /// [`Processing::Communications`], `eConsole` otherwise). Call only after
+    /// the user enables forwarding.
     pub fn capture_device(endpoint: Option<&str>, processing: Processing) -> Result<Self> {
         if let Some(id) = endpoint {
             ensure!(
@@ -486,6 +500,7 @@ impl Capture {
                 "invalid audio endpoint ID"
             );
         }
+        let default_role = processing.default_role();
         use windows::Win32::System::Com::*;
         // SAFETY: the endpoint string is validated and terminated; enumerator/device/watch stay alive through setup.
         unsafe {
@@ -496,15 +511,16 @@ impl Capture {
                 enumerator.GetDevice(PCWSTR(wide.as_ptr()))?
             } else {
                 enumerator
-                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
-                    .context("default communications microphone")?
+                    .GetDefaultAudioEndpoint(eCapture, default_role)
+                    .context("default microphone")?
             };
             let direction: IMMEndpoint = device.cast()?;
             ensure!(
                 direction.GetDataFlow()? == eCapture,
                 "Selected device is not a microphone"
             );
-            let device_watch = DeviceWatch::new(enumerator, &device, endpoint.is_none())?;
+            let device_watch =
+                DeviceWatch::new(enumerator, &device, endpoint.is_none(), default_role)?;
             let (client, endpoint_info) =
                 open_endpoint(&device, processing).context("initialize microphone capture")?;
             let ready = Event::new()?;
@@ -662,17 +678,16 @@ pub fn list_microphones() -> Result<Vec<crate::MicrophoneDevice>> {
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("create MMDeviceEnumerator")?;
 
-        let default_id = match enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) {
-            Ok(dev) => {
-                let raw = dev.GetId().ok();
-                raw.and_then(|pw| {
-                    let s = pw.to_string().ok();
-                    CoTaskMemFree(Some(pw.0.cast()));
-                    s
-                })
-            }
-            Err(_) => None,
-        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
+            .ok()
+            .and_then(|dev| {
+                let raw = dev.GetId().ok()?;
+                let s = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0.cast()));
+                s
+            });
 
         let collection = enumerator
             .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)

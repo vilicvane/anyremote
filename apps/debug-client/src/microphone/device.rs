@@ -169,7 +169,15 @@ impl Device {
                             Some(id) => Source::Microphone(id.clone()),
                             None => Source::DefaultMicrophone,
                         };
-                        let mut capture = Capture::open(source, Processing::Communications)?;
+                        // Use ordinary system microphone processing (`AudioCategory_Other`
+                        // on `eConsole`) rather than `AudioCategory_Communications`.
+                        // AnyRemote is a generic virtual microphone passthrough (voice
+                        // input, browser recording, calls); tagging capture as
+                        // Communications falsely triggers client-side Windows auto-ducking
+                        // (-80% or mute on other playback streams, including AnyRemote's
+                        // own speaker output), whereas any real remote call ducking is
+                        // already handled inside the remote Windows session.
+                        let mut capture = Capture::open(source, Processing::System)?;
                         if !*grant.live.borrow() {
                             return Ok(());
                         }

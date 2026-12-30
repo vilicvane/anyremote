@@ -498,7 +498,6 @@ struct Observation {
     session_audio_allowed: bool,
     session_mic_allowed: bool,
     session_mic_device_id: Option<String>,
-    display_hwnd: Option<isize>,
     launch: launch::Observation,
     presentation: presentation::Observation,
     /// User's persisted opt-in set of remote tray icon IDs; preserved across
@@ -942,22 +941,6 @@ impl Observer {
                             Some((self.attempt.window(session.0, session.1, wid), is_popup));
                     }
                 }
-                if source.mapped_display.is_none() || !source.connected {
-                    observed.display_hwnd = None;
-                }
-                let desktop_bar_media = observed.display_hwnd.map(|hwnd| {
-                    (
-                        hwnd,
-                        crate::desktop_bar::BarMediaState {
-                            audio_supported: source.audio_session_supported,
-                            audio_allowed: observed.session_audio_allowed,
-                            mic_supported: source.microphone_session_supported,
-                            mic_allowed: observed.session_mic_allowed,
-                            mic_capturing: observed.session_mic_allowed
-                                && source.microphone_capturing,
-                        },
-                    )
-                });
                 let projected = self.config.project_state(
                     self.attempt,
                     &source,
@@ -967,12 +950,6 @@ impl Observer {
                     observed.session_mic_allowed,
                 );
                 drop(observed);
-                if let Some((hwnd, media_state)) = desktop_bar_media {
-                    crate::desktop_bar::update_media(
-                        windows::Win32::Foundation::HWND(hwnd as _),
-                        media_state,
-                    );
-                }
                 if clear_notifications {
                     crate::notification_bridge::clear_attempt(self.attempt.0);
                 }
@@ -1318,31 +1295,11 @@ impl Observer {
             }
             EmbeddedEvent::PresentingDisplay { display_id, hwnd } => {
                 file_drop::bind(hwnd, None, self);
-                let (display_key, media_state) = {
-                    let mut observed = self.observed.lock().unwrap();
-                    observed.display_hwnd = Some(hwnd);
-                    let key = observed.connection.map(|(session, connection)| {
+                let display_key = self.observed.lock().unwrap().connection.map(
+                    |(session, connection)| {
                         Target::Display(display_id).token(self.attempt, session, connection)
-                    });
-                    let media = crate::desktop_bar::BarMediaState {
-                        audio_supported: observed
-                            .last_source
-                            .as_ref()
-                            .is_some_and(|s| s.audio_session_supported),
-                        audio_allowed: observed.session_audio_allowed,
-                        mic_supported: observed
-                            .last_source
-                            .as_ref()
-                            .is_some_and(|s| s.microphone_session_supported),
-                        mic_allowed: observed.session_mic_allowed,
-                        mic_capturing: observed.session_mic_allowed
-                            && observed
-                                .last_source
-                                .as_ref()
-                                .is_some_and(|s| s.microphone_capturing),
-                    };
-                    (key, media)
-                };
+                    },
+                );
                 if let Err(error) = crate::shell::identify_remote_viewer(
                     hwnd,
                     &self.config.backend_id,
@@ -1356,11 +1313,9 @@ impl Observer {
                 if let Some(key) = display_key {
                     crate::desktop_bar::attach(
                         windows::Win32::Foundation::HWND(hwnd as _),
-                        self.config.backend_id.clone(),
                         self.config.name.clone(),
                         self.config.appearance.color_rgb(),
                         key,
-                        media_state,
                     );
                 }
             }

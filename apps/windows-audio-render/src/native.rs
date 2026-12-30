@@ -474,6 +474,15 @@ fn open(device: &IMMDevice, raw: bool) -> windows::core::Result<IAudioClient> {
             &format,
             None,
         )?;
+        if !raw
+            && let Ok(session) = client.GetService::<IAudioSessionControl>()
+            && let Ok(session2) = session.cast::<IAudioSessionControl2>()
+        {
+            // Opt remote speaker playback out of client-side Windows
+            // Communications auto-ducking so remote audio is not attenuated or
+            // muted on the client when a microphone stream opens.
+            let _ = session2.SetDuckingPreference(true);
+        }
         Ok(client)
     }
 }

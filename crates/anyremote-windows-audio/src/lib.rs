@@ -26,7 +26,7 @@ pub struct MicrophoneDevice {
     pub id: String,
     /// Human-readable device friendly name shown in Windows Sound settings.
     pub name: String,
-    /// True when this endpoint is the current Windows default communications microphone.
+    /// True when this endpoint is the current Windows default microphone.
     pub is_default: bool,
 }
 
@@ -51,7 +51,8 @@ pub enum Source {
     /// Audio rendered by all applications in the current Windows session,
     /// excluding the caller's own process tree.
     SessionLoopback,
-    /// Current default communications capture endpoint; changes stop the run.
+    /// Current default capture endpoint (`eCommunications` for
+    /// [`Processing::Communications`], `eConsole` otherwise); changes stop the run.
     DefaultMicrophone,
     /// An explicit MMDevice capture endpoint ID.
     Microphone(String),

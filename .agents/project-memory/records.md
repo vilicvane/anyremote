@@ -1018,6 +1018,10 @@
 
 --- 5544b2c ---
 
+284. [user] 认为全屏桌面顶部悬浮栏不需要扬声器和麦克风按钮（启动器中已可方便修改），并反馈全屏使用麦克风（如微信语音输入法）期间音频播放会被静音，询问是否正常。[agent] 移除 [desktop_bar.rs](../../apps/desktop/src-tauri/src/desktop_bar.rs) 与 [remote.rs](../../apps/desktop/src-tauri/src/remote.rs) 中的全屏顶栏音频/麦克风开关；同时定位并修复客户端侧的 Windows 通信闪避缺陷：将 [microphone/device.rs](../../apps/debug-client/src/microphone/device.rs) 的麦克风采集策略由 `Processing::Communications`（`AudioCategory_Communications` + `eCommunications`，会误触发 Windows 通信自动降音/静音策略）改为 `Processing::System`（`AudioCategory_Other` + `eConsole`，保留系统麦克风降噪处理而不触发通信闪避，同步更新 [anyremote-windows-audio](../../crates/anyremote-windows-audio/src/backend.rs) 的 `default_role` 与 `list_microphones` 默认设备判定），并在 [windows-audio-render/src/native.rs](../../apps/windows-audio-render/src/native.rs) 对扬声器播放流调用 `IAudioSessionControl2::SetDuckingPreference(true)` 主动退出本机系统通信闪避。
+
+--- 5544b2c ---
+
 284. [user] 确认采用双层授权且不改写既有私有历史提交：仅应用层切换为 `AGPL-3.0-only` + 商业双授权提示，可独立复用的基础库保持 MIT。[agent] 将根目录 [LICENSE](../../LICENSE) 替换为官方 GNU AGPL-3.0 全文、工作区默认与桌面端清单（[Cargo.toml](../../Cargo.toml)、[apps/desktop/src-tauri/Cargo.toml](../../apps/desktop/src-tauri/Cargo.toml)、[apps/desktop/package.json](../../apps/desktop/package.json)）切换为 `AGPL-3.0-only`（覆盖 `apps/*`、内部协议包 `crates/anyremote-session` 与 `tools/media-bench`），为 11 个可复用公共 crate 与 `demos/*` 显式保留 `MIT` 并补充 [demos/LICENSE](../../demos/LICENSE)；同步更新 [README.md](../../README.md)、[README.zh-CN.md](../../README.zh-CN.md)、[apps/desktop/README.md](../../apps/desktop/README.md)、[docs/crates.md](../../docs/crates.md)、[AGENTS.md](../../AGENTS.md)，并在 NSIS 与便携包构建配置中随包分发根目录 `LICENSE`。
 
 
