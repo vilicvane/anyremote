@@ -234,6 +234,18 @@ fn should_refresh_thumbnail(
     true
 }
 
+fn should_request_icon(state: Demand, last_failure: Option<Instant>, now: Instant) -> bool {
+    if state != Demand::Idle {
+        return false;
+    }
+    if let Some(failed_at) = last_failure
+        && now.saturating_duration_since(failed_at) < ICON_RETRY_COOLDOWN
+    {
+        return false;
+    }
+    true
+}
+
 fn should_notify_dwm_thumbnail(unchanged: bool, delivered_thumbnail: bool) -> bool {
     !unchanged || !delivered_thumbnail
 }
@@ -399,13 +411,11 @@ impl RemoteArtwork {
         let Some(state) = self.demand(kind) else {
             return;
         };
-        if state.get() != Demand::Idle {
-            return;
-        }
-        if kind == WindowAssetKind::Icon
-            && let Some(failed_at) = self.last_icon_failure.get()
-            && Instant::now().saturating_duration_since(failed_at) < ICON_RETRY_COOLDOWN
-        {
+        if kind == WindowAssetKind::Icon {
+            if !should_request_icon(state.get(), self.last_icon_failure.get(), Instant::now()) {
+                return;
+            }
+        } else if state.get() != Demand::Idle {
             return;
         }
         if !target.alive.load(Ordering::Acquire) {
@@ -807,5 +817,23 @@ mod tests {
         assert!(should_notify_dwm_thumbnail(false, false));
         assert!(should_notify_dwm_thumbnail(false, true));
         assert!(!should_notify_dwm_thumbnail(true, true));
+    }
+
+    #[test]
+    fn icon_unavailable_retries_after_cooldown_without_duplicating_in_flight() {
+        let t0 = Instant::now();
+        assert!(should_request_icon(Demand::Idle, None, t0));
+        assert!(!should_request_icon(Demand::Pending, None, t0));
+        assert!(!should_request_icon(Demand::Known, None, t0));
+        assert!(!should_request_icon(
+            Demand::Idle,
+            Some(t0),
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(should_request_icon(
+            Demand::Idle,
+            Some(t0),
+            t0 + ICON_RETRY_COOLDOWN + Duration::from_millis(1)
+        ));
     }
 }

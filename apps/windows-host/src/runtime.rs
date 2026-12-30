@@ -660,18 +660,7 @@ pub(crate) fn run(
                     stop = true;
                     break;
                 }
-                if !matches!(
-                    message,
-                    Message::MediaSent { .. }
-                        | Message::BitrateScale { .. }
-                        | Message::Input {
-                            request: InputRequest {
-                                command: InputCommand::Hover { .. },
-                                ..
-                            },
-                            ..
-                        }
-                ) {
+                if requires_boundary_desktop_observe(&message) {
                     boundary_message = true;
                     runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
                     runtime.observe_authority()?;
@@ -3864,14 +3853,6 @@ impl Runtime {
             }
             // Finish every native metadata read before replacing either the
             // authority graph or the snapshot served to joining connections.
-            let is_independent_tray_window = |window: &WindowInfo| {
-                window.role == WindowRole::Independent && !window.transient_popup
-            };
-            let is_media_candidate_window = |window: &WindowInfo| {
-                window.role == WindowRole::Independent
-                    && !window.transient_popup
-                    && !window.floating_overlay
-            };
             let replay = self.observed_desktop_revision != desktop_revision;
             let mut media_identity_changed = replay;
             let mut independent_window_opened = false;
@@ -5096,6 +5077,29 @@ fn is_quiet_non_activating_owned_motion(old: &WindowInfo, next: &WindowInfo) -> 
         && old.fullscreen == next.fullscreen
 }
 
+fn requires_boundary_desktop_observe(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::MediaSent { .. }
+            | Message::BitrateScale { .. }
+            | Message::Input {
+                request: InputRequest {
+                    command: InputCommand::Hover { .. },
+                    ..
+                },
+                ..
+            }
+    )
+}
+
+fn is_independent_tray_window(window: &WindowInfo) -> bool {
+    window.role == WindowRole::Independent && !window.transient_popup
+}
+
+fn is_media_candidate_window(window: &WindowInfo) -> bool {
+    window.role == WindowRole::Independent && !window.transient_popup && !window.floating_overlay
+}
+
 fn control_error_attachment(command: &Command) -> Option<u64> {
     match command {
         Command::SetMappedWindowLayout { anchor, .. } => Some(*anchor),
@@ -5499,5 +5503,93 @@ mod target_tests {
         let mut independent = slid.clone();
         independent.role = WindowRole::Independent;
         assert!(!is_quiet_non_activating_owned_motion(&base, &independent));
+    }
+
+    #[test]
+    fn tray_and_media_activity_filters_ignore_owned_popups_and_transient_overlays() {
+        let mut window = WindowInfo {
+            window_id: 22,
+            app_id: 1,
+            parent_window_id: None,
+            role: WindowRole::Independent,
+            frame: None,
+            title: "Browser".into(),
+            app_name: Some("Chrome".into()),
+            app_group_id: None,
+            process_id: 1234,
+            process_start_time: Some(55),
+            dpi: 192,
+            monitor_dpi: 192,
+            geometry: anyremote_session::Geometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 1,
+                window: [0, 0, 800, 600],
+                client: [0, 0, 800, 600],
+                capture_origin: [0, 0],
+            },
+            visible: true,
+            enabled: true,
+            minimized: false,
+            mode: None,
+            foreground: false,
+            transient_popup: false,
+            floating_overlay: false,
+            no_activate: false,
+            fullscreen: false,
+        };
+        assert!(is_independent_tray_window(&window));
+        assert!(is_media_candidate_window(&window));
+
+        window.floating_overlay = true;
+        assert!(is_independent_tray_window(&window));
+        assert!(!is_media_candidate_window(&window));
+
+        window.floating_overlay = false;
+        window.transient_popup = true;
+        assert!(!is_independent_tray_window(&window));
+        assert!(!is_media_candidate_window(&window));
+
+        window.transient_popup = false;
+        window.role = WindowRole::Owned;
+        assert!(!is_independent_tray_window(&window));
+        assert!(!is_media_candidate_window(&window));
+    }
+
+    #[test]
+    fn passive_hover_skips_boundary_desktop_recheck_while_active_input_keeps_it() {
+        assert!(!requires_boundary_desktop_observe(&Message::MediaSent {
+            connection: 1,
+            attachment: 1,
+            delivered: true,
+        }));
+        assert!(!requires_boundary_desktop_observe(&Message::Input {
+            connection: 1,
+            request: InputRequest {
+                id: RequestId::new(1).unwrap(),
+                attachment: 1,
+                gesture: None,
+                observe_root_drag: None,
+                observe_root_resize: false,
+                command: InputCommand::Hover {
+                    mapping_id: 1,
+                    point: [10, 20],
+                },
+            },
+        }));
+        assert!(requires_boundary_desktop_observe(&Message::Input {
+            connection: 1,
+            request: InputRequest {
+                id: RequestId::new(2).unwrap(),
+                attachment: 1,
+                gesture: None,
+                observe_root_drag: None,
+                observe_root_resize: false,
+                command: InputCommand::Keyboard {
+                    sequence: 1,
+                    events: Vec::new(),
+                },
+            },
+        }));
     }
 }

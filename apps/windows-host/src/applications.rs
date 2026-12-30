@@ -593,7 +593,12 @@ impl Applications {
     pub fn handoff_target(&self, source: &LaunchSource<'_>) -> Option<HandoffTarget> {
         let raw = match source {
             LaunchSource::Launcher(id) => match &self.launcher(id)?.target {
-                LauncherTarget::Executable { executable, .. } => executable.clone(),
+                LauncherTarget::Executable {
+                    executable,
+                    arguments,
+                    ..
+                } => squirrel_process_start_target(executable, arguments)
+                    .unwrap_or_else(|| executable.clone()),
                 LauncherTarget::AppUserModelId(aumid) => {
                     let (family, _) = aumid.split_once('!')?;
                     return (!family.is_empty())
@@ -1062,6 +1067,53 @@ impl Applications {
         }
         Ok(observation)
     }
+}
+
+fn squirrel_process_start_target(executable: &Path, arguments: &[String]) -> Option<PathBuf> {
+    let is_updater = executable
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("Update.exe"));
+    if !is_updater {
+        return None;
+    }
+
+    let mut iter = arguments.iter();
+    let target_name = loop {
+        let arg = iter.next()?;
+        if arg.eq_ignore_ascii_case("--processStart") {
+            break iter.next()?.as_str();
+        }
+        if let Some((flag, value)) = arg.split_once('=')
+            && flag.eq_ignore_ascii_case("--processStart")
+        {
+            break value;
+        }
+    };
+
+    let target_name = target_name.trim();
+    if target_name.is_empty()
+        || target_name.contains(['\\', '/', ':', '\0'])
+        || target_name == "."
+        || target_name == ".."
+        || !target_name
+            .get(target_name.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe"))
+    {
+        return None;
+    }
+
+    let parent = executable.parent()?;
+    let canonical_parent = std::fs::canonicalize(parent)
+        .ok()
+        .and_then(|canon| {
+            canon
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| parent.to_path_buf());
+    Some(canonical_parent.join(target_name))
 }
 
 fn activate_packaged_application(aumid: &str) -> Result<u32> {

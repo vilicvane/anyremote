@@ -204,3 +204,35 @@ fn job_tracks_children_after_root_exit_and_preserves_them_on_host_drop() {
     // fresh root's receipt after every lifetime assertion has succeeded.
     receipt.remove();
 }
+
+#[test]
+fn squirrel_process_start_resolves_target_executable_and_rejects_invalid_names() {
+    let updater = Path::new(r"C:\Users\alice\AppData\Local\Discord\Update.exe");
+    assert_eq!(
+        squirrel_process_start_target(updater, &["--processStart".into(), "Discord.exe".into()]),
+        Some(PathBuf::from(
+            r"C:\Users\alice\AppData\Local\Discord\Discord.exe"
+        ))
+    );
+    assert_eq!(
+        squirrel_process_start_target(updater, &["--processStart=Slack.exe".into()]),
+        Some(PathBuf::from(
+            r"C:\Users\alice\AppData\Local\Discord\Slack.exe"
+        ))
+    );
+    assert_eq!(
+        squirrel_process_start_target(
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\Discord.exe"),
+            &["--processStart".into(), "Discord.exe".into()]
+        ),
+        None
+    );
+    assert_eq!(
+        squirrel_process_start_target(updater, &["--processStart".into(), r"..\evil.exe".into()]),
+        None
+    );
+    assert_eq!(
+        squirrel_process_start_target(updater, &["--processStart".into(), "script.cmd".into()]),
+        None
+    );
+}

@@ -816,7 +816,10 @@ impl Runtime {
                 self.find_default_terminal_window(app_id, &handoff.prior_windows)
             });
             if let Some(target) = target
-                && self.catalog.bind_handoff_seed(app_id, &target).is_ok()
+                && self
+                    .catalog
+                    .bind_handoff_seed(app_id, &target, None)
+                    .is_ok()
             {
                 self.applications.detach_handoff(app_id);
                 if let Some(done) = self.launch_handoffs.remove(&app_id) {
@@ -840,12 +843,15 @@ impl Runtime {
                 now.saturating_duration_since(exited) >= HANDOFF_EXISTING_FALLBACK
             });
 
-            if let Some(target) = self.find_handoff_window(
+            if let Some((target, prior_handoff_app)) = self.find_handoff_window(
                 app_id,
                 &handoff.target,
                 &handoff.prior_windows,
                 allow_existing_fallback,
-            ) && self.catalog.bind_handoff_seed(app_id, &target).is_ok()
+            ) && self
+                .catalog
+                .bind_handoff_seed(app_id, &target, prior_handoff_app)
+                .is_ok()
             {
                 self.applications.detach_handoff(app_id);
                 if let Some(done) = self.launch_handoffs.remove(&app_id) {
@@ -875,26 +881,43 @@ impl Runtime {
         }
     }
 
+    fn is_window_mapped(&self, window_id: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.identity.target.window_id() == Some(window_id))
+            || self
+                .parallel
+                .parked
+                .values()
+                .any(|v| v.identity.target.window_id() == Some(window_id))
+    }
+
     fn find_handoff_window(
         &self,
         app_id: u64,
         expected: &HandoffTarget,
         prior_windows: &HashSet<u64>,
         allow_existing_fallback: bool,
-    ) -> Option<TrackedWindow> {
-        let mut fallback = None;
-        let mut fresh_candidate: Option<(bool, bool, u64, TrackedWindow)> = None;
+    ) -> Option<(TrackedWindow, Option<u64>)> {
+        let mut fallback: Option<(TrackedWindow, Option<u64>)> = None;
+        let mut fresh_candidate: Option<(bool, bool, u64, TrackedWindow, Option<u64>)> = None;
 
         for (&window_id, member) in &self.catalog.members {
             if member.role != WindowRole::Independent
                 || !(member.snapshot.visible || member.snapshot.minimized)
                 || member.app_id == app_id
+                || self.is_window_mapped(window_id)
             {
                 continue;
             }
             if !window_matches_handoff_target(member, expected) {
                 continue;
             }
+
+            let prior_handoff_app = self
+                .handoff_adopted_apps
+                .contains_key(&member.app_id)
+                .then_some(member.app_id);
 
             if !prior_windows.contains(&window_id) {
                 let rank = (
@@ -904,19 +927,27 @@ impl Runtime {
                 );
                 if fresh_candidate
                     .as_ref()
-                    .is_none_or(|(fg, min, id, _)| rank < (*fg, *min, *id))
+                    .is_none_or(|(fg, min, id, _, _)| rank < (*fg, *min, *id))
                 {
-                    fresh_candidate = Some((rank.0, rank.1, rank.2, member.target.clone()));
+                    fresh_candidate = Some((
+                        rank.0,
+                        rank.1,
+                        rank.2,
+                        member.target.clone(),
+                        prior_handoff_app,
+                    ));
                 }
             } else if allow_existing_fallback
-                && self.catalog.is_desktop_member(window_id)
+                && (self.catalog.is_desktop_member(window_id) || prior_handoff_app.is_some())
                 && (member.snapshot.foreground || fallback.is_none())
             {
-                fallback = Some(member.target.clone());
+                fallback = Some((member.target.clone(), prior_handoff_app));
             }
         }
 
-        fresh_candidate.map(|(_, _, _, target)| target).or(fallback)
+        fresh_candidate
+            .map(|(_, _, _, target, prior)| (target, prior))
+            .or(fallback)
     }
 
     fn find_default_terminal_window(
@@ -1061,6 +1092,171 @@ fn canonical_exe(path: &Path) -> Option<PathBuf> {
         .or_else(|| Some(path.to_path_buf()))
 }
 
+fn strip_verbatim_prefix(path: &Path) -> &Path {
+    path.to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(Path::new)
+        .unwrap_or(path)
+}
+
+fn normalized_components(path: &Path) -> Option<(String, Vec<String>)> {
+    use std::path::Component;
+
+    let path = strip_verbatim_prefix(path);
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
+    let mut parts = Vec::new();
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().to_ascii_lowercase());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+        }
+    }
+
+    if !has_root {
+        return None;
+    }
+    Some((prefix.unwrap_or_default(), parts))
+}
+
+fn is_generic_container_dir(parts: &[String]) -> bool {
+    let seg = |i: usize| parts.get(i).map(String::as_str);
+    match parts.len() {
+        0 => true,
+        1 => matches!(
+            seg(0),
+            Some(
+                "windows"
+                    | "program files"
+                    | "program files (x86)"
+                    | "programdata"
+                    | "users"
+                    | "temp"
+                    | "tmp"
+            )
+        ),
+        2 => {
+            matches!(
+                (seg(0), seg(1)),
+                (Some("windows"), Some("system32" | "syswow64"))
+                    | (
+                        Some("program files" | "program files (x86)"),
+                        Some("common files" | "windowsapps")
+                    )
+                    | (Some("users"), Some(_))
+            )
+        }
+        3 => {
+            seg(0) == Some("users")
+                && matches!(
+                    seg(2),
+                    Some("desktop" | "downloads" | "documents" | "appdata")
+                )
+        }
+        4 => {
+            seg(0) == Some("users")
+                && seg(2) == Some("appdata")
+                && matches!(seg(3), Some("local" | "roaming" | "locallow"))
+        }
+        5 => {
+            seg(0) == Some("users")
+                && seg(2) == Some("appdata")
+                && seg(3) == Some("local")
+                && matches!(seg(4), Some("programs" | "temp"))
+        }
+        _ => false,
+    }
+}
+
+fn is_versioned_app_dir(name: &str) -> bool {
+    if name == "current" {
+        return true;
+    }
+    if let Some(rest) = name
+        .strip_prefix("app-")
+        .or_else(|| name.strip_prefix("app_"))
+    {
+        return rest.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = name.strip_prefix('v') {
+        return rest.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    }
+    name.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+fn executable_matches_handoff_target(actual: &Path, expected: &Path) -> bool {
+    let Some((actual_prefix, actual_parts)) = normalized_components(actual) else {
+        return false;
+    };
+    let Some((expected_prefix, expected_parts)) = normalized_components(expected) else {
+        return false;
+    };
+    if actual_prefix != expected_prefix {
+        return false;
+    }
+    if actual_parts == expected_parts {
+        return true;
+    }
+
+    let (Some(actual_name), Some(expected_name)) = (actual_parts.last(), expected_parts.last())
+    else {
+        return false;
+    };
+    let actual_dir = &actual_parts[..actual_parts.len() - 1];
+    let expected_dir = &expected_parts[..expected_parts.len() - 1];
+
+    if actual_name == expected_name {
+        // Stub launcher at `<install_root>\<App>.exe` handing off to a
+        // versioned/nested GUI binary such as `<install_root>\app-1.0.9272\<App>.exe`
+        // (Discord, Squirrel/Velopack, Electron) or `<install_root>\current\<App>.exe`.
+        if actual_dir.len() > expected_dir.len()
+            && actual_dir.len() - expected_dir.len() <= 2
+            && actual_dir.starts_with(expected_dir)
+            && !is_generic_container_dir(expected_dir)
+        {
+            return true;
+        }
+
+        // Shortcut pinned to one versioned subdirectory (e.g. `app-1.0.9272`)
+        // handing off to an already-running sibling version (`app-1.0.9273`).
+        if actual_dir.len() == expected_dir.len()
+            && actual_dir.len() >= 2
+            && actual_dir[..actual_dir.len() - 1] == expected_dir[..expected_dir.len() - 1]
+            && !is_generic_container_dir(&expected_dir[..expected_dir.len() - 1])
+            && is_versioned_app_dir(&actual_dir[actual_dir.len() - 1])
+            && is_versioned_app_dir(&expected_dir[expected_dir.len() - 1])
+        {
+            return true;
+        }
+    }
+
+    // Same-directory launcher wrapper such as `blender-launcher.exe` -> `blender.exe`.
+    if actual_dir == expected_dir && !is_generic_container_dir(expected_dir) {
+        let actual_stem = actual_name.strip_suffix(".exe").unwrap_or(actual_name);
+        let expected_stem = expected_name.strip_suffix(".exe").unwrap_or(expected_name);
+        if let Some(base) = expected_stem
+            .strip_suffix("-launcher")
+            .or_else(|| expected_stem.strip_suffix("_launcher"))
+            && !base.is_empty()
+            && actual_stem == base
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn process_matches_executable(pid: u32, expected: &Path) -> bool {
     let Ok(lease) = native::ProcessLease::open(pid) else {
         return false;
@@ -1074,9 +1270,7 @@ fn process_matches_executable(pid: u32, expected: &Path) -> bool {
     let Some(actual_canon) = canonical_exe(&actual) else {
         return false;
     };
-    actual_canon
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&expected.to_string_lossy())
+    executable_matches_handoff_target(&actual_canon, expected)
 }
 
 fn has_live_gui_process_for_image(expected: &Path) -> bool {
@@ -1160,5 +1354,70 @@ mod tests {
         assert!(!is_console_subsystem_executable(Path::new(
             r"C:\Windows\System32\regedit.exe"
         )));
+    }
+
+    #[test]
+    fn handoff_executable_matching_supports_versioned_subdirs_and_launcher_stubs_safely() {
+        // Exact match (case-insensitive and verbatim prefix).
+        assert!(executable_matches_handoff_target(
+            Path::new(r"\\?\c:\program files\microsoft vs code\code.exe"),
+            Path::new(r"C:\Program Files\Microsoft VS Code\Code.exe")
+        ));
+
+        // Squirrel / Velopack / Electron root stub -> versioned app subdirectory (Discord, balenaEtcher, etc.).
+        assert!(executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\app-1.0.9272\Discord.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\Discord.exe")
+        ));
+        assert!(executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\balena_etcher\app-2.1.2\balenaEtcher.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\balena_etcher\balenaEtcher.exe")
+        ));
+        assert!(executable_matches_handoff_target(
+            Path::new(r"D:\Discord\app-1.0.9273\bin\Discord.exe"),
+            Path::new(r"D:\Discord\Discord.exe")
+        ));
+
+        // Sibling versioned release directories under the same app install root.
+        assert!(executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\app-1.0.9272\Discord.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\app-1.0.9273\Discord.exe")
+        ));
+        assert!(executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\MyApp\current\MyApp.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\MyApp\app-2.0.0\MyApp.exe")
+        ));
+
+        // Same-directory `-launcher` / `_launcher` wrapper stub (e.g. Blender).
+        assert!(executable_matches_handoff_target(
+            Path::new(r"C:\Program Files\Blender Foundation\Blender 4.5\blender.exe"),
+            Path::new(r"C:\Program Files\Blender Foundation\Blender 4.5\blender-launcher.exe")
+        ));
+
+        // Reject different executables, deeper nesting, non-versioned siblings, and generic container dirs.
+        assert!(!executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\app-1.0.9272\Update.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\Discord.exe")
+        ));
+        assert!(!executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\a\b\c\Discord.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\Discord\Discord.exe")
+        ));
+        assert!(!executable_matches_handoff_target(
+            Path::new(r"C:\Apps\Foo\app.exe"),
+            Path::new(r"C:\Apps\Bar\app.exe")
+        ));
+        assert!(!executable_matches_handoff_target(
+            Path::new(r"C:\Windows\System32\foo.exe"),
+            Path::new(r"C:\Windows\foo.exe")
+        ));
+        assert!(!executable_matches_handoff_target(
+            Path::new(r"C:\Users\alice\AppData\Local\Programs\Other\foo.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\Programs\foo.exe")
+        ));
+        assert!(!executable_matches_handoff_target(
+            Path::new(r"C:\Program Files\Other\foo.exe"),
+            Path::new(r"C:\Program Files\foo.exe")
+        ));
     }
 }

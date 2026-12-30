@@ -525,6 +525,24 @@ mod tests {
     }
 
     #[test]
+    fn tip_ipc_header_preserves_v2_magic_and_layout() {
+        // Already-running host processes retain the pre-update TIP DLL under
+        // the same module basename until restarted, so MAGIC and the 7-field
+        // repr(C) Header layout must stay backward-compatible.
+        assert_eq!(MAGIC, 0x494d4501);
+        assert_eq!(size_of::<Header>(), 28);
+
+        let (_name, controller) = request();
+        // SAFETY: this test exclusively owns the writable Header in `controller`.
+        unsafe {
+            let header = &*controller.view.Value.cast::<Header>();
+            assert_eq!(header.magic, 0x494d4501);
+            assert_eq!(header.state.load(Ordering::Acquire), STATE_PENDING);
+            assert_eq!(header.response.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn unclaimed_cancel_and_claim_are_mutually_exclusive() {
         let (name, controller) = request();
         let target = Mapping::open(&name).unwrap();

@@ -538,15 +538,31 @@ impl Catalog {
         Ok(self.next_app)
     }
 
-    /// Adopts an already-authorized desktop window into a pending single-instance
-    /// launch identity after its short-lived launcher shim hands off and exits.
-    pub fn bind_handoff_seed(&mut self, id: u64, target: &TrackedWindow) -> Result<()> {
+    /// Adopts an already-authorized desktop or previously handoff-adopted
+    /// unmapped window into a pending single-instance launch identity after its
+    /// short-lived launcher shim hands off and exits.
+    pub fn bind_handoff_seed(
+        &mut self,
+        id: u64,
+        target: &TrackedWindow,
+        previous_handoff_app: Option<u64>,
+    ) -> Result<()> {
+        target.validate()?;
+        let window_id = target.id().value();
+        if !self.applications.contains_key(&id) {
+            anyhow::bail!("managed APP identity is retired");
+        }
+        if let Some(previous_id) = previous_handoff_app
+            && previous_id != id
+            && let Some(previous) = self.applications.get_mut(&previous_id)
+        {
+            previous.seeds.remove(&window_id);
+        }
         let app = self
             .applications
             .get_mut(&id)
             .context("managed APP identity is retired")?;
-        target.validate()?;
-        app.seeds.insert(target.id().value());
+        app.seeds.insert(window_id);
         // Switch lifetime tracking from the exited launcher shim job to the
         // explicit window seed so Catalog closes the APP once this window closes.
         app.managed = None;
@@ -2022,6 +2038,91 @@ mod tests {
                 family_ids,
                 HashSet::from([main_id, tool_id, stub_tool_id, frameless_id])
             );
+        });
+    }
+
+    #[test]
+    fn directory_cached_reads_live_window_title_on_cache_hit() {
+        crate::runtime::native_test_desktop::run(|| {
+            use anyremote_windows_control::{Error as ControlError, WindowTracker};
+            use std::time::{Duration, Instant};
+            use windows::{
+                Win32::{
+                    System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::SetWindowTextW,
+                },
+                core::w,
+            };
+
+            #[link(name = "imm32")]
+            unsafe extern "system" {
+                fn ImmDisableIME(thread: u32) -> windows::core::BOOL;
+            }
+
+            struct OwnedWindow(HWND);
+            impl Drop for OwnedWindow {
+                fn drop(&mut self) {
+                    // SAFETY: destroys only the private-desktop test HWND on this thread.
+                    let _ = unsafe { DestroyWindow(self.0) };
+                }
+            }
+
+            // SAFETY: opt out only this fresh private-desktop test thread before creating HWNDs.
+            assert!(unsafe { ImmDisableIME(GetCurrentThreadId()).as_bool() });
+
+            // SAFETY: visible only on the owned private test desktop.
+            let win = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("Initial Cached Title"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    40,
+                    40,
+                    480,
+                    320,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+
+            let tracker = WindowTracker::new().unwrap();
+            let tracked = tracker.track(win.0).unwrap();
+            let win_id = tracked.id().value();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let desktop = loop {
+                match tracker.discover() {
+                    Ok(desktop) => break desktop,
+                    Err(ControlError::StateChanged) if Instant::now() < deadline => {
+                        std::thread::yield_now();
+                    }
+                    Err(error) => panic!("private desktop discover failed: {error}"),
+                }
+            };
+            let grant = native::desktop_windows::eligible(&tracker, &desktop, |_| false).unwrap();
+            let catalog = Catalog::default();
+            let obs = catalog
+                .observe(desktop, Some(&grant), &HashSet::new())
+                .unwrap();
+
+            let mut cache = DirectoryInfoCache::default();
+            let first = obs.directory_cached(&mut cache, 1).unwrap();
+            assert_eq!(first[&win_id].title, "Initial Cached Title");
+
+            // Mutate the live Win32 window title while re-running directory_cached
+            // against the exact same Observation so MemberInfoKey is guaranteed
+            // to hit the cache (simulating a synchronous title mutation before
+            // EVENT_OBJECT_NAMECHANGE increments event_revision).
+            // SAFETY: win.0 is our live private-desktop test window.
+            unsafe {
+                SetWindowTextW(win.0, w!("Live Updated Title")).unwrap();
+            }
+
+            let second = obs.directory_cached(&mut cache, 1).unwrap();
+            assert_eq!(second[&win_id].title, "Live Updated Title");
         });
     }
 }

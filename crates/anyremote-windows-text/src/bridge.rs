@@ -497,7 +497,7 @@ impl Bridge {
             // (so an already-loaded v2 DLL that predates `try_claim()` leaves
             // both `has_response() == false` and `state == 0` when
             // `SendMessageTimeoutW` returns).
-            if matches!(command, Command::Attach { .. })
+            if should_fail_fast_unclaimed_after_send(&command)
                 && !mapping.has_response()
                 && mapping.try_cancel_unclaimed()
             {
@@ -540,9 +540,60 @@ impl Drop for Bridge {
     }
 }
 
+fn should_fail_fast_unclaimed_after_send(command: &Command) -> bool {
+    matches!(command, Command::Attach { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclaimed_fail_fast_applies_only_to_synchronous_attach() {
+        let attach = Command::Attach {
+            notice: "test".into(),
+            lease: [1, 2],
+            marker: "marker".into(),
+            value: 1,
+        };
+        let invoke = Command::Invoke {
+            lease: [1, 2],
+            operation: Operation::Snapshot,
+        };
+        let detach = Command::Detach { lease: [1, 2] };
+
+        assert!(should_fail_fast_unclaimed_after_send(&attach));
+        assert!(!should_fail_fast_unclaimed_after_send(&invoke));
+        assert!(!should_fail_fast_unclaimed_after_send(&detach));
+
+        // Simulate a pre-update v2 DLL receiving Command::Invoke: after
+        // SendMessageTimeoutW returns, neither `response` nor `state` is set
+        // because v2 defers asynchronously via RequestEditSession without
+        // calling `try_claim()`. Because Invoke skips unclaimed fail-fast, the
+        // mapping stays live and accepts the later asynchronous reply.
+        let name = format!(
+            "Local\\AnyRemote.Text.v2compat.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let controller = Mapping::create(&name, std::process::id(), 1, &invoke).unwrap();
+        let target = Mapping::open(&name).unwrap();
+        assert!(!should_fail_fast_unclaimed_after_send(&invoke));
+        assert!(!controller.has_response());
+        assert!(!target.cancelled());
+
+        let reply = Reply {
+            accepted: true,
+            failure: None,
+            detail: "v2 async edit session".into(),
+            context: anyremote_text::Context::default(),
+        };
+        target.write(&reply).unwrap();
+        assert_eq!(controller.wait().unwrap(), reply);
+    }
 
     #[test]
     fn request_atom_reuses_released_slot_and_retires_tainted_slot() {
