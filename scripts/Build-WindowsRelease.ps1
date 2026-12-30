@@ -220,11 +220,12 @@ if ($OutputDir) {
         Write-Host "  Collected installer : $setupOut"
     }
 
-    # Assemble portable archive matching installed layout (`anyremote-desktop.exe` + `host\*` + `licenses\opus.txt`).
+    # Assemble portable archive matching installed layout (`anyremote-desktop.exe` + `LICENSE` + `host\*` + `licenses\opus.txt`).
     $portableStage = Join-Path ([System.IO.Path]::GetTempPath()) ("anyremote-portable-$archSlug-" + [guid]::NewGuid().ToString('N'))
     try {
         New-Item -ItemType Directory -Force -Path (Join-Path $portableStage 'host'), (Join-Path $portableStage 'licenses') | Out-Null
         Copy-Item -Path $desktopExe -Destination (Join-Path $portableStage 'anyremote-desktop.exe') -Force
+        Copy-Item -Path (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $portableStage 'LICENSE') -Force
         Copy-Item -Path (Join-Path $bundleStageDir '*') -Destination (Join-Path $portableStage 'host') -Force
         Copy-Item -Path (Join-Path $repoRoot 'apps\windows-audio-render\THIRD-PARTY.txt') -Destination (Join-Path $portableStage 'licenses\opus.txt') -Force
 

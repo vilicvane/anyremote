@@ -33,6 +33,7 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
+      "../../../LICENSE": "LICENSE",
       "../../windows-audio-render/THIRD-PARTY.txt": "licenses/opus.txt"
     },
     "icon": [

@@ -1016,6 +1016,10 @@
   - **修复 `[MS-RDPEAI]` `AUDIO_INPUT` 线协议报文 ID 错位与格式选择缺陷**：定位 [audin.rs](../../apps/windows-host/src/loopback_rdp/audin.rs) 此前将 `MSG_SNDIN_DATA_INCOMING`（规范 `0x05`）、`MSG_SNDIN_DATA`（规范 `0x06`）与 `MSG_SNDIN_FORMATCHANGE`（规范 `0x07`）写错为 `0x06`/`0x07`/`0x05`，导致握手与开闭需求正常但每一帧 PCM 都被 Windows `rdpendp.dll` 当作无效格式切换丢弃；现严格按 `[MS-RDPEAI]` 2.2.1 更正并移除规范中不存在的 `0x08`，同步修复 `MSG_SNDIN_OPEN` 优先按 `initialFormat` 索引已协商 PCM 线格式（避免被 Windows 32 位浮点 `captureFormat` 干扰），放宽大包间隔上限，修复 [audin_pipe.rs](../../apps/windows-host/src/loopback_rdp/audin_pipe.rs) 启动期 `authorize_host` 未写入即拒绝宿主机管道连接的竞态，并补充首包/首帧有声脱敏诊断日志与字面量字节单测。
   - **精简单屏未映射时的远端菜单**：在 [remote-menu.tsx](../../apps/desktop/src/ui/remote-menu.tsx) 对单显示器且未映射的远端隐藏重复的「打开桌面」项，保留多显示器选屏列表及已映射桌面的聚焦/退出/桌面操作，更新 [remote-menu.test.tsx](../../apps/desktop/src/ui/remote-menu.test.tsx) 与 [launcher.test.tsx](../../apps/desktop/src/ui/launcher.test.tsx)。
 
+--- 5544b2c ---
+
+284. [user] 确认采用双层授权且不改写既有私有历史提交：仅应用层切换为 `AGPL-3.0-only` + 商业双授权提示，可独立复用的基础库保持 MIT。[agent] 将根目录 [LICENSE](../../LICENSE) 替换为官方 GNU AGPL-3.0 全文、工作区默认与桌面端清单（[Cargo.toml](../../Cargo.toml)、[apps/desktop/src-tauri/Cargo.toml](../../apps/desktop/src-tauri/Cargo.toml)、[apps/desktop/package.json](../../apps/desktop/package.json)）切换为 `AGPL-3.0-only`（覆盖 `apps/*`、内部协议包 `crates/anyremote-session` 与 `tools/media-bench`），为 11 个可复用公共 crate 与 `demos/*` 显式保留 `MIT` 并补充 [demos/LICENSE](../../demos/LICENSE)；同步更新 [README.md](../../README.md)、[README.zh-CN.md](../../README.zh-CN.md)、[apps/desktop/README.md](../../apps/desktop/README.md)、[docs/crates.md](../../docs/crates.md)、[AGENTS.md](../../AGENTS.md)，并在 NSIS 与便携包构建配置中随包分发根目录 `LICENSE`。
+
 
 
 

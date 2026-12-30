@@ -169,7 +169,7 @@ AnyRemote's core Windows and protocol building blocks are organized as standalon
 
 ```text
 anyremote/
-  apps/
+  apps/                     Application layer (AGPL-3.0-only, commercial license available)
     desktop/                Tauri 2 + React + native Windows desktop client & Local Server UI
     windows-host/           Windows host runtime & AnyRemoteServer Windows Service
     debug-client/           Native Rust viewer engine, decoder pipeline & protocol CLI client
@@ -178,14 +178,19 @@ anyremote/
     windows-exchange/       Bidirectional clipboard & file exchange worker
     windows-audio-render/   Opus audio playback & microphone capture
     windows-passkey/        WebAuthn / Passkey bridge
-  crates/                   Reusable MIT-licensed Rust crates + internal `anyremote-session`
-  demos/                    Focused GPU video & Linux tmux terminal verification demos
+  crates/                   Reusable MIT-licensed Rust crates + internal AGPL-3.0 `anyremote-session`
+  demos/                    Focused GPU video & Linux tmux terminal verification demos (MIT)
   docs/                     Architecture, protocol contracts, and design documentation
   scripts/                  Release packaging, verification, and test helper scripts
+  tools/                    Internal application-layer media benchmarks (AGPL-3.0-only)
 ```
 
 ---
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+AnyRemote uses a **dual-layer licensing model**:
+
+- **Application Layer (`AGPL-3.0-only` + Commercial License)**: The AnyRemote desktop client, Windows Host service, companion apps under `apps/`, the internal protocol crate `crates/anyremote-session`, `tools/media-bench`, and official prebuilt releases are licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0-only)](LICENSE)**.
+  - **Commercial Licensing**: If you wish to use, modify, integrate, white-label, or distribute AnyRemote's application layer in a proprietary or commercial product or service without complying with the AGPL-3.0 copyleft requirements, a separate commercial license is required. Please contact [@vilicvane](https://github.com/vilicvane) for commercial licensing inquiries.
+- **Reusable Foundation Crates & Demos (`MIT`)**: The 11 standalone reusable crates under `crates/` (excluding internal `anyremote-session`), along with `demos/` and `experiments/`, remain licensed under the **MIT License** (see the `LICENSE` file in each crate or directory).

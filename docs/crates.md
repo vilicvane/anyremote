@@ -1,6 +1,6 @@
 # 可复用 crates
 
-正式版 `main` 的独立 Rust workspace 采用 MIT。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；Windows 文本复用文本事务模型和控制库的强窗口身份；捕获和视频共同依赖图形设备与图像模型。当前没有执行 crates.io 发布。
+正式版 `main` 采用双层授权：`crates/` 下 11 个独立可复用的公共基础 crate 继续采用 MIT，应用层（`apps/`、内部协议包 `crates/anyremote-session` 及 `tools/media-bench`）采用 `AGPL-3.0-only` 并提供单独商业授权。产品构建不读取 `research/`。基础库按状态归属形成单向依赖：Windows 控制复用平台无关的输入状态机；Windows 文本复用文本事务模型和控制库的强窗口身份；捕获和视频共同依赖图形设备与图像模型。当前没有执行 crates.io 发布。
 
 | crate | 对应用层提供的能力 | 留给应用层的职责 |
 | --- | --- | --- |

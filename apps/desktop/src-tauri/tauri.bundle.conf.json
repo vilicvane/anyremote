@@ -3,6 +3,7 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
+      "../../../LICENSE": "LICENSE",
       "../../windows-audio-render/THIRD-PARTY.txt": "licenses/opus.txt",
       "host-bundle/anyremote-windows-host.exe": "host/anyremote-windows-host.exe",
       "host-bundle/anyremote-windows-input-broker.exe": "host/anyremote-windows-input-broker.exe",

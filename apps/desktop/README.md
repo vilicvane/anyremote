@@ -70,3 +70,7 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 ```
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](../../LICENSE). For proprietary or commercial distribution without AGPL-3.0 copyleft obligations, a separate commercial license is available—please contact [@vilicvane](https://github.com/vilicvane).

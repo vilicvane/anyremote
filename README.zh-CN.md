@@ -168,7 +168,7 @@ cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --l
 
 ```text
 anyremote/
-  apps/
+  apps/                     应用层（AGPL-3.0-only，支持商业授权）
     desktop/                Tauri 2 + React 桌面客户端与本机被控配置界面
     windows-host/           Windows 宿主机运行时与 AnyRemoteServer 系统服务
     debug-client/           原生 Rust 映射视图引擎、解码管线与协议调试客户端
@@ -177,14 +177,19 @@ anyremote/
     windows-exchange/       双向剪贴板与文件交换服务
     windows-audio-render/   Opus 音频渲染与麦克风采集
     windows-passkey/        WebAuthn / Passkey 桥接
-  crates/                   独立可复用的 MIT Rust 基础库及内部 `anyremote-session`
-  demos/                    GPU 视频回环与 Linux tmux 终端验证 Demo
+  crates/                   独立可复用的 MIT Rust 基础库及内部 AGPL-3.0 `anyremote-session`
+  demos/                    GPU 视频回环与 Linux tmux 终端验证 Demo（MIT）
   docs/                     架构说明、接入契约与设计文档
   scripts/                  发布打包、验证与自动化测试脚本
+  tools/                    应用层内部媒体压测工具（AGPL-3.0-only）
 ```
 
 ---
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+AnyRemote 采用**双层授权**：
+
+- **应用层（`AGPL-3.0-only` + 商业授权）**：桌面客户端、Windows 宿主机服务及 `apps/` 下的配套程序、内部协议包 `crates/anyremote-session`、`tools/media-bench` 以及官方预编译发布包采用 **[GNU Affero General Public License v3.0（AGPL-3.0-only）](LICENSE)** 开源。
+  - **商业授权提示**：如果你希望在专有/闭源商业产品或商业服务中使用、修改、集成、贴牌或分发 AnyRemote 应用层代码，且不希望受 AGPL-3.0 开源传染条款约束，请另行获取商业授权。商业授权请联系 [@vilicvane](https://github.com/vilicvane)。
+- **可复用基础库与演示程序（`MIT`）**：`crates/` 下 11 个独立可复用的基础 crate（不含内部 `anyremote-session`），以及 `demos/` 与 `experiments/` 继续保持 **MIT 许可证**（详见各目录内的 `LICENSE` 文件）。
