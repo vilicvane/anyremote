@@ -414,8 +414,10 @@ impl MemberInfoKey {
 }
 
 /// Cross-sweep cache of resolved [`WindowInfo`] rows so unchanged catalog
-/// members reuse `monitor_dpi`, `title`, `window_frame`, and `fullscreen`
-/// without repeating native metadata queries on every unrelated WinEvent.
+/// members reuse expensive `monitor_dpi`, `window_frame`, and `fullscreen`
+/// queries while always reading live `title` via `GetWindowTextW` (which can
+/// mutate synchronously before its asynchronous `EVENT_OBJECT_NAMECHANGE`
+/// lands on the WinEvent thread).
 #[derive(Default)]
 pub(crate) struct DirectoryInfoCache {
     entries: HashMap<u64, (MemberInfoKey, WindowInfo)>,
@@ -434,8 +436,17 @@ impl Observation {
             if let Some((cached_key, cached_info)) = cache.entries.get(&id)
                 && *cached_key == key
             {
-                out.insert(id, cached_info.clone());
-                next_cache.insert(id, (key, cached_info.clone()));
+                let raw_title = native::title(&member.target)?;
+                let title = if raw_title.trim().is_empty() && member.role == WindowRole::Independent
+                {
+                    member.app_name.clone().unwrap_or(raw_title)
+                } else {
+                    raw_title
+                };
+                let mut info = cached_info.clone();
+                info.title = title;
+                out.insert(id, info.clone());
+                next_cache.insert(id, (key, info));
                 continue;
             }
             let info = member.info()?;
