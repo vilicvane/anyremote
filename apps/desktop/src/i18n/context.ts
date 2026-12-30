@@ -15,6 +15,7 @@ export interface I18nContextValue {
   setLanguage: (language: LanguagePreference) => Promise<void>;
   setAutostart: (autostart: boolean) => Promise<void>;
   setLauncherShortcut: (shortcut: string) => Promise<void>;
+  setMicrophoneDevice: (deviceId: string) => Promise<void>;
   settingsGateway?: AppSettingsGateway;
 }
 
@@ -32,6 +33,7 @@ const fallbackContext: I18nContextValue = {
   setLanguage: async () => {},
   setAutostart: async () => {},
   setLauncherShortcut: async () => {},
+  setMicrophoneDevice: async () => {},
 };
 
 export const I18nContext = createContext<I18nContextValue>(fallbackContext);

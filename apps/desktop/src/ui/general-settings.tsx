@@ -9,7 +9,11 @@ import {
 } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 import type { SettingsTab } from '../domain/gateway';
-import type { EffectiveLocale, LanguagePreference } from '../domain/model';
+import type {
+  EffectiveLocale,
+  LanguagePreference,
+  MicrophoneDevice,
+} from '../domain/model';
 import { useI18n } from '../i18n/context';
 import type { Messages } from '../i18n/messages';
 import { errorMessage } from '../state/directory';
@@ -102,6 +106,7 @@ export function GeneralSettingsPanel({
     setLanguage,
     setAutostart,
     setLauncherShortcut,
+    setMicrophoneDevice,
     settingsGateway,
   } = useI18n();
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -111,17 +116,47 @@ export function GeneralSettingsPanel({
   const langTriggerRef = useRef<HTMLButtonElement>(null);
   const langOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pendingLangTriggerFocusRef = useRef(false);
+  const micMenuContainerRef = useRef<HTMLDivElement>(null);
+  const micTriggerRef = useRef<HTMLButtonElement>(null);
+  const micOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingMicTriggerFocusRef = useRef(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [recording, setRecording] = useState(false);
   const [shortcutError, setShortcutError] = useState('');
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [langActiveIndex, setLangActiveIndex] = useState(0);
+  const [micDevices, setMicDevices] = useState<MicrophoneDevice[]>([]);
+  const [micLoaded, setMicLoaded] = useState(false);
+  const [micMenuOpen, setMicMenuOpen] = useState(false);
+  const [micActiveIndex, setMicActiveIndex] = useState(0);
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
   const currentShortcut =
     settings === null ? DEFAULT_LAUNCHER_SHORTCUT : settings.launcherShortcut;
+  const selectedMicId = settings?.microphoneDeviceId ?? null;
   const usesNativeRecorder = Boolean(settingsGateway?.setShortcutRecording);
+
+  const refreshMicrophones = useCallback(() => {
+    const listMicrophones = settingsGateway?.listMicrophones;
+    if (!listMicrophones) return;
+    void listMicrophones()
+      .then((devices) => {
+        setMicDevices(devices);
+        setMicLoaded(true);
+      })
+      .catch(() => {
+        setMicLoaded(true);
+      });
+  }, [settingsGateway]);
+
+  useEffect(() => {
+    refreshMicrophones();
+    window.addEventListener('focus', refreshMicrophones);
+    return () => {
+      window.removeEventListener('focus', refreshMicrophones);
+    };
+  }, [refreshMicrophones]);
 
   useLayoutEffect(() => {
     (tabRef.current ?? headingRef.current)?.focus({ preventScroll: true });
@@ -396,6 +431,146 @@ export function GeneralSettingsPanel({
     ? currentShortcut.split('+').filter(Boolean)
     : [];
 
+  const defaultMicDevice = micDevices.find((d) => d.isDefault) ?? micDevices[0];
+  const matchedSelectedMic = selectedMicId
+    ? micDevices.find((d) => d.id === selectedMicId)
+    : null;
+  const micOptions: {
+    value: string;
+    label: string;
+    detail?: string;
+    dividerAfter?: boolean;
+  }[] = [
+    {
+      value: '',
+      label: t.general.microphoneSystemDefault,
+      detail: defaultMicDevice?.name,
+      dividerAfter: micDevices.length > 0 || Boolean(selectedMicId),
+    },
+    ...(selectedMicId && !matchedSelectedMic
+      ? [
+          {
+            value: selectedMicId,
+            label: t.general.microphoneDisconnected,
+          },
+        ]
+      : []),
+    ...micDevices.map((d) => ({
+      value: d.id,
+      label: d.name,
+    })),
+  ];
+
+  const selectedMicValue = selectedMicId ?? '';
+  const selectedMicIndex = Math.max(
+    0,
+    micOptions.findIndex((opt) => opt.value === selectedMicValue),
+  );
+
+  const closeMicMenu = useCallback((restoreFocus = false) => {
+    setMicMenuOpen(false);
+    if (restoreFocus) {
+      queueMicrotask(() => micTriggerRef.current?.focus());
+    }
+  }, []);
+
+  const openMicMenu = useCallback(
+    (initialIndex?: number) => {
+      if (working) return;
+      refreshMicrophones();
+      const idx = initialIndex ?? selectedMicIndex;
+      setMicActiveIndex(idx);
+      setMicMenuOpen(true);
+      queueMicrotask(() => micOptionRefs.current[idx]?.focus());
+    },
+    [working, selectedMicIndex, refreshMicrophones],
+  );
+
+  useEffect(() => {
+    if (!micMenuOpen) return;
+
+    function handlePointerDown(event: MouseEvent) {
+      if (
+        micMenuContainerRef.current &&
+        !micMenuContainerRef.current.contains(event.target as Node)
+      ) {
+        setMicMenuOpen(false);
+      }
+    }
+
+    function handleWindowBlur() {
+      setMicMenuOpen(false);
+    }
+
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [micMenuOpen]);
+
+  useEffect(() => {
+    if (!working && !micMenuOpen && pendingMicTriggerFocusRef.current) {
+      pendingMicTriggerFocusRef.current = false;
+      micTriggerRef.current?.focus();
+    }
+  }, [working, micMenuOpen, selectedMicId]);
+
+  function selectMicOption(value: string) {
+    pendingMicTriggerFocusRef.current = true;
+    closeMicMenu(false);
+    if (value !== selectedMicValue) {
+      void runChange(() => setMicrophoneDevice(value));
+    }
+  }
+
+  function handleMicTriggerKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
+    if (working) return;
+    if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      openMicMenu(selectedMicIndex);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      openMicMenu(micOptions.length - 1);
+    }
+  }
+
+  function handleMicListboxKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMicMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      closeMicMenu(false);
+      return;
+    }
+    if (
+      e.key === 'ArrowDown' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'Home' ||
+      e.key === 'End'
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      const count = micOptions.length;
+      const next =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? count - 1
+            : e.key === 'ArrowDown'
+              ? (micActiveIndex + 1) % count
+              : (micActiveIndex - 1 + count) % count;
+      setMicActiveIndex(next);
+      micOptionRefs.current[next]?.focus();
+    }
+  }
+
   return (
     <main
       className="launcher launcher-page-transition"
@@ -410,6 +585,8 @@ export function GeneralSettingsPanel({
           e.preventDefault();
           if (langMenuOpen) {
             closeLangMenu(true);
+          } else if (micMenuOpen) {
+            closeMicMenu(true);
           } else if (recording) {
             stopRecording();
           } else {
@@ -546,6 +723,144 @@ export function GeneralSettingsPanel({
               </div>
             </div>
           </section>
+
+          {settingsGateway?.listMicrophones && (
+            <section className="server-section" aria-labelledby={`${id}-audio`}>
+              <h2 id={`${id}-audio`} className="server-section-title">
+                {t.general.sectionAudio}
+              </h2>
+              <div className="server-card general-card">
+                <div className="general-setting-row">
+                  <div className="general-setting-copy">
+                    <div className="server-service-title">
+                      {t.general.microphoneTitle}
+                    </div>
+                    <div className="server-service-sub">
+                      {t.general.microphoneDesc}
+                    </div>
+                  </div>
+                  <div
+                    ref={micMenuContainerRef}
+                    className="general-language-select general-mic-select"
+                  >
+                    <button
+                      ref={micTriggerRef}
+                      type="button"
+                      role="combobox"
+                      className="general-language-trigger general-mic-trigger"
+                      aria-label={t.general.microphoneTitle}
+                      aria-haspopup="listbox"
+                      aria-expanded={micMenuOpen}
+                      aria-controls={`${id}-mic-listbox`}
+                      disabled={working}
+                      onClick={() => {
+                        if (micMenuOpen) closeMicMenu(false);
+                        else openMicMenu();
+                      }}
+                      onKeyDown={handleMicTriggerKeyDown}
+                    >
+                      <span
+                        className="general-language-value general-mic-value"
+                        title={
+                          selectedMicId
+                            ? (matchedSelectedMic?.name ??
+                              t.general.microphoneDisconnected)
+                            : defaultMicDevice
+                              ? `${t.general.microphoneSystemDefault} · ${defaultMicDevice.name}`
+                              : t.general.microphoneSystemDefault
+                        }
+                      >
+                        {!selectedMicId ? (
+                          <>
+                            <span className="general-mic-primary">
+                              {t.general.microphoneSystemDefault}
+                            </span>
+                            {defaultMicDevice ? (
+                              <span className="general-language-value-detail general-mic-detail">
+                                · {defaultMicDevice.name}
+                              </span>
+                            ) : micLoaded ? (
+                              <span className="general-language-value-detail general-mic-detail">
+                                · {t.general.microphoneNoDevice}
+                              </span>
+                            ) : null}
+                          </>
+                        ) : (
+                          <span className="general-mic-primary">
+                            {matchedSelectedMic?.name ??
+                              t.general.microphoneDisconnected}
+                          </span>
+                        )}
+                      </span>
+                      <ChevronDown
+                        className="general-language-chevron"
+                        aria-hidden="true"
+                        data-open={micMenuOpen}
+                      />
+                    </button>
+                    {micMenuOpen && (
+                      <div
+                        id={`${id}-mic-listbox`}
+                        role="listbox"
+                        className="general-language-menu general-mic-menu"
+                        aria-label={t.general.microphoneTitle}
+                        onKeyDown={handleMicListboxKeyDown}
+                      >
+                        {micOptions.map((opt, index) => {
+                          const checked = selectedMicValue === opt.value;
+                          return (
+                            <div key={opt.value || '__default__'}>
+                              <button
+                                ref={(el) => {
+                                  micOptionRefs.current[index] = el;
+                                }}
+                                type="button"
+                                role="option"
+                                aria-selected={checked}
+                                className="general-language-option"
+                                onMouseEnter={() => setMicActiveIndex(index)}
+                                onClick={() => selectMicOption(opt.value)}
+                              >
+                                <span
+                                  className="general-language-option-copy general-mic-option-copy"
+                                  title={
+                                    opt.detail
+                                      ? `${opt.label} (${opt.detail})`
+                                      : opt.label
+                                  }
+                                >
+                                  <span className="general-mic-option-label">
+                                    {opt.label}
+                                  </span>
+                                  {opt.detail && (
+                                    <span className="general-language-option-detail general-mic-option-detail">
+                                      {opt.detail}
+                                    </span>
+                                  )}
+                                </span>
+                                <span
+                                  className="general-language-option-check"
+                                  aria-hidden="true"
+                                >
+                                  {checked && <Check size={14} />}
+                                </span>
+                              </button>
+                              {opt.dividerAfter && (
+                                <div
+                                  role="separator"
+                                  className="general-language-divider"
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
 
           {showAutostart && (
             <section

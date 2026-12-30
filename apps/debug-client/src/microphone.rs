@@ -1,8 +1,10 @@
-//! One explicit user microphone grant. Remote ingress must acknowledge its
-//! exact generation before the local default communications device is opened.
+//! Explicit user microphone grants and demand-driven session microphone passthrough.
 use crate::{core::ClientCore, network::Outgoing};
 use anyhow::{Result, ensure};
-use anyremote_session::{Command, ServerEvent};
+use anyremote_session::{
+    Command, ServerEvent,
+    audio::{AudioProfile, SESSION_MICROPHONE_ATTACHMENT},
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -25,15 +27,38 @@ struct Session {
     error: Option<String>,
     deadline: Option<Instant>,
 }
+
+struct SessionMicRun {
+    connection: u64,
+    generation: Option<u64>,
+    profile: AudioProfile,
+    start_wire: u64,
+    stop_wire: Option<u64>,
+    wanted: bool,
+    ended: bool,
+    device_id_opened: Option<String>,
+    local: Option<Device>,
+    error: Option<String>,
+    deadline: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(crate) struct Microphone {
     session: Option<Session>,
     replies: Vec<(u64, Result<(), String>)>,
+    // Demand-driven session-scoped passthrough state:
+    session_allowed: bool,
+    session_device_id: Option<String>,
+    remote_demanding: bool,
+    session_failed_for_demand: bool,
+    session_error: Option<String>,
+    session_mic: Option<SessionMicRun>,
 }
 impl Microphone {
     pub(crate) fn attachment(core: &ClientCore) -> Option<u64> {
         let binding = core.attachment.as_ref()?;
         (core.microphone
+            && !core.microphone_session
             && core.remote_allowed()
             && binding.target.window_id().is_some()
             && core.foreground()
@@ -57,8 +82,46 @@ impl Microphone {
                     .is_some_and(|d| matches!(*d.status.lock().unwrap(), Status::Ready))
         })
     }
+    pub(crate) fn configure_session(&mut self, allowed: bool, device_id: Option<String>) {
+        let device_changed = self.session_device_id != device_id;
+        let allowed_changed = self.session_allowed != allowed;
+        self.session_allowed = allowed;
+        self.session_device_id = device_id;
+        if allowed_changed || device_changed {
+            self.session_failed_for_demand = false;
+            self.session_error = None;
+        }
+        if let Some(run) = &mut self.session_mic
+            && (!allowed || device_changed)
+        {
+            run.wanted = false;
+            if let Some(dev) = &run.local {
+                dev.stop();
+            }
+        }
+    }
+    pub(crate) fn session_demanded(&self) -> bool {
+        self.remote_demanding
+    }
+    pub(crate) fn session_capturing(&self) -> bool {
+        self.session_mic.as_ref().is_some_and(|run| {
+            run.wanted
+                && run
+                    .local
+                    .as_ref()
+                    .is_some_and(|d| matches!(*d.status.lock().unwrap(), Status::Ready))
+        })
+    }
+    pub(crate) fn session_error(&self) -> Option<String> {
+        self.session_error.clone()
+    }
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.session.as_ref()?.deadline
+        let a = self.session.as_ref().and_then(|s| s.deadline);
+        let b = self.session_mic.as_ref().and_then(|s| s.deadline);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
     }
     pub(crate) fn replies(&mut self) -> Vec<(u64, Result<(), String>)> {
         std::mem::take(&mut self.replies)
@@ -116,6 +179,59 @@ impl Microphone {
         Ok(())
     }
     pub(crate) fn server(&mut self, event: &ServerEvent) {
+        match event {
+            ServerEvent::MicrophoneDemand { active } => {
+                self.remote_demanding = *active;
+                if *active {
+                    self.session_failed_for_demand = false;
+                    self.session_error = None;
+                }
+                return;
+            }
+            ServerEvent::SessionMicrophoneStarted {
+                request_id,
+                generation,
+                profile,
+            } => {
+                if let Some(run) = self.session_mic.as_mut()
+                    && run.start_wire == request_id.get()
+                    && run.generation.is_none()
+                {
+                    run.generation = Some(*generation);
+                    run.profile = *profile;
+                    run.deadline = None;
+                }
+                return;
+            }
+            ServerEvent::SessionMicrophoneStopped {
+                generation, reason, ..
+            } => {
+                if let Some(run) = self.session_mic.as_mut()
+                    && run.generation == Some(*generation)
+                {
+                    run.wanted = false;
+                    run.ended = true;
+                    if let Some(reason) = reason {
+                        run.error = Some(reason.message.clone());
+                    }
+                }
+                return;
+            }
+            ServerEvent::Error {
+                request_id, error, ..
+            } => {
+                if let Some(run) = self.session_mic.as_mut()
+                    && (run.start_wire == request_id.get()
+                        || run.stop_wire == Some(request_id.get()))
+                {
+                    run.error = Some(error.message.clone());
+                    run.wanted = false;
+                    run.ended = true;
+                    return;
+                }
+            }
+            _ => {}
+        }
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -153,6 +269,175 @@ impl Microphone {
         }
     }
     pub(crate) fn tick(
+        &mut self,
+        core: &mut ClientCore,
+        network: &mpsc::Sender<Outgoing>,
+        wake: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<()> {
+        self.tick_legacy(core, network, wake)?;
+        self.tick_session(core, network, wake)
+    }
+
+    fn tick_session(
+        &mut self,
+        core: &mut ClientCore,
+        network: &mpsc::Sender<Outgoing>,
+        wake: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<()> {
+        if core.connection_id.is_none() || !core.remote_allowed() || !core.microphone_session {
+            self.remote_demanding = false;
+            self.session_failed_for_demand = false;
+            self.session_error = None;
+            if let Some(run) = &mut self.session_mic {
+                run.wanted = false;
+                run.ended = true;
+                if let Some(dev) = &run.local {
+                    dev.stop();
+                }
+            }
+        }
+
+        let want = core.microphone_session
+            && core.remote_allowed()
+            && self.session_allowed
+            && self.remote_demanding
+            && !self.session_failed_for_demand
+            && core.connection_id.is_some();
+
+        if let Some(run) = self.session_mic.as_mut() {
+            if core.connection_id != Some(run.connection) || !core.remote_allowed() {
+                run.wanted = false;
+                run.ended = true;
+            } else if !want || run.device_id_opened != self.session_device_id {
+                run.wanted = false;
+            }
+
+            if run.deadline.is_some_and(|t| Instant::now() >= t) {
+                run.wanted = false;
+                run.ended = true;
+                run.deadline = None;
+                run.error
+                    .get_or_insert_with(|| "microphone operation timed out".into());
+            }
+
+            if let Some(generation) = run.generation
+                && run.wanted
+                && !run.ended
+                && run.local.is_none()
+            {
+                let selected = self.session_device_id.clone();
+                match Device::open_with_profile(
+                    run.connection,
+                    SESSION_MICROPHONE_ATTACHMENT,
+                    generation,
+                    run.profile,
+                    selected.clone(),
+                    true,
+                    wake.clone(),
+                ) {
+                    Ok((device, uplink)) => {
+                        run.device_id_opened = selected;
+                        run.local = Some(device);
+                        if network.try_send(Outgoing::Microphone(uplink)).is_err() {
+                            run.wanted = false;
+                            run.error = Some("microphone sender unavailable".into());
+                        }
+                    }
+                    Err(error) => {
+                        run.wanted = false;
+                        run.error = Some(error.to_string());
+                        self.session_failed_for_demand = true;
+                        self.session_error = Some(error.to_string());
+                    }
+                }
+            }
+
+            if let Some(device) = &run.local {
+                if !run.wanted {
+                    device.stop();
+                }
+                let finished = {
+                    let status = device.status.lock().unwrap();
+                    match &*status {
+                        Status::Ready if run.wanted => {
+                            self.session_error = None;
+                            false
+                        }
+                        Status::Ended(result) => {
+                            if let Err(error) = result {
+                                run.error.get_or_insert_with(|| error.clone());
+                                if self.remote_demanding && self.session_allowed {
+                                    self.session_failed_for_demand = true;
+                                    self.session_error = Some(error.clone());
+                                }
+                            }
+                            run.wanted = false;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if finished {
+                    run.local.take();
+                }
+            }
+
+            if !run.wanted
+                && !run.ended
+                && let Some(generation) = run.generation
+                && run.stop_wire.is_none()
+            {
+                run.stop_wire = Some(core.control(
+                    0,
+                    Command::StopSessionMicrophone { generation },
+                    Instant::now(),
+                )?);
+                run.deadline = Some(Instant::now() + Duration::from_secs(10));
+            }
+
+            if run.ended && run.local.is_none() {
+                if let Some(err) = run.error.take()
+                    && self.remote_demanding
+                    && self.session_allowed
+                {
+                    self.session_failed_for_demand = true;
+                    self.session_error = Some(err);
+                }
+                self.session_mic = None;
+            }
+        }
+
+        if want
+            && !self.session_failed_for_demand
+            && self.session_mic.is_none()
+            && let Some(connection) = core.connection_id
+        {
+            let now = Instant::now();
+            let wire = core.control(
+                0,
+                Command::StartSessionMicrophone {
+                    profile: AudioProfile::Opus10,
+                },
+                now,
+            )?;
+            self.session_mic = Some(SessionMicRun {
+                connection,
+                generation: None,
+                profile: AudioProfile::Opus10,
+                start_wire: wire,
+                stop_wire: None,
+                wanted: true,
+                ended: false,
+                device_id_opened: self.session_device_id.clone(),
+                local: None,
+                error: None,
+                deadline: Some(now + Duration::from_secs(10)),
+            });
+        }
+        Ok(())
+    }
+
+    fn tick_legacy(
         &mut self,
         core: &mut ClientCore,
         network: &mpsc::Sender<Outgoing>,

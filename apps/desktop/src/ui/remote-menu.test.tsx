@@ -303,6 +303,7 @@ describe('remote group menu', () => {
           setLanguage: async () => {},
           setAutostart: async () => {},
           setLauncherShortcut: async () => {},
+          setMicrophoneDevice: async () => {},
         }}
       >
         <RemoteMenu

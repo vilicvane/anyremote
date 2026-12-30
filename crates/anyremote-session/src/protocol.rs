@@ -586,6 +586,15 @@ pub enum Command {
         attachment: u64,
         generation: u64,
     },
+    /// Start session-scoped microphone uplink (works across APP windows and Full Desktop).
+    StartSessionMicrophone {
+        #[serde(default, skip_serializing_if = "crate::audio::AudioProfile::is_pcm")]
+        profile: crate::audio::AudioProfile,
+    },
+    /// Stop session-scoped microphone uplink.
+    StopSessionMicrophone {
+        generation: u64,
+    },
     ListDisplays,
     Attach {
         window_id: u64,
@@ -1426,7 +1435,15 @@ pub enum ServerEvent {
         /// An optional APP downlink profile; unadvertised v4 peers use PCM.
         #[serde(default)]
         app_audio_opus10: bool,
+        /// Supports session-wide global speaker audio (`SESSION_AUDIO_ATTACHMENT`
+        /// via `StartAppAudio` / `StopAppAudio`) across Window and Full Desktop modes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        session_audio: bool,
         microphone: bool,
+        /// Supports session-scoped demand-driven microphone passthrough (`MicrophoneDemand`,
+        /// `StartSessionMicrophone`, `StopSessionMicrophone`, and Opus10 uplink datagrams).
+        #[serde(default, skip_serializing_if = "is_false")]
+        microphone_session: bool,
         /// Supports SetWindowMode and its correlated WindowModeResult.
         /// Older v4 hosts omit this capability and must not receive the command.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1592,6 +1609,24 @@ pub enum ServerEvent {
     MicrophoneStopped {
         request_id: Option<RequestId>,
         attachment: u64,
+        generation: u64,
+        reason: Option<Failure>,
+    },
+    /// Host notification that a remote application opened (`active = true`) or
+    /// closed (`active = false`) the session's virtual microphone (`AUDIO_INPUT`).
+    MicrophoneDemand {
+        active: bool,
+    },
+    /// Session-scoped microphone uplink is open and accepting `SESSION_MICROPHONE_ATTACHMENT` audio.
+    SessionMicrophoneStarted {
+        request_id: RequestId,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "crate::audio::AudioProfile::is_pcm")]
+        profile: crate::audio::AudioProfile,
+    },
+    /// Session-scoped microphone uplink stopped (correlated or unsolicited).
+    SessionMicrophoneStopped {
+        request_id: Option<RequestId>,
         generation: u64,
         reason: Option<Failure>,
     },
@@ -1851,6 +1886,7 @@ impl ServerEvent {
             | Self::WindowAsset { request_id, .. }
             | Self::AppAudioStarted { request_id, .. }
             | Self::MicrophoneStarted { request_id, .. }
+            | Self::SessionMicrophoneStarted { request_id, .. }
             | Self::Displays { request_id, .. }
             | Self::Attached { request_id, .. }
             | Self::ViewSelected { request_id, .. }
@@ -1879,6 +1915,7 @@ impl ServerEvent {
             | Self::Error { request_id, .. } => Some(*request_id),
             Self::AppAudioStopped { request_id, .. }
             | Self::MicrophoneStopped { request_id, .. }
+            | Self::SessionMicrophoneStopped { request_id, .. }
             | Self::CursorChanged { request_id, .. } => *request_id,
             Self::Welcome { .. }
             | Self::AppChanged { .. }
@@ -1891,6 +1928,7 @@ impl ServerEvent {
             | Self::NotificationPosted { .. }
             | Self::NotificationRemoved { .. }
             | Self::MediaControlsChanged { .. }
+            | Self::MicrophoneDemand { .. }
             | Self::InputState { .. }
             | Self::TextContext { .. }
             | Self::TextState { .. }

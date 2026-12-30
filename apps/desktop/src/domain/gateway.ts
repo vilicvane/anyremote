@@ -7,6 +7,7 @@ import type {
   InspectedCredential,
   LocalServerSnapshot,
   MediaAction,
+  MicrophoneDevice,
   PairRemoteDraft,
   Progress,
   RemoteProfile,
@@ -22,6 +23,7 @@ export type SettingsTab = 'manage' | 'server' | 'general';
 export interface AppSettingsGateway {
   get(): Promise<AppSettings>;
   update(patch: AppSettingsUpdate): Promise<AppSettings>;
+  listMicrophones?(): Promise<MicrophoneDevice[]>;
   subscribe?(listener: (settings: AppSettings) => void): Promise<() => void>;
   setShortcutRecording?(active: boolean): Promise<void>;
   subscribeShortcutRecord?(handlers: {
@@ -102,6 +104,8 @@ export interface ClientGateway {
   readonly settings?: AppSettingsGateway;
   readonly clipboard?: ClipboardExchange;
   setMicrophone?(token: string, enabled: boolean): Promise<void>;
+  setSessionAudio?(backendId: string, enabled: boolean): Promise<void>;
+  setSessionMicrophone?(backendId: string, enabled: boolean): Promise<void>;
   setTrayIconMapped?(iconId: string, mapped: boolean): Promise<void>;
   activateTrayIcon?(
     iconId: string,

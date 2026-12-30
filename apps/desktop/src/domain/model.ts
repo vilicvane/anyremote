@@ -51,16 +51,21 @@ export const remoteProfileSchema = z.object({
   address: z.string(),
   identityPath: z.string(),
   autoConnect: z.boolean(),
+  allowMicrophone: z.boolean().default(true),
   appearance: remoteAppearanceSchema.optional(),
 });
 export type RemoteProfile = z.infer<typeof remoteProfileSchema>;
-export type RemoteProfileDraft = Omit<RemoteProfile, 'id'> & { id?: string };
+export type RemoteProfileDraft = Omit<
+  RemoteProfile,
+  'id' | 'allowMicrophone'
+> & { id?: string; allowMicrophone?: boolean };
 
 export interface PairRemoteDraft {
   name?: string;
   pairingInput: string;
   pairingCode?: string;
   autoConnect: boolean;
+  allowMicrophone?: boolean;
   appearance?: RemoteAppearance;
 }
 
@@ -77,6 +82,7 @@ export const serverConfigSchema = z.object({
   serverName: z.string(),
   listenAddress: z.string(),
   allowAppAudio: z.boolean(),
+  allowMicrophone: z.boolean().default(true),
   allowClipboardExchange: z.boolean(),
   allowPasskey: z.boolean().default(true),
   exclusiveUser: z.string().nullable().optional(),
@@ -90,6 +96,7 @@ export interface ServerConfigDraft {
   serverName: string;
   listenAddress: string;
   allowAppAudio: boolean;
+  allowMicrophone: boolean;
   allowClipboardExchange: boolean;
   allowPasskey: boolean;
   exclusiveUser?: string | null;
@@ -173,11 +180,19 @@ export type LanguagePreference = z.infer<typeof languagePreferenceSchema>;
 export const effectiveLocaleSchema = z.enum(['zh-CN', 'en']);
 export type EffectiveLocale = z.infer<typeof effectiveLocaleSchema>;
 
+export const microphoneDeviceSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  isDefault: z.boolean(),
+});
+export type MicrophoneDevice = z.infer<typeof microphoneDeviceSchema>;
+
 export const appSettingsSchema = z.object({
   language: languagePreferenceSchema,
   effectiveLanguage: effectiveLocaleSchema,
   autostart: z.boolean(),
   launcherShortcut: z.string().nullable().optional().default('Win+R'),
+  microphoneDeviceId: z.string().nullable().optional().default(null),
   buildId: z.string(),
 });
 export type AppSettings = z.infer<typeof appSettingsSchema>;
@@ -187,6 +202,8 @@ export interface AppSettingsUpdate {
   autostart?: boolean;
   /** Pass `""` to disable the global shortcut, or a canonical chord like `"Alt+Space"`. */
   launcherShortcut?: string;
+  /** Pass `""` to follow the system default device, or an explicit WASAPI endpoint ID. */
+  microphoneDeviceId?: string;
 }
 export const progressSchema = z.object({
   state: z.enum(['normal', 'paused', 'error', 'indeterminate']),
@@ -200,6 +217,21 @@ export const backendCompatibilitySchema = z.object({
   protocolVersion: z.number().int().nonnegative(),
 });
 export type BackendCompatibility = z.infer<typeof backendCompatibilitySchema>;
+
+export const sessionAudioSchema = z.object({
+  supported: z.boolean(),
+  allowed: z.boolean(),
+});
+export type SessionAudio = z.infer<typeof sessionAudioSchema>;
+
+export const sessionMicrophoneSchema = z.object({
+  supported: z.boolean(),
+  allowed: z.boolean(),
+  demanded: z.boolean(),
+  capturing: z.boolean(),
+  error: z.string().nullable().optional(),
+});
+export type SessionMicrophone = z.infer<typeof sessionMicrophoneSchema>;
 
 const backendSchema = z.object({
   id,
@@ -226,6 +258,8 @@ const backendSchema = z.object({
     .object({ targetId: id, token: id, enabled: z.boolean() })
     .nullable()
     .default(null),
+  sessionAudio: sessionAudioSchema.nullable().optional(),
+  sessionMicrophone: sessionMicrophoneSchema.nullable().optional(),
   compatibility: backendCompatibilitySchema.nullable().optional(),
 });
 const applicationSchema = z.object({

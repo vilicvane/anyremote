@@ -13,6 +13,8 @@
 //! is static. Dynamic multi-monitor mixed-DPI layouts are driven live through
 //! `MS-RDPEDISP` (`Microsoft::Windows::RDS::DisplayControl`).
 
+pub(crate) mod audin;
+pub(crate) mod audin_pipe;
 mod client;
 mod protocol;
 mod rdpgfx;
@@ -21,6 +23,7 @@ mod sspi;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use audin_pipe::{AudioInputPipeClient, AudioInputPipeServer};
 pub(crate) use client::{
     DisconnectReason, LoopbackRdpConfig, LoopbackRdpHandle, LoopbackRdpSession,
 };

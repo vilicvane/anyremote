@@ -373,6 +373,7 @@ fn broker_runtime_with_supervisor(
         app_audio: false,
         microphone_endpoint: None,
         microphone: crate::microphone::Microphone::new().unwrap(),
+        session_microphone: None,
         clipboard_exchange: super::super::exchange::Exchanges::new(false),
         allow_passkey: false,
         observation_recovery: None,

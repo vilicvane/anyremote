@@ -146,6 +146,31 @@ export function I18nProvider({
                 effectiveLanguage: locale,
                 autostart: false,
                 launcherShortcut: normalized,
+                microphoneDeviceId: null,
+                buildId: '',
+              },
+        );
+      }
+    },
+    [settingsGateway, applySettings, preference, locale],
+  );
+
+  const setMicrophoneDevice = useCallback(
+    async (microphoneDeviceId: string) => {
+      if (settingsGateway) {
+        const updated = await settingsGateway.update({ microphoneDeviceId });
+        applySettings(updated);
+      } else {
+        const normalized = microphoneDeviceId.trim() || null;
+        setSettings((prev) =>
+          prev
+            ? { ...prev, microphoneDeviceId: normalized }
+            : {
+                language: preference,
+                effectiveLanguage: locale,
+                autostart: false,
+                launcherShortcut: 'Win+R',
+                microphoneDeviceId: normalized,
                 buildId: '',
               },
         );
@@ -163,6 +188,7 @@ export function I18nProvider({
       setLanguage,
       setAutostart,
       setLauncherShortcut,
+      setMicrophoneDevice,
       settingsGateway,
     }),
     [
@@ -172,6 +198,7 @@ export function I18nProvider({
       setLanguage,
       setAutostart,
       setLauncherShortcut,
+      setMicrophoneDevice,
       settingsGateway,
     ],
   );

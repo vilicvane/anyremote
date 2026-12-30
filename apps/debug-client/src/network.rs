@@ -130,6 +130,13 @@ pub enum Incoming {
         attachment: u64,
         enabled: bool,
     },
+    ConfigureSessionAudio {
+        allowed: bool,
+    },
+    ConfigureSessionMicrophone {
+        allowed: bool,
+        device_id: Option<String>,
+    },
     View {
         id: u64,
         connection_id: u64,

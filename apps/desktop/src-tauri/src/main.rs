@@ -127,6 +127,10 @@ fn main() {
                 #[cfg(windows)]
                 host::set_remote_microphone,
                 #[cfg(windows)]
+                host::set_remote_session_audio,
+                #[cfg(windows)]
+                host::set_remote_session_microphone,
+                #[cfg(windows)]
                 host::cancel_exchange,
                 #[cfg(windows)]
                 tray_bridge::set_remote_tray_icon_mapped,
@@ -142,6 +146,7 @@ fn main() {
                 launcher::is_launcher_visible,
                 settings::get_app_settings,
                 settings::set_app_settings,
+                settings::list_local_microphones,
                 #[cfg(windows)]
                 launcher::is_uac_prompt_active,
                 #[cfg(windows)]

@@ -109,6 +109,15 @@ pub(crate) fn init(app: &AppHandle) {
     let _ = APP_HANDLE.set(app.clone());
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BarMediaState {
+    pub audio_supported: bool,
+    pub audio_allowed: bool,
+    pub mic_supported: bool,
+    pub mic_allowed: bool,
+    pub mic_capturing: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BarMode {
     Collapsed,
@@ -118,6 +127,8 @@ enum BarMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitZone {
     None,
+    Audio,
+    Mic,
     Launcher,
     Exit,
 }
@@ -142,10 +153,12 @@ struct Palette {
     handle_bg: Rgba,
     handle_border: Rgba,
     handle_pill: Rgba,
+    mic_live: Rgba,
     divider: Rgba,
     hover_bg: Rgba,
     exit_hover_bg: Rgba,
     fg: u32,
+    muted_fg: u32,
     exit_hover_fg: u32,
 }
 
@@ -162,10 +175,12 @@ impl Palette {
                 handle_bg: Rgba::new(246, 246, 248, 238),
                 handle_border: Rgba::new(204, 206, 212, 235),
                 handle_pill: Rgba::new(124, 128, 136, 255),
+                mic_live: Rgba::new(220, 38, 38, 255),
                 divider: Rgba::new(222, 222, 222, 255),
                 hover_bg: Rgba::new(234, 234, 234, 255),
                 exit_hover_bg: Rgba::new(218, 30, 40, 255),
                 fg: rgb(26, 26, 26),
+                muted_fg: rgb(118, 122, 130),
                 exit_hover_fg: rgb(255, 255, 255),
             }
         } else {
@@ -175,10 +190,12 @@ impl Palette {
                 handle_bg: Rgba::new(32, 32, 34, 232),
                 handle_border: Rgba::new(72, 72, 78, 225),
                 handle_pill: Rgba::new(164, 168, 176, 255),
+                mic_live: Rgba::new(239, 68, 68, 255),
                 divider: Rgba::new(66, 66, 66, 255),
                 hover_bg: Rgba::new(58, 58, 58, 255),
                 exit_hover_bg: Rgba::new(218, 30, 40, 255),
                 fg: rgb(244, 244, 244),
+                muted_fg: rgb(156, 160, 168),
                 exit_hover_fg: rgb(255, 255, 255),
             }
         }
@@ -219,6 +236,11 @@ struct BarLayout {
     dot_radius: f32,
     name_rect: RECT,
     divider_x: i32,
+    audio_rect: Option<RECT>,
+    mic_rect: Option<RECT>,
+    mic_text_rect: Option<RECT>,
+    mic_dot_center: Option<(f32, f32)>,
+    mic_dot_radius: f32,
     launcher_rect: RECT,
     exit_rect: RECT,
 }
@@ -226,9 +248,11 @@ struct BarLayout {
 struct BarState {
     owner: HWND,
     bar: HWND,
+    backend_id: String,
     remote_name: String,
     accent_rgb: [u8; 3],
     display_key: String,
+    media: BarMediaState,
     mode: BarMode,
     hover: HitZone,
     tracking_mouse: bool,
@@ -334,6 +358,24 @@ fn locale_labels(locale: UiLocale) -> (&'static str, &'static str, &'static str)
     }
 }
 
+fn audio_label(locale: UiLocale, allowed: bool) -> &'static str {
+    match (locale, allowed) {
+        (UiLocale::ZhCn, true) => "音频",
+        (UiLocale::ZhCn, false) => "已静音",
+        (UiLocale::En, true) => "Audio",
+        (UiLocale::En, false) => "Muted",
+    }
+}
+
+fn mic_label(locale: UiLocale, allowed: bool) -> &'static str {
+    match (locale, allowed) {
+        (UiLocale::ZhCn, true) => "麦克风",
+        (UiLocale::ZhCn, false) => "麦克风已关",
+        (UiLocale::En, true) => "Mic",
+        (UiLocale::En, false) => "Mic Off",
+    }
+}
+
 fn register_bar_class() {
     CLASS_REG.call_once(|| {
         // SAFETY: current process module handle is valid for the lifetime of the process.
@@ -424,9 +466,11 @@ fn should_suppress_expand(suppressed: &mut Option<POINT>, current: Option<POINT>
 /// Must be called on the GUI thread that owns `owner_hwnd`.
 pub(crate) fn attach(
     owner_hwnd: HWND,
+    backend_id: String,
     remote_name: String,
     accent_rgb: [u8; 3],
     display_key: String,
+    media: BarMediaState,
 ) {
     register_bar_class();
     let key = owner_hwnd.0 as isize;
@@ -434,9 +478,11 @@ pub(crate) fn attach(
     if let Some(ptr) = existing {
         // SAFETY: `ptr` belongs to this GUI thread and stays valid until owner WM_NCDESTROY.
         let state = unsafe { &mut *ptr };
+        state.backend_id = backend_id;
         state.remote_name = remote_name;
         state.accent_rgb = accent_rgb;
         state.display_key = display_key;
+        state.media = media;
         state.shown_intro = false;
         sync_visibility(state, true);
         return;
@@ -469,9 +515,11 @@ pub(crate) fn attach(
     let boxed = Box::new(BarState {
         owner: owner_hwnd,
         bar,
+        backend_id,
         remote_name,
         accent_rgb,
         display_key,
+        media,
         mode: BarMode::Collapsed,
         hover: HitZone::None,
         tracking_mouse: false,
@@ -546,6 +594,54 @@ pub(crate) fn exit_desktop(owner_hwnd: HWND) {
     });
     if let Some(display_key) = display_key {
         trigger_exit_desktop(display_key);
+    }
+}
+
+/// Updates live audio & microphone toggle/capturing state on an attached Full
+/// Desktop bar. Must be called on the viewer GUI thread that owns `owner_hwnd`.
+pub(crate) fn update_media(owner_hwnd: HWND, media: BarMediaState) {
+    let key = owner_hwnd.0 as isize;
+    let ptr = BARS.with(|map| map.borrow().get(&key).copied());
+    if let Some(ptr) = ptr {
+        // SAFETY: called on the viewer GUI thread owning `ptr`.
+        let state = unsafe { &mut *ptr };
+        if state.media != media {
+            state.media = media;
+            if owner_is_fullscreen_desktop(state.owner)
+                && owner_or_bar_active(state.owner, state.bar)
+            {
+                position_and_present(state);
+            }
+        }
+    }
+}
+
+fn trigger_toggle_audio(backend_id: String, enabled: bool) {
+    if let Some(app) = APP_HANDLE.get() {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            use tauri::Manager as _;
+            if let Some(host) = handle.try_state::<crate::host::Host>()
+                && let Err(error) = host.set_remote_session_audio(&handle, &backend_id, enabled)
+            {
+                diagnostic!("Cannot toggle session audio from desktop bar: {error}");
+            }
+        });
+    }
+}
+
+fn trigger_toggle_microphone(backend_id: String, enabled: bool) {
+    if let Some(app) = APP_HANDLE.get() {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            use tauri::Manager as _;
+            if let Some(host) = handle.try_state::<crate::host::Host>()
+                && let Err(error) =
+                    host.set_remote_session_microphone(&handle, &backend_id, enabled)
+            {
+                diagnostic!("Cannot toggle session microphone from desktop bar: {error}");
+            }
+        });
     }
 }
 
@@ -708,7 +804,12 @@ fn measure_text(face: &str, height_px: i32, weight: i32, text: &str) -> i32 {
     }
 }
 
-fn compute_expanded_layout(remote_name: &str, dpi: u32, locale: UiLocale) -> BarLayout {
+fn compute_expanded_layout(
+    remote_name: &str,
+    dpi: u32,
+    locale: UiLocale,
+    media: BarMediaState,
+) -> BarLayout {
     let (face, launcher_label, exit_label) = locale_labels(locale);
     let font_px = -scale(12, dpi);
     let pad_x = scale(BAR_PAD_X_DIP, dpi);
@@ -743,6 +844,63 @@ fn compute_expanded_layout(remote_name: &str, dpi: u32, locale: UiLocale) -> Bar
     let divider_x = x;
     x += scale(1, dpi) + scale(10, dpi);
 
+    let audio_rect = if media.audio_supported {
+        let label = audio_label(locale, media.audio_allowed);
+        let audio_w = measure_text(face, font_px, FW_NORMAL.0 as i32, label) + btn_pad * 2;
+        let rect = RECT {
+            left: x,
+            top: btn_y,
+            right: x + audio_w,
+            bottom: btn_y + btn_h,
+        };
+        x += audio_w + gap;
+        Some(rect)
+    } else {
+        None
+    };
+
+    let (mic_rect, mic_text_rect, mic_dot_center, mic_dot_radius) = if media.mic_supported {
+        let label = mic_label(locale, media.mic_allowed);
+        let text_w = measure_text(face, font_px, FW_NORMAL.0 as i32, label);
+        let live_dot_d = scale(6, dpi);
+        let dot_extra = if media.mic_capturing {
+            live_dot_d + scale(5, dpi)
+        } else {
+            0
+        };
+        let mic_w = text_w + btn_pad * 2 + dot_extra;
+        let rect = RECT {
+            left: x,
+            top: btn_y,
+            right: x + mic_w,
+            bottom: btn_y + btn_h,
+        };
+        let (text_rect, dot_center) = if media.mic_capturing {
+            let cx = (x + btn_pad) as f32 + live_dot_d as f32 * 0.5;
+            let text_left = x + btn_pad + dot_extra;
+            (
+                RECT {
+                    left: text_left,
+                    top: btn_y,
+                    right: rect.right - btn_pad,
+                    bottom: btn_y + btn_h,
+                },
+                Some((cx, content_center_y)),
+            )
+        } else {
+            (rect, None)
+        };
+        x += mic_w + gap;
+        (
+            Some(rect),
+            Some(text_rect),
+            dot_center,
+            live_dot_d as f32 * 0.5,
+        )
+    } else {
+        (None, None, None, 0.0)
+    };
+
     let launcher_rect = RECT {
         left: x,
         top: btn_y,
@@ -766,6 +924,11 @@ fn compute_expanded_layout(remote_name: &str, dpi: u32, locale: UiLocale) -> Bar
         dot_radius: dot_d as f32 * 0.5,
         name_rect,
         divider_x,
+        audio_rect,
+        mic_rect,
+        mic_text_rect,
+        mic_dot_center,
+        mic_dot_radius,
         launcher_rect,
         exit_rect,
     }
@@ -779,6 +942,10 @@ fn hit_test(layout: &BarLayout, mode: BarMode, pt: POINT) -> HitZone {
         HitZone::Exit
     } else if rect_contains(layout.launcher_rect, pt) {
         HitZone::Launcher
+    } else if layout.mic_rect.is_some_and(|r| rect_contains(r, pt)) {
+        HitZone::Mic
+    } else if layout.audio_rect.is_some_and(|r| rect_contains(r, pt)) {
+        HitZone::Audio
     } else {
         HitZone::None
     }
@@ -962,7 +1129,7 @@ fn position_and_present(state: &mut BarState) {
 
     let cw = scale(HANDLE_WIDTH_DIP, dpi);
     let ch = scale(HANDLE_HEIGHT_DIP, dpi);
-    let expanded_layout = compute_expanded_layout(&state.remote_name, dpi, locale);
+    let expanded_layout = compute_expanded_layout(&state.remote_name, dpi, locale, state.media);
     state.layout = match state.mode {
         BarMode::Collapsed => BarLayout {
             width: cw,
@@ -1027,13 +1194,18 @@ fn position_and_present(state: &mut BarState) {
                     right: (w + pill_w) / 2,
                     bottom: pill_top + pill_h,
                 };
+                let pill_color = if state.media.mic_supported && state.media.mic_capturing {
+                    palette.mic_live
+                } else {
+                    palette.handle_pill
+                };
                 fill_rounded_rect_aa(
                     slice,
                     w,
                     h,
                     pill,
                     pill_h as f32 * 0.5,
-                    scale_alpha(palette.handle_pill, pill_fade),
+                    scale_alpha(pill_color, pill_fade),
                 );
             }
 
@@ -1080,9 +1252,47 @@ fn position_and_present(state: &mut BarState) {
                     scale_alpha(palette.divider, content_fade),
                 );
 
+                let audio_rect = expanded_layout.audio_rect.map(|r| shift_rect(r, dx, dy));
+                let mic_rect = expanded_layout.mic_rect.map(|r| shift_rect(r, dx, dy));
                 let launcher_rect = shift_rect(expanded_layout.launcher_rect, dx, dy);
                 let exit_rect = shift_rect(expanded_layout.exit_rect, dx, dy);
                 let btn_radius = BUTTON_RADIUS_DIP * scale_f;
+                if state.mode == BarMode::Expanded
+                    && state.hover == HitZone::Audio
+                    && let Some(rect) = audio_rect
+                {
+                    fill_rounded_rect_aa(
+                        slice,
+                        w,
+                        h,
+                        rect,
+                        btn_radius,
+                        scale_alpha(palette.hover_bg, content_fade),
+                    );
+                }
+                if state.mode == BarMode::Expanded
+                    && state.hover == HitZone::Mic
+                    && let Some(rect) = mic_rect
+                {
+                    fill_rounded_rect_aa(
+                        slice,
+                        w,
+                        h,
+                        rect,
+                        btn_radius,
+                        scale_alpha(palette.hover_bg, content_fade),
+                    );
+                }
+                if let Some((mcx, mcy)) = expanded_layout.mic_dot_center {
+                    fill_circle_aa(
+                        slice,
+                        w,
+                        h,
+                        (mcx + dx as f32, mcy + dy as f32),
+                        expanded_layout.mic_dot_radius,
+                        scale_alpha(palette.mic_live, content_fade),
+                    );
+                }
                 if state.mode == BarMode::Expanded && state.hover == HitZone::Launcher {
                     fill_rounded_rect_aa(
                         slice,
@@ -1159,6 +1369,49 @@ fn position_and_present(state: &mut BarState) {
                 );
 
                 let _ = SelectObject(mem_dc, HGDIOBJ(btn_font.0));
+                if let Some(audio_r_raw) = audio_rect {
+                    let audio_fg = if state.media.audio_allowed {
+                        fg_color
+                    } else {
+                        lerp_rgb_u32(bg, palette.muted_fg, content_fade)
+                    };
+                    let _ = SetTextColor(mem_dc, COLORREF(audio_fg));
+                    let mut audio_w: Vec<u16> = audio_label(locale, state.media.audio_allowed)
+                        .encode_utf16()
+                        .collect();
+                    let mut audio_r = audio_r_raw;
+                    let _ = DrawTextW(
+                        mem_dc,
+                        &mut audio_w,
+                        &mut audio_r,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let _ = SetTextColor(mem_dc, COLORREF(fg_color));
+                }
+                if let Some(mic_text_raw) = expanded_layout.mic_text_rect {
+                    let mic_fg = if state.media.mic_allowed {
+                        fg_color
+                    } else {
+                        lerp_rgb_u32(bg, palette.muted_fg, content_fade)
+                    };
+                    let _ = SetTextColor(mem_dc, COLORREF(mic_fg));
+                    let mut mic_w: Vec<u16> = mic_label(locale, state.media.mic_allowed)
+                        .encode_utf16()
+                        .collect();
+                    let mut mic_r = shift_rect(mic_text_raw, dx, dy);
+                    let align = if expanded_layout.mic_dot_center.is_some() {
+                        DT_LEFT
+                    } else {
+                        DT_CENTER
+                    };
+                    let _ = DrawTextW(
+                        mem_dc,
+                        &mut mic_w,
+                        &mut mic_r,
+                        align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let _ = SetTextColor(mem_dc, COLORREF(fg_color));
+                }
                 let mut launcher_w: Vec<u16> = launcher_label.encode_utf16().collect();
                 let mut launcher_r = launcher_rect;
                 let _ = DrawTextW(
@@ -1378,6 +1631,21 @@ unsafe extern "system" fn bar_wnd_proc(
                 y: ((lparam.0 >> 16) as i16) as i32,
             };
             match hit_test(&state.layout, state.mode, pt) {
+                HitZone::Audio => {
+                    let next_allowed = !state.media.audio_allowed;
+                    state.media.audio_allowed = next_allowed;
+                    position_and_present(state);
+                    trigger_toggle_audio(state.backend_id.clone(), next_allowed);
+                }
+                HitZone::Mic => {
+                    let next_allowed = !state.media.mic_allowed;
+                    state.media.mic_allowed = next_allowed;
+                    if !next_allowed {
+                        state.media.mic_capturing = false;
+                    }
+                    position_and_present(state);
+                    trigger_toggle_microphone(state.backend_id.clone(), next_allowed);
+                }
                 HitZone::Launcher => {
                     set_mode(state, BarMode::Collapsed, None);
                     trigger_launcher();
@@ -1464,14 +1732,35 @@ mod tests {
 
     #[test]
     fn expanded_layout_places_non_overlapping_buttons_and_hit_tests_accurately() {
-        let layout = compute_expanded_layout("Work PC", 96, UiLocale::En);
-        assert!(layout.width > 160);
+        let media = BarMediaState {
+            audio_supported: true,
+            audio_allowed: true,
+            mic_supported: true,
+            mic_allowed: true,
+            mic_capturing: true,
+        };
+        let layout = compute_expanded_layout("Work PC", 96, UiLocale::En, media);
+        assert!(layout.width > 220);
         assert_eq!(layout.height, BAR_HEIGHT_DIP);
         assert!(layout.name_rect.right < layout.divider_x);
-        assert!(layout.divider_x < layout.launcher_rect.left);
+        let audio_rect = layout
+            .audio_rect
+            .expect("audio button present when supported");
+        let mic_rect = layout.mic_rect.expect("mic button present when supported");
+        assert!(layout.divider_x < audio_rect.left);
+        assert!(audio_rect.right < mic_rect.left);
+        assert!(mic_rect.right < layout.launcher_rect.left);
         assert!(layout.launcher_rect.right < layout.exit_rect.left);
         assert!(layout.exit_rect.right < layout.width);
 
+        let audio_center = POINT {
+            x: (audio_rect.left + audio_rect.right) / 2,
+            y: (audio_rect.top + audio_rect.bottom) / 2,
+        };
+        let mic_center = POINT {
+            x: (mic_rect.left + mic_rect.right) / 2,
+            y: (mic_rect.top + mic_rect.bottom) / 2,
+        };
         let launcher_center = POINT {
             x: (layout.launcher_rect.left + layout.launcher_rect.right) / 2,
             y: (layout.launcher_rect.top + layout.launcher_rect.bottom) / 2,
@@ -1480,6 +1769,14 @@ mod tests {
             x: (layout.exit_rect.left + layout.exit_rect.right) / 2,
             y: (layout.exit_rect.top + layout.exit_rect.bottom) / 2,
         };
+        assert_eq!(
+            hit_test(&layout, BarMode::Expanded, audio_center),
+            HitZone::Audio
+        );
+        assert_eq!(
+            hit_test(&layout, BarMode::Expanded, mic_center),
+            HitZone::Mic
+        );
         assert_eq!(
             hit_test(&layout, BarMode::Expanded, launcher_center),
             HitZone::Launcher
@@ -1548,7 +1845,8 @@ mod tests {
 
     #[test]
     fn top_whitespace_is_tighter_than_bottom_and_animation_curves_are_monotonic() {
-        let layout = compute_expanded_layout("Work PC", 192, UiLocale::En);
+        let layout =
+            compute_expanded_layout("Work PC", 192, UiLocale::En, BarMediaState::default());
         let top_pad = layout.launcher_rect.top;
         let bottom_pad = layout.height - layout.launcher_rect.bottom;
         assert!(top_pad < bottom_pad);

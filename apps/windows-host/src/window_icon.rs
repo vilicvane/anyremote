@@ -360,15 +360,23 @@ fn packaged_process_icon_with_source(
 ) -> Result<Option<(Icon, u32)>> {
     target.validate()?;
 
+    let mut aumid = None;
     // SAFETY: query-limited handle to read package AppUserModelId for the live window's process.
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return Ok(None);
-    };
-    let process = Process(process);
-    target.validate()?;
+    if let Ok(process) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        let process = Process(process);
+        target.validate()?;
+        aumid = crate::app_identity::process_aumid(process.0);
+    }
 
-    let Some(aumid) = crate::app_identity::process_aumid(process.0) else {
+    // UWP ApplicationFrameWindow exposes its packaged PKEY_AppUserModel_ID
+    // immediately on creation—even before its hosted CoreWindow attaches.
+    if aumid.is_none() {
+        target.validate()?;
+        aumid = crate::app_identity::window_explicit_aumid(target.hwnd())
+            .filter(|id| crate::app_identity::is_packaged_aumid(id));
+    }
+
+    let Some(aumid) = aumid else {
         return Ok(None);
     };
     read_apps_folder_icon_with_source(&aumid, edge)

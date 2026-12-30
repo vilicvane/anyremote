@@ -61,6 +61,8 @@ pub(crate) struct RemoteConfig {
     pub(crate) temporary: bool,
     pub(crate) appearance: crate::profiles::RemoteAppearance,
     pub(crate) mapped_tray_icons: Vec<String>,
+    pub(crate) allow_audio: bool,
+    pub(crate) allow_microphone: bool,
 }
 
 impl RemoteConfig {
@@ -79,6 +81,8 @@ impl RemoteConfig {
             temporary: false,
             appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
+            allow_audio: true,
+            allow_microphone: true,
         }
     }
 
@@ -89,6 +93,16 @@ impl RemoteConfig {
 
     pub(crate) fn with_mapped_tray_icons(mut self, mapped_tray_icons: Vec<String>) -> Self {
         self.mapped_tray_icons = mapped_tray_icons;
+        self
+    }
+
+    pub(crate) fn with_allow_audio(mut self, allow_audio: bool) -> Self {
+        self.allow_audio = allow_audio;
+        self
+    }
+
+    pub(crate) fn with_allow_microphone(mut self, allow_microphone: bool) -> Self {
+        self.allow_microphone = allow_microphone;
         self
     }
 
@@ -133,6 +147,8 @@ impl RemoteConfig {
             temporary: true,
             appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
+            allow_audio: true,
+            allow_microphone: true,
         }))
     }
 
@@ -150,6 +166,8 @@ impl RemoteConfig {
                 tray_state: Default::default(),
                 exchange: None,
                 microphone: None,
+                session_audio: None,
+                session_microphone: None,
                 compatibility: None,
             }],
             ..Directory::empty_remote()
@@ -162,7 +180,14 @@ impl RemoteConfig {
 
     #[cfg(test)]
     fn project(&self, attempt: Attempt, source: &EmbeddedDirectory) -> Directory {
-        self.project_state(attempt, source, &std::collections::BTreeSet::new(), None)
+        self.project_state(
+            attempt,
+            source,
+            &std::collections::BTreeSet::new(),
+            None,
+            self.allow_audio,
+            self.allow_microphone,
+        )
     }
 
     #[cfg(test)]
@@ -172,7 +197,14 @@ impl RemoteConfig {
         source: &EmbeddedDirectory,
         enabled_tray_icons: &std::collections::BTreeSet<String>,
     ) -> Directory {
-        self.project_state(attempt, source, enabled_tray_icons, None)
+        self.project_state(
+            attempt,
+            source,
+            enabled_tray_icons,
+            None,
+            self.allow_audio,
+            self.allow_microphone,
+        )
     }
 
     fn project_state(
@@ -181,6 +213,8 @@ impl RemoteConfig {
         source: &EmbeddedDirectory,
         enabled_tray_icons: &std::collections::BTreeSet<String>,
         presented_attachments: Option<&std::collections::BTreeSet<u64>>,
+        session_audio_allowed: bool,
+        session_mic_allowed: bool,
     ) -> Directory {
         let (Some(session), Some(connection)) = (source.session_id, source.connection_id) else {
             return self.initial_directory();
@@ -303,6 +337,27 @@ impl RemoteConfig {
                 });
         }
         directory.backends[0].microphone = microphone::target(source, attempt, session, connection);
+        directory.backends[0].session_audio =
+            source
+                .audio_session_supported
+                .then_some(crate::model::SessionAudioView {
+                    supported: true,
+                    allowed: session_audio_allowed,
+                });
+        directory.backends[0].session_microphone =
+            source
+                .microphone_session_supported
+                .then(|| crate::model::SessionMicrophoneView {
+                    supported: true,
+                    allowed: session_mic_allowed,
+                    demanded: source.microphone_demanded,
+                    capturing: session_mic_allowed && source.microphone_capturing,
+                    error: if session_mic_allowed {
+                        source.microphone_error.clone()
+                    } else {
+                        None
+                    },
+                });
         directory.backends[0].compatibility = Some(evaluate_host_compatibility(
             source.host_version.as_deref(),
             env!("CARGO_PKG_VERSION"),
@@ -440,6 +495,10 @@ struct Observation {
     transfer: Option<exchange::Transfer>,
     file_drop: file_drop::State,
     microphone: microphone::Observation,
+    session_audio_allowed: bool,
+    session_mic_allowed: bool,
+    session_mic_device_id: Option<String>,
+    display_hwnd: Option<isize>,
     launch: launch::Observation,
     presentation: presentation::Observation,
     /// User's persisted opt-in set of remote tray icon IDs; preserved across
@@ -629,6 +688,8 @@ impl Observer {
                         source,
                         &observed.enabled_tray_icons,
                         Some(&observed.presented_attachments),
+                        observed.session_audio_allowed,
+                        observed.session_mic_allowed,
                     )
                 })
             } else {
@@ -881,13 +942,37 @@ impl Observer {
                             Some((self.attempt.window(session.0, session.1, wid), is_popup));
                     }
                 }
+                if source.mapped_display.is_none() || !source.connected {
+                    observed.display_hwnd = None;
+                }
+                let desktop_bar_media = observed.display_hwnd.map(|hwnd| {
+                    (
+                        hwnd,
+                        crate::desktop_bar::BarMediaState {
+                            audio_supported: source.audio_session_supported,
+                            audio_allowed: observed.session_audio_allowed,
+                            mic_supported: source.microphone_session_supported,
+                            mic_allowed: observed.session_mic_allowed,
+                            mic_capturing: observed.session_mic_allowed
+                                && source.microphone_capturing,
+                        },
+                    )
+                });
                 let projected = self.config.project_state(
                     self.attempt,
                     &source,
                     &observed.enabled_tray_icons,
                     Some(&observed.presented_attachments),
+                    observed.session_audio_allowed,
+                    observed.session_mic_allowed,
                 );
                 drop(observed);
+                if let Some((hwnd, media_state)) = desktop_bar_media {
+                    crate::desktop_bar::update_media(
+                        windows::Win32::Foundation::HWND(hwnd as _),
+                        media_state,
+                    );
+                }
                 if clear_notifications {
                     crate::notification_bridge::clear_attempt(self.attempt.0);
                 }
@@ -1233,14 +1318,31 @@ impl Observer {
             }
             EmbeddedEvent::PresentingDisplay { display_id, hwnd } => {
                 file_drop::bind(hwnd, None, self);
-                let display_key =
-                    self.observed
-                        .lock()
-                        .unwrap()
-                        .connection
-                        .map(|(session, connection)| {
-                            Target::Display(display_id).token(self.attempt, session, connection)
-                        });
+                let (display_key, media_state) = {
+                    let mut observed = self.observed.lock().unwrap();
+                    observed.display_hwnd = Some(hwnd);
+                    let key = observed.connection.map(|(session, connection)| {
+                        Target::Display(display_id).token(self.attempt, session, connection)
+                    });
+                    let media = crate::desktop_bar::BarMediaState {
+                        audio_supported: observed
+                            .last_source
+                            .as_ref()
+                            .is_some_and(|s| s.audio_session_supported),
+                        audio_allowed: observed.session_audio_allowed,
+                        mic_supported: observed
+                            .last_source
+                            .as_ref()
+                            .is_some_and(|s| s.microphone_session_supported),
+                        mic_allowed: observed.session_mic_allowed,
+                        mic_capturing: observed.session_mic_allowed
+                            && observed
+                                .last_source
+                                .as_ref()
+                                .is_some_and(|s| s.microphone_capturing),
+                    };
+                    (key, media)
+                };
                 if let Err(error) = crate::shell::identify_remote_viewer(
                     hwnd,
                     &self.config.backend_id,
@@ -1254,9 +1356,11 @@ impl Observer {
                 if let Some(key) = display_key {
                     crate::desktop_bar::attach(
                         windows::Win32::Foundation::HWND(hwnd as _),
+                        self.config.backend_id.clone(),
                         self.config.name.clone(),
                         self.config.appearance.color_rgb(),
                         key,
+                        media_state,
                     );
                 }
             }
@@ -1483,6 +1587,8 @@ impl RemoteSession {
         let runtime = Arc::new(Mutex::default());
         let initial_desired: std::collections::BTreeSet<String> =
             config.mapped_tray_icons.iter().cloned().collect();
+        let initial_allow_audio = config.allow_audio;
+        let initial_allow_microphone = config.allow_microphone;
         let observer = Arc::new(Observer {
             config,
             attempt,
@@ -1491,6 +1597,8 @@ impl RemoteSession {
             runtime: Arc::downgrade(&runtime),
             observed: Mutex::new(Observation {
                 desired_tray_icons: initial_desired,
+                session_audio_allowed: initial_allow_audio,
+                session_mic_allowed: initial_allow_microphone,
                 ..Observation::default()
             }),
             publish: Box::new(publish),
@@ -1548,6 +1656,8 @@ impl RemoteSession {
                 enabled_tray_icons,
                 synced_tray_watch,
                 presented_attachments,
+                session_audio_allowed,
+                session_mic_allowed,
                 ..
             } = &mut *observed;
             let Some(source) = last_source.as_ref() else {
@@ -1581,6 +1691,8 @@ impl RemoteSession {
                 source,
                 enabled_tray_icons,
                 Some(presented_attachments),
+                *session_audio_allowed,
+                *session_mic_allowed,
             );
             (
                 (session, connection),
@@ -1624,6 +1736,8 @@ impl RemoteSession {
                         source,
                         &observed.enabled_tray_icons,
                         Some(&observed.presented_attachments),
+                        observed.session_audio_allowed,
+                        observed.session_mic_allowed,
                     )
                 })
             };
@@ -1927,6 +2041,16 @@ impl RemoteSession {
             move |event| events.event(event),
         ) {
             Ok(embedded) => {
+                let (audio_allowed, mic_allowed, mic_device_id) = {
+                    let observed = self.observer.observed.lock().unwrap();
+                    (
+                        observed.session_audio_allowed,
+                        observed.session_mic_allowed,
+                        observed.session_mic_device_id.clone(),
+                    )
+                };
+                let _ = embedded.configure_session_audio(audio_allowed);
+                let _ = embedded.configure_session_microphone(mic_allowed, mic_device_id);
                 let mut runtime = self.runtime.lock().unwrap();
                 let live = !runtime.shutdown;
                 if live {
@@ -1943,6 +2067,64 @@ impl RemoteSession {
                 let reason = "Windows Remote 初始化失败，请检查客户端身份文件和图形设备后重试。";
                 self.observer.disconnected(reason);
             }
+        }
+    }
+
+    pub(crate) fn set_session_audio(&self, allowed: bool) {
+        let projected = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            observed.session_audio_allowed = allowed;
+            observed.last_source.as_ref().map(|source| {
+                self.observer.config.project_state(
+                    self.attempt(),
+                    source,
+                    &observed.enabled_tray_icons,
+                    Some(&observed.presented_attachments),
+                    allowed,
+                    observed.session_mic_allowed,
+                )
+            })
+        };
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.configure_session_audio(allowed);
+        }
+        if let Some(dir) = projected {
+            (self.observer.publish)(dir);
+        }
+    }
+
+    pub(crate) fn set_session_microphone(&self, allowed: bool, device_id: Option<String>) {
+        let projected = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            observed.session_mic_allowed = allowed;
+            observed.session_mic_device_id = device_id.clone();
+            observed.last_source.as_ref().map(|source| {
+                self.observer.config.project_state(
+                    self.attempt(),
+                    source,
+                    &observed.enabled_tray_icons,
+                    Some(&observed.presented_attachments),
+                    observed.session_audio_allowed,
+                    allowed,
+                )
+            })
+        };
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.configure_session_microphone(allowed, device_id);
+        }
+        if let Some(dir) = projected {
+            (self.observer.publish)(dir);
+        }
+    }
+
+    pub(crate) fn set_microphone_device(&self, device_id: Option<String>) {
+        let allowed = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            observed.session_mic_device_id = device_id.clone();
+            observed.session_mic_allowed
+        };
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.configure_session_microphone(allowed, device_id);
         }
     }
 

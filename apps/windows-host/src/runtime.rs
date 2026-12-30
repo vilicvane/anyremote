@@ -205,6 +205,7 @@ pub(crate) struct Settings {
     pub(crate) passkey: bool,
     pub(crate) app_audio: bool,
     pub(crate) microphone_endpoint: Option<String>,
+    pub(crate) audio_input_pipe: Option<String>,
     pub(crate) text_service: Option<std::path::PathBuf>,
     pub(crate) launchers: Option<std::path::PathBuf>,
     pub(crate) session_control: Option<std::path::PathBuf>,
@@ -315,6 +316,7 @@ struct Runtime {
     next_tray_audio_attachment: u64,
     microphone: crate::microphone::Microphone,
     microphone_endpoint: Option<String>,
+    session_microphone: Option<crate::microphone::SessionMicrophone>,
     display_targets: Vec<TrackedDisplay>,
     announced_displays: Vec<DisplayInfo>,
     display_fault: Option<Failure>,
@@ -537,6 +539,20 @@ pub(crate) fn run(
             next_tray_audio_attachment: audio::TRAY_AUDIO_ATTACHMENT_BASE,
             microphone: crate::microphone::Microphone::new()?,
             microphone_endpoint: settings.microphone_endpoint,
+            session_microphone: settings.audio_input_pipe.as_deref().and_then(|pipe| {
+                match crate::microphone::SessionMicrophone::connect(pipe) {
+                    Ok(mic) => {
+                        crate::diagnostic!("session microphone bridge connected: {pipe}");
+                        Some(mic)
+                    }
+                    Err(error) => {
+                        crate::diagnostic!(
+                            "session microphone bridge unavailable ({pipe}): {error:#}"
+                        );
+                        None
+                    }
+                }
+            }),
             display_targets: Vec::new(),
             attention: match shell_attention::Observer::new() {
                 Ok(observer) => Some(observer),
@@ -740,6 +756,9 @@ pub(crate) fn run(
             events.push(runtime.media_controls.event());
             events.extend(runtime.audio.wait_handles());
             events.extend(runtime.microphone.wait_handles());
+            if let Some(session_mic) = &runtime.session_microphone {
+                events.push(session_mic.wait_handle());
+            }
             events.extend(runtime.text.event());
             events.extend(runtime.authority.handles());
             events.extend(
@@ -1074,9 +1093,22 @@ impl Runtime {
                             host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
                             app_audio: self.app_audio,
                             app_audio_opus10: self.app_audio,
-                            microphone: self.microphone_endpoint.is_some(),
+                            session_audio: self.app_audio && self.desktop_authorized,
+                            microphone: self.microphone_endpoint.is_some()
+                                || self.session_microphone.is_some(),
+                            microphone_session: self.session_microphone.is_some(),
                         },
                     );
+                    if self
+                        .session_microphone
+                        .as_ref()
+                        .is_some_and(|m| m.is_demanded())
+                    {
+                        self.control_event(
+                            connection,
+                            ServerEvent::MicrophoneDemand { active: true },
+                        );
+                    }
                     self.control_event(connection, self.input_desktop_event());
                     if let Some(revision) = self.announced_ready_revision() {
                         self.control_event(connection, ServerEvent::InputDesktopReady { revision });
@@ -1257,7 +1289,9 @@ impl Runtime {
             | Command::StartTrayAudio { .. }
             | Command::StopAppAudio { .. }
             | Command::RequestMicrophone { .. }
-            | Command::StopMicrophone { .. } => unreachable!("audio handled above"),
+            | Command::StopMicrophone { .. }
+            | Command::StartSessionMicrophone { .. }
+            | Command::StopSessionMicrophone { .. } => unreachable!("audio handled above"),
             Command::ReadWindowAsset { window_id, kind } => {
                 self.begin_asset(connection, request.id, window_id, kind)?
             }

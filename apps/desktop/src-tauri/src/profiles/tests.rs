@@ -7,6 +7,7 @@ fn draft(path: &Path, address: &str) -> ProfileDraft {
         address: address.into(),
         identity_path: path.into(),
         auto_connect: true,
+        allow_microphone: true,
         appearance: None,
     }
 }

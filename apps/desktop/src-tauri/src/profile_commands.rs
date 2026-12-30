@@ -26,6 +26,8 @@ pub(crate) struct PairProfileDraft {
     pub pairing_code: String,
     #[serde(default = "default_auto_connect")]
     pub auto_connect: bool,
+    #[serde(default = "default_auto_connect")]
+    pub allow_microphone: bool,
     #[serde(default)]
     pub appearance: Option<RemoteAppearance>,
 }
@@ -52,6 +54,8 @@ fn config(profile: &Profile) -> RemoteConfig {
     )
     .with_appearance(profile.appearance.clone())
     .with_mapped_tray_icons(profile.mapped_tray_icons.clone())
+    .with_allow_audio(profile.allow_audio)
+    .with_allow_microphone(profile.allow_microphone)
 }
 
 fn local_client_device_name() -> String {
@@ -135,6 +139,18 @@ impl Profiles {
     ) -> Result<(), String> {
         let _change = self.changing()?;
         let _ = self.store.set_mapped_tray_icons(id, icon_ids)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_allow_audio(&self, id: &str, allow: bool) -> Result<(), String> {
+        let _change = self.changing()?;
+        let _ = self.store.set_allow_audio(id, allow)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_allow_microphone(&self, id: &str, allow: bool) -> Result<(), String> {
+        let _change = self.changing()?;
+        let _ = self.store.set_allow_microphone(id, allow)?;
         Ok(())
     }
 
@@ -267,6 +283,7 @@ pub(crate) async fn pair_remote_profile(
             address: address.to_string(),
             identity_path,
             auto_connect: draft.auto_connect,
+            allow_microphone: draft.allow_microphone,
             appearance: draft.appearance,
         },
         |profile| host.check_remote_update(&config(profile)),

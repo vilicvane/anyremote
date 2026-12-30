@@ -233,6 +233,8 @@ struct StoredSettings {
     language: LanguagePreference,
     #[serde(default = "default_launcher_shortcut")]
     launcher_shortcut: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    microphone_device_id: Option<String>,
 }
 
 impl Default for StoredSettings {
@@ -240,8 +242,17 @@ impl Default for StoredSettings {
         Self {
             language: LanguagePreference::default(),
             launcher_shortcut: default_launcher_shortcut(),
+            microphone_device_id: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicrophoneDeviceView {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -251,6 +262,7 @@ pub struct AppSettingsView {
     pub effective_language: &'static str,
     pub autostart: bool,
     pub launcher_shortcut: Option<String>,
+    pub microphone_device_id: Option<String>,
     pub build_id: &'static str,
 }
 
@@ -261,6 +273,15 @@ pub struct AppSettingsUpdate {
     pub autostart: Option<bool>,
     /// `None` = unchanged, `Some("")` = disable shortcut, `Some("Alt+Space")` = set shortcut.
     pub launcher_shortcut: Option<String>,
+    /// `None` = unchanged, `Some("")` = follow system default, `Some(id)` = select device.
+    pub microphone_device_id: Option<String>,
+}
+
+pub struct SettingsChange {
+    pub view: AppSettingsView,
+    pub language_changed: bool,
+    pub shortcut_changed: bool,
+    pub microphone_device_changed: bool,
 }
 
 pub struct AppSettings {
@@ -308,6 +329,14 @@ fn read_stored(path: &Path) -> StoredSettings {
             stored.launcher_shortcut = default_launcher_shortcut();
         }
     }
+    if let Some(raw) = stored.microphone_device_id.as_deref() {
+        let trimmed = raw.trim();
+        stored.microphone_device_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
     stored
 }
 
@@ -345,10 +374,19 @@ impl AppSettings {
             .and_then(|s| parse_launcher_shortcut(s).ok().map(|(parsed, _)| parsed))
     }
 
+    pub fn microphone_device_id(&self) -> Option<String> {
+        self.stored
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .microphone_device_id
+            .clone()
+    }
+
     pub fn view(&self) -> AppSettingsView {
         let guard = self.stored.lock().unwrap_or_else(|p| p.into_inner());
         let language = guard.language;
         let launcher_shortcut = guard.launcher_shortcut.clone();
+        let microphone_device_id = guard.microphone_device_id.clone();
         drop(guard);
         #[cfg(windows)]
         let effective_language = locale_tag(resolve_locale(language));
@@ -363,16 +401,15 @@ impl AppSettings {
             effective_language,
             autostart,
             launcher_shortcut,
+            microphone_device_id,
             build_id: env!("ANYREMOTE_BUILD_ID"),
         }
     }
 
-    pub fn update(
-        &self,
-        patch: AppSettingsUpdate,
-    ) -> Result<(AppSettingsView, bool, bool), String> {
+    pub fn update(&self, patch: AppSettingsUpdate) -> Result<SettingsChange, String> {
         let mut language_changed = false;
         let mut shortcut_changed = false;
+        let mut microphone_device_changed = false;
         let mut dirty = false;
 
         {
@@ -400,6 +437,19 @@ impl AppSettings {
                     dirty = true;
                 }
             }
+            if let Some(raw_device) = patch.microphone_device_id {
+                let trimmed = raw_device.trim();
+                let next = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+                if guard.microphone_device_id != next {
+                    guard.microphone_device_id = next;
+                    microphone_device_changed = true;
+                    dirty = true;
+                }
+            }
             if dirty {
                 write_stored(&self.path, &guard)?;
             }
@@ -408,7 +458,33 @@ impl AppSettings {
         if let Some(autostart) = patch.autostart {
             crate::local_server::set_user_autostart(autostart)?;
         }
-        Ok((self.view(), language_changed, shortcut_changed))
+        Ok(SettingsChange {
+            view: self.view(),
+            language_changed,
+            shortcut_changed,
+            microphone_device_changed,
+        })
+    }
+}
+
+#[tauri::command]
+pub fn list_local_microphones(view: WebviewWindow) -> Result<Vec<MicrophoneDeviceView>, String> {
+    crate::host::authorize(&view, None)?;
+    #[cfg(windows)]
+    {
+        let devices = anyremote_debug_client::list_microphones().map_err(|e| e.to_string())?;
+        Ok(devices
+            .into_iter()
+            .map(|d| MicrophoneDeviceView {
+                id: d.id,
+                name: d.name,
+                is_default: d.is_default,
+            })
+            .collect())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
     }
 }
 
@@ -429,12 +505,21 @@ pub fn set_app_settings(
     update: AppSettingsUpdate,
 ) -> Result<AppSettingsView, String> {
     crate::host::authorize(&view, None)?;
-    let (next, language_changed, shortcut_changed) = settings.update(update)?;
-    if shortcut_changed {
+    let change = settings.update(update)?;
+    if change.shortcut_changed {
         #[cfg(windows)]
         crate::launcher::apply_launcher_shortcut(&app, settings.parsed_launcher_shortcut());
     }
-    if language_changed {
+    if change.microphone_device_changed {
+        #[cfg(windows)]
+        {
+            use tauri::Manager as _;
+            if let Some(host) = app.try_state::<crate::host::Host>() {
+                host.sync_microphone_device(change.view.microphone_device_id.clone());
+            }
+        }
+    }
+    if change.language_changed {
         crate::launcher::refresh_tray_menu(&app);
         #[cfg(windows)]
         {
@@ -446,8 +531,8 @@ pub fn set_app_settings(
             });
         }
     }
-    let _ = app.emit("app-settings-changed", &next);
-    Ok(next)
+    let _ = app.emit("app-settings-changed", &change.view);
+    Ok(change.view)
 }
 
 #[cfg(test)]
@@ -466,18 +551,24 @@ mod tests {
             Some(DEFAULT_LAUNCHER_SHORTCUT)
         );
 
-        let (view, lang_changed, key_changed) = settings
+        let change = settings
             .update(AppSettingsUpdate {
                 language: Some(LanguagePreference::En),
                 autostart: None,
                 launcher_shortcut: Some("alt+space".into()),
+                microphone_device_id: Some("{0.0.1.00000000}.{mic-1}".into()),
             })
             .unwrap();
-        assert!(lang_changed);
-        assert!(key_changed);
-        assert_eq!(view.language, LanguagePreference::En);
-        assert_eq!(view.effective_language, "en");
-        assert_eq!(view.launcher_shortcut.as_deref(), Some("Alt+Space"));
+        assert!(change.language_changed);
+        assert!(change.shortcut_changed);
+        assert!(change.microphone_device_changed);
+        assert_eq!(change.view.language, LanguagePreference::En);
+        assert_eq!(change.view.effective_language, "en");
+        assert_eq!(change.view.launcher_shortcut.as_deref(), Some("Alt+Space"));
+        assert_eq!(
+            change.view.microphone_device_id.as_deref(),
+            Some("{0.0.1.00000000}.{mic-1}")
+        );
 
         let reloaded = AppSettings::load(dir.clone());
         assert_eq!(reloaded.view().language, LanguagePreference::En);
@@ -485,28 +576,36 @@ mod tests {
             reloaded.view().launcher_shortcut.as_deref(),
             Some("Alt+Space")
         );
+        assert_eq!(
+            reloaded.microphone_device_id().as_deref(),
+            Some("{0.0.1.00000000}.{mic-1}")
+        );
 
-        let (disabled, _, key_disabled) = reloaded
+        let disabled = reloaded
             .update(AppSettingsUpdate {
                 language: None,
                 autostart: None,
                 launcher_shortcut: Some("".into()),
+                microphone_device_id: Some("".into()),
             })
             .unwrap();
-        assert!(key_disabled);
-        assert_eq!(disabled.launcher_shortcut, None);
+        assert!(disabled.shortcut_changed);
+        assert!(disabled.microphone_device_changed);
+        assert_eq!(disabled.view.launcher_shortcut, None);
+        assert_eq!(disabled.view.microphone_device_id, None);
         assert_eq!(reloaded.parsed_launcher_shortcut(), None);
 
-        let (view_zh, changed_zh, _) = reloaded
+        let change_zh = reloaded
             .update(AppSettingsUpdate {
                 language: Some(LanguagePreference::ZhCn),
                 autostart: None,
                 launcher_shortcut: None,
+                microphone_device_id: None,
             })
             .unwrap();
-        assert!(changed_zh);
-        assert_eq!(view_zh.effective_language, "zh-CN");
-        assert_eq!(view_zh.launcher_shortcut, None);
+        assert!(change_zh.language_changed);
+        assert_eq!(change_zh.view.effective_language, "zh-CN");
+        assert_eq!(change_zh.view.launcher_shortcut, None);
         let _ = fs::remove_dir_all(&dir);
     }
 

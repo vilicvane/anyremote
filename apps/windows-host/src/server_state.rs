@@ -45,6 +45,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub listen_address: String,
     pub allow_app_audio: bool,
+    #[serde(default = "default_true")]
+    pub allow_microphone: bool,
     pub allow_clipboard_exchange: bool,
     #[serde(default = "default_true")]
     pub allow_passkey: bool,
@@ -93,6 +95,7 @@ impl Default for ServerConfig {
             server_name: String::new(),
             listen_address: String::new(),
             allow_app_audio: true,
+            allow_microphone: true,
             allow_clipboard_exchange: true,
             allow_passkey: true,
             exclusive_user: None,

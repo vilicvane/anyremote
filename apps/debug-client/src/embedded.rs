@@ -49,6 +49,16 @@ pub struct EmbeddedDirectory {
     pub microphone_attachment: Option<u64>,
     /// Both the remote endpoint and the local communications microphone are ready.
     pub microphone_enabled: bool,
+    /// Host supports global or per-app speaker audio streaming.
+    pub audio_session_supported: bool,
+    /// Host supports session-scoped demand-driven microphone passthrough (`AUDIO_INPUT`).
+    pub microphone_session_supported: bool,
+    /// A remote application currently has the session's virtual microphone open.
+    pub microphone_demanded: bool,
+    /// Local microphone is actively capturing and streaming to the remote session.
+    pub microphone_capturing: bool,
+    /// Non-fatal local capture error while remote microphone demand is active.
+    pub microphone_error: Option<String>,
     /// Host supports remote tray icon observation and opt-in activation.
     pub tray_icons_supported: bool,
     /// `None` while observation has not completed yet; `Some(vec![])` when
@@ -409,6 +419,33 @@ impl EmbeddedClient {
                 generation,
                 focus,
             })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Enable or mute remote speaker audio playback for this connection.
+    /// Safe to call before or after connect; muting stops remote loopback capture.
+    pub fn configure_session_audio(&self, allowed: bool) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::ConfigureSessionAudio { allowed })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Configure session-scoped demand-driven microphone passthrough for this connection.
+    /// Safe to call before or after connect; takes effect immediately when the remote
+    /// host demands audio input.
+    pub fn configure_session_microphone(
+        &self,
+        allowed: bool,
+        device_id: Option<String>,
+    ) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::ConfigureSessionMicrophone { allowed, device_id })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();
         Ok(())

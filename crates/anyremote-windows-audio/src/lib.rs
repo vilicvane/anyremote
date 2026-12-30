@@ -19,6 +19,25 @@ use windows::Win32::System::{
     Threading::SetEvent,
 };
 
+/// Metadata for an active Windows microphone capture endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneDevice {
+    /// Stable Windows MMDevice endpoint identifier (usable with [`Source::Microphone`]).
+    pub id: String,
+    /// Human-readable device friendly name shown in Windows Sound settings.
+    pub name: String,
+    /// True when this endpoint is the current Windows default communications microphone.
+    pub is_default: bool,
+}
+
+/// Enumerate active Windows microphone capture endpoints (`eCapture`, `DEVICE_STATE_ACTIVE`).
+///
+/// Safe to call from either MTA or already-initialized STA threads. Returns an
+/// empty list when no active capture device is present.
+pub fn list_microphones() -> Result<Vec<MicrophoneDevice>, Error> {
+    backend::list_microphones().map_err(Error::from)
+}
+
 /// Output samples per second.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Interleaved channels in every packet.

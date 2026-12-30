@@ -17,6 +17,7 @@ import {
   artworkSchema,
   inspectedCredentialSchema,
   localServerSnapshotSchema,
+  microphoneDeviceSchema,
   remoteProfileSchema,
   remoteSearchResultsSchema,
   type RemoteLaunchTarget,
@@ -91,6 +92,10 @@ export class DesktopGateway implements ClientGateway {
     get: async () => appSettingsSchema.parse(await invoke('get_app_settings')),
     update: async (update) =>
       appSettingsSchema.parse(await invoke('set_app_settings', { update })),
+    listMicrophones: async () =>
+      z
+        .array(microphoneDeviceSchema)
+        .parse(await invoke('list_local_microphones')),
     subscribe: async (listener) =>
       listen<unknown>('app-settings-changed', (event) => {
         const parsed = appSettingsSchema.safeParse(event.payload);
@@ -118,6 +123,15 @@ export class DesktopGateway implements ClientGateway {
   };
   async setMicrophone(token: string, enabled: boolean): Promise<void> {
     await invoke('set_remote_microphone', { token, enabled });
+  }
+  async setSessionAudio(backendId: string, enabled: boolean): Promise<void> {
+    await invoke('set_remote_session_audio', { backendId, enabled });
+  }
+  async setSessionMicrophone(
+    backendId: string,
+    enabled: boolean,
+  ): Promise<void> {
+    await invoke('set_remote_session_microphone', { backendId, enabled });
   }
   async setTrayIconMapped(iconId: string, mapped: boolean): Promise<void> {
     await invoke('set_remote_tray_icon_mapped', { iconId, mapped });

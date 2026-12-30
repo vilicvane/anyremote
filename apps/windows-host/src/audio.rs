@@ -33,6 +33,7 @@ pub(crate) enum AudioTarget {
     Window(TrackedWindow),
     TrayProcess { icon_id: String, pid: u32 },
     Desktop,
+    Session,
 }
 
 #[derive(Debug)]
@@ -267,6 +268,25 @@ impl Audio {
             request,
             attachment,
             AudioTarget::Desktop,
+            profile,
+            direct_sender,
+        )
+    }
+
+    pub(crate) fn start_session(
+        &mut self,
+        connection: u64,
+        request: RequestId,
+        attachment: u64,
+        profile: AudioProfile,
+        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+    ) -> Result<u64> {
+        self.check_start(connection, attachment)?;
+        self.start_target(
+            connection,
+            request,
+            attachment,
+            AudioTarget::Session,
             profile,
             direct_sender,
         )
@@ -605,7 +625,7 @@ fn capture(
                 Source::ProcessTree(NonZeroU32::new(*pid).context("zero tray process")?),
             )
         }
-        AudioTarget::Desktop => (None, Source::SessionLoopback),
+        AudioTarget::Desktop | AudioTarget::Session => (None, Source::SessionLoopback),
     };
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
@@ -649,7 +669,7 @@ fn capture(
                         ensure!(process.alive(), "tray audio process exited");
                     }
                 }
-                AudioTarget::Desktop => {}
+                AudioTarget::Desktop | AudioTarget::Session => {}
             }
             let Some(resumed) = silence_gate.admit(&packet) else {
                 return Ok(());

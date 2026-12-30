@@ -409,7 +409,9 @@ pub(crate) fn encode_mcs_send_data(user_id: u16, channel_id: u16, payload: &[u8]
 
 /// Build an NLA `TS_INFO_PACKET` with `INFO_AUTOLOGON` and empty credential
 /// strings (authentication and delegation already completed inside CredSSP).
-pub(crate) fn build_client_info_pdu() -> Vec<u8> {
+/// When `allow_audio_capture` is true, sets `INFO_AUDIOCAPTURE` (`0x0020_0000`)
+/// so Windows opens the native `[MS-RDPEAI]` `AUDIO_INPUT` dynamic virtual channel.
+pub(crate) fn build_client_info_pdu(allow_audio_capture: bool) -> Vec<u8> {
     let mut addr_b = Vec::with_capacity(18);
     for u in "127.0.0.1".encode_utf16() {
         addr_b.extend_from_slice(&u.to_le_bytes());
@@ -424,11 +426,15 @@ pub(crate) fn build_client_info_pdu() -> Vec<u8> {
     push_u32_le(&mut pkt, 0); // CodePage
     // INFO_MOUSE(0x1) | INFO_DISABLECTRLALTDEL(0x2) | INFO_AUTOLOGON(0x8) | INFO_UNICODE(0x10)
     // | INFO_MAXIMIZESHELL(0x20) | INFO_LOGONNOTIFY(0x40) | INFO_ENABLEWINDOWSKEY(0x100)
-    // | INFO_LOGONERRORS(0x10000)
+    // | INFO_LOGONERRORS(0x10000) [| INFO_AUDIOCAPTURE(0x200000)]
     // Intentionally omit INFO_NOAUDIOPLAYBACK (0x80000) and INFO_REMOTECONSOLEAUDIO (0x2000)
     // so Windows exposes an active silent "Remote Audio" endpoint routed to our `rdpsnd` sink
     // instead of disabling session audio or playing out loud on the workstation speakers.
-    push_u32_le(&mut pkt, 0x0001_017B);
+    let mut flags = 0x0001_017Bu32;
+    if allow_audio_capture {
+        flags |= 0x0020_0000;
+    }
+    push_u32_le(&mut pkt, flags);
     push_u16_le(&mut pkt, 0); // cbDomain (delegated via CredSSP)
     push_u16_le(&mut pkt, 0); // cbUserName (delegated via CredSSP)
     push_u16_le(&mut pkt, 0); // cbPassword (delegated via CredSSP)

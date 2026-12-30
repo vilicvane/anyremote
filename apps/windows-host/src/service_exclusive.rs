@@ -1025,6 +1025,7 @@ pub(crate) struct ExclusiveRun {
     host: Process,
     events: AgentEvents,
     _display_server: DisplayPipeServer,
+    _audio_input_server: Option<crate::loopback_rdp::AudioInputPipeServer>,
     _power_guard: Option<crate::power::ActiveSessionPowerGuard>,
 }
 
@@ -1096,6 +1097,7 @@ impl ExclusiveRun {
                 initial_width: initial_display.width,
                 initial_height: initial_display.height,
                 initial_scale_percent: initial_display.scale_percent,
+                allow_audio_capture: true,
             },
             Some(stop_event),
         )?;
@@ -1209,11 +1211,23 @@ impl ExclusiveRun {
             return Err(err);
         }
 
+        let audio_input_pipe = agent_config.audio_input_pipe_name();
+        let audio_input_server = match crate::loopback_rdp::AudioInputPipeServer::start(
+            audio_input_pipe.clone(),
+            user_sid.clone(),
+            rdp.handle().audio_input_shared(),
+        ) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                drop(display_server);
+                rollback(&mut rdp, &fresh_session);
+                return Err(err);
+            }
+        };
+
         // Register WebAuthn DVC relay pipe on loopback RDP before host launches.
-        if config.allow_passkey {
-            rdp.handle()
-                .set_webauthn_pipe(Some(agent_config.webauthn_pipe_name()));
-        }
+        rdp.handle()
+            .set_webauthn_pipe(Some(agent_config.webauthn_pipe_name()));
 
         let mut launch = LaunchOptions::new(host_exe);
         launch.create_no_window = true;
@@ -1237,16 +1251,12 @@ impl ExclusiveRun {
             "--workspace-drag".into(),
             "--allow-app-search".into(),
             "--allow-launch-by-path".into(),
+            "--allow-app-audio".into(),
+            "--audio-input-pipe".into(),
+            audio_input_pipe.into(),
+            "--allow-clipboard-exchange".into(),
+            "--allow-passkey".into(),
         ];
-        if config.allow_app_audio {
-            launch.args.push("--allow-app-audio".into());
-        }
-        if config.allow_clipboard_exchange {
-            launch.args.push("--allow-clipboard-exchange".into());
-        }
-        if config.allow_passkey {
-            launch.args.push("--allow-passkey".into());
-        }
         if let Some(tip) = resolve_tip_dll(protected_dir) {
             launch.args.extend(["--text-service".into(), tip.into()]);
         }
@@ -1262,6 +1272,9 @@ impl ExclusiveRun {
 
         let host_id = host.identity().clone();
         display_server.authorize_host(host_id.pid, host_id.creation_time_100ns);
+        if let Some(ref srv) = audio_input_server {
+            srv.authorize_host(host_id.pid, host_id.creation_time_100ns);
+        }
 
         // Wait reactively for host `Ready` event, racing against host exit, RDP drop, or stop.
         let wait_handles = [
@@ -1325,6 +1338,7 @@ impl ExclusiveRun {
             host,
             events,
             _display_server: display_server,
+            _audio_input_server: audio_input_server,
             _power_guard: power_guard,
         })
     }

@@ -119,11 +119,16 @@ impl Host {
     ) -> Result<(), String> {
         let id = config.backend_id.clone();
         let appearance = config.appearance.clone();
+        let allow_microphone = config.allow_microphone;
         crate::icons::set_remote_appearance(&id, appearance);
         let mut remotes = self.remotes.lock().unwrap();
         if !remotes.install(config)? {
             return Ok(());
         }
+        let existing_session = remotes
+            .entry(&id)
+            .ok()
+            .and_then(|entry| entry.session.clone());
         let result = if start {
             remotes.set_desired_online(&id, true)?;
             self.start_remote(app, &mut remotes, &id)
@@ -135,6 +140,12 @@ impl Host {
             entry.directory = entry.config.directory("offline", reason);
         }
         self.publish_remote(app, remotes)?;
+        if let Some(session) = existing_session {
+            let device_id = app
+                .try_state::<crate::settings::AppSettings>()
+                .and_then(|s| s.microphone_device_id());
+            session.set_session_microphone(allow_microphone, device_id);
+        }
         crate::shell::refresh_remote_badges(&id);
         result
     }
@@ -219,6 +230,59 @@ impl Host {
     }
 
     #[cfg(windows)]
+    pub(crate) fn set_remote_session_audio(
+        &self,
+        app: &AppHandle,
+        backend_id: &str,
+        allowed: bool,
+    ) -> Result<(), String> {
+        if let Some(profiles) = app.try_state::<crate::profile_commands::Profiles>() {
+            profiles.set_allow_audio(backend_id, allowed)?;
+        }
+        let session = self
+            .remotes
+            .lock()
+            .unwrap()
+            .set_allow_audio(backend_id, allowed)?;
+        if let Some(session) = session {
+            session.set_session_audio(allowed);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_remote_session_microphone(
+        &self,
+        app: &AppHandle,
+        backend_id: &str,
+        allowed: bool,
+    ) -> Result<(), String> {
+        if let Some(profiles) = app.try_state::<crate::profile_commands::Profiles>() {
+            profiles.set_allow_microphone(backend_id, allowed)?;
+        }
+        let session = self
+            .remotes
+            .lock()
+            .unwrap()
+            .set_allow_microphone(backend_id, allowed)?;
+        if let Some(session) = session {
+            let device_id = app
+                .try_state::<crate::settings::AppSettings>()
+                .and_then(|s| s.microphone_device_id());
+            session.set_session_microphone(allowed, device_id);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sync_microphone_device(&self, device_id: Option<String>) {
+        let sessions = self.remotes.lock().unwrap().live_sessions();
+        for session in sessions {
+            session.set_microphone_device(device_id.clone());
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn remove_remote(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let mut remotes = self.remotes.lock().unwrap();
         remotes.disconnect(id, true)?;
@@ -290,6 +354,10 @@ impl Host {
                 crate::shell::request_unmapped_remote_attention(&attention_handle, window_id);
             },
         );
+        let mic_device_id = app
+            .try_state::<crate::settings::AppSettings>()
+            .and_then(|s| s.microphone_device_id());
+        session.set_microphone_device(mic_device_id);
         remotes.begin(id, session)
     }
 
@@ -605,6 +673,32 @@ pub async fn set_remote_microphone(
     authorize(&view, None)?;
     let (remote, local) = host.route(&token)?;
     remote.set_microphone(local.into(), enabled).await
+}
+
+#[tauri::command]
+#[cfg(windows)]
+pub fn set_remote_session_audio(
+    app: AppHandle,
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    backend_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    host.set_remote_session_audio(&app, &backend_id, enabled)
+}
+
+#[tauri::command]
+#[cfg(windows)]
+pub fn set_remote_session_microphone(
+    app: AppHandle,
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    backend_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    host.set_remote_session_microphone(&app, &backend_id, enabled)
 }
 
 #[tauri::command]

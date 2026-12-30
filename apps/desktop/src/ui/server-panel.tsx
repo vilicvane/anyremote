@@ -22,6 +22,7 @@ function toDraft(
     serverName: snapshot.config.serverName,
     listenAddress: snapshot.config.listenAddress,
     allowAppAudio: snapshot.config.allowAppAudio,
+    allowMicrophone: snapshot.config.allowMicrophone,
     allowClipboardExchange: snapshot.config.allowClipboardExchange,
     allowPasskey: snapshot.config.allowPasskey,
     exclusiveUser: snapshot.config.exclusiveUser ?? undefined,
@@ -889,46 +890,6 @@ export function ServerPanel({
                         </button>
                       </div>
                     )}
-                  </div>
-
-                  <div className="server-checks-grid">
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.allowAppAudio}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({ allowAppAudio: e.target.checked })
-                        }
-                      />
-                      {t.server.allowAppAudio}
-                    </label>
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.allowClipboardExchange}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({
-                            allowClipboardExchange: e.target.checked,
-                          })
-                        }
-                      />
-                      {t.server.allowClipboardExchange}
-                    </label>
-                    <label className="server-check">
-                      <input
-                        type="checkbox"
-                        checked={snapshot.config.allowPasskey}
-                        disabled={working}
-                        onChange={(e) =>
-                          updateConfig({
-                            allowPasskey: e.target.checked,
-                          })
-                        }
-                      />
-                      {t.server.allowPasskey}
-                    </label>
                   </div>
                 </div>
               </section>

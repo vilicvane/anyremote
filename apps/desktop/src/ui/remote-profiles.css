@@ -354,6 +354,44 @@
   margin: 4px 6px;
   background: var(--launcher-line);
 }
+.general-mic-select {
+  max-width: 280px;
+}
+.general-mic-trigger {
+  min-width: 210px;
+  max-width: 280px;
+}
+.general-mic-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.general-mic-primary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.general-mic-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.general-mic-menu {
+  min-width: 260px;
+  max-width: 340px;
+}
+.general-mic-option-copy {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  overflow: hidden;
+}
+.general-mic-option-label,
+.general-mic-option-detail {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 @keyframes carbon-menu-enter {
   from {
     opacity: 0;

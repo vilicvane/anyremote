@@ -617,6 +617,111 @@ impl Drop for Capture {
     }
 }
 
+/// `PKEY_Device_FriendlyName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 14).
+const PKEY_DEVICE_FRIENDLY_NAME: windows::Win32::Foundation::PROPERTYKEY =
+    windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+
+pub fn list_microphones() -> Result<Vec<crate::MicrophoneDevice>> {
+    use windows::Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
+        System::{
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize, STGM_READ,
+            },
+            Variant::VT_LPWSTR,
+        },
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: paired with successful CoInitializeEx on the same thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    // SAFETY: initializes MTA on this thread if COM is uninitialized; tolerates existing STA.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = if hr.is_ok() {
+        ComGuard(true)
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return Err(windows::core::Error::from(hr)).context("initialize COM for microphone list");
+    };
+
+    // SAFETY: queries MMDeviceEnumerator active capture endpoints and reads their friendly names.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .context("create MMDeviceEnumerator")?;
+
+        let default_id = match enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) {
+            Ok(dev) => {
+                let raw = dev.GetId().ok();
+                raw.and_then(|pw| {
+                    let s = pw.to_string().ok();
+                    CoTaskMemFree(Some(pw.0.cast()));
+                    s
+                })
+            }
+            Err(_) => None,
+        };
+
+        let collection = enumerator
+            .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+            .context("enumerate active capture endpoints")?;
+        let count = collection.GetCount().context("count capture endpoints")?;
+        let mut devices = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let Ok(device) = collection.Item(index) else {
+                continue;
+            };
+            let Ok(raw_id) = device.GetId() else {
+                continue;
+            };
+            let id = raw_id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw_id.0.cast()));
+            if id.is_empty() {
+                continue;
+            }
+            let mut name = String::new();
+            if let Ok(store) = device.OpenPropertyStore(STGM_READ)
+                && let Ok(mut prop) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME)
+            {
+                if prop.vt() == VT_LPWSTR {
+                    let ptr = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+                    if !ptr.is_null() {
+                        name = ptr.to_string().unwrap_or_default();
+                    }
+                }
+                let _ = PropVariantClear(&mut prop);
+            }
+            if name.trim().is_empty() {
+                name = id.clone();
+            }
+            let is_default = default_id.as_deref() == Some(id.as_str());
+            devices.push(crate::MicrophoneDevice {
+                id,
+                name,
+                is_default,
+            });
+        }
+        devices.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(devices)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

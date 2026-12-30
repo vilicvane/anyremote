@@ -200,6 +200,10 @@ impl ControlRequest {
                     "invalid APP audio lifetime"
                 );
             }
+            Command::StartSessionMicrophone { .. } => {}
+            Command::StopSessionMicrophone { generation } => {
+                anyhow::ensure!(generation != 0, "invalid session microphone generation");
+            }
             Command::Detach { attachment }
             | Command::StartAppAudio { attachment, .. }
             | Command::RequestMicrophone { attachment }
@@ -723,6 +727,8 @@ impl ServerEvent {
                 connection_id,
                 app_audio,
                 app_audio_opus10,
+                microphone,
+                microphone_session,
                 video_codecs,
                 host_version,
                 host_build,
@@ -756,6 +762,10 @@ impl ServerEvent {
                     "APP audio profile without playback capability"
                 );
                 anyhow::ensure!(
+                    !microphone_session || *microphone,
+                    "session microphone without microphone capability"
+                );
+                anyhow::ensure!(
                     video_codecs.len() <= 8,
                     "advertised video codec count exceeds limit"
                 );
@@ -766,6 +776,11 @@ impl ServerEvent {
                     );
                 }
             }
+            Self::SessionMicrophoneStarted { generation, .. }
+            | Self::SessionMicrophoneStopped { generation, .. } => {
+                anyhow::ensure!(*generation != 0, "invalid session microphone generation");
+            }
+            Self::MicrophoneDemand { .. } => {}
             Self::MicrophoneStarted {
                 attachment,
                 generation,

@@ -16,6 +16,12 @@ pub const OPUS_BYTES: usize = 240; // 192 kbit/s CBR, one packet per stream.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 pub const FRAME_BYTES: usize = 4;
+/// Reserved synthetic attachment identifier used for session-scoped microphone
+/// uplink packets (`ARA1` / `ARO1` / `ARO2`) independent of any window attachment.
+pub const SESSION_MICROPHONE_ATTACHMENT: u64 = 1u64 << 61;
+/// Reserved synthetic attachment identifier used for session-wide global speaker
+/// downlink (`SessionLoopback`), shared across Window mode and Full Desktop mode.
+pub const SESSION_AUDIO_ATTACHMENT: u64 = 1u64 << 62;
 pub const MAX_FRAMES: u32 = 960;
 pub const MAX_PCM_BYTES: usize = MAX_FRAMES as usize * FRAME_BYTES;
 const MAX_HEADER_BYTES: usize = 1024;
@@ -155,6 +161,19 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<PcmFram
     read_payload(reader).await
 }
 
+/// Read either an `ARA1` PCM packet or an `ARO1` Opus10 packet from a uni-stream.
+pub async fn read_packet(reader: &mut (impl AsyncRead + Unpin)) -> Result<AudioPacket> {
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic).await?;
+    if magic == MAGIC {
+        Ok(AudioPacket::Pcm(read_payload(reader).await?))
+    } else if magic == OPUS_MAGIC {
+        read_opus_payload(reader).await
+    } else {
+        anyhow::bail!("unrecognized audio stream magic");
+    }
+}
+
 /// Called by the single media dispatcher after consuming and checking MAGIC.
 /// The transport verifies FIN and owns its timeout/reset guard.
 pub async fn read_payload(reader: &mut (impl AsyncRead + Unpin)) -> Result<PcmFrame> {
@@ -260,7 +279,7 @@ pub(crate) fn decode_opus_datagram(bytes: &[u8]) -> Result<AudioPacket> {
 /// Decode either a single-frame `ARO1` datagram or a redundant `ARO2` datagram,
 /// returning all contained packets sorted oldest-sequence-first so receivers
 /// recover lost bursts before advancing past the gap.
-pub(crate) fn decode_opus_datagram_batch(bytes: &[u8]) -> Result<Vec<AudioPacket>> {
+pub fn decode_opus_datagram_batch(bytes: &[u8]) -> Result<Vec<AudioPacket>> {
     ensure!(bytes.len() >= 8, "audio datagram truncated");
     if bytes[..4] == OPUS_MAGIC {
         let size =

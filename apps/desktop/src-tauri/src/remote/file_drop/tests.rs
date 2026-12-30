@@ -163,6 +163,8 @@ fn native_surface_drop_requires_consent_and_revocation_dismisses_the_private_dia
             temporary: false,
             appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
+            allow_audio: true,
+            allow_microphone: true,
         },
         crate::remote::Attempt(1),
         None,

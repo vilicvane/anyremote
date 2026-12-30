@@ -96,6 +96,24 @@ pub struct MicrophoneTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionAudioView {
+    pub supported: bool,
+    pub allowed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMicrophoneView {
+    pub supported: bool,
+    pub allowed: bool,
+    pub demanded: bool,
+    pub capturing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteDisplay {
     pub id: String,
     pub backend_id: String,
@@ -159,6 +177,10 @@ pub struct Backend {
     pub tray_state: TrayCatalogState,
     pub exchange: Option<ExchangeTarget>,
     pub microphone: Option<MicrophoneTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_audio: Option<SessionAudioView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_microphone: Option<SessionMicrophoneView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<BackendCompatibility>,
 }

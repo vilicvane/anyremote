@@ -1,6 +1,7 @@
 //! Event-driven Windows Session 0 headless loopback RDP session runner.
 
 use crate::loopback_rdp::{
+    audin::{AUDIO_INPUT_CHANNEL_NAME, AudinEvent, AudinInjector, AudinProtocol, AudioInputShared},
     local_computer_name,
     protocol::{
         self, AUDIO_PLAYBACK_DVC_CHANNEL_NAME, DISPLAY_CONTROL_CHANNEL_NAME, DisplayMonitorSpec,
@@ -58,6 +59,7 @@ pub(crate) struct LoopbackRdpConfig {
     pub(crate) initial_width: u16,
     pub(crate) initial_height: u16,
     pub(crate) initial_scale_percent: u32,
+    pub(crate) allow_audio_capture: bool,
 }
 
 /// Terminal reason a [`LoopbackRdpSession`] ended.
@@ -130,6 +132,7 @@ struct SharedState {
     disconnected_event: OwnedEvent,
     queue: Mutex<VecDeque<Command>>,
     reason: Mutex<Option<DisconnectReason>>,
+    audio_input: Arc<AudioInputShared>,
 }
 
 impl SharedState {
@@ -150,6 +153,7 @@ impl SharedState {
             disconnected_event: OwnedEvent(disconnected),
             queue: Mutex::new(VecDeque::new()),
             reason: Mutex::new(None),
+            audio_input: AudioInputShared::new()?,
         }))
     }
 
@@ -208,6 +212,12 @@ impl LoopbackRdpHandle {
     pub(crate) fn set_webauthn_pipe(&self, pipe_path: Option<String>) {
         self.shared
             .push_command(Command::SetWebAuthnPipe(pipe_path));
+    }
+
+    /// Returns the shared `[MS-RDPEAI]` audio-input buffer and demand notifier
+    /// bridged to the user-session host via `AudioInputPipeServer`.
+    pub(crate) fn audio_input_shared(&self) -> Arc<AudioInputShared> {
+        Arc::clone(&self.shared.audio_input)
     }
 
     /// Returns true once the loopback RDP connection has disconnected.
@@ -369,7 +379,9 @@ fn read_tpkt_encrypted_blocking(stream: &mut CredSspStream) -> io::Result<Vec<u8
 }
 
 fn run_rdp_thread(cfg: LoopbackRdpConfig, shared: Arc<SharedState>) {
-    match run_rdp_inner(cfg, &shared) {
+    let outcome = run_rdp_inner(cfg, &shared);
+    shared.audio_input.set_demand(None);
+    match outcome {
         Ok(reason) => shared.finish(reason),
         Err(err) => {
             if is_event_set(shared.stop_event.0) {
@@ -467,7 +479,7 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     }
 
     // 6. Client Info PDU (NLA: INFO_AUTOLOGON with empty credential fields)
-    let info_pdu = protocol::build_client_info_pdu();
+    let info_pdu = protocol::build_client_info_pdu(cfg.allow_audio_capture);
     stream.write_all_encrypted(&protocol::encode_mcs_send_data(
         user_id,
         global_chan,
@@ -491,6 +503,9 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
     let mut total_gfx_frames_decoded: u32 = 0;
     let mut audio_dvc_id: Option<u32> = None;
     let mut rdpsnd_dvc_sink = protocol::RdpSndSink::default();
+    let mut audin_dvc_id: Option<u32> = None;
+    let mut audin_proto = AudinProtocol::default();
+    let mut _audin_injector: Option<AudinInjector> = None;
     let mut pending_monitors: Option<Vec<DisplayMonitorSpec>> = None;
     let mut applied_monitors: Option<Vec<DisplayMonitorSpec>> = None;
     let mut webauthn_pipe_path: Option<String> = None;
@@ -540,7 +555,8 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                     channel_id,
                     payload,
                 } => {
-                    if webauthn_relays.contains_key(&channel_id)
+                    if (webauthn_relays.contains_key(&channel_id)
+                        || audin_dvc_id == Some(channel_id))
                         && let Some(drdynvc) = drdynvc_chan
                     {
                         for pkt in protocol::build_dvc_data_packets(channel_id, &payload) {
@@ -695,11 +711,18 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                         let is_disp = name == DISPLAY_CONTROL_CHANNEL_NAME;
                         let is_gfx = name == GRAPHICS_CHANNEL_NAME;
                         let is_audio_dvc = name == AUDIO_PLAYBACK_DVC_CHANNEL_NAME;
-                        let mut accept = is_disp || is_gfx || is_audio_dvc;
+                        let is_audin = cfg.allow_audio_capture && name == AUDIO_INPUT_CHANNEL_NAME;
+                        let mut accept = is_disp || is_gfx || is_audio_dvc || is_audin;
 
                         if is_audio_dvc {
                             audio_dvc_id = Some(ch_id);
                             rdpsnd_dvc_sink = protocol::RdpSndSink::default();
+                        }
+                        if is_audin {
+                            _audin_injector = None;
+                            shared.audio_input.set_demand(None);
+                            audin_dvc_id = Some(ch_id);
+                            audin_proto = AudinProtocol::default();
                         }
 
                         if name == WEBAUTHN_CHANNEL_NAME
@@ -806,6 +829,44 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                                     ))?;
                                 }
                             }
+                        } else if Some(ch_id) == audin_dvc_id {
+                            let (replies, events) =
+                                audin_proto.handle_dvc_chunk(cmd == 0x02, first_total_len, data);
+                            for raw in replies {
+                                for pkt in protocol::build_dvc_data_packets(ch_id, &raw) {
+                                    stream.write_all_encrypted(&protocol::encode_mcs_send_data(
+                                        user_id, chan, &pkt,
+                                    ))?;
+                                }
+                            }
+                            for ev in events {
+                                match ev {
+                                    AudinEvent::Opened(fmt) => {
+                                        _audin_injector = None;
+                                        shared.audio_input.set_demand(Some(fmt));
+                                        let tx_shared = Arc::clone(shared);
+                                        let send_dvc =
+                                            Arc::new(move |channel_id: u32, payload: Vec<u8>| {
+                                                tx_shared.push_command(Command::SendDvcData {
+                                                    channel_id,
+                                                    payload,
+                                                });
+                                            });
+                                        if let Ok(inj) = AudinInjector::start(
+                                            ch_id,
+                                            fmt,
+                                            Arc::clone(&shared.audio_input),
+                                            send_dvc,
+                                        ) {
+                                            _audin_injector = Some(inj);
+                                        }
+                                    }
+                                    AudinEvent::Closed => {
+                                        _audin_injector = None;
+                                        shared.audio_input.set_demand(None);
+                                    }
+                                }
+                            }
                         } else if let Some(relay) = webauthn_relays.get_mut(&ch_id) {
                             let mut failed = false;
                             if cmd == 0x02 {
@@ -866,6 +927,12 @@ fn run_rdp_inner(cfg: LoopbackRdpConfig, shared: &Arc<SharedState>) -> Result<Di
                             if audio_dvc_id == Some(ch_id) {
                                 audio_dvc_id = None;
                                 rdpsnd_dvc_sink = protocol::RdpSndSink::default();
+                            }
+                            if audin_dvc_id == Some(ch_id) {
+                                audin_dvc_id = None;
+                                _audin_injector = None;
+                                let _ = audin_proto.close_channel();
+                                shared.audio_input.set_demand(None);
                             }
                             webauthn_relays.remove(&ch_id);
                         }

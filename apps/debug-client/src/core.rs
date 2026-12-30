@@ -176,6 +176,7 @@ pub(crate) struct ClientCore {
     clipboard_exchange: bool,
     pub app_audio: bool,
     pub app_audio_opus10: bool,
+    pub session_audio: bool,
     pub tray_audio: bool,
     pub window_mode_control: bool,
     pub window_close: bool,
@@ -216,6 +217,7 @@ pub(crate) struct ClientCore {
     pub persistent_video_stream: bool,
     pub desktop_text: bool,
     pub microphone: bool,
+    pub microphone_session: bool,
     pub attachment: Option<Attachment>,
     gesture_lease: Option<RetainedGestureLease>,
     pub retained: std::collections::BTreeMap<u64, Attachment>,
@@ -282,6 +284,7 @@ impl ClientCore {
             clipboard_exchange: false,
             app_audio: false,
             app_audio_opus10: false,
+            session_audio: false,
             tray_audio: false,
             window_mode_control: false,
             window_close: false,
@@ -318,6 +321,7 @@ impl ClientCore {
             persistent_video_stream: false,
             desktop_text: false,
             microphone: false,
+            microphone_session: false,
             attachment: None,
             gesture_lease: None,
             retained: Default::default(),
@@ -827,6 +831,8 @@ impl ClientCore {
                 | Command::StopAppAudio { .. }
                 | Command::RequestMicrophone { .. }
                 | Command::StopMicrophone { .. }
+                | Command::StartSessionMicrophone { .. }
+                | Command::StopSessionMicrophone { .. }
         );
         if matches!(
             command,
@@ -1770,6 +1776,7 @@ impl ClientCore {
         self.clipboard_exchange = false;
         self.app_audio = false;
         self.app_audio_opus10 = false;
+        self.session_audio = false;
         self.window_mode_control = false;
         self.window_close = false;
         self.mapped_pointer_gestures = false;
@@ -1802,6 +1809,7 @@ impl ClientCore {
         self.persistent_video_stream = false;
         self.desktop_text = false;
         self.microphone = false;
+        self.microphone_session = false;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
         self.text_observation = None;
@@ -2137,6 +2145,7 @@ impl ClientCore {
                 clipboard_exchange,
                 app_audio,
                 app_audio_opus10,
+                session_audio,
                 tray_audio,
                 window_mode_control,
                 window_close,
@@ -2161,6 +2170,7 @@ impl ClientCore {
                 host_build,
                 desktop_text,
                 microphone,
+                microphone_session,
                 ..
             } => {
                 self.host_protocol_version = Some(*version);
@@ -2169,6 +2179,7 @@ impl ClientCore {
                 self.clipboard_exchange = *clipboard_exchange;
                 self.app_audio = *app_audio;
                 self.app_audio_opus10 = *app_audio_opus10;
+                self.session_audio = *session_audio;
                 self.tray_audio = *tray_audio;
                 self.window_mode_control = *window_mode_control;
                 self.window_close = *window_close;
@@ -2199,6 +2210,7 @@ impl ClientCore {
                 self.persistent_video_stream = false;
                 self.desktop_text = *desktop_text;
                 self.microphone = *microphone;
+                self.microphone_session = *microphone_session;
                 self.connection_id = Some(*connection_id);
                 if self.session.is_some_and(|old| old != *session_id) {
                     self.remembered = None;

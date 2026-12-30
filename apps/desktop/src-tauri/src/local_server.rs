@@ -94,6 +94,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub listen_address: String,
     pub allow_app_audio: bool,
+    #[serde(default = "default_true")]
+    pub allow_microphone: bool,
     pub allow_clipboard_exchange: bool,
     #[serde(default = "default_true")]
     pub allow_passkey: bool,
@@ -164,6 +166,7 @@ impl Default for ServerConfig {
             server_name: String::new(),
             listen_address: String::new(),
             allow_app_audio: true,
+            allow_microphone: true,
             allow_clipboard_exchange: true,
             allow_passkey: true,
             exclusive_user,
@@ -180,10 +183,6 @@ pub struct ServerConfigDraft {
     pub enabled: bool,
     pub server_name: String,
     pub listen_address: String,
-    pub allow_app_audio: bool,
-    pub allow_clipboard_exchange: bool,
-    #[serde(default = "default_true")]
-    pub allow_passkey: bool,
     #[serde(default)]
     pub exclusive_user: Option<String>,
     #[serde(default)]
@@ -1580,9 +1579,10 @@ impl LocalServer {
             enabled: draft.enabled,
             server_name: name,
             listen_address: listen,
-            allow_app_audio: draft.allow_app_audio,
-            allow_clipboard_exchange: draft.allow_clipboard_exchange,
-            allow_passkey: draft.allow_passkey,
+            allow_app_audio: true,
+            allow_microphone: true,
+            allow_clipboard_exchange: true,
+            allow_passkey: true,
             exclusive_user: draft
                 .exclusive_user
                 .map(|s| s.trim().to_owned())

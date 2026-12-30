@@ -93,6 +93,32 @@ impl Runtime {
                     self.audio_start_error(connection, request.id, attachment, error);
                     return Ok(true);
                 }
+                if attachment == anyremote_session::audio::SESSION_AUDIO_ATTACHMENT {
+                    if !self.desktop_authorized
+                        || !self.authority.allowed()
+                        || !self.ordinary_desktop_ready()
+                    {
+                        self.audio_start_error(
+                            connection,
+                            request.id,
+                            attachment,
+                            Self::failure(
+                                ErrorCode::SessionUnavailable,
+                                "session audio is not currently authorized",
+                            ),
+                        );
+                        return Ok(true);
+                    }
+                    let direct_sender = self.clients.get(&connection).map(|c| c.audio.clone());
+                    self.audio.start_session(
+                        connection,
+                        request.id,
+                        attachment,
+                        profile,
+                        direct_sender,
+                    )?;
+                    return Ok(true);
+                }
                 if self
                     .state
                     .attachment(connection, attachment)
@@ -423,6 +449,13 @@ impl Runtime {
                                 && active.identity.id == scope.attachment
                                 && matches!(active.view, ViewResources::Desktop(_))
                         })
+                }
+                AudioTarget::Session => {
+                    self.app_audio
+                        && self.desktop_authorized
+                        && self.authority.allowed()
+                        && self.ordinary_desktop_ready()
+                        && self.clients.contains_key(&scope.connection)
                 }
             };
             if !valid {

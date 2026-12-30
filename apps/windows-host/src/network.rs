@@ -877,13 +877,13 @@ async fn client(
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
         };
+    let microphone_route_dgram = microphone_route.clone();
     let microphone_reader = async {
         loop {
             let mut stream = connection.accept_uni().await?;
             let route = microphone_route.borrow_and_update().clone();
             if let Some(route) = route {
-                // The client may only send ARA1 PCM to the current local grant.
-                // Bound the read and cancel it immediately on selection or device loss.
+                // Bound the read and cancel it immediately on revocation or device loss.
                 let packet = tokio::select! {
                     biased;
                     changed = microphone_route.changed() => {
@@ -891,13 +891,13 @@ async fn client(
                         None
                     }
                     packet = tokio::time::timeout(crate::audio::PACKET_AGE, async {
-                        let frame = anyremote_session::audio::read_frame(&mut stream).await?;
+                        let pkt = anyremote_session::audio::read_packet(&mut stream).await?;
                         anyhow::ensure!(stream.read(&mut [0;1]).await?.is_none(), "trailing microphone bytes");
-                        Ok::<_,anyhow::Error>(frame)
+                        Ok::<_,anyhow::Error>(pkt)
                     }) => packet.ok().and_then(Result::ok),
                 };
                 if let Some(packet) = packet
-                    && route.push(packet).is_ok()
+                    && route.push_packet(packet).is_ok()
                 {
                     continue;
                 }
@@ -907,9 +907,33 @@ async fn client(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+    let microphone_datagram_reader = async {
+        loop {
+            let datagram = match connection.read_datagram().await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    // Connection closure is handled by `connection.closed()` in select!;
+                    // park cleanly if datagrams are unsupported on this peer.
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+            };
+            let route = microphone_route_dgram.borrow().clone();
+            if let Some(route) = route
+                && let Ok(packets) = anyremote_session::audio::decode_opus_datagram_batch(&datagram)
+            {
+                for packet in packets {
+                    let _ = route.push_packet(packet);
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
     let audio_telemetry = Arc::clone(&telemetry);
     let outcome = tokio::select! {
         result=microphone_reader=>result,
+        result=microphone_datagram_reader=>result,
         result=send_audio(audio_sender, audio_receiver, audio_telemetry)=>result,
         result=exchanges=>result,
         result=clipboard_sync_auth_watcher=>result,

@@ -99,11 +99,19 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static TRAY_APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static TRAY_TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrayRemoteMic {
+    pub allowed: bool,
+    pub capturing: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrayRemoteItem {
     pub id: String,
     pub label: String,
     pub active: bool,
+    pub audio_allowed: Option<bool>,
+    pub mic: Option<TrayRemoteMic>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -116,6 +124,8 @@ pub(crate) struct TrayMenuSnapshot {
 pub(crate) enum TrayCommand {
     ConnectRemote(String),
     DisconnectRemote(String),
+    ToggleRemoteAudio { id: String, enabled: bool },
+    ToggleRemoteMicrophone { id: String, enabled: bool },
     DisconnectAllRemotes,
     DisconnectLocalServer,
     OpenSettings,
@@ -1370,6 +1380,60 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
             label,
             font_face,
         });
+        if remote.active
+            && let Some(audio_allowed) = remote.audio_allowed
+        {
+            let name = truncate_remote_label(&remote.label);
+            let check = if audio_allowed { "✓ " } else { "" };
+            let audio_label = if multi_remote {
+                match locale {
+                    UiLocale::En => format!("{check}Remote audio · {name}"),
+                    UiLocale::ZhCn => format!("{check}远端音频 · {name}"),
+                }
+            } else {
+                match locale {
+                    UiLocale::En => format!("{check}Remote audio"),
+                    UiLocale::ZhCn => format!("{check}远端音频"),
+                }
+            };
+            entries.push(PopupEntry::Item {
+                command: TrayCommand::ToggleRemoteAudio {
+                    id: remote.id.clone(),
+                    enabled: !audio_allowed,
+                },
+                label: audio_label,
+                font_face,
+            });
+        }
+        if remote.active
+            && let Some(mic) = remote.mic
+        {
+            let name = truncate_remote_label(&remote.label);
+            let check = if mic.allowed { "✓ " } else { "" };
+            let mic_label = if multi_remote {
+                match (locale, mic.allowed && mic.capturing) {
+                    (UiLocale::En, true) => format!("{check}Forward microphone · {name} (Live)"),
+                    (UiLocale::En, false) => format!("{check}Forward microphone · {name}"),
+                    (UiLocale::ZhCn, true) => format!("{check}转发麦克风 · {name}（录音中）"),
+                    (UiLocale::ZhCn, false) => format!("{check}转发麦克风 · {name}"),
+                }
+            } else {
+                match (locale, mic.allowed && mic.capturing) {
+                    (UiLocale::En, true) => format!("{check}Forward microphone (Live)"),
+                    (UiLocale::En, false) => format!("{check}Forward microphone"),
+                    (UiLocale::ZhCn, true) => format!("{check}转发麦克风（录音中）"),
+                    (UiLocale::ZhCn, false) => format!("{check}转发麦克风"),
+                }
+            };
+            entries.push(PopupEntry::Item {
+                command: TrayCommand::ToggleRemoteMicrophone {
+                    id: remote.id.clone(),
+                    enabled: !mic.allowed,
+                },
+                label: mic_label,
+                font_face,
+            });
+        }
     }
 
     let active_remote_count = snapshot.remotes.iter().filter(|r| r.active).count();
@@ -1429,6 +1493,8 @@ mod tests {
             id: id.into(),
             label: label.into(),
             active,
+            audio_allowed: None,
+            mic: None,
         }
     }
 

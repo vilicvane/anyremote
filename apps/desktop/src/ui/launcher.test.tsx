@@ -48,10 +48,13 @@ async function setup(
       .mockResolvedValue(undefined),
     remotes: {
       list: vi.fn(async (): Promise<RemoteProfile[]> => []),
-      save: vi.fn(async (draft: RemoteProfileDraft) => ({
-        ...draft,
-        id: draft.id ?? 'new-remote',
-      })),
+      save: vi.fn(
+        async (draft: RemoteProfileDraft): Promise<RemoteProfile> => ({
+          ...draft,
+          id: draft.id ?? 'new-remote',
+          allowMicrophone: draft.allowMicrophone ?? true,
+        }),
+      ),
       connect: vi
         .fn<(id: string) => Promise<void>>()
         .mockResolvedValue(undefined),
@@ -945,12 +948,13 @@ describe('Windows Remote launcher', () => {
   });
   it('keeps an existing target connected on edits and warns before removing live mappings', async () => {
     const { replace, gateway, user } = await setup();
-    const profile = {
+    const profile: RemoteProfile = {
       id: 'remote-1',
       name: '工作站',
       address: '192.0.2.4:24946',
       identityPath: 'C:/test/workstation.json',
       autoConnect: true,
+      allowMicrophone: true,
     };
     gateway.remotes.list.mockResolvedValue([profile]);
     replace(remoteDirectory);
@@ -963,7 +967,10 @@ describe('Windows Remote launcher', () => {
     await user.click(screen.getByLabelText('启动时自动连接'));
     await user.click(screen.getByRole('button', { name: '保存' }));
     expect(gateway.remotes.save).toHaveBeenCalledExactlyOnceWith({
-      ...profile,
+      id: profile.id,
+      name: profile.name,
+      address: profile.address,
+      identityPath: profile.identityPath,
       autoConnect: false,
       appearance: {
         color: 'cobalt',
@@ -1818,6 +1825,7 @@ describe('online pairing and unified local server panel', () => {
         address: '192.168.1.25:24946',
         identityPath: 'C:/managed/paired-1.json',
         autoConnect: draft.autoConnect,
+        allowMicrophone: true,
       }),
     );
     const inspectIdentity = vi.fn(
@@ -1898,6 +1906,7 @@ describe('online pairing and unified local server panel', () => {
         serverName: 'WORKSTATION',
         listenAddress: '0.0.0.0:24946',
         allowAppAudio: true,
+        allowMicrophone: true,
         allowClipboardExchange: true,
         allowPasskey: true,
         exclusiveUser: 'alice',
@@ -2259,6 +2268,7 @@ describe('online pairing and unified local server panel', () => {
       effectiveLanguage: 'zh-CN',
       autostart: false,
       launcherShortcut: 'Win+R',
+      microphoneDeviceId: null,
       buildId: 'test-build',
     };
     const settingsGateway: AppSettingsGateway = {
@@ -2393,6 +2403,7 @@ describe('online pairing and unified local server panel', () => {
         serverName: 'WORK-PC',
         listenAddress: '0.0.0.0:24946',
         allowAppAudio: true,
+        allowMicrophone: true,
         allowClipboardExchange: true,
         allowPasskey: true,
         exclusiveUser: 'alice',
@@ -2511,6 +2522,7 @@ describe('online pairing and unified local server panel', () => {
         serverName: 'WORK-PC',
         listenAddress: '0.0.0.0:24946',
         allowAppAudio: true,
+        allowMicrophone: true,
         allowClipboardExchange: true,
         allowPasskey: true,
         exclusiveUser: 'alice',
@@ -2590,6 +2602,112 @@ describe('online pairing and unified local server panel', () => {
 
     await waitFor(() =>
       expect(settingsButton.querySelector('.settings-badge-dot')).toBeNull(),
+    );
+  });
+
+  it('exposes desktop, speaker, and microphone quick toggles in remote header and microphone device selection in general settings', async () => {
+    let currentSettings: AppSettings = {
+      language: 'system',
+      effectiveLanguage: 'zh-CN',
+      autostart: false,
+      launcherShortcut: 'Win+R',
+      microphoneDeviceId: null,
+      buildId: 'test-build',
+    };
+    const settingsGateway: AppSettingsGateway = {
+      get: vi.fn(async () => currentSettings),
+      listMicrophones: vi.fn(async () => [
+        { id: 'mic-default', name: 'Surface Mic Array', isDefault: true },
+        { id: 'mic-usb', name: 'USB Headset Mic', isDefault: false },
+      ]),
+      update: vi.fn(async (draft) => {
+        currentSettings = {
+          ...currentSettings,
+          microphoneDeviceId:
+            draft.microphoneDeviceId !== undefined
+              ? draft.microphoneDeviceId.trim() || null
+              : currentSettings.microphoneDeviceId,
+        };
+        return currentSettings;
+      }),
+    };
+    const setSessionAudio = vi.fn(async () => {});
+    const setSessionMicrophone = vi.fn(async () => {});
+    const { replace, gateway, user } = await setup(
+      [],
+      undefined,
+      undefined,
+      settingsGateway,
+    );
+    const selectDisplay = vi
+      .spyOn(gateway, 'selectDisplay')
+      .mockResolvedValue();
+    Object.assign(gateway, { setSessionAudio, setSessionMicrophone });
+
+    replace({
+      ...remoteDirectory,
+      backends: [
+        {
+          ...remoteDirectory.backends[0]!,
+          sessionAudio: { supported: true, allowed: true },
+          sessionMicrophone: {
+            supported: true,
+            allowed: true,
+            demanded: true,
+            capturing: true,
+          },
+        },
+      ],
+      displays: [
+        {
+          id: 'display-1',
+          backendId: 'remote-1',
+          name: 'DISPLAY1',
+          width: 2560,
+          height: 1440,
+          primary: true,
+          mapped: false,
+        },
+      ],
+    });
+
+    const desktopBtn = screen.getByRole('button', {
+      name: '打开 Windows Remote 的完整桌面',
+    });
+    const speakerBtn = screen.getByRole('button', {
+      name: '关闭 Windows Remote 远端音频',
+    });
+    const micBtn = screen.getByRole('button', {
+      name: '关闭 Windows Remote 麦克风转发（录音中）',
+    });
+    expect(micBtn.querySelector('.launcher-quick-live-dot')).not.toBeNull();
+
+    await user.click(speakerBtn);
+    expect(setSessionAudio).toHaveBeenCalledExactlyOnceWith('remote-1', false);
+
+    await user.click(micBtn);
+    expect(setSessionMicrophone).toHaveBeenCalledExactlyOnceWith(
+      'remote-1',
+      false,
+    );
+
+    await user.click(desktopBtn);
+    expect(selectDisplay).toHaveBeenCalledExactlyOnceWith('display-1', true);
+
+    await user.click(screen.getByRole('button', { name: '设置' }));
+    await user.click(await screen.findByRole('tab', { name: '通用' }));
+    const micSelect = await screen.findByRole('combobox', {
+      name: '麦克风设备',
+    });
+    await waitFor(() =>
+      expect(micSelect).toHaveTextContent('Surface Mic Array'),
+    );
+    await user.click(micSelect);
+    await user.click(screen.getByRole('option', { name: 'USB Headset Mic' }));
+    await waitFor(() =>
+      expect(settingsGateway.update).toHaveBeenCalledWith({
+        microphoneDeviceId: 'mic-usb',
+      }),
     );
   });
 });

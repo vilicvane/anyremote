@@ -10,7 +10,7 @@ use crate::core::ClientCore;
 use anyhow::Result;
 use anyremote_session::{
     Command, ErrorCode, ServerEvent, ViewTarget, WindowRole,
-    audio::{AudioPacket, AudioProfile},
+    audio::{AudioPacket, AudioProfile, SESSION_AUDIO_ATTACHMENT},
 };
 use anyremote_windows_audio_render::{
     AppDecoder, AudioReorder, Endpoint, Playback, RenderEndpointChanged,
@@ -268,6 +268,7 @@ pub(crate) struct Output {
     workers: Vec<thread::JoinHandle<()>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     connection: Option<u64>,
+    speaker_allowed: bool,
     routes: BTreeMap<u64, RouteEntry>,
     tray_routes: BTreeMap<(String, u32), RouteEntry>,
 }
@@ -279,9 +280,14 @@ impl Output {
             workers: Vec::new(),
             wake,
             connection: None,
+            speaker_allowed: true,
             routes: BTreeMap::new(),
             tray_routes: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn set_speaker_allowed(&mut self, allowed: bool) {
+        self.speaker_allowed = allowed;
     }
 
     pub(crate) fn receiver(&self) -> Receiver {
@@ -352,8 +358,11 @@ impl Output {
         connection: u64,
         desired_tray: &BTreeSet<(String, u32)>,
     ) -> BTreeSet<u64> {
-        if !core.app_audio || !core.remote_allowed() {
+        if !self.speaker_allowed || !core.app_audio || !core.remote_allowed() {
             return BTreeSet::new();
+        }
+        if core.session_audio {
+            return BTreeSet::from([SESSION_AUDIO_ATTACHMENT]);
         }
         if core.is_desktop() {
             let mut desired = BTreeSet::new();
@@ -449,7 +458,13 @@ impl Output {
     }
 
     fn desired_tray_icons(&self, core: &ClientCore) -> BTreeSet<(String, u32)> {
-        if !core.app_audio || !core.tray_audio || !core.remote_allowed() || core.is_desktop() {
+        if !self.speaker_allowed
+            || core.session_audio
+            || !core.app_audio
+            || !core.tray_audio
+            || !core.remote_allowed()
+            || core.is_desktop()
+        {
             return BTreeSet::new();
         }
         let Some(live_icons) = &core.tray_icons else {
@@ -854,7 +869,10 @@ impl Output {
                             reason.message
                         ));
                     }
-                    if entry.retry_after_stop && entry.requested {
+                    if (entry.retry_after_stop
+                        || (request_id.is_none() && *attachment == SESSION_AUDIO_ATTACHMENT))
+                        && entry.requested
+                    {
                         entry.retry_after_stop = false;
                         if let Some(delay) = entry.schedule_retry(Instant::now()) {
                             crate::log_diagnostic(&format!(

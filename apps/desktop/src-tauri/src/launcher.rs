@@ -150,6 +150,20 @@ pub(crate) fn dispatch_tray_command(app: &AppHandle, command: crate::tray_menu::
                 diagnostic!("Cannot disconnect remote {id} from tray menu: {error}");
             }
         }
+        crate::tray_menu::TrayCommand::ToggleRemoteAudio { id, enabled } => {
+            if let Some(host) = app.try_state::<crate::host::Host>()
+                && let Err(error) = host.set_remote_session_audio(app, &id, enabled)
+            {
+                diagnostic!("Cannot toggle audio for remote {id} from tray menu: {error}");
+            }
+        }
+        crate::tray_menu::TrayCommand::ToggleRemoteMicrophone { id, enabled } => {
+            if let Some(host) = app.try_state::<crate::host::Host>()
+                && let Err(error) = host.set_remote_session_microphone(app, &id, enabled)
+            {
+                diagnostic!("Cannot toggle microphone for remote {id} from tray menu: {error}");
+            }
+        }
         crate::tray_menu::TrayCommand::DisconnectAllRemotes => {
             if let Some(host) = app.try_state::<crate::host::Host>()
                 && let Err(error) = host.disconnect_all_remotes(app)

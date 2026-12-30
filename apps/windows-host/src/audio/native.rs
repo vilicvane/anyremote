@@ -26,7 +26,7 @@ pub(crate) fn process_id(target: &TrackedWindow) -> Result<u32> {
         thread != 0 && pid != 0,
         "APP audio window process is unavailable"
     );
-    Ok(pid)
+    Ok(crate::app_identity::hosted_uwp_pid(target.hwnd(), pid))
 }
 
 fn logon(process: HANDLE) -> Result<(u32, u32, i32)> {

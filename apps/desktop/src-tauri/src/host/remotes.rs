@@ -273,6 +273,33 @@ impl Remotes {
         }
     }
 
+    pub fn set_allow_audio(
+        &mut self,
+        id: &str,
+        allowed: bool,
+    ) -> Result<Option<RemoteSession>, String> {
+        let entry = self.entry_mut(id)?;
+        entry.config.allow_audio = allowed;
+        Ok(entry.session.clone())
+    }
+
+    pub fn set_allow_microphone(
+        &mut self,
+        id: &str,
+        allowed: bool,
+    ) -> Result<Option<RemoteSession>, String> {
+        let entry = self.entry_mut(id)?;
+        entry.config.allow_microphone = allowed;
+        Ok(entry.session.clone())
+    }
+
+    pub fn live_sessions(&self) -> Vec<RemoteSession> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.session.clone())
+            .collect()
+    }
+
     pub fn set_desired_online(&mut self, id: &str, desired: bool) -> Result<(), String> {
         let entry = self.entry_mut(id)?;
         entry.desired_online = desired;
@@ -411,10 +438,29 @@ impl Remotes {
                 } else {
                     entry.config.name.clone()
                 };
+                let audio_allowed = entry
+                    .directory
+                    .backends
+                    .first()
+                    .and_then(|b| b.session_audio.as_ref())
+                    .filter(|a| a.supported)
+                    .map(|a| a.allowed);
+                let mic = entry
+                    .directory
+                    .backends
+                    .first()
+                    .and_then(|b| b.session_microphone.as_ref())
+                    .filter(|m| m.supported)
+                    .map(|m| crate::tray_menu::TrayRemoteMic {
+                        allowed: m.allowed,
+                        capturing: m.capturing,
+                    });
                 crate::tray_menu::TrayRemoteItem {
                     id: entry.config.backend_id.clone(),
                     label,
                     active: entry.desired_online || entry.active_or_waking(now),
+                    audio_allowed,
+                    mic,
                 }
             })
             .collect()

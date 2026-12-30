@@ -25,6 +25,8 @@ import {
   Ellipsis,
   Search,
   Settings,
+  Volume2,
+  VolumeX,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -1370,151 +1372,314 @@ export function Launcher({
                   </div>
                 </>
               ) : (
-                groups.map(({ backend, items, label }) => (
-                  <section
-                    key={backend.id}
-                    className="launcher-group"
-                    aria-labelledby={`${id}-group-${backend.id}`}
-                  >
-                    <div
-                      id={`${id}-group-heading-${backend.id}`}
-                      className="launcher-group-heading"
-                      data-tauri-drag-region={
-                        multiOfflineChoice && backend.status === 'offline'
-                          ? undefined
-                          : ''
-                      }
-                      data-offline-selectable={
-                        multiOfflineChoice && backend.status === 'offline'
-                          ? 'true'
-                          : undefined
-                      }
-                      data-offline-selected={
-                        multiOfflineChoice && selectedOffline?.id === backend.id
-                          ? 'true'
-                          : undefined
-                      }
-                      onPointerMove={(event) => {
-                        if (
-                          !panelOpen &&
-                          multiOfflineChoice &&
-                          backend.status === 'offline'
-                        ) {
-                          pointerSelect(event, () =>
-                            setSelectedOfflineId(backend.id),
-                          );
-                        }
-                      }}
-                      onClick={() => {
-                        if (
-                          !panelOpen &&
-                          multiOfflineChoice &&
-                          backend.status === 'offline'
-                        ) {
-                          interaction.current++;
-                          setSelectedOfflineId(backend.id);
-                          queryRef.current?.focus({ preventScroll: true });
-                        }
-                      }}
+                groups.map(({ backend, items, label }) => {
+                  const remoteDisplays =
+                    backend.status === 'online'
+                      ? snapshot.displays.filter(
+                          (d) => d.backendId === backend.id,
+                        )
+                      : [];
+                  const quickDisplay =
+                    remoteDisplays.find((d) => d.mapped) ??
+                    remoteDisplays.find((d) => d.primary) ??
+                    remoteDisplays[0];
+                  const sessionAudio =
+                    backend.status === 'online' &&
+                    backend.sessionAudio?.supported
+                      ? backend.sessionAudio
+                      : null;
+                  const sessionMic =
+                    backend.status === 'online' &&
+                    backend.sessionMicrophone?.supported
+                      ? backend.sessionMicrophone
+                      : null;
+                  const showQuickActions = Boolean(
+                    quickDisplay ||
+                    (sessionAudio && gateway.setSessionAudio) ||
+                    (sessionMic && gateway.setSessionMicrophone),
+                  );
+                  return (
+                    <section
+                      key={backend.id}
+                      className="launcher-group"
+                      aria-labelledby={`${id}-group-${backend.id}`}
                     >
-                      <div className="launcher-group-label">
-                        {real && (
-                          <RemoteMark
-                            appearance={backend.appearance}
-                            size={17}
-                          />
-                        )}
-                        <span
-                          id={`${id}-group-${backend.id}`}
-                          className="launcher-group-name"
-                          title={label}
-                        >
-                          {label}
-                        </span>
-                        {backend.status !== 'online' && (
+                      <div
+                        id={`${id}-group-heading-${backend.id}`}
+                        className="launcher-group-heading"
+                        data-tauri-drag-region={
+                          multiOfflineChoice && backend.status === 'offline'
+                            ? undefined
+                            : ''
+                        }
+                        data-offline-selectable={
+                          multiOfflineChoice && backend.status === 'offline'
+                            ? 'true'
+                            : undefined
+                        }
+                        data-offline-selected={
+                          multiOfflineChoice &&
+                          selectedOffline?.id === backend.id
+                            ? 'true'
+                            : undefined
+                        }
+                        onPointerMove={(event) => {
+                          if (
+                            !panelOpen &&
+                            multiOfflineChoice &&
+                            backend.status === 'offline'
+                          ) {
+                            pointerSelect(event, () =>
+                              setSelectedOfflineId(backend.id),
+                            );
+                          }
+                        }}
+                        onClick={() => {
+                          if (
+                            !panelOpen &&
+                            multiOfflineChoice &&
+                            backend.status === 'offline'
+                          ) {
+                            interaction.current++;
+                            setSelectedOfflineId(backend.id);
+                            queryRef.current?.focus({ preventScroll: true });
+                          }
+                        }}
+                      >
+                        <div className="launcher-group-label">
+                          {real && (
+                            <RemoteMark
+                              appearance={backend.appearance}
+                              size={17}
+                            />
+                          )}
                           <span
-                            className="launcher-group-status"
-                            title={localizeBackendDescription(
-                              backend.description,
-                              locale,
-                            )}
+                            id={`${id}-group-${backend.id}`}
+                            className="launcher-group-name"
+                            title={label}
                           >
-                            {
-                              {
-                                offline: t.launcher.statusOffline,
-                                connecting: t.launcher.statusConnecting,
-                                restricted: t.launcher.statusRestricted,
-                              }[backend.status]
-                            }
+                            {label}
                           </span>
+                          {backend.status !== 'online' && (
+                            <span
+                              className="launcher-group-status"
+                              title={localizeBackendDescription(
+                                backend.description,
+                                locale,
+                              )}
+                            >
+                              {
+                                {
+                                  offline: t.launcher.statusOffline,
+                                  connecting: t.launcher.statusConnecting,
+                                  restricted: t.launcher.statusRestricted,
+                                }[backend.status]
+                              }
+                            </span>
+                          )}
+                        </div>
+                        {profiles && backend.status === 'offline' && (
+                          <button
+                            type="button"
+                            className="launcher-group-connect"
+                            aria-label={t.launcher.connectRemoteAria(label)}
+                            disabled={pending.has(backend.id)}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (!pending.has(backend.id)) {
+                                setSelectedOfflineId(backend.id);
+                                run(backend.id, () =>
+                                  profiles.connect(backend.id),
+                                );
+                              }
+                            }}
+                            onFocus={() => {
+                              interaction.current++;
+                              if (multiOfflineChoice)
+                                setSelectedOfflineId(backend.id);
+                            }}
+                          >
+                            {pending.has(backend.id)
+                              ? t.launcher.primaryConnecting
+                              : t.launcher.connectAction}
+                          </button>
                         )}
-                      </div>
-                      {profiles && backend.status === 'offline' && (
+                        {showQuickActions && (
+                          <div className="launcher-group-quick-actions">
+                            {quickDisplay && (
+                              <button
+                                type="button"
+                                className="launcher-group-quick"
+                                data-active={quickDisplay.mapped || undefined}
+                                aria-label={
+                                  quickDisplay.mapped
+                                    ? t.launcher.desktopFocusQuickAria(label)
+                                    : t.launcher.desktopOpenQuickAria(label)
+                                }
+                                aria-pressed={quickDisplay.mapped}
+                                title={
+                                  quickDisplay.mapped
+                                    ? t.remoteMenu.focusDesktop
+                                    : t.remoteMenu.openDesktop
+                                }
+                                disabled={pending.has(quickDisplay.id)}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (!pending.has(quickDisplay.id)) {
+                                    openResult(
+                                      quickDisplay.id,
+                                      ++interaction.current,
+                                      () =>
+                                        gateway.selectDisplay(
+                                          quickDisplay.id,
+                                          true,
+                                        ),
+                                      true,
+                                    );
+                                  }
+                                }}
+                                onFocus={() => {
+                                  interaction.current++;
+                                }}
+                              >
+                                <Monitor aria-hidden="true" />
+                              </button>
+                            )}
+                            {sessionAudio && gateway.setSessionAudio && (
+                              <button
+                                type="button"
+                                className="launcher-group-quick"
+                                data-muted={!sessionAudio.allowed || undefined}
+                                aria-label={t.launcher.speakerQuickAria(
+                                  label,
+                                  sessionAudio.allowed,
+                                )}
+                                aria-pressed={sessionAudio.allowed}
+                                title={
+                                  sessionAudio.allowed
+                                    ? t.launcher.speakerOnTooltip
+                                    : t.launcher.speakerOffTooltip
+                                }
+                                disabled={pending.has(`audio:${backend.id}`)}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (!pending.has(`audio:${backend.id}`)) {
+                                    run(`audio:${backend.id}`, () =>
+                                      gateway.setSessionAudio!(
+                                        backend.id,
+                                        !sessionAudio.allowed,
+                                      ),
+                                    );
+                                  }
+                                }}
+                                onFocus={() => {
+                                  interaction.current++;
+                                }}
+                              >
+                                {sessionAudio.allowed ? (
+                                  <Volume2 aria-hidden="true" />
+                                ) : (
+                                  <VolumeX aria-hidden="true" />
+                                )}
+                              </button>
+                            )}
+                            {sessionMic && gateway.setSessionMicrophone && (
+                              <button
+                                type="button"
+                                className="launcher-group-quick"
+                                data-muted={!sessionMic.allowed || undefined}
+                                data-live={
+                                  (sessionMic.allowed &&
+                                    sessionMic.capturing) ||
+                                  undefined
+                                }
+                                aria-label={t.launcher.micQuickAria(
+                                  label,
+                                  sessionMic.allowed,
+                                  sessionMic.capturing,
+                                )}
+                                aria-pressed={sessionMic.allowed}
+                                title={
+                                  sessionMic.error
+                                    ? `${t.remoteMenu.forwardMicrophone} · ${sessionMic.error}`
+                                    : sessionMic.allowed && sessionMic.capturing
+                                      ? t.launcher.micLiveTooltip
+                                      : sessionMic.allowed
+                                        ? t.launcher.micOnTooltip
+                                        : t.launcher.micOffTooltip
+                                }
+                                disabled={pending.has(`mic:${backend.id}`)}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (!pending.has(`mic:${backend.id}`)) {
+                                    run(`mic:${backend.id}`, () =>
+                                      gateway.setSessionMicrophone!(
+                                        backend.id,
+                                        !sessionMic.allowed,
+                                      ),
+                                    );
+                                  }
+                                }}
+                                onFocus={() => {
+                                  interaction.current++;
+                                }}
+                              >
+                                {sessionMic.allowed ? (
+                                  <Mic aria-hidden="true" />
+                                ) : (
+                                  <MicOff aria-hidden="true" />
+                                )}
+                                {sessionMic.allowed && sessionMic.capturing && (
+                                  <span
+                                    className="launcher-quick-live-dot"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        )}
                         <button
                           type="button"
-                          className="launcher-group-connect"
-                          aria-label={t.launcher.connectRemoteAria(label)}
-                          disabled={pending.has(backend.id)}
+                          className="launcher-group-menu"
+                          data-remote-menu={backend.id}
+                          id={`${id}-menu-${backend.id}`}
+                          aria-label={t.launcher.remoteMenuAria(label)}
+                          aria-haspopup="dialog"
+                          aria-expanded={menuId === backend.id}
+                          aria-controls={
+                            menuId === backend.id
+                              ? `${id}-remote-menu`
+                              : undefined
+                          }
                           onClick={(event) => {
                             event.stopPropagation();
-                            if (!pending.has(backend.id)) {
-                              setSelectedOfflineId(backend.id);
-                              run(backend.id, () =>
-                                profiles.connect(backend.id),
-                              );
+                            if (menuId === backend.id && !targetId) {
+                              dismissRemoteMenu();
+                            } else {
+                              setTargetId(null);
+                              openRemoteMenu(backend.id);
                             }
                           }}
                           onFocus={() => {
                             interaction.current++;
-                            if (multiOfflineChoice)
-                              setSelectedOfflineId(backend.id);
                           }}
                         >
-                          {pending.has(backend.id)
-                            ? t.launcher.primaryConnecting
-                            : t.launcher.connectAction}
+                          <Ellipsis aria-hidden="true" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="launcher-group-menu"
-                        data-remote-menu={backend.id}
-                        id={`${id}-menu-${backend.id}`}
-                        aria-label={t.launcher.remoteMenuAria(label)}
-                        aria-haspopup="dialog"
-                        aria-expanded={menuId === backend.id}
-                        aria-controls={
-                          menuId === backend.id
-                            ? `${id}-remote-menu`
-                            : undefined
-                        }
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          if (menuId === backend.id && !targetId) {
-                            dismissRemoteMenu();
-                          } else {
-                            setTargetId(null);
-                            openRemoteMenu(backend.id);
-                          }
-                        }}
-                        onFocus={() => {
-                          interaction.current++;
-                        }}
-                      >
-                        <Ellipsis aria-hidden="true" />
-                      </button>
-                    </div>
-                    {items.length > 0 && (
-                      <div
-                        id={`${id}-items-${backend.id}`}
-                        role="listbox"
-                        aria-labelledby={`${id}-group-${backend.id}`}
-                      >
-                        {items.map(renderRow)}
                       </div>
-                    )}
-                  </section>
-                ))
+                      {items.length > 0 && (
+                        <div
+                          id={`${id}-items-${backend.id}`}
+                          role="listbox"
+                          aria-labelledby={`${id}-group-${backend.id}`}
+                        >
+                          {items.map(renderRow)}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })
               )}
               {!visible.length &&
                 !composing &&

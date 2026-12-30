@@ -68,6 +68,85 @@ impl Runtime {
                     .stop(connection, request.id, attachment, generation)?;
                 self.clear_microphone_routes(Some(connection), Some(attachment));
             }
+            Command::StartSessionMicrophone { profile } => {
+                if self.session_microphone.is_none() {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(
+                                ErrorCode::Unavailable,
+                                "session virtual microphone is not enabled on this host",
+                            ),
+                        },
+                    );
+                    return Ok(true);
+                }
+                if !self.authority.allowed() {
+                    self.control_event(
+                        connection,
+                        ServerEvent::Error {
+                            request_id: request.id,
+                            attachment: None,
+                            error: Self::failure(
+                                ErrorCode::Unavailable,
+                                "remote session is not currently allowed",
+                            ),
+                        },
+                    );
+                    return Ok(true);
+                }
+                let (generation, route, displaced) = self
+                    .session_microphone
+                    .as_mut()
+                    .expect("checked above")
+                    .start(connection, profile)?;
+                if let Some(old) = displaced {
+                    self.clear_microphone_routes(Some(old.connection), Some(old.attachment));
+                    self.control_event(
+                        old.connection,
+                        ServerEvent::SessionMicrophoneStopped {
+                            request_id: None,
+                            generation: old.generation,
+                            reason: Some(Self::failure(
+                                ErrorCode::Busy,
+                                "another controller started session microphone",
+                            )),
+                        },
+                    );
+                }
+                if let Some(client) = self.clients.get(&connection) {
+                    client.microphone.send_replace(Some(route));
+                    self.control_event(
+                        connection,
+                        ServerEvent::SessionMicrophoneStarted {
+                            request_id: request.id,
+                            generation,
+                            profile,
+                        },
+                    );
+                } else if let Some(session_mic) = self.session_microphone.as_mut() {
+                    let _ = session_mic.stop(connection, generation);
+                }
+            }
+            Command::StopSessionMicrophone { generation } => {
+                if let Some(session_mic) = self.session_microphone.as_mut() {
+                    session_mic.stop(connection, generation)?;
+                }
+                self.clear_microphone_routes(
+                    Some(connection),
+                    Some(anyremote_session::audio::SESSION_MICROPHONE_ATTACHMENT),
+                );
+                self.control_event(
+                    connection,
+                    ServerEvent::SessionMicrophoneStopped {
+                        request_id: Some(request.id),
+                        generation,
+                        reason: None,
+                    },
+                );
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -90,16 +169,42 @@ impl Runtime {
             .cancel_matching(Some(connection), Some(attachment));
         self.clear_microphone_routes(Some(connection), Some(attachment));
     }
-    pub(super) fn cancel_microphone_connection(&self, connection: u64) {
+    pub(super) fn cancel_microphone_connection(&mut self, connection: u64) {
         self.microphone.cancel_matching(Some(connection), None);
+        if let Some(session_mic) = self.session_microphone.as_mut() {
+            let _ = session_mic.cancel_connection(connection);
+        }
         self.clear_microphone_routes(Some(connection), None);
     }
-    pub(super) fn cancel_microphone_all(&self) {
+    pub(super) fn cancel_microphone_all(&mut self) {
         self.microphone.cancel_matching(None, None);
+        if let Some(session_mic) = self.session_microphone.as_mut()
+            && let Some(old) = session_mic.cancel_all()
+        {
+            self.control_event(
+                old.connection,
+                ServerEvent::SessionMicrophoneStopped {
+                    request_id: None,
+                    generation: old.generation,
+                    reason: None,
+                },
+            );
+        }
         self.clear_microphone_routes(None, None);
     }
 
     pub(super) fn advance_microphone(&mut self) {
+        if let Some(active) = self
+            .session_microphone
+            .as_mut()
+            .and_then(|m| m.poll_demand_changed())
+        {
+            crate::diagnostic!("session microphone demand changed: active={active}");
+            let ids: Vec<u64> = self.clients.keys().copied().collect();
+            for conn in ids {
+                self.control_event(conn, ServerEvent::MicrophoneDemand { active });
+            }
+        }
         if let Some(scope) = self.microphone.scope() {
             match self.retained_microphone_family(scope.connection, scope.attachment) {
                 Ok((_, family)) => self.microphone.refresh(family),

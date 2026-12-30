@@ -118,6 +118,7 @@ export function RemoteMenu({
   const trays = showTrays
     ? trayIcons.filter((item) => item.backendId === backend.id)
     : [];
+  const micError = online ? (backend.sessionMicrophone?.error ?? null) : null;
   const connect = backend.status === 'offline' && onConnect;
   const disconnect = backend.status !== 'offline' && onDisconnect;
   const statusOnly =
@@ -274,6 +275,11 @@ export function RemoteMenu({
             </div>
           );
         })}
+        {micError && (
+          <p role="alert" className="remote-menu-note remote-mic-error">
+            {t.remoteMenu.forwardMicrophone} · {micError}
+          </p>
+        )}
         {(connect || disconnect || onEdit) && (
           <div className="remote-menu-commands">
             {connect && (

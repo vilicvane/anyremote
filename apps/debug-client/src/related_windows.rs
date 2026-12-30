@@ -843,7 +843,9 @@ mod placement_tests {
                 host_build: None,
                 app_audio: false,
                 app_audio_opus10: false,
+                session_audio: false,
                 microphone: false,
+                microphone_session: false,
             },
             now,
         )
@@ -954,7 +956,9 @@ mod placement_tests {
                 host_build: None,
                 app_audio: false,
                 app_audio_opus10: false,
+                session_audio: false,
                 microphone: false,
+                microphone_session: false,
             },
             now,
         )

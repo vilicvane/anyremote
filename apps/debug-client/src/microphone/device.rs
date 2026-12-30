@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
-use anyremote_session::{AudioSender, audio::PcmFrame};
-use anyremote_windows_audio::{Cancellation, Capture, Processing, Source};
-use anyremote_windows_audio_render::split_capture;
+use anyremote_session::{
+    AudioSender,
+    audio::{AudioPacket, AudioProfile},
+};
+use anyremote_windows_audio::{Cancellation, Capture, Processing, Source, StopReason};
+use anyremote_windows_audio_render::AppEncoder;
 use std::{
     ops::ControlFlow,
     sync::{Arc, Condvar, Mutex},
@@ -24,7 +27,7 @@ pub(crate) struct Uplink {
     pub(crate) connection_id: u64,
     permission: Arc<Permission>,
     live: watch::Receiver<bool>,
-    packets: mpsc::Receiver<(Instant, PcmFrame)>,
+    packets: mpsc::Receiver<(Instant, AudioPacket)>,
 }
 struct Permission {
     device: Cancellation,
@@ -65,7 +68,8 @@ impl Uplink {
         *self.permission.bound.lock().unwrap() = true;
         self.permission.changed.notify_all();
         // One acknowledgement can take longer than a capture period. Bound
-        // in-flight packets to the link's independent PCM stream credit.
+        // in-flight uni-stream packets while preferring low-latency redundant
+        // Opus datagrams (`ARO2`) whenever supported.
         let mut writes = tokio::task::JoinSet::new();
         while *self.live.borrow() {
             tokio::select! {
@@ -77,11 +81,16 @@ impl Uplink {
                     if deadline <= Instant::now() {
                         continue;
                     }
+                    if matches!(frame, AudioPacket::Opus { .. })
+                        && sender.try_send_datagram(&frame).unwrap_or(false)
+                    {
+                        continue;
+                    }
                     let mut permission = self.live.clone();
                     let started = tokio::select! {
                         biased;
                         _ = permission.changed() => break,
-                        result = sender.start(&frame, deadline) => result,
+                        result = sender.start_app(&frame, deadline) => result,
                     };
                     let Ok(acknowledgement) = started else { continue };
                     writes.spawn(async move {
@@ -107,6 +116,26 @@ impl Device {
         generation: u64,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(Self, Uplink)> {
+        Self::open_with_profile(
+            connection_id,
+            attachment,
+            generation,
+            AudioProfile::Pcm,
+            None,
+            false,
+            wake,
+        )
+    }
+
+    pub fn open_with_profile(
+        connection_id: u64,
+        attachment: u64,
+        generation: u64,
+        profile: AudioProfile,
+        device_id: Option<String>,
+        follow_default_hotswap: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(Self, Uplink)> {
         let (allowed, live) = watch::channel(true);
         let permission = Arc::new(Permission {
             device: Cancellation::new()?,
@@ -114,7 +143,7 @@ impl Device {
             bound: Mutex::new(false),
             changed: Condvar::new(),
         });
-        let (out, packets) = mpsc::channel(4);
+        let (out, packets) = mpsc::channel(8);
         let status = Arc::new(Mutex::new(Status::Opening));
         let observed = status.clone();
         let grant = permission.clone();
@@ -128,44 +157,72 @@ impl Device {
                     if !grant.wait_for_transport() {
                         return Ok(());
                     }
-                    let mut capture =
-                        Capture::open(Source::DefaultMicrophone, Processing::Communications)?;
-                    if !*grant.live.borrow() {
-                        return Ok(());
-                    }
-                    *observed.lock().unwrap() = Status::Ready;
-                    wake();
-                    let mut sequence = 1;
-                    let mut error = None;
-                    let reason = capture.run(&grant.device, |packet| {
+                    let mut encoder = AppEncoder::new(attachment, generation, profile)?;
+                    let mut ready_reported = false;
+                    let mut mark_next_discontinuity = false;
+
+                    loop {
                         if !*grant.live.borrow() {
-                            return ControlFlow::Break(());
+                            return Ok(());
                         }
-                        match split_capture(attachment, generation, &mut sequence, &packet) {
-                            Ok(frames) => {
-                                let deadline = Instant::now() + Duration::from_millis(100);
-                                for frame in frames {
-                                    if let Err(mpsc::error::TrySendError::Closed(_)) =
-                                        out.try_send((deadline, frame))
-                                    {
-                                        return ControlFlow::Break(());
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                error = Some(e);
+                        let source = match &device_id {
+                            Some(id) => Source::Microphone(id.clone()),
+                            None => Source::DefaultMicrophone,
+                        };
+                        let mut capture = Capture::open(source, Processing::Communications)?;
+                        if !*grant.live.borrow() {
+                            return Ok(());
+                        }
+                        if !ready_reported {
+                            *observed.lock().unwrap() = Status::Ready;
+                            ready_reported = true;
+                            wake();
+                        }
+                        let mut error = None;
+                        let reason = capture.run(&grant.device, |mut packet| {
+                            if !*grant.live.borrow() {
                                 return ControlFlow::Break(());
                             }
+                            if mark_next_discontinuity {
+                                packet.discontinuity = true;
+                                mark_next_discontinuity = false;
+                            }
+                            let now = Instant::now();
+                            match encoder.encode(&packet, now) {
+                                Ok(frames) => {
+                                    let deadline = now + Duration::from_millis(100);
+                                    for (_, frame) in frames {
+                                        if let Err(mpsc::error::TrySendError::Closed(_)) =
+                                            out.try_send((deadline, frame))
+                                        {
+                                            return ControlFlow::Break(());
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error = Some(e);
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                            ControlFlow::Continue(())
+                        })?;
+                        if let Some(error) = error {
+                            return Err(error);
                         }
-                        ControlFlow::Continue(())
-                    })?;
-                    if let Some(error) = error {
-                        return Err(error);
-                    }
-                    if *grant.live.borrow() {
+                        if !*grant.live.borrow() {
+                            return Ok(());
+                        }
+                        if follow_default_hotswap
+                            && device_id.is_none()
+                            && reason == StopReason::DeviceChanged
+                        {
+                            // Smoothly follow Windows default communications device changes
+                            // (e.g. plugging/unplugging a Bluetooth or USB headset).
+                            mark_next_discontinuity = true;
+                            continue;
+                        }
                         return Err(anyhow!("microphone capture ended: {reason:?}"));
                     }
-                    Ok(())
                 })();
                 grant.stop();
                 *observed.lock().unwrap() = Status::Ended(result.map_err(|e| e.to_string()));

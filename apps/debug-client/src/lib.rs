@@ -193,6 +193,8 @@ mod viewport;
 mod viewport_state;
 
 #[cfg(windows)]
+pub use anyremote_windows_audio::{MicrophoneDevice, list_microphones};
+#[cfg(windows)]
 pub use anyremote_windows_exchange::Action as EmbeddedExchange;
 #[cfg(windows)]
 pub use client::run;

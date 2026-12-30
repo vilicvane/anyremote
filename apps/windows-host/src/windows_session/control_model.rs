@@ -136,4 +136,14 @@ impl AgentConfig {
             self.session.session_id, self.run_id
         )
     }
+
+    /// Run-scoped named pipe created by Session 0 for `[MS-RDPEAI]` `AUDIO_INPUT`
+    /// demand notifications and decoded PCM injection from the user-session host.
+    #[allow(dead_code)]
+    pub fn audio_input_pipe_name(&self) -> String {
+        format!(
+            r"\\.\pipe\AnyRemote.AudioInput.{}.{}",
+            self.session.session_id, self.run_id
+        )
+    }
 }

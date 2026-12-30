@@ -1300,11 +1300,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
             }) => {
                 let needs_restart = !config.enabled
                     || run.config_snapshot.effective_listen_address()
-                        != config.effective_listen_address()
-                    || run.config_snapshot.allow_app_audio != config.allow_app_audio
-                    || run.config_snapshot.allow_clipboard_exchange
-                        != config.allow_clipboard_exchange
-                    || run.config_snapshot.allow_passkey != config.allow_passkey;
+                        != config.effective_listen_address();
                 if needs_restart {
                     let ActiveChild::Exclusive { run, .. } = active.take().unwrap() else {
                         unreachable!()

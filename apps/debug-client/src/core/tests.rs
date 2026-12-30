@@ -2030,7 +2030,9 @@ fn video_config_negotiates_hevc_and_arv2_and_downgrades_cleanly_to_h264() {
             host_build: None,
             app_audio: false,
             app_audio_opus10: false,
+            session_audio: false,
             microphone: false,
+            microphone_session: false,
         },
         now,
     )
@@ -2119,7 +2121,9 @@ fn welcome_with_client_identity_reports_hostname() {
             host_build: None,
             app_audio: false,
             app_audio_opus10: false,
+            session_audio: false,
             microphone: false,
+            microphone_session: false,
         },
         now,
     )
@@ -2143,4 +2147,96 @@ fn welcome_with_client_identity_reports_hostname() {
         now,
     )
     .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn session_microphone_follows_demand_respects_mute_and_avoids_retry_loop_on_error() {
+    use crate::microphone::Microphone;
+    use anyremote_session::audio::AudioProfile;
+    use std::sync::Arc;
+
+    let mut core = active();
+    core.microphone = true;
+    core.microphone_session = true;
+    // Legacy per-window microphone target is superseded by session microphone.
+    assert_eq!(Microphone::attachment(&core), None);
+
+    let mut mic = Microphone::default();
+    let (send, _rx) = tokio::sync::mpsc::channel(4);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+    // When muted (default false), remote demand must NOT start session capture.
+    mic.server(&ServerEvent::MicrophoneDemand { active: true });
+    assert!(mic.session_demanded());
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(core.take_effects().is_empty());
+
+    // Allowing microphone while demand is active immediately sends StartSessionMicrophone.
+    mic.configure_session(true, None);
+    mic.tick(&mut core, &send, &wake).unwrap();
+    let start_req = core
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Control(c)
+                if matches!(
+                    c.command,
+                    Command::StartSessionMicrophone {
+                        profile: AudioProfile::Opus10
+                    }
+                ) =>
+            {
+                Some(c.id)
+            }
+            _ => None,
+        })
+        .expect("StartSessionMicrophone sent when allowed and demanded");
+
+    // Host error surfaces session_error and suppresses tight retries until next toggle/demand.
+    mic.server(&ServerEvent::Error {
+        request_id: start_req,
+        attachment: None,
+        error: Failure {
+            code: ErrorCode::SessionUnavailable,
+            message: "session mic busy".into(),
+        },
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert_eq!(mic.session_error().as_deref(), Some("session mic busy"));
+    assert!(core.take_effects().is_empty());
+
+    // Toggling off and back on clears the error and re-requests StartSessionMicrophone.
+    mic.configure_session(false, None);
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert_eq!(mic.session_error(), None);
+    mic.configure_session(true, None);
+    mic.tick(&mut core, &send, &wake).unwrap();
+    let retry_req = core
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Control(c) if matches!(c.command, Command::StartSessionMicrophone { .. }) => {
+                Some(c.id)
+            }
+            _ => None,
+        })
+        .expect("StartSessionMicrophone retried after explicit re-enable");
+
+    // Revoking demand before SessionMicrophoneStarted arrives cleanly stops the late generation.
+    mic.server(&ServerEvent::MicrophoneDemand { active: false });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(!mic.session_demanded());
+    assert!(core.take_effects().is_empty());
+
+    mic.server(&ServerEvent::SessionMicrophoneStarted {
+        request_id: retry_req,
+        generation: 7,
+        profile: AudioProfile::Opus10,
+    });
+    mic.tick(&mut core, &send, &wake).unwrap();
+    assert!(core.take_effects().iter().any(|e| matches!(
+        e,
+        Effect::Control(c) if c.command == Command::StopSessionMicrophone { generation: 7 }
+    )));
 }

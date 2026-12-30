@@ -166,6 +166,10 @@ pub(crate) struct Profile {
     pub address: SocketAddr,
     pub identity_path: PathBuf,
     pub auto_connect: bool,
+    #[serde(default = "auto_connect_default")]
+    pub allow_audio: bool,
+    #[serde(default = "auto_connect_default")]
+    pub allow_microphone: bool,
     #[serde(default)]
     pub appearance: RemoteAppearance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -191,6 +195,8 @@ pub(crate) struct ProfileDraft {
     pub identity_path: PathBuf,
     #[serde(default = "auto_connect_default")]
     pub auto_connect: bool,
+    #[serde(default = "auto_connect_default")]
+    pub allow_microphone: bool,
     #[serde(default)]
     pub appearance: Option<RemoteAppearance>,
 }
@@ -242,6 +248,8 @@ impl ProfileDraft {
             address,
             identity_path: self.identity_path,
             auto_connect: self.auto_connect,
+            allow_audio: true,
+            allow_microphone: self.allow_microphone,
             appearance,
             mapped_tray_icons: Vec::new(),
         })
@@ -391,6 +399,8 @@ impl ProfileStore {
             fallback_appearance,
         )?;
         if let Some(i) = index {
+            profile.allow_audio = profiles[i].allow_audio;
+            profile.allow_microphone = profiles[i].allow_microphone;
             profile
                 .mapped_tray_icons
                 .clone_from(&profiles[i].mapped_tray_icons);
@@ -419,6 +429,44 @@ impl ProfileStore {
         }
         self.write(profiles)?;
         Ok(profile)
+    }
+
+    pub(crate) fn set_allow_audio(&self, id: &str, allow_audio: bool) -> Result<bool, String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        let mut profiles = self.read()?;
+        let Some(profile) = profiles.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        if profile.allow_audio == allow_audio {
+            return Ok(true);
+        }
+        profile.allow_audio = allow_audio;
+        self.write(profiles)?;
+        Ok(true)
+    }
+
+    pub(crate) fn set_allow_microphone(
+        &self,
+        id: &str,
+        allow_microphone: bool,
+    ) -> Result<bool, String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        let mut profiles = self.read()?;
+        let Some(profile) = profiles.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        if profile.allow_microphone == allow_microphone {
+            return Ok(true);
+        }
+        profile.allow_microphone = allow_microphone;
+        self.write(profiles)?;
+        Ok(true)
     }
 
     pub(crate) fn set_mapped_tray_icons(

@@ -415,6 +415,9 @@ pub(crate) struct AppNameCache {
     /// synchronous Shell COM `SHGetPropertyStoreForWindow` on every desktop
     /// window on every WinEvent.
     window_aumids: HashMap<(u64, usize), (Option<String>, Instant)>,
+    /// Cached `FOLDERID_AppsFolder` display names for packaged AUMIDs observed
+    /// on `ApplicationFrameWindow` before `CoreWindow` attaches.
+    aumid_names: HashMap<String, Option<String>>,
 }
 
 impl AppNameCache {
@@ -486,6 +489,18 @@ impl AppNameCache {
         Some(resolved)
     }
 
+    fn resolve_packaged_aumid_name(&mut self, aumid: &str) -> Option<String> {
+        if let Some(cached) = self.aumid_names.get(aumid) {
+            return cached.clone();
+        }
+        let resolved = apps_folder_display_name(aumid);
+        if self.aumid_names.len() >= MAX_CACHE_ENTRIES {
+            self.aumid_names.clear();
+        }
+        self.aumid_names.insert(aumid.to_owned(), resolved.clone());
+        resolved
+    }
+
     pub(crate) fn resolve_identity(
         &mut self,
         target: &TrackedWindow,
@@ -498,8 +513,23 @@ impl AppNameCache {
             process.as_ref().and_then(|p| p.process_aumid.as_deref()),
             process.as_ref().and_then(|p| p.image_path.as_deref()),
         );
+        // UWP ApplicationFrameWindow exposes its packaged AUMID on creation
+        // before CoreWindow attaches. Prefer its real AppsFolder display name
+        // over "Application Frame Host".
+        let packaged_window_name = if process
+            .as_ref()
+            .and_then(|p| p.process_aumid.as_ref())
+            .is_none()
+        {
+            window_aumid
+                .as_deref()
+                .filter(|id| is_packaged_aumid(id))
+                .and_then(|id| self.resolve_packaged_aumid_name(id))
+        } else {
+            None
+        };
         ResolvedIdentity {
-            app_name: process.and_then(|p| p.app_name),
+            app_name: packaged_window_name.or_else(|| process.and_then(|p| p.app_name)),
             app_group_id,
         }
     }

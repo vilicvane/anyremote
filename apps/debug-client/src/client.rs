@@ -179,10 +179,15 @@ struct Client {
 mod pointer;
 use pointer::PointerRoute;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct DirectoryState {
+    audio_session_supported: bool,
     microphone_attachment: Option<u64>,
     microphone_enabled: bool,
+    microphone_session_supported: bool,
+    microphone_demanded: bool,
+    microphone_capturing: bool,
+    microphone_error: Option<String>,
     exchange_attachment: Option<u64>,
     session: Option<u64>,
     connection: Option<u64>,
@@ -423,8 +428,13 @@ impl Client {
             })
             .map(|a| SelectionTarget::from(a.target));
         let state = DirectoryState {
+            audio_session_supported: self.core.app_audio,
             microphone_attachment: crate::microphone::Microphone::attachment(&self.core),
             microphone_enabled: self.microphone.enabled(),
+            microphone_session_supported: self.core.microphone_session,
+            microphone_demanded: self.microphone.session_demanded(),
+            microphone_capturing: self.microphone.session_capturing(),
+            microphone_error: self.microphone.session_error(),
             exchange_attachment: self.core.exchange_attachment(),
             session: self.core.connection_id.and(self.core.session),
             connection: self.core.connection_id,
@@ -630,7 +640,7 @@ impl Client {
             }
             self.shown = current;
         }
-        if self.last_directory != Some(state) || self.directory_dirty {
+        if self.last_directory.as_ref() != Some(&state) || self.directory_dirty {
             observer(EmbeddedEvent::Directory(Box::new(EmbeddedDirectory {
                 input_desktop: self.core.input_desktop,
                 desktop_ready_revision: self.core.desktop_ready_revision,
@@ -656,8 +666,13 @@ impl Client {
                 mapped_window: current.and_then(SelectionTarget::window),
                 mapped_display: current.and_then(SelectionTarget::display),
                 exchange_attachment: state.exchange_attachment,
+                audio_session_supported: state.audio_session_supported,
                 microphone_attachment: state.microphone_attachment,
                 microphone_enabled: state.microphone_enabled,
+                microphone_session_supported: state.microphone_session_supported,
+                microphone_demanded: state.microphone_demanded,
+                microphone_capturing: state.microphone_capturing,
+                microphone_error: state.microphone_error.clone(),
                 tray_icons_supported: self.core.tray_icons_supported,
                 tray_icons: self.core.tray_icons.clone(),
                 host_protocol_version: self.core.host_protocol_version,
@@ -2176,6 +2191,14 @@ impl Client {
                     }
                     observer(EmbeddedEvent::Reply { id, result });
                 }
+            }
+            Incoming::ConfigureSessionAudio { allowed } => {
+                self.audio.set_speaker_allowed(allowed);
+                self.directory_dirty = true;
+            }
+            Incoming::ConfigureSessionMicrophone { allowed, device_id } => {
+                self.microphone.configure_session(allowed, device_id);
+                self.directory_dirty = true;
             }
             Incoming::Microphone {
                 id,

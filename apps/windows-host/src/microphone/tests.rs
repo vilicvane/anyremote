@@ -84,35 +84,37 @@ fn hidden() -> Window {
     })
 }
 
-fn route(target: TrackedWindow) -> Route {
-    Route {
+fn route(target: TrackedWindow) -> (Route, Arc<Shared>) {
+    let shared = Arc::new(Shared {
+        output: Playback::new().unwrap(),
+        ingress: Mutex::new(Ingress::default()),
+        family: RwLock::new(vec![target.clone()]),
+        target,
+        ready: AtomicBool::new(true),
+    });
+    let route = Route {
         scope: scope(),
-        shared: Arc::new(Shared {
-            output: Playback::new().unwrap(),
-            ingress: Mutex::new(Ingress::default()),
-            family: RwLock::new(vec![target.clone()]),
-            target,
-            ready: AtomicBool::new(true),
-        }),
-    }
+        backend: RouteBackend::Legacy(Arc::clone(&shared)),
+    };
+    (route, shared)
 }
 
 #[test]
 fn hidden_nonforeground_route_rejects_real_pcm_without_opening_a_device() {
     let window = hidden();
     let tracker = WindowTracker::new().unwrap();
-    let route = route(tracker.track(window.0).unwrap());
+    let (route, shared) = route(tracker.track(window.0).unwrap());
     assert!(route.push(frame(1)).is_err());
     assert!(!route.live());
-    assert_eq!(route.shared.output.rendered_frames(), 0);
-    assert!(route.shared.output.push(&[0; 4]).is_err());
+    assert_eq!(shared.output.rendered_frames(), 0);
+    assert!(shared.output.push(&[0; 4]).is_err());
 }
 
 #[test]
 fn cloned_route_stops_immediately_but_terminal_reply_waits_for_original_worker_exit() {
     let window = hidden();
     let tracker = WindowTracker::new().unwrap();
-    let route = route(tracker.track(window.0).unwrap());
+    let (route, shared) = route(tracker.track(window.0).unwrap());
     let retained = route.clone();
     let mut microphone = Microphone::new().unwrap();
     let (release, waiting) = mpsc::channel();
@@ -123,6 +125,7 @@ fn cloned_route_stops_immediately_but_terminal_reply_waits_for_original_worker_e
     });
     microphone.slot = Some(Slot {
         route: route.clone(),
+        shared,
         request: None,
         stop_request: None,
         thread,

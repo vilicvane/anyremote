@@ -376,6 +376,7 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         passkey: false,
         app_audio: false,
         microphone_endpoint: None,
+        audio_input_pipe: None,
         text_service: None,
         launchers: None,
         session_control: None,
@@ -436,6 +437,20 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
                     "invalid render endpoint ID"
                 );
                 settings.microphone_endpoint = Some(id);
+            }
+            "--audio-input-pipe" => {
+                ensure!(
+                    settings.audio_input_pipe.is_none(),
+                    "audio input pipe already supplied"
+                );
+                let pipe = args
+                    .next()
+                    .context("--audio-input-pipe needs a Session 0 named pipe path")?;
+                ensure!(
+                    !pipe.is_empty() && pipe.len() <= 512 && !pipe.contains('\0'),
+                    "invalid audio input pipe path"
+                );
+                settings.audio_input_pipe = Some(pipe);
             }
             "--input-broker" => {
                 ensure!(

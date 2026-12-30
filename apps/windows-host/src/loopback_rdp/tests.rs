@@ -94,7 +94,7 @@ fn rdpdr_sink_completes_core_handshake_with_zero_redirected_devices() {
 
 #[test]
 fn client_info_pdu_sets_autologon_and_enables_rdpsnd_redirection() {
-    let pdu = build_client_info_pdu();
+    let pdu = build_client_info_pdu(false);
     // SEC_INFO_PKT = 0x0040
     assert_eq!(read_u16_le(&pdu, 0), 0x0040);
     // INFO_AUTOLOGON = 0x00000008 must be set.
@@ -103,10 +103,15 @@ fn client_info_pdu_sets_autologon_and_enables_rdpsnd_redirection() {
     // Neither INFO_NOAUDIOPLAYBACK (0x80000) nor INFO_REMOTECONSOLEAUDIO (0x2000) is set.
     assert_eq!(flags & 0x0008_0000, 0);
     assert_eq!(flags & 0x0000_2000, 0);
+    assert_eq!(flags & 0x0020_0000, 0);
     // cbDomain, cbUserName, cbPassword must all be 0 (delegated by CredSSP).
     assert_eq!(read_u16_le(&pdu, 12), 0);
     assert_eq!(read_u16_le(&pdu, 14), 0);
     assert_eq!(read_u16_le(&pdu, 16), 0);
+
+    // With audio capture enabled, INFO_AUDIOCAPTURE (0x00200000) must be set.
+    let with_mic = build_client_info_pdu(true);
+    assert_ne!(read_u32_le(&with_mic, 8) & 0x0020_0000, 0);
 }
 
 #[test]
