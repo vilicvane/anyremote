@@ -201,7 +201,6 @@ impl Bitmap {
         ];
 
         let (
-            backdrop,
             panel_bg,
             panel_border,
             divider,
@@ -214,11 +213,9 @@ impl Bitmap {
             preview_border,
             search_icon_rgb,
             shadow_alpha,
-            glow_alpha,
         ) = if light {
             (
-                [232.0f32, 236.0, 243.0],
-                [255.0, 255.0, 255.0],
+                [255.0f32, 255.0, 255.0],
                 [206.0, 213.0, 226.0],
                 [226.0, 231.0, 240.0],
                 [236.0, 242.0, 251.0],
@@ -229,14 +226,12 @@ impl Bitmap {
                 [244.0, 247.0, 251.0],
                 [216.0, 223.0, 234.0],
                 [108.0, 117.0, 132.0],
-                0.15f32,
-                0.09f32,
+                0.20f32,
             )
         } else {
             (
-                [24.0f32, 26.0, 31.0],
-                [35.0, 38.0, 46.0],
-                [59.0, 65.0, 78.0],
+                [35.0f32, 38.0, 46.0],
+                [64.0, 70.0, 84.0],
                 [50.0, 55.0, 66.0],
                 [49.0, 54.0, 66.0],
                 [52.0, 57.0, 69.0],
@@ -247,43 +242,24 @@ impl Bitmap {
                 [62.0, 68.0, 82.0],
                 [148.0, 158.0, 176.0],
                 0.42f32,
-                0.11f32,
             )
         };
 
-        // 1. Backdrop with subtle top-center ambient accent glow.
-        let glow_cx = wf * 0.5;
-        let glow_cy = hf * 0.12;
-        let glow_rx = (wf * 0.65).max(1.0);
-        let glow_ry = (hf * 0.65).max(1.0);
-        for y in 0..height {
-            let dy = (y as f32 + 0.5 - glow_cy) / glow_ry;
-            for x in 0..width {
-                let dx = (x as f32 + 0.5 - glow_cx) / glow_rx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let t = (1.0 - dist).clamp(0.0, 1.0);
-                let g = t * t * glow_alpha;
-                let rgb = mix3(backdrop, accent, g);
-                let off = ((y * width + x) * 4) as usize;
-                pixels[off..off + 4].copy_from_slice(&[
-                    rgb[2].round() as u8,
-                    rgb[1].round() as u8,
-                    rgb[0].round() as u8,
-                    255,
-                ]);
-            }
-        }
+        // 1. Fully transparent outer canvas (`GUID_WICPixelFormat32bppPBGRA` in
+        //    Windows 11 `uDWM.dll` composites premultiplied alpha directly over
+        //    the taskbar flyout's Acrylic surface without any rectangular box).
+        pixels.fill(0);
 
-        // 2. Floating Launcher card with soft drop shadow and crisp border.
-        let px0 = (wf * 0.065).round();
-        let py0 = (hf * 0.075).round();
-        let px1 = wf - px0;
-        let py1 = hf - py0;
+        // 2. Floating rounded Launcher card with translucent drop shadow and crisp border.
+        let px0 = (wf * 0.03).round().max(2.0);
+        let py0 = (hf * 0.035).round().max(2.0);
+        let px1 = (wf - px0).max(px0 + 8.0);
+        let py1 = (hf - (hf * 0.055).round().max(3.0)).max(py0 + 8.0);
         let pw = (px1 - px0).max(8.0);
         let ph = (py1 - py0).max(8.0);
         let pr = (hf * 0.055).clamp(3.0, 12.0);
-        let shadow_blur = (hf * 0.045).clamp(2.0, 10.0);
-        let shadow_dy = (hf * 0.018).clamp(1.0, 4.0);
+        let shadow_blur = (hf * 0.036).clamp(1.5, 9.0);
+        let shadow_dy = (hf * 0.015).clamp(1.0, 3.5);
         draw_shadow_rounded_rect(
             pixels,
             width,
@@ -624,9 +600,9 @@ impl Bitmap {
             let search_text_x0 = (glass_cx + glass_r + (pw * 0.03).clamp(4.0, 10.0)).round() as i32;
             let search_text_rect = RECT {
                 left: search_text_x0,
-                top: py0.round() as i32,
+                top: (py0 + 2.0).round() as i32,
                 right: (px1 - inner_pad).round() as i32,
-                bottom: search_y1.round() as i32,
+                bottom: (search_y1 - 1.0).round() as i32,
             };
             let search_font_px = -((search_h * 0.37).round().clamp(9.0, 18.0) as i32);
             let search_color = if light {
@@ -646,10 +622,19 @@ impl Bitmap {
                     search_color,
                 )],
             );
-            // GDI DrawTextW clears the alpha byte on pixels it touches; restore
-            // opaque alpha across the entire 32-bit DIB for DWM.
-            for px in pixels.as_chunks_mut::<4>().0 {
-                px[3] = 255;
+            // GDI DrawTextW clears the alpha byte on pixels it touches.
+            // Restore opaque alpha ONLY inside `search_text_rect` (which lies
+            // strictly inside the opaque Launcher panel) so the outer margin,
+            // drop shadow, and anti-aliased corners preserve premultiplied alpha.
+            let rx0 = (search_text_rect.left.max(0) as u32).min(width);
+            let ry0 = (search_text_rect.top.max(0) as u32).min(height);
+            let rx1 = (search_text_rect.right.max(0) as u32).min(width);
+            let ry1 = (search_text_rect.bottom.max(0) as u32).min(height);
+            for y in ry0..ry1 {
+                for x in rx0..rx1 {
+                    let off = ((y * width + x) * 4) as usize;
+                    pixels[off + 3] = 255;
+                }
             }
         } else {
             // Tiny thumbnail fallback: clean search bar pill without text.
@@ -861,23 +846,27 @@ fn rgb_colorref(rgb: [u8; 3]) -> COLORREF {
 }
 
 fn blend_pixel(pixels: &mut [u8], width: u32, x: u32, y: u32, rgb: [f32; 3], alpha: f32) {
-    let a = alpha.clamp(0.0, 1.0);
-    if a <= 0.001 {
+    let sa = alpha.clamp(0.0, 1.0);
+    if sa <= 0.001 {
         return;
     }
     let off = ((y * width + x) * 4) as usize;
     let dst = &mut pixels[off..off + 4];
-    let inv = 1.0 - a;
-    dst[0] = (f32::from(dst[0]) * inv + rgb[2] * a)
+    let inv = 1.0 - sa;
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = (sa + da * inv).clamp(0.0, 1.0);
+    let out_a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    let cap = f32::from(out_a_u8);
+    dst[0] = (f32::from(dst[0]) * inv + rgb[2] * sa)
         .round()
-        .clamp(0.0, 255.0) as u8;
-    dst[1] = (f32::from(dst[1]) * inv + rgb[1] * a)
+        .clamp(0.0, cap) as u8;
+    dst[1] = (f32::from(dst[1]) * inv + rgb[1] * sa)
         .round()
-        .clamp(0.0, 255.0) as u8;
-    dst[2] = (f32::from(dst[2]) * inv + rgb[0] * a)
+        .clamp(0.0, cap) as u8;
+    dst[2] = (f32::from(dst[2]) * inv + rgb[0] * sa)
         .round()
-        .clamp(0.0, 255.0) as u8;
-    dst[3] = 255;
+        .clamp(0.0, cap) as u8;
+    dst[3] = out_a_u8;
 }
 
 fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -1396,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_card_renders_opaque_dark_and_light_previews_at_normal_and_tiny_sizes() {
+    fn launcher_card_renders_transparent_premultiplied_dark_and_light_previews() {
         let icon =
             crate::icons::render_remote_mark(&crate::profiles::RemoteAppearance::default(), 64);
         let accent = crate::profiles::RemoteAppearance::default().color_rgb();
@@ -1422,8 +1411,19 @@ mod tests {
                 assert_eq!((dib.dsBm.bmWidth as u32, dib.dsBm.bmHeight as u32), (w, h));
                 let pixels =
                     std::slice::from_raw_parts(dib.dsBm.bmBits.cast::<u8>(), (w * h * 4) as usize);
-                // Every pixel must retain opaque alpha after GDI DrawTextW.
-                assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+                // Outer corners stay completely transparent (no opaque backdrop box).
+                assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
+                // Panel center stays opaque (including after GDI DrawTextW).
+                let center = (((h / 2) * w + (w / 2)) * 4) as usize;
+                assert_eq!(pixels[center + 3], 255);
+                // Every pixel satisfies strict premultiplied PBGRA (B, G, R <= A).
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3])
+                );
             }
         }
     }

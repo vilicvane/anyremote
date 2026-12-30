@@ -987,6 +987,11 @@
   - **选中文字下保持原生 TSF 内联组合**：日志命中 [agent.rs](../../crates/anyremote-windows-text/src/agent.rs) 此前遇非空选区强制将 `supported` 置 `false` 导致客户端回退 `DefWindowProcW` 白底黑框 `MSCTFIME` 悬浮窗叠在未替换选区上；现移除该降级，允许选中文字直接走 TSF 原生内联替换，大选区（`> MAX_TEXT`）在 `ActiveComposition` 中按 `Option<Vec<u16>>` 安全处理取消，并在非空选区下将候选框锚定于选区起点 `TF_ANCHOR_START`。
   - **NSIS 压缩算法**：[tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json) 切回 `"compression": "lzma"`（取代第 273 条）。
 
+--- f8a8341 ---
+
+278. [user] 询问缩略图是否支持半透明，并希望去掉启动器预览卡片外围的纯色背景框。[agent] 反汇编 Windows 11 `uDWM.dll`（`CBitmapSource::Create`）确认 `DwmSetIconicThumbnail` 原生按 `GUID_WICPixelFormat32bppPBGRA`（预乘 Alpha）合成；在 [preview_bitmap.rs](../../apps/desktop/src-tauri/src/preview_bitmap.rs) 将 `blend_pixel` 升级为严格满足 `B,G,R <= A` 的预乘 `SRC_OVER`，清空 `from_launcher_card` 外围画布为全透明并仅在 `search_text_rect` 内部恢复 GDI `DrawTextW` 后的不透明 Alpha，使圆角启动器微缩卡片连同柔和半透明阴影直接悬浮在 Windows 11 亚克力预览浮层上。
+
+
 
 
 
