@@ -483,15 +483,27 @@ impl Bridge {
                 anyhow::bail!("text dispatch deadline; outcome unknown");
             }
             // `WH_CALLWNDPROC` runs synchronously inside `SendMessageTimeoutW`
-            // before it returns. If the hook never claimed this request (for
-            // example Windows blocked unsigned hook injection into an elevated
-            // or protected process, or `Mapping::open` was denied), seal the
+            // before it returns. On `Command::Attach`, both current (v3) and
+            // previously loaded (v2) TIP DLLs execute `attach()` synchronously
+            // and write a response before returning. If neither claimed nor
+            // responded on `Attach` (for example Windows blocked unsigned hook
+            // injection into an elevated or protected process), seal the
             // mapping as cancelled so the caller falls back cleanly instead of
             // stalling 3 seconds and quarantining the host with `OutcomeUnknown`.
-            if !mapping.has_response() && mapping.try_cancel_unclaimed() {
+            //
+            // Do NOT apply this check to `Command::Invoke` or `Command::Detach`:
+            // `Bridge::attach` has already proven the hook is injected, and
+            // `Invoke` defers asynchronously via `ITfContext::RequestEditSession`
+            // (so an already-loaded v2 DLL that predates `try_claim()` leaves
+            // both `has_response() == false` and `state == 0` when
+            // `SendMessageTimeoutW` returns).
+            if matches!(command, Command::Attach { .. })
+                && !mapping.has_response()
+                && mapping.try_cancel_unclaimed()
+            {
                 self.taint_request_atom();
                 anyhow::bail!(
-                    "text hook did not receive command (hook injection blocked or access denied)"
+                    "text hook did not receive attach command (hook injection blocked or access denied)"
                 );
             }
             if let Some(dispatched) = dispatched {
