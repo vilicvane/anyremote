@@ -204,7 +204,166 @@ fn main() {
         Ok(())
     })();
     if let Err(error) = result {
-        diagnostic!("AnyRemote could not start: {error}");
+        let detail = error.to_string();
+        diagnostic!("AnyRemote could not start: {detail}");
+        #[cfg(windows)]
+        show_startup_error(&detail);
         std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn is_webview2_runtime_installed() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    const SUBKEYS: &[(HKEY, PCWSTR)] = &[
+        (
+            HKEY_LOCAL_MACHINE,
+            w!(
+                r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+            ),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+        ),
+        (
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+        ),
+    ];
+
+    for &(root, subkey) in SUBKEYS {
+        let mut buf = [0u16; 64];
+        let mut bytes = size_of_val(&buf) as u32;
+        // SAFETY: read-only bounded REG_SZ query into stack buffer.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                subkey,
+                w!("pv"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if status.is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let version = String::from_utf16_lossy(&buf[..len]);
+            let trimmed = version.trim();
+            if !trimmed.is_empty() && trimmed != "0.0.0.0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn format_startup_error_message(
+    detail: &str,
+    webview2_missing: bool,
+    log_path: Option<&std::path::Path>,
+    zh: bool,
+) -> (String, String) {
+    let title = if zh {
+        "AnyRemote 启动失败"
+    } else {
+        "AnyRemote Could Not Start"
+    }
+    .to_owned();
+
+    let log_line = log_path.map(|path| {
+        if zh {
+            format!("\n\n日志文件：{}", path.display())
+        } else {
+            format!("\n\nLog file: {}", path.display())
+        }
+    });
+    let log_suffix = log_line.as_deref().unwrap_or("");
+
+    let body = if webview2_missing {
+        if zh {
+            format!(
+                "未检测到 Microsoft Edge WebView2 Runtime，AnyRemote 无法启动。\n\n\
+                 Windows 10（尤其是 LTSC 版本）默认可能不包含该运行库。请先安装 Microsoft Edge WebView2 Runtime 后重试：\n\
+                 https://developer.microsoft.com/microsoft-edge/webview2/\n\n\
+                 错误详情：{detail}{log_suffix}"
+            )
+        } else {
+            format!(
+                "Microsoft Edge WebView2 Runtime was not found, so AnyRemote could not start.\n\n\
+                 Some Windows 10 editions (such as LTSC) do not include it by default. Please install Microsoft Edge WebView2 Runtime and try again:\n\
+                 https://developer.microsoft.com/microsoft-edge/webview2/\n\n\
+                 Details: {detail}{log_suffix}"
+            )
+        }
+    } else if zh {
+        format!("AnyRemote 启动失败。\n\n错误详情：{detail}{log_suffix}")
+    } else {
+        format!("AnyRemote could not start.\n\nDetails: {detail}{log_suffix}")
+    };
+
+    (title, body)
+}
+
+#[cfg(windows)]
+fn show_startup_error(detail: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
+    use windows::core::PCWSTR;
+
+    let webview2_missing =
+        detail.to_ascii_lowercase().contains("webview2") || !is_webview2_runtime_installed();
+    let log_path = client_log::log_path();
+    let zh = anyremote_debug_client::ui_locale().is_zh();
+    let (title, body) =
+        format_startup_error_message(detail, webview2_missing, log_path.as_deref(), zh);
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let body_w: Vec<u16> = body.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers valid for MessageBoxW.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod startup_error_tests {
+    use super::format_startup_error_message;
+    use std::path::Path;
+
+    #[test]
+    fn startup_error_includes_webview2_guidance_when_missing() {
+        let (title, body) = format_startup_error_message(
+            "WebView2 error: 0x80070002",
+            true,
+            Some(Path::new(
+                r"C:\Users\Test\AppData\Local\AnyRemote\logs\client.log",
+            )),
+            true,
+        );
+        assert!(title.contains("启动失败"));
+        assert!(body.contains("WebView2 Runtime"));
+        assert!(body.contains("https://developer.microsoft.com/microsoft-edge/webview2/"));
+        assert!(body.contains("client.log"));
+    }
+
+    #[test]
+    fn startup_error_reports_generic_detail_when_webview2_present() {
+        let (title, body) = format_startup_error_message("init failed", false, None, false);
+        assert_eq!(title, "AnyRemote Could Not Start");
+        assert!(body.contains("init failed"));
+        assert!(!body.contains("WebView2 Runtime"));
     }
 }

@@ -21,7 +21,7 @@ if let Some(frame) = capture.try_frame()? {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Requires current Windows 11 with WGC `MinUpdateInterval` support. The capture creates an MTA reference on the calling thread; an existing STA fails without being changed. Capture is neither Send nor Sync. Owned GPU frames may outlive the capture pool; use `with_context` to serialize immediate-context work. The caller must initialize an appropriate COM apartment when using native interfaces from another thread.
+Requires Windows 10 version 2004 (Build 19041) or later; uses WGC `MinUpdateInterval` pacing when supported (Windows 11 24H2+). The capture creates an MTA reference on the calling thread; an existing STA fails without being changed. Capture is neither Send nor Sync. Owned GPU frames may outlive the capture pool; use `with_context` to serialize immediate-context work. The caller must initialize an appropriate COM apartment when using native interfaces from another thread.
 
 GPU ownership is provided by `anyremote-windows-graphics`. Use
 `Capture::start_with_device(device.clone(), target, options, wake)` to share the

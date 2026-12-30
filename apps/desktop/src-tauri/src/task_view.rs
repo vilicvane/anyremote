@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::{Mutex, TryLockError},
+    sync::{Mutex, OnceLock, TryLockError},
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -93,6 +93,9 @@ impl TaskView {
 
     /// Switches to the adjacent Windows Task View virtual desktop (`-1` left, `+1` right).
     pub(crate) fn switch_adjacent(&self, delta: isize) {
+        if !is_task_view_supported() {
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
         let _ = self.worker.call(deadline, move |permit| {
             let desktops = winvd::get_desktops().map_err(|e| format!("{e:?}"))?;
@@ -295,6 +298,9 @@ impl TaskView {
     /// active virtual desktop when the user invokes it from another Task View
     /// desktop, avoiding an unwanted desktop jump on `SetForegroundWindow`.
     pub(crate) fn place_on_current_desktop(&self, hwnd: HWND) {
+        if !is_task_view_supported() {
+            return;
+        }
         // SAFETY: the caller runs on a COM-initialized GUI thread and owns `hwnd`.
         let Ok(manager): Result<IVirtualDesktopManager, _> =
             (unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) })
@@ -630,10 +636,19 @@ fn supported(build: u32, revision: u32) -> bool {
     matches!(build, 26200 | 26300) || build == 26100 && revision >= 2605
 }
 
+fn is_task_view_supported() -> bool {
+    windows_build().is_ok_and(|(build, revision)| supported(build, revision))
+}
+
 #[cfg(test)]
 mod tests;
 
 fn windows_build() -> Result<(u32, u32), String> {
+    static CACHED: OnceLock<Result<(u32, u32), String>> = OnceLock::new();
+    CACHED.get_or_init(query_windows_build).clone()
+}
+
+fn query_windows_build() -> Result<(u32, u32), String> {
     let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     let mut build = [0u16; 32];
     let mut bytes = size_of_val(&build) as u32;

@@ -630,7 +630,7 @@ fn capture(
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut capture = Capture::open(source, Processing::System)?;
+    let mut capture = Capture::open(source.clone(), Processing::System)?;
     if let AudioTarget::Window(win) = target {
         win.validate()?;
     }
@@ -656,113 +656,130 @@ fn capture(
     let mut packet_error = None;
     let mut silence_gate = SilenceGate::default();
     let mut direct_gap = false;
-    let reason = capture.run_reusing(cancellation, |packet| {
-        let produced = Instant::now();
-        if cancelled.load(Ordering::Acquire) {
-            return ControlFlow::Break(());
-        }
-        let result = (|| -> Result<()> {
-            match target {
-                AudioTarget::Window(win) => win.validate()?,
-                AudioTarget::TrayProcess { .. } => {
-                    if let Some(process) = &process {
-                        ensure!(process.alive(), "tray audio process exited");
+    let reason = loop {
+        let run_result = capture.run_reusing(cancellation, |packet| {
+            let produced = Instant::now();
+            if cancelled.load(Ordering::Acquire) {
+                return ControlFlow::Break(());
+            }
+            let result = (|| -> Result<()> {
+                match target {
+                    AudioTarget::Window(win) => win.validate()?,
+                    AudioTarget::TrayProcess { .. } => {
+                        if let Some(process) = &process {
+                            ensure!(process.alive(), "tray audio process exited");
+                        }
                     }
+                    AudioTarget::Desktop | AudioTarget::Session => {}
                 }
-                AudioTarget::Desktop | AudioTarget::Session => {}
-            }
-            let Some(resumed) = silence_gate.admit(packet) else {
-                return Ok(());
-            };
-            let frames = if resumed && !packet.discontinuity {
-                let resumed_packet = anyremote_windows_audio::Packet {
-                    pcm: packet.pcm.clone(),
-                    frames: packet.frames,
-                    device_position: packet.device_position,
-                    qpc_100ns: packet.qpc_100ns,
-                    timestamp_valid: packet.timestamp_valid,
-                    discontinuity: true,
-                    silent: packet.silent,
+                let Some(resumed) = silence_gate.admit(packet) else {
+                    return Ok(());
                 };
-                encoder.encode(&resumed_packet, produced)?
-            } else {
-                encoder.encode(packet, produced)?
-            };
-            if frames.is_empty() {
-                return Ok(());
-            }
-            if let Some(tx) = direct_sender {
-                let mut send_direct = admitted.load(Ordering::Acquire);
-                if !send_direct {
-                    let mut mb = mailbox
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
-                    if admitted.load(Ordering::Acquire) {
-                        // `admit_direct` flushed all prior frames under this
-                        // lock before releasing `admitted = true`.
-                        send_direct = true;
-                    } else {
-                        if !cancelled.load(Ordering::Acquire) {
-                            for (captured, frame) in frames {
-                                mb.push(frame, captured);
+                let frames = if resumed && !packet.discontinuity {
+                    let resumed_packet = anyremote_windows_audio::Packet {
+                        pcm: packet.pcm.clone(),
+                        frames: packet.frames,
+                        device_position: packet.device_position,
+                        qpc_100ns: packet.qpc_100ns,
+                        timestamp_valid: packet.timestamp_valid,
+                        discontinuity: true,
+                        silent: packet.silent,
+                    };
+                    encoder.encode(&resumed_packet, produced)?
+                } else {
+                    encoder.encode(packet, produced)?
+                };
+                if frames.is_empty() {
+                    return Ok(());
+                }
+                if let Some(tx) = direct_sender {
+                    let mut send_direct = admitted.load(Ordering::Acquire);
+                    if !send_direct {
+                        let mut mb = mailbox
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
+                        if admitted.load(Ordering::Acquire) {
+                            // `admit_direct` flushed all prior frames under this
+                            // lock before releasing `admitted = true`.
+                            send_direct = true;
+                        } else {
+                            if !cancelled.load(Ordering::Acquire) {
+                                for (captured, frame) in frames {
+                                    mb.push(frame, captured);
+                                }
+                            }
+                            drop(mb);
+                            wake(event);
+                            return Ok(());
+                        }
+                    }
+                    if send_direct {
+                        // Lock-free hot path: bypass the Runtime actor thread so
+                        // catalog observation spikes never delay live audio delivery.
+                        let now = Instant::now();
+                        for (at, mut frame) in frames {
+                            if cancelled.load(Ordering::Acquire) || !*grant.borrow() {
+                                break;
+                            }
+                            if now.duration_since(at) >= PACKET_AGE {
+                                direct_gap = true;
+                                continue;
+                            }
+                            if direct_gap {
+                                frame.mark_discontinuity();
+                                direct_gap = false;
+                            }
+                            let delivery = Delivery {
+                                frame,
+                                expires: at + PACKET_AGE,
+                                allowed: grant.subscribe(),
+                            };
+                            if tx.try_send(delivery).is_err() {
+                                direct_gap = true;
                             }
                         }
-                        drop(mb);
-                        wake(event);
                         return Ok(());
                     }
                 }
-                if send_direct {
-                    // Lock-free hot path: bypass the Runtime actor thread so
-                    // catalog observation spikes never delay live audio delivery.
-                    let now = Instant::now();
-                    for (at, mut frame) in frames {
-                        if cancelled.load(Ordering::Acquire) || !*grant.borrow() {
-                            break;
-                        }
-                        if now.duration_since(at) >= PACKET_AGE {
-                            direct_gap = true;
-                            continue;
-                        }
-                        if direct_gap {
-                            frame.mark_discontinuity();
-                            direct_gap = false;
-                        }
-                        let delivery = Delivery {
-                            frame,
-                            expires: at + PACKET_AGE,
-                            allowed: grant.subscribe(),
-                        };
-                        if tx.try_send(delivery).is_err() {
-                            direct_gap = true;
-                        }
+                let mut mailbox = mailbox
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
+                if !cancelled.load(Ordering::Acquire) {
+                    for (captured, frame) in frames {
+                        mailbox.push(frame, captured);
                     }
-                    return Ok(());
                 }
+                drop(mailbox);
+                wake(event);
+                Ok(())
+            })();
+            if let Err(error) = result {
+                packet_error = Some(error);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-            let mut mailbox = mailbox
-                .lock()
-                .map_err(|_| anyhow::anyhow!("audio mailbox poisoned"))?;
-            if !cancelled.load(Ordering::Acquire) {
-                for (captured, frame) in frames {
-                    mailbox.push(frame, captured);
-                }
-            }
-            drop(mailbox);
-            wake(event);
-            Ok(())
-        })();
-        if let Err(error) = result {
-            packet_error = Some(error);
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+        });
+        // Capture::run returning alone does not stop WASAPI. Drop it explicitly
+        // before reopening or returning.
+        drop(capture);
+        let reason = run_result?;
+        if matches!(reason, anyremote_windows_audio::StopReason::DeviceChanged)
+            && matches!(target, AudioTarget::Desktop | AudioTarget::Session)
+            && !cancelled.load(Ordering::Acquire)
+            && packet_error.is_none()
+        {
+            crate::diagnostic!(
+                "Session audio default render device changed; reopening loopback: attachment={} generation={}",
+                scope.attachment,
+                scope.generation,
+            );
+            capture = Capture::open(source.clone(), Processing::System)?;
+            direct_gap = true;
+            continue;
         }
-    });
-    // Capture::run returning alone does not stop WASAPI. Drop it explicitly
-    // before returning; the manager additionally observes this thread's exit.
-    drop(capture);
-    let reason = reason?;
+        break reason;
+    };
     crate::diagnostic!(
         "APP audio capture ended: attachment={} generation={} reason={reason:?}",
         scope.attachment,

@@ -26,7 +26,10 @@ use windows::{
         D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERTYPE,
     },
     Win32::{
-        Foundation::{E_INVALIDARG, ERROR_INVALID_STATE, ERROR_INVALID_WINDOW_HANDLE},
+        Foundation::{
+            E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, ERROR_INVALID_STATE,
+            ERROR_INVALID_WINDOW_HANDLE,
+        },
         Graphics::{
             Direct3D11::{
                 D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -192,6 +195,10 @@ fn classify_target_error(
     }
 }
 
+fn is_optional_session_api_unsupported(error: &windows::core::Error) -> bool {
+    matches!(error.code(), E_NOINTERFACE | E_NOTIMPL)
+}
+
 impl WindowCapture {
     /// Control whether WGC paints the source pointer into returned pixels.
     /// APP remoting disables it and carries cursor shape separately; observation
@@ -203,11 +210,18 @@ impl WindowCapture {
     }
 
     /// Dynamically adjust WGC's minimum update interval on this live session.
+    /// No-ops on Windows 10 and Windows 11 builds before 24H2 where
+    /// `IGraphicsCaptureSession5::MinUpdateInterval` is unavailable.
     pub fn set_max_fps(&self, max_fps: u16) -> Result<()> {
         let interval = crate::rate::interval_100ns(max_fps);
-        self.session
+        match self
+            .session
             .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
-            .context("set WGC update interval")
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_optional_session_api_unsupported(&error) => Ok(()),
+            Err(error) => Err(error).context("set WGC update interval"),
+        }
     }
 
     /// WARP is a CPU renderer used when the guest has no usable GPU adapter.
@@ -376,11 +390,18 @@ impl WindowCapture {
         // permits it (Windows 11 21H2+ desktop apps). Older builds or strict
         // policies may reject the property; keep capture functional either way.
         let _ = capture.session.SetIsBorderRequired(false);
-        capture
+        // Native frame-rate pacing (`IGraphicsCaptureSession5::MinUpdateInterval`)
+        // requires Windows 11 24H2+. On Windows 10 and earlier Windows 11 builds
+        // skip the optional property and let WGC run at its native cadence.
+        if let Err(error) = capture
             .session
             .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval })
-            .context("set native capture interval")
-            .map_err(crate::Error::platform)?;
+            && !is_optional_session_api_unsupported(&error)
+        {
+            return Err(crate::Error::platform(
+                anyhow::Error::from(error).context("set native capture interval"),
+            ));
+        }
         if let Err(error) = capture.session.StartCapture() {
             if capture.is_closed() {
                 return Err(crate::Error::source_closed(
@@ -537,15 +558,17 @@ impl WindowCapture {
             .session
             .IsCursorCaptureEnabled()
             .context("read WGC cursor policy")?;
-        let secondary = self
-            .session
-            .IncludeSecondaryWindows()
-            .context("read WGC secondary-window policy")?;
+        let secondary = match self.session.IncludeSecondaryWindows() {
+            Ok(enabled) => Some(enabled),
+            Err(error) if is_optional_session_api_unsupported(&error) => None,
+            Err(error) => return Err(error).context("read WGC secondary-window policy"),
+        };
         let border = self.session.IsBorderRequired().ok();
-        let interval = self
-            .session
-            .MinUpdateInterval()
-            .context("read WGC update interval")?;
+        let interval = match self.session.MinUpdateInterval() {
+            Ok(interval) => Some(interval),
+            Err(error) if is_optional_session_api_unsupported(&error) => None,
+            Err(error) => return Err(error).context("read WGC update interval"),
+        };
         // Do not let a partially failed restart turn into a silent empty pool.
         // The original error is returned now, and later reads remain failures.
         if let Some(token) = self.frame_token {
@@ -578,15 +601,19 @@ impl WindowCapture {
         self.session
             .SetIsCursorCaptureEnabled(cursor)
             .context("restore WGC cursor policy")?;
-        self.session
-            .SetIncludeSecondaryWindows(secondary)
-            .context("restore WGC secondary-window policy")?;
+        if let Some(secondary) = secondary {
+            self.session
+                .SetIncludeSecondaryWindows(secondary)
+                .context("restore WGC secondary-window policy")?;
+        }
         if let Some(border) = border {
             let _ = self.session.SetIsBorderRequired(border);
         }
-        self.session
-            .SetMinUpdateInterval(interval)
-            .context("restore WGC update interval")?;
+        if let Some(interval) = interval {
+            self.session
+                .SetMinUpdateInterval(interval)
+                .context("restore WGC update interval")?;
+        }
         self.session
             .StartCapture()
             .context("restart WGC capture after incomplete growth")?;
@@ -750,10 +777,13 @@ mod tests {
         let device = Device::new(DevicePolicy::HardwareOrWarp).unwrap();
         let dxgi: IDXGIDevice = device.raw().cast().unwrap();
         let flags = query_adapter_type_flags(&dxgi).unwrap();
+        // Hardware GPUs report RenderSupported (0x1); display-only VM adapters
+        // (e.g. Hyper-V Video paired with WARP) report DisplaySupported (0x2)
+        // or SoftwareDevice (0x4) without RenderSupported.
         assert_ne!(
-            flags & 1,
+            flags & 0x7,
             0,
-            "expected RenderSupported bit in 0x{flags:08x}"
+            "expected RenderSupported, DisplaySupported, or SoftwareDevice bit in 0x{flags:08x}"
         );
     }
 }

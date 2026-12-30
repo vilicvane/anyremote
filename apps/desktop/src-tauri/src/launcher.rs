@@ -219,7 +219,7 @@ pub fn initialize(
             animation::initialize_hwnd(hwnd);
         }
         apply_window_mode(window, true)?;
-        round_native_corners(window)?;
+        round_native_corners(window);
     }
     let owned = window.clone();
     window.on_window_event(move |event| match event {
@@ -672,9 +672,7 @@ fn apply_window_mode_on_ui_thread(window: &WebviewWindow, floating_palette: bool
             );
         }
     }
-    if let Err(error) = round_native_corners(window) {
-        diagnostic!("Cannot refresh launcher corner preference: {error}");
-    }
+    round_native_corners(window);
 }
 
 #[cfg(windows)]
@@ -769,24 +767,32 @@ fn active_monitor_launcher_rect(
 }
 
 #[cfg(windows)]
-fn round_native_corners(window: &WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
-    use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-        DwmSetWindowAttribute,
+fn round_native_corners(window: &WebviewWindow) {
+    use windows::Win32::{
+        Foundation::E_INVALIDARG,
+        Graphics::Dwm::{
+            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
+        },
     };
 
-    let hwnd = window.hwnd()?;
-    // SAFETY: the setup callback owns this live window on the UI thread and
-    // supplies a correctly sized DWM_WINDOW_CORNER_PREFERENCE value.
-    unsafe {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // SAFETY: the UI thread owns this live window and supplies a correctly
+    // sized DWM_WINDOW_CORNER_PREFERENCE value. Windows 10 (< 22000) returns
+    // E_INVALIDARG because rounded corners were introduced in Windows 11.
+    if let Err(error) = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&DWMWCP_ROUND as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             size_of_val(&DWMWCP_ROUND) as u32,
-        )?;
+        )
+    } && error.code() != E_INVALIDARG
+    {
+        diagnostic!("Cannot update launcher corner preference: {error}");
     }
-    Ok(())
 }
 
 #[cfg(windows)]

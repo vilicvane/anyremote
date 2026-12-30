@@ -6,7 +6,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, ERROR_FILE_NOT_FOUND,
+            ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Media::Audio::*,
         System::{
             Com::{BLOB, StructuredStorage::*},
@@ -279,12 +282,29 @@ fn activate_process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IA
         .context("process loopback activation result")
 }
 
+fn is_process_loopback_unsupported(error: &anyhow::Error) -> bool {
+    let Some(win_err) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<windows::core::Error>())
+    else {
+        return false;
+    };
+    let code = win_err.code();
+    code == E_INVALIDARG
+        || code == E_NOTIMPL
+        || code == E_NOINTERFACE
+        || code == ERROR_NOT_FOUND.to_hresult()
+        || code == ERROR_FILE_NOT_FOUND.to_hresult()
+        || code == ERROR_NOT_SUPPORTED.to_hresult()
+}
+
 // Device callbacks only signal an event. COM registration is owned by the
 // capture thread and removed before releasing the notification interface.
 #[implement(IMMNotificationClient)]
 struct DeviceNotification {
     id: String,
     follow_default: bool,
+    flow: EDataFlow,
     default_role: ERole,
     changed: Arc<Event>,
 }
@@ -316,7 +336,10 @@ impl IMMNotificationClient_Impl for DeviceNotification_Impl {
         role: ERole,
         id: &PCWSTR,
     ) -> windows::core::Result<()> {
-        if self.follow_default && flow == eCapture && role == self.default_role && !self.matches(id)
+        if self.follow_default
+            && flow == self.flow
+            && role == self.default_role
+            && !self.matches(id)
         {
             self.changed.signal();
         }
@@ -340,6 +363,7 @@ impl DeviceWatch {
         enumerator: IMMDeviceEnumerator,
         device: &IMMDevice,
         follow_default: bool,
+        flow: EDataFlow,
         default_role: ERole,
     ) -> Result<Self> {
         // SAFETY: enumerator/device remain owned; GetId storage is copied/freed and callback registration is retained by DeviceWatch.
@@ -352,6 +376,7 @@ impl DeviceWatch {
             let callback: IMMNotificationClient = DeviceNotification {
                 id: text.clone(),
                 follow_default,
+                flow,
                 default_role,
                 changed: changed.clone(),
             }
@@ -364,14 +389,14 @@ impl DeviceWatch {
             };
             ensure!(
                 device.GetState()? == DEVICE_STATE_ACTIVE,
-                "Microphone became unavailable"
+                "Audio endpoint became unavailable"
             );
             if follow_default {
                 // Close the selection/registration race: a default change before
                 // RegisterEndpointNotificationCallback would otherwise be missed.
                 let current = watch
                     .enumerator
-                    .GetDefaultAudioEndpoint(eCapture, default_role)?;
+                    .GetDefaultAudioEndpoint(flow, default_role)?;
                 let current_id = current.GetId()?;
                 let current_text = current_id.to_string();
                 windows::Win32::System::Com::CoTaskMemFree(Some(current_id.0.cast()));
@@ -459,22 +484,26 @@ impl Capture {
         }
         result
     }
-    pub fn start_session_loopback() -> Result<Self> {
-        // SAFETY: client, format and event remain owned; GetService and Start precede publishing the complete capture.
+    /// Initializes an already-activated loopback `IAudioClient` for event-driven
+    /// 48 kHz stereo PCM capture.
+    unsafe fn init_loopback_client(
+        client: IAudioClient,
+        device_watch: Option<DeviceWatch>,
+        extra_flags: u32,
+    ) -> Result<Self> {
+        // SAFETY: caller supplies a freshly activated `IAudioClient` on this MTA thread.
         unsafe {
-            let client = activate_session_loopback()?;
-            client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK
-                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                    0,
-                    0,
-                    &format(),
-                    None,
-                )
-                .context("initialize session loopback capture")?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | extra_flags,
+                0,
+                0,
+                &format(),
+                None,
+            )?;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
             let capture = client.GetService()?;
@@ -484,9 +513,49 @@ impl Capture {
                 capture,
                 ready,
                 target: None,
-                device_watch: None,
+                device_watch,
                 endpoint_info: None,
             })
+        }
+    }
+
+    /// Standard WASAPI endpoint loopback fallback for Windows 10 builds (< 20348)
+    /// that do not implement `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`.
+    unsafe fn start_default_render_loopback() -> Result<Self> {
+        use windows::Win32::System::Com::*;
+        // SAFETY: MTA is initialized by the caller; COM objects stay owned for setup.
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .context("default render endpoint for loopback fallback")?;
+            let device_watch = DeviceWatch::new(enumerator, &device, true, eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
+            Self::init_loopback_client(
+                client,
+                Some(device_watch),
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            )
+            .context("initialize default render loopback capture")
+        }
+    }
+
+    pub fn start_session_loopback() -> Result<Self> {
+        // SAFETY: client, format and event remain owned; GetService and Start precede publishing the complete capture.
+        unsafe {
+            match activate_session_loopback() {
+                Ok(client) => Self::init_loopback_client(client, None, 0)
+                    .context("initialize session loopback capture"),
+                Err(error) if is_process_loopback_unsupported(&error) => {
+                    Self::start_default_render_loopback().with_context(|| {
+                        format!(
+                            "default render loopback fallback failed after process loopback error: {error:#}"
+                        )
+                    })
+                }
+                Err(error) => Err(error),
+            }
         }
     }
     /// Opens an explicitly selected capture endpoint, or the current default
@@ -519,8 +588,13 @@ impl Capture {
                 direction.GetDataFlow()? == eCapture,
                 "Selected device is not a microphone"
             );
-            let device_watch =
-                DeviceWatch::new(enumerator, &device, endpoint.is_none(), default_role)?;
+            let device_watch = DeviceWatch::new(
+                enumerator,
+                &device,
+                endpoint.is_none(),
+                eCapture,
+                default_role,
+            )?;
             let (client, endpoint_info) =
                 open_endpoint(&device, processing).context("initialize microphone capture")?;
             let ready = Event::new()?;
@@ -845,6 +919,69 @@ mod tests {
         ] {
             assert!(!raw_unsupported(&windows::core::Error::from_hresult(code)));
         }
+    }
+
+    #[test]
+    fn process_loopback_unsupported_matches_capability_errors_only() {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        for hr in [
+            E_INVALIDARG,
+            E_NOTIMPL,
+            E_NOINTERFACE,
+            ERROR_NOT_FOUND.to_hresult(),
+            ERROR_FILE_NOT_FOUND.to_hresult(),
+            ERROR_NOT_SUPPORTED.to_hresult(),
+        ] {
+            let err = anyhow::Error::from(windows::core::Error::from_hresult(hr))
+                .context("process loopback activation result");
+            assert!(
+                is_process_loopback_unsupported(&err),
+                "expected 0x{:08X} to trigger loopback fallback",
+                hr.0 as u32
+            );
+        }
+        let denied = anyhow::Error::from(windows::core::Error::from_hresult(E_ACCESSDENIED))
+            .context("process loopback activation result");
+        assert!(!is_process_loopback_unsupported(&denied));
+        let deadline = anyhow::anyhow!("audio activation deadline");
+        assert!(!is_process_loopback_unsupported(&deadline));
+    }
+
+    #[test]
+    fn default_render_loopback_initializes_when_render_endpoint_exists() {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        };
+        // SAFETY: paired COM MTA initialization for this test thread.
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: balances successful CoInitializeEx on this thread.
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _guard = ComGuard(com_ok);
+        // SAFETY: check whether this host/runner has an active default render endpoint.
+        let has_render = unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eConsole))
+            .is_ok()
+        };
+        if !has_render {
+            return;
+        }
+        // SAFETY: MTA is active on this thread and Capture is dropped before ComGuard.
+        let capture = unsafe { Capture::start_default_render_loopback() }
+            .expect("default render loopback should initialize when a render endpoint exists");
+        drop(capture);
     }
 
     #[test]

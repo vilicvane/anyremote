@@ -7,7 +7,8 @@
 //! The creating thread must service Windows messages for source-close events;
 //! a free-threaded frame pool does not remove that requirement. See the example.
 //!
-//! Requires Windows 11 with `GraphicsCaptureSession.MinUpdateInterval` support.
+//! Requires Windows 10 version 2004 (Build 19041) or later; uses native
+//! `GraphicsCaptureSession.MinUpdateInterval` pacing when supported (Windows 11 24H2+).
 //! Window capture does not grant access to UAC's secure desktop. Protected
 //! content and minimized windows remain subject to Windows capture restrictions.
 #![cfg(windows)]
