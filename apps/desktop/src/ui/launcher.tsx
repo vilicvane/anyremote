@@ -494,9 +494,10 @@ export function Launcher({
       }
       const stuck =
         !!body && body.getBoundingClientRect().top < headingRect.bottom - 0.5;
+      const pinnedAtTop = headingRect.top >= scrollerTop - 0.5;
       if (stuck) {
         if (heading.dataset.stuck !== 'true') heading.dataset.stuck = 'true';
-        if (stuckDividerY === null) {
+        if (stuckDividerY === null && pinnedAtTop) {
           stuckDividerY = Math.max(
             1,
             Math.round(headingRect.bottom - scrollerTop),

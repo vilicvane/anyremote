@@ -6,13 +6,21 @@ English | [简体中文](README.zh-CN.md)
 
 AnyRemote is an application-level remote desktop system for Windows built in Rust. Instead of trapping your workflow inside a single monolithic remote desktop window, AnyRemote streams individual remote Windows applications directly onto your local desktop as native top-level windows—with their own taskbar icons, per-app grouping, live previews, native CJK IME, audio, clipboard, tray icons, notifications, and Passkeys—while letting you jump into a dedicated Full Desktop view whenever you need it.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/launcher-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/launcher-en-light.png" />
+    <img alt="AnyRemote Launcher" src="docs/assets/launcher-en-dark.png" width="840" />
+  </picture>
+</p>
+
 ---
 
 ## Features
 
 - **Native App-Level Window Remoting**
   - Search and open remote windows or launch remote applications from a fast global Launcher (`Win+R`, customizable).
-  - Each remote app appears as a native local window with its own Windows taskbar group, high-DPI icon + remote accent badge, live taskbar hover preview, progress indicator, and background attention flash.
+  - Each remote app appears as a native local window with its own Windows taskbar group, high-DPI icon + remote accent badge, live taskbar hover preview, and background attention flash.
   - Syncs native system titlebars, custom-chrome drag/resize hit testing, minimize/maximize/restore, borderless fullscreen, and owned popups/menus.
   - Mirrors opted-in remote notification-area tray icons, Windows Toast notifications, and SMTC taskbar media playback controls.
 - **Seamless Full Desktop Mode**
@@ -140,6 +148,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # Desktop frontend & Tauri backend
 pnpm --dir apps/desktop run check
 pnpm --dir apps/desktop run test
+pnpm --dir apps/desktop run screenshots   # Re-render README Launcher screenshots from live UI source
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings

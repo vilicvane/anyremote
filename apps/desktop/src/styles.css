@@ -47,6 +47,26 @@
   border-radius: 15px;
   box-shadow: 0 18px 52px -14px light-dark(#00000021, #00000066);
 }
+:root[data-showcase-theme='light'],
+:root[data-showcase-theme='light'] .launcher {
+  color-scheme: light;
+}
+:root[data-showcase-theme='dark'],
+:root[data-showcase-theme='dark'] .launcher {
+  color-scheme: dark;
+}
+:root[data-showcase-frame='transparent'],
+:root[data-showcase-frame='transparent'] body,
+:root[data-showcase-frame='transparent'] .launcher-host.browser {
+  background: transparent;
+}
+:root[data-showcase-frame='transparent'] .launcher-host.browser {
+  min-height: 0;
+  padding: 24px 36px 44px;
+}
+:root[data-showcase-capture='true'] .launcher input {
+  caret-color: transparent;
+}
 * {
   box-sizing: border-box;
 }

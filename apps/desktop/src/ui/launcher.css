@@ -83,11 +83,11 @@
   background: light-dark(#e0e0e0, #393939);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 90ms ease;
 }
 
 .launcher-main-pane[data-has-stuck='true']::after {
   opacity: 1;
+  transition: opacity 90ms ease;
 }
 
 .launcher-main {
@@ -232,12 +232,16 @@
   padding: 0 8px 8px;
 }
 
+.launcher-group:not(:last-child) {
+  padding-bottom: 6px;
+}
+
 .launcher-group + .launcher-group::before {
   content: '';
   display: block;
   height: 1px;
-  margin: 6px 12px 0;
-  background: var(--launcher-line);
+  margin: 0 -8px;
+  background: light-dark(#e0e0e0, #393939);
 }
 
 .launcher-group-heading {

@@ -4,6 +4,12 @@ import { isTauri } from '@tauri-apps/api/core';
 import { App } from './app';
 import { BrowserGateway } from './adapters/browser';
 import { DesktopGateway } from './adapters/desktop';
+import {
+  ShowcaseGateway,
+  applyShowcaseDocumentAttributes,
+  isShowcaseMode,
+  parseShowcaseOptions,
+} from './demo/showcase';
 import { MESSAGES, resolveBrowserLocale } from './i18n/messages';
 import { DirectoryStore } from './state/directory';
 import './styles.css';
@@ -34,9 +40,17 @@ class ErrorBoundary extends Component<
   }
 }
 
-const store = new DirectoryStore(
-  isTauri() ? new DesktopGateway() : new BrowserGateway(),
-);
+function createGateway() {
+  if (isTauri()) return new DesktopGateway();
+  if (isShowcaseMode()) {
+    const options = parseShowcaseOptions();
+    applyShowcaseDocumentAttributes(options);
+    return new ShowcaseGateway(options);
+  }
+  return new BrowserGateway();
+}
+
+const store = new DirectoryStore(createGateway());
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>

@@ -6,13 +6,21 @@
 
 AnyRemote 是一个使用 Rust 开发的 Windows 应用级远程桌面系统。与传统把所有操作关在一个整屏远程窗口里不同，AnyRemote 可以把远端 Windows 上的单个应用直接映射为本机原生顶层窗口——拥有独立的任务栏图标与分组、实时悬停预览、本机输入法、进程级音频、剪贴板、远端托盘图标、系统通知与通行密钥（Passkey）；同时随时支持在同一会话中一键切换到完整远程桌面视图。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/launcher-zh-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/launcher-zh-light.png" />
+    <img alt="AnyRemote 启动器界面" src="docs/assets/launcher-zh-dark.png" width="840" />
+  </picture>
+</p>
+
 ---
 
 ## 核心特性
 
 - **原生应用级窗口映射**
   - 通过全局启动器（默认 `Win+R`，可在设置中自定义或禁用）快速搜索远端窗口或启动远端应用。
-  - 每个远端应用在本机呈现为独立顶层窗口，拥有独立任务栏分组、高清原应用图标与远端配色角标、任务栏实时预览、任务进度条与后台提醒闪烁。
+  - 每个远端应用在本机呈现为独立顶层窗口，拥有独立任务栏分组、高清原应用图标与远端配色角标、任务栏实时预览与后台提醒闪烁。
   - 完整同步系统标题栏、自绘标题栏拖动与缩放命中、最小化/最大化/还原、无边框全屏，以及右键菜单与有主浮层窗口。
   - 支持按需映射远端系统托盘图标、同步 Windows Toast 通知，以及任务栏 SMTC 媒体播放控制。
 - **无缝整桌面模式**
@@ -139,6 +147,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # 桌面端前端与 Tauri 后端
 pnpm --dir apps/desktop run check
 pnpm --dir apps/desktop run test
+pnpm --dir apps/desktop run screenshots   # 从真实前端组件重新渲染 README 启动器截图
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings

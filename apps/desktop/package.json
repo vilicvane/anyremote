@@ -15,6 +15,7 @@
     "check": "tsc -b && eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run",
+    "screenshots": "node scripts/render-launcher-screenshots.mjs",
     "tauri": "tauri",
     "desktop": "tauri dev",
     "desktop:build": "tauri build --no-bundle -- --locked",
