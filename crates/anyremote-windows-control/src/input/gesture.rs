@@ -21,6 +21,9 @@ struct Cancellation {
     mode: Option<ModeRequest>,
     escape_down: bool,
     escape_up: bool,
+    attached_mode: Option<(usize, ModeRequest)>,
+    attached_escape_down: bool,
+    attached_escape_up: bool,
 }
 
 impl DesktopGesture {
@@ -91,21 +94,49 @@ impl DesktopGesture {
                         mode: None,
                         escape_down: false,
                         escape_up: false,
+                        attached_mode: None,
+                        attached_escape_down: false,
+                        attached_escape_up: false,
                     });
                     self.cancellation.len() - 1
                 }
             };
             let result = (|| {
                 if self.cancellation[index].destination.is_none() {
-                    if origin.capture()?.is_none() {
-                        self.cancellation[index].precaution()?;
-                    }
-                    if let Some(hwnd) = origin.capture()? {
-                        // Cleanup has one reserved slot per owned button and
-                        // binds only once per exact origin thread. Exhausting
-                        // routing identities must never prevent cancellation.
-                        let capture = origin.bind_capture(hwnd)?;
-                        self.cancellation[index].destination = Some(capture);
+                    match origin.capture() {
+                        Ok(None) => {
+                            if self.cancellation[index].attached_mode.is_none() {
+                                self.cancellation[index].precaution()?;
+                            }
+                            match origin.capture() {
+                                Ok(None) => {}
+                                Ok(Some(hwnd)) => {
+                                    // Cleanup has one reserved slot per owned button and
+                                    // binds only once per exact origin thread. Exhausting
+                                    // routing identities must never prevent cancellation.
+                                    let capture = origin.bind_capture(hwnd)?;
+                                    self.cancellation[index].destination = Some(capture);
+                                }
+                                Err(Error::CleanupPending) => {
+                                    if let Some(hwnd) = origin.attached_root_capture()? {
+                                        return self.cancellation[index].cancel_attached(hwnd);
+                                    }
+                                    return Err(Error::CleanupPending);
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        Ok(Some(hwnd)) => {
+                            let capture = origin.bind_capture(hwnd)?;
+                            self.cancellation[index].destination = Some(capture);
+                        }
+                        Err(Error::CleanupPending) => {
+                            if let Some(hwnd) = origin.attached_root_capture()? {
+                                return self.cancellation[index].cancel_attached(hwnd);
+                            }
+                            return Err(Error::CleanupPending);
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
                 self.cancellation[index].request()
@@ -173,14 +204,64 @@ impl Cancellation {
         {
             return Err(Error::CleanupPending);
         }
+        if let Some((hwnd_raw, request)) = &self.attached_mode
+            && !request.completed()
+            // SAFETY: IsWindow tolerates a destroyed HWND and sends no messages.
+            && unsafe { IsWindow(Some(HWND(*hwnd_raw as _))).as_bool() }
+        {
+            return Err(Error::CleanupPending);
+        }
+        Ok(())
+    }
+
+    fn cancel_attached(&mut self, hwnd: HWND) -> Result<(), Error> {
+        if self.attached_mode.is_none() {
+            let request = ModeRequest::send(&self.origin, hwnd)?;
+            self.attached_mode = Some((hwnd.0 as usize, request));
+        }
+        self.await_messages()?;
+        if let Some((target_raw, _)) = &self.attached_mode
+            && *target_raw == hwnd.0 as usize
+            && self.origin.attached_root_capture()? == Some(hwnd)
+        {
+            for (posted, message, flags) in [
+                (
+                    &mut self.attached_escape_down,
+                    WM_KEYDOWN,
+                    0x0001_0001_isize,
+                ),
+                (
+                    &mut self.attached_escape_up,
+                    WM_KEYUP,
+                    0xc001_0001_u32 as isize,
+                ),
+            ] {
+                if !*posted && self.origin.attached_root_capture()? == Some(hwnd) {
+                    // SAFETY: Verified attached capture inside our authorized root window.
+                    unsafe { PostMessageW(Some(hwnd), message, WPARAM(0x1b), LPARAM(flags)) }
+                        .map_err(|error| {
+                            Error::native("post attached capture cancellation Escape", error)
+                        })?;
+                    *posted = true;
+                }
+            }
+        }
         Ok(())
     }
 
     fn request(&mut self) -> Result<(), Error> {
         // A stale cookie forbids more messages, but cannot keep cleanup pending
         // after the retained original thread independently reports no capture.
-        if self.origin.capture()?.is_none() {
-            return self.await_messages();
+        match self.origin.capture() {
+            Ok(None) => return self.await_messages(),
+            Ok(Some(_)) => {}
+            Err(Error::CleanupPending) => {
+                if let Some(hwnd) = self.origin.attached_root_capture()? {
+                    return self.cancel_attached(hwnd);
+                }
+                return Err(Error::CleanupPending);
+            }
+            Err(error) => return Err(error),
         }
         let Some(capture) = &self.destination else {
             return Ok(());

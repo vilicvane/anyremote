@@ -313,6 +313,7 @@ impl error::Error for ControlError {
 #[derive(Default)]
 struct Gate {
     active: bool,
+    is_desktop: bool,
     keys: Vec<KeyIdentity>,
     buttons: Vec<Button>,
     pointer_targets: Vec<PointerTarget>,
@@ -2189,6 +2190,7 @@ impl InputController {
                     &gate.scope,
                     &mut gate.gesture,
                     gate.retiring_drag.as_mut(),
+                    gate.is_desktop,
                 )
             });
             if let Err(error) = cancel {
@@ -2236,11 +2238,13 @@ impl InputController {
             .iter()
             .map(|(_, target)| target.clone())
             .collect();
+        let is_desktop = matches!(self.keyboard.backend().target, NativeTarget::Desktop { .. });
         cancel_pointer(
             &origins,
             &self.scope.borrow(),
             &mut self.gesture.borrow_mut(),
             self.retiring_drag.as_mut(),
+            is_desktop,
         )?;
         let result = self.buttons.release_all(&mut NativeButtons {
             desktop: &self.desktop,
@@ -2796,6 +2800,7 @@ impl Drop for InputController {
         let mut registry = gates().lock().unwrap_or_else(|p| p.into_inner());
         let gate = Gate {
             active: false,
+            is_desktop: matches!(self.keyboard.backend().target, NativeTarget::Desktop { .. }),
             keys: self.keyboard.state().pressed,
             buttons: Button::ALL
                 .into_iter()
@@ -2823,9 +2828,18 @@ fn cancel_pointer(
     scope: &[TrackedWindow],
     gesture: &mut DesktopGesture,
     mut retiring_drag: Option<&mut system_drag::RetiringDrag>,
+    is_desktop: bool,
 ) -> Result<(), Error> {
     if origins.is_empty() {
-        return Err(Error::StaleTarget);
+        // Desktop clicks on protected Shell/elevated surfaces (Start Menu,
+        // Action Center, Task Manager) intentionally leave `pointer_targets`
+        // empty because `try_observe_down_origin` cannot mark them. Allow
+        // releasing the owned physical button UP instead of wedging quarantine.
+        return if is_desktop {
+            Ok(())
+        } else {
+            Err(Error::StaleTarget)
+        };
     }
     if let Some(drag) = retiring_drag.as_deref_mut() {
         drag.ensure_idle()?;
@@ -3954,7 +3968,7 @@ mod tests {
         let mut gesture = DesktopGesture::default();
 
         // First pass: WM_CANCELMODE swallowed -> Escape posted -> CleanupPending.
-        let first = cancel_pointer(&origins, &scope, &mut gesture, None);
+        let first = cancel_pointer(&origins, &scope, &mut gesture, None, false);
 
         // SAFETY: Pump posted Escape messages queued for this thread's test sibling window.
         unsafe {
@@ -3965,7 +3979,7 @@ mod tests {
         }
 
         // Second pass: capture is now clear -> cancel_pointer succeeds!
-        let second = cancel_pointer(&origins, &scope, &mut gesture, None);
+        let second = cancel_pointer(&origins, &scope, &mut gesture, None, false);
 
         // SAFETY: Release any leftover capture and destroy the sibling test window.
         unsafe {

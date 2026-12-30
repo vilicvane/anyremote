@@ -26,6 +26,18 @@ impl DisplayPress {
         desktop: &Desktop,
     ) -> Option<Self> {
         let root = origin.window();
+        // `system_drag::Drag::scope` requires the top-level root and click hit
+        // to share one UI thread. Cross-thread embedded children (such as
+        // out-of-process WebView2 inside a Tauri window) use `AttachThreadInput`
+        // queues where a same-thread `Drag` can never validate and would falsely
+        // reject normal clicks as `StaleInput` on button release.
+        if root
+            .snapshot()
+            .ok()
+            .is_none_or(|snap| snap.thread_id != origin.thread_id())
+        {
+            return None;
+        }
         let interest = root.observe_drag_actions(desktop);
         let drag = system_drag::Drag::arm(
             root.clone(),
@@ -63,6 +75,18 @@ impl DisplayPress {
                 let handle = gui_info(self.origin.thread_id())?.hwndCapture;
                 if handle.0.is_null() || gui_info(0)?.hwndCapture != handle {
                     return Err(Error::OutsideTarget);
+                }
+                // An attached child or owned popup belonging to the exact same
+                // authorized root (e.g. WebView2's `Chrome_RenderWidgetHostHWND`
+                // inside Tauri) holds ordinary UI capture, not an external OLE
+                // drag receiver (`DataExchangeHost` / `CLIPBRDWNDCLASS`).
+                let root = self.origin.window().hwnd();
+                if !self.drag.handed_off()
+                    && (belongs(root, handle)
+                        // SAFETY: read-only root-owner query on the observed capture HWND.
+                        || unsafe { GetAncestor(handle, GA_ROOTOWNER) == root })
+                {
+                    return Ok(None);
                 }
                 Ok(Some(handle))
             }

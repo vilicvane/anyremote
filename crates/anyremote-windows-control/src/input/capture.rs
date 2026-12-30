@@ -23,8 +23,8 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, GetPropW, GetWindowThreadProcessId, IsWindow, RemovePropW,
-            SetPropW,
+            GA_ROOT, GA_ROOTOWNER, GetAncestor, GetPropW, GetWindowThreadProcessId, IsWindow,
+            RemovePropW, SetPropW,
         },
     },
     core::PCWSTR,
@@ -151,6 +151,37 @@ impl PointerOrigin {
     // observer continuing to exist. The retained process/thread/desktop do.
     pub(super) fn capture(&self) -> Result<Option<HWND>, Error> {
         self.validate_observed_capture(self.0.query_capture()?)
+    }
+
+    /// When this origin's retained thread shares an attached input queue with
+    /// another thread inside the exact same authorized top-level window (for
+    /// example an out-of-process WebView2 child embedded inside a Tauri root),
+    /// returns that capture HWND for cleanup cancellation only.
+    ///
+    /// Never grants routing authority or replaces [`Self::capture`] /
+    /// [`Self::bind_capture`], which keep rejecting foreign-thread captures.
+    pub(super) fn attached_root_capture(&self) -> Result<Option<HWND>, Error> {
+        let Some(hwnd) = self.0.query_capture()? else {
+            return Ok(None);
+        };
+        if self.0.owns_window(hwnd) {
+            return Ok(None);
+        }
+        if self.window().validate_cleanup_identity().is_err() {
+            return Ok(None);
+        }
+        let root = self.window().hwnd();
+        let in_root = super::belongs(root, hwnd)
+            // SAFETY: read-only root-owner query on the observed capture HWND.
+            || unsafe { GetAncestor(hwnd, GA_ROOTOWNER) == root };
+        if !in_root {
+            return Ok(None);
+        }
+        if self.0.query_capture()? == Some(hwnd) {
+            Ok(Some(hwnd))
+        } else {
+            Ok(None)
+        }
     }
 
     fn validate_observed_capture(&self, observed: Option<HWND>) -> Result<Option<HWND>, Error> {
