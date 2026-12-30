@@ -1237,6 +1237,7 @@ impl Group {
         //    taskbar group (`anchor` remains permanently mounted as item #0).
         let mut added_count = 0usize;
         let mut cached_added_hwnds = Vec::new();
+        let mut cached_icon_proxies: Vec<(HWND, Rc<Target>)> = Vec::new();
         for (index, entry) in desired_entries.iter().enumerate() {
             if surviving_keys.contains(&(entry.window_id.clone(), entry.application_id.clone())) {
                 continue;
@@ -1281,6 +1282,9 @@ impl Group {
             target.alive.store(true, Ordering::Release);
             if let Some(remote) = &target.remote {
                 remote.admitted(&target);
+                if remote.has_icon() {
+                    cached_icon_proxies.push((proxy_hwnd, target.clone()));
+                }
                 if remote.has_thumbnail() {
                     cached_added_hwnds.push(proxy_hwnd);
                 }
@@ -1289,8 +1293,19 @@ impl Group {
         if !current() {
             return;
         }
-        if !cached_added_hwnds.is_empty() {
+        if !cached_added_hwnds.is_empty() || !cached_icon_proxies.is_empty() {
             tabs.flush_shell();
+            // Re-apply pre-seeded icons after `AddTab` + `flush_shell` so
+            // Windows 11's XAML taskbar receives a live `HSHELL_REDRAW` icon
+            // update when restoring proxies from cache (e.g. after exiting
+            // Full Desktop mode).
+            for (proxy_hwnd, target) in cached_icon_proxies {
+                if target.alive.load(Ordering::Acquire)
+                    && let Some(remote) = &target.remote
+                {
+                    remote.reapply_installed_icon(proxy_hwnd);
+                }
+            }
             for proxy_hwnd in cached_added_hwnds {
                 // SAFETY: proxy_hwnd was mounted above and is still live on this STA.
                 let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
@@ -1868,14 +1883,18 @@ unsafe extern "system" fn proxy_proc(
                 return LRESULT(0);
             }
             WM_DWMSENDICONICTHUMBNAIL => {
+                let first_preview = !target.preview_requested.replace(true);
                 if target.alive.load(Ordering::Acquire)
                     && let Some(remote) = &target.remote
                 {
+                    if first_preview && remote.has_icon() {
+                        remote.reapply_installed_icon(hwnd);
+                    }
                     remote.request(&target, WindowAssetKind::Icon);
                     remote.request_thumbnail_for_hover(&target);
                     remote.request(&target, WindowAssetKind::TaskbarProgress);
                 }
-                if !target.preview_requested.replace(true) {
+                if first_preview {
                     diagnostic!("Launcher preview requested: {}", target.window_id);
                 }
                 let width = ((long.0 >> 16) & 0xffff) as u32;

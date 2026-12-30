@@ -15,7 +15,11 @@ use windows::{
 };
 const BYTES: usize = 131072;
 const HALF: usize = 65536;
-const MAGIC: u32 = 0x494d4502;
+// Keep the shared-memory header magic stable across backward-compatible
+// `Header` updates: already-running target apps retain the previously loaded
+// `anyremote_windows_text_tip.dll` under the same module basename after an
+// in-place host service update and check this exact magic value.
+const MAGIC: u32 = 0x494d4501;
 const STATE_PENDING: u32 = 0;
 const STATE_CLAIMED: u32 = 1;
 const STATE_CANCELLED_UNCLAIMED: u32 = 2;

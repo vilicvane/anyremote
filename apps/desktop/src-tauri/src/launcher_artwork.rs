@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 const MAX_CACHED_WINDOWS: usize = 128;
 const THUMBNAIL_FRESHNESS: Duration = Duration::from_secs(3);
 const THUMBNAIL_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+const ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(super) struct Reader {
@@ -244,6 +245,7 @@ pub(super) struct RemoteArtwork {
     progress: Cell<Demand>,
     delivered_thumbnail: Cell<bool>,
     last_thumb_failure: Cell<Option<Instant>>,
+    last_icon_failure: Cell<Option<Instant>>,
     icon_image: RefCell<Option<Rc<Image<'static>>>>,
     installed: RefCell<Option<Icon>>,
     thumbnail: RefCell<Option<Rc<Thumbnail>>>,
@@ -258,6 +260,7 @@ impl RemoteArtwork {
             progress: Default::default(),
             delivered_thumbnail: Cell::new(false),
             last_thumb_failure: Cell::new(None),
+            last_icon_failure: Cell::new(None),
             icon_image: Default::default(),
             installed: Default::default(),
             thumbnail: Default::default(),
@@ -266,6 +269,16 @@ impl RemoteArtwork {
 
     pub(super) fn has_thumbnail(&self) -> bool {
         self.thumbnail.borrow().is_some()
+    }
+
+    pub(super) fn has_icon(&self) -> bool {
+        self.installed.borrow().is_some()
+    }
+
+    pub(super) fn reapply_installed_icon(&self, hwnd: HWND) {
+        if let Some(icon) = self.installed.borrow().as_ref() {
+            icon.reapply_on(hwnd);
+        }
     }
 
     pub(super) fn mark_thumbnail_delivered(&self) {
@@ -389,6 +402,12 @@ impl RemoteArtwork {
         if state.get() != Demand::Idle {
             return;
         }
+        if kind == WindowAssetKind::Icon
+            && let Some(failed_at) = self.last_icon_failure.get()
+            && Instant::now().saturating_duration_since(failed_at) < ICON_RETRY_COOLDOWN
+        {
+            return;
+        }
         if !target.alive.load(Ordering::Acquire) {
             state.set(Demand::BeforeAdmission);
             return;
@@ -499,9 +518,11 @@ impl RemoteArtwork {
         let Ok(asset) = result else {
             if kind == WindowAssetKind::Thumbnail {
                 self.last_thumb_failure.set(Some(Instant::now()));
+            } else if kind == WindowAssetKind::Icon {
+                self.last_icon_failure.set(Some(Instant::now()));
             }
             // A later DWM request may retry a transient read failure while
-            // keeping any previously cached thumbnail intact.
+            // keeping any previously cached artwork intact.
             state.set(Demand::Idle);
             return;
         };
@@ -529,13 +550,16 @@ impl RemoteArtwork {
             }
             WindowAsset::Icon(_) => {
                 let Some(PreparedAsset::Icon(source)) = prepared else {
+                    self.last_icon_failure.set(Some(Instant::now()));
                     state.set(Demand::Idle);
                     return;
                 };
                 if !self.install_icon_image(hwnd, source) {
+                    self.last_icon_failure.set(Some(Instant::now()));
                     state.set(Demand::Idle);
                     return;
                 }
+                self.last_icon_failure.set(None);
                 state.set(Demand::Known);
                 // If Explorer has not yet requested a preview bitmap, updating
                 // WM_SETICON is sufficient without triggering a DWM invalidation
@@ -543,13 +567,13 @@ impl RemoteArtwork {
                 target.preview_requested.get() && self.thumbnail.borrow().is_none()
             }
             WindowAsset::Unavailable(WindowAssetKind::Icon) => {
-                target.icon.set_on(hwnd);
-                self.installed.take();
-                self.icon_image.take();
-                ARTWORK_CACHE.with_borrow_mut(|cache| {
-                    cache.put_icon(target.window_id.clone(), None);
-                });
-                state.set(Demand::Known);
+                // Keep any previously known icon across transient mode switches
+                // and allow hover/WM_GETICON retries after a short cooldown.
+                self.last_icon_failure.set(Some(Instant::now()));
+                if self.installed.borrow().is_none() {
+                    target.icon.set_on(hwnd);
+                }
+                state.set(Demand::Idle);
                 target.preview_requested.get() && self.thumbnail.borrow().is_none()
             }
             WindowAsset::TaskbarProgress(progress) => {

@@ -131,6 +131,25 @@ impl Icon {
         }
     }
 
+    /// Forces `DefWindowProcW` to observe a real handle transition (`0 -> HICON`)
+    /// so Windows posts `HSHELL_REDRAW` to Explorer after `ITaskbarList::AddTab`
+    /// even when the icon was already pre-seeded before registration.
+    pub(super) fn reapply_on(&self, hwnd: HWND) {
+        for size in [ICON_SMALL, ICON_BIG] {
+            // SAFETY: caller owns a live HWND on this thread; 0 clears the slot
+            // immediately before `set_on` restores the retained handles.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(size as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+        self.set_on(hwnd);
+    }
+
     pub(super) fn from_image(image: &tauri::image::Image<'_>) -> Result<Self> {
         Self::from_rgba(image.width(), image.height(), image.rgba())
     }
