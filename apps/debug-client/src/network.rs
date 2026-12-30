@@ -147,6 +147,10 @@ pub enum Incoming {
         window_id: u64,
         placement: crate::embedded::MappedWindowPlacement,
     },
+    ApplyWindowPlacements {
+        connection_id: u64,
+        placements: Vec<(u64, crate::embedded::MappedWindowPlacement)>,
+    },
     Exchange {
         id: u64,
         connection_id: u64,

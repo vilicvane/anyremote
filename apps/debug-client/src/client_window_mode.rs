@@ -39,6 +39,10 @@ pub(in crate::client) struct Modes {
     /// Wire ID and source root for the user's explicit foreground request.
     activation: Option<(u64, u64)>,
     needs_viewport: bool,
+    /// Local HWND was maximized in the background by a display-topology layout
+    /// restore; keep it maximized without un-maximizing via `reflect`, and sync
+    /// `Maximize` to the host as soon as this window becomes focused.
+    deferred_maximize: bool,
 }
 
 impl Modes {
@@ -48,12 +52,18 @@ impl Modes {
 
     pub(in crate::client) fn observe(&mut self, mode: Option<WindowMode>, opening: bool) {
         let Some(mode) = mode else { return };
+        if mode == WindowMode::Maximized {
+            self.deferred_maximize = false;
+        }
         if self.catalog == Some(mode) {
             return;
         }
         let first = self.catalog.replace(mode).is_none();
         self.actual = Some(mode);
         if self.local.is_none() && self.wire.is_none() {
+            if self.deferred_maximize && mode == WindowMode::Normal {
+                return;
+            }
             // Opening a minimized APP already asks the source to restore it.
             if !(opening && mode == WindowMode::Minimized) {
                 self.reflect = Some(mode);
@@ -63,6 +73,7 @@ impl Modes {
     }
 
     pub(in crate::client) fn local(&mut self, previous: WindowMode, current: WindowMode) {
+        self.deferred_maximize = false;
         self.local = Some(LocalChange {
             previous,
             current,
@@ -73,10 +84,17 @@ impl Modes {
         self.minimize_retries = 0;
     }
 
+    pub(in crate::client) fn defer_local_maximize(&mut self) {
+        self.deferred_maximize = true;
+        self.local = None;
+        self.reflect = None;
+    }
+
     /// Record that the local viewer has already restored itself in lockstep
     /// with a remote drag-to-restore transition, without triggering a deferred
     /// `reflect_mode` / `set_viewport` that would cancel the native move loop.
     pub(in crate::client) fn accept_remote_normal(&mut self) {
+        self.deferred_maximize = false;
         self.catalog = Some(WindowMode::Normal);
         self.actual = Some(WindowMode::Normal);
         self.reflect = None;
@@ -248,6 +266,15 @@ impl Client {
             || self.views.layout.pending()
         {
             return Ok(());
+        }
+        if modes.deferred_maximize && self.view.viewer.has_input_focus() {
+            modes.deferred_maximize = false;
+            if modes.actual != Some(WindowMode::Maximized) {
+                modes.local(
+                    modes.actual.unwrap_or(WindowMode::Normal),
+                    WindowMode::Maximized,
+                );
+            }
         }
         if let Some(change) = modes.local
             && Some(change.current) != modes.actual
@@ -570,5 +597,26 @@ mod tests {
         modes.lost_focus();
         assert!(modes.reflect.is_none());
         assert_eq!(modes.local.map(|c| c.current), Some(WindowMode::Normal));
+    }
+
+    #[test]
+    fn deferred_maximize_survives_normal_observation_without_blocking_viewport() {
+        let mut modes = Modes::default();
+        modes.observe(Some(WindowMode::Normal), false);
+        modes.reflect = None;
+        modes.needs_viewport = false;
+        modes.defer_local_maximize();
+        assert!(modes.deferred_maximize);
+        assert!(!modes.blocks_input());
+        assert!(modes.reflect.is_none());
+        // A remote Normal observation must not trigger reflect(Normal) to undo
+        // our locally maximized window.
+        modes.catalog = None;
+        modes.observe(Some(WindowMode::Normal), false);
+        assert!(modes.reflect.is_none());
+        assert!(modes.deferred_maximize);
+        // Once remote catches up to Maximized, the deferred flag clears cleanly.
+        modes.observe(Some(WindowMode::Maximized), false);
+        assert!(!modes.deferred_maximize);
     }
 }

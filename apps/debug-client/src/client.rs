@@ -173,6 +173,8 @@ struct Client {
     diag_flush_at: Option<Instant>,
     last_key_was_native: bool,
     stale_owned_since: Option<Instant>,
+    pending_topology_notify_at: Option<Instant>,
+    suppress_position_report_until: Option<Instant>,
 }
 
 #[path = "client_pointer.rs"]
@@ -2249,6 +2251,60 @@ impl Client {
             } => {
                 self.views.placement_hints.insert(window_id, placement);
             }
+            Incoming::ApplyWindowPlacements {
+                connection_id,
+                placements,
+            } => {
+                self.suppress_position_report_until = None;
+                if self.core.connection_id == Some(connection_id)
+                    && self.core.remote_allowed()
+                    && !self.core.is_desktop()
+                {
+                    let mut mode_changed = false;
+                    for (window_id, placement) in placements {
+                        let is_active = self.view.window_id == Some(window_id);
+                        let slot = if is_active {
+                            Some(&mut self.view)
+                        } else {
+                            self.views
+                                .parked
+                                .values_mut()
+                                .find(|s| s.window_id == Some(window_id))
+                        };
+                        let Some(slot) = slot else {
+                            continue;
+                        };
+                        if let Ok(changed) = slot
+                            .viewer
+                            .apply_saved_placement(placement.bounds, placement.maximized)
+                        {
+                            if let Some(pos) = slot.viewer.position() {
+                                slot.last_reported_placement =
+                                    Some(crate::embedded::MappedWindowPlacement {
+                                        bounds: pos.bounds,
+                                        maximized: pos.maximized,
+                                        minimized: pos.minimized,
+                                    });
+                            }
+                            if let Some((old_mode, new_mode)) = changed
+                                && self.core.window_mode_control
+                            {
+                                mode_changed = true;
+                                if new_mode == anyremote_session::WindowMode::Maximized
+                                    && (!is_active || !slot.viewer.has_input_focus())
+                                {
+                                    slot.modes.defer_local_maximize();
+                                } else {
+                                    slot.modes.local(old_mode, new_mode);
+                                }
+                            }
+                        }
+                    }
+                    if mode_changed {
+                        self.sync_window_modes()?;
+                    }
+                }
+            }
             Incoming::View {
                 id,
                 connection_id,
@@ -2401,6 +2457,8 @@ impl Client {
                 self.caption_menu = None;
                 self.diag_wire = None;
                 self.diag_flush_at = None;
+                self.pending_topology_notify_at = None;
+                self.suppress_position_report_until = None;
                 self.reject_deferred_api_view(reason.clone());
                 self.views.layout = Default::default();
                 self.views.occlusion = Default::default();
@@ -3041,6 +3099,8 @@ fn run_viewer(
         diag_flush_at: None,
         last_key_was_native: false,
         stale_owned_since: None,
+        pending_topology_notify_at: None,
+        suppress_position_report_until: None,
         directory_dirty: true,
         last_directory: None,
     };
@@ -3350,6 +3410,21 @@ impl ViewerPump {
         {
             client.flush_selection_press()?;
         }
+        if client
+            .pending_topology_notify_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            client.pending_topology_notify_at = None;
+            if let Some(observer) = client.observer.clone()
+                && let Some(connection_id) = client.core.connection_id
+                && client.core.remote_allowed()
+                && !client.core.is_desktop()
+            {
+                client.suppress_position_report_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(400));
+                observer(EmbeddedEvent::DisplayTopologyChanged { connection_id });
+            }
+        }
         client.sync_mapped_layout()?;
         client.report_mapped_positions();
         client.sync_window_occlusion()?;
@@ -3436,6 +3511,7 @@ impl ViewerPump {
             client.stream_input_deadline(),
             client.views.occlusion.deadline(),
             client.diag_flush_at,
+            client.pending_topology_notify_at,
             client.stale_owned_deadline(),
             client.caption_menu.as_ref().map(|probe| probe.deadline),
             client
@@ -3721,6 +3797,8 @@ mod retained_drag_e2e_tests {
             diag_flush_at: None,
             last_key_was_native: false,
             stale_owned_since: None,
+            pending_topology_notify_at: None,
+            suppress_position_report_until: None,
             directory_dirty: false,
             last_directory: None,
         };

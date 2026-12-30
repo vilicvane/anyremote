@@ -274,6 +274,7 @@ pub(crate) fn discover(
     shared: &Arc<Shared>,
     retained: &mut HashMap<usize, TrackedWindow>,
     inaccessible: &mut HashMap<usize, (u32, u32)>,
+    visible_only: bool,
 ) -> Result<DesktopSnapshot, Error> {
     shared.check()?;
     let revision = tracker.revision();
@@ -313,17 +314,38 @@ pub(crate) fn discover(
 
     retained.retain(|hwnd, _| present.contains(hwnd));
     inaccessible.retain(|hwnd, _| present.contains(hwnd));
+    let tracked_keys: HashSet<usize> = if visible_only {
+        shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_tracked_keys()
+    } else {
+        HashSet::new()
+    };
     // Enter physical DPI context once for the entire discovery sweep instead of
     // toggling SetThreadDpiAwarenessContext twice per window.
     let _dpi = crate::window::enter_physical_dpi()?;
     let mut result = DesktopSnapshot {
         revision,
-        windows: Vec::with_capacity(handles.len()),
+        windows: Vec::with_capacity(if visible_only {
+            retained.len().max(64)
+        } else {
+            handles.len()
+        }),
         unavailable: Vec::new(),
     };
     for (index, hwnd) in handles.into_iter().enumerate() {
         let z_order = index as u32;
         let key = hwnd.0 as usize;
+        if visible_only
+            && !retained.contains_key(&key)
+            && !tracked_keys.contains(&key)
+            // SAFETY: Read-only visibility flag query; invalid handles return FALSE.
+            && !unsafe { IsWindowVisible(hwnd).as_bool() }
+        {
+            continue;
+        }
         if let Some(&(cached_pid, cached_tid)) = inaccessible.get(&key) {
             let mut pid = 0;
             // SAFETY: Querying a possibly stale HWND is supported; mismatch invalidates cache.
@@ -804,6 +826,30 @@ mod tests {
             "warm discover() regressed to avg={:?} worst={:?} (windows={last_windows}, unavailable={last_unavail})",
             avg,
             worst
+        );
+    }
+
+    #[test]
+    fn discover_visible_skips_untracked_hidden_windows_while_keeping_visible_ones() {
+        let tracker = WindowTracker::new().expect("create live WindowTracker");
+        let full = tracker.discover().expect("full discover");
+        let visible = tracker.discover_visible().expect("visible discover");
+        let full_visible_count = full.windows.iter().filter(|w| w.snapshot.visible).count();
+        assert!(
+            visible.windows.len() <= full.windows.len(),
+            "discover_visible ({}) must not exceed full discover ({})",
+            visible.windows.len(),
+            full.windows.len()
+        );
+        // Every visible window from full discover must remain reachable unless
+        // it disappeared concurrently.
+        assert!(
+            visible
+                .windows
+                .iter()
+                .filter(|w| w.snapshot.visible)
+                .count()
+                >= full_visible_count.saturating_sub(2)
         );
     }
 }

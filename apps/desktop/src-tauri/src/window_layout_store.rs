@@ -189,6 +189,37 @@ impl WindowLayoutStore {
         ))
     }
 
+    /// Resolves the exact remembered placement for `(app_group_id, slot_idx)`
+    /// under `topology_key` without falling back to any other display topology.
+    /// Used when live monitors change (e.g. unplugging VR glasses -> built-in
+    /// screen) so windows return to that topology's saved layout (including
+    /// maximized state) without disturbing windows on unseen topologies.
+    pub(crate) fn resolve_exact_slot_placement(
+        &self,
+        remote_id: &str,
+        topology_key: &str,
+        app_group_id: &str,
+        slot_idx: usize,
+    ) -> Option<MappedWindowPlacement> {
+        if remote_id.is_empty() || topology_key.is_empty() || app_group_id.is_empty() {
+            return None;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = guard
+            .remotes
+            .get(remote_id)?
+            .topologies
+            .get(topology_key)?
+            .app_slots
+            .get(app_group_id)?;
+        let saved = slots.get(slot_idx).or_else(|| slots.first())?;
+        Some(MappedWindowPlacement {
+            bounds: saved.bounds,
+            maximized: saved.maximized,
+            minimized: false,
+        })
+    }
+
     pub(crate) fn record_app_placement(
         &self,
         remote_id: &str,
@@ -597,5 +628,20 @@ mod tests {
         assert_eq!(fallback_slot, 0);
         assert!(fallback.bounds[0] >= 0 && fallback.bounds[2] <= 1920);
         assert!(fallback.bounds[1] >= 0 && fallback.bounds[3] <= 1040);
+
+        // Exact slot lookup restores topology-specific maximized vs tiled states
+        // on live monitor switches and returns None for unseen topologies.
+        assert_eq!(
+            reloaded.resolve_exact_slot_placement("r1", &surface_only, "app-chrome", 0),
+            Some(p_surface)
+        );
+        assert_eq!(
+            reloaded.resolve_exact_slot_placement("r1", &surface_plus_vr, "app-chrome", 0),
+            Some(p_vr)
+        );
+        assert_eq!(
+            reloaded.resolve_exact_slot_placement("r1", &unseen, "app-chrome", 0),
+            None
+        );
     }
 }

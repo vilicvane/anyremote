@@ -74,7 +74,7 @@ impl WindowOcclusion {
 pub(super) struct Views {
     pub(super) layout: window_layout::WindowLayout,
     pub(super) occlusion: WindowOcclusion,
-    parked: BTreeMap<u64, ViewSlot>,
+    pub(super) parked: BTreeMap<u64, ViewSlot>,
     /// Mapped viewer HWNDs preserved frozen in-place across a temporary
     /// secure-desktop interruption (such as UAC) and rebound as `DesktopResume`
     /// reattaches each source, avoiding destroy/recreate and taskbar flicker.
@@ -1346,6 +1346,16 @@ impl Client {
         if self.capture_drop_key(owner, &event) {
             return Ok(());
         }
+        if matches!(event, viewer::Event::DisplayTopologyChanged) {
+            if self.observer.is_some() {
+                // Debounce WM_DISPLAYCHANGE across all mapped windows so
+                // monitor handles, work areas, and DPIs settle before the
+                // launcher resolves and reapplies per-topology placements.
+                self.pending_topology_notify_at =
+                    Some(Instant::now() + std::time::Duration::from_millis(300));
+            }
+            return Ok(());
+        }
         if self.observer.is_some() && matches!(event, viewer::Event::DismissPopup) {
             let slot = std::iter::once(&self.view)
                 .chain(self.views.parked.values())
@@ -1958,6 +1968,13 @@ impl Client {
     }
 
     pub(super) fn report_mapped_positions(&mut self) {
+        if self.pending_topology_notify_at.is_some()
+            || self
+                .suppress_position_report_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
         let Some(observer) = self.observer.clone() else {
             return;
         };

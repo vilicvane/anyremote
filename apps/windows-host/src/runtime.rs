@@ -328,6 +328,7 @@ struct Runtime {
     broker_attempt: u64,
     broker_attach_wait: Option<high_input::AttachWait>,
     last_stall_dump: Option<Instant>,
+    last_hover_wheel_reject_log: Option<Instant>,
     watchdog: Option<stall_watchdog::Watchdog>,
     trust: Option<std::sync::Arc<anyremote_session::ServerTrust>>,
 }
@@ -571,6 +572,7 @@ pub(crate) fn run(
             broker_attempt: 1,
             broker_attach_wait: None,
             last_stall_dump: None,
+            last_hover_wheel_reject_log: None,
             watchdog: Some(stall_watchdog::Watchdog::start()),
             trust: settings.trust,
         };
@@ -3529,12 +3531,27 @@ impl Runtime {
                 InputOutcome::Accepted,
                 Some(anyremote_session::InputSnapshot::default()),
             ),
-            Err(error) => (
-                InputOutcome::Rejected {
-                    error: Self::failure(ErrorCode::InputRejected, error),
-                },
-                None,
-            ),
+            Err(error) => {
+                if wheel.is_some() {
+                    let now = Instant::now();
+                    if self.last_hover_wheel_reject_log.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= Duration::from_secs(2)
+                    }) {
+                        self.last_hover_wheel_reject_log = Some(now);
+                        crate::diagnostic!(
+                            "hover_wheel_rejected att={} mapping={} err={error:#}",
+                            request.attachment,
+                            mapping_id
+                        );
+                    }
+                }
+                (
+                    InputOutcome::Rejected {
+                        error: Self::failure(ErrorCode::InputRejected, error),
+                    },
+                    None,
+                )
+            }
         };
         self.input_event(
             connection,
@@ -3550,7 +3567,7 @@ impl Runtime {
     }
 
     fn observe(&mut self) {
-        self.observe_with(|tracker| Ok(tracker.discover()?));
+        self.observe_with(|tracker| Ok(tracker.discover_visible()?));
     }
 
     fn observe_with(

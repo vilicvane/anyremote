@@ -127,6 +127,7 @@ impl Viewer {
         // A mapping HWND is bound to one source for its lifetime. Minimized
         // sources and an in-progress DPI change can temporarily have no hint.
         let Some(new) = frame else { return Ok(()) };
+        let preserve_outer = self.state.preserve_outer_on_first_frame.replace(false);
         let old = self.state.frame.get().unwrap_or(STANDARD);
         if old == new {
             return Ok(());
@@ -140,7 +141,12 @@ impl Viewer {
             let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED;
             let mut origin = POINT::default();
             let mut rect = RECT::default();
-            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() || preserve_outer {
+                // Restored windows created from saved outer bounds while the
+                // source's frame hint was still unknown (e.g. minimized or mid-
+                // DPI transition) must keep their saved outer rectangle when
+                // dropping the temporary placeholder system caption, rather
+                // than shifting window.top down by the caption bar height.
                 flags |= SWP_NOMOVE | SWP_NOSIZE;
             } else {
                 GetClientRect(hwnd, &mut rect)?;
@@ -700,5 +706,70 @@ mod tests {
             [300, 2],
             t0 + std::time::Duration::from_millis(100),
         ));
+    }
+
+    #[test]
+    fn restored_custom_frame_preserves_outer_bounds_without_top_shift() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let saved = crate::desktop_resume::WindowPosition {
+            frame: None,
+            bounds: [120, 80, 920, 680],
+            maximized: false,
+            minimized: false,
+        };
+        let (viewer, configured) = Viewer::for_mapping(Some(saved), Some(42)).unwrap();
+        assert!(configured);
+        let custom = WindowFrame {
+            system_caption: false,
+            can_minimize: true,
+            can_maximize: true,
+            can_resize: true,
+        };
+        viewer.update_frame(Some(custom)).unwrap();
+        let mut outer = RECT::default();
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: read-only geometry queries on the test thread's owned HWND.
+        unsafe {
+            GetWindowRect(viewer.hwnd, &mut outer).unwrap();
+            GetClientRect(viewer.hwnd, &mut client).unwrap();
+            assert!(ClientToScreen(viewer.hwnd, &mut origin).as_bool());
+        }
+        assert_eq!(
+            [outer.left, outer.top, outer.right, outer.bottom],
+            saved.bounds,
+            "switching from placeholder STANDARD to custom frame must preserve restored outer bounds"
+        );
+        assert_eq!(
+            origin.y, outer.top,
+            "custom-frame client top must align flush with outer top with zero caption gap"
+        );
+
+        // Also verify pre-maximized restored window with late custom-frame hint
+        // preserves rcNormalPosition and aligns client top flush with work.top.
+        let saved_max = crate::desktop_resume::WindowPosition {
+            frame: None,
+            bounds: [120, 80, 920, 680],
+            maximized: true,
+            minimized: false,
+        };
+        let (max_viewer, max_configured) = Viewer::for_mapping(Some(saved_max), Some(43)).unwrap();
+        assert!(max_configured);
+        max_viewer.update_frame(Some(custom)).unwrap();
+        let mut max_origin = POINT::default();
+        let work = work_area(max_viewer.hwnd).unwrap();
+        // SAFETY: read-only geometry queries on the test thread's owned HWND.
+        unsafe {
+            assert!(IsZoomed(max_viewer.hwnd).as_bool());
+            assert!(ClientToScreen(max_viewer.hwnd, &mut max_origin).as_bool());
+        }
+        assert_eq!(
+            [max_origin.x, max_origin.y],
+            [work.left, work.top],
+            "maximized custom-frame client must land flush on work area with zero top gap"
+        );
+        let readback = max_viewer.position().unwrap();
+        assert!(readback.maximized);
+        assert_eq!(readback.bounds, saved_max.bounds);
     }
 }

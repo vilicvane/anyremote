@@ -599,17 +599,28 @@ impl Client {
         else {
             return Ok(());
         };
+        self.queue_hover_wheel_point(attachment, header.mapping_id, point, delta, horizontal)
+    }
+
+    fn queue_hover_wheel_point(
+        &mut self,
+        attachment: u64,
+        mapping_id: u64,
+        point: [i32; 2],
+        delta: i16,
+        horizontal: bool,
+    ) -> Result<()> {
         self.pending_focused_move = None;
         self.pending_hover = None;
         match &mut self.pending_hover_wheel {
             Some(pending) if pending.attachment == attachment => {
-                pending.mapping_id = header.mapping_id;
+                pending.mapping_id = mapping_id;
                 pending.wheel.add(point, delta, horizontal);
             }
             slot => {
                 *slot = Some(PendingHoverWheel {
                     attachment,
-                    mapping_id: header.mapping_id,
+                    mapping_id,
                     wheel: PendingWheel::new(point, delta, horizontal),
                 });
             }
@@ -1333,8 +1344,42 @@ impl Client {
                     down: false,
                 }
             }
-            viewer::Event::Wheel(_, delta, horizontal) => {
-                let Some(point) = visible else { return Ok(()) };
+            viewer::Event::Wheel(sample, delta, horizontal) => {
+                let Some(point) = visible else {
+                    // When Windows or a touchpad driver delivers WM_MOUSEWHEEL to
+                    // the focused viewer even though the pointer rests over another
+                    // mapped remote window, forward it to that hovered window.
+                    if delta != 0
+                        && self.core.hover_pointer
+                        && self.core.remote_allowed()
+                        && !self.core.switching.busy()
+                        && !self.core.input.has_pressed_buttons()
+                        && !self.pointer_route.holds_pointer_focus()
+                        && self.released_input.is_none()
+                        && !self.mapped_input.has_pending()
+                        && sample.buttons == 0
+                        && sample.contact == 0
+                        && let Some(landing) = sample.landing
+                        && Some(landing.attachment) != self.view.attachment
+                        && let Some(target_header) = self
+                            .views
+                            .parked
+                            .get(&landing.attachment)
+                            .and_then(|slot| slot.video.header())
+                        && target_header.attachment == landing.attachment
+                        && target_header.mapping_id == landing.mapping_id
+                        && in_view(landing.point, target_header.size, &target_header.mapping)
+                    {
+                        return self.queue_hover_wheel_point(
+                            landing.attachment,
+                            landing.mapping_id,
+                            landing.point,
+                            delta,
+                            horizontal,
+                        );
+                    }
+                    return Ok(());
+                };
                 Pointer::Wheel {
                     point,
                     delta,
@@ -2868,6 +2913,8 @@ mod tests {
             diag_flush_at: None,
             last_key_was_native: false,
             stale_owned_since: None,
+            pending_topology_notify_at: None,
+            suppress_position_report_until: None,
             directory_dirty: false,
             last_directory: None,
         };
@@ -3679,6 +3726,77 @@ mod tests {
                 point: [200, 210],
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn focused_wheel_over_parked_landing_routes_as_hover_wheel() {
+        let (mut client, mut rx, _hdr_active, hdr_parked) = make_ready_client(false);
+        // Populate a parked ViewSlot with `hdr_parked` so landing resolution
+        // validates against the parked window's live presented header.
+        let parked_viewer = Viewer::new(true, true).expect("parked test viewer");
+        let parked_device = Device::new(DevicePolicy::Warp).expect("warp device");
+        let parked_frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let mut parked_video = VideoView::new(
+            parked_device,
+            DecoderOptions {
+                backend: DecoderBackend::Software,
+                ..DecoderOptions::default()
+            },
+            parked_frames.clone(),
+            client.wake.clone(),
+        )
+        .expect("parked video");
+        parked_video.set_test_header(hdr_parked.clone());
+        client.views.parked.insert(
+            hdr_parked.attachment,
+            ViewSlot {
+                video: parked_video,
+                viewer: parked_viewer,
+                frames: parked_frames,
+                attachment: Some(hdr_parked.attachment),
+                window_id: Some(20),
+                last_reported_placement: None,
+                restored_hint_maximized: None,
+                gesture_carrier: None,
+                layout: None,
+                parked_presentation: viewport_state::Presentation::Unrestricted,
+                picture: Default::default(),
+                selection_press: None,
+                configured: true,
+                background_once: false,
+                reopening_background: false,
+                related_foreground_once: false,
+                related_born_foreground: false,
+                related_dragging: false,
+                focus_after_drag: false,
+                modes: Default::default(),
+            },
+        );
+
+        // Simulate Windows delivering WM_MOUSEWHEEL to the focused active viewer
+        // while the cursor sits outside its frame over a parked mapped window.
+        let mut sample = viewer::SurfacePoint::default();
+        sample.landing = Some(anyremote_session::MappedPointerPoint {
+            attachment: hdr_parked.attachment,
+            mapping_id: hdr_parked.mapping_id,
+            point: [42, 84],
+        });
+        client
+            .ordinary_pointer(viewer::Event::Wheel(sample, -120, false))
+            .unwrap();
+        client.apply_effects().unwrap();
+        let sent = drain_inputs(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].attachment, hdr_parked.attachment);
+        assert!(matches!(
+            sent[0].command,
+            InputCommand::HoverWheel {
+                mapping_id,
+                point: [42, 84],
+                delta: -120,
+                horizontal: false,
+            } if mapping_id == hdr_parked.mapping_id
         ));
     }
 }

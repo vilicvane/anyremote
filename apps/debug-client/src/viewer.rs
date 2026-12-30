@@ -170,6 +170,7 @@ pub enum Event {
     Overflow,
     Unmap,
     DismissPopup,
+    DisplayTopologyChanged,
     Close,
     WindowMode {
         attachment: u64,
@@ -1388,6 +1389,7 @@ unsafe extern "system" fn window_proc(
             }
             layout_picture(hwnd);
             viewport_changed(hwnd);
+            enqueue(Event::DisplayTopologyChanged);
         }
         WM_SETTINGCHANGE if current().mapped_only.get() => {
             layout::changed();
@@ -1398,9 +1400,11 @@ unsafe extern "system" fn window_proc(
             current().resize_anchor.set(None);
             // SAFETY: WM_DPICHANGED provides a live RECT for the duration of this callback.
             let suggested = unsafe { *(lparam.0 as *const RECT) };
-            // SAFETY: skip SetWindowPos on maximized/iconic windows so Windows
-            // keeps their native maximized/iconic state across RDP DPI switches.
-            let should_apply = unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+            // SAFETY: skip SetWindowPos on maximized/iconic windows or during
+            // explicit placement restoration so Windows keeps the exact target
+            // bounds and native maximized/iconic state across DPI switches.
+            let should_apply = !current().applying_mode.get()
+                && unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
             if should_apply {
                 let target = if let Ok(monitor) =
                     // SAFETY: read-only nearest monitor lookup for suggested bounds.
@@ -1538,6 +1542,41 @@ fn clamp_rect_to_work(rect: [i32; 4], work: [i32; 4]) -> Option<[i32; 4]> {
     Some([new_l, new_t, new_l + new_w, new_t + new_h])
 }
 
+/// Maximizes a still-hidden top-level viewer HWND onto `work` while preserving
+/// its normal bounds in `WINDOWPLACEMENT::rcNormalPosition` and overhanging
+/// all four edges by the DPI-scaled frame thickness so `WM_NCCALCSIZE` lands
+/// the client rectangle cleanly on `work` with zero top/side gap.
+///
+/// SAFETY: `hwnd` must be a live, hidden top-level viewer HWND owned by the
+/// current GUI thread and entered in its `NativeState` scope.
+unsafe fn maximize_hidden_in_place(hwnd: HWND, work: RECT, dpi: u32) -> Result<()> {
+    let mut border = RECT::default();
+    frame::outer_rect(hwnd, &mut border, dpi)?;
+    // When hidden, DWMWA_EXTENDED_FRAME_BOUNDS is not yet valid; the sizing-
+    // frame border width `(-border.left)` matches what DefWindowProc's
+    // WM_NCCALCSIZE trims from each edge when WS_MAXIMIZE is set.
+    let inset = (-border.left).max(0);
+    // SAFETY: caller guarantees `hwnd` is this thread's live hidden viewer HWND.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        SetWindowLongW(hwnd, GWL_STYLE, (style | WS_MAXIMIZE.0) as i32);
+        let mx = work.left - inset;
+        let my = work.top - inset;
+        let mw = (work.right - work.left + inset * 2).max(1);
+        let mh = (work.bottom - work.top + inset * 2).max(1);
+        SetWindowPos(
+            hwnd,
+            None,
+            mx,
+            my,
+            mw,
+            mh,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )?;
+    }
+    Ok(())
+}
+
 fn outer_for_client(
     hwnd: HWND,
     work: RECT,
@@ -1666,6 +1705,11 @@ impl Viewer {
             if let Some(saved) = position.and_then(|p| p.frame) {
                 state.frame.set(Some(saved));
                 style = frame::style_for(style, saved);
+            } else if position.is_some() {
+                // Created at saved outer bounds before the source's real
+                // WindowFrame arrived; preserve the outer rect when the first
+                // custom-frame hint drops the temporary system caption bar.
+                state.preserve_outer_on_first_frame.set(true);
             }
             if position.is_some_and(|p| p.maximized) {
                 style |= WS_MAXIMIZE;
@@ -1757,6 +1801,11 @@ impl Viewer {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )?;
             }
+        } else if let Some(saved_pos) = position
+            && !frameless_overlay
+            && saved_pos.maximized
+        {
+            viewer.state.window_mode.set(Some(WindowMode::Maximized));
         }
         // SAFETY: this video child belongs to our top-level window and owning thread.
         viewer.surface = unsafe {
@@ -2361,6 +2410,7 @@ impl Viewer {
                 work.top + (work.bottom - work.top - h) / 2,
             ]
         };
+        self.state.preserve_outer_on_first_frame.set(false);
         self.state.mapped_view.set(mapping);
         self.state.last_frame_click.set(None);
         self.state.remote_resize.set(None);
@@ -2380,24 +2430,7 @@ impl Viewer {
                     && !IsWindowVisible(self.hwnd).as_bool()
                     && !IsZoomed(self.hwnd).as_bool()
                 {
-                    let mut border = RECT::default();
-                    frame::outer_rect(self.hwnd, &mut border, dpi)?;
-                    let inv = frame::invisible_insets(self.hwnd, &border);
-                    let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-                    SetWindowLongW(self.hwnd, GWL_STYLE, (style | WS_MAXIMIZE.0) as i32);
-                    let mx = work.left - inv[0];
-                    let my = work.top - inv[1];
-                    let mw = (work.right - work.left + inv[0] + inv[2]).max(1);
-                    let mh = (work.bottom - work.top + inv[1] + inv[3]).max(1);
-                    SetWindowPos(
-                        self.hwnd,
-                        None,
-                        mx,
-                        my,
-                        mw,
-                        mh,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )?;
+                    maximize_hidden_in_place(self.hwnd, work, dpi)?;
                     self.state.window_mode.set(Some(WindowMode::Maximized));
                 }
             }
@@ -2558,25 +2591,175 @@ impl Viewer {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        let monitor = monitor_info(self.hwnd).ok()?;
-        // SAFETY: User32 supplies the normal (unmaximized) bounds in workspace
-        // coordinates even while this window is maximized or minimized.
-        unsafe { GetWindowPlacement(self.hwnd, &mut placement).ok()? };
-        let rect = placement.rcNormalPosition;
-        let dx = monitor.rcWork.left - monitor.rcMonitor.left;
-        let dy = monitor.rcWork.top - monitor.rcMonitor.top;
-        Some(crate::desktop_resume::WindowPosition {
+        // SAFETY: read-only placement and geometry queries on this GUI thread's live HWND.
+        unsafe {
+            GetWindowPlacement(self.hwnd, &mut placement).ok()?;
+            let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                || placement.flags.contains(WPF_RESTORETOMAXIMIZED);
+            let minimized = placement.showCmd == SW_SHOWMINIMIZED.0 as u32;
+            let bounds = if !maximized && !minimized {
+                // For normal and snapped windows (Windows Snap / FancyZones),
+                // GetWindowRect reflects the true live screen bounds rather
+                // than GetWindowPlacement's stale pre-snap floating rect.
+                let mut live = RECT::default();
+                GetWindowRect(self.hwnd, &mut live).ok()?;
+                [live.left, live.top, live.right, live.bottom]
+            } else {
+                let rect = placement.rcNormalPosition;
+                let monitor = monitor_info(self.hwnd).ok()?;
+                let dx = monitor.rcWork.left - monitor.rcMonitor.left;
+                let dy = monitor.rcWork.top - monitor.rcMonitor.top;
+                [
+                    rect.left + dx,
+                    rect.top + dy,
+                    rect.right + dx,
+                    rect.bottom + dy,
+                ]
+            };
+            Some(crate::desktop_resume::WindowPosition {
+                frame: self.state.frame.get(),
+                bounds,
+                maximized,
+                minimized,
+            })
+        }
+    }
+
+    /// Applies a remembered per-topology placement (bounds + maximized state)
+    /// to a live mapped window after a display topology switch without stealing
+    /// local foreground focus. Returns `Some((old_mode, new_mode))` when the
+    /// window's visible Normal/Maximized state changed.
+    pub(crate) fn apply_saved_placement(
+        &self,
+        bounds: [i32; 4],
+        maximized: bool,
+    ) -> Result<Option<(WindowMode, WindowMode)>> {
+        let _scope = self.state.enter();
+        if self.state.is_app_fullscreen()
+            || self.state.desktop.get().is_fullscreen()
+            || self.state.floating_overlay.get()
+            || self.state.transient_popup.get()
+            || self.state.modal_depth.get() != 0
+        {
+            return Ok(None);
+        }
+        let Some(clamped) = mode::restore_position(crate::desktop_resume::WindowPosition {
             frame: self.state.frame.get(),
-            bounds: [
-                rect.left + dx,
-                rect.top + dy,
-                rect.right + dx,
-                rect.bottom + dy,
-            ],
-            maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
-                || placement.flags.contains(WPF_RESTORETOMAXIMIZED),
-            minimized: placement.showCmd == SW_SHOWMINIMIZED.0 as u32,
-        })
+            bounds,
+            maximized,
+            minimized: false,
+        }) else {
+            return Ok(None);
+        };
+        let [l, t, r, b] = clamped.bounds;
+        // SAFETY: updates only this GUI thread's owned top-level viewer HWND.
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                return Ok(None);
+            }
+            let target_rect = RECT {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            };
+            let target_monitor = MonitorFromRect(&target_rect, MONITOR_DEFAULTTONEAREST);
+            let target_info = monitor_details(target_monitor)?;
+            let dx = target_info.rcWork.left - target_info.rcMonitor.left;
+            let dy = target_info.rcWork.top - target_info.rcMonitor.top;
+            let workspace_normal = RECT {
+                left: l - dx,
+                top: t - dy,
+                right: r - dx,
+                bottom: b - dy,
+            };
+            let can_maximize =
+                (GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0) != 0;
+            let effective_max = maximized && can_maximize;
+
+            if IsIconic(self.hwnd).as_bool() {
+                let mut wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                    wp.rcNormalPosition = workspace_normal;
+                    wp.showCmd = SW_SHOWMINIMIZED.0 as u32;
+                    if effective_max {
+                        wp.flags |= WPF_RESTORETOMAXIMIZED;
+                    } else {
+                        wp.flags.0 &= !WPF_RESTORETOMAXIMIZED.0;
+                    }
+                    let _ = SetWindowPlacement(self.hwnd, &wp);
+                }
+                return Ok(None);
+            }
+
+            let was_zoomed = IsZoomed(self.hwnd).as_bool();
+            let old_mode = if was_zoomed {
+                WindowMode::Maximized
+            } else {
+                WindowMode::Normal
+            };
+
+            let prev_exact = self.state.exact_video_resize.replace(true);
+            let prev_applying = self.state.applying_mode.replace(true);
+            let res = (|| -> Result<()> {
+                if effective_max {
+                    let current_monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    if was_zoomed && current_monitor != target_monitor {
+                        // Restore first so SetWindowPlacement(SW_SHOWMAXIMIZED)
+                        // relocates the maximized frame onto `target_monitor`.
+                        self.show_without_mode_intent(SW_SHOWNOACTIVATE);
+                    }
+                    let mut wp = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    GetWindowPlacement(self.hwnd, &mut wp)?;
+                    wp.rcNormalPosition = workspace_normal;
+                    wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+                    wp.flags.0 &= !WPF_RESTORETOMAXIMIZED.0;
+                    SetWindowPlacement(self.hwnd, &wp)?;
+                } else {
+                    if was_zoomed {
+                        self.show_without_mode_intent(SW_SHOWNOACTIVATE);
+                    }
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        l,
+                        t,
+                        r - l,
+                        b - t,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                }
+                Ok(())
+            })();
+            let actual_mode = if IsZoomed(self.hwnd).as_bool() {
+                WindowMode::Maximized
+            } else {
+                WindowMode::Normal
+            };
+            self.state.window_mode.set(Some(actual_mode));
+            self.state.applying_mode.set(prev_applying);
+            self.state.exact_video_resize.set(prev_exact);
+            res?;
+
+            if let Some(mut view) = self.state.mapped_view.get() {
+                let live_dpi = GetDpiForWindow(self.hwnd);
+                if live_dpi != 0 {
+                    view.dpi = live_dpi;
+                }
+                view.last_viewport = None;
+                self.state.mapped_view.set(Some(view));
+            }
+            layout::changed();
+            layout_picture(self.hwnd);
+            viewport_changed(self.hwnd);
+            Ok((old_mode != actual_mode).then_some((old_mode, actual_mode)))
+        }
     }
 
     #[cfg(test)]

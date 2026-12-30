@@ -2,8 +2,12 @@ use super::*;
 use anyremote_windows_control::Rect;
 use windows::Win32::{
     Foundation::LPARAM,
-    UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    UI::{
+        Accessibility::NotifyWinEvent,
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+        },
+        WindowsAndMessaging::{CHILDID_SELF, EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW},
     },
 };
 use windows::core::BOOL;
@@ -115,6 +119,7 @@ pub(super) fn apply(
         return Ok(());
     }
     check()?;
+    let pure_zorder_reorder = reorder && writes.iter().all(|(_, _, _, same_pos)| *same_pos);
     // SAFETY: all handles belong to the pinned targets above. DeferWindowPos
     // invalidates the batch on failure; only EndDeferWindowPos can apply it.
     unsafe {
@@ -131,6 +136,17 @@ pub(super) fn apply(
         }
         *entered = true;
         EndDeferWindowPos(batch)?;
+        if pure_zorder_reorder && let Some(front) = members.first() {
+            // Pure Z-order reordering only emits EVENT_OBJECT_REORDER; notify
+            // native occlusion trackers (such as Chromium) so newly uncovered
+            // front windows immediately leave occluded state.
+            NotifyWinEvent(
+                EVENT_SYSTEM_MOVESIZEEND,
+                front.target.hwnd(),
+                OBJID_WINDOW.0,
+                CHILDID_SELF as i32,
+            );
+        }
     }
     Ok(())
 }

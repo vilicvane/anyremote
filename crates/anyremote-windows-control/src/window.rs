@@ -219,6 +219,13 @@ impl Registration {
 }
 
 impl Observation {
+    pub(crate) fn active_tracked_keys(&self) -> std::collections::HashSet<usize> {
+        self.windows
+            .iter()
+            .filter_map(|(&key, entry)| (entry.lease.strong_count() > 0).then_some(key))
+            .collect()
+    }
+
     fn record_sample(
         &mut self,
         snapshot: &mut WindowSnapshot,
@@ -565,7 +572,21 @@ impl WindowTracker {
     pub fn discover(&self) -> Result<crate::DesktopSnapshot, Error> {
         let mut retained = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
         let mut inaccessible = self.inaccessible.lock().unwrap_or_else(|e| e.into_inner());
-        crate::discovery::discover(self, &self.shared, &mut retained, &mut inaccessible)
+        crate::discovery::discover(self, &self.shared, &mut retained, &mut inaccessible, false)
+    }
+
+    /// Enumerate visible top-level windows on the original desktop along with
+    /// any previously retained or explicitly tracked leases (including
+    /// minimized or newly hidden windows), skipping untracked permanently
+    /// invisible background windows.
+    ///
+    /// Preserves native desktop `z_order` indices and strong lifetime
+    /// identities while avoiding unnecessary `OpenProcess`/`SetPropW`/metadata
+    /// scans across hundreds of hidden helper windows during repeated sweeps.
+    pub fn discover_visible(&self) -> Result<crate::DesktopSnapshot, Error> {
+        let mut retained = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inaccessible = self.inaccessible.lock().unwrap_or_else(|e| e.into_inner());
+        crate::discovery::discover(self, &self.shared, &mut retained, &mut inaccessible, true)
     }
 
     /// Fast-path lookup for a handle just enumerated from `self.shared.desktop`:

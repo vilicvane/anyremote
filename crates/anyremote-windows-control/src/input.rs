@@ -16,7 +16,9 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, POINT},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::NotifyWinEvent, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
+    },
 };
 
 mod cancel_mode;
@@ -486,6 +488,21 @@ fn validate_hover_window(
             // SAFETY: Read-only hit test verification after non-activating raise.
             let hit_after = unsafe { WindowFromPoint(screen) };
             if belongs(current.hwnd, hit_after) {
+                // Pure Z-order `SetWindowPos(..., SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)`
+                // only emits `EVENT_OBJECT_REORDER`, which Chromium's
+                // `NativeWindowOcclusionTrackerWin` does not hook. Emit a non-blocking
+                // `EVENT_SYSTEM_MOVESIZEEND` for the newly unmasked window so occluded
+                // browser windows immediately recalculate occlusion and unhide their
+                // `Chrome_RenderWidgetHostHWND` without stealing foreground focus.
+                // SAFETY: Asynchronous, non-blocking WinEvent notification for a live HWND.
+                unsafe {
+                    NotifyWinEvent(
+                        EVENT_SYSTEM_MOVESIZEEND,
+                        current.hwnd,
+                        OBJID_WINDOW.0,
+                        CHILDID_SELF as i32,
+                    );
+                }
                 return Ok(screen);
             }
         }

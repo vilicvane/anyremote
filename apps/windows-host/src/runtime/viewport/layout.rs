@@ -9,7 +9,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc as channel,
 };
-use windows::Win32::Foundation::POINT;
+use windows::Win32::{
+    Foundation::POINT,
+    UI::{
+        Accessibility::NotifyWinEvent,
+        WindowsAndMessaging::{CHILDID_SELF, EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW},
+    },
+};
 #[path = "layout/native.rs"]
 mod batch;
 mod geometry;
@@ -318,6 +324,16 @@ impl Runtime {
         // SAFETY: repeat the physical read-only hit test after the ordering request.
         if unsafe { GetAncestor(WindowFromPoint(pixel), GA_ROOT) } != target.hwnd() {
             return Err(hit_test::awaiting_drop_target());
+        }
+        // SAFETY: asynchronous WinEvent notification so occluded browser targets
+        // recalculate native occlusion after a pure Z-order raise.
+        unsafe {
+            NotifyWinEvent(
+                EVENT_SYSTEM_MOVESIZEEND,
+                target.hwnd(),
+                OBJID_WINDOW.0,
+                CHILDID_SELF as i32,
+            );
         }
         Ok(())
     }

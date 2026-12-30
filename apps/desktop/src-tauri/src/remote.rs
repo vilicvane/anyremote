@@ -472,6 +472,7 @@ pub(crate) struct ReconnectWindowSnapshot {
 #[derive(Clone, Debug)]
 struct SavedDesktopWindow {
     window_id: u64,
+    topology: String,
     client_placement: Option<anyremote_debug_client::MappedWindowPlacement>,
     remote_client_rect: Option<[i32; 4]>,
     remote_mode: Option<anyremote_session::WindowMode>,
@@ -509,6 +510,7 @@ struct Observation {
     /// Last `SetTrayIconWatch` list transmitted on the current connection.
     synced_tray_watch: Option<Vec<String>>,
     desktop_saved_windows: Vec<SavedDesktopWindow>,
+    active_topology: String,
     live_positions: std::collections::HashMap<u64, anyremote_debug_client::MappedWindowPlacement>,
     window_slots: std::collections::HashMap<u64, (String, usize)>,
     last_mapped_snapshots: Vec<ReconnectWindowSnapshot>,
@@ -632,6 +634,13 @@ impl Observer {
             return Some(placement);
         }
 
+        let topo = crate::window_layout_store::current_topology_key();
+        if observed.active_topology.is_empty()
+            || (observed.active_topology != topo && observed.attachments.is_empty())
+        {
+            observed.active_topology = topo.clone();
+            observed.live_positions.clear();
+        }
         if let Some(mut live) = observed.live_positions.get(&window_id).copied() {
             if !preserve_minimized {
                 live.minimized = false;
@@ -643,7 +652,6 @@ impl Observer {
             return None;
         };
         let occupied = observed.occupied_slots_for_group(group, Some(window_id));
-        let topo = crate::window_layout_store::current_topology_key();
         let fallback_work = crate::window_layout_store::cursor_monitor_work_area();
         let (slot_idx, placement) = store.resolve_app_placement(
             &self.config.backend_id,
@@ -806,6 +814,7 @@ impl Observer {
                     observed.enabled_tray_icons.clear();
                     observed.synced_tray_watch = None;
                     observed.desktop_saved_windows.clear();
+                    observed.active_topology = crate::window_layout_store::current_topology_key();
                 }
                 let in_desktop = source.mapped_display.is_some();
                 let mut tray_watch_sync = None;
@@ -1295,11 +1304,14 @@ impl Observer {
             }
             EmbeddedEvent::PresentingDisplay { display_id, hwnd } => {
                 file_drop::bind(hwnd, None, self);
-                let display_key = self.observed.lock().unwrap().connection.map(
-                    |(session, connection)| {
-                        Target::Display(display_id).token(self.attempt, session, connection)
-                    },
-                );
+                let display_key =
+                    self.observed
+                        .lock()
+                        .unwrap()
+                        .connection
+                        .map(|(session, connection)| {
+                            Target::Display(display_id).token(self.attempt, session, connection)
+                        });
                 if let Err(error) = crate::shell::identify_remote_viewer(
                     hwnd,
                     &self.config.backend_id,
@@ -1324,12 +1336,23 @@ impl Observer {
                 window_id,
                 placement,
             } => {
+                let topo = crate::window_layout_store::current_topology_key();
                 let persist = {
                     let mut observed = self.observed.lock().unwrap();
                     if !observed
                         .connection
                         .is_some_and(|(_, current)| current == connection_id)
                     {
+                        return;
+                    }
+                    if observed.active_topology.is_empty() {
+                        observed.active_topology = topo.clone();
+                    } else if observed.active_topology != topo {
+                        // A live display topology change occurred (e.g. VR
+                        // glasses plugged or unplugged) and DisplayTopologyChanged
+                        // has not finished restoring layouts yet; ignore Windows's
+                        // transient reposition bounds so saved layouts under the
+                        // incoming topology are never overwritten.
                         return;
                     }
                     observed.live_positions.insert(window_id, placement);
@@ -1370,7 +1393,6 @@ impl Observer {
                     slot
                 };
                 if let (Some(store), Some((group, slot_idx))) = (&self.layout_store, persist) {
-                    let topo = crate::window_layout_store::current_topology_key();
                     store.record_app_placement(
                         &self.config.backend_id,
                         &topo,
@@ -1378,6 +1400,105 @@ impl Observer {
                         slot_idx,
                         placement,
                     );
+                }
+            }
+            EmbeddedEvent::DisplayTopologyChanged { connection_id } => {
+                let topo = crate::window_layout_store::current_topology_key();
+                let open_windows: Option<Vec<(u64, String, usize)>> = {
+                    let mut observed = self.observed.lock().unwrap();
+                    if !observed
+                        .connection
+                        .is_some_and(|(_, current)| current == connection_id)
+                        || !observed.allowed
+                    {
+                        return;
+                    }
+                    let topology_changed = observed.active_topology != topo;
+                    observed.active_topology = topo.clone();
+                    if !topology_changed {
+                        None
+                    } else {
+                        observed.live_positions.clear();
+                        let attachments = observed.attachments.clone();
+                        let mut list = Vec::new();
+                        for att in attachments
+                            .iter()
+                            .filter(|a| a.connection_id == connection_id)
+                        {
+                            let Some(window_id) = att.target.window_id() else {
+                                continue;
+                            };
+                            let Some((is_independent, app_group_id)) = observed
+                                .last_source
+                                .as_ref()
+                                .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id))
+                                .map(|win| {
+                                    (
+                                        win.role == WindowRole::Independent
+                                            && !win.transient_popup
+                                            && !win.floating_overlay,
+                                        win.app_group_id.clone(),
+                                    )
+                                })
+                            else {
+                                continue;
+                            };
+                            if !is_independent {
+                                continue;
+                            }
+                            let Some((group, slot_idx)) =
+                                observed.window_slots.get(&window_id).cloned().or_else(|| {
+                                    let group = app_group_id?;
+                                    let occupied =
+                                        observed.occupied_slots_for_group(&group, Some(window_id));
+                                    let next_slot =
+                                        (0..8usize).find(|i| !occupied.contains(i)).unwrap_or(0);
+                                    observed
+                                        .window_slots
+                                        .insert(window_id, (group.clone(), next_slot));
+                                    Some((group, next_slot))
+                                })
+                            else {
+                                continue;
+                            };
+                            list.push((window_id, group, slot_idx));
+                        }
+                        Some(list)
+                    }
+                };
+                let placements: Vec<(u64, anyremote_debug_client::MappedWindowPlacement)> =
+                    match (open_windows, &self.layout_store) {
+                        (Some(list), Some(store)) => list
+                            .into_iter()
+                            .filter_map(|(window_id, group, slot_idx)| {
+                                store
+                                    .resolve_exact_slot_placement(
+                                        &self.config.backend_id,
+                                        &topo,
+                                        &group,
+                                        slot_idx,
+                                    )
+                                    .map(|placement| (window_id, placement))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                if !placements.is_empty() {
+                    let mut observed = self.observed.lock().unwrap();
+                    if observed
+                        .connection
+                        .is_some_and(|(_, current)| current == connection_id)
+                    {
+                        for &(window_id, placement) in &placements {
+                            observed.live_positions.insert(window_id, placement);
+                        }
+                    }
+                }
+                if let Some(runtime) = self.runtime.upgrade() {
+                    let guard = runtime.lock().unwrap();
+                    if let Some(client) = guard.client.as_ref() {
+                        let _ = client.apply_window_placements(connection_id, placements);
+                    }
                 }
             }
             EmbeddedEvent::DesktopMonitorChanged { monitor_bounds, .. } => {
@@ -1554,6 +1675,7 @@ impl RemoteSession {
                 desired_tray_icons: initial_desired,
                 session_audio_allowed: initial_allow_audio,
                 session_mic_allowed: initial_allow_microphone,
+                active_topology: crate::window_layout_store::current_topology_key(),
                 ..Observation::default()
             }),
             publish: Box::new(publish),
@@ -2384,9 +2506,16 @@ impl RemoteSession {
                 None
             } else {
                 let primary = observed.desktop_saved_windows.remove(0);
-                let resolved = resolve_desktop_exit_placement(&observed, &primary);
+                let current_topo = crate::window_layout_store::current_topology_key();
+                if observed.active_topology != current_topo {
+                    observed.active_topology = current_topo.clone();
+                    observed.live_positions.clear();
+                }
+                let resolved = resolve_desktop_exit_placement(&observed, &primary, &current_topo);
                 if let Some(p) = resolved {
                     observed.live_positions.insert(primary.window_id, p);
+                } else {
+                    observed.live_positions.remove(&primary.window_id);
                 }
                 Some(((session, connection), primary.window_id))
             }
@@ -2442,6 +2571,11 @@ impl RemoteSession {
                         .collect()
                 })
                 .unwrap_or_default();
+            let current_topo = crate::window_layout_store::current_topology_key();
+            if observed.active_topology != current_topo {
+                observed.active_topology = current_topo.clone();
+                observed.live_positions.clear();
+            }
             let saved_list = std::mem::take(&mut observed.desktop_saved_windows);
             let mut remaining = Vec::new();
             for saved in saved_list {
@@ -2450,9 +2584,11 @@ impl RemoteSession {
                 {
                     continue;
                 }
-                let explicit = resolve_desktop_exit_placement(&observed, &saved);
+                let explicit = resolve_desktop_exit_placement(&observed, &saved, &current_topo);
                 if let Some(p) = explicit {
                     observed.live_positions.insert(saved.window_id, p);
+                } else {
+                    observed.live_positions.remove(&saved.window_id);
                 }
                 let hint = self.observer.resolve_placement_hint(
                     &mut observed,
@@ -2610,6 +2746,7 @@ impl RemoteSession {
                 }
             }
             if !saved_ids.is_empty() {
+                let topo = crate::window_layout_store::current_topology_key();
                 observed.desktop_saved_windows = saved_ids
                     .into_iter()
                     .map(|window_id| {
@@ -2619,6 +2756,7 @@ impl RemoteSession {
                             .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id));
                         SavedDesktopWindow {
                             window_id,
+                            topology: topo.clone(),
                             client_placement: observed.live_positions.get(&window_id).copied(),
                             remote_client_rect: meta.map(|w| w.geometry.client),
                             remote_mode: meta.and_then(|w| w.mode),
@@ -2697,7 +2835,11 @@ fn rects_close(a: [i32; 4], b: [i32; 4], tolerance: i32) -> bool {
 fn resolve_desktop_exit_placement(
     observed: &Observation,
     saved: &SavedDesktopWindow,
+    current_topology: &str,
 ) -> Option<anyremote_debug_client::MappedWindowPlacement> {
+    if !saved.topology.is_empty() && saved.topology != current_topology {
+        return None;
+    }
     let mut base = saved.client_placement?;
     let Some(live) = observed
         .last_source

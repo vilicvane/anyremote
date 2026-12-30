@@ -202,6 +202,10 @@ pub enum EmbeddedEvent {
         window_id: u64,
         placement: MappedWindowPlacement,
     },
+    /// Client monitor topology changed (`WM_DISPLAYCHANGE`) and has settled.
+    DisplayTopologyChanged {
+        connection_id: u64,
+    },
     /// Local monitor `rcMonitor` bounds where Full Desktop mode just entered fullscreen.
     DesktopMonitorChanged {
         display_id: u64,
@@ -512,6 +516,25 @@ impl EmbeddedClient {
             .try_send(Incoming::HintWindowPlacement {
                 window_id,
                 placement,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Re-apply remembered per-topology placements to already-open mapped
+    /// windows after a live display topology switch (e.g. unplugging VR).
+    pub fn apply_window_placements(
+        &self,
+        connection_id: u64,
+        placements: Vec<(u64, MappedWindowPlacement)>,
+    ) -> Result<()> {
+        ensure!(connection_id != 0, "invalid connection identity");
+        self.events
+            .sender
+            .try_send(Incoming::ApplyWindowPlacements {
+                connection_id,
+                placements,
             })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();

@@ -393,6 +393,7 @@ fn broker_runtime_with_supervisor(
         tray: crate::tray::TrayHost::disabled().unwrap(),
         notifications: crate::notifications::NotificationHost::disabled().unwrap(),
         media_controls: crate::media_controls::MediaControlsHost::inert().unwrap(),
+        last_hover_wheel_reject_log: None,
         occluded_attachments: Default::default(),
         pending_tray_popup: None,
         cursor: crate::cursor::Watcher::default(),
