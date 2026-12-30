@@ -364,6 +364,9 @@ impl RemoteSession {
             Target::Display(display) => {
                 let remote = self.observer.config.backend_id.clone();
                 let name = self.observer.config.name.clone();
+                let preferred_monitor = (origin == 0)
+                    .then(|| self.observer.desktop_monitor_hint())
+                    .flatten();
                 client.focus_presented_display(
                     id,
                     session,
@@ -372,6 +375,7 @@ impl RemoteSession {
                     presented.generation,
                     anyremote_debug_client::DisplayFocus {
                         anchor: (origin != 0).then_some(origin),
+                        preferred_monitor,
                         is_current: Box::new(guard),
                         enter: Box::new(move |hwnd, current| {
                             use crate::task_view::Enter;

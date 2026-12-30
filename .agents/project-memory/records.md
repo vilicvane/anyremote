@@ -999,6 +999,10 @@
 
 280. [user] 反馈宿主机重编新版宿主后，启动器设置入口没有显示小黄点，点进「本机被控」才有。[agent] 原因是 [launcher.tsx](../../apps/desktop/src/ui/launcher.tsx) 仅在初次挂载和 `local-server-changed`（只监听 `state/`）时读取 `serviceUpdateAvailable`，且 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 未将新快照的更新标记同步回 `Launcher`；已在 `Launcher` 中于窗口聚焦及重新显示/激活时合并去重刷新快照，并由 `ServerPanel` 同步 `serviceUpdateAvailable` 回 `Launcher`，补齐 vitest 回归测试。
 
+--- 90ecdd6 ---
+
+281. [user] 提出并确认客户端窗口位置记忆与断连自动恢复映射需求：主要针对映射应用窗口（按当前显示器拓扑如 Surface 内置屏 / VR 眼镜分别记忆，跨远端程序实例重启仍可恢复位置，启动器保持跟光标居中）；断连自动恢复映射则与位置记忆区分规则，严格只恢复仍在运行的同一远端程序实例，远端程序重启不自动重映。[agent] 新增 [window_layout_store.rs](../../apps/desktop/src-tauri/src/window_layout_store.rs) 持久化 `window-layouts.json`（以 `EnumDisplayDevicesW` 显示器硬件标识 + 边界 + DPI 生成拓扑键、按 `app_group_id` 槽位与多窗错开及跨拓扑钳回恢复，同时记录桌面模式上次显示器）；[debug-client](../../apps/debug-client/src/client_views.rs) 支持打开前 FIFO 传入位置提示、修复新窗 `CW_USEDEFAULT` 落在主屏问题、结算后上报 `WindowPositionChanged`/`DesktopMonitorChanged`；[remote.rs](../../apps/desktop/src-tauri/src/remote.rs) 与 [remotes.rs](../../apps/desktop/src-tauri/src/host/remotes.rs) 实现进出桌面模式按远端位移增量衔接与意外断连重连后严格匹配 `(process_id, process_start_time)` 的后台自动重映；[viewport.rs](../../apps/windows-host/src/runtime/viewport.rs) 在独占孪生屏下退出映射时保留用户摆放位置。
+
 
 
 

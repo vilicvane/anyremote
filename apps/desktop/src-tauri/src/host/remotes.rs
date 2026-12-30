@@ -1,6 +1,6 @@
 use crate::{
     model::Directory,
-    remote::{Attempt, RemoteConfig, RemoteSession},
+    remote::{Attempt, ReconnectWindowSnapshot, RemoteConfig, RemoteSession},
 };
 use anyremote_debug_client::EmbeddedClient;
 use std::{
@@ -24,6 +24,7 @@ const EXCLUSIVE_WAKEUP_POLL_DELAY: Duration = Duration::from_millis(600);
 pub(super) struct ObserveOutcome {
     pub changed: bool,
     pub reconnect: Option<(u64, Duration)>,
+    pub restore_windows: Option<(RemoteSession, Vec<ReconnectWindowSnapshot>)>,
 }
 
 pub(super) struct Entry {
@@ -36,6 +37,7 @@ pub(super) struct Entry {
     pub reconnect_failures: u32,
     pub reconnect_generation: u64,
     pub reconnect_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub pending_reconnect_restore: Vec<ReconnectWindowSnapshot>,
 }
 
 impl Entry {
@@ -259,6 +261,7 @@ impl Remotes {
                 reconnect_failures: 0,
                 reconnect_generation: 0,
                 reconnect_task: None,
+                pending_reconnect_restore: Vec::new(),
             });
         }
         Ok(true)
@@ -368,6 +371,7 @@ impl Remotes {
         entry.suppress_reconnect_on_offline = false;
         entry.waking_until = None;
         entry.reconnect_failures = 0;
+        entry.pending_reconnect_restore.clear();
         entry.cancel_reconnect_timer();
         entry.directory = entry.config.directory("offline", "已断开连接。");
         let address = entry.config.address;
@@ -463,12 +467,14 @@ impl Remotes {
             return ObserveOutcome {
                 changed: false,
                 reconnect: None,
+                restore_windows: None,
             };
         };
         if entry.session.as_ref().map(RemoteSession::attempt) != Some(attempt) {
             return ObserveOutcome {
                 changed: false,
                 reconnect: None,
+                restore_windows: None,
             };
         }
         // Name and appearance changes do not require reconnecting an authenticated session.
@@ -478,20 +484,29 @@ impl Remotes {
             return ObserveOutcome {
                 changed: false,
                 reconnect: None,
+                restore_windows: None,
             };
         }
         let status = directory.backends[0].status.clone();
         let description = directory.backends[0].description.clone();
         entry.directory = directory;
+        let mut restore_windows = None;
         if status == "online" {
             entry.reconnect_failures = 0;
             entry.suppress_reconnect_on_offline = false;
             entry.waking_until = None;
+            if !entry.pending_reconnect_restore.is_empty()
+                && let Some(session) = entry.session.as_ref().filter(|s| s.has_directory())
+            {
+                let snapshots = std::mem::take(&mut entry.pending_reconnect_restore);
+                restore_windows = Some((session.clone(), snapshots));
+            }
         } else if is_local_return_status(&status, &description) {
             entry.reconnect_failures = 0;
             entry.desired_online = false;
             entry.suppress_reconnect_on_offline = true;
             entry.waking_until = None;
+            entry.pending_reconnect_restore.clear();
             entry.cancel_reconnect_timer();
         } else if status == "restricted" {
             entry.reconnect_failures = 0;
@@ -508,17 +523,24 @@ impl Remotes {
                 entry.desired_online = false;
                 entry.waking_until = None;
                 entry.reconnect_failures = 0;
+                entry.pending_reconnect_restore.clear();
                 entry.cancel_reconnect_timer();
                 entry.directory.backends[0].description = "已将会话控制权交还给远端电脑。".into();
             } else if let Some(friendly) = permanent_disconnect_message(&description) {
                 entry.desired_online = false;
                 entry.waking_until = None;
                 entry.reconnect_failures = 0;
+                entry.pending_reconnect_restore.clear();
                 entry.cancel_reconnect_timer();
                 if !friendly.is_empty() {
                     entry.directory.backends[0].description = friendly.into();
                 }
             } else if entry.desired_online && !closed {
+                if entry.pending_reconnect_restore.is_empty()
+                    && let Some(prev) = &previous
+                {
+                    entry.pending_reconnect_restore = prev.snapshot_mapped_windows();
+                }
                 entry.cancel_reconnect_timer();
                 if is_exclusive_wakeup_reason(&description) {
                     entry.waking_until = Some(now + EXCLUSIVE_WAKEUP_GRACE);
@@ -543,12 +565,14 @@ impl Remotes {
                 }
             } else {
                 entry.waking_until = None;
+                entry.pending_reconnect_restore.clear();
             }
             self.schedule(address, previous, None);
         }
         ObserveOutcome {
             changed: true,
             reconnect,
+            restore_windows,
         }
     }
 

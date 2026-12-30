@@ -1,12 +1,51 @@
 //! Distinguish native user changes from the changes we make to reflect the source.
 use super::*;
 
+pub(super) fn clamp_restored_bounds(bounds: [i32; 4], work: [i32; 4]) -> Option<[i32; 4]> {
+    const SNAP_OVERHANG: i32 = 24;
+    let [left, top, right, bottom] = bounds;
+    let [w_left, w_top, w_right, w_bottom] = work;
+    let width = right.checked_sub(left).filter(|w| *w > 0)?;
+    let height = bottom.checked_sub(top).filter(|h| *h > 0)?;
+    let avail_w = w_right.checked_sub(w_left).filter(|w| *w > 0)?;
+    let avail_h = w_bottom.checked_sub(w_top).filter(|h| *h > 0)?;
+
+    // Preserve snapped windows whose invisible DWM resize shadow extends slightly
+    // past the left/right/bottom work-area edge while keeping the titlebar reachable.
+    let fits_with_snap = width <= avail_w + SNAP_OVERHANG * 2
+        && height <= avail_h + SNAP_OVERHANG
+        && left >= w_left - SNAP_OVERHANG
+        && right <= w_right + SNAP_OVERHANG
+        && top >= w_top
+        && bottom <= w_bottom + SNAP_OVERHANG;
+    if fits_with_snap {
+        return Some(bounds);
+    }
+
+    let clamped_w = width.min(avail_w);
+    let clamped_h = height.min(avail_h);
+    let intersects_horizontally = left < w_right && right > w_left;
+    let intersects_vertically = top < w_bottom && bottom > w_top;
+    let (new_left, new_top) = if intersects_horizontally && intersects_vertically {
+        (
+            left.clamp(w_left, (w_right - clamped_w).max(w_left)),
+            top.clamp(w_top, (w_bottom - clamped_h).max(w_top)),
+        )
+    } else {
+        (
+            w_left + (avail_w - clamped_w) / 2,
+            w_top + (avail_h - clamped_h) / 2,
+        )
+    };
+    Some([new_left, new_top, new_left + clamped_w, new_top + clamped_h])
+}
+
 pub(super) fn restore_position(
     mut position: crate::desktop_resume::WindowPosition,
 ) -> Option<crate::desktop_resume::WindowPosition> {
     let [left, top, right, bottom] = position.bounds;
-    let width = right.checked_sub(left).filter(|w| *w > 0)?;
-    let height = bottom.checked_sub(top).filter(|h| *h > 0)?;
+    right.checked_sub(left).filter(|w| *w > 0)?;
+    bottom.checked_sub(top).filter(|h| *h > 0)?;
     let _dpi = state::Dpi::acquire().ok()?;
     let rect = RECT {
         left,
@@ -17,20 +56,11 @@ pub(super) fn restore_position(
     // SAFETY: this is a read-only monitor lookup with a physical screen rectangle.
     let nearest = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     let monitor = monitor_details(nearest).ok()?;
-    let screen = monitor.rcMonitor;
-    if left < screen.right && right > screen.left && top < screen.bottom && bottom > screen.top {
-        return Some(position);
-    }
-    // A monitor can disappear while the source desktop is suspended. Keep
-    // the frame and restore-to-maximized state, with reachable normal bounds.
     let work = monitor.rcWork;
-    let available_width = work.right.checked_sub(work.left).filter(|w| *w > 0)?;
-    let available_height = work.bottom.checked_sub(work.top).filter(|h| *h > 0)?;
-    let width = width.min(available_width);
-    let height = height.min(available_height);
-    let left = work.left + (available_width - width) / 2;
-    let top = work.top + (available_height - height) / 2;
-    position.bounds = [left, top, left + width, top + height];
+    position.bounds = clamp_restored_bounds(
+        position.bounds,
+        [work.left, work.top, work.right, work.bottom],
+    )?;
     Some(position)
 }
 
@@ -198,5 +228,39 @@ impl Viewer {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod restore_bounds_tests {
+    use super::clamp_restored_bounds;
+
+    #[test]
+    fn preserves_normal_and_snapped_bounds_within_work_area() {
+        let work = [0, 0, 2880, 1824];
+        assert_eq!(
+            clamp_restored_bounds([200, 150, 1400, 1050], work),
+            Some([200, 150, 1400, 1050])
+        );
+        // Windows 11 left-half snapped window has invisible 14px DWM border overhang.
+        assert_eq!(
+            clamp_restored_bounds([-14, 0, 1454, 1838], work),
+            Some([-14, 0, 1454, 1838])
+        );
+    }
+
+    #[test]
+    fn clamps_partially_offscreen_and_centers_completely_offscreen_bounds() {
+        let work = [0, 0, 1920, 1040];
+        // Oversized window from a 4K display clamps to current work area.
+        assert_eq!(
+            clamp_restored_bounds([100, -50, 2500, 1600], work),
+            Some([0, 0, 1920, 1040])
+        );
+        // Window from an unplugged secondary monitor centers cleanly on fallback monitor.
+        assert_eq!(
+            clamp_restored_bounds([3000, 200, 4000, 800], work),
+            Some([460, 220, 1460, 820])
+        );
     }
 }

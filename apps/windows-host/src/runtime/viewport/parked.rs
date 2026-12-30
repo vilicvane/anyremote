@@ -64,12 +64,13 @@ impl Viewports {
 
 impl Runtime {
     pub(in super::super) fn retire_parked_placement(&mut self, attachment: u64) -> CleanupResult {
+        let preserve_in_workspace = self.has_workspace_displays();
         let Some(source) = self.viewport.parked.sources.get_mut(&attachment) else {
             return CleanupResult::Complete;
         };
         source.retiring = true;
         source.modes.worker.cancel();
-        let result = source.cleanup(&self.authority);
+        let result = source.cleanup(&self.authority, preserve_in_workspace);
         if result == CleanupResult::Complete {
             self.viewport.parked.sources.remove(&attachment);
         } else if self.viewport.parked.recovery.is_none() {
@@ -82,6 +83,7 @@ impl Runtime {
         if !self.viewport.parked_cleanup_pending() {
             return CleanupResult::Complete;
         }
+        let preserve_in_workspace = self.has_workspace_displays();
         let placements = &mut self.viewport.parked;
         let now = Instant::now();
         let revision = self.tracker.revision();
@@ -101,7 +103,7 @@ impl Runtime {
             if !source.retiring {
                 return true;
             }
-            match source.cleanup(&self.authority) {
+            match source.cleanup(&self.authority, preserve_in_workspace) {
                 CleanupResult::Complete => false,
                 pending => {
                     result = pending;

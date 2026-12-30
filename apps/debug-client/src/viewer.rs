@@ -1709,7 +1709,38 @@ impl Viewer {
             _dpi: dpi,
         };
         if position.is_none() && !frameless_overlay {
-            let work = work_area(hwnd)?;
+            let work = if mapped_only {
+                let mut cursor = POINT::default();
+                // SAFETY: read-only monitor lookup under cursor so brand-new mapped
+                // windows open on the user's active monitor instead of CW_USEDEFAULT's primary.
+                let monitor = unsafe {
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+                    } else {
+                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                    }
+                };
+                monitor_details(monitor)
+                    .map(|info| info.rcWork)
+                    .or_else(|_| work_area(hwnd))?
+            } else {
+                work_area(hwnd)?
+            };
+            if mapped_only {
+                // SAFETY: place the hidden owned window on the target monitor first
+                // so GetDpiForWindow reads that monitor's DPI before sizing.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        work.left,
+                        work.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             // SAFETY: the native window now has its actual monitor DPI, before being shown.
             let dpi = unsafe { GetDpiForWindow(hwnd) };
             let width = ((1100 * u64::from(dpi) / 96) as i32).min(work.right - work.left);
@@ -2021,6 +2052,10 @@ impl Viewer {
 
     pub(crate) fn is_no_activate_overlay(&self) -> bool {
         self.state.no_activate_overlay.get()
+    }
+
+    pub(crate) fn is_desktop_fullscreen(&self) -> bool {
+        self.state.desktop.get().is_fullscreen()
     }
 
     pub(crate) fn work_area_rect(&self) -> Option<[i32; 4]> {

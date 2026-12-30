@@ -136,6 +136,10 @@ pub enum Incoming {
         action: crate::core::ViewAction,
         background_restore: bool,
     },
+    HintWindowPlacement {
+        window_id: u64,
+        placement: crate::embedded::MappedWindowPlacement,
+    },
     Exchange {
         id: u64,
         connection_id: u64,

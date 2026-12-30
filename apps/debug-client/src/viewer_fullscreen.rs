@@ -312,7 +312,16 @@ impl Viewer {
     /// monitor when `anchor` is `None`, such as a taskbar Jump List launch)
     /// without activating the window. The caller separately grants focus to the
     /// presented frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enter_desktop_fullscreen(&self, anchor: Option<isize>) -> Result<()> {
+        self.enter_desktop_fullscreen_on(anchor, None).map(|_| ())
+    }
+
+    pub fn enter_desktop_fullscreen_on(
+        &self,
+        anchor: Option<isize>,
+        preferred_monitor: Option<[i32; 4]>,
+    ) -> Result<[i32; 4]> {
         ensure!(
             self.state.mapped_only.get()
                 && !matches!(self.state.desktop.get(), DesktopMode::Inactive),
@@ -322,15 +331,38 @@ impl Viewer {
         // SAFETY: when a launcher anchor HWND is provided, read its monitor and
         // reject a stale/null handle rather than silently jumping to the primary
         // display. When invoked from a Jump List or shell action (`None`),
+        // prefer the remembered local monitor if still attached, otherwise
         // resolve the monitor under the current pointer (falling back to primary).
         let monitor = unsafe {
             match anchor {
                 None => {
-                    let mut cursor = POINT::default();
-                    if GetCursorPos(&mut cursor).is_ok() {
-                        MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+                    let remembered = preferred_monitor.and_then(|[l, t, r, b]| {
+                        let rect = RECT {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        };
+                        let candidate = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+                        if candidate.is_invalid() {
+                            return None;
+                        }
+                        let info = monitor_details(candidate).ok()?;
+                        (info.rcMonitor.left == l
+                            && info.rcMonitor.top == t
+                            && info.rcMonitor.right == r
+                            && info.rcMonitor.bottom == b)
+                            .then_some(candidate)
+                    });
+                    if let Some(monitor) = remembered {
+                        monitor
                     } else {
-                        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+                        let mut cursor = POINT::default();
+                        if GetCursorPos(&mut cursor).is_ok() {
+                            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+                        } else {
+                            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+                        }
                     }
                 }
                 Some(raw) => {
@@ -363,7 +395,13 @@ impl Viewer {
             }
             return Err(error);
         }
-        Ok(())
+        let info = monitor_details(monitor)?;
+        Ok([
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+        ])
     }
 
     pub(super) fn leave_desktop_for_app(&self) -> Result<()> {

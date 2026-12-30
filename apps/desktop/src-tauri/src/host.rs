@@ -223,6 +223,11 @@ impl Host {
         let mut remotes = self.remotes.lock().unwrap();
         remotes.disconnect(id, true)?;
         crate::icons::remove_remote_appearance(id);
+        if let Some(store) =
+            app.try_state::<std::sync::Arc<crate::window_layout_store::WindowLayoutStore>>()
+        {
+            store.remove_remote(id);
+        }
         self.publish_remote(app, remotes)
     }
 
@@ -232,6 +237,9 @@ impl Host {
             return Ok(());
         };
         let attempt = remotes.allocate()?;
+        let layout_store = app
+            .try_state::<std::sync::Arc<crate::window_layout_store::WindowLayoutStore>>()
+            .map(|s| s.inner().clone());
         let handle = app.clone();
         let assets_handle = app.clone();
         let attention_handle = app.clone();
@@ -239,6 +247,7 @@ impl Host {
         let session = RemoteSession::new(
             config,
             attempt,
+            layout_store,
             move |directory| {
                 let host = handle.state::<Host>();
                 let mut registry = host.remotes.lock().unwrap();
@@ -252,10 +261,16 @@ impl Host {
                         delay,
                     );
                 }
+                let restore_windows = outcome.restore_windows;
                 if outcome.changed
                     && let Err(error) = host.publish_remote(&handle, registry)
                 {
                     diagnostic!("Cannot publish remote directory: {error}");
+                }
+                if let Some((session, snapshots)) = restore_windows {
+                    tauri::async_runtime::spawn(async move {
+                        session.restore_reconnect_windows(snapshots).await;
+                    });
                 }
             },
             move |window_id, kind| {

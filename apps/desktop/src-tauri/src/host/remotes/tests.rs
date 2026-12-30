@@ -11,7 +11,7 @@ fn config(id: &str, port: u16) -> RemoteConfig {
 }
 
 fn session(config: &RemoteConfig, attempt: Attempt) -> RemoteSession {
-    RemoteSession::new(config.clone(), attempt, |_| {}, |_, _| {}, |_| {})
+    RemoteSession::new(config.clone(), attempt, None, |_| {}, |_, _| {}, |_| {})
 }
 
 fn register(remotes: &mut Remotes, config: &RemoteConfig) -> Attempt {

@@ -1255,10 +1255,11 @@ impl Runtime {
     }
 
     pub(super) fn restore_viewport(&mut self) -> CleanupResult {
+        let preserve_in_workspace = self.has_workspace_displays();
         let Some(source) = self.viewport.source.as_mut() else {
             return CleanupResult::Complete;
         };
-        let result = source.cleanup(&self.authority);
+        let result = source.cleanup(&self.authority, preserve_in_workspace);
         if result == CleanupResult::Complete {
             self.viewport.source = None;
         }
@@ -1320,10 +1321,27 @@ impl Source {
         Ok(ResizeStart::Submitted)
     }
 
-    pub(super) fn cleanup(&mut self, authority: &Authority) -> CleanupResult {
+    pub(super) fn cleanup(
+        &mut self,
+        authority: &Authority,
+        preserve_in_workspace: bool,
+    ) -> CleanupResult {
         if let Some(write) = &self.layout_write {
             write.store(true, std::sync::atomic::Ordering::Release);
             return pending_restore();
+        }
+        if preserve_in_workspace {
+            // In exclusive twin-display sessions the remote monitors mirror the
+            // client workspace 1:1; keep the user's arranged position/mode on
+            // detach or desktop-mode switch once any in-flight native write ends.
+            if self.resize.busy() && self.take_resize_completion().is_none() {
+                return pending_restore();
+            }
+            if self.modes.worker.busy() && self.modes.worker.try_complete().is_none() {
+                return pending_restore();
+            }
+            crate::diagnostic!("viewport retirement: preserved in twin workspace");
+            return CleanupResult::Complete;
         }
         match self.restore(authority) {
             Ok(

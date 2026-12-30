@@ -39,6 +39,8 @@ mod task_view;
 mod tray_bridge;
 #[cfg(windows)]
 mod tray_menu;
+#[cfg(windows)]
+mod window_layout_store;
 
 use tauri::Manager;
 
@@ -84,6 +86,9 @@ fn main() {
                     app.manage(std::sync::Arc::new(task_view::TaskView::new(
                         config_dir.clone(),
                     )));
+                    app.manage(std::sync::Arc::new(
+                        window_layout_store::WindowLayoutStore::new(config_dir.clone()),
+                    ));
                     let local_server = local_server::LocalServer::new(config_dir.clone());
                     app.manage(local_server);
                     app.state::<local_server::LocalServer>()

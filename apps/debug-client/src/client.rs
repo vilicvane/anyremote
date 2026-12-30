@@ -453,16 +453,37 @@ impl Client {
                 .cloned()
             {
                 self.view.viewer.sync_source_frame(&window)?;
+                if window.fullscreen && self.view.configured {
+                    self.view.viewer.sync_app_fullscreen(&window)?;
+                }
                 if self.core.window_mode_control
                     && !window.transient_popup
                     && !window.floating_overlay
                 {
                     if window.fullscreen {
+                        self.view.restored_hint_maximized = None;
                         self.view.modes.accept_remote_normal();
                     } else {
                         self.view
                             .modes
                             .observe(window.mode, self.shown != current || refocus);
+                        if let Some(desired_max) = self.view.restored_hint_maximized.take() {
+                            match (desired_max, window.mode) {
+                                (true, Some(anyremote_session::WindowMode::Normal)) => {
+                                    self.view.modes.local(
+                                        anyremote_session::WindowMode::Normal,
+                                        anyremote_session::WindowMode::Maximized,
+                                    );
+                                }
+                                (false, Some(anyremote_session::WindowMode::Maximized)) => {
+                                    self.view.modes.local(
+                                        anyremote_session::WindowMode::Maximized,
+                                        anyremote_session::WindowMode::Normal,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 if let Some(target) = self.viewport_target() {
@@ -2121,25 +2142,38 @@ impl Client {
                                 .picture
                                 .ready_display(self.current_desktop_picture())
                     };
-                let anchor = match &focus {
-                    crate::embedded::FocusAction::Display(display) => Some(display.anchor),
+                let display_request = match &focus {
+                    crate::embedded::FocusAction::Display(display) => {
+                        Some((display.anchor, display.preferred_monitor))
+                    }
                     crate::embedded::FocusAction::Window(_) => None,
                 };
+                let mut entered_monitor: Option<(u64, [i32; 4])> = None;
                 let result = focus
                     .activate(ready, self.view.viewer.hwnd().0 as isize)
                     .and_then(|activate| {
                         if activate {
-                            if let Some(anchor) = anchor {
-                                self.view
+                            if let Some((anchor, preferred)) = display_request {
+                                let bounds = self
+                                    .view
                                     .viewer
-                                    .enter_desktop_fullscreen(anchor)
+                                    .enter_desktop_fullscreen_on(anchor, preferred)
                                     .map_err(|e| format!("无法全屏显示远程桌面：{e}"))?;
+                                if let Some(display_id) = target.display() {
+                                    entered_monitor = Some((display_id, bounds));
+                                }
                             }
                             self.view.viewer.show_mapping();
                         }
                         Ok(())
                     });
                 if let Some(observer) = &self.observer {
+                    if let Some((display_id, monitor_bounds)) = entered_monitor {
+                        observer(EmbeddedEvent::DesktopMonitorChanged {
+                            display_id,
+                            monitor_bounds,
+                        });
+                    }
                     observer(EmbeddedEvent::Reply { id, result });
                 }
             }
@@ -2185,6 +2219,12 @@ impl Client {
                     self.exchange.take();
                     self.exchange_reply(id, result)?;
                 }
+            }
+            Incoming::HintWindowPlacement {
+                window_id,
+                placement,
+            } => {
+                self.views.placement_hints.insert(window_id, placement);
             }
             Incoming::View {
                 id,
@@ -2914,6 +2954,9 @@ fn run_viewer(
             viewer,
             frames,
             attachment: None,
+            window_id: None,
+            last_reported_placement: None,
+            restored_hint_maximized: None,
             gesture_carrier: None,
             layout: None,
             parked_presentation: viewport_state::Presentation::Unrestricted,
@@ -3285,6 +3328,7 @@ impl ViewerPump {
             client.flush_selection_press()?;
         }
         client.sync_mapped_layout()?;
+        client.report_mapped_positions();
         client.sync_window_occlusion()?;
         client.finish_caption_snap();
         client.sync_ime()?;
@@ -3589,6 +3633,9 @@ mod retained_drag_e2e_tests {
                 viewer,
                 frames,
                 attachment: None,
+                window_id: None,
+                last_reported_placement: None,
+                restored_hint_maximized: None,
                 gesture_carrier: None,
                 layout: None,
                 parked_presentation: viewport_state::Presentation::Unrestricted,

@@ -62,6 +62,15 @@ pub struct EmbeddedDirectory {
     pub host_build: Option<String>,
 }
 
+/// Normal-state screen rectangle and window mode persisted for a mapped window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MappedWindowPlacement {
+    pub bounds: [i32; 4],
+    pub maximized: bool,
+    pub minimized: bool,
+}
+
 /// Local presentation of an APP viewport or a remote monitor's current geometry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WindowPresentation {
@@ -177,6 +186,17 @@ pub enum EmbeddedEvent {
         display_id: u64,
         hwnd: isize,
     },
+    /// Settled client-side placement change for an ordinary mapped APP window.
+    WindowPositionChanged {
+        connection_id: u64,
+        window_id: u64,
+        placement: MappedWindowPlacement,
+    },
+    /// Local monitor `rcMonitor` bounds where Full Desktop mode just entered fullscreen.
+    DesktopMonitorChanged {
+        display_id: u64,
+        monitor_bounds: [i32; 4],
+    },
     Disconnected(String),
     Stopped(Option<String>),
 }
@@ -266,6 +286,9 @@ pub struct DisplayFocus {
     /// Borrowed launcher HWND on the local monitor selected for fullscreen, or
     /// `None` when invoked from a shell/Jump List action without a launcher window.
     pub anchor: Option<isize>,
+    /// Remembered local monitor `rcMonitor` used when `anchor` is `None` and the
+    /// monitor is still attached.
+    pub preferred_monitor: Option<[i32; 4]>,
     pub is_current: Box<dyn Fn() -> bool + Send>,
     pub enter: EnterDisplay,
 }
@@ -433,6 +456,25 @@ impl EmbeddedClient {
                 id,
                 connection_id,
                 action,
+            })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Pre-stage a remembered client placement before opening `window_id`.
+    /// Queued FIFO on the viewer channel ahead of the subsequent open command.
+    pub fn hint_window_placement(
+        &self,
+        window_id: u64,
+        placement: MappedWindowPlacement,
+    ) -> Result<()> {
+        ensure!(window_id != 0, "invalid window identity");
+        self.events
+            .sender
+            .try_send(Incoming::HintWindowPlacement {
+                window_id,
+                placement,
             })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();
@@ -707,6 +749,7 @@ mod tests {
         let focus = |current: bool, expect_enter: bool| {
             FocusAction::Display(DisplayFocus {
                 anchor: Some(40),
+                preferred_monitor: None,
                 is_current: Box::new(move || current),
                 enter: Box::new(move |hwnd, still_current| {
                     assert!(expect_enter && still_current());

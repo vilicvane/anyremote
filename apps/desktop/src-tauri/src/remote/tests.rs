@@ -197,6 +197,7 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
     let session = RemoteSession::new(
         config,
         Attempt(4),
+        None,
         move |dir| sink.lock().unwrap().push(dir),
         |_, _| {},
         |_| {},
@@ -416,7 +417,7 @@ fn launcher_icon_reads_are_scoped_to_advertised_sources_kind_and_connection() {
         ([127, 0, 0, 1], 4712).into(),
         PathBuf::new(),
     );
-    let remote = RemoteSession::new(config, Attempt(1), |_| {}, |_, _| {}, |_| {});
+    let remote = RemoteSession::new(config, Attempt(1), None, |_| {}, |_, _| {}, |_| {});
     let directory = |launcher_icons, advertised| {
         let mut state = source();
         state.launcher_icons = launcher_icons;
@@ -537,6 +538,7 @@ fn attached_window_stays_opening_until_first_frame_presents() {
     let remote = RemoteSession::new(
         config,
         Attempt(1),
+        None,
         move |dir| sink.lock().unwrap().push(dir),
         |_, _| {},
         |_| {},
@@ -721,4 +723,53 @@ fn host_compatibility_classifies_matching_older_and_newer_versions() {
 
     let newer_host = super::evaluate_host_compatibility(Some("0.3.0"), "0.2.0", None, 4);
     assert_eq!(newer_host.state, "clientOlder");
+}
+
+#[test]
+fn reconnect_window_matching_requires_exact_remote_process_instance() {
+    use anyremote_debug_client::MappedWindowPlacement;
+    let placement = MappedWindowPlacement {
+        bounds: [100, 120, 1200, 900],
+        maximized: false,
+        minimized: false,
+    };
+    let make_win = |window_id: u64, pid: u32, start: u64, title: &str, group: &str| {
+        let mut w = source().windows.remove(0);
+        w.window_id = window_id;
+        w.process_id = pid;
+        w.process_start_time = Some(start);
+        w.title = title.into();
+        w.app_group_id = Some(group.into());
+        w.visible = true;
+        w.minimized = false;
+        w
+    };
+    let snapshots = vec![
+        super::ReconnectWindowSnapshot {
+            process_id: 500,
+            process_start_time: 1000,
+            app_group_id: Some("chrome".into()),
+            title: "Docs".into(),
+            placement: Some(placement),
+            is_primary: true,
+        },
+        super::ReconnectWindowSnapshot {
+            process_id: 600,
+            process_start_time: 2000,
+            app_group_id: Some("wechat".into()),
+            title: "WeChat".into(),
+            placement: Some(placement),
+            is_primary: false,
+        },
+    ];
+    let live = vec![
+        // Same process instance (new window_id after host restart) -> MUST match.
+        make_win(9001, 500, 1000, "Docs", "chrome"),
+        // Restarted WeChat (same PID reused or different start time) -> MUST NOT match.
+        make_win(9002, 600, 9999, "WeChat", "wechat"),
+        // Restarted WeChat (new PID) -> MUST NOT match.
+        make_win(9003, 700, 3000, "WeChat", "wechat"),
+    ];
+    let matched = super::match_reconnect_windows(&snapshots, &live);
+    assert_eq!(matched, vec![(9001, Some(placement))]);
 }

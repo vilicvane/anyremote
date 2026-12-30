@@ -16,6 +16,9 @@ pub(super) struct ViewSlot {
     // Drop GPU presenters before destroying their HWND.
     pub viewer: Viewer,
     pub attachment: Option<u64>,
+    pub window_id: Option<u64>,
+    pub last_reported_placement: Option<crate::embedded::MappedWindowPlacement>,
+    pub restored_hint_maximized: Option<bool>,
     pub gesture_carrier: Option<u64>,
     pub layout: Option<viewport_state::ConfirmedLayout>,
     pub parked_presentation: Presentation,
@@ -81,6 +84,8 @@ pub(super) struct Views {
     idle: Option<ViewSlot>,
     pub(super) close_requests: std::collections::BTreeSet<u64>,
     pub(super) background_restores: std::collections::BTreeSet<u64>,
+    pub(super) placement_hints:
+        std::collections::HashMap<u64, crate::embedded::MappedWindowPlacement>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
     pub(super) focus_request: Option<u64>,
     pub(super) native_selection: Option<u64>,
@@ -138,6 +143,7 @@ impl Views {
             idle: None,
             close_requests: Default::default(),
             background_restores: Default::default(),
+            placement_hints: Default::default(),
             deferred_api_view: None,
             focus_request: None,
             native_selection: None,
@@ -249,16 +255,44 @@ impl Views {
     }
 
     fn create(
-        &self,
+        &mut self,
         attachment: &Attachment,
         picture: presentation::Picture,
         overlay: viewer::OverlayKind,
+        window: Option<&anyremote_session::WindowInfo>,
     ) -> Result<ViewSlot> {
+        let resume_pos = self.resume.placement(attachment.target);
+        let mut restored_hint_maximized = None;
+        let saved = if resume_pos.is_some() {
+            resume_pos
+        } else if overlay == viewer::OverlayKind::None {
+            attachment
+                .target
+                .window_id()
+                .and_then(|wid| self.placement_hints.remove(&wid))
+                .map(|hint| {
+                    let can_max = window
+                        .is_none_or(|w| !w.fullscreen && w.frame.is_none_or(|f| f.can_maximize));
+                    let maximized = hint.maximized && can_max;
+                    restored_hint_maximized = Some(maximized);
+                    crate::desktop_resume::WindowPosition {
+                        frame: window.and_then(|w| w.frame),
+                        bounds: hint.bounds,
+                        maximized,
+                        minimized: hint.minimized,
+                    }
+                })
+        } else {
+            None
+        };
         let (viewer, configured) = Viewer::for_mapping_with_overlay(
-            self.resume.placement(attachment.target),
+            saved,
             attachment.target.window_id().map(|_| attachment.id),
             overlay,
         )?;
+        if !configured {
+            restored_hint_maximized = None;
+        }
         if let Some(shape) = &self.remote_cursor {
             viewer.set_remote_cursor(shape);
         }
@@ -302,6 +336,9 @@ impl Views {
             frames,
             viewer,
             attachment: Some(attachment.id),
+            window_id: attachment.target.window_id(),
+            last_reported_placement: None,
+            restored_hint_maximized,
             gesture_carrier: None,
             layout: None,
             // Before its first selection a passive view follows the source
@@ -966,6 +1003,15 @@ impl Client {
                 }
             }
         } else {
+            if let Some(observer) = &self.observer
+                && let Some(conn) = self.core.connection_id
+            {
+                for (&id, slot) in &mut self.views.parked {
+                    if !live(id) {
+                        Self::report_slot_position(observer.as_ref(), conn, slot);
+                    }
+                }
+            }
             self.views.parked.retain(|id, _| live(*id));
             if !self.views.resume.has_pending() {
                 self.views.suspended.clear();
@@ -1024,11 +1070,14 @@ impl Client {
             {
                 picture.display(display, None, false);
             }
-            let overlay = self
+            let window_info = self
                 .core
                 .windows
                 .iter()
                 .find(|w| Some(w.window_id) == attachment.target.window_id())
+                .cloned();
+            let overlay = window_info
+                .as_ref()
                 .map_or(viewer::OverlayKind::None, viewer::OverlayKind::for_window);
             let mut reused_suspended = false;
             let mut view = if let Some(mut suspended) = self
@@ -1038,6 +1087,7 @@ impl Client {
             {
                 reused_suspended = true;
                 suspended.attachment = Some(attachment.id);
+                suspended.window_id = attachment.target.window_id();
                 suspended.picture = picture;
                 suspended.selection_press = None;
                 suspended.layout = None;
@@ -1058,7 +1108,8 @@ impl Client {
                 suspended.configured = true;
                 suspended
             } else {
-                self.views.create(attachment, picture, overlay)?
+                self.views
+                    .create(attachment, picture, overlay, window_info.as_ref())?
             };
             let reopening = self.views.resume.is_reopening(attachment.target)
                 || attachment
@@ -1122,6 +1173,8 @@ impl Client {
                 if !view.configured {
                     view.viewer.configure_mapping(attachment.id, window)?;
                     view.configured = true;
+                } else if window.fullscreen {
+                    view.viewer.sync_app_fullscreen(window)?;
                 }
                 view.viewer.title(&window.title)?;
                 if self.core.window_mode_control
@@ -1129,9 +1182,19 @@ impl Client {
                     && !window.floating_overlay
                 {
                     if window.fullscreen {
+                        view.restored_hint_maximized = None;
                         view.modes.accept_remote_normal();
                     } else {
                         view.modes.observe(window.mode, false);
+                        if let Some(desired_max) = view.restored_hint_maximized.take()
+                            && !desired_max
+                            && window.mode == Some(anyremote_session::WindowMode::Maximized)
+                        {
+                            view.modes.local(
+                                anyremote_session::WindowMode::Maximized,
+                                anyremote_session::WindowMode::Normal,
+                            );
+                        }
                     }
                 }
                 if let Some(observer) = &self.observer
@@ -1242,7 +1305,13 @@ impl Client {
                     self.views.suspended.insert(target, previous);
                 }
             }
-            Some(_) => {}
+            Some(_) => {
+                if let Some(observer) = &self.observer
+                    && let Some(conn) = self.core.connection_id
+                {
+                    Self::report_slot_position(observer.as_ref(), conn, &mut previous);
+                }
+            }
             None if was_carrier => {}
             None => self.views.idle = Some(previous),
         }
@@ -1851,6 +1920,54 @@ impl Client {
             self.core.downgrade_video_to_h264(Instant::now())?;
         }
         Ok(ready)
+    }
+
+    pub(super) fn report_slot_position(
+        observer: &dyn Fn(EmbeddedEvent),
+        connection_id: u64,
+        slot: &mut ViewSlot,
+    ) {
+        let Some(window_id) = slot.window_id else {
+            return;
+        };
+        if !slot.viewer.is_visible()
+            || slot.viewer.in_modal_loop()
+            || slot.viewer.is_floating_overlay()
+            || slot.viewer.is_transient_popup()
+            || slot.viewer.is_desktop_fullscreen()
+        {
+            return;
+        }
+        let Some(pos) = slot.viewer.position() else {
+            return;
+        };
+        let placement = crate::embedded::MappedWindowPlacement {
+            bounds: pos.bounds,
+            maximized: pos.maximized,
+            minimized: pos.minimized,
+        };
+        if slot.last_reported_placement == Some(placement) {
+            return;
+        }
+        slot.last_reported_placement = Some(placement);
+        observer(EmbeddedEvent::WindowPositionChanged {
+            connection_id,
+            window_id,
+            placement,
+        });
+    }
+
+    pub(super) fn report_mapped_positions(&mut self) {
+        let Some(observer) = self.observer.clone() else {
+            return;
+        };
+        let Some(connection_id) = self.core.connection_id else {
+            return;
+        };
+        Self::report_slot_position(observer.as_ref(), connection_id, &mut self.view);
+        for slot in self.views.parked.values_mut() {
+            Self::report_slot_position(observer.as_ref(), connection_id, slot);
+        }
     }
 }
 

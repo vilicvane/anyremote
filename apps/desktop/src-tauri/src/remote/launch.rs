@@ -627,6 +627,7 @@ mod tests {
                 "test.json".into(),
             ),
             Attempt(4),
+            None,
             |_| {},
             |_, _| {},
             |_| {},

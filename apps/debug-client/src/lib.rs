@@ -204,7 +204,7 @@ mod embedded;
 #[cfg(windows)]
 pub use embedded::{
     DisplayFocus, EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent,
-    WindowPresentation,
+    MappedWindowPlacement, WindowPresentation,
 };
 #[cfg(windows)]
 pub use uac_view::{focus_live_uac_viewer_window, is_uac_viewer_window};
