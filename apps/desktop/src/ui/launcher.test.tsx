@@ -1374,14 +1374,21 @@ describe('Windows Remote launcher', () => {
     replace({ ...remoteDirectory, displays: [display] });
     await user.type(query(), '会议');
     expect(screen.queryByRole('option', { name: /Studio/ })).toBeNull();
+    // Single unmapped desktop opens directly from the remote header quick action
+    // and is not duplicated inside RemoteMenu.
     await user.click(groupMenu());
-    expect(screen.getByRole('button', { name: '打开桌面' })).toHaveFocus();
-    await user.keyboard('{Enter}');
-    expect(select).toHaveBeenCalledWith(display.id, true);
-    expect(screen.getByRole('button', { name: '打开桌面' })).toHaveAttribute(
-      'aria-busy',
-      'true',
+    expect(
+      within(
+        screen.getByRole('dialog', { name: 'Windows Remote' }),
+      ).queryByRole('button', { name: '打开桌面' }),
+    ).toBeNull();
+    await user.click(
+      screen.getByRole('button', { name: '打开 Windows Remote 的完整桌面' }),
     );
+    expect(select).toHaveBeenCalledWith(display.id, true);
+    expect(
+      screen.getByRole('button', { name: '打开 Windows Remote 的完整桌面' }),
+    ).toBeDisabled();
     expect(dismiss).not.toHaveBeenCalled();
     expect(focus).not.toHaveBeenCalled();
     expect(query()).toHaveValue('会议');

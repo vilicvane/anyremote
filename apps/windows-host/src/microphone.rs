@@ -61,6 +61,8 @@ struct Shared {
 
 struct SessionIngress {
     revoked: bool,
+    first_packet_logged: bool,
+    first_audible_logged: bool,
     reorder: AudioReorder,
     decoder: AppDecoder,
 }
@@ -106,6 +108,30 @@ impl Route {
                 let mut pushed_any = false;
                 for ordered in ingress.reorder.push(packet) {
                     if let Some(pcm) = ingress.decoder.decode(ordered)? {
+                        if !ingress.first_packet_logged || !ingress.first_audible_logged {
+                            let peak = pcm
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                                .max()
+                                .unwrap_or(0);
+                            if !ingress.first_packet_logged {
+                                ingress.first_packet_logged = true;
+                                crate::diagnostic!(
+                                    "session microphone first decoded packet: gen={} bytes={} peak={peak}",
+                                    self.scope.generation,
+                                    pcm.len()
+                                );
+                            }
+                            if peak > 0 && !ingress.first_audible_logged {
+                                ingress.first_audible_logged = true;
+                                crate::diagnostic!(
+                                    "session microphone first audible packet: gen={} peak={peak}",
+                                    self.scope.generation
+                                );
+                            }
+                        }
                         shared.pipe.send_pcm_48k_stereo(&pcm);
                         pushed_any = true;
                     }
@@ -290,6 +316,8 @@ impl SessionMicrophone {
                 pipe: Arc::clone(&self.pipe),
                 ingress: Mutex::new(SessionIngress {
                     revoked: false,
+                    first_packet_logged: false,
+                    first_audible_logged: false,
                     reorder,
                     decoder,
                 }),

@@ -341,9 +341,18 @@ impl Microphone {
                         if network.try_send(Outgoing::Microphone(uplink)).is_err() {
                             run.wanted = false;
                             run.error = Some("microphone sender unavailable".into());
+                            crate::log_diagnostic(
+                                "session mic uplink rejected: network channel full or closed",
+                            );
+                        } else {
+                            crate::log_diagnostic(&format!(
+                                "session mic capture opening: conn={} gen={generation} profile={:?}",
+                                run.connection, run.profile
+                            ));
                         }
                     }
                     Err(error) => {
+                        crate::log_diagnostic(&format!("session mic open failed: {error}"));
                         run.wanted = false;
                         run.error = Some(error.to_string());
                         self.session_failed_for_demand = true;
@@ -365,6 +374,9 @@ impl Microphone {
                         }
                         Status::Ended(result) => {
                             if let Err(error) = result {
+                                crate::log_diagnostic(&format!(
+                                    "session mic capture ended with error: {error}"
+                                ));
                                 run.error.get_or_insert_with(|| error.clone());
                                 if self.remote_demanding && self.session_allowed {
                                     self.session_failed_for_demand = true;

@@ -112,6 +112,10 @@ export function RemoteMenu({
     ? displays.filter((d) => d.backendId === backend.id)
     : [];
   const multiple = screens.length > 1;
+  // Single unmapped desktop is already exposed as a direct quick button in
+  // the remote header bar; only show display rows here when choosing among
+  // multiple monitors or managing an already-mapped desktop.
+  const menuScreens = multiple ? screens : screens.filter((s) => s.mapped);
   const trayState = backend.trayState ?? 'unsupported';
   const showTrays =
     online && (trayState === 'loading' || trayState === 'ready');
@@ -122,7 +126,7 @@ export function RemoteMenu({
   const connect = backend.status === 'offline' && onConnect;
   const disconnect = backend.status !== 'offline' && onDisconnect;
   const statusOnly =
-    !screens.length && !showTrays && !connect && !disconnect && !onEdit;
+    !menuScreens.length && !showTrays && !connect && !disconnect && !onEdit;
 
   useLayoutEffect(() => {
     const root = panel.current;
@@ -189,14 +193,14 @@ export function RemoteMenu({
           </p>
         )}
       <div className="launcher-action-list remote-menu-list">
-        {screens.map((screen, index) => {
+        {menuScreens.map((screen, index) => {
           const label = screen.mapped
             ? t.remoteMenu.focusDesktop
             : t.remoteMenu.openDesktop;
           const name = screen.name.trim();
           const duplicate =
             name &&
-            screens.some(
+            menuScreens.some(
               (other) => other.id !== screen.id && other.name.trim() === name,
             );
           const identity = !name

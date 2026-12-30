@@ -40,10 +40,9 @@ const MSG_SNDIN_VERSION: u8 = 0x01;
 const MSG_SNDIN_FORMATS: u8 = 0x02;
 const MSG_SNDIN_OPEN: u8 = 0x03;
 const MSG_SNDIN_OPEN_REPLY: u8 = 0x04;
-const MSG_SNDIN_FORMATCHANGE: u8 = 0x05;
-const MSG_SNDIN_DATA_INCOMING: u8 = 0x06;
-const MSG_SNDIN_DATA: u8 = 0x07;
-const MSG_SNDIN_CLOSE: u8 = 0x08;
+const MSG_SNDIN_DATA_INCOMING: u8 = 0x05;
+const MSG_SNDIN_DATA: u8 = 0x06;
+const MSG_SNDIN_FORMATCHANGE: u8 = 0x07;
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -76,7 +75,7 @@ impl AudioInputFormat {
         let rate = u64::from(self.sample_rate.max(8_000));
         let frames = u64::from(self.frames_per_packet.max(1));
         let nanos = frames.saturating_mul(1_000_000_000) / rate;
-        Duration::from_nanos(nanos.clamp(2_000_000, 100_000_000))
+        Duration::from_nanos(nanos.clamp(2_000_000, 500_000_000))
     }
 
     pub(crate) fn encode_pipe_open(self) -> [u8; 11] {
@@ -283,14 +282,24 @@ impl AudinProtocol {
             MSG_SNDIN_OPEN if pdu.len() >= 9 => {
                 let frames_per_packet = read_u32_le(pdu, 1);
                 let initial_format = read_u32_le(pdu, 5);
-                let open_fmt = parse_wire_audio_format(pdu, 9)
-                    .map(|(f, _)| f)
-                    .or_else(|| {
-                        self.negotiated_formats
-                            .get(initial_format as usize)
-                            .cloned()
-                    })
-                    .or_else(|| self.negotiated_formats.first().cloned());
+                // Per [MS-RDPEAI] 2.2.2.3, `initialFormat` indexes the agreed wire
+                // format from our `MSG_SNDIN_FORMATS` reply, whereas the trailing
+                // `captureFormat` (offset 9) is only the server app's local capture
+                // hint (often 32-bit float `WAVE_FORMAT_EXTENSIBLE`). Always prefer
+                // our negotiated PCM wire format first.
+                let (reply_format_idx, open_fmt) =
+                    if let Some(fmt) = self.negotiated_formats.get(initial_format as usize) {
+                        (initial_format, Some(fmt.clone()))
+                    } else if let Some(fmt) = self.negotiated_formats.first() {
+                        (0, Some(fmt.clone()))
+                    } else {
+                        (
+                            initial_format,
+                            parse_wire_audio_format(pdu, 9)
+                                .map(|(f, _)| f)
+                                .filter(|f| f.is_pcm16),
+                        )
+                    };
 
                 if let Some(fmt) = open_fmt.filter(|f| f.is_pcm16) {
                     let frames = if frames_per_packet == 0 {
@@ -309,7 +318,7 @@ impl AudinProtocol {
 
                     let mut fmt_change = Vec::with_capacity(5);
                     fmt_change.push(MSG_SNDIN_FORMATCHANGE);
-                    push_u32_le(&mut fmt_change, initial_format);
+                    push_u32_le(&mut fmt_change, reply_format_idx);
                     replies.push(fmt_change);
 
                     let mut open_reply = Vec::with_capacity(5);
@@ -340,9 +349,6 @@ impl AudinProtocol {
                 reply.push(MSG_SNDIN_FORMATCHANGE);
                 push_u32_le(&mut reply, new_idx);
                 replies.push(reply);
-            }
-            MSG_SNDIN_CLOSE if self.active_format.take().is_some() => {
-                events.push(AudinEvent::Closed);
             }
             _ => {}
         }
@@ -648,8 +654,9 @@ fn run_audin_injector(
             break;
         }
         let handles = [stop_event.0, timer.0];
+        let wait_ms = (wait_dur.as_millis() as u32).saturating_add(100).max(200);
         // SAFETY: waits on two owned kernel handles until stop or next audio cadence tick.
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, 200) };
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
         if wait == WAIT_OBJECT_0 {
             break;
         }
@@ -762,15 +769,27 @@ mod tests {
         assert_eq!(read_u32_le(&r_b[0], 1), 1);
         assert_eq!(&r_b[0][9..], f4.as_slice());
 
-        // 3. Open (480 frames = 10ms @ 48kHz)
-        let mut open = vec![MSG_SNDIN_OPEN];
+        // 3. Open (480 frames = 10ms @ 48kHz) with a realistic Windows 32-bit float
+        // WAVE_FORMAT_EXTENSIBLE `captureFormat` hint; `initialFormat = 0` must still
+        // select our negotiated 48 kHz stereo 16-bit PCM wire format and emit exact
+        // [MS-RDPEAI] wire opcodes (`0x07` FORMATCHANGE before `0x04` OPEN_REPLY).
+        let mut open = vec![0x03];
         push_u32_le(&mut open, 480);
         push_u32_le(&mut open, 0);
-        open.extend_from_slice(&f4);
+        let mut float_capture = Vec::new();
+        crate::loopback_rdp::protocol::push_u16_le(&mut float_capture, WAVE_FORMAT_EXTENSIBLE);
+        crate::loopback_rdp::protocol::push_u16_le(&mut float_capture, 1);
+        push_u32_le(&mut float_capture, 48_000);
+        push_u32_le(&mut float_capture, 48_000 * 4);
+        crate::loopback_rdp::protocol::push_u16_le(&mut float_capture, 4);
+        crate::loopback_rdp::protocol::push_u16_le(&mut float_capture, 32);
+        crate::loopback_rdp::protocol::push_u16_le(&mut float_capture, 22);
+        float_capture.extend_from_slice(&[0u8; 22]);
+        open.extend_from_slice(&float_capture);
         let (replies, events) = proto.handle_pdu(&open);
         assert_eq!(replies.len(), 2);
-        assert_eq!(replies[0], vec![MSG_SNDIN_FORMATCHANGE, 0, 0, 0, 0]);
-        assert_eq!(replies[1], vec![MSG_SNDIN_OPEN_REPLY, 0, 0, 0, 0]);
+        assert_eq!(replies[0], vec![0x07, 0, 0, 0, 0]);
+        assert_eq!(replies[1], vec![0x04, 0, 0, 0, 0]);
         assert_eq!(
             events,
             vec![AudinEvent::Opened(AudioInputFormat {
@@ -782,10 +801,55 @@ mod tests {
             })]
         );
 
-        // 4. Close
-        let (replies, events) = proto.handle_pdu(&[MSG_SNDIN_CLOSE]);
-        assert!(replies.is_empty());
-        assert_eq!(events, vec![AudinEvent::Closed]);
+        // 4. Close via DYNVC_CLOSE
+        assert_eq!(proto.close_channel(), Some(AudinEvent::Closed));
+        assert_eq!(proto.close_channel(), None);
+    }
+
+    #[test]
+    fn injector_emits_spec_wire_data_incoming_and_data_pdus() {
+        let fmt = AudioInputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            block_align: 4,
+            frames_per_packet: 480,
+        };
+        let shared = AudioInputShared::new().unwrap();
+        shared.set_demand(Some(fmt));
+        let mut tone = Vec::with_capacity(1920);
+        for _ in 0..480 {
+            tone.extend_from_slice(&12_345i16.to_le_bytes());
+            tone.extend_from_slice(&(-12_345i16).to_le_bytes());
+        }
+        shared.push_pcm(&tone);
+
+        let sent = Arc::new(Mutex::new(Vec::<(u32, Vec<u8>)>::new()));
+        let tx_sent = Arc::clone(&sent);
+        let injector = AudinInjector::start(
+            42,
+            fmt,
+            Arc::clone(&shared),
+            Arc::new(move |ch, payload| {
+                tx_sent.lock().unwrap().push((ch, payload));
+            }),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sent.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(injector);
+
+        let packets = sent.lock().unwrap();
+        assert!(packets.len() >= 2);
+        // [MS-RDPEAI] 2.2.2.5 MSG_SNDIN_DATA_INCOMING (0x05) precedes
+        // [MS-RDPEAI] 2.2.2.6 MSG_SNDIN_DATA (0x06) + PCM payload.
+        assert_eq!(packets[0], (42, vec![0x05]));
+        assert_eq!(packets[1].0, 42);
+        assert_eq!(packets[1].1[0], 0x06);
+        assert_eq!(&packets[1].1[1..], tone.as_slice());
     }
 
     #[test]

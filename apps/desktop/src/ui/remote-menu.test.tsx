@@ -42,11 +42,11 @@ function props() {
 }
 
 describe('remote group menu', () => {
-  it('only offers this remote’s authorized desktop and opens it once with Enter', async () => {
+  it('omits a duplicate Open Desktop row for a single unmapped display, and keeps Focus Desktop when mapped', async () => {
     const user = userEvent.setup();
     const menu = props();
     const parentKey = vi.fn();
-    render(
+    const view = render(
       <div onKeyDown={parentKey}>
         <RemoteMenu
           {...menu}
@@ -63,9 +63,32 @@ describe('remote group menu', () => {
       </div>,
     );
     expect(screen.getByRole('dialog', { name: '工作室' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '打开桌面' })).toHaveFocus();
+    expect(
+      screen.queryByRole('button', { name: '打开桌面' }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText('DISPLAY1')).not.toBeInTheDocument();
     expect(screen.queryByText(/Office screen/)).not.toBeInTheDocument();
+
+    // Once mapped, the menu exposes Focus Desktop / Desktop Actions.
+    view.rerender(
+      <div onKeyDown={parentKey}>
+        <RemoteMenu
+          {...menu}
+          displays={[
+            { ...display, mapped: true },
+            {
+              ...display,
+              id: 'other',
+              backendId: 'office',
+              name: 'Office screen',
+              mapped: true,
+            },
+          ]}
+        />
+      </div>,
+    );
+    const focusButton = screen.getByRole('button', { name: '聚焦桌面' });
+    focusButton.focus();
     await user.keyboard('{Enter}');
     expect(menu.onDisplay.mock.calls).toEqual([['main']]);
     expect(parentKey).not.toHaveBeenCalled();
@@ -110,15 +133,31 @@ describe('remote group menu', () => {
   it('keeps a pending desktop open without repeating the request and allows keyboard exit', async () => {
     const user = userEvent.setup();
     const menu = props();
+    const secondary = {
+      ...display,
+      id: 'right',
+      name: 'DISPLAY2',
+      primary: false,
+    };
+    const displays = [display, secondary];
     const edit = vi.fn();
-    const view = render(<RemoteMenu {...menu} onEdit={edit} />);
+    const view = render(
+      <RemoteMenu {...menu} displays={displays} onEdit={edit} />,
+    );
     await user.keyboard('{Enter}');
     view.rerender(
-      <RemoteMenu {...menu} onEdit={edit} pending={new Set(['main'])} />,
+      <RemoteMenu
+        {...menu}
+        displays={displays}
+        onEdit={edit}
+        pending={new Set(['main'])}
+      />,
     );
-    expect(screen.getByText('正在打开桌面…')).toBeVisible();
-    expect(screen.getByRole('button', { name: '打开桌面' })).toHaveFocus();
-    await user.keyboard('{Enter}{ArrowDown}');
+    expect(screen.getByText('正在打开桌面… · DISPLAY1')).toBeVisible();
+    expect(
+      screen.getByRole('button', { name: '打开桌面 · DISPLAY1' }),
+    ).toHaveFocus();
+    await user.keyboard('{Enter}{ArrowDown}{ArrowDown}');
     expect(menu.onDisplay).toHaveBeenCalledTimes(1);
     const editButton = screen.getByRole('button', { name: '编辑' });
     expect(editButton).toHaveFocus();
@@ -236,7 +275,8 @@ describe('remote group menu', () => {
     expect(trayButton).toHaveAttribute('aria-pressed', 'false');
     expect(screen.queryByText('已映射')).not.toBeInTheDocument();
 
-    await user.keyboard('{ArrowDown}{Enter}');
+    trayButton.focus();
+    await user.keyboard('{Enter}');
     expect(trayButton).toHaveFocus();
     expect(toggleTray).toHaveBeenCalledWith(trayOne);
 

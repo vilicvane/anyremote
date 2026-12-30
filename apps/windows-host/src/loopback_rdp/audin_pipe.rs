@@ -224,6 +224,7 @@ fn write_message_overlapped(
 /// Session 0 named-pipe server for `[MS-RDPEAI]` audio input bridging.
 pub(crate) struct AudioInputPipeServer {
     stop_event: Arc<OwnedHandle>,
+    authorized_event: Arc<OwnedHandle>,
     allowed_host: Arc<Mutex<Option<(u32, u64)>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -234,12 +235,17 @@ impl AudioInputPipeServer {
         user_sid: String,
         audio_shared: Arc<AudioInputShared>,
     ) -> Result<Self> {
-        // SAFETY: creates private manual-reset stop event owned by AudioInputPipeServer.
+        // SAFETY: creates private manual-reset stop/authorization events owned by AudioInputPipeServer.
         let stop_event = Arc::new(OwnedHandle(unsafe {
+            CreateEventW(None, true, false, None)?
+        }));
+        // SAFETY: creates private manual-reset event signaled when `authorize_host` stores the child PID.
+        let authorized_event = Arc::new(OwnedHandle(unsafe {
             CreateEventW(None, true, false, None)?
         }));
         let allowed_host = Arc::new(Mutex::new(None));
         let thread_stop = Arc::clone(&stop_event);
+        let thread_auth_ev = Arc::clone(&authorized_event);
         let thread_allowed = Arc::clone(&allowed_host);
         let thread = thread::Builder::new()
             .name("anyremote-audin-pipe-srv".into())
@@ -249,12 +255,14 @@ impl AudioInputPipeServer {
                     &user_sid,
                     audio_shared,
                     thread_stop,
+                    thread_auth_ev,
                     thread_allowed,
                 );
             })
             .context("spawn audio input pipe server thread")?;
         Ok(Self {
             stop_event,
+            authorized_event,
             allowed_host,
             thread: Some(thread),
         })
@@ -262,6 +270,8 @@ impl AudioInputPipeServer {
 
     pub(crate) fn authorize_host(&self, pid: u32, created_100ns: u64) {
         *self.allowed_host.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, created_100ns));
+        // SAFETY: wakes `run_server_loop` if the host connected before `authorize_host` ran.
+        let _ = unsafe { SetEvent(self.authorized_event.0) };
     }
 }
 
@@ -280,6 +290,7 @@ fn run_server_loop(
     user_sid: &str,
     audio_shared: Arc<AudioInputShared>,
     stop_event: Arc<OwnedHandle>,
+    authorized_event: Arc<OwnedHandle>,
     allowed_host: Arc<Mutex<Option<(u32, u64)>>>,
 ) {
     let sddl = format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})");
@@ -351,19 +362,29 @@ fn run_server_loop(
             continue;
         }
 
-        // Verify caller PID & creation timestamp against authorized host (if configured).
-        let authorized = {
-            let expected = *allowed_host.lock().unwrap_or_else(|e| e.into_inner());
-            match expected {
-                Some((expected_pid, expected_created)) => {
-                    let mut pid = 0u32;
-                    // SAFETY: queries kernel-authenticated client PID for connected pipe.
-                    unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) }.is_ok()
-                        && pid == expected_pid
-                        && process_created_100ns(pid).ok() == Some(expected_created)
-                }
-                None => false,
+        // Verify caller PID & creation timestamp against authorized host.
+        // If the newly launched host connects before `authorize_host` stores its
+        // PID, wait briefly on `authorized_event` rather than dropping the pipe.
+        let mut expected = *allowed_host.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_none() {
+            // SAFETY: waits on owned stop and authorization events up to 5 seconds.
+            let wait = unsafe {
+                WaitForMultipleObjects(&[stop_event.0, authorized_event.0], false, 5_000)
+            };
+            if wait == WAIT_OBJECT_0 {
+                break;
             }
+            expected = *allowed_host.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        let authorized = match expected {
+            Some((expected_pid, expected_created)) => {
+                let mut pid = 0u32;
+                // SAFETY: queries kernel-authenticated client PID for connected pipe.
+                unsafe { GetNamedPipeClientProcessId(pipe.0, &mut pid) }.is_ok()
+                    && pid == expected_pid
+                    && process_created_100ns(pid).ok() == Some(expected_created)
+            }
+            None => false,
         };
         if !authorized {
             continue;

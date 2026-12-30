@@ -118,6 +118,9 @@ impl Runtime {
                 }
                 if let Some(client) = self.clients.get(&connection) {
                     client.microphone.send_replace(Some(route));
+                    crate::diagnostic!(
+                        "session microphone started: conn={connection} gen={generation} profile={profile:?}"
+                    );
                     self.control_event(
                         connection,
                         ServerEvent::SessionMicrophoneStarted {
@@ -134,6 +137,9 @@ impl Runtime {
                 if let Some(session_mic) = self.session_microphone.as_mut() {
                     session_mic.stop(connection, generation)?;
                 }
+                crate::diagnostic!(
+                    "session microphone stopped: conn={connection} gen={generation}"
+                );
                 self.clear_microphone_routes(
                     Some(connection),
                     Some(anyremote_session::audio::SESSION_MICROPHONE_ATTACHMENT),

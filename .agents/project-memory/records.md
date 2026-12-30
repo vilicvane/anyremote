@@ -1010,6 +1010,12 @@
   - **单连接全局会话音频与 UWP 图标/名称零延迟修复**：在 [anyremote-session](../../crates/anyremote-session/src/audio.rs)、[runtime/audio.rs](../../apps/windows-host/src/runtime/audio.rs) 与 [playback.rs](../../apps/debug-client/src/playback.rs) 新增 `SESSION_AUDIO_ATTACHMENT`（`Welcome.session_audio`）并由客户端单连接统一请求一条 `Source::SessionLoopback` 流（窗口模式与整桌面模式无缝共享，静音时零开销停止远端采集，UAC 返回与异常断流自动恢复）；同步在 [audio/native.rs](../../apps/windows-host/src/audio/native.rs) 补齐 `hosted_uwp_pid` 兜底，并在 [window_icon.rs](../../apps/windows-host/src/window_icon.rs) 与 [app_identity.rs](../../apps/windows-host/src/app_identity.rs) 补充读取 `ApplicationFrameWindow` 窗口属性 `PKEY_AppUserModel_ID`，使 Media Player 等 UWP 应用在 `CoreWindow` 挂载前的第 0 毫秒即可取得 128×128 `FOLDERID_AppsFolder` 图标与真实应用名称。
   - **启动器分组快捷栏与统一精简配置**：在 [launcher.tsx](../../apps/desktop/src/ui/launcher.tsx) 远端分组 header 栏右侧紧邻 `...` 增加「桌面 / 扬声器 / 麦克风（录音中带红点）」三个快捷图标按钮，同步在全屏顶栏 [desktop_bar.rs](../../apps/desktop/src-tauri/src/desktop_bar.rs) 与系统托盘 [tray_menu.rs](../../apps/desktop/src-tauri/src/tray_menu.rs) 提供音频与麦克风开关；移除 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 中 4 个宿主机权限复选框（[service_exclusive.rs](../../apps/windows-host/src/service_exclusive.rs) 默认全开）。
 
+--- 6d222ad ---
+
+283. [user] 确认单显示器且未打开桌面时不再在远端 `...` 菜单中重复显示「打开桌面」（仅在多显示器选屏或桌面已打开需要聚焦/退出/操作时显示），并反馈远端麦克风能识别但没有声音。[agent] 排查并修复全链路问题：
+  - **修复 `[MS-RDPEAI]` `AUDIO_INPUT` 线协议报文 ID 错位与格式选择缺陷**：定位 [audin.rs](../../apps/windows-host/src/loopback_rdp/audin.rs) 此前将 `MSG_SNDIN_DATA_INCOMING`（规范 `0x05`）、`MSG_SNDIN_DATA`（规范 `0x06`）与 `MSG_SNDIN_FORMATCHANGE`（规范 `0x07`）写错为 `0x06`/`0x07`/`0x05`，导致握手与开闭需求正常但每一帧 PCM 都被 Windows `rdpendp.dll` 当作无效格式切换丢弃；现严格按 `[MS-RDPEAI]` 2.2.1 更正并移除规范中不存在的 `0x08`，同步修复 `MSG_SNDIN_OPEN` 优先按 `initialFormat` 索引已协商 PCM 线格式（避免被 Windows 32 位浮点 `captureFormat` 干扰），放宽大包间隔上限，修复 [audin_pipe.rs](../../apps/windows-host/src/loopback_rdp/audin_pipe.rs) 启动期 `authorize_host` 未写入即拒绝宿主机管道连接的竞态，并补充首包/首帧有声脱敏诊断日志与字面量字节单测。
+  - **精简单屏未映射时的远端菜单**：在 [remote-menu.tsx](../../apps/desktop/src/ui/remote-menu.tsx) 对单显示器且未映射的远端隐藏重复的「打开桌面」项，保留多显示器选屏列表及已映射桌面的聚焦/退出/桌面操作，更新 [remote-menu.test.tsx](../../apps/desktop/src/ui/remote-menu.test.tsx) 与 [launcher.test.tsx](../../apps/desktop/src/ui/launcher.test.tsx)。
+
 
 
 
