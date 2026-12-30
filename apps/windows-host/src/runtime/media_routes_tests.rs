@@ -521,8 +521,8 @@ fn acquire_skips_busy_teardown_slot_and_reclaims_exited_failed_slot() {
     routes.bind(1, &stalled).unwrap();
     stalled.borrow_mut().set_scene(None).unwrap();
     routes.retire(1);
-    assert!(!stalled.borrow().is_idle());
-    assert!(idle.borrow().is_idle());
+    assert!(stalled.borrow().has_inflight_work());
+    assert!(!idle.borrow().has_inflight_work());
 
     // The next attachment must skip the busy teardown slot and pick the idle worker.
     let picked = routes.acquire().unwrap();

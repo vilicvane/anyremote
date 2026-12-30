@@ -400,6 +400,7 @@ fn broker_runtime_with_supervisor(
         last_hover_wheel_reject_log: None,
         occluded_attachments: Default::default(),
         pending_tray_popup: None,
+        last_satisfied_tray_request: None,
         cursor: crate::cursor::Watcher::default(),
         displays: DisplayTracker::new().unwrap(),
         desktop_authorized: live,

@@ -481,6 +481,19 @@ impl Catalog {
         self.transient_popups.contains(&window_id)
     }
 
+    pub(crate) fn is_reusable_transient_popup(&self, window_id: u64) -> bool {
+        self.transient_popups.contains(&window_id)
+            || self.dismissed_transient_popups.contains(&window_id)
+    }
+
+    pub(crate) fn transient_popup_hwnds(&self) -> Vec<isize> {
+        self.transient_popups
+            .iter()
+            .chain(self.dismissed_transient_popups.iter())
+            .filter_map(|id| self.members.get(id).map(|m| m.target.hwnd().0 as isize))
+            .collect()
+    }
+
     pub(crate) fn is_floating_overlay(&self, window_id: u64) -> bool {
         self.members
             .get(&window_id)

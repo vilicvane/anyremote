@@ -1831,7 +1831,7 @@ impl RemoteSession {
         local: &str,
         action: anyremote_session::TrayIconAction,
     ) -> Result<Option<(String, bool)>, String> {
-        let (session, raw_icon_id, in_desktop, intent) = {
+        let (session, raw_icon_id, in_desktop, mut intent) = {
             let observed = self.observer.observed.lock().unwrap();
             let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
             if !observed.allowed {
@@ -1891,6 +1891,10 @@ impl RemoteSession {
         if in_desktop {
             return Ok(None);
         }
+
+        // Start the discovery budget AFTER the host confirms the tray click
+        // (temporary promotion onto Shell_TrayWnd can take up to 400 ms).
+        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
 
         let target = self.await_activation_intent(intent.clone()).await;
         if let Some((wid, is_popup)) = target {
@@ -2250,6 +2254,18 @@ impl RemoteSession {
             .clone()
             .try_lock_owned()
             .map_err(|_| "正在处理另一个窗口操作。")?;
+        let (session, window) = self.mapping_target(id, "w")?;
+        self.open_target(operation, session, Target::Window(window), None)
+            .await
+    }
+
+    pub(crate) async fn open_tray(&self, id: &str) -> Result<PresentedView, String> {
+        let operation = tokio::time::timeout(
+            std::time::Duration::from_millis(1_500),
+            self.mapping_operation.clone().lock_owned(),
+        )
+        .await
+        .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, window) = self.mapping_target(id, "w")?;
         self.open_target(operation, session, Target::Window(window), None)
             .await

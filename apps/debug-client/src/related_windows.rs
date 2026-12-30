@@ -300,8 +300,10 @@ impl RelatedWindows {
         if !self.sync(core) || w.role != WindowRole::Independent {
             return;
         }
-        if w.floating_overlay {
-            self.overlay_seen.insert(w.window_id);
+        if w.floating_overlay || w.transient_popup {
+            if w.floating_overlay {
+                self.overlay_seen.insert(w.window_id);
+            }
             return;
         }
         if core.retained.len() == 1 && !reopening && !self.is_opening(Some(w.window_id)) {
@@ -621,7 +623,7 @@ impl RelatedWindows {
                 .iter()
                 .find(|w| a.target.window_id() == Some(w.window_id))
         });
-        if source.is_some_and(|w| w.floating_overlay) {
+        if source.is_some_and(|w| w.floating_overlay || w.transient_popup) {
             return;
         }
         let has_other_live = core

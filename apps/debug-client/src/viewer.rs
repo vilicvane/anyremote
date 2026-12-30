@@ -107,7 +107,7 @@ pub fn record_tray_popup_anchor(point: [i32; 2]) {
 fn take_tray_popup_anchor() -> Option<[i32; 2]> {
     let mut guard = TRAY_POPUP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
     let (point, recorded_at) = guard.take()?;
-    (recorded_at.elapsed() <= std::time::Duration::from_secs(3)).then_some(point)
+    (recorded_at.elapsed() <= std::time::Duration::from_secs(5)).then_some(point)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

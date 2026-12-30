@@ -164,6 +164,7 @@ struct Shared {
     allowed: bool,
     watched_by_conn: HashMap<u64, BTreeSet<String>>,
     live_pids: HashMap<String, u32>,
+    live_owner_pids: HashMap<String, Vec<u32>>,
 }
 
 pub(crate) struct TrayHost {
@@ -185,6 +186,7 @@ impl TrayHost {
             allowed: initial_allowed,
             watched_by_conn: HashMap::new(),
             live_pids: HashMap::new(),
+            live_owner_pids: HashMap::new(),
         }));
 
         let worker_shared = Arc::clone(&shared);
@@ -216,6 +218,7 @@ impl TrayHost {
                 allowed: false,
                 watched_by_conn: HashMap::new(),
                 live_pids: HashMap::new(),
+                live_owner_pids: HashMap::new(),
             })),
             wake_event: None,
             reply_event: create_auto_event()?,
@@ -293,6 +296,17 @@ impl TrayHost {
             return None;
         }
         guard.live_pids.get(icon_id).copied()
+    }
+
+    /// Returns all known owning process IDs for `icon_id` from the latest tray
+    /// scan so the host runtime can arm transient popup matching BEFORE the
+    /// tray worker thread injects `SendInput(RIGHTDOWN/RIGHTUP)`.
+    pub(crate) fn icon_owner_pids(&self, icon_id: &str) -> Vec<u32> {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pids) = guard.live_owner_pids.get(icon_id) {
+            return pids.clone();
+        }
+        guard.live_pids.get(icon_id).copied().into_iter().collect()
     }
 
     pub(crate) fn activate(
@@ -465,6 +479,10 @@ struct WorkerState {
     watched_by_conn: HashMap<u64, BTreeSet<String>>,
     /// Original `IsPromoted` value before AnyRemote promoted an opted-in icon.
     original_promoted: HashMap<String, Option<u32>>,
+    /// Temporarily promoted icons awaiting delayed `IsPromoted` restoration
+    /// after a context-menu click so Explorer does not rearrange `Shell_TrayWnd`
+    /// while the remote application is opening its popup menu.
+    deferred_unpromote: HashMap<String, (Option<u32>, Instant)>,
     friendly_name_cache: HashMap<String, Option<String>>,
     /// Last verified `(hwnd, uid)` per non-GUID `icon_id` so full rescans probe
     /// the live HWND first instead of fanning out across every `HWND_MESSAGE`.
@@ -511,6 +529,11 @@ impl WorkerState {
         }
         for id in desired {
             if self.original_promoted.contains_key(&id) {
+                self.deferred_unpromote.remove(&id);
+                continue;
+            }
+            if let Some((orig, _)) = self.deferred_unpromote.remove(&id) {
+                self.original_promoted.insert(id, orig);
                 continue;
             }
             if let Ok(current) = read_is_promoted(&id)
@@ -522,8 +545,36 @@ impl WorkerState {
         }
     }
 
+    fn flush_deferred_unpromotions(&mut self, now: Instant) {
+        let watched = self.active_watch_union();
+        let due: Vec<String> = self
+            .deferred_unpromote
+            .iter()
+            .filter(|(_, (_, deadline))| now >= *deadline)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if let Some((orig, _)) = self.deferred_unpromote.remove(&id)
+                && !watched.contains(&id)
+                && !self.original_promoted.contains_key(&id)
+            {
+                let _ = write_is_promoted(&id, orig);
+            }
+        }
+    }
+
+    fn next_deferred_unpromote(&self) -> Option<Instant> {
+        self.deferred_unpromote
+            .values()
+            .map(|(_, deadline)| *deadline)
+            .min()
+    }
+
     fn restore_all_promotions(&mut self) {
         for (id, orig) in std::mem::take(&mut self.original_promoted) {
+            let _ = write_is_promoted(&id, orig);
+        }
+        for (id, (orig, _)) in std::mem::take(&mut self.deferred_unpromote) {
             let _ = write_is_promoted(&id, orig);
         }
     }
@@ -605,12 +656,16 @@ impl WorkerState {
             "remote session does not currently allow tray interaction"
         );
         let temp_promoted = if !self.original_promoted.contains_key(icon_id) {
-            let cur = read_is_promoted(icon_id)?;
-            if cur != Some(1) {
-                write_is_promoted(icon_id, Some(1))?;
-                Some(cur)
+            if let Some((orig, _)) = self.deferred_unpromote.remove(icon_id) {
+                Some(orig)
             } else {
-                None
+                let cur = read_is_promoted(icon_id)?;
+                if cur != Some(1) {
+                    write_is_promoted(icon_id, Some(1))?;
+                    Some(cur)
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -680,7 +735,14 @@ impl WorkerState {
         })();
 
         if let Some(orig) = temp_promoted {
-            let _ = write_is_promoted(icon_id, orig);
+            if matches!(action, TrayIconAction::ContextClick) && result.is_ok() {
+                self.deferred_unpromote.insert(
+                    icon_id.to_owned(),
+                    (orig, Instant::now() + Duration::from_millis(1_200)),
+                );
+            } else {
+                let _ = write_is_promoted(icon_id, orig);
+            }
         }
         result
     }
@@ -718,6 +780,7 @@ fn run_worker(
         connected: BTreeSet::new(),
         watched_by_conn: HashMap::new(),
         original_promoted: HashMap::new(),
+        deferred_unpromote: HashMap::new(),
         friendly_name_cache: HashMap::new(),
         known_hwnds: HashMap::new(),
         known_live: Vec::new(),
@@ -732,27 +795,36 @@ fn run_worker(
         arm_reg_notify(k.0, HANDLE(ev.as_raw_handle()));
     }
 
-    let push_outcomes = |items: Vec<TrayOutcome>, latest_icons: Option<&[TrayIconInfo]>| {
-        if let Some(icons) = latest_icons {
-            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.last_icons = icons.to_vec();
-            guard.live_pids = icons
-                .iter()
-                .filter_map(|i| i.process_id.map(|pid| (i.icon_id.clone(), pid)))
-                .collect();
-        }
-        if items.is_empty() {
-            return;
-        }
-        {
-            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.outbox.extend(items);
-        }
-        // SAFETY: signal live host runtime event handle.
-        unsafe {
-            let _ = SetEvent(HANDLE(reply_event.0.as_raw_handle()));
-        }
-    };
+    let push_outcomes =
+        |items: Vec<TrayOutcome>, latest_icons: Option<&[TrayIconInfo]>, live: &[LiveIcon]| {
+            {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(icons) = latest_icons {
+                    guard.last_icons = icons.to_vec();
+                    guard.live_pids = icons
+                        .iter()
+                        .filter_map(|i| i.process_id.map(|pid| (i.icon_id.clone(), pid)))
+                        .collect();
+                }
+                if !live.is_empty() {
+                    guard.live_owner_pids = live
+                        .iter()
+                        .map(|i| (i.info.icon_id.clone(), i.owner_pids.clone()))
+                        .collect();
+                }
+            }
+            if items.is_empty() {
+                return;
+            }
+            {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.outbox.extend(items);
+            }
+            // SAFETY: signal live host runtime event handle.
+            unsafe {
+                let _ = SetEvent(HANDLE(reply_event.0.as_raw_handle()));
+            }
+        };
 
     let mut last_scan_at: Option<Instant> = None;
     let mut last_full_scan_at: Option<Instant> = None;
@@ -852,12 +924,20 @@ fn run_worker(
                     action,
                 } => {
                     let res = state.activate_icon(&icon_id, action);
-                    outcomes.push(TrayOutcome::Activated {
-                        connection,
-                        request_id,
-                        result: res,
-                    });
-                    need_scan = true;
+                    // Deliver `Activated` immediately instead of stalling the
+                    // runtime behind a post-click full tray + UIA rescan.
+                    push_outcomes(
+                        vec![TrayOutcome::Activated {
+                            connection,
+                            request_id,
+                            result: res,
+                        }],
+                        None,
+                        &state.known_live,
+                    );
+                    if !state.connected.is_empty() && state.allowed {
+                        pending_activity_at.get_or_insert(Instant::now() + ACTIVITY_DEBOUNCE);
+                    }
                 }
                 WorkerCommand::ActivateInternal { icon_id, action } => {
                     let _ = state.activate_icon(&icon_id, action);
@@ -865,6 +945,8 @@ fn run_worker(
                 }
             }
         }
+
+        state.flush_deferred_unpromotions(Instant::now());
 
         if !need_scan && pending_activity_at.is_some_and(|due| Instant::now() >= due) {
             need_scan = true;
@@ -888,7 +970,7 @@ fn run_worker(
                 outcomes.push(TrayOutcome::Changed { icons: delta_icons });
             }
         }
-        push_outcomes(outcomes, state.last_published.as_deref());
+        push_outcomes(outcomes, state.last_published.as_deref(), &state.known_live);
 
         {
             let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -897,17 +979,28 @@ fn run_worker(
             }
         }
 
+        let now = Instant::now();
+        let next_deferred = state.next_deferred_unpromote();
         let timeout = if state.connected.is_empty() {
-            INFINITE
+            next_deferred.map_or(INFINITE, |due| {
+                due.saturating_duration_since(now)
+                    .as_millis()
+                    .min(u128::from(u32::MAX - 1))
+                    .max(1) as u32
+            })
         } else {
             let poll_ms = if has_watched {
                 WATCHED_POLL_INTERVAL_MS
             } else {
                 IDLE_CONNECTED_POLL_INTERVAL_MS
             };
-            if let Some(due) = pending_activity_at {
+            let earliest = [pending_activity_at, next_deferred]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(due) = earliest {
                 let rem_ms = due
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(now)
                     .as_millis()
                     .min(u128::from(poll_ms)) as u32;
                 rem_ms.max(1)
@@ -948,6 +1041,7 @@ fn run_worker(
                     push_outcomes(
                         vec![TrayOutcome::Changed { icons: delta_icons }],
                         state.last_published.as_deref(),
+                        &state.known_live,
                     );
                 }
             }
@@ -974,6 +1068,7 @@ fn run_worker(
                 push_outcomes(
                     vec![TrayOutcome::Changed { icons: delta_icons }],
                     state.last_published.as_deref(),
+                    &state.known_live,
                 );
             }
         }
@@ -1478,7 +1573,7 @@ fn normalize_virtual_desktop_point(
     (ax, ay)
 }
 
-fn snapshot_visible_top_level_hwnds() -> Vec<isize> {
+pub(crate) fn snapshot_visible_top_level_hwnds() -> Vec<isize> {
     let mut visible: Vec<isize> = Vec::with_capacity(128);
 
     unsafe extern "system" fn enum_visible(hwnd: HWND, lparam: LPARAM) -> BOOL {

@@ -122,11 +122,11 @@ impl Routes {
                 && slot.worker.borrow_mut().is_reclaimable_failed())
         });
 
-        // Prefer a genuinely idle slot whose previous `Configure(None)`
-        // teardown has already completed. Reusing a slot still executing WGC
-        // teardown would queue the new window behind a potentially hung Close().
+        // Prefer a slot whose previous `Configure(None)` teardown has already
+        // completed. Reusing a slot still executing WGC teardown would queue
+        // the new window behind a potentially hung Close().
         if let Some(slot) = self.slots.iter().find(|slot| {
-            slot.attachment.is_none() && !slot.failed && slot.worker.borrow().is_idle()
+            slot.attachment.is_none() && !slot.failed && !slot.worker.borrow().has_inflight_work()
         }) {
             return Ok(slot.worker.clone());
         }

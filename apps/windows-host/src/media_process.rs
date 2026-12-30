@@ -645,18 +645,14 @@ impl MediaProcess {
             && (!self.output.is_empty() || self.shared.dirty.load(Ordering::Acquire))
     }
 
-    /// True only when this worker is healthy, initialized, and has no
-    /// in-flight or queued scene configuration (such as a retiring WGC
-    /// `Configure(None)` teardown that may still be closing a destroyed HWND).
-    pub(crate) fn is_idle(&self) -> bool {
-        self.failure.is_none()
-            && self.ready
-            && !self.shutdown_started
-            && !self.exited
-            && self.progress.configure.is_none()
-            && self.progress.queued.is_none()
-            && self.progress.busy.is_none()
-            && !self.heartbeat.as_ref().is_some_and(|hb| hb.is_busy())
+    /// True while this worker has an in-flight or queued scene configuration
+    /// (such as a retiring WGC `Configure(None)` teardown that may still be
+    /// closing a destroyed HWND) or an active native media call.
+    pub(crate) fn has_inflight_work(&self) -> bool {
+        self.progress.configure.is_some()
+            || self.progress.queued.is_some()
+            || self.progress.busy.is_some()
+            || self.heartbeat.as_ref().is_some_and(|hb| hb.is_busy())
     }
 
     /// True once a failed worker's terminated child process has actually

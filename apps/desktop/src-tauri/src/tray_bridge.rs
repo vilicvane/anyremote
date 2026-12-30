@@ -877,8 +877,10 @@ async fn dispatch_tray_activation(
         let host = app.state::<Host>();
         host.activate_remote_tray(&token, action).await?
     };
-    if let Some((window_id, is_popup)) = window_to_open {
-        let _ = crate::host::open_tray_window(app, window_id, is_popup).await;
+    if let Some((window_id, is_popup)) = window_to_open
+        && let Err(error) = crate::host::open_tray_window(app, window_id, is_popup).await
+    {
+        diagnostic!("Opening tray-activated window failed (is_popup={is_popup}): {error}");
     }
     Ok(())
 }

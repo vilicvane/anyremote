@@ -308,6 +308,7 @@ struct Runtime {
     media_controls: crate::media_controls::MediaControlsHost,
     occluded_attachments: HashSet<u64>,
     pending_tray_popup: Option<PendingTrayPopup>,
+    last_satisfied_tray_request: Option<RequestId>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
     desktop_authorized: bool,
@@ -536,6 +537,7 @@ pub(crate) fn run(
             media_controls,
             occluded_attachments: HashSet::new(),
             pending_tray_popup: None,
+            last_satisfied_tray_request: None,
             cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
@@ -876,7 +878,11 @@ impl Runtime {
             .chain(self.broker_attach_wait.as_ref().map(|wait| wait.deadline))
             .chain(self.hit_tests.shield_deadline())
             .chain(self.cursor.deadline())
-            .chain(self.pending_tray_popup.as_ref().map(|p| p.deadline))
+            .chain(
+                self.pending_tray_popup
+                    .as_ref()
+                    .map(|p| p.next_check.min(p.deadline)),
+            )
             .chain(self.deferred_observe_at)
             .min()
             .map_or(INFINITE, |deadline| {
@@ -1639,6 +1645,25 @@ impl Runtime {
                         && self.ordinary_desktop_ready(),
                     "tray interaction is unavailable"
                 );
+                if action == anyremote_session::TrayIconAction::ContextClick {
+                    let mut pre_existing: std::collections::HashSet<isize> =
+                        crate::tray::snapshot_visible_top_level_hwnds()
+                            .into_iter()
+                            .collect();
+                    for transient_hwnd in self.catalog.transient_popup_hwnds() {
+                        pre_existing.remove(&transient_hwnd);
+                    }
+                    let owner_pids = self.tray.icon_owner_pids(&icon_id).into_iter().collect();
+                    let now = Instant::now();
+                    self.last_satisfied_tray_request = None;
+                    self.pending_tray_popup = Some(PendingTrayPopup {
+                        request_id: request.id,
+                        owner_pids,
+                        pre_existing,
+                        next_check: now + PENDING_TRAY_POPUP_POLL,
+                        deadline: now + Duration::from_millis(2_000),
+                    });
+                }
                 self.tray.activate(connection, request.id, icon_id, action);
             }
             Command::SetNotificationWatch { enabled } => {
@@ -1837,13 +1862,35 @@ impl Runtime {
                     result,
                 } => match result {
                     Ok(activation) => {
+                        let mut observe_now = false;
                         if activation.action == anyremote_session::TrayIconAction::ContextClick {
-                            self.pending_tray_popup = Some(PendingTrayPopup {
-                                owner_pids: activation.owner_pids.into_iter().collect(),
-                                pre_existing: activation.pre_existing_hwnds.into_iter().collect(),
-                                deadline: Instant::now() + Duration::from_millis(1_500),
-                            });
-                            self.observed = 0;
+                            if self.last_satisfied_tray_request == Some(request_id) {
+                                self.last_satisfied_tray_request = None;
+                            } else {
+                                let now = Instant::now();
+                                if let Some(pending) = &mut self.pending_tray_popup
+                                    && pending.request_id == request_id
+                                {
+                                    pending.owner_pids.extend(activation.owner_pids);
+                                    pending.next_check = now;
+                                    pending.deadline = now + Duration::from_millis(1_500);
+                                } else {
+                                    let mut pre_existing: std::collections::HashSet<isize> =
+                                        activation.pre_existing_hwnds.into_iter().collect();
+                                    for transient_hwnd in self.catalog.transient_popup_hwnds() {
+                                        pre_existing.remove(&transient_hwnd);
+                                    }
+                                    self.pending_tray_popup = Some(PendingTrayPopup {
+                                        request_id,
+                                        owner_pids: activation.owner_pids.into_iter().collect(),
+                                        pre_existing,
+                                        next_check: now,
+                                        deadline: now + Duration::from_millis(1_500),
+                                    });
+                                }
+                                self.observed = 0;
+                                observe_now = true;
+                            }
                         }
                         self.control_event(
                             connection,
@@ -1852,8 +1899,18 @@ impl Runtime {
                                 icon_id: activation.icon_id,
                             },
                         );
+                        if observe_now {
+                            self.observe();
+                        }
                     }
                     Err(error) => {
+                        if self
+                            .pending_tray_popup
+                            .as_ref()
+                            .is_some_and(|pending| pending.request_id == request_id)
+                        {
+                            self.pending_tray_popup = None;
+                        }
                         self.control_event(
                             connection,
                             ServerEvent::Error {
@@ -3647,17 +3704,24 @@ impl Runtime {
             && (fg == view.target.hwnd() || view.target.owns_thread_window(fg).unwrap_or(false))
     }
 
+    fn pending_tray_popup_due(&self, now: Instant) -> bool {
+        self.pending_tray_popup
+            .as_ref()
+            .is_some_and(|pending| now >= pending.next_check && now < pending.deadline)
+    }
+
     fn observe_background(&mut self) {
         const BACKGROUND_OBSERVE_COALESCE: Duration = Duration::from_millis(40);
         let desktop_revision = self.desktop_catalog_revision();
+        let now = Instant::now();
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
             && self.observed_desktop_revision == desktop_revision
+            && !self.pending_tray_popup_due(now)
         {
             self.deferred_observe_at = None;
             return;
         }
-        let now = Instant::now();
         if let Some(last) = self.last_observe_at {
             let next_due = last + BACKGROUND_OBSERVE_COALESCE;
             if now < next_due
@@ -3783,16 +3847,19 @@ impl Runtime {
             // observed_desktop_revision != desktop_catalog_revision fence.
             return;
         }
+        let now = Instant::now();
         if self
             .pending_tray_popup
             .as_ref()
-            .is_some_and(|pending| Instant::now() >= pending.deadline)
+            .is_some_and(|pending| now >= pending.deadline)
         {
             self.pending_tray_popup = None;
         }
+        let tray_poll_due = self.pending_tray_popup_due(now);
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
             && self.observed_desktop_revision == desktop_revision
+            && !tray_poll_due
         {
             return;
         }
@@ -4799,10 +4866,11 @@ impl Runtime {
         desktop: &anyremote_windows_control::DesktopSnapshot,
         desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
     ) {
+        let now = Instant::now();
         let Some(pending) = &self.pending_tray_popup else {
             return;
         };
-        if Instant::now() >= pending.deadline {
+        if now >= pending.deadline {
             self.pending_tray_popup = None;
             return;
         }
@@ -4810,61 +4878,110 @@ impl Runtime {
             self.pending_tray_popup = None;
             return;
         };
-        if let Some(candidate) = find_tray_popup_candidate(desktop, grant, pending) {
+        let candidate = find_tray_popup_candidate(desktop, grant, pending, |id| {
+            self.catalog.is_reusable_transient_popup(id)
+        });
+        if let Some(candidate) = candidate {
+            let satisfied_req = pending.request_id;
             self.catalog.admit_transient_popup(candidate);
+            self.last_satisfied_tray_request = Some(satisfied_req);
             self.pending_tray_popup = None;
+        } else if let Some(pending) = &mut self.pending_tray_popup
+            && now >= pending.next_check
+        {
+            pending.next_check = now + PENDING_TRAY_POPUP_POLL;
         }
     }
 }
 
+const PENDING_TRAY_POPUP_POLL: Duration = Duration::from_millis(30);
+
 struct PendingTrayPopup {
+    request_id: RequestId,
     owner_pids: std::collections::HashSet<u32>,
     pre_existing: std::collections::HashSet<isize>,
+    next_check: Instant,
     deadline: Instant,
+}
+
+fn is_tray_popup_window_eligible(
+    id: u64,
+    class_name: &str,
+    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    extended_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
+    grant: &native::desktop_windows::DesktopEligible,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_THICKFRAME,
+    };
+
+    if (style.0 & WS_CHILD.0) != 0 {
+        return false;
+    }
+    if matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "EdgeUiInputTopWndClass"
+            | "tooltips_class32"
+            | "Windows.UI.Core.CoreWindow"
+            | "Windows.UI.Core.CoreComponentInputSource"
+            | "TaskListThumbnailWnd"
+    ) {
+        return false;
+    }
+    let is_menu_class = class_name == "#32768";
+    let is_overlay = grant.overlays.contains(&id);
+    let is_popup_like = is_menu_class
+        || is_overlay
+        || (style.0 & WS_POPUP.0) != 0
+        || (extended_style.0 & WS_EX_TOOLWINDOW.0) != 0;
+    if !is_popup_like {
+        return false;
+    }
+    // Only exclude framed main application windows in `grant.roots`. Custom
+    // tray context menus (Discord Electron, Telegram Qt, WeChat, QQMusic) are
+    // often admitted into `grant.overlays` / `grant.roots` when the app's main
+    // window is hidden in the tray, and MUST still be promoted to
+    // `transient_popup` so they anchor at the local clicked tray icon instead
+    // of being auto-mapped by `RelatedWindows` at remote taskbar coordinates.
+    const MAIN_WINDOW_FRAME_STYLES: u32 =
+        WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+    let is_framed_main_root = grant.roots.contains(&id)
+        && !is_overlay
+        && !is_menu_class
+        && (extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
+        && (style.0 & MAIN_WINDOW_FRAME_STYLES) != 0;
+    !is_framed_main_root
 }
 
 fn find_tray_popup_candidate(
     desktop: &anyremote_windows_control::DesktopSnapshot,
     grant: &native::desktop_windows::DesktopEligible,
     pending: &PendingTrayPopup,
+    is_reusable_transient: impl Fn(u64) -> bool,
 ) -> Option<u64> {
-    use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP};
-
     let mut fallback: Option<u64> = None;
     for w in &desktop.windows {
         let id = w.target.id().value();
+        let blocked_pre_existing = pending.pre_existing.contains(&(w.snapshot.hwnd.0 as isize))
+            && !is_reusable_transient(id);
         if !w.snapshot.visible
             || w.snapshot.minimized
             || w.snapshot.window.width() == 0
             || w.snapshot.window.height() == 0
-            || pending.pre_existing.contains(&(w.snapshot.hwnd.0 as isize))
-            || grant.roots.contains(&id)
-            || (w.style.0 & WS_CHILD.0) != 0
+            || blocked_pre_existing
             || w.root != w.snapshot.hwnd
         {
             continue;
         }
-        if matches!(
-            w.class_name.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "EdgeUiInputTopWndClass"
-                | "tooltips_class32"
-                | "Windows.UI.Core.CoreWindow"
-                | "Windows.UI.Core.CoreComponentInputSource"
-                | "TaskListThumbnailWnd"
-        ) {
+        if !is_tray_popup_window_eligible(id, &w.class_name, w.style, w.extended_style, grant) {
             continue;
         }
         let is_menu_class = w.class_name == "#32768";
-        let is_popup_like = is_menu_class
-            || (w.style.0 & WS_POPUP.0) != 0
-            || (w.extended_style.0 & WS_EX_TOOLWINDOW.0) != 0;
-        if !is_popup_like {
-            continue;
-        }
         let pid_matches = if pending.owner_pids.is_empty() {
             is_menu_class || w.snapshot.foreground
         } else {
@@ -5591,5 +5708,70 @@ mod target_tests {
                 },
             },
         }));
+    }
+
+    #[test]
+    fn tray_popup_eligibility_admits_custom_overlay_menus_and_excludes_framed_main_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+            WS_POPUP,
+        };
+
+        let mut grant = native::desktop_windows::DesktopEligible::default();
+        // Custom Electron/Qt/WeChat/QQMusic tray popup admitted as an overlay root.
+        grant.roots.insert(101);
+        grant.overlays.insert(101);
+        assert!(is_tray_popup_window_eligible(
+            101,
+            "Qt51517QWindowPopupSaveBits",
+            WS_POPUP,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            &grant,
+        ));
+
+        // Frameless WS_POPUP tray menu admitted into `grant.roots` without WS_EX_TOOLWINDOW.
+        grant.roots.insert(102);
+        assert!(is_tray_popup_window_eligible(
+            102,
+            "Chrome_WidgetWin_1",
+            WS_POPUP,
+            WINDOW_EX_STYLE(0),
+            &grant,
+        ));
+
+        // Standard Win32 `#32768` menu.
+        assert!(is_tray_popup_window_eligible(
+            103,
+            "#32768",
+            WS_POPUP,
+            WS_EX_TOOLWINDOW,
+            &grant,
+        ));
+
+        // Framed main application window opened by a tray click stays a normal window.
+        grant.roots.insert(104);
+        assert!(!is_tray_popup_window_eligible(
+            104,
+            "Chrome_WidgetWin_1",
+            WS_OVERLAPPEDWINDOW | WS_POPUP,
+            WINDOW_EX_STYLE(0),
+            &grant,
+        ));
+        assert!(!is_tray_popup_window_eligible(
+            104,
+            "Chrome_WidgetWin_1",
+            WS_OVERLAPPEDWINDOW,
+            WINDOW_EX_STYLE(0),
+            &grant,
+        ));
+
+        // Shell tooltip is never admitted as a tray context menu.
+        assert!(!is_tray_popup_window_eligible(
+            105,
+            "tooltips_class32",
+            WINDOW_STYLE(WS_POPUP.0),
+            WS_EX_TOOLWINDOW,
+            &grant,
+        ));
     }
 }

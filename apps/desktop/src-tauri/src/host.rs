@@ -895,7 +895,7 @@ pub(crate) async fn open_tray_window(
     let host = app.state::<Host>();
     let activation = crate::launcher::activation();
     let (session, local) = host.route(&window_id)?;
-    let presented = session.open(local).await?;
+    let presented = session.open_tray(local).await?;
     let task_view = app
         .state::<std::sync::Arc<crate::task_view::TaskView>>()
         .inner()
