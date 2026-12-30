@@ -172,6 +172,13 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         );
         return anyremote_windows_exchange::run_clipboard_sync_worker();
     }
+    if std::env::args().nth(1).as_deref() == Some("--notification-activate-worker") {
+        ensure!(
+            std::env::args().len() == 2,
+            "notification activate worker accepts no arguments"
+        );
+        return notifications::run_activate_worker();
+    }
     if std::env::args().nth(1).as_deref() == Some("--app-fixture") {
         ensure!(
             std::env::args().len() == 2,

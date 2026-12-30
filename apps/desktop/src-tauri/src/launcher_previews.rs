@@ -66,6 +66,7 @@ const SUBCLASS_ID: usize = 0x4154;
 const SHELL_WATCH_ID: usize = 0x4155;
 const CLASS_NAME: PCWSTR = w!("AnyRemote.LauncherPreview");
 const ANCHOR_CLASS_NAME: PCWSTR = w!("AnyRemote.TaskbarAnchor");
+const ANCHOR_TITLE: PCWSTR = w!("AnyRemote");
 type Activate = Rc<dyn Fn(String, Arc<AtomicBool>)>;
 type ClosePreview = Rc<dyn Fn(String, Arc<AtomicBool>)>;
 
@@ -85,7 +86,6 @@ struct RemoteAnchor {
     backend_id: String,
     aumid: String,
     hwnd: HWND,
-    name: RefCell<String>,
     appearance: RefCell<RemoteAppearance>,
     taskbar: RefCell<Option<ITaskbarList3>>,
     flashing: Cell<bool>,
@@ -467,6 +467,19 @@ struct AnchorData {
     last_click: Cell<Option<std::time::Instant>>,
 }
 
+pub(in crate::shell) fn refresh_locale() {
+    let anchors: Vec<Rc<RemoteAnchor>> = ANCHORS.with_borrow(|map| map.values().cloned().collect());
+    for anchor in anchors {
+        if !anchor.is_live() {
+            continue;
+        }
+        // SAFETY: anchor.hwnd belongs to this UI thread and is confirmed live above.
+        unsafe {
+            let _ = DwmInvalidateIconicBitmaps(anchor.hwnd);
+        }
+    }
+}
+
 const ANCHOR_CLICK_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
 
 fn dispatch_anchor_click(hwnd: HWND, data: &AnchorData) {
@@ -527,7 +540,6 @@ pub(in crate::shell) fn shutdown() {
 fn create_remote_anchor(
     ctx: &WatchContext,
     backend_id: &str,
-    name: &str,
     appearance: RemoteAppearance,
     has_display: bool,
 ) -> Result<Rc<RemoteAnchor>> {
@@ -536,7 +548,6 @@ fn create_remote_anchor(
         &icons::render_remote_mark(&appearance, 64),
         &icons::render_remote_mark(&appearance, 32),
     )?;
-    let title: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: registers our private UI-thread class and creates a resident
     // minimized taskbar anchor HWND whose per-Remote AppUserModelID and iconic
     // thumbnail attributes are installed before showing it without activation.
@@ -564,7 +575,7 @@ fn create_remote_anchor(
         let hwnd = match CreateWindowExW(
             remote_anchor_ex_style(),
             ANCHOR_CLASS_NAME,
-            PCWSTR(title.as_ptr()),
+            ANCHOR_TITLE,
             WS_POPUP,
             0,
             0,
@@ -613,7 +624,6 @@ fn create_remote_anchor(
         backend_id: backend_id.to_owned(),
         aumid: aumid.clone(),
         hwnd,
-        name: RefCell::new(name.to_owned()),
         appearance: RefCell::new(appearance),
         taskbar: RefCell::new(None),
         flashing: Cell::new(false),
@@ -758,12 +768,21 @@ unsafe extern "system" fn anchor_proc(
             WM_DWMSENDICONICTHUMBNAIL => {
                 let width = ((long.0 >> 16) & 0xffff) as u32;
                 let height = (long.0 & 0xffff) as u32;
-                let image = if !data.is_null() {
-                    icons::render_remote_mark(&(*data).appearance.borrow(), 128)
+                let locale = anyremote_debug_client::ui_locale();
+                let rendered = if !data.is_null() {
+                    let appearance = (*data).appearance.borrow().clone();
+                    let image = icons::render_remote_mark(&appearance, 64);
+                    Bitmap::from_launcher_card(
+                        &image,
+                        appearance.color_rgb(),
+                        locale,
+                        width,
+                        height,
+                    )
                 } else {
-                    icons::brand()
+                    Bitmap::from_icon(&icons::brand(), width, height)
                 };
-                if let Ok(bitmap) = Bitmap::from_icon(&image, width, height) {
+                if let Ok(bitmap) = rendered {
                     let _ = DwmSetIconicThumbnail(hwnd, bitmap.handle(), 0);
                 }
                 return LRESULT(0);
@@ -1551,21 +1570,12 @@ fn reconcile(app: &AppHandle) -> std::result::Result<(), String> {
             .iter()
             .any(|display| display.backend_id == backend.id);
         if let Some(existing) = anchor_for_backend(&backend.id) {
-            if *existing.name.borrow() != backend.name {
-                existing.name.replace(backend.name.clone());
-                let title: Vec<_> = backend.name.encode_utf16().chain(Some(0)).collect();
-                // SAFETY: existing.hwnd is our live UI-thread anchor HWND.
-                unsafe {
-                    let _ = SetWindowTextW(existing.hwnd, PCWSTR(title.as_ptr()));
-                }
-            }
             if *existing.appearance.borrow() != appearance {
                 existing.appearance.replace(appearance.clone());
                 update_anchor_visual(existing.hwnd, &appearance);
             }
             trigger_shell_watch(existing.hwnd, false);
-        } else if let Err(error) =
-            create_remote_anchor(&ctx, &backend.id, &backend.name, appearance, has_display)
+        } else if let Err(error) = create_remote_anchor(&ctx, &backend.id, appearance, has_display)
         {
             diagnostic!(
                 "Cannot create taskbar anchor for remote {}: {error}",

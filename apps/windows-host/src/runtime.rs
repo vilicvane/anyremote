@@ -2208,9 +2208,7 @@ impl Runtime {
         {
             let aumid = aumid.to_owned();
             std::thread::spawn(move || {
-                if let Err(err) = crate::applications::activate_aumid(&aumid) {
-                    crate::diagnostic!("Notification AUMID activation failed for {aumid}: {err:#}");
-                }
+                crate::notifications::activate_aumid_in_medium(&aumid);
             });
             return None;
         }
@@ -2235,9 +2233,7 @@ impl Runtime {
         }) {
             let aumid = aumid.to_owned();
             std::thread::spawn(move || {
-                if let Err(err) = crate::applications::activate_aumid(&aumid) {
-                    crate::diagnostic!("Notification AUMID activation failed for {aumid}: {err:#}");
-                }
+                crate::notifications::activate_aumid_in_medium(&aumid);
             });
         }
         None

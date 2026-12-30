@@ -22,11 +22,12 @@ use std::{
 /// and foreground on the host, just covered by a local window on the client).
 const EXISTING_FALLBACK_DELAY: Duration = Duration::from_millis(180);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PriorWindowState {
     pub visible: bool,
     pub minimized: bool,
     pub foreground: bool,
+    pub title: String,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +66,7 @@ pub(super) fn snapshot_prior_windows(
                     visible: w.visible,
                     minimized: w.minimized,
                     foreground: w.foreground,
+                    title: w.title.clone(),
                 },
             )
         })
@@ -152,12 +154,30 @@ pub(super) fn select_activation_target(
     // Pass 2: if the user explicitly activated an app whose window was ALREADY
     // visible, unminimized, and foreground on the remote host (e.g. hidden
     // behind a local window on the client), bring that matching window up once
-    // the brief transition window passes without a new window appearing.
+    // the brief transition window passes without a new window appearing. If no
+    // window matches the sender app (for example a tray utility toast like
+    // Intel DSA opening a new tab inside an already-foreground browser), fall
+    // back to the foreground window whose title changed after the click.
     if intent.allow_existing_fallback
         && !intent.want_context
-        && (intent.preferred_app_group_id.is_some() || intent.preferred_app_name.is_some())
         && now.saturating_duration_since(intent.created) >= EXISTING_FALLBACK_DELAY
     {
+        if (intent.preferred_app_group_id.is_some() || intent.preferred_app_name.is_some())
+            && let Some(matched) = source
+                .windows
+                .iter()
+                .filter(|w| {
+                    w.role == WindowRole::Independent
+                        && !w.transient_popup
+                        && w.visible
+                        && !w.minimized
+                        && app_matches(intent, w)
+                })
+                .max_by_key(|w| (mapped_ids.contains(&w.window_id), w.foreground, w.window_id))
+        {
+            return Some((matched.window_id, false));
+        }
+
         return source
             .windows
             .iter()
@@ -166,9 +186,13 @@ pub(super) fn select_activation_target(
                     && !w.transient_popup
                     && w.visible
                     && !w.minimized
-                    && app_matches(intent, w)
+                    && w.foreground
+                    && intent
+                        .prior
+                        .get(&w.window_id)
+                        .is_some_and(|p| p.foreground && p.title != w.title)
             })
-            .max_by_key(|w| (mapped_ids.contains(&w.window_id), w.foreground, w.window_id))
+            .max_by_key(|w| (mapped_ids.contains(&w.window_id), w.window_id))
             .map(|w| (w.window_id, false));
     }
 
@@ -399,7 +423,51 @@ mod tests {
             Some((300, true))
         );
 
-        // 5. Expired intent or desktop mode never auto-maps.
+        // 5. Cross-app toast (e.g. Intel DSA tray utility) opening a new tab
+        //    inside an already-foreground browser changes that foreground
+        //    window's title -> fallback selects it after EXISTING_FALLBACK_DELAY.
+        let browser_before = dir(
+            vec![win(
+                400,
+                Some("grp-chrome"),
+                Some("Google Chrome"),
+                true,
+                false,
+                true,
+                false,
+            )],
+            &[400],
+        );
+        let cross_app_intent = ActivationIntent {
+            session: (1, 10),
+            preferred_app_group_id: Some("grp-intel-dsa".into()),
+            preferred_app_name: Some("Intel Driver & Support Assistant".into()),
+            want_context: false,
+            allow_existing_fallback: true,
+            prior: snapshot_prior_windows(&browser_before),
+            created: now,
+            expires: now + Duration::from_secs(2),
+        };
+        assert_eq!(
+            select_activation_target(
+                &cross_app_intent,
+                &browser_before,
+                now + Duration::from_millis(200),
+            ),
+            None
+        );
+        let mut browser_after = browser_before.clone();
+        browser_after.windows[0].title = "Intel Driver & Support Assistant - Google Chrome".into();
+        assert_eq!(
+            select_activation_target(
+                &cross_app_intent,
+                &browser_after,
+                now + Duration::from_millis(200),
+            ),
+            Some((400, false))
+        );
+
+        // 6. Expired intent or desktop mode never auto-maps.
         assert_eq!(
             select_activation_target(&intent, &after_restore, now + Duration::from_secs(3)),
             None

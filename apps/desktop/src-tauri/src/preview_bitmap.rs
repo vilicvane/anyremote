@@ -1,10 +1,14 @@
 //! Owned DWM previews for launcher tabs, bounded by the Shell's requested size.
+use anyremote_debug_client::UiLocale;
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, ERROR_SUCCESS},
+        Foundation::{COLORREF, E_INVALIDARG, ERROR_SUCCESS, RECT},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-            HBITMAP,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+            DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+            DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL, HBITMAP, HGDIOBJ,
+            OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
     },
@@ -40,13 +44,16 @@ fn background_for_light_theme(light: bool) -> [u8; 3] {
     }
 }
 
+fn taskbar_is_light() -> bool {
+    read_personalize_dword(w!("SystemUsesLightTheme"))
+        .or_else(|| read_personalize_dword(w!("AppsUseLightTheme")))
+        .is_none_or(|value| value != 0)
+}
+
 /// Matches the Windows taskbar hover card theme (`SystemUsesLightTheme`,
 /// falling back to `AppsUseLightTheme` on older Windows builds).
 fn taskbar_background() -> [u8; 3] {
-    let light = read_personalize_dword(w!("SystemUsesLightTheme"))
-        .or_else(|| read_personalize_dword(w!("AppsUseLightTheme")))
-        .is_none_or(|value| value != 0);
-    background_for_light_theme(light)
+    background_for_light_theme(taskbar_is_light())
 }
 
 /// An exclusively owned DIB. The handle remains valid until this value is dropped.
@@ -153,6 +160,516 @@ impl Bitmap {
                 output[dst_offset..dst_offset + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
             }
         }
+        Ok(bitmap)
+    }
+
+    /// Creates a purpose-built miniature Launcher palette preview for the
+    /// permanent Launcher card in the Windows 11 taskbar flyout.
+    /// Shows a stylized search bar, selectable window list, preview pane, and
+    /// accent action pill (without hardcoding any specific host name, since
+    /// clicking opens the full Launcher).
+    pub fn from_launcher_card(
+        icon: &tauri::image::Image<'_>,
+        accent_rgb: [u8; 3],
+        locale: UiLocale,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Self> {
+        let light = taskbar_is_light();
+        Self::from_launcher_card_for_theme(icon, accent_rgb, locale, max_width, max_height, light)
+    }
+
+    fn from_launcher_card_for_theme(
+        icon: &tauri::image::Image<'_>,
+        accent_rgb: [u8; 3],
+        locale: UiLocale,
+        max_width: u32,
+        max_height: u32,
+        light: bool,
+    ) -> Result<Self> {
+        let (width, height) = dimensions_for_aspect(max_width, max_height, Some((16, 10)))?;
+        let (bitmap, bits) = Self::allocate(width, height)?;
+        // SAFETY: CreateDIBSection returned a tightly packed 32-bit top-down DIB.
+        let pixels =
+            unsafe { std::slice::from_raw_parts_mut(bits, width as usize * height as usize * 4) };
+        let wf = width as f32;
+        let hf = height as f32;
+        let accent = [
+            f32::from(accent_rgb[0]),
+            f32::from(accent_rgb[1]),
+            f32::from(accent_rgb[2]),
+        ];
+
+        let (
+            backdrop,
+            panel_bg,
+            panel_border,
+            divider,
+            row_selected,
+            glyph_bg,
+            glyph_bg_sel,
+            bar_strong,
+            bar_muted,
+            preview_bg,
+            preview_border,
+            search_icon_rgb,
+            shadow_alpha,
+            glow_alpha,
+        ) = if light {
+            (
+                [232.0f32, 236.0, 243.0],
+                [255.0, 255.0, 255.0],
+                [206.0, 213.0, 226.0],
+                [226.0, 231.0, 240.0],
+                [236.0, 242.0, 251.0],
+                [228.0, 233.0, 241.0],
+                [218.0, 229.0, 246.0],
+                [146.0, 155.0, 170.0],
+                [194.0, 201.0, 214.0],
+                [244.0, 247.0, 251.0],
+                [216.0, 223.0, 234.0],
+                [108.0, 117.0, 132.0],
+                0.15f32,
+                0.09f32,
+            )
+        } else {
+            (
+                [24.0f32, 26.0, 31.0],
+                [35.0, 38.0, 46.0],
+                [59.0, 65.0, 78.0],
+                [50.0, 55.0, 66.0],
+                [49.0, 54.0, 66.0],
+                [52.0, 57.0, 69.0],
+                [60.0, 68.0, 84.0],
+                [122.0, 131.0, 148.0],
+                [82.0, 89.0, 104.0],
+                [42.0, 46.0, 55.0],
+                [62.0, 68.0, 82.0],
+                [148.0, 158.0, 176.0],
+                0.42f32,
+                0.11f32,
+            )
+        };
+
+        // 1. Backdrop with subtle top-center ambient accent glow.
+        let glow_cx = wf * 0.5;
+        let glow_cy = hf * 0.12;
+        let glow_rx = (wf * 0.65).max(1.0);
+        let glow_ry = (hf * 0.65).max(1.0);
+        for y in 0..height {
+            let dy = (y as f32 + 0.5 - glow_cy) / glow_ry;
+            for x in 0..width {
+                let dx = (x as f32 + 0.5 - glow_cx) / glow_rx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let t = (1.0 - dist).clamp(0.0, 1.0);
+                let g = t * t * glow_alpha;
+                let rgb = mix3(backdrop, accent, g);
+                let off = ((y * width + x) * 4) as usize;
+                pixels[off..off + 4].copy_from_slice(&[
+                    rgb[2].round() as u8,
+                    rgb[1].round() as u8,
+                    rgb[0].round() as u8,
+                    255,
+                ]);
+            }
+        }
+
+        // 2. Floating Launcher card with soft drop shadow and crisp border.
+        let px0 = (wf * 0.065).round();
+        let py0 = (hf * 0.075).round();
+        let px1 = wf - px0;
+        let py1 = hf - py0;
+        let pw = (px1 - px0).max(8.0);
+        let ph = (py1 - py0).max(8.0);
+        let pr = (hf * 0.055).clamp(3.0, 12.0);
+        let shadow_blur = (hf * 0.045).clamp(2.0, 10.0);
+        let shadow_dy = (hf * 0.018).clamp(1.0, 4.0);
+        draw_shadow_rounded_rect(
+            pixels,
+            width,
+            height,
+            px0,
+            py0 + shadow_dy,
+            px1,
+            py1 + shadow_dy,
+            pr,
+            shadow_blur,
+            shadow_alpha,
+        );
+        fill_rounded_rect(pixels, width, height, px0, py0, px1, py1, pr, panel_bg, 1.0);
+        stroke_rounded_rect(
+            pixels,
+            width,
+            height,
+            px0,
+            py0,
+            px1,
+            py1,
+            pr,
+            1.0,
+            panel_border,
+            1.0,
+        );
+
+        // 3. Layout bands inside the floating Launcher card.
+        let search_h = (ph * 0.24).clamp(2.0, (ph * 0.30).max(2.0));
+        let search_y1 = (py0 + search_h).round();
+        let footer_h = (ph * 0.19).clamp(2.0, (ph * 0.24).max(2.0));
+        let footer_y0 = (py1 - footer_h).round();
+        let body_y0 = search_y1 + 2.0;
+        let body_y1 = (footer_y0 - 1.0).max(body_y0 + 4.0);
+        let body_h = body_y1 - body_y0;
+        let inner_pad = (pw * 0.045).clamp(2.0, 18.0);
+        let split_x = (px0 + pw * 0.58).round();
+
+        // Accent divider line right under the search bar.
+        let accent_line_h = (hf * 0.009).clamp(1.0, 2.0);
+        fill_rect(
+            pixels,
+            width,
+            height,
+            px0 + 1.0,
+            search_y1,
+            px1 - 1.0,
+            search_y1 + accent_line_h,
+            accent,
+            0.95,
+        );
+
+        // Subtle footer & column dividers.
+        fill_rect(
+            pixels,
+            width,
+            height,
+            px0 + 1.0,
+            footer_y0,
+            px1 - 1.0,
+            footer_y0 + 1.0,
+            divider,
+            1.0,
+        );
+        fill_rect(
+            pixels,
+            width,
+            height,
+            split_x,
+            body_y0,
+            split_x + 1.0,
+            body_y1,
+            divider,
+            0.85,
+        );
+
+        // 4. Magnifying glass vector icon in the search bar.
+        let search_cy = py0 + search_h * 0.5;
+        let glass_r = (search_h * 0.21).clamp(2.2, 7.5);
+        let glass_cx = px0 + inner_pad + glass_r + 1.0;
+        let glass_stroke = (glass_r * 0.30).clamp(1.0, 2.0);
+        draw_magnifying_glass(
+            pixels,
+            width,
+            height,
+            glass_cx,
+            search_cy - glass_r * 0.08,
+            glass_r,
+            glass_stroke,
+            search_icon_rgb,
+        );
+
+        // 5. Left column: stylized Launcher group header + 3 window rows.
+        let left_x0 = px0 + inner_pad;
+        let left_x1 = (split_x - inner_pad * 0.8).max(left_x0 + 8.0);
+        let left_w = left_x1 - left_x0;
+        let group_h = (body_h * 0.22).clamp(2.0, (body_h * 0.28).max(2.0));
+        let badge_sz = (group_h * 0.72).clamp(3.0, 20.0).round() as u32;
+        let badge_x = left_x0.round() as u32;
+        let badge_y = (body_y0 + (group_h - badge_sz as f32) * 0.5).round() as u32;
+        blit_icon_onto_bgra(pixels, width, height, icon, badge_x, badge_y, badge_sz);
+        let header_bar_x0 = (badge_x + badge_sz) as f32 + (pw * 0.025).clamp(2.5, 8.0);
+        let header_bar_w = (left_w * 0.44).min((left_x1 - header_bar_x0).max(4.0));
+        let header_bar_h = (group_h * 0.28).clamp(1.8, 5.5);
+        let header_bar_y0 = body_y0 + (group_h - header_bar_h) * 0.5;
+        fill_rounded_rect(
+            pixels,
+            width,
+            height,
+            header_bar_x0,
+            header_bar_y0,
+            header_bar_x0 + header_bar_w,
+            header_bar_y0 + header_bar_h,
+            header_bar_h * 0.5,
+            mix3(bar_strong, if light { [24.0; 3] } else { [242.0; 3] }, 0.55),
+            0.92,
+        );
+
+        let rows_y0 = body_y0 + group_h + (body_h * 0.03).max(1.0);
+        let rows_h = (body_y1 - rows_y0 - (body_h * 0.04).max(1.0)).max(6.0);
+        let row_gap = (rows_h * 0.06).clamp(1.0, 4.0);
+        let row_h = ((rows_h - row_gap * 2.0) / 3.0).max(2.0);
+        let row_r = (row_h * 0.22).clamp(2.0, 6.0);
+        let row_widths: [(f32, f32); 3] = [(0.62, 0.38), (0.50, 0.32), (0.56, 0.28)];
+        for (idx, &(w_top, w_sub)) in row_widths.iter().enumerate() {
+            let ry0 = rows_y0 + idx as f32 * (row_h + row_gap);
+            let ry1 = ry0 + row_h;
+            if idx == 0 {
+                fill_rounded_rect(
+                    pixels,
+                    width,
+                    height,
+                    left_x0 - 2.0,
+                    ry0,
+                    left_x1 + 2.0,
+                    ry1,
+                    row_r,
+                    row_selected,
+                    1.0,
+                );
+                let pill_w = (pw * 0.008).clamp(1.5, 3.0);
+                fill_rounded_rect(
+                    pixels,
+                    width,
+                    height,
+                    left_x0 - 1.5,
+                    ry0 + row_h * 0.22,
+                    left_x0 - 1.5 + pill_w,
+                    ry1 - row_h * 0.22,
+                    pill_w * 0.5,
+                    accent,
+                    0.95,
+                );
+            }
+            let icon_s = (row_h * 0.58).clamp(3.0, 14.0);
+            let ix0 = left_x0 + (pw * 0.015).clamp(2.0, 6.0);
+            let iy0 = ry0 + (row_h - icon_s) * 0.5;
+            fill_rounded_rect(
+                pixels,
+                width,
+                height,
+                ix0,
+                iy0,
+                ix0 + icon_s,
+                iy0 + icon_s,
+                (icon_s * 0.25).clamp(1.0, 3.5),
+                if idx == 0 { glyph_bg_sel } else { glyph_bg },
+                1.0,
+            );
+            let text_x = ix0 + icon_s + (pw * 0.024).clamp(3.0, 8.0);
+            let avail = (left_x1 - text_x - 3.0).max(4.0);
+            let bar1_h = (row_h * 0.22).clamp(1.5, 4.5);
+            let bar2_h = (row_h * 0.16).clamp(1.2, 3.2);
+            let bar1_y = ry0 + row_h * 0.26;
+            let bar2_y = ry0 + row_h * 0.60;
+            fill_rounded_rect(
+                pixels,
+                width,
+                height,
+                text_x,
+                bar1_y,
+                text_x + avail * w_top,
+                bar1_y + bar1_h,
+                bar1_h * 0.5,
+                if idx == 0 {
+                    mix3(bar_strong, if light { [30.0; 3] } else { [240.0; 3] }, 0.45)
+                } else {
+                    bar_strong
+                },
+                0.92,
+            );
+            fill_rounded_rect(
+                pixels,
+                width,
+                height,
+                text_x,
+                bar2_y,
+                text_x + avail * w_sub,
+                bar2_y + bar2_h,
+                bar2_h * 0.5,
+                bar_muted,
+                0.85,
+            );
+        }
+
+        // 6. Right column: miniature window preview card.
+        let right_x0 = split_x + inner_pad * 0.9;
+        let right_x1 = (px1 - inner_pad).max(right_x0 + 8.0);
+        let pcard_y0 = body_y0 + (body_h * 0.14).max(3.0);
+        let pcard_y1 = (body_y1 - (body_h * 0.14).max(3.0)).max(pcard_y0 + 8.0);
+        let pcard_r = (hf * 0.03).clamp(2.0, 7.0);
+        fill_rounded_rect(
+            pixels, width, height, right_x0, pcard_y0, right_x1, pcard_y1, pcard_r, preview_bg, 1.0,
+        );
+        stroke_rounded_rect(
+            pixels,
+            width,
+            height,
+            right_x0,
+            pcard_y0,
+            right_x1,
+            pcard_y1,
+            pcard_r,
+            1.0,
+            preview_border,
+            1.0,
+        );
+        // Subtle window wireframe inside the right preview pane.
+        let pcard_w = right_x1 - right_x0;
+        let pcard_h = pcard_y1 - pcard_y0;
+        let mini_w = (pcard_w * 0.42).clamp(10.0, 44.0);
+        let mini_h = (mini_w * 0.72).min(pcard_h * 0.48).max(7.0);
+        let mx0 = right_x0 + (pcard_w - mini_w) * 0.5;
+        let my0 = pcard_y0 + (pcard_h - mini_h) * 0.5;
+        let mr = (mini_h * 0.16).clamp(1.5, 4.0);
+        stroke_rounded_rect(
+            pixels,
+            width,
+            height,
+            mx0,
+            my0,
+            mx0 + mini_w,
+            my0 + mini_h,
+            mr,
+            1.3,
+            bar_strong,
+            0.78,
+        );
+        fill_rect(
+            pixels,
+            width,
+            height,
+            mx0 + 1.5,
+            my0 + (mini_h * 0.28).max(2.0),
+            mx0 + mini_w - 1.5,
+            my0 + (mini_h * 0.28).max(2.0) + 1.2,
+            bar_strong,
+            0.65,
+        );
+
+        // 7. Footer bar: subtle brand indicator on left + accent action pill on right.
+        let fdot = (footer_h * 0.36).clamp(3.0, 10.0);
+        let fdot_y = footer_y0 + (footer_h - fdot) * 0.5;
+        fill_rounded_rect(
+            pixels,
+            width,
+            height,
+            left_x0,
+            fdot_y,
+            left_x0 + fdot,
+            fdot_y + fdot,
+            (fdot * 0.28).clamp(1.0, 3.0),
+            accent,
+            0.85,
+        );
+        let flabel_h = (footer_h * 0.18).clamp(1.5, 3.5);
+        let flabel_y = footer_y0 + (footer_h - flabel_h) * 0.5;
+        fill_rounded_rect(
+            pixels,
+            width,
+            height,
+            left_x0 + fdot + (pw * 0.02).clamp(2.5, 6.0),
+            flabel_y,
+            left_x0 + fdot + (pw * 0.02).clamp(2.5, 6.0) + (pw * 0.14).max(12.0),
+            flabel_y + flabel_h,
+            flabel_h * 0.5,
+            bar_muted,
+            0.8,
+        );
+
+        let btn_w = (pw * 0.22).clamp(18.0, 82.0);
+        let btn_h = (footer_h * 0.56).clamp(5.0, 22.0);
+        let btn_x1 = px1 - inner_pad;
+        let btn_x0 = btn_x1 - btn_w;
+        let btn_y0 = footer_y0 + (footer_h - btn_h) * 0.5;
+        let btn_r = (btn_h * 0.26).clamp(2.0, 6.0);
+        fill_rounded_rect(
+            pixels,
+            width,
+            height,
+            btn_x0,
+            btn_y0,
+            btn_x1,
+            btn_y0 + btn_h,
+            btn_r,
+            accent,
+            1.0,
+        );
+        let btn_bar_h = (btn_h * 0.24).clamp(1.4, 3.5);
+        let btn_bar_w = btn_w * 0.52;
+        let btn_bar_x = btn_x0 + (btn_w - btn_bar_w) * 0.5;
+        let btn_bar_y = btn_y0 + (btn_h - btn_bar_h) * 0.5;
+        let btn_ink = if 0.299 * accent[0] + 0.587 * accent[1] + 0.114 * accent[2] > 186.0 {
+            [24.0, 26.0, 30.0]
+        } else {
+            [255.0, 255.0, 255.0]
+        };
+        fill_rounded_rect(
+            pixels,
+            width,
+            height,
+            btn_bar_x,
+            btn_bar_y,
+            btn_bar_x + btn_bar_w,
+            btn_bar_y + btn_bar_h,
+            btn_bar_h * 0.5,
+            btn_ink,
+            0.9,
+        );
+
+        // 8. Native GDI text for the search bar prompt when the thumbnail is
+        //    large enough to render readable typography.
+        if width >= 120 && height >= 72 {
+            let (face, search_prompt) = match locale {
+                UiLocale::ZhCn => ("Microsoft YaHei UI", "搜索窗口或应用…"),
+                UiLocale::En => ("Segoe UI", "Search windows or apps…"),
+            };
+            let search_text_x0 = (glass_cx + glass_r + (pw * 0.03).clamp(4.0, 10.0)).round() as i32;
+            let search_text_rect = RECT {
+                left: search_text_x0,
+                top: py0.round() as i32,
+                right: (px1 - inner_pad).round() as i32,
+                bottom: search_y1.round() as i32,
+            };
+            let search_font_px = -((search_h * 0.37).round().clamp(9.0, 18.0) as i32);
+            let search_color = if light {
+                rgb_colorref([100, 110, 126])
+            } else {
+                rgb_colorref([156, 165, 182])
+            };
+
+            draw_gdi_labels(
+                bitmap.handle(),
+                face,
+                &[(
+                    search_prompt,
+                    search_text_rect,
+                    search_font_px,
+                    FW_NORMAL.0 as i32,
+                    search_color,
+                )],
+            );
+            // GDI DrawTextW clears the alpha byte on pixels it touches; restore
+            // opaque alpha across the entire 32-bit DIB for DWM.
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        } else {
+            // Tiny thumbnail fallback: clean search bar pill without text.
+            let pill_x0 = glass_cx + glass_r + 3.0;
+            let pill_h = (search_h * 0.24).clamp(1.5, 4.0);
+            let pill_y0 = search_cy - pill_h * 0.5;
+            fill_rounded_rect(
+                pixels,
+                width,
+                height,
+                pill_x0,
+                pill_y0,
+                (px1 - inner_pad * 2.0).max(pill_x0 + 6.0),
+                pill_y0 + pill_h,
+                pill_h * 0.5,
+                bar_muted,
+                0.75,
+            );
+        }
+
         Ok(bitmap)
     }
 
@@ -328,6 +845,352 @@ fn sample_icon(icon: &tauri::image::Image<'_>, x: f64, y: f64, background: [u8; 
 
     // The canvas is opaque; its BGRA representation is also premultiplied.
     [rgb[2], rgb[1], rgb[0], 255]
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] * (1.0 - t) + b[0] * t,
+        a[1] * (1.0 - t) + b[1] * t,
+        a[2] * (1.0 - t) + b[2] * t,
+    ]
+}
+
+fn rgb_colorref(rgb: [u8; 3]) -> COLORREF {
+    COLORREF(u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16))
+}
+
+fn blend_pixel(pixels: &mut [u8], width: u32, x: u32, y: u32, rgb: [f32; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return;
+    }
+    let off = ((y * width + x) * 4) as usize;
+    let dst = &mut pixels[off..off + 4];
+    let inv = 1.0 - a;
+    dst[0] = (f32::from(dst[0]) * inv + rgb[2] * a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = (f32::from(dst[1]) * inv + rgb[1] * a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = (f32::from(dst[2]) * inv + rgb[0] * a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = 255;
+}
+
+fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let r = r.min(hx).min(hy).max(0.0);
+    let qx = px.abs() - hx + r;
+    let qy = py.abs() - hy + r;
+    let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    out + inside - r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) {
+    let ix0 = x0.floor().max(0.0) as u32;
+    let iy0 = y0.floor().max(0.0) as u32;
+    let ix1 = (x1.ceil().max(0.0) as u32).min(width);
+    let iy1 = (y1.ceil().max(0.0) as u32).min(height);
+    for y in iy0..iy1 {
+        let cov_y = ((y as f32 + 1.0).min(y1) - (y as f32).max(y0)).clamp(0.0, 1.0);
+        if cov_y <= 0.0 {
+            continue;
+        }
+        for x in ix0..ix1 {
+            let cov_x = ((x as f32 + 1.0).min(x1) - (x as f32).max(x0)).clamp(0.0, 1.0);
+            if cov_x > 0.0 {
+                blend_pixel(pixels, width, x, y, rgb, alpha * cov_x * cov_y);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(0.0);
+    let hy = ((y1 - y0) * 0.5).max(0.0);
+    if hx <= 0.0 || hy <= 0.0 {
+        return;
+    }
+    let ix0 = (x0.floor() - 1.0).max(0.0) as u32;
+    let iy0 = (y0.floor() - 1.0).max(0.0) as u32;
+    let ix1 = ((x1.ceil() + 1.0).max(0.0) as u32).min(width);
+    let iy1 = ((y1.ceil() + 1.0).max(0.0) as u32).min(height);
+    for y in iy0..iy1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5 - cx;
+            let d = sd_rounded_box(px, py, hx, hy, radius);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                blend_pixel(pixels, width, x, y, rgb, alpha * cov);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    stroke: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(0.0);
+    let hy = ((y1 - y0) * 0.5).max(0.0);
+    let half_stroke = stroke * 0.5;
+    let ix0 = (x0.floor() - stroke - 1.0).max(0.0) as u32;
+    let iy0 = (y0.floor() - stroke - 1.0).max(0.0) as u32;
+    let ix1 = ((x1.ceil() + stroke + 1.0).max(0.0) as u32).min(width);
+    let iy1 = ((y1.ceil() + stroke + 1.0).max(0.0) as u32).min(height);
+    for y in iy0..iy1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5 - cx;
+            let d = sd_rounded_box(
+                px,
+                py,
+                hx - half_stroke,
+                hy - half_stroke,
+                (radius - half_stroke).max(0.0),
+            )
+            .abs()
+                - half_stroke;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                blend_pixel(pixels, width, x, y, rgb, alpha * cov);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shadow_rounded_rect(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    blur: f32,
+    alpha: f32,
+) {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(0.0);
+    let hy = ((y1 - y0) * 0.5).max(0.0);
+    let blur = blur.max(1.0);
+    let ix0 = (x0 - blur - 1.0).floor().max(0.0) as u32;
+    let iy0 = (y0 - blur - 1.0).floor().max(0.0) as u32;
+    let ix1 = ((x1 + blur + 1.0).ceil().max(0.0) as u32).min(width);
+    let iy1 = ((y1 + blur + 1.0).ceil().max(0.0) as u32).min(height);
+    for y in iy0..iy1 {
+        let py = y as f32 + 0.5 - cy;
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5 - cx;
+            let d = sd_rounded_box(px, py, hx, hy, radius);
+            if d <= blur {
+                let t = (1.0 - (d.max(0.0) / blur)).clamp(0.0, 1.0);
+                blend_pixel(pixels, width, x, y, [0.0, 0.0, 0.0], alpha * t * t);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_magnifying_glass(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke: f32,
+    rgb: [f32; 3],
+) {
+    let half_s = stroke * 0.5;
+    let hx0 = cx + radius * 0.68;
+    let hy0 = cy + radius * 0.68;
+    let hx1 = cx + radius * 1.42;
+    let hy1 = cy + radius * 1.42;
+    let dx = hx1 - hx0;
+    let dy = hy1 - hy0;
+    let len_sq = (dx * dx + dy * dy).max(0.001);
+
+    let ix0 = (cx - radius - stroke - 1.0).floor().max(0.0) as u32;
+    let iy0 = (cy - radius - stroke - 1.0).floor().max(0.0) as u32;
+    let ix1 = ((hx1 + stroke + 1.0).ceil().max(0.0) as u32).min(width);
+    let iy1 = ((hy1 + stroke + 1.0).ceil().max(0.0) as u32).min(height);
+
+    for y in iy0..iy1 {
+        let py = y as f32 + 0.5;
+        for x in ix0..ix1 {
+            let px = x as f32 + 0.5;
+            let d_ring = ((px - cx).hypot(py - cy) - radius).abs() - half_s;
+            let t = (((px - hx0) * dx + (py - hy0) * dy) / len_sq).clamp(0.0, 1.0);
+            let d_handle = (px - (hx0 + dx * t)).hypot(py - (hy0 + dy * t)) - half_s * 1.05;
+            let cov = (0.5 - d_ring.min(d_handle)).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                blend_pixel(pixels, width, x, y, rgb, cov);
+            }
+        }
+    }
+}
+
+fn blit_icon_onto_bgra(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    icon: &tauri::image::Image<'_>,
+    dst_x: u32,
+    dst_y: u32,
+    edge: u32,
+) {
+    let iw = icon.width();
+    let ih = icon.height();
+    if iw == 0 || ih == 0 || edge == 0 || icon.rgba().len() != (iw * ih * 4) as usize {
+        return;
+    }
+    for y in 0..edge {
+        let ty = dst_y + y;
+        if ty >= height {
+            break;
+        }
+        let sy = (f64::from(y) + 0.5) * f64::from(ih) / f64::from(edge) - 0.5;
+        let y0 = sy.clamp(0.0, f64::from(ih - 1)).floor() as u32;
+        let y1 = (y0 + 1).min(ih - 1);
+        let fy = sy.clamp(0.0, f64::from(ih - 1)).fract();
+        for x in 0..edge {
+            let tx = dst_x + x;
+            if tx >= width {
+                break;
+            }
+            let sx = (f64::from(x) + 0.5) * f64::from(iw) / f64::from(edge) - 0.5;
+            let x0 = sx.clamp(0.0, f64::from(iw - 1)).floor() as u32;
+            let x1 = (x0 + 1).min(iw - 1);
+            let fx = sx.clamp(0.0, f64::from(iw - 1)).fract();
+
+            let mut col = [0.0f64; 3];
+            let mut alpha = 0.0f64;
+            for (ix, iy, w) in [
+                (x0, y0, (1.0 - fx) * (1.0 - fy)),
+                (x1, y0, fx * (1.0 - fy)),
+                (x0, y1, (1.0 - fx) * fy),
+                (x1, y1, fx * fy),
+            ] {
+                let off = (iy as usize * iw as usize + ix as usize) * 4;
+                let rgba = &icon.rgba()[off..off + 4];
+                let wa = f64::from(rgba[3]) / 255.0 * w;
+                alpha += wa;
+                for c in 0..3 {
+                    col[c] += f64::from(rgba[c]) * wa;
+                }
+            }
+            if alpha > 0.002 {
+                let off = ((ty * width + tx) * 4) as usize;
+                let inv = 1.0 - alpha;
+                pixels[off] = (f64::from(pixels[off]) * inv + col[2])
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                pixels[off + 1] = (f64::from(pixels[off + 1]) * inv + col[1])
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                pixels[off + 2] = (f64::from(pixels[off + 2]) * inv + col[0])
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                pixels[off + 3] = 255;
+            }
+        }
+    }
+}
+
+fn draw_gdi_labels(bitmap: HBITMAP, face: &str, labels: &[(&str, RECT, i32, i32, COLORREF)]) {
+    let face_w: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: draws UTF-16 text into our exclusively owned 32-bit DIB via a
+    // private memory DC, restoring and freeing all GDI handles before return.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return;
+        }
+        let prev_bmp = SelectObject(dc, HGDIOBJ(bitmap.0));
+        let _ = SetBkMode(dc, TRANSPARENT);
+        for &(text, rect, font_px, weight, color) in labels {
+            if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+                continue;
+            }
+            let font = CreateFontW(
+                font_px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                PCWSTR(face_w.as_ptr()),
+            );
+            if !font.is_invalid() {
+                let prev_font = SelectObject(dc, HGDIOBJ(font.0));
+                let _ = SetTextColor(dc, color);
+                let mut wide_text: Vec<u16> = text.encode_utf16().collect();
+                let mut draw_rect = rect;
+                let _ = DrawTextW(
+                    dc,
+                    &mut wide_text,
+                    &mut draw_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                let _ = SelectObject(dc, prev_font);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+        }
+        let _ = SelectObject(dc, prev_bmp);
+        let _ = DeleteDC(dc);
+    }
 }
 
 #[cfg(test)]
@@ -530,5 +1393,38 @@ mod tests {
         assert_eq!(&top_down_pixels[center..center + 3], &[60, 40, 20]);
         let below = center + 16 * 4;
         assert_eq!(&top_down_pixels[below..below + 3], &[110, 90, 70]);
+    }
+
+    #[test]
+    fn launcher_card_renders_opaque_dark_and_light_previews_at_normal_and_tiny_sizes() {
+        let icon =
+            crate::icons::render_remote_mark(&crate::profiles::RemoteAppearance::default(), 64);
+        let accent = crate::profiles::RemoteAppearance::default().color_rgb();
+        for &(light, w, h, locale) in &[
+            (false, 400u32, 250u32, UiLocale::ZhCn),
+            (true, 400, 250, UiLocale::ZhCn),
+            (false, 200, 125, UiLocale::En),
+            (false, 80, 50, UiLocale::ZhCn),
+        ] {
+            let bmp =
+                Bitmap::from_launcher_card_for_theme(&icon, accent, locale, w, h, light).unwrap();
+            let mut dib = DIBSECTION::default();
+            // SAFETY: bmp owns a live DIB for this synchronous metadata & pixel check.
+            unsafe {
+                assert_eq!(
+                    GetObjectW(
+                        bmp.handle().into(),
+                        size_of::<DIBSECTION>() as i32,
+                        Some((&mut dib as *mut DIBSECTION).cast()),
+                    ),
+                    size_of::<DIBSECTION>() as i32
+                );
+                assert_eq!((dib.dsBm.bmWidth as u32, dib.dsBm.bmHeight as u32), (w, h));
+                let pixels =
+                    std::slice::from_raw_parts(dib.dsBm.bmBits.cast::<u8>(), (w * h * 4) as usize);
+                // Every pixel must retain opaque alpha after GDI DrawTextW.
+                assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+            }
+        }
     }
 }

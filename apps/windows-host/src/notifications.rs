@@ -135,6 +135,14 @@ pub(crate) fn is_non_activatable_system_toast_aumid(aumid: &str) -> bool {
     activator::is_non_activatable_system_toast_aumid(aumid)
 }
 
+pub(crate) fn run_activate_worker() -> Result<()> {
+    activator::run_activate_worker()
+}
+
+pub(crate) fn activate_aumid_in_medium(aumid: &str) {
+    activator::activate_aumid_in_medium(aumid);
+}
+
 pub(crate) struct NotificationHost {
     shared: Arc<Mutex<Shared>>,
     wake_event: Arc<OwnedHandle>,

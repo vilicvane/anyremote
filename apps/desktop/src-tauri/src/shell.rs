@@ -100,6 +100,11 @@ pub(crate) fn refresh_jumplists() {
 }
 
 #[cfg(windows)]
+pub(crate) fn refresh_remote_anchor_locale() {
+    launcher::refresh_locale();
+}
+
+#[cfg(windows)]
 #[path = "mapped_shell_assets.rs"]
 mod mapped_assets;
 

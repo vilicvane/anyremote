@@ -1042,7 +1042,6 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
         backend_id: "remote-a".into(),
         aumid: remote_anchor_id("remote-a"),
         hwnd: HWND::default(),
-        name: RefCell::new("Remote A".into()),
         appearance: RefCell::new(RemoteAppearance::default()),
         taskbar: RefCell::new(None),
         flashing: Cell::new(false),

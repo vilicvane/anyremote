@@ -304,8 +304,12 @@ struct ActiveComposition {
     context: ITfContext,
     dirty: Cell<bool>,
     object: ITfComposition,
-    original: Vec<u16>,
-    expected: RefCell<Vec<u16>>,
+    /// Original UTF-16 text replaced by the composition when it fits within
+    /// `MAX_TEXT`; `None` for oversized selections (e.g. `Ctrl+A` on a large
+    /// document) so `Begin` still succeeds and cancellation simply clears the
+    /// active composition just like native Windows IMEs.
+    original: Option<Vec<u16>>,
+    expected: RefCell<Option<Vec<u16>>>,
     style: TF_SELECTIONSTYLE,
 }
 struct State {
@@ -973,9 +977,13 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
                 })
             } else {
                 let caret = range.Clone()?;
+                // For a non-empty selection (e.g. auto-selected browser address
+                // bar URL), anchor the candidate popup at the start of the
+                // selection where the incoming TSF composition will replace it.
+                let non_empty_selection = !range.IsEmpty(cookie)?.as_bool();
                 caret.Collapse(
                     cookie,
-                    if style.ase == TF_AE_START {
+                    if non_empty_selection || style.ase == TF_AE_START {
                         TF_ANCHOR_START
                     } else {
                         TF_ANCHOR_END
@@ -1004,13 +1012,6 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
                 c.caret = None;
                 c.clipped = true;
             }
-        }
-        if c.supported && !has_composition && !range.IsEmpty(cookie)?.as_bool() {
-            // TSF can replace text but cannot round-trip arbitrary APP formatting.
-            // Preserve a selected rich range until the client commits via the APP's
-            // normal text-input path. Native composition remains safe at a caret.
-            c.supported = false;
-            c.detail = "selected text: committed insertion preserves document formatting".into();
         }
         if c.supported {
             // These reads stay within this granted edit session. The client answers
@@ -1159,7 +1160,7 @@ unsafe fn apply(state: &Rc<State>, ctx: &ITfContext, cookie: u32, op: &Operation
                     .check_new(*composition)
                     .map_err(model_error)?;
                 let (range, style) = selection(ctx, cookie)?;
-                let original = read_text(&range, cookie)?;
+                let original = read_text(&range, cookie).ok();
                 let compositions: ITfContextComposition = ctx.cast()?;
                 let sink: ITfCompositionSink = CompositionSink {
                     state: Rc::downgrade(state),
@@ -1205,7 +1206,7 @@ unsafe fn apply(state: &Rc<State>, ctx: &ITfContext, cookie: u32, op: &Operation
                 state.mutated.set(true);
                 range.SetText(cookie, 0, &preedit.text)?;
                 let actual = read_text(&range, cookie)?;
-                *active.expected.borrow_mut() = actual.clone();
+                *active.expected.borrow_mut() = Some(actual.clone());
                 let preedit = preedit.for_document(actual).map_err(model_error)?;
                 crate::attributes::apply(ctx, &range, cookie, &preedit.attributes)?;
                 let caret = range.Clone()?;
@@ -1259,7 +1260,7 @@ unsafe fn apply(state: &Rc<State>, ctx: &ITfContext, cookie: u32, op: &Operation
                     .Clear(cookie, &range)?;
                 range.SetText(cookie, 0, &text_store_newlines(text))?;
                 let actual = read_text(&range, cookie)?;
-                *active.expected.borrow_mut() = actual;
+                *active.expected.borrow_mut() = Some(actual);
                 let caret = range.Clone()?;
                 caret.Collapse(cookie, TF_ANCHOR_END)?;
                 set_selection(
@@ -1297,13 +1298,31 @@ unsafe fn cancel(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<()> 
             let expected = active.expected.borrow().clone();
             let range = active.object.GetRange()?;
             let dirty = active.dirty.get()
-                || !read_text(&range, cookie).is_ok_and(|current| current == expected);
+                || expected.as_ref().is_some_and(|exp| {
+                    !read_text(&range, cookie).is_ok_and(|current| current == *exp)
+                });
             state.mutated.set(true);
             ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?
                 .Clear(cookie, &range)?;
             if !dirty {
-                range.SetText(cookie, 0, &active.original)?;
-                set_selection(ctx, &range, cookie, active.style)?;
+                if let Some(original) = active.original.as_deref() {
+                    range.SetText(cookie, 0, original)?;
+                    set_selection(ctx, &range, cookie, active.style)?;
+                } else if expected.is_some() {
+                    // An oversized selection was already replaced by preedit;
+                    // clear the composition text cleanly like native IMEs.
+                    range.SetText(cookie, 0, &[])?;
+                    range.Collapse(cookie, TF_ANCHOR_START)?;
+                    set_selection(
+                        ctx,
+                        &range,
+                        cookie,
+                        TF_SELECTIONSTYLE {
+                            ase: TF_AE_END,
+                            fInterimChar: false.into(),
+                        },
+                    )?;
+                }
             }
             active.object.EndComposition(cookie)?;
             retire_composition(
