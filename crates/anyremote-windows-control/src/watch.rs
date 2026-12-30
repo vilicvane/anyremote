@@ -102,6 +102,30 @@ fn physical_window_rect(hwnd: HWND) -> Option<[i32; 4]> {
         .map(|()| [rect.left, rect.top, rect.right, rect.bottom])
 }
 
+/// Suppresses WinEvents from untracked invisible background windows (e.g.
+/// hidden COM/helper/message windows) that cannot affect visible desktop
+/// observation, while always forwarding visibility-entry, focus/foreground,
+/// desktop-switch, and already-tracked window lifecycle events.
+fn should_emit_for_window(
+    event: u32,
+    is_visible: impl FnOnce() -> bool,
+    is_tracked: impl FnOnce() -> bool,
+) -> bool {
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_UNCLOAKED
+            | EVENT_OBJECT_FOCUS
+            | EVENT_SYSTEM_FOREGROUND
+            | EVENT_SYSTEM_DESKTOPSWITCH
+            | EVENT_SYSTEM_MINIMIZEEND
+            | EVENT_SYSTEM_MOVESIZEEND
+    ) {
+        return true;
+    }
+    is_visible() || is_tracked()
+}
+
 unsafe extern "system" fn event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -126,15 +150,24 @@ unsafe extern "system" fn event(
         let drag = shared.drag.record(hint);
         let visual = shared.drag_visual.record(hint);
         if let Some((target, global)) = event_scope(event, hwnd.0 as usize, object, child) {
-            let emit = global
-                || LOCATION_FILTER.with(|filter| {
-                    filter.borrow_mut().should_emit(
-                        event,
-                        target,
-                        || is_layered_window(hwnd),
-                        || physical_window_rect(hwnd),
-                    )
-                });
+            let relevant = global
+                || target == 0
+                || should_emit_for_window(
+                    event,
+                    // SAFETY: read-only kernel visibility flag query; sends no messages.
+                    || unsafe { IsWindowVisible(hwnd).as_bool() },
+                    || shared.has_tracked(target),
+                );
+            let emit = relevant
+                && (global
+                    || LOCATION_FILTER.with(|filter| {
+                        filter.borrow_mut().should_emit(
+                            event,
+                            target,
+                            || is_layered_window(hwnd),
+                            || physical_window_rect(hwnd),
+                        )
+                    }));
             if emit {
                 shared.observe_event(target, global, event);
             } else if drag || visual {
@@ -419,6 +452,48 @@ impl Drop for Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_invisible_window_noise_is_suppressed_while_lifecycle_transitions_pass() {
+        for noise in [
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_STATECHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_DESTROY,
+            EVENT_OBJECT_HIDE,
+            EVENT_OBJECT_CLOAKED,
+        ] {
+            assert!(
+                !should_emit_for_window(noise, || false, || false),
+                "untracked invisible window event {noise:#x} should be dropped"
+            );
+            assert!(
+                should_emit_for_window(noise, || true, || false),
+                "visible window event {noise:#x} must pass"
+            );
+            assert!(
+                should_emit_for_window(noise, || false, || true),
+                "already-tracked hidden window event {noise:#x} must pass"
+            );
+        }
+
+        for always in [
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_UNCLOAKED,
+            EVENT_OBJECT_FOCUS,
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_DESKTOPSWITCH,
+            EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_SYSTEM_MOVESIZEEND,
+        ] {
+            assert!(
+                should_emit_for_window(always, || false, || false),
+                "visibility/focus transition {always:#x} must always pass"
+            );
+        }
+    }
 
     #[test]
     fn location_filter_suppresses_stationary_layered_repaints_only() {

@@ -88,10 +88,19 @@ const EXPLORER_CHEVRON_GUID: &str = "{7820AE78-23E3-4229-82C1-E41CB67D5B9C}";
 const MAX_TRAY_ICONS: usize = 64;
 const MAX_PNG_BYTES: usize = 65_536;
 /// Bounded liveness and promoted-tooltip refresh interval while at least one
-/// remote client is connected (`NIM_DELETE` and in-place `NIM_MODIFY` text
-/// updates do not always touch `HKCU\Control Panel\NotifyIconSettings`); idle
+/// tray icon is actively watched/mapped by a remote client (`NIM_DELETE` and
+/// in-place `NIM_MODIFY` text updates do not always touch
+/// `HKCU\Control Panel\NotifyIconSettings`).
+const WATCHED_POLL_INTERVAL_MS: u32 = 5_000;
+/// Coarse background safety check when a client is connected but has zero
+/// tray icons mapped (explicit `ListTrayIcons`, `RegNotifyChangeKeyValue`, and
+/// debounced window open/close activity still refresh promptly); disconnected
 /// sessions wait with `INFINITE`.
-const ACTIVE_POLL_INTERVAL_MS: u32 = 2_000;
+const IDLE_CONNECTED_POLL_INTERVAL_MS: u32 = 15_000;
+/// Minimum interval between activity-triggered tray scans during bursts of
+/// window open/close events.
+const ACTIVITY_COALESCE: Duration = Duration::from_millis(750);
+const ACTIVITY_DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub(crate) struct TrayActivation {
     pub icon_id: String,
@@ -494,10 +503,10 @@ impl WorkerState {
         }
     }
 
-    fn scan(&mut self) -> Vec<LiveIcon> {
+    fn scan(&mut self, include_uia_tooltips: bool) -> Vec<LiveIcon> {
         scan_live_icons(
             self.session_id,
-            self.uia.as_ref(),
+            include_uia_tooltips.then_some(self.uia.as_ref()).flatten(),
             &mut self.friendly_name_cache,
         )
     }
@@ -527,7 +536,7 @@ impl WorkerState {
             let deadline = Instant::now()
                 + Duration::from_millis(if temp_promoted.is_some() { 400 } else { 120 });
             let live = loop {
-                let icons = self.scan();
+                let icons = self.scan(false);
                 if let Some(found) = icons.into_iter().find(|i| i.info.icon_id == icon_id) {
                     if is_distinct_tray_rect(found.rect, chevron) || Instant::now() >= deadline {
                         break found;
@@ -655,6 +664,9 @@ fn run_worker(
         }
     };
 
+    let mut last_scan_at: Option<Instant> = None;
+    let mut pending_activity_at: Option<Instant> = None;
+
     loop {
         let commands: Vec<WorkerCommand> = {
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -669,7 +681,9 @@ fn run_worker(
                 WorkerCommand::SetAllowed(allowed) => {
                     state.allowed = allowed;
                     state.reconcile_promotions();
-                    need_scan = true;
+                    if allowed {
+                        need_scan = true;
+                    }
                 }
                 WorkerCommand::Connect(conn) => {
                     state.connected.insert(conn);
@@ -680,16 +694,27 @@ fn run_worker(
                     if state.watched_by_conn.remove(&conn).is_some() {
                         state.reconcile_promotions();
                     }
+                    if state.connected.is_empty() {
+                        pending_activity_at = None;
+                    }
                 }
                 WorkerCommand::NotifyActivity => {
-                    need_scan = true;
+                    if !state.connected.is_empty() && state.allowed {
+                        let now = Instant::now();
+                        let due = last_scan_at.map_or(now + ACTIVITY_DEBOUNCE, |last| {
+                            (last + ACTIVITY_COALESCE).max(now + ACTIVITY_DEBOUNCE)
+                        });
+                        pending_activity_at.get_or_insert(due);
+                    }
                 }
                 WorkerCommand::List {
                     connection,
                     request_id,
                 } => {
                     let icons: Vec<TrayIconInfo> =
-                        state.scan().into_iter().map(|i| i.info).collect();
+                        state.scan(true).into_iter().map(|i| i.info).collect();
+                    last_scan_at = Some(Instant::now());
+                    pending_activity_at = None;
                     state.last_published = Some(icons.clone());
                     outcomes.push(TrayOutcome::Listed {
                         connection,
@@ -710,7 +735,9 @@ fn run_worker(
                     }
                     state.reconcile_promotions();
                     let icons: Vec<TrayIconInfo> =
-                        state.scan().into_iter().map(|i| i.info).collect();
+                        state.scan(true).into_iter().map(|i| i.info).collect();
+                    last_scan_at = Some(Instant::now());
+                    pending_activity_at = None;
                     let delta =
                         diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons);
                     state.last_published = Some(icons.clone());
@@ -744,8 +771,19 @@ fn run_worker(
             }
         }
 
+        if !need_scan && pending_activity_at.is_some_and(|due| Instant::now() >= due) {
+            need_scan = true;
+        }
+
+        let has_watched = !state.active_watch_union().is_empty();
         if need_scan && !state.connected.is_empty() {
-            let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
+            let icons: Vec<TrayIconInfo> = state
+                .scan(has_watched)
+                .into_iter()
+                .map(|i| i.info)
+                .collect();
+            last_scan_at = Some(Instant::now());
+            pending_activity_at = None;
             if let Some(delta_icons) =
                 diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
             {
@@ -765,7 +803,20 @@ fn run_worker(
         let timeout = if state.connected.is_empty() {
             INFINITE
         } else {
-            ACTIVE_POLL_INTERVAL_MS
+            let poll_ms = if has_watched {
+                WATCHED_POLL_INTERVAL_MS
+            } else {
+                IDLE_CONNECTED_POLL_INTERVAL_MS
+            };
+            if let Some(due) = pending_activity_at {
+                let rem_ms = due
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(poll_ms)) as u32;
+                rem_ms.max(1)
+            } else {
+                poll_ms
+            }
         };
         let mut handles = vec![HANDLE(wake_event.as_raw_handle())];
         if let Some(ev) = &reg_event {
@@ -783,7 +834,14 @@ fn run_worker(
                 arm_reg_notify(k.0, HANDLE(ev.as_raw_handle()));
             }
             if !state.connected.is_empty() {
-                let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
+                let has_watched = !state.active_watch_union().is_empty();
+                let icons: Vec<TrayIconInfo> = state
+                    .scan(has_watched)
+                    .into_iter()
+                    .map(|i| i.info)
+                    .collect();
+                last_scan_at = Some(Instant::now());
+                pending_activity_at = None;
                 if let Some(delta_icons) =
                     diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
                 {
@@ -795,8 +853,15 @@ fn run_worker(
                 }
             }
         } else if wait.0 != WAIT_OBJECT_0.0 && !state.connected.is_empty() {
-            // Periodic active-connection liveness & promoted tooltip check.
-            let icons: Vec<TrayIconInfo> = state.scan().into_iter().map(|i| i.info).collect();
+            // Periodic active-connection liveness check or coalesced activity scan.
+            let has_watched = !state.active_watch_union().is_empty();
+            let icons: Vec<TrayIconInfo> = state
+                .scan(has_watched)
+                .into_iter()
+                .map(|i| i.info)
+                .collect();
+            last_scan_at = Some(Instant::now());
+            pending_activity_at = None;
             if let Some(delta_icons) =
                 diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
             {
@@ -1033,6 +1098,7 @@ fn scan_live_icons(
     }
 
     let chevron = explorer_chevron_rect();
+    let mut pid_aumid_cache: HashMap<u32, Option<String>> = HashMap::new();
     let mut discovered: BTreeMap<LiveTrayKey, LiveIcon> = BTreeMap::new();
     for key_name in subkeys {
         if discovered.len() >= MAX_TRAY_ICONS {
@@ -1146,13 +1212,19 @@ fn scan_live_icons(
         }
 
         let owner_aumid = owner_pids.iter().find_map(|&pid| {
-            // SAFETY: read-only process handle queried for packaged AUMID and immediately closed.
-            unsafe {
-                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-                let aumid = process_aumid(handle);
-                let _ = CloseHandle(handle);
-                aumid
-            }
+            pid_aumid_cache
+                .entry(pid)
+                .or_insert_with(|| {
+                    // SAFETY: read-only process handle queried for packaged AUMID and immediately closed.
+                    unsafe {
+                        let handle =
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+                        let aumid = process_aumid(handle);
+                        let _ = CloseHandle(handle);
+                        aumid
+                    }
+                })
+                .clone()
         });
         let app_group_id = taskbar_group_id(
             None,

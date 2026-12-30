@@ -46,7 +46,7 @@ const MAX_BODY_LINE_BYTES: usize = 512;
 const MAX_ICON_CACHE: usize = 128;
 /// Safety reconciliation interval while actively watching in case WinRT omits
 /// a `NotificationChanged` callback for an unpackaged Win32 process.
-const ACTIVE_RECONCILE_MS: u32 = 2_500;
+const ACTIVE_RECONCILE_MS: u32 = 10_000;
 /// Difference between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01) in ms.
 const WINDOWS_TO_UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 

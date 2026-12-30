@@ -668,3 +668,51 @@ fn explorer_snap_layouts_and_xaml_shell_flyouts_are_excluded_from_overlays() {
         );
     }
 }
+
+#[test]
+fn eligible_cached_handles_discover_visible_stub_owned_apps_and_untracked_gaps() {
+    run(|| {
+        let hidden_stub = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let props_sheet = Fixture::new(
+            WS_POPUP | WS_CAPTION | WS_VISIBLE,
+            WS_EX_APPWINDOW,
+            Some(hidden_stub.0),
+        );
+        let untracked_gap = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let tracker = WindowTracker::new().unwrap();
+
+        let mut snapshot = tracker.discover_visible().unwrap();
+        // Hidden untracked stub is omitted from `discover_visible()`, yet the
+        // visible WS_EX_APPWINDOW sheet owned by it must still be admitted.
+        assert!(
+            !snapshot
+                .windows
+                .iter()
+                .any(|w| w.target.hwnd() == hidden_stub.0),
+            "hidden stub must be skipped by discover_visible()"
+        );
+        snapshot
+            .unavailable
+            .push(anyremote_windows_control::UnavailableWindow {
+                hwnd: untracked_gap.0,
+                z_order: 99,
+                error: Error::StateChanged,
+            });
+
+        let mut cache = EligibilityCache::default();
+        let grant_first = eligible_cached(&tracker, &snapshot, &mut cache, |_| false).unwrap();
+        let props_id = selected(&snapshot, props_sheet.0).target.id().value();
+        assert_eq!(grant_first.roots, HashSet::from([props_id]));
+        assert!(
+            !cache.processes.is_empty(),
+            "eligible_cached should populate process admission cache"
+        );
+        assert!(
+            tracker.existing(untracked_gap.0).unwrap().is_none(),
+            "unavailable gap lookup must not newly track untracked handles"
+        );
+
+        let grant_second = eligible_cached(&tracker, &snapshot, &mut cache, |_| false).unwrap();
+        assert_eq!(grant_second.roots, HashSet::from([props_id]));
+    });
+}

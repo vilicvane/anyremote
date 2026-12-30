@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     mem::size_of,
     os::windows::io::{FromRawHandle, OwnedHandle},
+    sync::Mutex,
 };
 use windows::Win32::{
     Foundation::{
@@ -229,7 +230,30 @@ pub(crate) fn has_hidden_stub_owner_chain(
             return false;
         }
         let Some(&owner) = by_hwnd.get(&(cursor.0 as usize)) else {
-            return false;
+            // Under `discover_visible()`, untracked permanently hidden stub
+            // owners (such as `StubWindow32`) are omitted from `desktop.windows`.
+            // Follow live hidden top-level desktop owners directly without
+            // opening processes or tracking them.
+            // SAFETY: read-only kernel queries on an observed owner HWND.
+            let hidden_stub = unsafe {
+                let desktop_root = GetDesktopWindow();
+                !desktop_root.0.is_null()
+                    && IsWindow(Some(cursor)).as_bool()
+                    && !IsWindowVisible(cursor).as_bool()
+                    && GetAncestor(cursor, GA_PARENT) == desktop_root
+            };
+            if !hidden_stub {
+                return false;
+            }
+            // SAFETY: read-only owner link lookup on the verified live hidden stub.
+            let next = unsafe { GetWindow(cursor, GW_OWNER) }
+                .ok()
+                .filter(|owner| !owner.0.is_null());
+            let Some(next) = next else {
+                break;
+            };
+            cursor = next;
+            continue;
         };
         if (owner.snapshot.visible && has_extent_or_minimized(&owner.snapshot))
             || is_retained_root(owner.target.id().value())
@@ -563,6 +587,7 @@ fn unchanged(window: &DiscoveredWindow, published: bool) -> Result<bool> {
         };
     let target = &window.target;
     target.validate()?;
+    let rev_before = target.event_revision();
     let current_style = style(target.hwnd(), GWL_STYLE)? & STYLE_MASK;
     let current_extended = style(target.hwnd(), GWL_EXSTYLE)? & extended_mask;
     let mut cloaked = 0u32;
@@ -574,6 +599,32 @@ fn unchanged(window: &DiscoveredWindow, published: bool) -> Result<bool> {
             (&mut cloaked as *mut u32).cast(),
             size_of::<u32>() as u32,
         )?;
+    }
+    // New Outlook (`olk.exe`) and WebView2/Electron windows briefly set
+    // `DWM_CLOAKED_APP` while restoring from minimized or swapping frames.
+    // Keep already-published ordinary visible windows admitted across that
+    // transient cloak while still rejecting unpublished windows, hidden-to-tray
+    // windows (`WS_VISIBLE == 0`), suspended UWP frames (`ApplicationFrameWindow`),
+    // and windows cloaked by the Shell (`DWM_CLOAKED_SHELL`, e.g. other virtual desktops).
+    let allow_transient_app_cloak = published
+        && window.snapshot.visible
+        && window.class_name != "ApplicationFrameWindow"
+        && cloaked == DWM_CLOAKED_APP;
+    let cloak_ok = cloaked == 0 || allow_transient_app_cloak;
+    // Fast path: when no WinEvent landed on this window since `discovery::read`
+    // and its style/visibility flags still match, avoid a redundant second
+    // `snapshot()` + `GetAncestor` + `GetClassNameW` sweep.
+    // SAFETY: read-only kernel visibility flag query on a validated HWND.
+    let current_visible = unsafe { IsWindowVisible(target.hwnd()).as_bool() };
+    if rev_before == window.snapshot.input_revision
+        && current_visible == window.snapshot.visible
+        && current_style == window.style.0 & STYLE_MASK
+        && current_extended == window.extended_style.0 & extended_mask
+    {
+        target.validate()?;
+        if target.event_revision() == window.snapshot.input_revision {
+            return Ok(cloak_ok);
+        }
     }
     let after = target.snapshot()?;
     let mut class = [0u16; 256];
@@ -613,17 +664,7 @@ fn unchanged(window: &DiscoveredWindow, published: bool) -> Result<bool> {
         return Err(Error::StateChanged.into());
     }
     target.validate()?;
-    // New Outlook (`olk.exe`) and WebView2/Electron windows briefly set
-    // `DWM_CLOAKED_APP` while restoring from minimized or swapping frames.
-    // Keep already-published ordinary visible windows admitted across that
-    // transient cloak while still rejecting unpublished windows, hidden-to-tray
-    // windows (`WS_VISIBLE == 0`), suspended UWP frames (`ApplicationFrameWindow`),
-    // and windows cloaked by the Shell (`DWM_CLOAKED_SHELL`, e.g. other virtual desktops).
-    let allow_transient_app_cloak = published
-        && window.snapshot.visible
-        && window.class_name != "ApplicationFrameWindow"
-        && cloaked == DWM_CLOAKED_APP;
-    Ok(cloaked == 0 || allow_transient_app_cloak)
+    Ok(cloak_ok)
 }
 
 fn rejected(error: &(dyn std::error::Error + 'static), published: bool) -> Result<()> {
@@ -659,6 +700,33 @@ fn alive(process: &ProcessLease) -> Result<bool> {
     }
 }
 
+static HOST_LOGIN: Mutex<Option<Login>> = Mutex::new(None);
+const MAX_PROCESS_CACHE_ENTRIES: usize = 512;
+
+fn current_process_login() -> Result<Login> {
+    let mut guard = HOST_LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        return Ok(cached.clone());
+    }
+    // SAFETY: borrowed current process pseudo-handle, never closed here.
+    let resolved = login(unsafe { GetCurrentProcess() })?;
+    *guard = Some(resolved.clone());
+    Ok(resolved)
+}
+
+#[derive(Clone, Debug)]
+struct CachedProcessAdmission {
+    permitted: bool,
+    image_stem: Option<Option<String>>,
+}
+
+/// Bounded cross-sweep cache of per-process token admission and overlay image
+/// stems keyed by `(pid, process_start_time)` (immune to PID reuse).
+#[derive(Default)]
+pub(crate) struct EligibilityCache {
+    processes: HashMap<(u32, u64), CachedProcessAdmission>,
+}
+
 /// Drag recipients in an explicitly granted workspace may include the shell
 /// and unlisted windows. Apply the ordinary login and integrity boundary to
 /// the actual hit, independently of directory membership.
@@ -667,8 +735,7 @@ pub(crate) fn permits_drag_landing(
 ) -> Result<bool> {
     let snapshot = target.snapshot()?;
     let process = ProcessLease::open(snapshot.pid)?;
-    // SAFETY: borrowed current process pseudo-handle.
-    let permitted = login(unsafe { GetCurrentProcess() })?.permits(&login(process.handle())?);
+    let permitted = current_process_login()?.permits(&login(process.handle())?);
     target.validate()?;
     Ok(permitted && alive(&process)?)
 }
@@ -703,31 +770,43 @@ fn roots_for_login(
     ours: &Login,
     was_published: impl Fn(u64) -> bool,
 ) -> Result<HashSet<u64>> {
-    Ok(eligible_for_login(tracker, desktop, ours, was_published)?.roots)
+    Ok(eligible_for_login(tracker, desktop, ours, None, was_published)?.roots)
 }
 
+#[cfg(test)]
 pub(crate) fn eligible(
     tracker: &WindowTracker,
     desktop: &DesktopSnapshot,
     was_published: impl Fn(u64) -> bool,
 ) -> Result<DesktopEligible> {
-    // SAFETY: borrowed current process pseudo-handle, never closed here.
-    let ours = login(unsafe { GetCurrentProcess() })?;
-    eligible_for_login(tracker, desktop, &ours, was_published)
+    let ours = current_process_login()?;
+    eligible_for_login(tracker, desktop, &ours, None, was_published)
+}
+
+pub(crate) fn eligible_cached(
+    tracker: &WindowTracker,
+    desktop: &DesktopSnapshot,
+    cache: &mut EligibilityCache,
+    was_published: impl Fn(u64) -> bool,
+) -> Result<DesktopEligible> {
+    let ours = current_process_login()?;
+    eligible_for_login(tracker, desktop, &ours, Some(cache), was_published)
 }
 
 fn eligible_for_login(
     tracker: &WindowTracker,
     desktop: &DesktopSnapshot,
     ours: &Login,
+    mut cache: Option<&mut EligibilityCache>,
     was_published: impl Fn(u64) -> bool,
 ) -> Result<DesktopEligible> {
     for gap in &desktop.unavailable {
-        // A naked HWND is not publication identity. Tracking recovers the
-        // still-retained lifetime or creates a new ID after reuse, which
-        // cannot inherit the old root's recovery privilege or input authority.
-        match tracker.track(gap.hwnd) {
-            Ok(target) if was_published(target.id().value()) => match target.validate() {
+        // Only an already-tracked lease can match a previously published root.
+        // Never call `tracker.track(gap.hwnd)` here: doing so would bypass
+        // discovery's `inaccessible` negative cache and repeat full desktop
+        // containment + OpenProcess/SetPropW queries for every inaccessible window.
+        match tracker.existing(gap.hwnd) {
+            Ok(Some(target)) if was_published(target.id().value()) => match target.validate() {
                 Ok(()) => rejected(&gap.error, true)?,
                 Err(error) => rejected(&error, true)?,
             },
@@ -785,42 +864,115 @@ fn eligible_for_login(
         // Ordinary observations hit this tracker's existing lifetime registry:
         // no second desktop enumeration. A foreign tracker/desktop can never
         // transfer its ID into this actor's authority.
-        match tracker.track(window.target.hwnd()) {
-            Ok(tracked) if tracked.id() == window.target.id() => {}
+        match tracker.existing(window.target.hwnd()) {
+            Ok(Some(tracked)) if tracked.id() == window.target.id() => {}
             Ok(_) => continue,
             Err(error) => {
                 rejected(&error, was_published(window.target.id().value()))?;
                 continue;
             }
         }
-        let process = processes.entry(window.snapshot.pid).or_insert_with(|| {
-            let retained = ProcessLease::open(window.snapshot.pid)?;
-            Ok(ours.permits(&login(retained.handle())?).then_some(retained))
-        });
-        let process = match process {
-            Ok(Some(process)) => process,
-            Ok(None) => continue, // Readable, confirmed login or integrity mismatch.
-            Err(error) => {
-                rejected(error.as_ref(), was_published(window.target.id().value()))?;
+        let cache_key = window
+            .target
+            .process_start_time()
+            .map(|start| (window.snapshot.pid, start));
+        let mut cached_admission = cache
+            .as_deref()
+            .zip(cache_key)
+            .and_then(|(c, key)| c.processes.get(&key).cloned());
+        if let Some(admission) = cached_admission.as_mut() {
+            if !admission.permitted {
                 continue;
             }
-        };
-        let live = match alive(process) {
-            Ok(live) => live,
-            Err(error) => {
-                rejected(error.as_ref(), was_published(window.target.id().value()))?;
+            if is_overlay {
+                let stem = match &admission.image_stem {
+                    Some(stem) => stem.as_deref(),
+                    None => {
+                        let process = processes.entry(window.snapshot.pid).or_insert_with(|| {
+                            let retained = ProcessLease::open(window.snapshot.pid)?;
+                            Ok(Some(retained))
+                        });
+                        let stem = match process {
+                            Ok(Some(process)) => process_image_stem(process),
+                            Ok(None) => None,
+                            Err(error) => {
+                                rejected(
+                                    error.as_ref(),
+                                    was_published(window.target.id().value()),
+                                )?;
+                                continue;
+                            }
+                        };
+                        if let (Some(c), Some(key)) = (cache.as_deref_mut(), cache_key)
+                            && let Some(entry) = c.processes.get_mut(&key)
+                        {
+                            entry.image_stem = Some(stem.clone());
+                        }
+                        admission.image_stem = Some(stem);
+                        admission.image_stem.as_ref().and_then(|s| s.as_deref())
+                    }
+                };
+                if stem.is_some_and(is_ime_overlay_process) {
+                    continue;
+                }
+            }
+        } else {
+            let process = processes.entry(window.snapshot.pid).or_insert_with(|| {
+                let retained = ProcessLease::open(window.snapshot.pid)?;
+                Ok(ours.permits(&login(retained.handle())?).then_some(retained))
+            });
+            let process = match process {
+                Ok(Some(process)) => process,
+                Ok(None) => {
+                    if let (Some(c), Some(key)) = (cache.as_deref_mut(), cache_key) {
+                        if c.processes.len() >= MAX_PROCESS_CACHE_ENTRIES {
+                            c.processes.clear();
+                        }
+                        c.processes.insert(
+                            key,
+                            CachedProcessAdmission {
+                                permitted: false,
+                                image_stem: None,
+                            },
+                        );
+                    }
+                    continue; // Readable, confirmed login or integrity mismatch.
+                }
+                Err(error) => {
+                    rejected(error.as_ref(), was_published(window.target.id().value()))?;
+                    continue;
+                }
+            };
+            let live = match alive(process) {
+                Ok(live) => live,
+                Err(error) => {
+                    rejected(error.as_ref(), was_published(window.target.id().value()))?;
+                    continue;
+                }
+            };
+            if !live {
                 continue;
             }
-        };
-        if !live {
-            continue;
-        }
-        if is_overlay
-            && process_image_stem(process)
-                .as_deref()
+            let image_stem = is_overlay.then(|| process_image_stem(process));
+            if let (Some(c), Some(key)) = (cache.as_deref_mut(), cache_key) {
+                if c.processes.len() >= MAX_PROCESS_CACHE_ENTRIES {
+                    c.processes.clear();
+                }
+                c.processes.insert(
+                    key,
+                    CachedProcessAdmission {
+                        permitted: true,
+                        image_stem: image_stem.clone(),
+                    },
+                );
+            }
+            if image_stem
+                .as_ref()
+                .and_then(|s| s.as_deref())
                 .is_some_and(is_ime_overlay_process)
-        {
-            continue;
+            {
+                continue;
+            }
         }
         let published = was_published(window.target.id().value());
         match unchanged(window, published) {

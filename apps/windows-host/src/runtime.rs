@@ -255,6 +255,9 @@ impl ObservationRecovery {
 struct Runtime {
     tracker: WindowTracker,
     catalog: Catalog,
+    eligibility_cache: native::desktop_windows::EligibilityCache,
+    directory_cache: crate::family::DirectoryInfoCache,
+    display_generation: u64,
     observed: u64,
     last_observe_at: Option<Instant>,
     deferred_observe_at: Option<Instant>,
@@ -467,6 +470,9 @@ pub(crate) fn run(
         let mut runtime = Runtime {
             tracker,
             catalog,
+            eligibility_cache: Default::default(),
+            directory_cache: Default::default(),
+            display_generation: 0,
             observed: 0,
             last_observe_at: None,
             deferred_observe_at: None,
@@ -3782,9 +3788,12 @@ impl Runtime {
             let revision = desktop.revision;
             let desktop_grant = desktop_revision
                 .map(|_| {
-                    native::desktop_windows::eligible(&self.tracker, &desktop, |id| {
-                        self.catalog.is_desktop_member(id)
-                    })
+                    native::desktop_windows::eligible_cached(
+                        &self.tracker,
+                        &desktop,
+                        &mut self.eligibility_cache,
+                        |id| self.catalog.is_desktop_member(id),
+                    )
                 })
                 .transpose()?;
             let after_eligible = Instant::now();
@@ -3809,7 +3818,8 @@ impl Runtime {
             t_catalog = after_catalog
                 .saturating_duration_since(after_eligible)
                 .as_millis();
-            let directory = observation.directory()?;
+            let directory =
+                observation.directory_cached(&mut self.directory_cache, self.display_generation)?;
             let after_dir = Instant::now();
             t_dir = after_dir
                 .saturating_duration_since(after_catalog)
@@ -3820,16 +3830,34 @@ impl Runtime {
             // Finish every native metadata read before replacing either the
             // authority graph or the snapshot served to joining connections.
             let replay = self.observed_desktop_revision != desktop_revision;
+            let mut media_identity_changed = replay;
+            let mut window_opened = false;
             let updates: Vec<_> = directory
                 .iter()
                 .filter_map(|(id, window)| match self.announced.get(id) {
-                    None => Some(ServerEvent::WindowOpened {
-                        window: window.clone(),
-                    }),
-                    Some(_) if replay => Some(ServerEvent::WindowOpened {
-                        window: window.clone(),
-                    }),
+                    None => {
+                        window_opened = true;
+                        media_identity_changed = true;
+                        Some(ServerEvent::WindowOpened {
+                            window: window.clone(),
+                        })
+                    }
+                    Some(_) if replay => {
+                        window_opened = true;
+                        Some(ServerEvent::WindowOpened {
+                            window: window.clone(),
+                        })
+                    }
                     Some(old) if old != window => {
+                        if old.role != window.role
+                            || old.transient_popup != window.transient_popup
+                            || old.floating_overlay != window.floating_overlay
+                            || old.process_id != window.process_id
+                            || old.app_group_id != window.app_group_id
+                            || old.app_name != window.app_name
+                        {
+                            media_identity_changed = true;
+                        }
                         if is_quiet_non_activating_owned_motion(old, window) {
                             None
                         } else {
@@ -3846,6 +3874,8 @@ impl Runtime {
             // not preserve input using the superseded directory.
             published = true;
             let changes = self.catalog.apply(observation);
+            let windows_closed = !changes.closed.is_empty();
+            media_identity_changed |= windows_closed;
             self.announced = directory;
             self.observed_desktop_revision = desktop_revision;
             for window_id in changes.closed {
@@ -3902,9 +3932,9 @@ impl Runtime {
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
-            // A connection that joined before this desktop revision was
-            // published received an empty list. Replay unchanged rows as well.
-            if !updates.is_empty() && self.desktop_authorized {
+            // Only notify tray observer when windows actually opened or closed
+            // (not on title/geometry `WindowChanged` churn).
+            if (window_opened || windows_closed) && self.desktop_authorized {
                 self.tray.notify_activity();
             }
             for update in updates {
@@ -3925,7 +3955,8 @@ impl Runtime {
             self.observation_generation = self.observation_generation.wrapping_add(1);
             self.refresh_asset_changes();
             self.refresh_attention();
-            if self.desktop_authorized
+            if media_identity_changed
+                && self.desktop_authorized
                 && self.authority.allowed()
                 && self.ordinary_desktop_ready()
                 && self.media_controls.has_watchers()

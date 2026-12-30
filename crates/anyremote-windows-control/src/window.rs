@@ -443,6 +443,15 @@ impl Shared {
         self.observe_event(hwnd, global, 0);
     }
 
+    pub(crate) fn has_tracked(&self, hwnd: usize) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .windows
+            .get(&hwnd)
+            .and_then(|entry| entry.lease.upgrade())
+            .is_some_and(|lease| !lease.retired.load(Ordering::Acquire))
+    }
+
     pub(crate) fn observe_event(&self, hwnd: usize, global: bool, kind: u32) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.observe_event(hwnd, global, kind);
@@ -587,6 +596,29 @@ impl WindowTracker {
         let mut retained = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
         let mut inaccessible = self.inaccessible.lock().unwrap_or_else(|e| e.into_inner());
         crate::discovery::discover(self, &self.shared, &mut retained, &mut inaccessible, true)
+    }
+
+    /// Look up an already-tracked, live marked window lease without enumerating
+    /// the desktop, opening processes, or writing window properties.
+    ///
+    /// Returns `Ok(None)` when `hwnd` is not currently tracked by this tracker
+    /// (including inaccessible or foreign-tracker handles).
+    pub fn existing(&self, hwnd: HWND) -> Result<Option<TrackedWindow>, Error> {
+        self.shared.check()?;
+        if hwnd.0.is_null() {
+            return Ok(None);
+        }
+        let existing = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows
+            .get(&(hwnd.0 as usize))
+            .and_then(|entry| entry.lease.upgrade());
+        Ok(existing
+            .filter(|lease| lease.marked && !lease.retired.load(Ordering::Acquire))
+            .map(TrackedWindow))
     }
 
     /// Fast-path lookup for a handle just enumerated from `self.shared.desktop`:
@@ -1231,8 +1263,17 @@ impl TrackedWindow {
         Ok(())
     }
 
-    pub(crate) fn event_count(&self) -> u64 {
+    /// Current per-window native event revision, matching
+    /// [`WindowSnapshot::input_revision`] at the moment a snapshot was read.
+    ///
+    /// Advances on any WinEvent targeting this window, global foreground or
+    /// desktop transitions, and observed geometry or state changes.
+    pub fn event_revision(&self) -> u64 {
         self.0.events.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn event_count(&self) -> u64 {
+        self.event_revision()
     }
 
     /// Read live physical geometry and state, rejecting a concurrent native invalidation.
@@ -1477,35 +1518,10 @@ pub(crate) fn same_thread_desktop(desktop: HDESK) -> Result<bool, Error> {
 }
 
 fn desktop_contains(desktop: HDESK, target: HWND) -> Result<bool, Error> {
-    struct Search {
-        target: HWND,
-        found: bool,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, parameter: LPARAM) -> BOOL {
-        // SAFETY: EnumDesktopWindows calls synchronously with the live Search pointer.
-        let search = unsafe { &mut *(parameter.0 as *mut Search) };
-        search.found |= hwnd == search.target;
-        BOOL(1)
-    }
-    let mut search = Search {
-        target,
-        found: false,
-    };
-    // SAFETY: Callback and Search stay valid throughout the synchronous enumeration.
-    unsafe {
-        EnumDesktopWindows(
-            Some(desktop),
-            Some(visit),
-            LPARAM((&mut search as *mut Search) as isize),
-        )
-    }
-    .map_err(|e| Error::native("enumerate observer desktop", e))?;
-    if search.found {
-        return Ok(true);
-    }
-    // Windows omits immersive and system-broker Z-order bands (such as
-    // OpenWith.exe and CredentialUIBroker.exe) from EnumDesktopWindows even
-    // when they are direct top-level children of the desktop's #32769 root.
+    // When inspecting the calling thread's own desktop (the common host path),
+    // direct top-level membership can be proved in O(1) without enumerating
+    // every desktop window, and also covers immersive/system-broker Z-order
+    // bands omitted by `EnumDesktopWindows`.
     if same_thread_desktop(desktop)? {
         // SAFETY: Read-only ancestor and style queries on the attached desktop.
         let (desktop_root, parent, root, style) = unsafe {
@@ -1521,11 +1537,47 @@ fn desktop_contains(desktop: HDESK, target: HWND) -> Result<bool, Error> {
                 style as u32,
             )
         };
-        return Ok(!desktop_root.0.is_null()
+        if !desktop_root.0.is_null()
             && parent == desktop_root
             && root == target
-            && (style & WS_CHILD.0 == 0));
+            && (style & WS_CHILD.0 == 0)
+        {
+            return Ok(true);
+        }
     }
+    struct Search {
+        target: HWND,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, parameter: LPARAM) -> BOOL {
+        // SAFETY: EnumDesktopWindows calls synchronously with the live Search pointer.
+        let search = unsafe { &mut *(parameter.0 as *mut Search) };
+        if hwnd == search.target {
+            search.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        target,
+        found: false,
+    };
+    // SAFETY: Callback and Search stay valid throughout the synchronous enumeration.
+    let result = unsafe {
+        SetLastError(WIN32_ERROR(0));
+        EnumDesktopWindows(
+            Some(desktop),
+            Some(visit),
+            LPARAM((&mut search as *mut Search) as isize),
+        )
+    };
+    if search.found {
+        return Ok(true);
+    }
+    if result.as_ref().is_err_and(|error| error.code().0 == 0) {
+        return Ok(false);
+    }
+    result.map_err(|e| Error::native("enumerate observer desktop", e))?;
     Ok(false)
 }
 

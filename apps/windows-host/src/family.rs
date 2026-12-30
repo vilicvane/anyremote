@@ -366,12 +366,87 @@ pub(crate) struct Observation {
     changes: Changes,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MemberInfoKey {
+    event_revision: u64,
+    display_generation: u64,
+    app_id: u64,
+    parent: Option<u64>,
+    role: WindowRole,
+    transient_popup: bool,
+    floating_overlay: bool,
+    no_activate: bool,
+    window: anyremote_windows_control::Rect,
+    client: anyremote_windows_control::Rect,
+    dpi: u32,
+    visible: bool,
+    enabled: bool,
+    minimized: bool,
+    maximized: bool,
+    foreground: bool,
+    app_name: Option<String>,
+    app_group_id: Option<String>,
+}
+
+impl MemberInfoKey {
+    fn for_member(member: &Member, display_generation: u64) -> Self {
+        Self {
+            event_revision: member.target.event_revision(),
+            display_generation,
+            app_id: member.app_id,
+            parent: member.parent,
+            role: member.role,
+            transient_popup: member.transient_popup,
+            floating_overlay: member.floating_overlay,
+            no_activate: member.no_activate,
+            window: member.snapshot.window,
+            client: member.snapshot.client,
+            dpi: member.snapshot.dpi,
+            visible: member.snapshot.visible,
+            enabled: member.snapshot.enabled,
+            minimized: member.snapshot.minimized,
+            maximized: member.snapshot.maximized,
+            foreground: member.snapshot.foreground,
+            app_name: member.app_name.clone(),
+            app_group_id: member.app_group_id.clone(),
+        }
+    }
+}
+
+/// Cross-sweep cache of resolved [`WindowInfo`] rows so unchanged catalog
+/// members reuse `monitor_dpi`, `title`, `window_frame`, and `fullscreen`
+/// without repeating native metadata queries on every unrelated WinEvent.
+#[derive(Default)]
+pub(crate) struct DirectoryInfoCache {
+    entries: HashMap<u64, (MemberInfoKey, WindowInfo)>,
+}
+
 impl Observation {
-    pub fn directory(&self) -> Result<HashMap<u64, WindowInfo>> {
-        self.members
-            .iter()
-            .map(|(&id, m)| Ok((id, m.info()?)))
-            .collect()
+    pub fn directory_cached(
+        &self,
+        cache: &mut DirectoryInfoCache,
+        display_generation: u64,
+    ) -> Result<HashMap<u64, WindowInfo>> {
+        let mut out = HashMap::with_capacity(self.members.len());
+        let mut next_cache = HashMap::with_capacity(self.members.len());
+        for (&id, member) in &self.members {
+            let key = MemberInfoKey::for_member(member, display_generation);
+            if let Some((cached_key, cached_info)) = cache.entries.get(&id)
+                && *cached_key == key
+            {
+                out.insert(id, cached_info.clone());
+                next_cache.insert(id, (key, cached_info.clone()));
+                continue;
+            }
+            let info = member.info()?;
+            let key_after = MemberInfoKey::for_member(member, display_generation);
+            if key_after.event_revision == key.event_revision {
+                next_cache.insert(id, (key_after, info.clone()));
+            }
+            out.insert(id, info);
+        }
+        cache.entries = next_cache;
+        Ok(out)
     }
 }
 
@@ -738,6 +813,7 @@ impl Catalog {
             let hosted_core_surface = is_hosted_core_window_class(&window.class_name);
             let cloaked_uwp_frame = !explicit
                 && window.class_name == "ApplicationFrameWindow"
+                && !desktop_roots.is_some_and(|roots| roots.contains(&id))
                 && is_window_cloaked(window.target.hwnd());
             let stub_owned_app = !menu
                 && native::desktop_windows::has_hidden_stub_owner_chain(

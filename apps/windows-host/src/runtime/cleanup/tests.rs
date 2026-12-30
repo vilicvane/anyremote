@@ -325,6 +325,9 @@ fn broker_runtime_with_supervisor(
     let mut runtime = Runtime {
         tracker: WindowTracker::new().unwrap(),
         catalog: Catalog::default(),
+        eligibility_cache: Default::default(),
+        directory_cache: Default::default(),
+        display_generation: 0,
         observed: 0,
         last_observe_at: None,
         deferred_observe_at: None,

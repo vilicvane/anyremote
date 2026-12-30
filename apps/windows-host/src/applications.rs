@@ -365,6 +365,7 @@ struct Application {
     info: AppInfo,
     lifetime: Lifetime,
     members: BTreeMap<u32, native::ProcessLease>,
+    last_reported_pids: Option<Vec<u32>>,
 }
 
 impl Application {
@@ -765,6 +766,7 @@ impl Applications {
                         _watch: watch,
                     },
                     members,
+                    last_reported_pids: None,
                 },
             );
             self.notifications.changed.store(true, Ordering::Release);
@@ -859,6 +861,7 @@ impl Applications {
                             _watch: watch,
                         },
                         members,
+                        last_reported_pids: None,
                     },
                 );
                 self.notifications.changed.store(true, Ordering::Release);
@@ -1014,6 +1017,7 @@ impl Applications {
                 info: info.clone(),
                 lifetime: Lifetime::Job { job, root },
                 members: BTreeMap::new(),
+                last_reported_pids: None,
             },
         );
         self.notifications.changed.store(true, Ordering::Release);
@@ -1040,14 +1044,17 @@ impl Applications {
             if app.empty()? {
                 observation.exited.push((id, app.exit_code()));
             } else {
-                app.processes()?;
-                observation.members.push((
-                    id,
-                    app.members
-                        .values()
-                        .map(native::ProcessLease::duplicate)
-                        .collect::<Result<_>>()?,
-                ));
+                let pids = app.processes()?;
+                if force || app.last_reported_pids.as_ref() != Some(&pids) {
+                    app.last_reported_pids = Some(pids);
+                    observation.members.push((
+                        id,
+                        app.members
+                            .values()
+                            .map(native::ProcessLease::duplicate)
+                            .collect::<Result<_>>()?,
+                    ));
+                }
             }
         }
         for &(id, _) in &observation.exited {

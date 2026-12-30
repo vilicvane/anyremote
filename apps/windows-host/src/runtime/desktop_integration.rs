@@ -111,6 +111,7 @@ impl Runtime {
         if changed {
             // A legacy HWND can keep its application DPI and client geometry
             // through a display scale change. Republish its monitor DPI too.
+            self.display_generation = self.display_generation.wrapping_add(1);
             self.observed = 0;
             if self.viewport.restoring() {
                 self.poll_cleanup(true);
@@ -162,6 +163,8 @@ impl Runtime {
                 self.display_recovery = None;
                 if self.announced_displays != displays {
                     if !changed {
+                        self.display_generation = self.display_generation.wrapping_add(1);
+                        self.observed = 0;
                         self.advance_input_scene("display topology changed");
                     }
                     self.announced_displays = displays.clone();
