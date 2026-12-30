@@ -662,7 +662,15 @@ pub(crate) fn run(
                 }
                 if !matches!(
                     message,
-                    Message::MediaSent { .. } | Message::BitrateScale { .. }
+                    Message::MediaSent { .. }
+                        | Message::BitrateScale { .. }
+                        | Message::Input {
+                            request: InputRequest {
+                                command: InputCommand::Hover { .. },
+                                ..
+                            },
+                            ..
+                        }
                 ) {
                     boundary_message = true;
                     runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
@@ -3856,21 +3864,29 @@ impl Runtime {
             }
             // Finish every native metadata read before replacing either the
             // authority graph or the snapshot served to joining connections.
+            let is_independent_tray_window = |window: &WindowInfo| {
+                window.role == WindowRole::Independent && !window.transient_popup
+            };
+            let is_media_candidate_window = |window: &WindowInfo| {
+                window.role == WindowRole::Independent
+                    && !window.transient_popup
+                    && !window.floating_overlay
+            };
             let replay = self.observed_desktop_revision != desktop_revision;
             let mut media_identity_changed = replay;
-            let mut window_opened = false;
+            let mut independent_window_opened = false;
             let updates: Vec<_> = directory
                 .iter()
                 .filter_map(|(id, window)| match self.announced.get(id) {
                     None => {
-                        window_opened = true;
-                        media_identity_changed = true;
+                        independent_window_opened |= is_independent_tray_window(window);
+                        media_identity_changed |= is_media_candidate_window(window);
                         Some(ServerEvent::WindowOpened {
                             window: window.clone(),
                         })
                     }
                     Some(_) if replay => {
-                        window_opened = true;
+                        independent_window_opened |= is_independent_tray_window(window);
                         Some(ServerEvent::WindowOpened {
                             window: window.clone(),
                         })
@@ -3901,8 +3917,17 @@ impl Runtime {
             // not preserve input using the superseded directory.
             published = true;
             let changes = self.catalog.apply(observation);
-            let windows_closed = !changes.closed.is_empty();
-            media_identity_changed |= windows_closed;
+            let independent_window_closed = changes.closed.iter().any(|id| {
+                self.announced
+                    .get(id)
+                    .is_some_and(is_independent_tray_window)
+            });
+            let media_window_closed = changes.closed.iter().any(|id| {
+                self.announced
+                    .get(id)
+                    .is_some_and(is_media_candidate_window)
+            });
+            media_identity_changed |= media_window_closed;
             self.announced = directory;
             self.observed_desktop_revision = desktop_revision;
             for window_id in changes.closed {
@@ -3959,9 +3984,10 @@ impl Runtime {
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
-            // Only notify tray observer when windows actually opened or closed
-            // (not on title/geometry `WindowChanged` churn).
-            if (window_opened || windows_closed) && self.desktop_authorized {
+            // Only notify tray observer when independent top-level app windows
+            // actually opened or closed (not transient owned tooltips/hover cards
+            // or title/geometry `WindowChanged` churn).
+            if (independent_window_opened || independent_window_closed) && self.desktop_authorized {
                 self.tray.notify_activity();
             }
             for update in updates {

@@ -1048,6 +1048,10 @@
 
 289. [user] 升级宿主机复测后同意继续优化按线程剖出的三项主进程热点。[agent] 针对 56 fps 活跃推流下实测定位的宿主机主线程内核态高频唤醒与托盘 5s 毛刺实施第二轮低负载优化：1) 在 [tray.rs](../../apps/windows-host/src/tray.rs) 新增 `known_hwnds`（全量扫描优先命中已验证 `(hwnd, uid)`）与 `refresh_live_icons` 增量保活，使 5s/15s 定时轮询仅复验已知在线/监视图标，全量 `NotifyIconSettings` + `HWND_MESSAGE` 扫描仅在注册表通知、窗口增删、显式列表/监视或 60s 兜底时执行；2) 在 [media_process.rs](../../apps/windows-host/src/media_process.rs) 与 [media_routes.rs](../../apps/windows-host/src/runtime/media_routes.rs) 移除 `poll()` 内提前自唤醒（仅在 `take()` `pop_front()` 后仍有剩余输出时唤醒）、为常规 `Command::Credit` 写回回执引入非紧急入队与 `dirty` 原子标记及 250ms `try_wait` 节流，并在 [runtime.rs](../../apps/windows-host/src/runtime.rs) 将 `observe_input_desktop(true)` 收缩至控制/输入边界、非 `DefaultActive` 或 250ms 节流（跳过 `MediaSent`/`WAKE` 的重复 `OpenInputDesktop` 与二次空 `video()`），同时在 [observer.rs](../../crates/anyremote-windows-session/src/observer.rs) 仅在 `signaled` 为真时调用 `ResetEvent`；3) 在 [desktop_windows.rs](../../apps/windows-host/src/native/desktop_windows.rs) 的 `EligibilityCache` 按 `(window_id, event_revision)` 缓存已确认未遮蔽的 `DWMWA_CLOAKED == 0` 状态（任何 `EVENT_OBJECT_CLOAKED`/`UNCLOAKED` 立即失效），并在 [anyremote-windows-audio](../../crates/anyremote-windows-audio/src/lib.rs) 新增兼容公共方法 `Capture::run_reusing` 复用单一 PCM 缓冲、跳过连续静音包的重复分配与清零，由 [audio.rs](../../apps/windows-host/src/audio.rs) 接入。
 
+--- e53836b ---
+
+290. [user] 同意继续收尾复测中发现的两处鼠标悬停放大开销，并确认偶发一次绿屏未再复现暂不处理。[agent] 在 [runtime.rs](../../apps/windows-host/src/runtime.rs) 将 `tray.notify_activity()` 与 `media_controls.reconcile_windows()` 严格限定为 `WindowRole::Independent`（非 `transient_popup`）窗口的真实开闭，避免 Chrome 标签悬停卡片等 owned 提示框反复触发 750ms 全量托盘扫描与进程遍历；同时将高频被动 `InputCommand::Hover` 从每消息强制 `observe_input_desktop(true)`（`OpenInputDesktop`/`CloseDesktop`）的边界列表中排除，保留事件驱动与 250ms 节流兜底。
+
 
 
 
