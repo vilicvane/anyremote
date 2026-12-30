@@ -925,7 +925,11 @@ pub async fn activate_remote_tray_icon(
     click: TrayClick,
 ) -> Result<(), String> {
     crate::host::authorize(&view, None)?;
-    dispatch_tray_activation(app, icon_id, click.into(), None).await
+    let mut pt = POINT::default();
+    // SAFETY: reads current physical pointer coordinates at click time before
+    // the remote round-trip so context popups anchor at the clicked position.
+    let click_pos = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| [pt.x, pt.y]);
+    dispatch_tray_activation(app, icon_id, click.into(), click_pos).await
 }
 
 #[cfg(test)]

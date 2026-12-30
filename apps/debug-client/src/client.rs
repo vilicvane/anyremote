@@ -1448,6 +1448,7 @@ impl Client {
             && !self.viewport.failed()
             && !self.view.viewer.is_app_fullscreen()
             && !self.view.viewer.is_floating_overlay()
+            && !self.view.viewer.is_transient_popup()
             && !self.view.viewer.fixed_source_size()
             && !self.view.viewer.in_remote_resize()
             && !self.view.viewer.has_resize_anchor()
@@ -1511,6 +1512,10 @@ impl Client {
         if self.view.picture.presented(header) && self.defer_window_focus {
             if crate::uac_view::take_recent_uac_foreground_handoff() {
                 self.view.viewer.show_mapping();
+            } else if self.view.viewer.is_transient_popup()
+                || self.view.viewer.is_floating_overlay()
+            {
+                self.view.viewer.show_background_topmost();
             } else {
                 self.view.viewer.show_background_if_hidden();
             }

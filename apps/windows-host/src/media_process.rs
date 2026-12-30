@@ -44,6 +44,7 @@ use windows::{
 /// headroom for on-demand worker startup plus D3D11/WGC/MFT initialization
 /// during multi-process application launches (such as Electron/Chromium).
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -346,6 +347,13 @@ impl MediaProcess {
         worker
     }
 
+    #[cfg(test)]
+    pub(crate) fn stall_config_test_worker() -> Self {
+        let mut worker = tests::worker("stall_config");
+        tests::ready(&mut worker);
+        worker
+    }
+
     pub(crate) fn new(
         software: bool,
         diagnostics: bool,
@@ -540,8 +548,13 @@ impl MediaProcess {
         let attachment = scene.as_ref().map(|scene| scene.identity.id);
         self.output
             .retain(|output| Some(output.attachment()) == attachment);
+        let timeout = if scene.is_none() {
+            self.timeout.min(TEARDOWN_TIMEOUT)
+        } else {
+            self.timeout
+        };
         self.desired = Some(scene.clone());
-        self.progress.queue(scene, Instant::now() + self.timeout);
+        self.progress.queue(scene, Instant::now() + timeout);
         self.dispatch_scene()
     }
 
@@ -630,6 +643,34 @@ impl MediaProcess {
     pub(crate) fn has_pending_work(&self) -> bool {
         self.failure.is_none()
             && (!self.output.is_empty() || self.shared.dirty.load(Ordering::Acquire))
+    }
+
+    /// True only when this worker is healthy, initialized, and has no
+    /// in-flight or queued scene configuration (such as a retiring WGC
+    /// `Configure(None)` teardown that may still be closing a destroyed HWND).
+    pub(crate) fn is_idle(&self) -> bool {
+        self.failure.is_none()
+            && self.ready
+            && !self.shutdown_started
+            && !self.exited
+            && self.progress.configure.is_none()
+            && self.progress.queued.is_none()
+            && self.progress.busy.is_none()
+            && !self.heartbeat.as_ref().is_some_and(|hb| hb.is_busy())
+    }
+
+    /// True once a failed worker's terminated child process has actually
+    /// exited so its route slot can safely be reclaimed.
+    pub(crate) fn is_reclaimable_failed(&mut self) -> bool {
+        if self.failure.is_none() {
+            return false;
+        }
+        if !self.exited
+            && let Ok(Some(_)) = self.child.try_wait()
+        {
+            self.exited = true;
+        }
+        self.exited
     }
 
     pub(crate) fn take(&mut self) -> Result<Option<Output>> {

@@ -918,7 +918,7 @@ impl Client {
                 .native_selection
                 .is_some_and(|id| Some(id) == self.view.attachment)
         {
-            if self.view.viewer.is_floating_overlay() {
+            if self.view.viewer.is_floating_overlay() || self.view.viewer.is_transient_popup() {
                 self.view.viewer.show_background_topmost();
             } else {
                 self.view.viewer.show_background();
@@ -1211,7 +1211,7 @@ impl Client {
                 // Selection is confirmed separately. Showing a second window
                 // must never start sending it input before the selection ACK.
                 if !self.defer_window_focus {
-                    if view.viewer.is_floating_overlay() {
+                    if view.viewer.is_floating_overlay() || view.viewer.is_transient_popup() {
                         view.viewer.show_background_topmost();
                     } else {
                         view.viewer.show_background();
@@ -1894,6 +1894,8 @@ impl Client {
                         } else {
                             view.viewer.show_background_topmost();
                         }
+                    } else if view.viewer.is_transient_popup() {
+                        view.viewer.show_background_topmost();
                     } else if focus_related && !defer_focus {
                         view.viewer.show_mapping();
                     } else if focus_related {

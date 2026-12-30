@@ -1960,10 +1960,17 @@ impl Viewer {
                         } else {
                             [rect.left, rect.top, rect.right, rect.bottom]
                         };
-                        let w = i32::try_from(crop.size[0]).unwrap_or(1).max(1);
-                        let h = i32::try_from(crop.size[1]).unwrap_or(1).max(1);
-                        let x = rect.left.clamp(bounds[0], (bounds[2] - w).max(bounds[0]));
-                        let y = rect.top.clamp(bounds[1], (bounds[3] - h).max(bounds[1]));
+                        let [x, y, w, h] = if self.state.transient_popup.get()
+                            && let Some(anchor) = self.state.transient_popup_anchor.get()
+                        {
+                            compute_transient_popup_rect(anchor, crop.size, bounds)
+                        } else {
+                            let w = i32::try_from(crop.size[0]).unwrap_or(1).max(1);
+                            let h = i32::try_from(crop.size[1]).unwrap_or(1).max(1);
+                            let x = rect.left.clamp(bounds[0], (bounds[2] - w).max(bounds[0]));
+                            let y = rect.top.clamp(bounds[1], (bounds[3] - h).max(bounds[1]));
+                            [x, y, w, h]
+                        };
                         let previous = self.state.exact_video_resize.replace(true);
                         let _ = SetWindowPos(
                             self.hwnd,
@@ -2288,6 +2295,7 @@ impl Viewer {
                 [0, 0]
             }
         });
+        self.state.transient_popup_anchor.set(Some(anchor));
         // SAFETY: updates styles and bounds of this thread's own hidden popup HWND.
         unsafe {
             let style = (WS_POPUP | WS_CLIPCHILDREN).0 as i32;
@@ -2320,7 +2328,16 @@ impl Viewer {
             } else {
                 GetDpiForWindow(self.hwnd).max(96)
             };
-            let extent = viewport::local_client_extent(window, dpi);
+            // DirectComposition presents transient popups 1:1 to incoming remote
+            // client pixels (`crop.size`). Size the initial hidden HWND to the
+            // same physical client extent so frame 1 does not flash or shift
+            // when `sync_remote_driven_frame` aligns the window.
+            let extent = [
+                (i64::from(window.geometry.client[2]) - i64::from(window.geometry.client[0]))
+                    .clamp(1, 16384) as u32,
+                (i64::from(window.geometry.client[3]) - i64::from(window.geometry.client[1]))
+                    .clamp(1, 16384) as u32,
+            ];
             let [x, y, w, h] = compute_transient_popup_rect(
                 anchor,
                 extent,
@@ -2516,6 +2533,8 @@ impl Viewer {
         let _scope = self.state.enter();
         if actual == current
             || actual.contains(&0)
+            || self.state.transient_popup.get()
+            || self.state.floating_frameless.get()
             || self.state.is_app_fullscreen()
             || self.state.modal_depth.get() != 0
             || self.state.remote_resize.get().is_some()
@@ -3103,6 +3122,7 @@ impl Viewer {
         self.state.remote_resize.set(None);
         self.state.resize_anchor.set(None);
         self.state.mapped_view.set(None);
+        self.state.transient_popup_anchor.set(None);
         self.state.presented.take();
         // SAFETY: the viewer owns its top-level window on this GUI thread.
         unsafe {
@@ -3222,6 +3242,7 @@ impl Viewer {
         self.state.last_frame_click.set(None);
         self.state.resize_anchor.set(None);
         self.state.mapped_view.set(None);
+        self.state.transient_popup_anchor.set(None);
         self.state.presented.take();
         layout::changed();
         // SAFETY: cancels capture/modal state only on this GUI thread's owned HWND.
@@ -3772,5 +3793,73 @@ mod tests {
             compute_transient_popup_rect([100, 100], [5000, 3000], monitor),
             [0, 0, 2880, 1920]
         );
+    }
+
+    #[test]
+    fn transient_popup_reanchors_on_remote_frame_resize_and_ignores_native_frame_sync() {
+        let anchor = [2650, 1880];
+        record_tray_popup_anchor(anchor);
+
+        let mut source = test_support::window(false, 1);
+        source.transient_popup = true;
+        source.frame = Some(anyremote_session::WindowFrame {
+            system_caption: false,
+            can_minimize: false,
+            can_maximize: false,
+            can_resize: false,
+        });
+        source.monitor_dpi = 96;
+        source.geometry.window = [2078, 1586, 2278, 1686];
+        source.geometry.client = [2078, 1586, 2278, 1686];
+
+        let viewer = Viewer::create(true, true, None, OverlayKind::TransientPopup).unwrap();
+        viewer.configure_mapping(55, &source).unwrap();
+        assert_eq!(viewer.state.transient_popup_anchor.get(), Some(anchor));
+
+        let initial_rect = || {
+            let mut rect = RECT::default();
+            // SAFETY: read-only rect query on this test thread's owned hidden popup HWND.
+            unsafe { GetWindowRect(viewer.hwnd(), &mut rect) }.unwrap();
+            rect
+        };
+        let before = initial_rect();
+        assert_eq!(
+            (before.right - before.left, before.bottom - before.top),
+            (200, 100)
+        );
+
+        // `sync_source_frame` and `accept_native_size` must never overwrite a
+        // transient popup's anchored bounds with standard window frame sizing.
+        let mut updated = source.clone();
+        updated.geometry.client = [2078, 1586, 2412, 1836];
+        viewer.sync_source_frame(&updated).unwrap();
+        let after_frame_sync = initial_rect();
+        assert_eq!(
+            (
+                after_frame_sync.left,
+                after_frame_sync.top,
+                after_frame_sync.right,
+                after_frame_sync.bottom
+            ),
+            (before.left, before.top, before.right, before.bottom)
+        );
+
+        // When the real video frame arrives at final menu size (334x250),
+        // `sync_remote_driven_frame` must re-anchor to the original click point
+        // rather than growing downward/rightward from the old top-left corner.
+        let mut header = test_support::header(55, 1);
+        header.size = [334, 250];
+        let crop = Crop {
+            origin: [0, 0],
+            size: [334, 250],
+        };
+        viewer.sync_remote_driven_frame(&header, crop);
+        let after = initial_rect();
+        assert_eq!(
+            (after.right - after.left, after.bottom - after.top),
+            (334, 250)
+        );
+        // Bottom edge stays pinned near the anchor instead of shifting downward past `before.bottom`.
+        assert_eq!(after.bottom, before.bottom);
     }
 }

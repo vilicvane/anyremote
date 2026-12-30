@@ -509,3 +509,43 @@ fn steady_state_delta_frames_suppress_redundant_control_mapping_events() {
 
     routes.shutdown();
 }
+
+#[test]
+fn acquire_skips_busy_teardown_slot_and_reclaims_exited_failed_slot() {
+    let stalled = Rc::new(RefCell::new(MediaProcess::stall_config_test_worker()));
+    let idle = Rc::new(RefCell::new(MediaProcess::idle_test_worker()));
+    let mut routes = Routes::new(stalled.clone(), true, false, 0);
+    routes.add_test_worker(idle.clone());
+
+    // Simulate a retired slot whose WGC `Configure(None)` teardown is still in flight.
+    routes.bind(1, &stalled).unwrap();
+    stalled.borrow_mut().set_scene(None).unwrap();
+    routes.retire(1);
+    assert!(!stalled.borrow().is_idle());
+    assert!(idle.borrow().is_idle());
+
+    // The next attachment must skip the busy teardown slot and pick the idle worker.
+    let picked = routes.acquire().unwrap();
+    assert!(
+        Rc::ptr_eq(&picked, &idle),
+        "acquire must not reuse a slot still running Configure(None) teardown"
+    );
+
+    // Once a failed slot's process has exited, acquire reclaims it instead of leaking capacity.
+    routes.slots[0].failed = true;
+    let _ = stalled.borrow_mut().shutdown();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !stalled.borrow_mut().is_reclaimable_failed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stalled.borrow_mut().is_reclaimable_failed());
+    let picked_again = routes.acquire().unwrap();
+    assert!(Rc::ptr_eq(&picked_again, &idle));
+    assert_eq!(
+        routes.slots.len(),
+        1,
+        "confirmed-exited failed slot should be reclaimed"
+    );
+
+    routes.shutdown();
+}

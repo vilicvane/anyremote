@@ -1056,6 +1056,12 @@ impl InputController {
             Err(Error::Closed | Error::StaleTarget) => false,
             Err(error) => return Err(error),
         };
+        // SAFETY: read-only visibility query on the retained origin HWND.
+        // Chrome/Electron hide (`ShowWindow(SW_HIDE)`) a 1-tab window when
+        // merging it into a sibling tab strip BEFORE transferring foreground
+        // or calling `DestroyWindow`, so `origin_live` is transiently true
+        // while `origin_visible` is already false.
+        let origin_visible = origin_live && unsafe { IsWindowVisible(origin.hwnd()).as_bool() };
         let owns_sibling_window = |hwnd: HWND| {
             if origin_live {
                 origin.owns_thread_capture(hwnd)
@@ -1109,7 +1115,7 @@ impl InputController {
         //    app-driven SetWindowPos + live capture, e.g. 1-tab window drag,
         //    including maximized drag-to-restore while WS_MAXIMIZE is still
         //    clearing or once restored).
-        if origin_live
+        if origin_visible
             && current.foreground
             && foreground == origin.hwnd()
             && current.visible
@@ -1170,7 +1176,7 @@ impl InputController {
             // Brief foreground gap while a same-thread sibling closes/re-docks
             // back into the original root window (GetForegroundWindow() is
             // transiently NULL while our UI thread holds active/capture state).
-            if origin_live
+            if origin_visible
                 && foreground.0.is_null()
                 && current.visible
                 && current.enabled
@@ -1182,18 +1188,20 @@ impl InputController {
             {
                 return Ok(Some(ThreadDragOwner::SourcePending));
             }
-            // Dead-origin null-foreground transition: the origin HWND just
-            // closed mid-drag (e.g. a 1-tab window merging into a sibling tab
-            // strip) and foreground/active are transiently NULL (or still
-            // pointing at the dying origin) while the exact same live process
-            // & UI thread transfers activation and capture to a sibling. Any
-            // foreign foreground or capture is rejected at once.
-            if !origin_live
+            // Hidden- or dead-origin transition: the origin HWND just hid or
+            // closed mid-drag (e.g. a 1-tab Chrome window merging into a
+            // sibling tab strip calls `ShowWindow(SW_HIDE)` before activating
+            // the sibling or calling `DestroyWindow`), so foreground/active
+            // may still point at the hidden origin or transiently be NULL while
+            // the exact same live process & UI thread transfers capture to a
+            // sibling. Any foreign foreground or capture is rejected at once.
+            if !origin_visible
                 && origin.process_alive()
                 && (foreground.0.is_null() || foreground == origin.hwnd())
                 && (fg_gui.hwndCapture.0.is_null()
                     || fg_gui.hwndCapture == origin.hwnd()
-                    || origin.owns_cleanup_thread_capture(fg_gui.hwndCapture)?)
+                    || (origin_live && belongs(origin.hwnd(), fg_gui.hwndCapture))
+                    || owns_sibling_window(fg_gui.hwndCapture)?)
             {
                 return Ok(Some(ThreadDragOwner::SiblingPending(HWND::default())));
             }
@@ -3994,8 +4002,13 @@ mod tests {
         second.expect("second cancel_pointer must succeed once sibling processes Escape");
     }
 
+    static CONTROLLER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn dead_origin_retains_same_thread_sibling_ownership_and_rejects_foreign_windows() {
+        let _guard = CONTROLLER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
         use windows::core::w;
 
@@ -4104,5 +4117,127 @@ mod tests {
             classification.is_ok(),
             "dead-origin thread_drag_owner must not fail with Closed: {classification:?}"
         );
+    }
+
+    #[test]
+    fn hidden_origin_during_tab_merge_classifies_as_sibling_pending_instead_of_none() {
+        let _guard = CONTROLLER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use windows::{
+            Win32::UI::{
+                Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SW_HIDE, SetForegroundWindow, ShowWindow,
+                    WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        let tracker = WindowTracker::new().unwrap();
+        // SAFETY: creates two visible same-thread test windows on this desktop
+        // and destroys them before returning.
+        let (origin, sibling) = unsafe {
+            let origin = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("hidden-merge-origin"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                -10_000,
+                -10_000,
+                200,
+                160,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let sibling = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("hidden-merge-sibling"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                -9_700,
+                -10_000,
+                200,
+                160,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = SetForegroundWindow(origin);
+            (origin, sibling)
+        };
+
+        let tracked = tracker.track(origin).unwrap();
+        let original = tracked.snapshot().unwrap();
+        let mut controller = InputController::new(tracked.clone()).unwrap();
+        let scope = ClickReset::new(
+            controller.keyboard.backend().click_reset.clone(),
+            ClickTarget::Window(original.id),
+        );
+        controller
+            .keyboard(1, &[KeyboardEvent::KeyboardReset { epoch: 1 }])
+            .unwrap();
+        drop(scope);
+        controller.pointer_targets.push((
+            Button::Left,
+            PointerTarget::Window(tracked.clone(), WindowMotion::new(&original)),
+        ));
+        struct NoopButtons;
+        impl anyremote_input::ButtonBackend for NoopButtons {
+            type Error = std::convert::Infallible;
+            fn insert(&mut self, _: Button, _: bool) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        controller
+            .buttons
+            .set(Button::Left, true, &mut NoopButtons)
+            .unwrap();
+
+        // Simulate Chrome hiding the 1-tab window (`SW_HIDE`) while keeping the
+        // HWND alive and transferring capture to the sibling tab-strip window.
+        // SAFETY: updates only this test thread's own test windows.
+        unsafe {
+            SetCapture(sibling);
+            let _ = ShowWindow(origin, SW_HIDE);
+        }
+
+        // `tracked.validate()` is still Ok(()) because `origin` was hidden, not destroyed.
+        assert!(tracked.validate().is_ok());
+        // Pass stale `original` (visible=true, foreground=true) just as
+        // `try_retire_active_retaining_drag` does when Catalog retires the hidden root.
+        let classification = controller.thread_drag_owner(&original, &original);
+        // SAFETY: check whether foreground stayed on this test thread or moved externally.
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_is_ours = fg.0.is_null() || fg == origin || fg == sibling;
+
+        controller
+            .buttons
+            .set(Button::Left, false, &mut NoopButtons)
+            .unwrap();
+        controller.pointer_targets.clear();
+        // SAFETY: cleans up capture and destroys both test windows.
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = DestroyWindow(origin);
+            let _ = DestroyWindow(sibling);
+        }
+
+        let owner = classification.expect("hidden-origin thread_drag_owner must succeed");
+        if fg_is_ours {
+            assert!(
+                matches!(
+                    owner,
+                    Some(ThreadDragOwner::SiblingActive(_) | ThreadDragOwner::SiblingPending(_))
+                ),
+                "hidden origin with same-thread sibling capture must classify as sibling drag, got {owner:?}"
+            );
+        }
     }
 }

@@ -113,6 +113,47 @@ impl Routes {
     }
 
     pub(super) fn acquire(&mut self) -> Result<Rc<RefCell<MediaProcess>>> {
+        // Reclaim failed slots only once their terminated child process has
+        // actually exited so a transient WGC Close() hang on one retired window
+        // never permanently leaks route capacity.
+        self.slots.retain(|slot| {
+            !(slot.failed
+                && slot.attachment.is_none()
+                && slot.worker.borrow_mut().is_reclaimable_failed())
+        });
+
+        // Prefer a genuinely idle slot whose previous `Configure(None)`
+        // teardown has already completed. Reusing a slot still executing WGC
+        // teardown would queue the new window behind a potentially hung Close().
+        if let Some(slot) = self.slots.iter().find(|slot| {
+            slot.attachment.is_none() && !slot.failed && slot.worker.borrow().is_idle()
+        }) {
+            return Ok(slot.worker.clone());
+        }
+
+        if self.slots.len() < MAX_VIEWS {
+            let worker = Rc::new(RefCell::new(MediaProcess::new(
+                self.software,
+                self.diagnostics,
+                self.thread_id,
+                WAKE,
+            )?));
+            if self.rate_scale_pct != 100 {
+                let _ = worker.borrow_mut().set_bitrate_scale(self.rate_scale_pct);
+            }
+            if self.video_codec != anyremote_session::media::VideoCodec::H264 {
+                let _ = worker.borrow_mut().set_video_codec(self.video_codec);
+            }
+            self.slots.push(Slot {
+                worker: worker.clone(),
+                attachment: None,
+                failed: false,
+                pending: None,
+                last_control_mapping: None,
+            });
+            return Ok(worker);
+        }
+
         if let Some(slot) = self
             .slots
             .iter()
@@ -120,30 +161,8 @@ impl Routes {
         {
             return Ok(slot.worker.clone());
         }
-        ensure!(
-            self.slots.len() < MAX_VIEWS,
-            "capture process capacity reached; failed slots require host restart"
-        );
-        let worker = Rc::new(RefCell::new(MediaProcess::new(
-            self.software,
-            self.diagnostics,
-            self.thread_id,
-            WAKE,
-        )?));
-        if self.rate_scale_pct != 100 {
-            let _ = worker.borrow_mut().set_bitrate_scale(self.rate_scale_pct);
-        }
-        if self.video_codec != anyremote_session::media::VideoCodec::H264 {
-            let _ = worker.borrow_mut().set_video_codec(self.video_codec);
-        }
-        self.slots.push(Slot {
-            worker: worker.clone(),
-            attachment: None,
-            failed: false,
-            pending: None,
-            last_control_mapping: None,
-        });
-        Ok(worker)
+
+        anyhow::bail!("capture process capacity reached; failed slots require host restart");
     }
 
     pub(super) fn bind(
