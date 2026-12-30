@@ -995,6 +995,10 @@
 
 279. [user] 反馈窗口模式下 Chrome 任务栏预览有多媒体控制按键而 QQ 音乐没有（桌面模式里反而是 QQ 音乐有）。[agent] 现场探针证实 Windows SMTC 为 QQ 音乐上报的 `SourceAppUserModelId` 是其开始菜单快捷方式 `QQ音乐.lnk` 上的 `Tencent.QQMusic`，而其窗口无显式 `PKEY_AppUserModel_ID`、`app_group_id` 仅按 `QQMusic.exe` 路径生成，导致 [media_controls.rs](../../apps/windows-host/src/media_controls.rs) 既未匹配 `app_group_id` 也未匹配可执行文件名。现于 [media_controls.rs](../../apps/windows-host/src/media_controls.rs) 增加通用的开始菜单 `.lnk` `PKEY_AppUserModel_ID -> IShellLinkW::GetPath` 缓存索引（按规范路径和文件名匹配）及标准 Win32 `Company.Product` 点分 AUMID 词段回退匹配（排除泛词），补齐单元测试。
 
+--- 4701f52 ---
+
+280. [user] 反馈宿主机重编新版宿主后，启动器设置入口没有显示小黄点，点进「本机被控」才有。[agent] 原因是 [launcher.tsx](../../apps/desktop/src/ui/launcher.tsx) 仅在初次挂载和 `local-server-changed`（只监听 `state/`）时读取 `serviceUpdateAvailable`，且 [server-panel.tsx](../../apps/desktop/src/ui/server-panel.tsx) 未将新快照的更新标记同步回 `Launcher`；已在 `Launcher` 中于窗口聚焦及重新显示/激活时合并去重刷新快照，并由 `ServerPanel` 同步 `serviceUpdateAvailable` 回 `Launcher`，补齐 vitest 回归测试。
+
 
 
 

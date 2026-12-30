@@ -34,11 +34,13 @@ export function ServerPanel({
   localServer,
   showRemotes = false,
   onSelectTab,
+  onServiceUpdateChange,
   close,
 }: {
   localServer: LocalServerGateway;
   showRemotes?: boolean;
   onSelectTab: (tab: SettingsTab) => void;
+  onServiceUpdateChange?: (available: boolean) => void;
   close: () => void;
 }) {
   const { t } = useI18n();
@@ -70,6 +72,13 @@ export function ServerPanel({
       setListenAddress(next.config.listenAddress);
     }
   }
+
+  useEffect(() => {
+    if (!snapshot) return;
+    onServiceUpdateChange?.(
+      Boolean(snapshot.exclusiveReadiness.serviceUpdateAvailable),
+    );
+  }, [snapshot, onServiceUpdateChange]);
 
   useLayoutEffect(() => {
     liveRef.current = true;

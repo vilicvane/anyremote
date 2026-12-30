@@ -2491,5 +2491,105 @@ describe('online pairing and unified local server panel', () => {
     await waitFor(() =>
       expect(screen.queryByText('本机被控服务需要更新')).toBeNull(),
     );
+
+    await user.click(screen.getByRole('button', { name: '返回搜索' }));
+    const settingsAfterUpdate = await screen.findByRole('button', {
+      name: '设置',
+    });
+    expect(settingsAfterUpdate.querySelector('.settings-badge-dot')).toBeNull();
+    expect(settingsAfterUpdate).not.toHaveAttribute(
+      'title',
+      expect.stringContaining('本机被控服务有可用更新'),
+    );
+  });
+
+  it('refreshes the settings update badge when the launcher regains focus or is reactivated', async () => {
+    const { replace, gateway, activate } = await setup();
+    let serverState: LocalServerSnapshot = {
+      config: {
+        enabled: true,
+        serverName: 'WORK-PC',
+        listenAddress: '0.0.0.0:24946',
+        allowAppAudio: true,
+        allowClipboardExchange: true,
+        allowPasskey: true,
+        exclusiveUser: 'alice',
+        exclusiveDomain: 'WORK-PC',
+      },
+      status: 'running',
+      statusDetail: '',
+      autoStartUserLogin: true,
+      serverFingerprint: '0123456789abcdef0123456789abcdef',
+      candidateAddresses: ['192.168.1.50:24946'],
+      activeClientCount: 0,
+      activePairing: null,
+      authorizedClients: [],
+      exclusiveReadiness: {
+        serviceInstalled: true,
+        serviceRunning: true,
+        credentialConfigured: true,
+        rdsServiceAvailable: true,
+        rdsAllowed: true,
+        ready: true,
+        hostBinaryFound: true,
+        tipRegistered: true,
+        serviceUpdateAvailable: false,
+        serviceUpdateReasons: [],
+        installedHostVersion: '0.1.0',
+        installedHostBuild: 'abc1234',
+        bundledAppVersion: '0.1.0',
+      },
+    };
+    const localServer: LocalServerGateway = {
+      snapshot: vi.fn(async () => serverState),
+      saveConfig: vi.fn(async () => serverState),
+      generatePairingCode: vi.fn(async () => serverState),
+      clearPairingCode: vi.fn(async () => serverState),
+      exportPairingBundle: vi.fn(async () => null),
+      revokeClient: vi.fn(async () => serverState),
+      disconnectClients: vi.fn(async () => serverState),
+      controlSession: vi.fn(async () => serverState),
+      setupService: vi.fn(async () => serverState),
+    };
+    Object.assign(gateway, { localServer });
+    replace(remoteDirectory);
+
+    const settingsButton = await screen.findByRole('button', { name: '设置' });
+    await waitFor(() => expect(localServer.snapshot).toHaveBeenCalledTimes(1));
+    expect(settingsButton.querySelector('.settings-badge-dot')).toBeNull();
+
+    serverState = {
+      ...serverState,
+      exclusiveReadiness: {
+        ...serverState.exclusiveReadiness,
+        serviceUpdateAvailable: true,
+        serviceUpdateReasons: ['binaries'],
+      },
+    };
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() =>
+      expect(
+        settingsButton.querySelector('.settings-badge-dot'),
+      ).not.toBeNull(),
+    );
+
+    serverState = {
+      ...serverState,
+      exclusiveReadiness: {
+        ...serverState.exclusiveReadiness,
+        serviceUpdateAvailable: false,
+        serviceUpdateReasons: [],
+      },
+    };
+    act(() => {
+      activate();
+    });
+
+    await waitFor(() =>
+      expect(settingsButton.querySelector('.settings-badge-dot')).toBeNull(),
+    );
   });
 });

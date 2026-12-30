@@ -571,16 +571,32 @@ export function Launcher({
   }, [syncStickyHeadings, groups.length, query, remotePage]);
 
   const [serverUpdateFlag, setServerUpdateFlag] = useState(false);
+  const refreshServerUpdateRef = useRef<
+    ((queueIfBusy?: boolean) => void) | null
+  >(null);
   const serverUpdateAvailable = Boolean(
     gateway.localServer && serverUpdateFlag,
   );
 
   useEffect(() => {
     const localServer = gateway.localServer;
-    if (!localServer) return;
+    if (!localServer) {
+      refreshServerUpdateRef.current = null;
+      return;
+    }
+
     let disposed = false;
+    let inFlight = false;
+    let rerun = false;
     let stop: (() => void) | undefined;
-    const refresh = () => {
+
+    const refresh = (queueIfBusy = false) => {
+      if (inFlight) {
+        if (queueIfBusy) rerun = true;
+        return;
+      }
+
+      inFlight = true;
       void localServer
         .snapshot()
         .then((snap) => {
@@ -590,23 +606,46 @@ export function Launcher({
             );
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+          if (!disposed && rerun) {
+            rerun = false;
+            refresh(false);
+          }
+        });
     };
-    refresh();
+
+    const onFocus = () => refresh(false);
+    refreshServerUpdateRef.current = refresh;
+    refresh(false);
+    window.addEventListener('focus', onFocus);
+
     if (localServer.subscribeChanged) {
       void localServer
-        .subscribeChanged(refresh)
+        .subscribeChanged(() => refresh(true))
         .then((unlisten) => {
           if (disposed) unlisten();
           else stop = unlisten;
         })
         .catch(() => {});
     }
+
     return () => {
       disposed = true;
+      if (refreshServerUpdateRef.current === refresh) {
+        refreshServerUpdateRef.current = null;
+      }
+      window.removeEventListener('focus', onFocus);
       stop?.();
     };
   }, [gateway.localServer]);
+
+  useEffect(() => {
+    if (launcherVisible) {
+      refreshServerUpdateRef.current?.(false);
+    }
+  }, [launcherVisible, activationCounter]);
 
   useEffect(() => {
     const localServer = gateway.localServer;
@@ -1191,6 +1230,7 @@ export function Launcher({
         localServer={gateway.localServer}
         showRemotes={!!profiles}
         onSelectTab={switchSettingsTab}
+        onServiceUpdateChange={setServerUpdateFlag}
         close={() => navigateRemotePage(null)}
       />
     );
