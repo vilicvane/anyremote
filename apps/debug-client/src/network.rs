@@ -147,6 +147,10 @@ pub enum Incoming {
         window_id: u64,
         placement: crate::embedded::MappedWindowPlacement,
     },
+    HintPopupAnchor {
+        window_id: u64,
+        anchor: crate::embedded::PopupAnchor,
+    },
     ApplyWindowPlacements {
         connection_id: u64,
         placements: Vec<(u64, crate::embedded::MappedWindowPlacement)>,

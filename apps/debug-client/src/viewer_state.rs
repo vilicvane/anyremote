@@ -55,7 +55,7 @@ pub(crate) struct NativeState {
     pub(super) drag_passthrough: Cell<bool>,
     pub(super) capture_carrier: Cell<bool>,
     pub(super) transient_popup: Cell<bool>,
-    pub(super) transient_popup_anchor: Cell<Option<[i32; 2]>>,
+    pub(super) transient_popup_anchor: Cell<Option<crate::embedded::PopupAnchor>>,
     pub(super) floating_overlay: Cell<bool>,
     pub(super) floating_frameless: Cell<bool>,
     pub(super) alpha_composed: Cell<bool>,

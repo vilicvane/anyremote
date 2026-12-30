@@ -775,6 +775,52 @@ impl MediaStream {
                 bound.origin = origin;
             }
         }
+        if surfaces.len() > 1
+            && let Some(root_bound) = surfaces.iter().find(|b| b.snapshot.id.value() == root_id)
+        {
+            let root_size = root_bound.image.size();
+            let root_rect = [
+                root_bound.origin[0],
+                root_bound.origin[1],
+                root_bound.origin[0].saturating_add(root_size[0] as i32),
+                root_bound.origin[1].saturating_add(root_size[1] as i32),
+            ];
+            let mut clipped = Vec::with_capacity(surfaces.len());
+            for mut bound in surfaces {
+                if bound.snapshot.id.value() == root_id {
+                    clipped.push(bound);
+                    continue;
+                }
+                let size = bound.image.size();
+                let layer_rect = [
+                    bound.origin[0],
+                    bound.origin[1],
+                    bound.origin[0].saturating_add(size[0] as i32),
+                    bound.origin[1].saturating_add(size[1] as i32),
+                ];
+                let monitor = native::rect_monitor_rect(layer_rect);
+                let Some((clip_origin, clip_size)) =
+                    clip_non_root_layer_rect(root_rect, monitor, bound.origin, size)
+                else {
+                    continue;
+                };
+                if clip_origin != bound.origin || clip_size != bound.image.size() {
+                    if let Some((image, origin)) = crate::compositor::clip_layer(
+                        &bound.image,
+                        bound.origin,
+                        clip_size,
+                        clip_origin,
+                    )? {
+                        bound.image = image;
+                        bound.origin = origin;
+                    } else {
+                        continue;
+                    }
+                }
+                clipped.push(bound);
+            }
+            surfaces = clipped;
+        }
         let keep = composable_surface_indices(
             root_id,
             &surfaces
@@ -1016,6 +1062,64 @@ pub(crate) fn has_valid_surface_geometry(snapshot: &WindowSnapshot) -> bool {
         && snapshot.client.height() > 0
 }
 
+/// Maximum shadow/border overhang (in physical pixels) past a root window edge
+/// that is trimmed back to the root boundary so edge-hugging overlays such as
+/// Chrome's `StatusBubbleViews` never flap the composed encoder canvas size.
+const POPUP_EDGE_BLEED_PX: i64 = 4;
+
+/// Clip a non-root owned popup layer to its own nearest monitor (`rcMonitor`)
+/// so pixels outside any physical display are excluded, and trim the `<= 4 px`
+/// shadow-ring exception where a layer straddles the root window edge (such as
+/// Chrome's `StatusBubbleViews` overhanging 2 px into the taskbar), while
+/// preserving genuine popups and adjacent-monitor menus intact.
+fn clip_non_root_layer_rect(
+    root_rect: [i32; 4],
+    layer_monitor: Option<[i32; 4]>,
+    layer_origin: [i32; 2],
+    layer_size: [u32; 2],
+) -> Option<([i32; 2], [u32; 2])> {
+    if layer_size[0] == 0 || layer_size[1] == 0 {
+        return None;
+    }
+    let mut bounds = [
+        i64::from(layer_origin[0]),
+        i64::from(layer_origin[1]),
+        i64::from(layer_origin[0]) + i64::from(layer_size[0]),
+        i64::from(layer_origin[1]) + i64::from(layer_size[1]),
+    ];
+    let root = root_rect.map(i64::from);
+    if let Some(mon) = layer_monitor.map(|r| r.map(i64::from)) {
+        bounds[0] = bounds[0].max(mon[0]);
+        bounds[1] = bounds[1].max(mon[1]);
+        bounds[2] = bounds[2].min(mon[2]);
+        bounds[3] = bounds[3].min(mon[3]);
+    }
+    for axis in 0..2 {
+        let (lo, hi) = (axis, axis + 2);
+        if bounds[lo] < root[lo]
+            && root[lo] - bounds[lo] <= POPUP_EDGE_BLEED_PX
+            && bounds[hi] > root[lo]
+        {
+            bounds[lo] = root[lo];
+        }
+        if bounds[hi] > root[hi]
+            && bounds[hi] - root[hi] <= POPUP_EDGE_BLEED_PX
+            && bounds[lo] < root[hi]
+        {
+            bounds[hi] = root[hi];
+        }
+    }
+    let width = bounds[2] - bounds[0];
+    let height = bounds[3] - bounds[1];
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((
+        [bounds[0] as i32, bounds[1] as i32],
+        [width as u32, height as u32],
+    ))
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceBoundsItem {
     id: u64,
@@ -1251,6 +1355,55 @@ mod tests {
         assert!(
             composable_surface_indices(1, &[nearby_popup, empty_root], VideoCodec::H264).is_empty(),
             "root with transiently empty client/window geometry defers frame instead of failing validation"
+        );
+    }
+
+    #[test]
+    fn non_root_layer_clips_chrome_status_bubble_overhang_without_resizing_canvas() {
+        let monitor = Some([0, 0, 2880, 1920]);
+        let maximized_root = [0, 0, 2880, 1824];
+
+        // Chrome StatusBubbleViews overhanging 1px off-monitor left and 2px into taskbar.
+        assert_eq!(
+            clip_non_root_layer_rect(maximized_root, monitor, [-1, 1790], [400, 36]),
+            Some(([0, 1790], [399, 34]))
+        );
+        // Right-edge + bottom-edge shadow overhang.
+        assert_eq!(
+            clip_non_root_layer_rect(maximized_root, monitor, [2481, 1790], [401, 36]),
+            Some(([2481, 1790], [399, 34]))
+        );
+        // Genuine tall context menu extending 76px into taskbar stays intact.
+        assert_eq!(
+            clip_non_root_layer_rect(maximized_root, monitor, [2500, 1500], [300, 400]),
+            Some(([2500, 1500], [300, 400]))
+        );
+        // Tall menu overhanging right monitor edge by 2px is clipped to monitor edge only.
+        assert_eq!(
+            clip_non_root_layer_rect(maximized_root, monitor, [2582, 1500], [300, 400]),
+            Some(([2582, 1500], [298, 400]))
+        );
+        // Completely off-monitor popup is dropped cleanly.
+        assert_eq!(
+            clip_non_root_layer_rect(maximized_root, monitor, [-400, 100], [200, 100]),
+            None
+        );
+        // Adjacent-monitor popup on a multi-monitor host uses its own monitor rect and stays intact.
+        let left_monitor = Some([-1920, 0, 0, 1080]);
+        assert_eq!(
+            clip_non_root_layer_rect(maximized_root, left_monitor, [-300, 500], [280, 400]),
+            Some(([-300, 500], [280, 400]))
+        );
+
+        // Non-maximized floating root: 1-2px edge overhang is trimmed; disjoint tooltip is untouched.
+        let floating_root = [100, 100, 1500, 1000];
+        assert_eq!(
+            clip_non_root_layer_rect(floating_root, monitor, [99, 966], [400, 36]),
+            Some(([100, 966], [399, 34]))
+        );
+        assert_eq!(
+            clip_non_root_layer_rect(floating_root, monitor, [1505, 500], [200, 40]),
+            Some(([1505, 500], [200, 40]))
         );
     }
 }

@@ -93,23 +93,6 @@ struct FrameGesture {
 
 const UNMAP_COMMAND: usize = 0x1e10;
 
-static TRAY_POPUP_ANCHOR: std::sync::Mutex<Option<([i32; 2], std::time::Instant)>> =
-    std::sync::Mutex::new(None);
-
-/// Records the local physical screen position of a mirrored notification-area
-/// context click so the incoming remote tray context menu anchors right beside
-/// the clicked tray icon.
-pub fn record_tray_popup_anchor(point: [i32; 2]) {
-    let mut guard = TRAY_POPUP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((point, std::time::Instant::now()));
-}
-
-fn take_tray_popup_anchor() -> Option<[i32; 2]> {
-    let mut guard = TRAY_POPUP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
-    let (point, recorded_at) = guard.take()?;
-    (recorded_at.elapsed() <= std::time::Duration::from_secs(5)).then_some(point)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayKind {
     None,
@@ -135,25 +118,82 @@ impl OverlayKind {
     }
 }
 
-fn compute_transient_popup_rect(anchor: [i32; 2], size: [u32; 2], monitor: [i32; 4]) -> [i32; 4] {
+fn translate_axis(
+    remote_lo: i32,
+    remote_hi: i32,
+    remote_anchor: i32,
+    local_anchor: i32,
+    mon_lo: i32,
+    mon_hi: i32,
+) -> (i32, i32) {
+    let mon_len = (i64::from(mon_hi) - i64::from(mon_lo)).max(1);
+    let len = (i64::from(remote_hi) - i64::from(remote_lo)).clamp(1, mon_len);
+    let direct_lo = i64::from(local_anchor) + (i64::from(remote_lo) - i64::from(remote_anchor));
+    let mirror_lo = i64::from(local_anchor) - (i64::from(remote_hi) - i64::from(remote_anchor));
+    let overflow = |lo: i64| -> i64 {
+        let hi = lo + len;
+        (i64::from(mon_lo) - lo).max(0) + (hi - i64::from(mon_hi)).max(0)
+    };
+    let chosen = if overflow(mirror_lo) < overflow(direct_lo) {
+        mirror_lo
+    } else {
+        direct_lo
+    };
+    let max_lo = (i64::from(mon_hi) - len).max(i64::from(mon_lo));
+    (chosen.clamp(i64::from(mon_lo), max_lo) as i32, len as i32)
+}
+
+/// Place a remote transient popup on the local monitor by translating its native
+/// offset relative to the clicked remote tray anchor onto the local anchor,
+/// mirroring on any axis where the opposite side overflows strictly less, then
+/// clamping inside `monitor`. Falls back to centered-above `anchor.local` when
+/// no remote click anchor is available.
+fn translate_transient_popup_rect(
+    remote_rect: [i32; 4],
+    anchor: crate::embedded::PopupAnchor,
+    monitor: [i32; 4],
+) -> [i32; 4] {
     let [ml, mt, mr, mb] = monitor;
-    let mw = (mr - ml).max(1);
-    let mh = (mb - mt).max(1);
-    let w = (i32::try_from(size[0]).unwrap_or(mw)).clamp(1, mw);
-    let h = (i32::try_from(size[1]).unwrap_or(mh)).clamp(1, mh);
-    let x = if anchor[0].saturating_add(w) <= mr {
-        anchor[0]
-    } else {
-        anchor[0].saturating_sub(w)
+    if let Some([rx, ry]) = anchor.remote {
+        let (x, w) = translate_axis(remote_rect[0], remote_rect[2], rx, anchor.local[0], ml, mr);
+        let (y, h) = translate_axis(remote_rect[1], remote_rect[3], ry, anchor.local[1], mt, mb);
+        return [x, y, w, h];
     }
-    .clamp(ml, (mr - w).max(ml));
-    let y = if anchor[1].saturating_sub(h) >= mt {
-        anchor[1].saturating_sub(h)
+    let mw = (i64::from(mr) - i64::from(ml)).max(1);
+    let mh = (i64::from(mb) - i64::from(mt)).max(1);
+    let w = (i64::from(remote_rect[2]) - i64::from(remote_rect[0])).clamp(1, mw);
+    let h = (i64::from(remote_rect[3]) - i64::from(remote_rect[1])).clamp(1, mh);
+    let max_x = (i64::from(mr) - w).max(i64::from(ml));
+    let x = (i64::from(anchor.local[0]) - w / 2).clamp(i64::from(ml), max_x);
+    let above = i64::from(anchor.local[1]) - h;
+    let below = i64::from(anchor.local[1]);
+    let overflow_y = |lo: i64| -> i64 {
+        let hi = lo + h;
+        (i64::from(mt) - lo).max(0) + (hi - i64::from(mb)).max(0)
+    };
+    let chosen_y = if overflow_y(below) < overflow_y(above) {
+        below
     } else {
-        anchor[1]
-    }
-    .clamp(mt, (mb - h).max(mt));
-    [x, y, w, h]
+        above
+    };
+    let max_y = (i64::from(mb) - h).max(i64::from(mt));
+    let y = chosen_y.clamp(i64::from(mt), max_y);
+    [x as i32, y as i32, w as i32, h as i32]
+}
+
+fn transient_popup_point_in_view(hwnd: HWND, local: [i32; 2]) -> bool {
+    let state = current();
+    let presented = state.presented.borrow();
+    let Some(picture) = presented.as_ref() else {
+        return true;
+    };
+    let Ok(extent) = client_extent(hwnd) else {
+        return true;
+    };
+    picture
+        .crop
+        .point(local, extent)
+        .is_some_and(|pt| crate::input_gate::in_view(pt, picture.size, &picture.scene))
 }
 
 pub enum Event {
@@ -331,7 +371,10 @@ fn layout_picture(hwnd: HWND) {
 }
 
 fn viewport_changed(hwnd: HWND) {
-    if current().exact_video_resize.get() {
+    if current().exact_video_resize.get()
+        || current().transient_popup.get()
+        || current().floating_overlay.get()
+    {
         return;
     }
     let Some(mut view) = current().mapped_view.get() else {
@@ -812,6 +855,13 @@ unsafe extern "system" fn surface_proc(
                 message,
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
             );
+            if down
+                && current().transient_popup.get()
+                && !transient_popup_point_in_view(hwnd, point(lparam))
+            {
+                enqueue(Event::DismissPopup);
+                return LRESULT(0);
+            }
             let button = match message {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Button::Left,
                 WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
@@ -1935,16 +1985,58 @@ impl Viewer {
         if (self.state.transient_popup.get() || self.state.floating_frameless.get())
             && !crop.size.contains(&0)
         {
-            if let Ok(live) = client_extent(self.hwnd)
-                && live != crop.size
-            {
-                // Keep frameless DirectComposition transient popups and overlays
-                // sized 1:1 to arriving remote pixels so neither shadow margins
-                // nor dynamic cards get clipped or padded.
-                // SAFETY: updates only this GUI thread's owned popup/overlay HWND.
-                unsafe {
-                    let mut rect = RECT::default();
-                    if GetWindowRect(self.hwnd, &mut rect).is_ok() {
+            // Keep frameless DirectComposition transient popups and overlays
+            // sized 1:1 to arriving remote pixels so neither shadow margins
+            // nor dynamic cards get clipped or padded; for transient popups
+            // also re-translate whenever the remote menu moves or resizes.
+            // SAFETY: updates only this GUI thread's owned popup/overlay HWND.
+            unsafe {
+                let mut rect = RECT::default();
+                if GetWindowRect(self.hwnd, &mut rect).is_ok() {
+                    let transient_anchor = self
+                        .state
+                        .transient_popup
+                        .get()
+                        .then(|| self.state.transient_popup_anchor.get())
+                        .flatten();
+                    let desired = if let Some(anchor) = transient_anchor {
+                        let monitor = MonitorFromPoint(
+                            POINT {
+                                x: anchor.local[0],
+                                y: anchor.local[1],
+                            },
+                            MONITOR_DEFAULTTONEAREST,
+                        );
+                        let mut info = MONITORINFO {
+                            cbSize: size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let bounds = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                            [
+                                info.rcMonitor.left,
+                                info.rcMonitor.top,
+                                info.rcMonitor.right,
+                                info.rcMonitor.bottom,
+                            ]
+                        } else {
+                            [rect.left, rect.top, rect.right, rect.bottom]
+                        };
+                        let remote_rect = if let Some((_, geometry, _)) = header.mapping.window() {
+                            let left =
+                                geometry.capture_origin[0].saturating_add(crop.origin[0] as i32);
+                            let top =
+                                geometry.capture_origin[1].saturating_add(crop.origin[1] as i32);
+                            [
+                                left,
+                                top,
+                                left.saturating_add(crop.size[0] as i32),
+                                top.saturating_add(crop.size[1] as i32),
+                            ]
+                        } else {
+                            [0, 0, crop.size[0] as i32, crop.size[1] as i32]
+                        };
+                        Some(translate_transient_popup_rect(remote_rect, anchor, bounds))
+                    } else if client_extent(self.hwnd).is_ok_and(|live| live != crop.size) {
                         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
                         let mut info = MONITORINFO {
                             cbSize: size_of::<MONITORINFO>() as u32,
@@ -1960,17 +2052,22 @@ impl Viewer {
                         } else {
                             [rect.left, rect.top, rect.right, rect.bottom]
                         };
-                        let [x, y, w, h] = if self.state.transient_popup.get()
-                            && let Some(anchor) = self.state.transient_popup_anchor.get()
-                        {
-                            compute_transient_popup_rect(anchor, crop.size, bounds)
-                        } else {
-                            let w = i32::try_from(crop.size[0]).unwrap_or(1).max(1);
-                            let h = i32::try_from(crop.size[1]).unwrap_or(1).max(1);
-                            let x = rect.left.clamp(bounds[0], (bounds[2] - w).max(bounds[0]));
-                            let y = rect.top.clamp(bounds[1], (bounds[3] - h).max(bounds[1]));
-                            [x, y, w, h]
-                        };
+                        let w = i32::try_from(crop.size[0]).unwrap_or(1).max(1);
+                        let h = i32::try_from(crop.size[1]).unwrap_or(1).max(1);
+                        let x = rect.left.clamp(bounds[0], (bounds[2] - w).max(bounds[0]));
+                        let y = rect.top.clamp(bounds[1], (bounds[3] - h).max(bounds[1]));
+                        Some([x, y, w, h])
+                    } else {
+                        None
+                    };
+                    if let Some([x, y, w, h]) = desired
+                        && [
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                        ] != [x, y, w, h]
+                    {
                         let previous = self.state.exact_video_resize.replace(true);
                         let _ = SetWindowPos(
                             self.hwnd,
@@ -2104,6 +2201,10 @@ impl Viewer {
 
     pub(crate) fn is_floating_overlay(&self) -> bool {
         self.state.floating_overlay.get()
+    }
+
+    pub(crate) fn is_remote_driven(&self) -> bool {
+        self.state.transient_popup.get() || self.state.floating_overlay.get()
     }
 
     pub(crate) fn is_no_activate_overlay(&self) -> bool {
@@ -2277,22 +2378,31 @@ impl Viewer {
             self.state.exact_video_resize.set(false);
             res?;
         }
-        viewport_changed(self.hwnd);
         Ok(())
+    }
+
+    pub(crate) fn set_transient_popup_anchor(&self, anchor: crate::embedded::PopupAnchor) {
+        self.state.transient_popup_anchor.set(Some(anchor));
     }
 
     fn configure_transient_popup(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
         let _scope = self.state.enter();
         popup::clear();
         self.state.transient_popup.set(true);
+        self.state.floating_overlay.set(false);
+        self.state.floating_frameless.set(false);
         self.state.frame.set(window.frame);
-        let anchor = take_tray_popup_anchor().unwrap_or_else(|| {
+        let anchor = self.state.transient_popup_anchor.get().unwrap_or_else(|| {
             let mut pt = POINT::default();
             // SAFETY: read-only cursor position query fallback on local desktop.
-            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            let local = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                 [pt.x, pt.y]
             } else {
                 [0, 0]
+            };
+            crate::embedded::PopupAnchor {
+                local,
+                remote: None,
             }
         });
         self.state.transient_popup_anchor.set(Some(anchor));
@@ -2305,8 +2415,8 @@ impl Viewer {
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, next_ex as i32);
             let monitor = MonitorFromPoint(
                 POINT {
-                    x: anchor[0],
-                    y: anchor[1],
+                    x: anchor.local[0],
+                    y: anchor.local[1],
                 },
                 MONITOR_DEFAULTTONEAREST,
             );
@@ -2329,18 +2439,12 @@ impl Viewer {
                 GetDpiForWindow(self.hwnd).max(96)
             };
             // DirectComposition presents transient popups 1:1 to incoming remote
-            // client pixels (`crop.size`). Size the initial hidden HWND to the
-            // same physical client extent so frame 1 does not flash or shift
-            // when `sync_remote_driven_frame` aligns the window.
-            let extent = [
-                (i64::from(window.geometry.client[2]) - i64::from(window.geometry.client[0]))
-                    .clamp(1, 16384) as u32,
-                (i64::from(window.geometry.client[3]) - i64::from(window.geometry.client[1]))
-                    .clamp(1, 16384) as u32,
-            ];
-            let [x, y, w, h] = compute_transient_popup_rect(
+            // client pixels (`crop.size`). Translate `window.geometry.client`
+            // directly from the remote click anchor to the local anchor so frame
+            // 1 lands at the exact native position with zero flash or shift.
+            let [x, y, w, h] = translate_transient_popup_rect(
+                window.geometry.client,
                 anchor,
-                extent,
                 [
                     info.rcMonitor.left,
                     info.rcMonitor.top,
@@ -2370,7 +2474,6 @@ impl Viewer {
             self.state.exact_video_resize.set(false);
             res?;
         }
-        viewport_changed(self.hwnd);
         Ok(())
     }
 
@@ -3776,29 +3879,88 @@ mod tests {
     }
 
     #[test]
-    fn transient_popup_rect_anchors_above_bottom_right_tray_and_clamps_to_monitor() {
+    fn translate_transient_popup_preserves_app_placement_mirrors_edges_and_clamps() {
         let monitor = [0, 0, 2880, 1920];
-        // Bottom-right Surface tray click: opens upward and left-aligned so it never clips right/bottom.
+
+        // Discord centered above host tray icon [2141, 1872] translates identically to local icon [2150, 1872].
+        let discord = crate::embedded::PopupAnchor {
+            local: [2150, 1872],
+            remote: Some([2141, 1872]),
+        };
         assert_eq!(
-            compute_transient_popup_rect([2750, 1880], [320, 400], monitor),
-            [2430, 1480, 320, 400]
+            translate_transient_popup_rect([1964, 1690, 2384, 1874], discord, monitor),
+            [1973, 1690, 420, 184]
         );
-        // Top-left click: opens downward and right-aligned inside monitor.
+
+        // WeChat with 24px bottom shadow below 1920 keeps above-taskbar orientation and clamps smoothly.
+        let wechat = crate::embedded::PopupAnchor {
+            local: [2013, 1872],
+            remote: Some([2013, 1872]),
+        };
         assert_eq!(
-            compute_transient_popup_rect([80, 40], [320, 400], monitor),
-            [80, 40, 320, 400]
+            translate_transient_popup_rect([2092, 1508, 2540, 1944], wechat, monitor),
+            [2092, 1484, 448, 436]
         );
+
+        // Telegram opens to the right of host icon [2077, 1872]; near local right edge [2780, 1872],
+        // mirroring horizontally places it cleanly to the left with zero overflow.
+        let telegram_right_edge = crate::embedded::PopupAnchor {
+            local: [2780, 1872],
+            remote: Some([2077, 1872]),
+        };
+        assert_eq!(
+            translate_transient_popup_rect([2078, 1586, 2412, 1836], telegram_right_edge, monitor),
+            [2445, 1586, 334, 250]
+        );
+
+        // Top-edge click mirrors vertically downward instead of clipping off top of monitor.
+        let top_click = crate::embedded::PopupAnchor {
+            local: [500, 40],
+            remote: Some([2077, 1872]),
+        };
+        assert_eq!(
+            translate_transient_popup_rect([2078, 1586, 2412, 1836], top_click, monitor),
+            [501, 76, 334, 250]
+        );
+
+        // Fallback without remote anchor centers horizontally and opens above/below as fits.
+        let fallback_bottom = crate::embedded::PopupAnchor {
+            local: [2750, 1880],
+            remote: None,
+        };
+        assert_eq!(
+            translate_transient_popup_rect([0, 0, 320, 400], fallback_bottom, monitor),
+            [2560, 1480, 320, 400]
+        );
+        let fallback_top = crate::embedded::PopupAnchor {
+            local: [80, 40],
+            remote: None,
+        };
+        assert_eq!(
+            translate_transient_popup_rect([0, 0, 320, 400], fallback_top, monitor),
+            [0, 40, 320, 400]
+        );
+
         // Oversized popup clamps cleanly to monitor dimensions.
         assert_eq!(
-            compute_transient_popup_rect([100, 100], [5000, 3000], monitor),
+            translate_transient_popup_rect(
+                [0, 0, 5000, 3000],
+                crate::embedded::PopupAnchor {
+                    local: [100, 100],
+                    remote: Some([100, 100]),
+                },
+                monitor
+            ),
             [0, 0, 2880, 1920]
         );
     }
 
     #[test]
     fn transient_popup_reanchors_on_remote_frame_resize_and_ignores_native_frame_sync() {
-        let anchor = [2650, 1880];
-        record_tray_popup_anchor(anchor);
+        let anchor = crate::embedded::PopupAnchor {
+            local: [2650, 1880],
+            remote: Some([2077, 1872]),
+        };
 
         let mut source = test_support::window(false, 1);
         source.transient_popup = true;
@@ -3809,10 +3971,11 @@ mod tests {
             can_resize: false,
         });
         source.monitor_dpi = 96;
-        source.geometry.window = [2078, 1586, 2278, 1686];
-        source.geometry.client = [2078, 1586, 2278, 1686];
+        source.geometry.window = [2078, 1736, 2278, 1836];
+        source.geometry.client = [2078, 1736, 2278, 1836];
 
         let viewer = Viewer::create(true, true, None, OverlayKind::TransientPopup).unwrap();
+        viewer.set_transient_popup_anchor(anchor);
         viewer.configure_mapping(55, &source).unwrap();
         assert_eq!(viewer.state.transient_popup_anchor.get(), Some(anchor));
 
@@ -3844,11 +4007,18 @@ mod tests {
             (before.left, before.top, before.right, before.bottom)
         );
 
-        // When the real video frame arrives at final menu size (334x250),
-        // `sync_remote_driven_frame` must re-anchor to the original click point
-        // rather than growing downward/rightward from the old top-left corner.
+        // When the real video frame arrives at final menu size (334x250) at
+        // remote [2078, 1586, 2412, 1836], `sync_remote_driven_frame` re-translates
+        // from the same anchor so the bottom edge stays pinned at the exact offset
+        // above the local tray icon.
         let mut header = test_support::header(55, 1);
         header.size = [334, 250];
+        if let anyremote_session::media::ViewMapping::Window { geometry, .. } = &mut header.mapping
+        {
+            geometry.capture_origin = [2078, 1586];
+            geometry.window = [2078, 1586, 2412, 1836];
+            geometry.client = [2078, 1586, 2412, 1836];
+        }
         let crop = Crop {
             origin: [0, 0],
             size: [334, 250],
@@ -3859,7 +4029,6 @@ mod tests {
             (after.right - after.left, after.bottom - after.top),
             (334, 250)
         );
-        // Bottom edge stays pinned near the anchor instead of shifting downward past `before.bottom`.
         assert_eq!(after.bottom, before.bottom);
     }
 }

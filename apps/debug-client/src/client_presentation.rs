@@ -273,6 +273,33 @@ impl Picture {
         false
     }
 
+    /// Marks a remote-driven overlay or transient popup as ready as soon as its
+    /// first matching frame presents, without a `SetWindowViewport` round-trip.
+    pub fn present_remote_driven(&mut self, frame: &VideoHeader) -> bool {
+        let Some(target) = self.window() else {
+            return false;
+        };
+        if self.retired
+            || frame.attachment != target.attachment
+            || !frame
+                .mapping
+                .window()
+                .is_some_and(|(root, _, _)| root == target.root)
+            || matches!(self.state, Some(WindowPresentation::Ready { .. }))
+        {
+            return false;
+        }
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("viewport generation exhausted");
+        self.last_ready_generation = Some(self.generation);
+        self.publish(WindowPresentation::Ready {
+            mapping_id: frame.mapping_id,
+        });
+        true
+    }
+
     /// Marks a background-opened or restored parked window as visibly
     /// presented on the local desktop/taskbar without requiring an active
     /// `SetWindowViewport` round-trip. Keeps `prepare()` ready to negotiate a
@@ -720,6 +747,47 @@ mod tests {
                 (1, WindowPresentation::Ready { mapping_id: 7 }),
                 (2, WindowPresentation::Pending),
                 (2, WindowPresentation::Ready { mapping_id: 12 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_driven_picture_becomes_ready_on_first_matching_frame_without_viewport_negotiation() {
+        let (mut picture, events) = fixture();
+        assert!(picture.unrestricted());
+
+        let mut wrong_attachment = header(5, 1);
+        wrong_attachment.attachment = 99;
+        assert!(!picture.present_remote_driven(&wrong_attachment));
+
+        let mut wrong_root = header(5, 1);
+        let anyremote_session::media::ViewMapping::Window { window_id, .. } =
+            &mut wrong_root.mapping
+        else {
+            unreachable!()
+        };
+        *window_id = 999;
+        assert!(!picture.present_remote_driven(&wrong_root));
+        assert!(events.borrow().is_empty());
+
+        // First matching frame publishes Ready immediately with no SetWindowViewport wire/floor.
+        assert!(picture.present_remote_driven(&header(5, 1)));
+        assert_eq!(picture.ready_generation(), Some(1));
+        assert!(picture.focusable_window_generation(1));
+
+        // Subsequent matching frames are idempotent.
+        assert!(!picture.present_remote_driven(&header(6, 1)));
+        assert_eq!(picture.ready_generation(), Some(1));
+
+        // Retirement prevents any later Ready publication.
+        picture.observe(&retired(10));
+        assert!(!picture.present_remote_driven(&header(7, 1)));
+        assert_eq!(
+            *events.borrow(),
+            [
+                (1, WindowPresentation::Ready { mapping_id: 5 }),
+                (2, WindowPresentation::Pending),
+                (2, WindowPresentation::Failed("远端窗口已关闭。".into())),
             ]
         );
     }

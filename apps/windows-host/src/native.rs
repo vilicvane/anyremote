@@ -245,6 +245,32 @@ pub(crate) fn window_refresh_hz(hwnd: windows::Win32::Foundation::HWND) -> Optio
     monitor_refresh_hz(monitor)
 }
 
+/// Physical screen rectangle `[left, top, right, bottom]` of the monitor
+/// nearest to the given physical screen rectangle.
+pub(crate) fn rect_monitor_rect(rect: [i32; 4]) -> Option<[i32; 4]> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+
+    let query = RECT {
+        left: rect[0],
+        top: rect[1],
+        right: rect[2],
+        bottom: rect[3],
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only monitor geometry lookup with initialized cbSize.
+    let ok = unsafe {
+        let monitor = MonitorFromRect(&query, MONITOR_DEFAULTTONEAREST);
+        !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool()
+    };
+    let r = info.rcMonitor;
+    (ok && r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+}
+
 fn classify_monitor_fullscreen(
     window: anyremote_windows_control::Rect,
     client: anyremote_windows_control::Rect,

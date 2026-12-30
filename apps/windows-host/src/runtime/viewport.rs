@@ -314,45 +314,23 @@ impl Runtime {
             );
         }
         let active = self.active.as_ref().context("attachment retired")?;
-        let active_window_id = active.window_id()?;
-        if self.catalog.is_transient_popup(active_window_id)
-            || self.catalog.is_floating_overlay(active_window_id)
+        let target = &active.view.window()?.target;
+        let window_id = target.id().value();
+        if self.catalog.is_transient_popup(window_id) || self.catalog.is_floating_overlay(window_id)
         {
-            let target = &active.view.window()?.target;
-            let snapshot = target.snapshot()?;
-            ensure!(
-                snapshot.visible && !snapshot.minimized,
-                "source window is not visible"
-            );
-            let monitor_dpi = native::monitor_dpi(target).unwrap_or(snapshot.dpi.max(96));
-            let extent = [
-                snapshot.client.width().max(1),
-                snapshot.client.height().max(1),
-            ];
-            let workspace_origin = if self.catalog.is_floating_overlay(active_window_id) {
-                self.workspace_origin()
-            } else {
-                [0, 0]
-            };
-            let active_mut = self.active.as_mut().context("attachment retired")?;
-            active_mut.view.refresh_frame();
-            let min_mapping_id = active_mut.view.last_mapping_id().max(1);
             self.control_event(
                 connection,
-                ServerEvent::WindowViewport {
+                ServerEvent::Error {
                     request_id: id,
-                    attachment,
-                    size: extent,
-                    window_dpi: snapshot.dpi,
-                    monitor_dpi,
-                    mode: WindowViewportMode::Preserved,
-                    min_mapping_id,
-                    workspace_origin,
+                    attachment: Some(attachment),
+                    error: Self::failure(
+                        ErrorCode::InvalidRequest,
+                        "remote-driven popup or overlay does not accept viewport resize",
+                    ),
                 },
             );
             return Ok(());
         }
-        let target = &active.view.window()?.target;
         let initial_fixed = match target.snapshot() {
             Ok(snapshot) => {
                 ensure!(

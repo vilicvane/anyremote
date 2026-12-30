@@ -1540,6 +1540,10 @@ pub enum ServerEvent {
     TrayIconActivated {
         request_id: RequestId,
         icon_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<[i32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        popup_window_id: Option<u64>,
     },
     /// Acknowledges `Command::SetNotificationWatch`.
     NotificationWatchSet {

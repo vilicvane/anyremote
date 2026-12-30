@@ -264,7 +264,7 @@ impl Compositor {
     }
 }
 
-fn clip_layer(
+pub(crate) fn clip_layer(
     image: &Image,
     position: [i32; 2],
     canvas_size: [u32; 2],

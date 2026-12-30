@@ -37,6 +37,11 @@ use windows::{
             CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM, POINT,
             RECT, WAIT_OBJECT_0,
         },
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
+        },
+        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -62,6 +67,7 @@ use windows::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
                 TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId,
             },
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
                 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -110,6 +116,7 @@ const ACTIVITY_DEBOUNCE: Duration = Duration::from_millis(250);
 pub(crate) struct TrayActivation {
     pub icon_id: String,
     pub action: TrayIconAction,
+    pub click_anchor: Option<[i32; 2]>,
     pub owner_pids: Vec<u32>,
     pub pre_existing_hwnds: Vec<isize>,
 }
@@ -465,7 +472,12 @@ enum LiveTrayProbe {
 #[derive(Clone)]
 struct LiveIcon {
     info: TrayIconInfo,
+    /// Pristine `IconSnapshot` PNG from `HKCU\Control Panel\NotifyIconSettings`
+    /// kept as the alpha prior for live `PrintWindow(Shell_TrayWnd)` matting.
+    snapshot_png: Option<Vec<u8>>,
     rect: RECT,
+    /// Matching UIA `NotifyItemIcon` button tile on `Shell_TrayWnd` when promoted.
+    tile_rect: Option<RECT>,
     is_promoted: Option<u32>,
     owner_pids: Vec<u32>,
     probe: LiveTrayProbe,
@@ -487,6 +499,9 @@ struct WorkerState {
     /// Last verified `(hwnd, uid)` per non-GUID `icon_id` so full rescans probe
     /// the live HWND first instead of fanning out across every `HWND_MESSAGE`.
     known_hwnds: HashMap<String, (isize, u32)>,
+    /// Last live-matted `(icon_px, rgba, png_bytes)` per promoted `icon_id` so
+    /// minor taskbar acrylic drift or transient hover pills do not churn PNGs.
+    live_icon_cache: HashMap<String, (usize, Vec<u8>, Vec<u8>)>,
     /// Live icons discovered by the most recent scan, reused by periodic
     /// liveness/tooltip polls to avoid full registry + window enumeration.
     known_live: Vec<LiveIcon>,
@@ -580,12 +595,15 @@ impl WorkerState {
     }
 
     fn scan(&mut self, include_uia_tooltips: bool) -> Vec<LiveIcon> {
-        let live = scan_live_icons(
+        let mut live = scan_live_icons(
             self.session_id,
             include_uia_tooltips.then_some(self.uia.as_ref()).flatten(),
             &mut self.friendly_name_cache,
             &mut self.known_hwnds,
         );
+        if include_uia_tooltips {
+            self.apply_live_taskbar_icons(&mut live);
+        }
         self.known_live = live.clone();
         live
     }
@@ -628,14 +646,18 @@ impl WorkerState {
             if need_uia && icon.is_promoted == Some(1) && is_distinct_tray_rect(rect, chevron) {
                 let cx = (rect.left + rect.right) / 2;
                 let cy = (rect.top + rect.bottom) / 2;
-                let uia_tip = uia_tooltips
+                let matched = uia_tooltips
                     .iter()
-                    .find(|(r, _)| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+                    .find(|(r, _)| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom);
+                icon.tile_rect = matched.map(|(r, _)| *r);
+                let uia_tip = matched
                     .and_then(|(_, raw)| clean_uia_tooltip(raw, icon.initial_tip.as_deref()));
                 icon.info.title = uia_tip
                     .or_else(|| icon.initial_tip.clone())
                     .or_else(|| icon.info.app_name.clone())
                     .unwrap_or_else(|| format!("托盘图标 {}", icon.info.icon_id));
+            } else {
+                icon.tile_rect = None;
             }
             next.push(icon);
         }
@@ -646,8 +668,89 @@ impl WorkerState {
                 .then_with(|| a.info.title.cmp(&b.info.title))
                 .then_with(|| a.info.icon_id.cmp(&b.info.icon_id))
         });
+        if include_uia_tooltips {
+            self.apply_live_taskbar_icons(&mut next);
+        }
         self.known_live = next.clone();
         next
+    }
+
+    fn apply_live_taskbar_icons(&mut self, icons: &mut [LiveIcon]) {
+        let live_ids: BTreeSet<&str> = icons.iter().map(|i| i.info.icon_id.as_str()).collect();
+        self.live_icon_cache
+            .retain(|id, _| live_ids.contains(id.as_str()));
+
+        let chevron = explorer_chevron_rect();
+        if !icons
+            .iter()
+            .any(|i| i.is_promoted == Some(1) && is_distinct_tray_rect(i.rect, chevron))
+        {
+            return;
+        }
+        let Some(capture) = TaskbarCapture::capture() else {
+            return;
+        };
+        let icon_px = ((16 * capture.dpi) / 96).clamp(16, 64) as usize;
+
+        for icon in icons.iter_mut() {
+            if icon.is_promoted != Some(1) || !is_distinct_tray_rect(icon.rect, chevron) {
+                continue;
+            }
+            let tile = icon.tile_rect.unwrap_or(icon.rect);
+            let tx = tile.left - capture.rect.left;
+            let ty = tile.top - capture.rect.top;
+            let tw = tile.right - tile.left;
+            let th = tile.bottom - tile.top;
+            if tx < 0
+                || ty < 0
+                || tw <= 0
+                || th <= 0
+                || (tx + tw) as u32 > capture.width
+                || (ty + th) as u32 > capture.height
+            {
+                if let Some((_, _, cached_png)) = self.live_icon_cache.get(&icon.info.icon_id) {
+                    icon.info.icon_png = Some(cached_png.clone());
+                }
+                continue;
+            }
+            let snapshot = icon.snapshot_png.as_deref().and_then(decode_rgba_png);
+            let sample = extract_live_icon_rgba(
+                &capture.bgra,
+                capture.width as usize,
+                capture.height as usize,
+                [tx as usize, ty as usize, tw as usize, th as usize],
+                icon_px,
+                snapshot.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())),
+            );
+            match sample {
+                LiveIconSample::Skip => {
+                    if let Some((_, _, cached_png)) = self.live_icon_cache.get(&icon.info.icon_id) {
+                        icon.info.icon_png = Some(cached_png.clone());
+                    }
+                }
+                LiveIconSample::Unchanged => {
+                    self.live_icon_cache.remove(&icon.info.icon_id);
+                    icon.info.icon_png = icon.snapshot_png.clone();
+                }
+                LiveIconSample::Updated(rgba) => {
+                    if let Some((cached_px, cached_rgba, cached_png)) =
+                        self.live_icon_cache.get(&icon.info.icon_id)
+                        && *cached_px == icon_px
+                        && rgba_materially_same(cached_rgba, &rgba)
+                    {
+                        icon.info.icon_png = Some(cached_png.clone());
+                        continue;
+                    }
+                    if let Some(png_bytes) = encode_rgba_png(icon_px as u32, &rgba) {
+                        self.live_icon_cache.insert(
+                            icon.info.icon_id.clone(),
+                            (icon_px, rgba, png_bytes.clone()),
+                        );
+                        icon.info.icon_png = Some(png_bytes);
+                    }
+                }
+            }
+        }
     }
 
     fn activate_icon(&mut self, icon_id: &str, action: TrayIconAction) -> Result<TrayActivation> {
@@ -698,6 +801,10 @@ impl WorkerState {
                 .as_ref()
                 .and_then(|uia| find_uia_tray_button_rect(uia, live.rect))
                 .unwrap_or(live.rect);
+            let click_anchor = Some([
+                (click_rect.left + click_rect.right) / 2,
+                (click_rect.top + click_rect.bottom) / 2,
+            ]);
 
             let pre_existing_hwnds = if matches!(action, TrayIconAction::ContextClick) {
                 snapshot_visible_top_level_hwnds()
@@ -713,6 +820,7 @@ impl WorkerState {
                         return Ok(TrayActivation {
                             icon_id: icon_id.to_owned(),
                             action,
+                            click_anchor,
                             owner_pids: live.owner_pids,
                             pre_existing_hwnds,
                         });
@@ -729,6 +837,7 @@ impl WorkerState {
             Ok(TrayActivation {
                 icon_id: icon_id.to_owned(),
                 action,
+                click_anchor,
                 owner_pids: live.owner_pids,
                 pre_existing_hwnds,
             })
@@ -783,6 +892,7 @@ fn run_worker(
         deferred_unpromote: HashMap::new(),
         friendly_name_cache: HashMap::new(),
         known_hwnds: HashMap::new(),
+        live_icon_cache: HashMap::new(),
         known_live: Vec::new(),
         last_published: None,
         uia,
@@ -1411,16 +1521,20 @@ fn scan_live_icons(
         let initial_tip =
             query_reg_sz(sub_hkey, "InitialTooltip").and_then(|s| sanitize_tooltip(&s));
 
-        // Match promoted UIA tooltip by overlapping tray button center when promoted.
-        let uia_tip = if is_promoted == Some(1) && is_distinct_tray_rect(rect, chevron) {
+        // Match promoted UIA tooltip and button tile by overlapping tray button center when promoted.
+        let (tile_rect, uia_tip) = if is_promoted == Some(1) && is_distinct_tray_rect(rect, chevron)
+        {
             let cx = (rect.left + rect.right) / 2;
             let cy = (rect.top + rect.bottom) / 2;
-            uia_tooltips
+            let matched = uia_tooltips
                 .iter()
-                .find(|(r, _)| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
-                .and_then(|(_, raw)| clean_uia_tooltip(raw, initial_tip.as_deref()))
+                .find(|(r, _)| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom);
+            (
+                matched.map(|(r, _)| *r),
+                matched.and_then(|(_, raw)| clean_uia_tooltip(raw, initial_tip.as_deref())),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let title = uia_tip
@@ -1481,6 +1595,7 @@ fn scan_live_icons(
         let process_id = select_root_process_id(&owner_pids);
 
         let candidate = LiveIcon {
+            snapshot_png: icon_png.clone(),
             info: TrayIconInfo {
                 icon_id: key_name,
                 title,
@@ -1491,6 +1606,7 @@ fn scan_live_icons(
                 icon_png_unchanged: false,
             },
             rect,
+            tile_rect,
             is_promoted,
             owner_pids,
             probe,
@@ -2012,6 +2128,402 @@ fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const MAX_RING_SPREAD: u8 = 24;
+const SNAPSHOT_MATCH_TOLERANCE: i16 = 18;
+const SNAPSHOT_STRONG_DIFF: i16 = 28;
+const BG_CLEAR_TOLERANCE: i16 = 10;
+
+struct TaskbarCapture {
+    rect: RECT,
+    dpi: u32,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+impl TaskbarCapture {
+    fn capture() -> Option<Self> {
+        struct OwnedDc(HDC);
+        impl Drop for OwnedDc {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: destroys the private memory DC owned by this guard.
+                    let _ = unsafe { DeleteDC(self.0) };
+                }
+            }
+        }
+        struct OwnedBitmap(HBITMAP);
+        impl Drop for OwnedBitmap {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: destroys the private DIB section owned by this guard.
+                    let _ = unsafe { DeleteObject(self.0.into()) };
+                }
+            }
+        }
+        struct SelectedObj(HDC, HGDIOBJ);
+        impl Drop for SelectedObj {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() && !self.1.is_invalid() {
+                    // SAFETY: restores the prior GDI object before deleting the DIB/DC.
+                    let _ = unsafe { SelectObject(self.0, self.1) };
+                }
+            }
+        }
+
+        let _dpi = crate::native::PhysicalPixels::new().ok();
+        // SAFETY: synchronous PrintWindow capture of Shell_TrayWnd into a private DIB section.
+        unsafe {
+            let hwnd = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+            if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).ok()?;
+            let width = u32::try_from(rect.right - rect.left).ok()?;
+            let height = u32::try_from(rect.bottom - rect.top).ok()?;
+            if width == 0 || height == 0 || width > 16_384 || height > 1_024 {
+                return None;
+            }
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let dc = OwnedDc(CreateCompatibleDC(None));
+            if dc.0.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = OwnedBitmap(
+                CreateDIBSection(Some(dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?,
+            );
+            if bmp.0.is_invalid() || bits.is_null() {
+                return None;
+            }
+            let _sel = SelectedObj(dc.0, SelectObject(dc.0, bmp.0.into()));
+            if !PrintWindow(hwnd, dc.0, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+                return None;
+            }
+            let len = (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?;
+            let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
+            Some(Self {
+                rect,
+                dpi,
+                width,
+                height,
+                bgra,
+            })
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveIconSample {
+    /// Tile background is non-uniform (hover pill / press / animation) or invalid.
+    Skip,
+    /// Live taskbar pixels match `IconSnapshot`; keep the pristine snapshot PNG.
+    Unchanged,
+    /// Live taskbar icon diverged (unread red dot, badge, status dot, swapped icon).
+    Updated(Vec<u8>),
+}
+
+fn decode_rgba_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 || info.width > 256 || info.height > 256 {
+        return None;
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let out = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..out.buffer_size()];
+    let rgba = match out.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut dst = Vec::with_capacity((out.width * out.height * 4) as usize);
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                dst.extend_from_slice(&[r, g, b, 255]);
+            }
+            dst
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut dst = Vec::with_capacity((out.width * out.height * 4) as usize);
+            for &[g, a] in raw.as_chunks::<2>().0 {
+                dst.extend_from_slice(&[g, g, g, a]);
+            }
+            dst
+        }
+        png::ColorType::Grayscale => {
+            let mut dst = Vec::with_capacity((out.width * out.height * 4) as usize);
+            for &g in raw {
+                dst.extend_from_slice(&[g, g, g, 255]);
+            }
+            dst
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((out.width, out.height, rgba))
+}
+
+fn encode_rgba_png(size: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, size, size);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    (out.len() <= MAX_PNG_BYTES).then_some(out)
+}
+
+fn resample_rgba_premultiplied(src_w: u32, src_h: u32, src: &[u8], dst_px: usize) -> Vec<u8> {
+    if src_w as usize == dst_px && src_h as usize == dst_px {
+        return src.to_vec();
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let mut out = vec![0u8; dst_px * dst_px * 4];
+    for dy in 0..dst_px {
+        let fy = ((dy as f32 + 0.5) * sh as f32 / dst_px as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        for dx in 0..dst_px {
+            let fx =
+                ((dx as f32 + 0.5) * sw as f32 / dst_px as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+            let weights = [
+                (x0, y0, (1.0 - wx) * (1.0 - wy)),
+                (x1, y0, wx * (1.0 - wy)),
+                (x0, y1, (1.0 - wx) * wy),
+                (x1, y1, wx * wy),
+            ];
+            let (mut pr, mut pg, mut pb, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (sx, sy, w) in weights {
+                let idx = (sy * sw + sx) * 4;
+                let sa = f32::from(src[idx + 3]) / 255.0;
+                pr += f32::from(src[idx]) * sa * w;
+                pg += f32::from(src[idx + 1]) * sa * w;
+                pb += f32::from(src[idx + 2]) * sa * w;
+                a += sa * w;
+            }
+            let dst_idx = (dy * dst_px + dx) * 4;
+            let alpha_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            if alpha_u8 > 0 && a > 0.0 {
+                out[dst_idx] = (pr / a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 1] = (pg / a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 2] = (pb / a).round().clamp(0.0, 255.0) as u8;
+                out[dst_idx + 3] = alpha_u8;
+            }
+        }
+    }
+    out
+}
+
+fn unpremultiply_against_bg(live: [u8; 3], bg: [u8; 3], min_alpha: u8) -> [u8; 4] {
+    let mut a = f32::from(min_alpha) / 255.0;
+    for ch in 0..3 {
+        let c = f32::from(live[ch]);
+        let b = f32::from(bg[ch]);
+        let needed = if c > b && b < 255.0 {
+            (c - b) / (255.0 - b)
+        } else if c < b && b > 0.0 {
+            (b - c) / b
+        } else {
+            0.0
+        };
+        if needed > a {
+            a = needed;
+        }
+    }
+    let alpha_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if alpha_u8 == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a_eff = f32::from(alpha_u8) / 255.0;
+    let mut out = [0u8; 4];
+    for ch in 0..3 {
+        let c = f32::from(live[ch]);
+        let b = f32::from(bg[ch]);
+        out[ch] = ((c - (1.0 - a_eff) * b) / a_eff).round().clamp(0.0, 255.0) as u8;
+    }
+    out[3] = alpha_u8;
+    out
+}
+
+fn rgba_materially_same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut strong_diffs = 0usize;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        let diff = (0..4)
+            .map(|c| (i16::from(pa[c]) - i16::from(pb[c])).abs())
+            .max()
+            .unwrap_or(0);
+        if diff > 16 {
+            strong_diffs += 1;
+            if strong_diffs >= 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Extract clean 32bpp RGBA pixels for a promoted taskbar icon from a
+/// `PrintWindow(Shell_TrayWnd)` BGRA capture using the tile's surrounding ring
+/// backdrop and optional `IconSnapshot` alpha prior.
+fn extract_live_icon_rgba(
+    bgra: &[u8],
+    img_w: usize,
+    img_h: usize,
+    tile: [usize; 4],
+    icon_px: usize,
+    snapshot: Option<(u32, u32, &[u8])>,
+) -> LiveIconSample {
+    let [tx, ty, tw, th] = tile;
+    if icon_px == 0
+        || tw < icon_px + 6
+        || th < icon_px + 6
+        || tx + tw > img_w
+        || ty + th > img_h
+        || bgra.len() < img_w * img_h * 4
+    {
+        return LiveIconSample::Skip;
+    }
+    let ix = tx + (tw - icon_px) / 2;
+    let iy = ty + (th - icon_px) / 2;
+    let edge_y = (th / 12).min(4);
+    let pad = 2usize;
+
+    let mut min_rgb = [u8::MAX; 3];
+    let mut max_rgb = [0u8; 3];
+    let mut sum_rgb = [0u64; 3];
+    let mut ring_count = 0u64;
+    for y in (ty + edge_y)..(ty + th - edge_y) {
+        for x in tx..(tx + tw) {
+            let inside_padded_icon = x >= ix.saturating_sub(pad)
+                && x < ix + icon_px + pad
+                && y >= iy.saturating_sub(pad)
+                && y < iy + icon_px + pad;
+            if inside_padded_icon {
+                continue;
+            }
+            let off = (y * img_w + x) * 4;
+            let rgb = [bgra[off + 2], bgra[off + 1], bgra[off]];
+            for ch in 0..3 {
+                min_rgb[ch] = min_rgb[ch].min(rgb[ch]);
+                max_rgb[ch] = max_rgb[ch].max(rgb[ch]);
+                sum_rgb[ch] += u64::from(rgb[ch]);
+            }
+            ring_count += 1;
+        }
+    }
+    if ring_count < 16 {
+        return LiveIconSample::Skip;
+    }
+    let spread = (0..3)
+        .map(|ch| max_rgb[ch].saturating_sub(min_rgb[ch]))
+        .max()
+        .unwrap_or(0);
+    if spread > MAX_RING_SPREAD {
+        return LiveIconSample::Skip;
+    }
+    let bg = [
+        (sum_rgb[0] / ring_count) as u8,
+        (sum_rgb[1] / ring_count) as u8,
+        (sum_rgb[2] / ring_count) as u8,
+    ];
+
+    let prior = snapshot.map(|(sw, sh, px)| resample_rgba_premultiplied(sw, sh, px, icon_px));
+    let mut out = vec![0u8; icon_px * icon_px * 4];
+    let mut strong_diffs = 0usize;
+    let mut non_bg_pixels = 0usize;
+
+    for y in 0..icon_px {
+        for x in 0..icon_px {
+            let src_off = ((iy + y) * img_w + (ix + x)) * 4;
+            let live = [bgra[src_off + 2], bgra[src_off + 1], bgra[src_off]];
+            let dst_off = (y * icon_px + x) * 4;
+            let diff_bg = (0..3)
+                .map(|ch| (i16::from(live[ch]) - i16::from(bg[ch])).abs())
+                .max()
+                .unwrap_or(0);
+            if diff_bg > BG_CLEAR_TOLERANCE {
+                non_bg_pixels += 1;
+            }
+            let pixel = if let Some(prior_px) = &prior {
+                let s = [
+                    prior_px[dst_off],
+                    prior_px[dst_off + 1],
+                    prior_px[dst_off + 2],
+                    prior_px[dst_off + 3],
+                ];
+                let sa = u16::from(s[3]);
+                let expected = [
+                    ((sa * u16::from(s[0]) + (255 - sa) * u16::from(bg[0]) + 127) / 255) as u8,
+                    ((sa * u16::from(s[1]) + (255 - sa) * u16::from(bg[1]) + 127) / 255) as u8,
+                    ((sa * u16::from(s[2]) + (255 - sa) * u16::from(bg[2]) + 127) / 255) as u8,
+                ];
+                let diff_exp = (0..3)
+                    .map(|ch| (i16::from(live[ch]) - i16::from(expected[ch])).abs())
+                    .max()
+                    .unwrap_or(0);
+                if diff_exp <= SNAPSHOT_MATCH_TOLERANCE {
+                    s
+                } else {
+                    if diff_exp > SNAPSHOT_STRONG_DIFF {
+                        strong_diffs += 1;
+                    }
+                    if diff_bg <= BG_CLEAR_TOLERANCE {
+                        [0, 0, 0, 0]
+                    } else {
+                        let min_alpha = if s[3] >= 200 { s[3] } else { 0 };
+                        unpremultiply_against_bg(live, bg, min_alpha)
+                    }
+                }
+            } else if diff_bg <= BG_CLEAR_TOLERANCE {
+                [0, 0, 0, 0]
+            } else {
+                strong_diffs += 1;
+                unpremultiply_against_bg(live, bg, 0)
+            };
+            out[dst_off..dst_off + 4].copy_from_slice(&pixel);
+        }
+    }
+
+    if prior.is_some() {
+        if strong_diffs < 4 {
+            LiveIconSample::Unchanged
+        } else {
+            LiveIconSample::Updated(out)
+        }
+    } else if non_bg_pixels < 4 {
+        LiveIconSample::Skip
+    } else {
+        LiveIconSample::Updated(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2119,5 +2631,184 @@ mod tests {
             Some(t0),
             None,
         ));
+    }
+
+    fn render_synthetic_tile(
+        tile_w: usize,
+        tile_h: usize,
+        icon_px: usize,
+        bg: [u8; 3],
+        icon_rgba: &[u8],
+    ) -> Vec<u8> {
+        let mut bgra = vec![0u8; tile_w * tile_h * 4];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = bg[2];
+            px[1] = bg[1];
+            px[2] = bg[0];
+            px[3] = 255;
+        }
+        let ix = (tile_w - icon_px) / 2;
+        let iy = (tile_h - icon_px) / 2;
+        for y in 0..icon_px {
+            for x in 0..icon_px {
+                let s = &icon_rgba[(y * icon_px + x) * 4..][..4];
+                let a = u16::from(s[3]);
+                let blend = |fg: u8, b: u8| {
+                    ((a * u16::from(fg) + (255 - a) * u16::from(b) + 127) / 255) as u8
+                };
+                let dst = ((iy + y) * tile_w + (ix + x)) * 4;
+                bgra[dst] = blend(s[2], bg[2]);
+                bgra[dst + 1] = blend(s[1], bg[1]);
+                bgra[dst + 2] = blend(s[0], bg[0]);
+                bgra[dst + 3] = 255;
+            }
+        }
+        bgra
+    }
+
+    #[test]
+    fn live_tray_icon_matting_preserves_unchanged_snapshot_and_extracts_red_dot_badges() {
+        let icon_px = 32usize;
+        let mut snap = vec![0u8; icon_px * icon_px * 4];
+        // Blue central circle (like Telegram) with transparent corners.
+        for y in 8..24 {
+            for x in 8..24 {
+                let idx = (y * icon_px + x) * 4;
+                snap[idx..idx + 4].copy_from_slice(&[42, 160, 235, 255]);
+            }
+        }
+
+        for bg in [[34u8, 34, 34], [240u8, 240, 240]] {
+            // 1. Unchanged icon (with slight +/-3 acrylic noise) stays Unchanged.
+            let mut tile_same = render_synthetic_tile(64, 96, icon_px, bg, &snap);
+            for (i, px) in tile_same.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if i % 3 == 0 {
+                    px[0] = px[0].saturating_add(2);
+                    px[2] = px[2].saturating_sub(2);
+                }
+            }
+            assert_eq!(
+                extract_live_icon_rgba(
+                    &tile_same,
+                    64,
+                    96,
+                    [0, 0, 64, 96],
+                    icon_px,
+                    Some((32, 32, &snap)),
+                ),
+                LiveIconSample::Unchanged
+            );
+
+            // 2. Adding a red unread dot in the bottom-right corner extracts crisp red pixels
+            //    while keeping the untouched background 100% transparent.
+            let mut live_with_dot = snap.clone();
+            for y in 22..30 {
+                for x in 22..30 {
+                    let idx = (y * icon_px + x) * 4;
+                    live_with_dot[idx..idx + 4].copy_from_slice(&[235, 55, 55, 255]);
+                }
+            }
+            let tile_dot = render_synthetic_tile(64, 96, icon_px, bg, &live_with_dot);
+            let LiveIconSample::Updated(extracted) = extract_live_icon_rgba(
+                &tile_dot,
+                64,
+                96,
+                [0, 0, 64, 96],
+                icon_px,
+                Some((32, 32, &snap)),
+            ) else {
+                panic!("expected Updated sample for unread red dot on bg={bg:?}");
+            };
+            // Top-left transparent corner stays alpha=0.
+            assert_eq!(&extracted[0..4], &[0, 0, 0, 0]);
+            // Red dot interior pixel is strongly red, high-alpha, and recomposites back to live.
+            let dot_px = &extracted[(25 * icon_px + 25) * 4..][..4];
+            assert!(
+                dot_px[0] >= 220 && dot_px[1] <= 80 && dot_px[3] >= 180,
+                "dot_px={dot_px:?}"
+            );
+            let a = u16::from(dot_px[3]);
+            for (ch, expected) in [235u8, 55, 55].into_iter().enumerate() {
+                let recomp = ((a * u16::from(dot_px[ch]) + (255 - a) * u16::from(bg[ch]) + 127)
+                    / 255) as i16;
+                assert!((recomp - i16::from(expected)).abs() <= 2);
+            }
+            // Encoded PNG roundtrips cleanly.
+            let png = encode_rgba_png(icon_px as u32, &extracted).expect("encode live icon png");
+            let (dw, dh, decoded) = decode_rgba_png(&png).expect("decode live icon png");
+            assert_eq!((dw, dh), (32, 32));
+            assert_eq!(decoded, extracted);
+        }
+    }
+
+    #[test]
+    fn live_tray_icon_matting_skips_hover_pill_clears_removed_pixels_and_suppresses_drift() {
+        let icon_px = 32usize;
+        let mut snap = vec![0u8; icon_px * icon_px * 4];
+        for y in 8..24 {
+            for x in 8..24 {
+                let idx = (y * icon_px + x) * 4;
+                snap[idx..idx + 4].copy_from_slice(&[220, 220, 220, 255]);
+            }
+        }
+        let bg = [34u8, 34, 34];
+
+        // Hover pill creates a >24 spread across the ring -> Skip instead of corrupting icon.
+        let mut hovered = render_synthetic_tile(64, 96, icon_px, bg, &snap);
+        for y in 12..84 {
+            for x in 8..56 {
+                let off = (y * 64 + x) * 4;
+                hovered[off] = 72;
+                hovered[off + 1] = 72;
+                hovered[off + 2] = 72;
+            }
+        }
+        assert_eq!(
+            extract_live_icon_rgba(
+                &hovered,
+                64,
+                96,
+                [0, 0, 64, 96],
+                icon_px,
+                Some((32, 32, &snap)),
+            ),
+            LiveIconSample::Skip
+        );
+
+        // If a previously opaque region returns to taskbar background, matting clears it to alpha=0.
+        let mut smaller = vec![0u8; icon_px * icon_px * 4];
+        for y in 12..20 {
+            for x in 12..20 {
+                let idx = (y * icon_px + x) * 4;
+                smaller[idx..idx + 4].copy_from_slice(&[220, 220, 220, 255]);
+            }
+        }
+        let tile_smaller = render_synthetic_tile(64, 96, icon_px, bg, &smaller);
+        let LiveIconSample::Updated(cleared) = extract_live_icon_rgba(
+            &tile_smaller,
+            64,
+            96,
+            [0, 0, 64, 96],
+            icon_px,
+            Some((32, 32, &snap)),
+        ) else {
+            panic!("expected Updated sample when opaque pixels were removed");
+        };
+        assert_eq!(&cleared[(9 * icon_px + 9) * 4..][..4], &[0, 0, 0, 0]);
+
+        // Minor +/-4 channel drift across polls is suppressed, whereas a new 4x4 badge triggers update.
+        let mut drifted = cleared.clone();
+        for ch in &mut drifted {
+            *ch = ch.saturating_add(3);
+        }
+        assert!(rgba_materially_same(&cleared, &drifted));
+        let mut badged = cleared.clone();
+        for y in 24..28 {
+            for x in 24..28 {
+                let idx = (y * icon_px + x) * 4;
+                badged[idx..idx + 4].copy_from_slice(&[240, 40, 40, 255]);
+            }
+        }
+        assert!(!rgba_materially_same(&cleared, &badged));
     }
 }

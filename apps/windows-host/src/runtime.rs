@@ -308,7 +308,7 @@ struct Runtime {
     media_controls: crate::media_controls::MediaControlsHost,
     occluded_attachments: HashSet<u64>,
     pending_tray_popup: Option<PendingTrayPopup>,
-    last_satisfied_tray_request: Option<RequestId>,
+    last_satisfied_tray_request: Option<(RequestId, u64)>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
     desktop_authorized: bool,
@@ -1646,6 +1646,19 @@ impl Runtime {
                     "tray interaction is unavailable"
                 );
                 if action == anyremote_session::TrayIconAction::ContextClick {
+                    if let Some(old) = self.pending_tray_popup.take()
+                        && old.click_completed
+                    {
+                        self.control_event(
+                            old.connection,
+                            ServerEvent::TrayIconActivated {
+                                request_id: old.request_id,
+                                icon_id: old.icon_id,
+                                anchor: old.click_anchor,
+                                popup_window_id: None,
+                            },
+                        );
+                    }
                     let mut pre_existing: std::collections::HashSet<isize> =
                         crate::tray::snapshot_visible_top_level_hwnds()
                             .into_iter()
@@ -1657,7 +1670,11 @@ impl Runtime {
                     let now = Instant::now();
                     self.last_satisfied_tray_request = None;
                     self.pending_tray_popup = Some(PendingTrayPopup {
+                        connection,
                         request_id: request.id,
+                        icon_id: icon_id.clone(),
+                        click_anchor: None,
+                        click_completed: false,
                         owner_pids,
                         pre_existing,
                         next_check: now + PENDING_TRAY_POPUP_POLL,
@@ -1862,45 +1879,74 @@ impl Runtime {
                     result,
                 } => match result {
                     Ok(activation) => {
-                        let mut observe_now = false;
                         if activation.action == anyremote_session::TrayIconAction::ContextClick {
-                            if self.last_satisfied_tray_request == Some(request_id) {
+                            if let Some((satisfied_req, popup_window_id)) =
+                                self.last_satisfied_tray_request
+                                && satisfied_req == request_id
+                            {
                                 self.last_satisfied_tray_request = None;
-                            } else {
-                                let now = Instant::now();
-                                if let Some(pending) = &mut self.pending_tray_popup
-                                    && pending.request_id == request_id
-                                {
-                                    pending.owner_pids.extend(activation.owner_pids);
-                                    pending.next_check = now;
-                                    pending.deadline = now + Duration::from_millis(1_500);
-                                } else {
-                                    let mut pre_existing: std::collections::HashSet<isize> =
-                                        activation.pre_existing_hwnds.into_iter().collect();
-                                    for transient_hwnd in self.catalog.transient_popup_hwnds() {
-                                        pre_existing.remove(&transient_hwnd);
-                                    }
-                                    self.pending_tray_popup = Some(PendingTrayPopup {
+                                self.control_event(
+                                    connection,
+                                    ServerEvent::TrayIconActivated {
                                         request_id,
-                                        owner_pids: activation.owner_pids.into_iter().collect(),
-                                        pre_existing,
-                                        next_check: now,
-                                        deadline: now + Duration::from_millis(1_500),
-                                    });
-                                }
+                                        icon_id: activation.icon_id,
+                                        anchor: activation.click_anchor,
+                                        popup_window_id: Some(popup_window_id),
+                                    },
+                                );
+                            } else if let Some(pending) = &mut self.pending_tray_popup
+                                && pending.request_id == request_id
+                            {
+                                let now = Instant::now();
+                                pending.click_completed = true;
+                                pending.click_anchor = activation.click_anchor;
+                                pending.owner_pids.extend(activation.owner_pids);
+                                pending.next_check = now;
+                                pending.deadline = now + Duration::from_millis(1_500);
                                 self.observed = 0;
-                                observe_now = true;
+                                self.observe();
+                            } else if self.pending_tray_popup.is_none() {
+                                let now = Instant::now();
+                                let mut pre_existing: std::collections::HashSet<isize> =
+                                    activation.pre_existing_hwnds.into_iter().collect();
+                                for transient_hwnd in self.catalog.transient_popup_hwnds() {
+                                    pre_existing.remove(&transient_hwnd);
+                                }
+                                self.pending_tray_popup = Some(PendingTrayPopup {
+                                    connection,
+                                    request_id,
+                                    icon_id: activation.icon_id,
+                                    click_anchor: activation.click_anchor,
+                                    click_completed: true,
+                                    owner_pids: activation.owner_pids.into_iter().collect(),
+                                    pre_existing,
+                                    next_check: now,
+                                    deadline: now + Duration::from_millis(1_500),
+                                });
+                                self.observed = 0;
+                                self.observe();
+                            } else {
+                                // Superseded by a newer ContextClick before this worker reply arrived.
+                                self.control_event(
+                                    connection,
+                                    ServerEvent::TrayIconActivated {
+                                        request_id,
+                                        icon_id: activation.icon_id,
+                                        anchor: activation.click_anchor,
+                                        popup_window_id: None,
+                                    },
+                                );
                             }
-                        }
-                        self.control_event(
-                            connection,
-                            ServerEvent::TrayIconActivated {
-                                request_id,
-                                icon_id: activation.icon_id,
-                            },
-                        );
-                        if observe_now {
-                            self.observe();
+                        } else {
+                            self.control_event(
+                                connection,
+                                ServerEvent::TrayIconActivated {
+                                    request_id,
+                                    icon_id: activation.icon_id,
+                                    anchor: activation.click_anchor,
+                                    popup_window_id: None,
+                                },
+                            );
                         }
                     }
                     Err(error) => {
@@ -2070,6 +2116,7 @@ impl Runtime {
                     notification,
                 } => {
                     if allowed {
+                        self.tray.notify_activity();
                         for connection in connections {
                             self.control_event(
                                 connection,
@@ -2085,6 +2132,7 @@ impl Runtime {
                     notification_id,
                 } => {
                     if allowed {
+                        self.tray.notify_activity();
                         for connection in connections {
                             self.control_event(
                                 connection,
@@ -2589,6 +2637,13 @@ impl Runtime {
             .is_some_and(|c| c.telemetry.is_some())
         {
             self.log_pipeline_snapshot(connection, "disconnect", true);
+        }
+        if self
+            .pending_tray_popup
+            .as_ref()
+            .is_some_and(|pending| pending.connection == connection)
+        {
+            self.pending_tray_popup = None;
         }
         let had_client = self.clients.contains_key(&connection);
         let had_active = self
@@ -3853,7 +3908,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(|pending| now >= pending.deadline)
         {
-            self.pending_tray_popup = None;
+            self.expire_pending_tray_popup();
         }
         let tray_poll_due = self.pending_tray_popup_due(now);
         if self.observed == self.tracker.revision()
@@ -3894,7 +3949,8 @@ impl Runtime {
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
-            self.reconcile_pending_tray_popup(&desktop, desktop_grant.as_ref());
+            let satisfied_tray_popup =
+                self.reconcile_pending_tray_popup(&desktop, desktop_grant.as_ref());
             let mapped = self
                 .active
                 .iter()
@@ -4040,6 +4096,23 @@ impl Runtime {
             }
             for update in updates {
                 self.broadcast(update);
+            }
+            if let Some(candidate) = satisfied_tray_popup
+                && let Some(pending) = self.pending_tray_popup.take()
+            {
+                if pending.click_completed {
+                    self.control_event(
+                        pending.connection,
+                        ServerEvent::TrayIconActivated {
+                            request_id: pending.request_id,
+                            icon_id: pending.icon_id,
+                            anchor: pending.click_anchor,
+                            popup_window_id: Some(candidate),
+                        },
+                    );
+                } else {
+                    self.last_satisfied_tray_request = Some((pending.request_id, candidate));
+                }
             }
             self.refresh_family()?;
             self.refresh_parallel_families()?;
@@ -4861,35 +4934,49 @@ impl Runtime {
         );
     }
 
+    fn expire_pending_tray_popup(&mut self) {
+        if let Some(pending) = self.pending_tray_popup.take()
+            && pending.click_completed
+        {
+            self.control_event(
+                pending.connection,
+                ServerEvent::TrayIconActivated {
+                    request_id: pending.request_id,
+                    icon_id: pending.icon_id,
+                    anchor: pending.click_anchor,
+                    popup_window_id: None,
+                },
+            );
+        }
+    }
+
     fn reconcile_pending_tray_popup(
         &mut self,
         desktop: &anyremote_windows_control::DesktopSnapshot,
         desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
-    ) {
+    ) -> Option<u64> {
         let now = Instant::now();
         let Some(pending) = &self.pending_tray_popup else {
-            return;
+            return None;
         };
-        if now >= pending.deadline {
-            self.pending_tray_popup = None;
-            return;
+        if now >= pending.deadline || desktop_grant.is_none() {
+            self.expire_pending_tray_popup();
+            return None;
         }
-        let Some(grant) = desktop_grant else {
-            self.pending_tray_popup = None;
-            return;
-        };
+        let grant = desktop_grant?;
         let candidate = find_tray_popup_candidate(desktop, grant, pending, |id| {
             self.catalog.is_reusable_transient_popup(id)
         });
         if let Some(candidate) = candidate {
-            let satisfied_req = pending.request_id;
             self.catalog.admit_transient_popup(candidate);
-            self.last_satisfied_tray_request = Some(satisfied_req);
-            self.pending_tray_popup = None;
-        } else if let Some(pending) = &mut self.pending_tray_popup
-            && now >= pending.next_check
-        {
-            pending.next_check = now + PENDING_TRAY_POPUP_POLL;
+            Some(candidate)
+        } else {
+            if let Some(pending) = &mut self.pending_tray_popup
+                && now >= pending.next_check
+            {
+                pending.next_check = now + PENDING_TRAY_POPUP_POLL;
+            }
+            None
         }
     }
 }
@@ -4897,7 +4984,11 @@ impl Runtime {
 const PENDING_TRAY_POPUP_POLL: Duration = Duration::from_millis(30);
 
 struct PendingTrayPopup {
+    connection: u64,
     request_id: RequestId,
+    icon_id: String,
+    click_anchor: Option<[i32; 2]>,
+    click_completed: bool,
     owner_pids: std::collections::HashSet<u32>,
     pre_existing: std::collections::HashSet<isize>,
     next_check: Instant,

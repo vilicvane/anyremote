@@ -56,6 +56,24 @@ impl DesktopAction {
                 },
                 None => Effect::SelectionResult(id, Err("remote session authority changed".into())),
             },
+            (
+                Ok(()),
+                ServerEvent::TrayIconActivated {
+                    icon_id,
+                    anchor,
+                    popup_window_id,
+                    ..
+                },
+            ) => match core.connection_id.filter(|_| core.remote_allowed()) {
+                Some(connection_id) => Effect::TrayIconActivated {
+                    id,
+                    connection_id,
+                    icon_id: icon_id.clone(),
+                    anchor: *anchor,
+                    popup_window_id: *popup_window_id,
+                },
+                None => Effect::SelectionResult(id, Err("remote session authority changed".into())),
+            },
             (result, _) => Effect::SelectionResult(id, result),
         }
     }

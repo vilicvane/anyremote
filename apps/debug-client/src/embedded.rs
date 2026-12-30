@@ -81,6 +81,14 @@ pub struct MappedWindowPlacement {
     pub minimized: bool,
 }
 
+/// Physical screen anchor pair for translating a remote transient popup
+/// (such as a tray context menu) to the local clicked icon or cursor position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupAnchor {
+    pub local: [i32; 2],
+    pub remote: Option<[i32; 2]>,
+}
+
 /// Local presentation of an APP viewport or a remote monitor's current geometry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WindowPresentation {
@@ -152,6 +160,15 @@ pub enum EmbeddedEvent {
         connection_id: u64,
         notification_id: u32,
         window_id: Option<u64>,
+    },
+    /// Completion of `DesktopAction::ActivateTrayIcon`, with optional host
+    /// click anchor and atomically admitted transient popup window ID.
+    TrayIconActivated {
+        id: u64,
+        connection_id: u64,
+        icon_id: String,
+        anchor: Option<[i32; 2]>,
+        popup_window_id: Option<u64>,
     },
     /// Authoritative snapshot of remote windows exposing SMTC playback controls.
     MediaControlsChanged {
@@ -517,6 +534,18 @@ impl EmbeddedClient {
                 window_id,
                 placement,
             })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Pre-stage the local/remote anchor pair before opening a transient popup
+    /// (`window_id`). Queued FIFO on the viewer channel ahead of the open command.
+    pub fn hint_popup_anchor(&self, window_id: u64, anchor: PopupAnchor) -> Result<()> {
+        ensure!(window_id != 0, "invalid window identity");
+        self.events
+            .sender
+            .try_send(Incoming::HintPopupAnchor { window_id, anchor })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();
         Ok(())

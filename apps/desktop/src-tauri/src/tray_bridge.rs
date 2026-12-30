@@ -50,7 +50,7 @@ use windows::{
             Input::KeyboardAndMouse::GetDoubleClickTime,
             Shell::{
                 NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-                Shell_NotifyIconW,
+                NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
@@ -468,6 +468,29 @@ pub(crate) fn open_window_from_intent(window_token: String, is_popup: bool) {
     }
 }
 
+fn mirrored_icon_anchor(hwnd: HWND, uid: u32) -> Option<[i32; 2]> {
+    let mut pt = POINT::default();
+    // SAFETY: reads current physical pointer coordinates as fallback and flyout sanity check.
+    let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| [pt.x, pt.y]);
+    let ident = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: uid,
+        guidItem: Default::default(),
+    };
+    // SAFETY: read-only Shell query for our own mirrored tray icon's bounding rect.
+    if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&ident) }
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+        && cursor.is_none_or(|[cx, cy]| {
+            cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom
+        })
+    {
+        return Some([(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2]);
+    }
+    cursor
+}
+
 unsafe extern "system" fn mirrored_tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -493,9 +516,7 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
         let uid = wparam.0 as u32;
         let mouse_msg = (lparam.0 & 0xFFFF) as u32;
         if matches!(mouse_msg, WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP) {
-            let mut pt = POINT::default();
-            // SAFETY: reads current physical pointer coordinates for click anchor placement.
-            let click_pos = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| [pt.x, pt.y]);
+            let click_pos = mirrored_icon_anchor(hwnd, uid);
             let decision = {
                 let mut machine = CLICK_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
                 machine.on_mouse(uid, mouse_msg, click_pos, Instant::now())
@@ -868,14 +889,9 @@ async fn dispatch_tray_activation(
     action: TrayIconAction,
     click_pos: Option<[i32; 2]>,
 ) -> Result<(), String> {
-    if matches!(action, TrayIconAction::ContextClick)
-        && let Some(pos) = click_pos
-    {
-        anyremote_debug_client::record_tray_popup_anchor(pos);
-    }
     let window_to_open = {
         let host = app.state::<Host>();
-        host.activate_remote_tray(&token, action).await?
+        host.activate_remote_tray(&token, action, click_pos).await?
     };
     if let Some((window_id, is_popup)) = window_to_open
         && let Err(error) = crate::host::open_tray_window(app, window_id, is_popup).await

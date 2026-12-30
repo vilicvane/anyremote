@@ -478,6 +478,8 @@ struct SavedDesktopWindow {
     remote_mode: Option<anyremote_session::WindowMode>,
 }
 
+type TrayActivationResult = (Option<[i32; 2]>, Option<u64>);
+
 #[derive(Default)]
 struct Observation {
     connection: Option<(u64, u64)>,
@@ -518,6 +520,7 @@ struct Observation {
     tracked_tray_popup: Option<activation::TrackedTrayPopup>,
     followup_intent: Option<activation::ActivationIntent>,
     notification_requests: BTreeMap<u64, oneshot::Sender<Result<Option<u64>, String>>>,
+    tray_requests: BTreeMap<u64, oneshot::Sender<Result<TrayActivationResult, String>>>,
     close_requests: BTreeMap<u64, oneshot::Sender<Result<(), String>>>,
     media_controls: BTreeMap<u64, anyremote_session::WindowMediaControls>,
 }
@@ -737,6 +740,9 @@ impl Observer {
             for (_, tx) in std::mem::take(&mut observed.notification_requests) {
                 let _ = tx.send(Err(reason.into()));
             }
+            for (_, tx) in std::mem::take(&mut observed.tray_requests) {
+                let _ = tx.send(Err(reason.into()));
+            }
             for (_, tx) in std::mem::take(&mut observed.close_requests) {
                 let _ = tx.send(Err(reason.into()));
             }
@@ -790,6 +796,9 @@ impl Observer {
                     observed.tracked_tray_popup = None;
                     observed.followup_intent = None;
                     for (_, tx) in std::mem::take(&mut observed.notification_requests) {
+                        let _ = tx.send(Err("远端连接或授权已变化。".into()));
+                    }
+                    for (_, tx) in std::mem::take(&mut observed.tray_requests) {
                         let _ = tx.send(Err("远端连接或授权已变化。".into()));
                     }
                     for (_, tx) in std::mem::take(&mut observed.close_requests) {
@@ -1029,6 +1038,8 @@ impl Observer {
                         .unwrap_or_else(|| "未收到远端窗口资产。".into()))));
                 } else if let Some(tx) = observed.notification_requests.remove(&id) {
                     let _ = tx.send(result.map(|()| None));
+                } else if let Some(tx) = observed.tray_requests.remove(&id) {
+                    let _ = tx.send(result.map(|()| (None, None)));
                 } else if let Some(tx) = observed.close_requests.remove(&id) {
                     let _ = tx.send(result);
                 } else if let Some(pending) = observed.pending.take_if(|pending| pending.id == id) {
@@ -1176,6 +1187,26 @@ impl Observer {
                             .is_some_and(|(_, current)| current == connection_id)
                     {
                         let _ = tx.send(Ok(window_id));
+                    } else {
+                        let _ = tx.send(Err("远端连接或授权已变化。".into()));
+                    }
+                }
+            }
+            EmbeddedEvent::TrayIconActivated {
+                id,
+                connection_id,
+                anchor,
+                popup_window_id,
+                ..
+            } => {
+                let mut state = self.observed.lock().unwrap();
+                if let Some(tx) = state.tray_requests.remove(&id) {
+                    if state.allowed
+                        && state
+                            .connection
+                            .is_some_and(|(_, current)| current == connection_id)
+                    {
+                        let _ = tx.send(Ok((anchor, popup_window_id)));
                     } else {
                         let _ = tx.send(Err("远端连接或授权已变化。".into()));
                     }
@@ -1830,6 +1861,7 @@ impl RemoteSession {
         &self,
         local: &str,
         action: anyremote_session::TrayIconAction,
+        local_anchor: Option<[i32; 2]>,
     ) -> Result<Option<(String, bool)>, String> {
         let (session, raw_icon_id, in_desktop, mut intent) = {
             let observed = self.observer.observed.lock().unwrap();
@@ -1876,29 +1908,36 @@ impl RemoteSession {
             ((session, connection), raw_id, in_desktop, intent)
         };
 
-        self.mapping_step(session, None, |client, id| {
-            client.desktop_action(
-                id,
-                session.1,
+        let (remote_anchor, popup_window_id) = self
+            .send_tray_action(
+                session,
                 anyremote_debug_client::DesktopAction::ActivateTrayIcon {
                     icon_id: raw_icon_id,
                     action,
                 },
             )
-        })
-        .await?;
+            .await?;
 
         if in_desktop {
             return Ok(None);
         }
 
-        // Start the discovery budget AFTER the host confirms the tray click
-        // (temporary promotion onto Shell_TrayWnd can take up to 400 ms).
-        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
-
-        let target = self.await_activation_intent(intent.clone()).await;
-        if let Some((wid, is_popup)) = target {
-            if is_popup && intent.want_context {
+        if intent.want_context
+            && let Some(wid) = popup_window_id
+        {
+            if let Some(local) = local_anchor {
+                let guard = self.runtime.lock().unwrap();
+                if let Some(client) = guard.client.as_ref() {
+                    let _ = client.hint_popup_anchor(
+                        wid,
+                        anyremote_debug_client::PopupAnchor {
+                            local,
+                            remote: remote_anchor,
+                        },
+                    );
+                }
+            }
+            {
                 let mut observed = self.observer.observed.lock().unwrap();
                 if observed.connection == Some(session) && observed.allowed {
                     let now = std::time::Instant::now();
@@ -1919,10 +1958,52 @@ impl RemoteSession {
             }
             return Ok(Some((
                 self.attempt().window(session.0, session.1, wid),
+                true,
+            )));
+        }
+
+        // Start the discovery budget AFTER the host confirms the tray click
+        // (temporary promotion onto Shell_TrayWnd can take up to 400 ms).
+        // When a ContextClick returned no transient popup after the host's
+        // 1.5 s wait, still check the already-updated catalog briefly in case
+        // right-clicking opened an ordinary window.
+        let wait_ms = if intent.want_context { 150 } else { 1_500 };
+        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+
+        let target = self.await_activation_intent(intent).await;
+        if let Some((wid, is_popup)) = target {
+            return Ok(Some((
+                self.attempt().window(session.0, session.1, wid),
                 is_popup,
             )));
         }
         Ok(None)
+    }
+
+    async fn send_tray_action(
+        &self,
+        session: (u64, u64),
+        action: anyremote_debug_client::DesktopAction,
+    ) -> Result<TrayActivationResult, String> {
+        let completed = {
+            let runtime = self.runtime.lock().unwrap();
+            let client = runtime.client.as_ref().ok_or("Windows Remote 未连接。")?;
+            let mut observed = self.observer.observed.lock().unwrap();
+            if observed.connection != Some(session) || !observed.allowed {
+                return Err("远端会话或授权已变化。".into());
+            }
+            observed.next_id = observed.next_id.checked_add(1).ok_or("操作标识已耗尽。")?;
+            let id = observed.next_id;
+            let (tx, rx) = oneshot::channel();
+            client
+                .desktop_action(id, session.1, action)
+                .map_err(|error| error.to_string())?;
+            observed.tray_requests.insert(id, tx);
+            rx
+        };
+        completed
+            .await
+            .map_err(|_| "Windows Remote 已关闭。".to_string())?
     }
 
     pub(crate) async fn activate_notification(

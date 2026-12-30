@@ -84,6 +84,13 @@ pub(crate) enum Effect {
         notification_id: u32,
         window_id: Option<u64>,
     },
+    TrayIconActivated {
+        id: u64,
+        connection_id: u64,
+        icon_id: String,
+        anchor: Option<[i32; 2]>,
+        popup_window_id: Option<u64>,
+    },
     MediaControlsChanged {
         connection_id: u64,
         controls: Vec<anyremote_session::WindowMediaControls>,

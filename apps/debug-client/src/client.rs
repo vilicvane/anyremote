@@ -397,7 +397,7 @@ impl Client {
         let (ime_comp, ime_pe, ime_phys) =
             crate::native_ime::diagnostic_state(self.view.viewer.surface_hwnd());
         crate::log_diagnostic(&format!(
-            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} restore={} pres={pres} kb={kb_blk}/{kb_unobs} ime={}/{}/{}) active=[{active_summary}] parked=[{parked_summary}]",
+            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} vp_fail={} restore={} pres={pres} kb={kb_blk}/{kb_unobs} ime={}/{}/{}) active=[{active_summary}] parked=[{parked_summary}]",
             self.telemetry.summary(),
             self.core.connected(),
             self.core.remote_allowed(),
@@ -409,6 +409,7 @@ impl Client {
             self.core.foreground(),
             self.input_geometry_ready(),
             self.viewport.has_pending_work(),
+            self.viewport.failed(),
             self.restoration.is_some(),
             u8::from(ime_comp),
             u8::from(ime_pe),
@@ -499,96 +500,128 @@ impl Client {
                     }
                 }
                 if let Some(target) = self.viewport_target() {
-                    match viewport_state::open_step(
-                        &window,
-                        self.shown != current,
-                        refocus,
-                        self.restoration.as_ref(),
-                    ) {
-                        viewport_state::OpenStep::Restore => {
-                            // Restore the minimized source without arming keyboard input.
-                            self.view.picture.prepare();
-                            self.view.layout = None;
-                            self.cancel_pointer_gesture();
-                            if self.shown == current {
-                                self.core.release(Instant::now())?;
-                            }
-                            let wire = self.core.control(
-                                0,
-                                Control::Activate {
-                                    attachment: target.attachment,
-                                },
-                                Instant::now(),
-                            )?;
-                            self.restoration = Some(viewport_state::Restoration {
-                                target,
-                                wire: Some(wire),
-                                failed: false,
-                            });
+                    let catalog_remote_driven = window.transient_popup || window.floating_overlay;
+                    let new_popup_anchor = window
+                        .transient_popup
+                        .then(|| self.views.popup_anchors.remove(&window.window_id))
+                        .flatten();
+                    if let Some(anchor) = new_popup_anchor {
+                        self.view.viewer.set_transient_popup_anchor(anchor);
+                    }
+                    let needs_remote_driven_configure = catalog_remote_driven
+                        && (!self.view.configured
+                            || new_popup_anchor.is_some()
+                            || (window.transient_popup && !self.view.viewer.is_transient_popup())
+                            || (window.floating_overlay
+                                && !window.transient_popup
+                                && !self.view.viewer.is_floating_overlay()));
+                    if needs_remote_driven_configure {
+                        let origin = if window.floating_overlay && !window.transient_popup {
+                            let work = self
+                                .view
+                                .viewer
+                                .work_area_rect()
+                                .unwrap_or([0, 0, 1920, 1080]);
+                            let extent = crate::viewport::local_client_extent(
+                                &window,
+                                self.view.viewer.window_dpi(),
+                            );
+                            Some(
+                                self.views
+                                    .related
+                                    .overlay_origin(&window, &self.core, work, extent),
+                            )
+                        } else {
+                            None
+                        };
+                        self.view
+                            .viewer
+                            .configure_mapping_at(target.attachment, &window, origin)
+                            .inspect_err(|error| self.view.picture.fail(&error.to_string()))?;
+                        self.view.configured = true;
+                    }
+                    if self.view.viewer.is_remote_driven() {
+                        self.restoration = None;
+                        if let Some(header) = self.view.video.header().cloned()
+                            && self.view.picture.present_remote_driven(&header)
+                            && self.defer_window_focus
+                        {
+                            self.view.viewer.show_background_topmost();
                         }
-                        viewport_state::OpenStep::Configure => {
-                            self.restoration = None;
-                            if let Some(layout) = self.view.layout.filter(|layout| {
-                                layout.matches(
+                    } else {
+                        match viewport_state::open_step(
+                            &window,
+                            self.shown != current,
+                            refocus,
+                            self.restoration.as_ref(),
+                        ) {
+                            viewport_state::OpenStep::Restore => {
+                                // Restore the minimized source without arming keyboard input.
+                                self.view.picture.prepare();
+                                self.view.layout = None;
+                                self.cancel_pointer_gesture();
+                                if self.shown == current {
+                                    self.core.release(Instant::now())?;
+                                }
+                                let wire = self.core.control(
+                                    0,
+                                    Control::Activate {
+                                        attachment: target.attachment,
+                                    },
+                                    Instant::now(),
+                                )?;
+                                self.restoration = Some(viewport_state::Restoration {
                                     target,
+                                    wire: Some(wire),
+                                    failed: false,
+                                });
+                            }
+                            viewport_state::OpenStep::Configure => {
+                                self.restoration = None;
+                                if let Some(layout) = self.view.layout.filter(|layout| {
+                                    layout.matches(
+                                        target,
+                                        self.view
+                                            .viewer
+                                            .remote_resize_target(target.attachment)
+                                            .or_else(|| {
+                                                self.view.viewer.local_viewport(target.attachment)
+                                            }),
+                                        &window,
+                                        self.view.video.header(),
+                                    )
+                                }) {
+                                    self.viewport.wait_for(layout.floor);
+                                    self.reported_attachment = Some(target.attachment);
+                                    if let Some(frame) = self.view.video.header()
+                                        && self.view.picture.reuse(layout.floor, frame)
+                                        && self.defer_window_focus
+                                    {
+                                        self.view.viewer.show_background_if_hidden();
+                                    }
+                                    self.resume_viewport()?;
+                                } else if self.view.configured {
+                                    self.view.picture.prepare();
+                                    self.view.viewer.retry_viewport(target.attachment);
+                                } else {
+                                    self.view.picture.prepare();
                                     self.view
                                         .viewer
-                                        .remote_resize_target(target.attachment)
-                                        .or_else(|| {
-                                            self.view.viewer.local_viewport(target.attachment)
-                                        }),
-                                    &window,
-                                    self.view.video.header(),
-                                )
-                            }) {
-                                self.viewport.wait_for(layout.floor);
-                                self.reported_attachment = Some(target.attachment);
-                                if let Some(frame) = self.view.video.header()
-                                    && self.view.picture.reuse(layout.floor, frame)
-                                    && self.defer_window_focus
-                                {
-                                    self.view.viewer.show_background_if_hidden();
+                                        .configure_mapping_at(target.attachment, &window, None)
+                                        .inspect_err(|error| {
+                                            self.view.picture.fail(&error.to_string())
+                                        })?;
+                                    self.view.configured = true;
                                 }
-                                self.resume_viewport()?;
-                            } else if self.view.configured {
-                                self.view.picture.prepare();
-                                self.view.viewer.retry_viewport(target.attachment);
-                            } else {
-                                self.view.picture.prepare();
-                                let origin = if window.floating_overlay {
-                                    let work = self
-                                        .view
-                                        .viewer
-                                        .work_area_rect()
-                                        .unwrap_or([0, 0, 1920, 1080]);
-                                    let extent = crate::viewport::local_client_extent(
-                                        &window,
-                                        self.view.viewer.window_dpi(),
-                                    );
-                                    Some(
-                                        self.views
-                                            .related
-                                            .overlay_origin(&window, &self.core, work, extent),
-                                    )
-                                } else {
-                                    None
-                                };
-                                self.view
-                                    .viewer
-                                    .configure_mapping_at(target.attachment, &window, origin)
-                                    .inspect_err(|error| {
-                                        self.view.picture.fail(&error.to_string())
-                                    })?;
-                                self.view.configured = true;
                             }
-                        }
-                        viewport_state::OpenStep::Wait => {
-                            if refocus
-                                && self.restoration.is_none()
-                                && (self.viewport.failed() || self.view.picture.can_retry())
-                            {
-                                self.view.picture.prepare();
-                                self.view.viewer.retry_viewport(target.attachment);
+                            viewport_state::OpenStep::Wait => {
+                                if refocus
+                                    && self.restoration.is_none()
+                                    && (self.viewport.failed() || self.view.picture.can_retry())
+                                {
+                                    self.view.picture.prepare();
+                                    self.view.viewer.retry_viewport(target.attachment);
+                                }
                             }
                         }
                     }
@@ -900,6 +933,23 @@ impl Client {
                         });
                     }
                 }
+                Effect::TrayIconActivated {
+                    id,
+                    connection_id,
+                    icon_id,
+                    anchor,
+                    popup_window_id,
+                } => {
+                    if let Some(observer) = &self.observer {
+                        observer(EmbeddedEvent::TrayIconActivated {
+                            id,
+                            connection_id,
+                            icon_id,
+                            anchor,
+                            popup_window_id,
+                        });
+                    }
+                }
                 Effect::MediaControlsChanged {
                     connection_id,
                     controls,
@@ -1084,6 +1134,20 @@ impl Client {
                 }
             }
             self.follow_source_drag();
+            if self.view.viewer.is_remote_driven()
+                && let Some(header) = self.view.video.header().cloned()
+                && self.view.picture.present_remote_driven(&header)
+            {
+                if self.defer_window_focus {
+                    self.view.viewer.show_background_topmost();
+                }
+                if self.observer.is_some()
+                    && self.view.viewer.has_input_focus()
+                    && self.core.input.focused()
+                {
+                    self.activate(0)?;
+                }
+            }
             self.resume_viewport()?;
             if self.observer.is_some()
                 && let Some(header) = self.view.video.header()
@@ -1145,6 +1209,13 @@ impl Client {
         }
         if self.core.is_desktop() {
             return self.current_desktop_picture().is_some();
+        }
+        if self.view.viewer.is_remote_driven() {
+            return self
+                .view
+                .video
+                .header()
+                .is_some_and(|h| Some(h.attachment) == self.view.attachment);
         }
         self.restoration.is_none()
             && !self.view.modes.blocks_input()
@@ -1366,14 +1437,13 @@ impl Client {
             self.emit(json!({"event":"viewport_applied","attachment":attachment,"size":size,"requested_size":request.viewport.size,"requested_dpi":request.viewport.dpi,"window_dpi":window_dpi,"monitor_dpi":monitor_dpi,"mode":mode,"min_mapping_id":min_mapping_id}))?;
         } else {
             if self.observer.is_some() {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
+                crate::log_diagnostic(&format!(
                     "Mapped viewport {} rejected ({}x{} @ {} DPI): {event:?}",
                     request.target.attachment,
                     request.viewport.size[0],
                     request.viewport.size[1],
                     request.viewport.dpi,
-                );
+                ));
             }
             let transient = matches!(
                 event,
@@ -1447,8 +1517,7 @@ impl Client {
         if !self.viewport.has_pending_work()
             && !self.viewport.failed()
             && !self.view.viewer.is_app_fullscreen()
-            && !self.view.viewer.is_floating_overlay()
-            && !self.view.viewer.is_transient_popup()
+            && !self.view.viewer.is_remote_driven()
             && !self.view.viewer.fixed_source_size()
             && !self.view.viewer.in_remote_resize()
             && !self.view.viewer.has_resize_anchor()
@@ -1512,10 +1581,6 @@ impl Client {
         if self.view.picture.presented(header) && self.defer_window_focus {
             if crate::uac_view::take_recent_uac_foreground_handoff() {
                 self.view.viewer.show_mapping();
-            } else if self.view.viewer.is_transient_popup()
-                || self.view.viewer.is_floating_overlay()
-            {
-                self.view.viewer.show_background_topmost();
             } else {
                 self.view.viewer.show_background_if_hidden();
             }
@@ -2256,6 +2321,19 @@ impl Client {
             } => {
                 self.views.placement_hints.insert(window_id, placement);
             }
+            Incoming::HintPopupAnchor { window_id, anchor } => {
+                self.views.popup_anchors.insert(window_id, anchor);
+                if self.view.window_id == Some(window_id) {
+                    self.view.viewer.set_transient_popup_anchor(anchor);
+                } else if let Some(slot) = self
+                    .views
+                    .parked
+                    .values()
+                    .find(|slot| slot.window_id == Some(window_id))
+                {
+                    slot.viewer.set_transient_popup_anchor(anchor);
+                }
+            }
             Incoming::ApplyWindowPlacements {
                 connection_id,
                 placements,
@@ -2706,6 +2784,7 @@ impl Client {
                         && !self.core.switching.busy()
                     {
                         if self.observer.is_some()
+                            && !self.view.viewer.is_remote_driven()
                             && self.viewport.failed()
                             && self.restoration.is_none()
                             && !self.view.modes.blocks_input()
@@ -2757,7 +2836,8 @@ impl Client {
                 attachment,
                 current,
             } => {
-                if self.restoration.is_none()
+                if !self.view.viewer.is_remote_driven()
+                    && self.restoration.is_none()
                     && !self.view.modes.blocks_input()
                     && self
                         .viewport_target()
@@ -3381,7 +3461,10 @@ impl ViewerPump {
         let live_modal_resize = client.view.viewer.in_live_resize()
             && client.restoration.is_none()
             && client.viewport.mode_change.is_none();
-        let presentation = if client.observer.is_some() && !live_modal_resize {
+        let presentation = if client.observer.is_some()
+            && !live_modal_resize
+            && !client.view.viewer.is_remote_driven()
+        {
             client
                 .viewport
                 .presentation_for(attachment.map(|a| a.target), client.restoration.is_some())
@@ -3449,6 +3532,7 @@ impl ViewerPump {
             } else if client.core.remote_allowed()
                 && !client.core.switching.busy()
                 && client.view.attachment.is_some()
+                && (!client.view.viewer.is_remote_driven() || !client.input_geometry_ready())
                 && client
                     .last_user_activity
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10))

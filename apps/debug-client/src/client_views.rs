@@ -86,6 +86,7 @@ pub(super) struct Views {
     pub(super) background_restores: std::collections::BTreeSet<u64>,
     pub(super) placement_hints:
         std::collections::HashMap<u64, crate::embedded::MappedWindowPlacement>,
+    pub(super) popup_anchors: std::collections::HashMap<u64, crate::embedded::PopupAnchor>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
     pub(super) focus_request: Option<u64>,
     pub(super) native_selection: Option<u64>,
@@ -144,6 +145,7 @@ impl Views {
             close_requests: Default::default(),
             background_restores: Default::default(),
             placement_hints: Default::default(),
+            popup_anchors: Default::default(),
             deferred_api_view: None,
             focus_request: None,
             native_selection: None,

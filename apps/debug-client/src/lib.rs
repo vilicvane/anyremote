@@ -206,12 +206,12 @@ mod embedded;
 #[cfg(windows)]
 pub use embedded::{
     DisplayFocus, EmbeddedClient, EmbeddedDirectory, EmbeddedEvent, EmbeddedIntent,
-    MappedWindowPlacement, WindowPresentation,
+    MappedWindowPlacement, PopupAnchor, WindowPresentation,
 };
 #[cfg(windows)]
 pub use uac_view::{focus_live_uac_viewer_window, is_uac_viewer_window};
 #[cfg(windows)]
-pub use viewer::{mapped_window_client_point, record_tray_popup_anchor};
+pub use viewer::mapped_window_client_point;
 
 #[cfg(any(windows, test))]
 mod core;
