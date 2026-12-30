@@ -2062,7 +2062,7 @@ impl ClientCore {
         if let Some(p) = &pending
             && let Some(view) = p.view
         {
-            self.finish_view(&p.ids, view, &event)?;
+            self.finish_view(&p.ids, view, &event, now)?;
             return Ok(());
         }
         if let Some(Pending {
@@ -2351,12 +2351,21 @@ impl ClientCore {
                     .switching
                     .confirmed(request_id.get(), Step::Attach(attachment.target.into()))
                 {
-                    self.error(
-                        0,
-                        "unexpected_attachment",
-                        "unmatched attachment reply; closing connection",
-                    );
-                    self.disconnect(0)?;
+                    if pending.is_some() && self.connected() {
+                        // A desktop/authority change or superseding switch
+                        // cancelled `self.switching` while our Attach/AttachDesktop
+                        // request was already on the wire and committed on the
+                        // newer host desktop epoch. Detach the orphan cleanly
+                        // instead of dropping the whole session.
+                        self.detach_orphan_attachment(attachment.id, now)?;
+                    } else {
+                        self.error(
+                            0,
+                            "unexpected_attachment",
+                            "unmatched attachment reply; closing connection",
+                        );
+                        self.disconnect(0)?;
+                    }
                 } else if !selected {
                     self.remember_view(attachment)?;
                     self.cancel_selection("view_only", "APP view opened without input selection");

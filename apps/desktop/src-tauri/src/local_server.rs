@@ -852,16 +852,33 @@ pub(crate) fn set_user_autostart(enabled: bool) -> Result<(), String> {
     res
 }
 
+fn has_complete_host_bundle(host_exe: &Path) -> bool {
+    host_exe.parent().is_some_and(|dir| {
+        HOST_BUNDLE_BINARIES
+            .iter()
+            .all(|name| dir.join(name).is_file())
+    })
+}
+
 fn choose_newest_existing_binary(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    let existing: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|candidate| fs::metadata(candidate).is_ok_and(|meta| meta.is_file()))
+        .collect();
+    // Prefer directories containing the full matched host + helper + TIP DLL
+    // bundle so a partial `cargo test` build in `target\debug\` never mixes an
+    // updated host executable with an older `target\release\` TIP DLL.
+    let any_complete = existing
+        .iter()
+        .any(|candidate| has_complete_host_bundle(candidate));
     let mut best: Option<(PathBuf, Option<std::time::SystemTime>)> = None;
-    for candidate in candidates {
-        let Ok(meta) = fs::metadata(&candidate) else {
-            continue;
-        };
-        if !meta.is_file() {
+    for candidate in existing {
+        if any_complete && !has_complete_host_bundle(&candidate) {
             continue;
         }
-        let modified = meta.modified().ok();
+        let modified = fs::metadata(&candidate)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
         let replace = match &best {
             None => true,
             Some((_, best_modified)) => match (modified, *best_modified) {
@@ -2042,6 +2059,40 @@ mod tests {
         assert_eq!(
             find_bundled_host_binary_from(Some(&desktop_exe), None),
             Some(fresh_host)
+        );
+    }
+
+    #[test]
+    fn bundled_host_lookup_ignores_incomplete_debug_build_over_complete_release_bundle() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("Cargo.toml"), "[workspace]\n").expect("workspace cargo");
+        let desktop_dir = temp
+            .path()
+            .join("apps")
+            .join("desktop")
+            .join("src-tauri")
+            .join("target")
+            .join("release");
+        let release_dir = temp.path().join("target").join("release");
+        let debug_dir = temp.path().join("target").join("debug");
+        fs::create_dir_all(&desktop_dir).expect("desktop dir");
+        fs::create_dir_all(&release_dir).expect("release dir");
+        fs::create_dir_all(&debug_dir).expect("debug dir");
+
+        let desktop_exe = desktop_dir.join("anyremote-desktop.exe");
+        fs::write(&desktop_exe, b"desktop").expect("desktop");
+        for name in HOST_BUNDLE_BINARIES {
+            fs::write(release_dir.join(name), format!("release-{name}")).expect("release bin");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        // Partial debug build (e.g. `cargo test -p anyremote-windows-host`) has
+        // a newer host binary without matching text service / TIP DLL siblings.
+        fs::write(debug_dir.join("anyremote-windows-host.exe"), b"debug-host")
+            .expect("debug host");
+
+        assert_eq!(
+            find_bundled_host_binary_from(Some(&desktop_exe), None),
+            Some(release_dir.join("anyremote-windows-host.exe"))
         );
     }
 

@@ -15,7 +15,11 @@ use windows::{
 };
 const BYTES: usize = 131072;
 const HALF: usize = 65536;
-const MAGIC: u32 = 0x494d4501;
+const MAGIC: u32 = 0x494d4502;
+const STATE_PENDING: u32 = 0;
+const STATE_CLAIMED: u32 = 1;
+const STATE_CANCELLED_UNCLAIMED: u32 = 2;
+const STATE_CLAIMED_CANCELLED: u32 = 3;
 #[derive(Debug)]
 pub(crate) enum WaitError {
     Cancelled,
@@ -103,7 +107,7 @@ struct Header {
     owner: u32,
     request: u32,
     response: AtomicU32,
-    cancelled: AtomicU32,
+    state: AtomicU32,
 }
 pub struct Mapping {
     handle: HANDLE,
@@ -174,7 +178,7 @@ impl Mapping {
                 owner: GetCurrentProcessId(),
                 request: bytes.len() as u32,
                 response: AtomicU32::new(0),
-                cancelled: AtomicU32::new(0),
+                state: AtomicU32::new(STATE_PENDING),
             });
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -228,11 +232,58 @@ impl Mapping {
             std::slice::from_raw_parts(self.view.Value.cast::<u8>().add(size_of::<Header>()), len)
         })?)
     }
-    pub fn cancelled(&self) -> bool {
-        self.header().cancelled.load(Ordering::Acquire) != 0
+    /// Atomically claims a pending request inside the target hook before any
+    /// TSF or window state is touched. Returns `false` if the controller already
+    /// cancelled the unclaimed request.
+    pub fn try_claim(&self) -> bool {
+        self.header()
+            .state
+            .compare_exchange(
+                STATE_PENDING,
+                STATE_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
+
+    /// Atomically cancels a request that the target hook has never claimed.
+    /// Returning `true` proves no hook code ever entered `attach`/`request`,
+    /// and prevents any later hook invocation from claiming it.
+    pub fn try_cancel_unclaimed(&self) -> bool {
+        self.header()
+            .state
+            .compare_exchange(
+                STATE_PENDING,
+                STATE_CANCELLED_UNCLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn has_response(&self) -> bool {
+        self.header().response.load(Ordering::Acquire) != 0
+    }
+
+    pub fn cancelled(&self) -> bool {
+        matches!(
+            self.header().state.load(Ordering::Acquire),
+            STATE_CANCELLED_UNCLAIMED | STATE_CLAIMED_CANCELLED
+        )
+    }
+
     pub fn cancel(&self) {
-        self.header().cancelled.store(1, Ordering::Release);
+        let _ = self
+            .header()
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(match current {
+                    STATE_PENDING => STATE_CANCELLED_UNCLAIMED,
+                    STATE_CLAIMED => STATE_CLAIMED_CANCELLED,
+                    other => other,
+                })
+            });
     }
     pub fn write(&self, reply: &Reply) -> Result<()> {
         reply.validate()?;
@@ -467,6 +518,25 @@ mod tests {
         };
         target.write(&reply).unwrap();
         assert_eq!(controller.wait().unwrap(), reply);
+    }
+
+    #[test]
+    fn unclaimed_cancel_and_claim_are_mutually_exclusive() {
+        let (name, controller) = request();
+        let target = Mapping::open(&name).unwrap();
+        assert!(controller.try_cancel_unclaimed());
+        assert!(controller.cancelled());
+        assert!(target.cancelled());
+        assert!(!target.try_claim());
+
+        let (name2, controller2) = request();
+        let target2 = Mapping::open(&name2).unwrap();
+        assert!(target2.try_claim());
+        assert!(!controller2.try_cancel_unclaimed());
+        assert!(!target2.cancelled());
+        controller2.cancel();
+        assert!(target2.cancelled());
+        assert!(!controller2.try_cancel_unclaimed());
     }
     #[test]
     fn mapping_rejects_truncated_oversized_and_wrong_target_requests() {

@@ -708,9 +708,11 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
     super::super::windows::install(parent.handle(), &aumid, false).unwrap();
     let activated = Rc::new(RefCell::new(Vec::new()));
     let observed = activated.clone();
+    let closed = Rc::new(RefCell::new(Vec::new()));
+    let observed_close = closed.clone();
     let callbacks = PreviewCallbacks {
         activate: Rc::new(move |id, live| observed.borrow_mut().push((id, live))),
-        close: Rc::new(|_, _| {}),
+        close: Rc::new(move |id, live| observed_close.borrow_mut().push((id, live))),
     };
     let make = |id: &str, title: &str| Entry {
         window_id: id.into(),
@@ -759,7 +761,8 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
     assert_eq!(initial_hwnds.len(), 4);
     assert_eq!(*tabs.registered.borrow(), initial_hwnds);
 
-    // Record activation lifetime tokens on both a closed tab and a surviving tab.
+    // Record activation (group-scoped) and close (proxy-scoped) lifetime tokens
+    // on both a tab about to leave the unmapped catalog and a surviving tab.
     // SAFETY: test-owned HWNDs on the same STA.
     unsafe {
         SendMessageW(
@@ -774,17 +777,25 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
             Some(WPARAM(SC_RESTORE as usize)),
             None,
         );
+        SendMessageW(initial_hwnds[1], WM_CLOSE, Some(WPARAM(0)), None);
+        SendMessageW(initial_hwnds[2], WM_CLOSE, Some(WPARAM(0)), None);
     }
     assert_eq!(activated.borrow().len(), 2);
-    let closed_token = activated.borrow()[0].1.clone();
-    let kept_token = activated.borrow()[1].1.clone();
-    assert!(closed_token.load(Ordering::Acquire));
-    assert!(kept_token.load(Ordering::Acquire));
+    assert_eq!(closed.borrow().len(), 2);
+    let activated_removed_token = activated.borrow()[0].1.clone();
+    let activated_kept_token = activated.borrow()[1].1.clone();
+    let close_removed_token = closed.borrow()[0].1.clone();
+    let close_kept_token = closed.borrow()[1].1.clone();
+    assert!(activated_removed_token.load(Ordering::Acquire));
+    assert!(activated_kept_token.load(Ordering::Acquire));
+    assert!(close_removed_token.load(Ordering::Acquire));
+    assert!(close_kept_token.load(Ordering::Acquire));
 
     let attempted_before = tabs.attempted.get();
 
-    // Closing only win-b must DeleteTab, flush Shell_TrayWnd while live, and
-    // destroy ONLY win-b, without touching any surviving proxy HWND.
+    // Removing only win-b (whether closed or transitioned from unmapped -> mapped)
+    // must DeleteTab, flush Shell_TrayWnd while live, and destroy ONLY win-b,
+    // without touching any surviving proxy HWND.
     group.reconcile_with(
         || true,
         tabs.clone(),
@@ -802,8 +813,13 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
         *tabs.registered.borrow(),
         [initial_hwnds[0], initial_hwnds[2], initial_hwnds[3]]
     );
-    assert!(!closed_token.load(Ordering::Acquire));
-    assert!(kept_token.load(Ordering::Acquire));
+    // Per-proxy close token retires immediately when the card is removed, while
+    // activation keeps group liveness so mapping an unmapped card does not
+    // cancel its own post-first-frame focus handoff.
+    assert!(!close_removed_token.load(Ordering::Acquire));
+    assert!(close_kept_token.load(Ordering::Acquire));
+    assert!(activated_removed_token.load(Ordering::Acquire));
+    assert!(activated_kept_token.load(Ordering::Acquire));
     // SAFETY: validity-only HWND queries on this STA.
     unsafe {
         assert!(!IsWindow(Some(initial_hwnds[1])).as_bool());
@@ -820,6 +836,8 @@ fn incremental_reconcile_removes_only_closed_tab_and_preserves_surviving_proxies
     }
 
     parent.destroy();
+    assert!(!activated_removed_token.load(Ordering::Acquire));
+    assert!(!activated_kept_token.load(Ordering::Acquire));
     assert!(tabs.registered.borrow().is_empty());
 }
 

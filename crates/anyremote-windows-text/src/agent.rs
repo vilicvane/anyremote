@@ -2943,6 +2943,9 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         marker,
                         value,
                     }) => {
+                        if !mapping.try_claim() {
+                            return;
+                        }
                         let r = if mapping.cancelled() {
                             Err(anyhow::anyhow!("attach request expired"))
                         } else {
@@ -2964,6 +2967,9 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         });
                     }
                     Ok(cmd) => {
+                        if !mapping.try_claim() {
+                            return;
+                        }
                         let lease = match &cmd {
                             Command::Invoke { lease, .. } | Command::Detach { lease } => *lease,
                             _ => unreachable!(),

@@ -7,9 +7,15 @@ pub(crate) enum ViewAction {
     Close(u64),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingView {
+    Requested(ViewAction),
+    DetachOrphan(u64),
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ViewRequest {
-    action: ViewAction,
+    kind: PendingView,
     generation: u64,
     desktop_revision: u64,
 }
@@ -20,8 +26,14 @@ impl ClientCore {
     }
     pub(crate) fn closing_view(&self, attachment: u64) -> bool {
         self.pending.values().any(|p| {
-            p.view
-                .is_some_and(|v| v.action == ViewAction::Close(attachment))
+            p.view.is_some_and(|v| {
+                matches!(
+                    v.kind,
+                    PendingView::Requested(ViewAction::Close(id))
+                        | PendingView::DetachOrphan(id)
+                        if id == attachment
+                )
+            })
         })
     }
     pub(crate) fn view_transition(&self) -> bool {
@@ -30,9 +42,11 @@ impl ClientCore {
     pub(crate) fn input_view_changing(&self) -> bool {
         self.pending
             .values()
-            .any(|p| match p.view.map(|view| view.action) {
-                Some(ViewAction::Select(_)) => true,
-                Some(ViewAction::Close(id)) => self.attachment.as_ref().is_some_and(|a| a.id == id),
+            .any(|p| match p.view.map(|view| view.kind) {
+                Some(PendingView::Requested(ViewAction::Select(_))) => true,
+                Some(PendingView::Requested(ViewAction::Close(id))) => {
+                    self.attachment.as_ref().is_some_and(|a| a.id == id)
+                }
                 _ => false,
             })
     }
@@ -76,9 +90,10 @@ impl ClientCore {
         if !pending.ids.contains(&0) {
             return None;
         }
-        match pending.view?.action {
-            ViewAction::OpenWindow(window_id) => Some(window_id),
-            ViewAction::Select(_) | ViewAction::Close(_) => None,
+        match pending.view?.kind {
+            PendingView::Requested(ViewAction::OpenWindow(window_id)) => Some(window_id),
+            PendingView::Requested(ViewAction::Select(_) | ViewAction::Close(_))
+            | PendingView::DetachOrphan(_) => None,
         }
     }
 
@@ -98,11 +113,10 @@ impl ClientCore {
         if let ViewAction::OpenWindow(window) = action {
             // A user can select the new directory row while its automatic
             // Attach is in flight. Both callers await the same actual view.
-            if let Some(pending) = self
-                .pending
-                .values_mut()
-                .find(|p| p.view.is_some_and(|view| view.action == action))
-            {
+            if let Some(pending) = self.pending.values_mut().find(|p| {
+                p.view
+                    .is_some_and(|view| view.kind == PendingView::Requested(action))
+            }) {
                 ensure!(
                     pending.ids.len() < 16,
                     "too many requests for the same view"
@@ -167,10 +181,29 @@ impl ClientCore {
         };
         let wire = self.control(id, command, now)?;
         self.pending.get_mut(&wire).expect("inserted request").view = Some(ViewRequest {
-            action,
+            kind: PendingView::Requested(action),
             generation,
             desktop_revision: self.input_desktop.context("missing input desktop")?.0,
         });
+        Ok(())
+    }
+
+    /// Detach a live attachment that the host committed on a newer desktop or
+    /// session revision after the client's original Attach intent was retired.
+    /// Tracking it in `pending` keeps `view_transition()` active until the host
+    /// confirms detach so `DesktopResume` cannot race with a duplicate Attach.
+    pub(super) fn detach_orphan_attachment(&mut self, attachment: u64, now: Instant) -> Result<()> {
+        let wire = self.control(0, Command::Detach { attachment }, now)?;
+        self.pending.get_mut(&wire).expect("inserted request").view = Some(ViewRequest {
+            kind: PendingView::DetachOrphan(attachment),
+            generation: 0,
+            desktop_revision: 0,
+        });
+        self.log(json!({
+            "event": "orphan_detach_requested",
+            "attachment": attachment,
+            "wire_id": wire
+        }));
         Ok(())
     }
 
@@ -214,7 +247,35 @@ impl ClientCore {
         ids: &[u64],
         view: ViewRequest,
         event: &ServerEvent,
+        now: Instant,
     ) -> Result<()> {
+        if let PendingView::DetachOrphan(expected) = view.kind {
+            match event {
+                ServerEvent::Detached { attachment, .. } if *attachment == expected => {
+                    self.forget_view(*attachment);
+                    self.log(json!({
+                        "event": "orphan_detached",
+                        "attachment": attachment
+                    }));
+                }
+                ServerEvent::Error { error, .. } => {
+                    self.log(json!({
+                        "event": "orphan_detach_ignored",
+                        "attachment": expected,
+                        "remote_code": error.code,
+                        "message": error.message
+                    }));
+                }
+                _ => {
+                    self.error(0, "view_reply", "invalid view operation reply");
+                    return self.disconnect(0);
+                }
+            }
+            return Ok(());
+        }
+        let PendingView::Requested(action) = view.kind else {
+            unreachable!("orphan detach handled above");
+        };
         if !self.remote_allowed()
             || self
                 .windows_session()
@@ -230,9 +291,19 @@ impl ClientCore {
                     "Windows session authority changed during view operation",
                 );
             }
+            // Control events arrive strictly in host-send order. Receiving
+            // `Attached` after a newer `InputDesktopChanged` or authority
+            // revision means the host committed this attachment on the newer
+            // desktop epoch and still holds it live; detach it cleanly instead
+            // of leaking an orphan that blocks all future opens of that window.
+            if let ServerEvent::Attached { attachment, .. } = event
+                && self.connected()
+            {
+                self.detach_orphan_attachment(attachment.id, now)?;
+            }
             return Ok(());
         }
-        match (view.action, event) {
+        match (action, event) {
             (
                 ViewAction::OpenWindow(window_id),
                 ServerEvent::Attached {
@@ -964,5 +1035,88 @@ mod tests {
             follow.project_client_rect(62, twin_new.geometry.client),
             Some([308, 232, 1292, 892])
         );
+    }
+
+    #[test]
+    fn stale_attached_reply_after_desktop_revision_change_detaches_orphan_before_retry() {
+        let now = Instant::now();
+        let mut core = super::super::tests::active();
+        core.attachment = None;
+        core.retained.clear();
+        let window = core.windows[0].clone();
+        let window_id = window.window_id;
+
+        core.request_view(77, 1, ViewAction::OpenWindow(window_id), now)
+            .unwrap();
+        let attach_wire = core.wire;
+        core.take_effects();
+
+        // Simulate a post-UAC double InputDesktopChanged arriving on the client
+        // before the host's `Attached` reply (because the host advanced 1 -> 2
+        // and reached Ready before processing the in-flight Attach).
+        core.server(
+            ServerEvent::InputDesktopChanged {
+                revision: 2,
+                state: anyremote_session::InputDesktopState::DefaultActive,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::InputDesktopReady { revision: 2 }, now)
+            .unwrap();
+        core.take_effects();
+
+        core.server(
+            ServerEvent::Attached {
+                request_id: RequestId::new(attach_wire).unwrap(),
+                attachment: Attachment {
+                    id: 17,
+                    connection_id: 1,
+                    target: ViewTarget::Window {
+                        app_id: window.app_id,
+                        window_id,
+                    },
+                },
+                view: ViewInfo::Window(window.clone()),
+                selected: true,
+            },
+            now,
+        )
+        .unwrap();
+
+        let effects = core.take_effects();
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::Control(req) if req.command == Command::Detach { attachment: 17 }
+            )),
+            "stale live Attached reply must trigger orphan Detach"
+        );
+        assert!(
+            core.view_transition(),
+            "view_transition must remain active until orphan Detach finishes"
+        );
+        assert!(!core.retained.contains_key(&17));
+        assert!(
+            core.request_view(78, 1, ViewAction::OpenWindow(window_id), now)
+                .is_err(),
+            "duplicate OpenWindow must wait until orphan Detach completes"
+        );
+
+        let detach_wire = core.wire;
+        core.server(
+            ServerEvent::Detached {
+                request_id: RequestId::new(detach_wire).unwrap(),
+                attachment: 17,
+                cleanup: anyremote_session::CleanupResult::Complete,
+            },
+            now,
+        )
+        .unwrap();
+        assert!(!core.view_transition());
+
+        // Subsequent OpenWindow succeeds cleanly.
+        opened(&mut core, window_id, 18, true);
+        assert!(core.retained.contains_key(&18));
     }
 }

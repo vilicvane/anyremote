@@ -453,11 +453,8 @@ impl Bridge {
                     return Err(error.into());
                 }
             }
-            if let Some(dispatched) = dispatched {
-                dispatched.store(true, Ordering::Release);
-            }
             SetLastError(ERROR_SUCCESS);
-            let dispatched = SendMessageTimeoutW(
+            let sent = SendMessageTimeoutW(
                 self.dispatch_hwnd,
                 message(),
                 WPARAM(std::process::id() as usize),
@@ -471,13 +468,34 @@ impl Bridge {
                 None,
             );
             let error = GetLastError();
-            if dispatched.0 == 0 {
-                mapping.cancel();
+            if sent.0 == 0 {
+                let unclaimed = mapping.try_cancel_unclaimed();
+                if !unclaimed {
+                    mapping.cancel();
+                    if let Some(dispatched) = dispatched {
+                        dispatched.store(true, Ordering::Release);
+                    }
+                }
                 self.taint_request_atom();
                 if error != ERROR_SUCCESS {
                     return Err(windows::core::Error::from_hresult(error.to_hresult()).into());
                 }
                 anyhow::bail!("text dispatch deadline; outcome unknown");
+            }
+            // `WH_CALLWNDPROC` runs synchronously inside `SendMessageTimeoutW`
+            // before it returns. If the hook never claimed this request (for
+            // example Windows blocked unsigned hook injection into an elevated
+            // or protected process, or `Mapping::open` was denied), seal the
+            // mapping as cancelled so the caller falls back cleanly instead of
+            // stalling 3 seconds and quarantining the host with `OutcomeUnknown`.
+            if !mapping.has_response() && mapping.try_cancel_unclaimed() {
+                self.taint_request_atom();
+                anyhow::bail!(
+                    "text hook did not receive command (hook injection blocked or access denied)"
+                );
+            }
+            if let Some(dispatched) = dispatched {
+                dispatched.store(true, Ordering::Release);
             }
         }
         let reply = command.wait_for_reply(

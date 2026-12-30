@@ -919,6 +919,7 @@ struct Target {
     icon: Icon,
     remote: Option<RemoteArtwork>,
     alive: Arc<AtomicBool>,
+    group_alive: Arc<AtomicBool>,
     activate: Activate,
     close: ClosePreview,
     last_activate: Cell<Option<std::time::Instant>>,
@@ -1342,6 +1343,7 @@ impl Group {
             title: RefCell::new(entry.title),
             aspect_size: Cell::new(entry.aspect_size),
             alive: Arc::new(AtomicBool::new(false)),
+            group_alive: self.alive.clone(),
             activate: self.activate.clone(),
             close: self.close.clone(),
             last_activate: Cell::new(None),
@@ -1775,7 +1777,12 @@ fn dispatch_preview_activate(hwnd: HWND, target: &Target) {
             }
         }
     }
-    (target.activate)(target.window_id.clone(), target.alive.clone());
+    // Pass group-level liveness rather than per-proxy `target.alive`: once
+    // `Attach` succeeds, incremental preview reconciliation removes this
+    // unmapped card (setting `target.alive = false`) before frame #1 arrives,
+    // which must not cancel foreground focus handoff for the window we just
+    // mapped.
+    (target.activate)(target.window_id.clone(), target.group_alive.clone());
 }
 
 fn dispatch_preview_close(target: &Target) {

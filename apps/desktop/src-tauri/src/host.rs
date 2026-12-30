@@ -916,19 +916,26 @@ pub(crate) async fn open_tray_window(
 }
 
 #[cfg(windows)]
+static TASKBAR_OPEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
 pub(crate) async fn open_taskbar_window(
     app: AppHandle,
     window_id: String,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _origin: isize,
 ) -> Result<(), String> {
+    let seq = TASKBAR_OPEN_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
     let host = app.state::<Host>();
     if let Some(receipt) = open_window(app.clone(), &host, window_id, Some(&alive)).await? {
         let (remote, _) = host.route(&receipt.target.target_id)?;
         let activation = receipt.activation;
         // Clicking a taskbar preview flyout naturally returns local foreground
         // to the prior app before the remote window's first frame arrives; guard
-        // against newer launcher activations or retired previews instead.
+        // against newer launcher activations, newer taskbar preview clicks, or
+        // a disconnected remote anchor group instead.
         remote
             .focus_presented(
                 &receipt.target,
@@ -938,6 +945,7 @@ pub(crate) async fn open_taskbar_window(
                 0,
                 move || {
                     crate::launcher::activation() == activation
+                        && TASKBAR_OPEN_SEQ.load(std::sync::atomic::Ordering::Acquire) == seq
                         && alive.load(std::sync::atomic::Ordering::Acquire)
                 },
             )

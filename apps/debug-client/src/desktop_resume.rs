@@ -201,6 +201,7 @@ impl DesktopResume {
         if !core.remote_allowed()
             || core.switching.busy()
             || core.view_transition()
+            || core.releasing_view()
             || viewport_pending
             || self.saved.iter().any(|s| !s.retired)
         {
