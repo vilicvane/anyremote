@@ -296,6 +296,7 @@ struct Runtime {
     application_fault: Option<Failure>,
     authority: Authority,
     input_desktop: desktop_state::Observer,
+    last_desktop_recheck_at: Option<Instant>,
     desktop_ready_revision: Option<u64>,
     desktop_ready_announced: Option<u64>,
     last_ordinary_owner: Option<u64>,
@@ -523,6 +524,7 @@ pub(crate) fn run(
             application_fault: None,
             authority,
             input_desktop,
+            last_desktop_recheck_at: None,
             desktop_ready_revision: None,
             desktop_ready_announced: None,
             last_ordinary_owner: None,
@@ -642,6 +644,7 @@ pub(crate) fn run(
                 break;
             }
             let mut stop = false;
+            let mut boundary_message = false;
             let batch_started = Instant::now();
             for index in 0..64 {
                 if index > 0 && batch_started.elapsed() >= Duration::from_millis(16) {
@@ -657,10 +660,16 @@ pub(crate) fn run(
                     stop = true;
                     break;
                 }
-                runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
-                runtime.observe_authority()?;
-                runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
-                runtime.observe_input_desktop(false)?;
+                if !matches!(
+                    message,
+                    Message::MediaSent { .. } | Message::BitrateScale { .. }
+                ) {
+                    boundary_message = true;
+                    runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
+                    runtime.observe_authority()?;
+                    runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
+                    runtime.observe_input_desktop(false)?;
+                }
                 if matches!(message, Message::Listening) {
                     runtime.authority.mark_ready()?;
                 }
@@ -669,6 +678,7 @@ pub(crate) fn run(
             if stop {
                 break;
             }
+            let mut dispatched_non_wake = false;
             runtime.set_stage(stall_watchdog::Stage::DispatchMessage, 0);
             // SAFETY: dispatch only this thread's messages, including native WGC item lifecycle.
             unsafe {
@@ -683,7 +693,10 @@ pub(crate) fn run(
                         stop = true;
                         break;
                     }
-                    DispatchMessageW(&msg);
+                    if msg.message != WAKE {
+                        dispatched_non_wake = true;
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
             if stop {
@@ -694,12 +707,24 @@ pub(crate) fn run(
             // never wait behind WinEvent `discover()` scans.
             runtime.set_stage(stall_watchdog::Stage::MainVideo, 0);
             runtime.video();
-            runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
-            runtime.observe_authority()?;
+            if boundary_message || dispatched_non_wake {
+                runtime.set_stage(stall_watchdog::Stage::ObserveAuthority, 0);
+                runtime.observe_authority()?;
+            }
             runtime.set_stage(stall_watchdog::Stage::MainObserveApps, 0);
             runtime.observe_apps(false);
             runtime.set_stage(stall_watchdog::Stage::ObserveInputDesktop, 0);
-            runtime.observe_input_desktop(true)?;
+            const DESKTOP_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+            let recheck_desktop = boundary_message
+                || runtime.input_desktop.current().state
+                    != anyremote_session::InputDesktopState::DefaultActive
+                || runtime
+                    .last_desktop_recheck_at
+                    .is_none_or(|last| last.elapsed() >= DESKTOP_RECHECK_INTERVAL);
+            if recheck_desktop {
+                runtime.last_desktop_recheck_at = Some(Instant::now());
+            }
+            runtime.observe_input_desktop(recheck_desktop)?;
             runtime.set_stage(stall_watchdog::Stage::MainObserveDisplays, 0);
             runtime.observe_displays(false);
             runtime.hit_tests.poll_shield();
@@ -748,8 +773,10 @@ pub(crate) fn run(
             runtime.advance_window_mode();
             runtime.advance_viewport();
             runtime.advance_workspace_launch();
-            runtime.set_stage(stall_watchdog::Stage::MainVideo, 0);
-            runtime.video();
+            if runtime.media_routes.has_pending_work() {
+                runtime.set_stage(stall_watchdog::Stage::MainVideo, 0);
+                runtime.video();
+            }
             runtime.set_stage(stall_watchdog::Stage::MainDisconnectFailed, 0);
             for connection in std::mem::take(&mut runtime.failed_clients) {
                 runtime.disconnect(connection);

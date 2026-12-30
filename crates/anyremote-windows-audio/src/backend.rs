@@ -542,6 +542,76 @@ impl Capture {
         stop: HANDLE,
         mut consume: impl FnMut(Packet) -> Result<bool>,
     ) -> Result<crate::StopReason> {
+        let mut slot: Option<Packet> = None;
+        self.run_until_inner(
+            stop,
+            &mut slot,
+            |slot, data, frames, flags, device_position, qpc_100ns| {
+                ensure!(frames <= RATE, "oversized audio packet: {frames}");
+                let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                    vec![0; frames as usize * 4]
+                } else {
+                    ensure!(!data.is_null(), "missing non-silent audio samples");
+                    // SAFETY: caller holds a live WASAPI capture buffer of `frames` stereo i16 frames.
+                    unsafe { std::slice::from_raw_parts(data, frames as usize * 4) }.to_vec()
+                };
+                *slot = Some(Packet {
+                    pcm,
+                    frames,
+                    flags,
+                    device_position,
+                    qpc_100ns,
+                });
+                Ok(())
+            },
+            |slot| consume(slot.take().expect("packet populated before consume")),
+        )
+    }
+
+    pub fn run_until_reusing(
+        &self,
+        stop: HANDLE,
+        mut consume: impl FnMut(&crate::Packet) -> Result<bool>,
+    ) -> Result<crate::StopReason> {
+        let mut state = (
+            crate::Packet {
+                pcm: Vec::new(),
+                frames: 0,
+                device_position: 0,
+                qpc_100ns: 0,
+                timestamp_valid: false,
+                discontinuity: false,
+                silent: false,
+            },
+            false,
+        );
+        self.run_until_inner(
+            stop,
+            &mut state,
+            |(packet, pcm_is_zeroed), data, frames, flags, device_position, qpc_100ns| {
+                // SAFETY: caller holds a live WASAPI capture buffer of `frames` stereo i16 frames.
+                unsafe {
+                    fill_packet_pcm(&mut packet.pcm, pcm_is_zeroed, data, frames, flags)?;
+                }
+                packet.frames = frames;
+                packet.device_position = device_position;
+                packet.qpc_100ns = qpc_100ns;
+                packet.timestamp_valid = flags & 4 == 0;
+                packet.discontinuity = flags & 1 != 0;
+                packet.silent = flags & 2 != 0;
+                Ok(())
+            },
+            |(packet, _)| consume(packet),
+        )
+    }
+
+    fn run_until_inner<S>(
+        &self,
+        stop: HANDLE,
+        state: &mut S,
+        mut copy_buffer: impl FnMut(&mut S, *const u8, u32, u32, u64, u64) -> Result<()>,
+        mut consume: impl FnMut(&mut S) -> Result<bool>,
+    ) -> Result<crate::StopReason> {
         // SAFETY: all waited handles are owned for this call; each WASAPI buffer is validated, copied and released before invoking user code.
         unsafe {
             loop {
@@ -582,24 +652,11 @@ impl Capture {
                         Some(&mut device_position),
                         Some(&mut qpc_100ns),
                     )?;
-                    let result = (|| {
-                        ensure!(frames <= RATE, "oversized audio packet: {frames}");
-                        let pcm = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                            vec![0; frames as usize * 4]
-                        } else {
-                            ensure!(!data.is_null(), "missing non-silent audio samples");
-                            std::slice::from_raw_parts(data, frames as usize * 4).to_vec()
-                        };
-                        Ok(Packet {
-                            pcm,
-                            frames,
-                            flags,
-                            device_position,
-                            qpc_100ns,
-                        })
-                    })();
+                    let result =
+                        copy_buffer(state, data, frames, flags, device_position, qpc_100ns);
                     self.capture.ReleaseBuffer(frames)?;
-                    if !consume(result?)? {
+                    result?;
+                    if !consume(state)? {
                         return Ok(crate::StopReason::ConsumerStopped);
                     }
                     if WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 {
@@ -621,6 +678,41 @@ impl Capture {
         }
     }
 }
+/// Copies a live WASAPI capture buffer into `pcm`, reusing its allocation
+/// across packets and skipping zero-fills across consecutive silent buffers.
+///
+/// # Safety
+/// When `AUDCLNT_BUFFERFLAGS_SILENT` is not set in `flags` and `frames <= RATE`,
+/// `data` must be null (rejected with an error) or readable for `frames * 4` bytes.
+unsafe fn fill_packet_pcm(
+    pcm: &mut Vec<u8>,
+    pcm_is_zeroed: &mut bool,
+    data: *const u8,
+    frames: u32,
+    flags: u32,
+) -> Result<()> {
+    ensure!(frames <= RATE, "oversized audio packet: {frames}");
+    let bytes = frames as usize * 4;
+    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+        if *pcm_is_zeroed {
+            if pcm.len() != bytes {
+                pcm.resize(bytes, 0);
+            }
+        } else {
+            pcm.clear();
+            pcm.resize(bytes, 0);
+            *pcm_is_zeroed = true;
+        }
+    } else {
+        ensure!(!data.is_null(), "missing non-silent audio samples");
+        pcm.clear();
+        // SAFETY: caller guarantees `data` is readable for `frames * 4` bytes.
+        pcm.extend_from_slice(unsafe { std::slice::from_raw_parts(data, bytes) });
+        *pcm_is_zeroed = false;
+    }
+    Ok(())
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         // SAFETY: Capture owns the started client and optional process handle; Stop precedes resource release.
@@ -753,5 +845,57 @@ mod tests {
         ] {
             assert!(!raw_unsupported(&windows::core::Error::from_hresult(code)));
         }
+    }
+
+    #[test]
+    fn fill_packet_pcm_reuses_allocation_and_preserves_silent_zero_bytes() {
+        let mut pcm = Vec::new();
+        let mut is_zeroed = false;
+        let sample = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        // SAFETY: `sample` contains 2 stereo i16 frames (8 bytes).
+        unsafe { fill_packet_pcm(&mut pcm, &mut is_zeroed, sample.as_ptr(), 2, 0).unwrap() };
+        assert_eq!(pcm, sample);
+        assert!(!is_zeroed);
+        let cap_ptr = pcm.as_ptr();
+
+        // Transitioning to silence clears non-zero bytes and marks buffer zeroed.
+        // SAFETY: silent flag does not dereference `data`.
+        unsafe {
+            fill_packet_pcm(
+                &mut pcm,
+                &mut is_zeroed,
+                std::ptr::null(),
+                2,
+                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32,
+            )
+            .unwrap()
+        };
+        assert_eq!(pcm, vec![0u8; 8]);
+        assert!(is_zeroed);
+        assert_eq!(pcm.as_ptr(), cap_ptr);
+
+        // Consecutive silent packets reuse the exact allocation without reallocating.
+        // SAFETY: silent flag does not dereference `data`.
+        unsafe {
+            fill_packet_pcm(
+                &mut pcm,
+                &mut is_zeroed,
+                std::ptr::null(),
+                2,
+                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32,
+            )
+            .unwrap()
+        };
+        assert_eq!(pcm, vec![0u8; 8]);
+        assert!(is_zeroed);
+        assert_eq!(pcm.as_ptr(), cap_ptr);
+
+        // Non-silent packet after silence overwrites cleanly and clears zero flag.
+        // SAFETY: `sample` contains 2 stereo i16 frames (8 bytes).
+        unsafe { fill_packet_pcm(&mut pcm, &mut is_zeroed, sample.as_ptr(), 2, 0).unwrap() };
+        assert_eq!(pcm, sample);
+        assert!(!is_zeroed);
+        assert_eq!(pcm.as_ptr(), cap_ptr);
     }
 }

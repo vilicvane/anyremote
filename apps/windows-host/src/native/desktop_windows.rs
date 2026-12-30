@@ -573,8 +573,13 @@ fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
     }
 }
 
-fn unchanged(window: &DiscoveredWindow, published: bool) -> Result<bool> {
+fn unchanged(
+    window: &DiscoveredWindow,
+    published: bool,
+    uncloaked_revisions: Option<&mut HashMap<u64, u64>>,
+) -> Result<bool> {
     const DWM_CLOAKED_APP: u32 = 0x1;
+    const MAX_UNCLOAKED_CACHE_ENTRIES: usize = 1024;
     const STYLE_MASK: u32 = WS_CHILD.0;
     let extended_mask = WS_EX_TOOLWINDOW.0
         | WS_EX_NOACTIVATE.0
@@ -588,17 +593,34 @@ fn unchanged(window: &DiscoveredWindow, published: bool) -> Result<bool> {
     let target = &window.target;
     target.validate()?;
     let rev_before = target.event_revision();
+    let window_id = target.id().value();
     let current_style = style(target.hwnd(), GWL_STYLE)? & STYLE_MASK;
     let current_extended = style(target.hwnd(), GWL_EXSTYLE)? & extended_mask;
     let mut cloaked = 0u32;
-    // SAFETY: bounded read-only DWM metadata; failure never means uncloaked.
-    unsafe {
-        DwmGetWindowAttribute(
-            target.hwnd(),
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            size_of::<u32>() as u32,
-        )?;
+    let cache_hit = uncloaked_revisions
+        .as_deref()
+        .and_then(|map| map.get(&window_id).copied())
+        == Some(rev_before);
+    if !cache_hit {
+        // SAFETY: bounded read-only DWM metadata; failure never means uncloaked.
+        unsafe {
+            DwmGetWindowAttribute(
+                target.hwnd(),
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )?;
+        }
+        if let Some(map) = uncloaked_revisions {
+            if cloaked == 0 && target.event_revision() == rev_before {
+                if map.len() >= MAX_UNCLOAKED_CACHE_ENTRIES {
+                    map.clear();
+                }
+                map.insert(window_id, rev_before);
+            } else {
+                map.remove(&window_id);
+            }
+        }
     }
     // New Outlook (`olk.exe`) and WebView2/Electron windows briefly set
     // `DWM_CLOAKED_APP` while restoring from minimized or swapping frames.
@@ -720,11 +742,17 @@ struct CachedProcessAdmission {
     image_stem: Option<Option<String>>,
 }
 
-/// Bounded cross-sweep cache of per-process token admission and overlay image
-/// stems keyed by `(pid, process_start_time)` (immune to PID reuse).
+/// Bounded cross-sweep cache of per-process token admission, overlay image
+/// stems (keyed by `(pid, process_start_time)`, immune to PID reuse), and
+/// confirmed-uncloaked DWM state keyed by `(window_id, event_revision)`.
 #[derive(Default)]
 pub(crate) struct EligibilityCache {
     processes: HashMap<(u32, u64), CachedProcessAdmission>,
+    /// Window IDs confirmed uncloaked (`DWMWA_CLOAKED == 0`) at a specific
+    /// `TrackedWindow::event_revision()`. Any `EVENT_OBJECT_CLOAKED` /
+    /// `UNCLOAKED`, focus, or desktop switch advances `event_revision()` and
+    /// invalidates the entry; non-zero cloak values are never cached.
+    uncloaked_revisions: HashMap<u64, u64>,
 }
 
 /// Drag recipients in an explicitly granted workspace may include the shell
@@ -975,7 +1003,11 @@ fn eligible_for_login(
             }
         }
         let published = was_published(window.target.id().value());
-        match unchanged(window, published) {
+        match unchanged(
+            window,
+            published,
+            cache.as_deref_mut().map(|c| &mut c.uncloaked_revisions),
+        ) {
             Ok(true) => {
                 if is_root {
                     let id = window.target.id().value();

@@ -246,6 +246,22 @@ impl Capture {
             })
             .map_err(Error::from)
     }
+
+    /// Consume packets like [`Self::run`], reusing one internal PCM buffer
+    /// across callbacks to avoid per-packet heap allocations (and repeated
+    /// zero-fills across consecutive silent packets) on continuous capture loops.
+    pub fn run_reusing(
+        &mut self,
+        cancel: &Cancellation,
+        mut consume: impl FnMut(&Packet) -> ControlFlow<()>,
+    ) -> Result<StopReason, Error> {
+        self.inner
+            .run_until_reusing(
+                cancel.0.handle(),
+                |packet| Ok(consume(packet).is_continue()),
+            )
+            .map_err(Error::from)
+    }
 }
 
 #[cfg(test)]

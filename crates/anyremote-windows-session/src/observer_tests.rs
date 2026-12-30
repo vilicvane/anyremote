@@ -19,6 +19,7 @@ fn observer() -> SessionObserver {
             state: Mutex::new(State {
                 current: None,
                 refreshing: false,
+                signaled: false,
                 revision: 0,
                 pending: None,
                 failure: None,

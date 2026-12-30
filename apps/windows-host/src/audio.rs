@@ -656,7 +656,7 @@ fn capture(
     let mut packet_error = None;
     let mut silence_gate = SilenceGate::default();
     let mut direct_gap = false;
-    let reason = capture.run(cancellation, |mut packet| {
+    let reason = capture.run_reusing(cancellation, |packet| {
         let produced = Instant::now();
         if cancelled.load(Ordering::Acquire) {
             return ControlFlow::Break(());
@@ -671,13 +671,23 @@ fn capture(
                 }
                 AudioTarget::Desktop | AudioTarget::Session => {}
             }
-            let Some(resumed) = silence_gate.admit(&packet) else {
+            let Some(resumed) = silence_gate.admit(packet) else {
                 return Ok(());
             };
-            if resumed {
-                packet.discontinuity = true;
-            }
-            let frames = encoder.encode(&packet, produced)?;
+            let frames = if resumed && !packet.discontinuity {
+                let resumed_packet = anyremote_windows_audio::Packet {
+                    pcm: packet.pcm.clone(),
+                    frames: packet.frames,
+                    device_position: packet.device_position,
+                    qpc_100ns: packet.qpc_100ns,
+                    timestamp_valid: packet.timestamp_valid,
+                    discontinuity: true,
+                    silent: packet.silent,
+                };
+                encoder.encode(&resumed_packet, produced)?
+            } else {
+                encoder.encode(packet, produced)?
+            };
             if frames.is_empty() {
                 return Ok(());
             }

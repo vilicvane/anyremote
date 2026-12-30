@@ -270,6 +270,13 @@ impl Routes {
             .join("; ")
     }
 
+    pub(super) fn has_pending_work(&self) -> bool {
+        self.slots
+            .iter()
+            .filter(|slot| !slot.failed)
+            .any(|slot| slot.pending.is_some() || slot.worker.borrow().has_pending_work())
+    }
+
     pub(super) fn take(&mut self) -> Vec<(Option<u64>, Result<Output>)> {
         let mut output = Vec::new();
         for slot in self.slots.iter_mut().filter(|slot| !slot.failed) {

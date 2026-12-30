@@ -46,6 +46,7 @@ use windows::{
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const COMMAND_CAPACITY: usize = crate::media_ipc::COMMAND_CAPACITY;
 const ACTIVE_FRAMES: usize = crate::media_delivery::ACTIVE_MAX_IN_FLIGHT as usize;
 /// Hold more than two full active-window in-flight bursts so pipelined frames
@@ -134,6 +135,7 @@ impl Inbox {
 struct Shared {
     inbox: Mutex<Inbox>,
     changed: Condvar,
+    dirty: AtomicBool,
     stopping: AtomicBool,
     thread_id: u32,
     wake: u32,
@@ -156,14 +158,35 @@ impl Shared {
     fn push(&self, notice: Notice) {
         let mut inbox = self.inbox.lock().unwrap_or_else(|error| error.into_inner());
         inbox.push(notice, Instant::now(), self.timeout);
+        self.dirty.store(true, Ordering::Release);
         drop(inbox);
         self.changed.notify_one();
         crate::native::wake_thread(self.thread_id, self.wake);
     }
 
+    /// Routine per-frame `Command::Credit` write completions do not require
+    /// an extra `PostThreadMessageW` wakeup on the actor thread unless the
+    /// inbox is filling up or shutdown is active; the next frame or deadline
+    /// drains them cleanly while `changed` still wakes synchronous waiters.
+    fn push_write_complete(&self, serial: u64, urgent: bool) {
+        let mut inbox = self.inbox.lock().unwrap_or_else(|error| error.into_inner());
+        inbox.push(Notice::Written(serial), Instant::now(), self.timeout);
+        self.dirty.store(true, Ordering::Release);
+        let should_wake = urgent
+            || inbox.notices.len() >= COMMAND_CAPACITY / 2
+            || inbox.failure.is_some()
+            || self.stopping.load(Ordering::Acquire);
+        drop(inbox);
+        self.changed.notify_one();
+        if should_wake {
+            crate::native::wake_thread(self.thread_id, self.wake);
+        }
+    }
+
     fn fail(&self, message: String) {
         let mut inbox = self.inbox.lock().unwrap_or_else(|error| error.into_inner());
         inbox.failure.get_or_insert(message);
+        self.dirty.store(true, Ordering::Release);
         drop(inbox);
         self.changed.notify_one();
         crate::native::wake_thread(self.thread_id, self.wake);
@@ -297,6 +320,7 @@ pub(crate) struct MediaProcess {
     pending_bitrate_scale: Option<u8>,
     last_video_codec: anyremote_session::media::VideoCodec,
     timeout: Duration,
+    last_exit_check: Option<Instant>,
     first_frame_encoded: bool,
     ready: bool,
     stop_applied: bool,
@@ -389,6 +413,7 @@ impl MediaProcess {
         let shared = Arc::new(Shared {
             inbox: Mutex::new(Inbox::default()),
             changed: Condvar::new(),
+            dirty: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             thread_id,
             wake,
@@ -418,6 +443,7 @@ impl MediaProcess {
             pending_bitrate_scale: None,
             last_video_codec: anyremote_session::media::VideoCodec::H264,
             timeout,
+            last_exit_check: None,
             first_frame_encoded: false,
             ready: false,
             stop_applied: false,
@@ -496,7 +522,8 @@ impl MediaProcess {
                             }
                             break;
                         }
-                        shared.push(Notice::Written(outbound.serial));
+                        let urgent = !matches!(outbound.command, Command::Credit { .. });
+                        shared.push_write_complete(outbound.serial, urgent);
                     }
                 })
                 .context("start media IPC writer")?,
@@ -598,6 +625,11 @@ impl MediaProcess {
             Command::SetVideoCodec { codec },
             Instant::now() + self.timeout,
         )
+    }
+
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.failure.is_none()
+            && (!self.output.is_empty() || self.shared.dirty.load(Ordering::Acquire))
     }
 
     pub(crate) fn take(&mut self) -> Result<Option<Output>> {
@@ -736,48 +768,63 @@ impl MediaProcess {
         if self.failure.is_some() {
             return self.report_fault();
         }
-        for _ in 0..NOTICE_CAPACITY {
-            let (failure, stamped) = {
-                let mut inbox = self
-                    .shared
-                    .inbox
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let stamped = inbox.notices.pop_front();
-                if stamped
-                    .as_ref()
-                    .is_some_and(|item| matches!(&item.notice, Notice::Event(Event::Frame { .. })))
-                {
-                    inbox.frames -= 1;
+        if self.shared.dirty.load(Ordering::Acquire) {
+            for _ in 0..NOTICE_CAPACITY {
+                let (failure, stamped) = {
+                    let mut inbox = self
+                        .shared
+                        .inbox
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let stamped = inbox.notices.pop_front();
+                    if stamped.as_ref().is_some_and(|item| {
+                        matches!(&item.notice, Notice::Event(Event::Frame { .. }))
+                    }) {
+                        inbox.frames -= 1;
+                    }
+                    let failure = inbox.failure.take();
+                    if inbox.notices.is_empty() && inbox.failure.is_none() {
+                        self.shared.dirty.store(false, Ordering::Release);
+                    }
+                    (failure, stamped)
+                };
+                if let Some(failure) = failure {
+                    return self.fault(failure);
                 }
-                (inbox.failure.take(), stamped)
-            };
-            if let Some(failure) = failure {
-                return self.fault(failure);
-            }
-            let Some(stamped) = stamped else {
-                break;
-            };
-            if let Some(operation) = self.expired(stamped.at) {
-                return self.fault(format!("media worker {operation} timed out"));
-            }
-            if let Err(error) = self.apply(stamped) {
-                return self.fault(format!("media worker protocol: {error:#}"));
+                let Some(stamped) = stamped else {
+                    break;
+                };
+                if let Some(operation) = self.expired(stamped.at) {
+                    return self.fault(format!("media worker {operation} timed out"));
+                }
+                if let Err(error) = self.apply(stamped) {
+                    return self.fault(format!("media worker protocol: {error:#}"));
+                }
             }
         }
-        let status = match self.child.try_wait() {
-            Ok(status) => status,
-            Err(error) => return self.fault(format!("query media worker exit: {error}")),
-        };
-        if let Some(status) = status {
-            self.exited = true;
-            // The process handle can signal before the reader has consumed its
-            // final Applied event. EOF establishes that no reply remains.
-            if !self.shutdown_started
-                || !status.success()
-                || (self.output_closed && !self.stop_applied)
-            {
-                return self.fault(format!("media worker exited unexpectedly: {status}"));
+        let should_check_exit = !self.exited
+            && (!self.ready
+                || self.shutdown_started
+                || self.output_closed
+                || self
+                    .last_exit_check
+                    .is_none_or(|last| last.elapsed() >= EXIT_POLL_INTERVAL));
+        if should_check_exit {
+            self.last_exit_check = Some(Instant::now());
+            let status = match self.child.try_wait() {
+                Ok(status) => status,
+                Err(error) => return self.fault(format!("query media worker exit: {error}")),
+            };
+            if let Some(status) = status {
+                self.exited = true;
+                // The process handle can signal before the reader has consumed its
+                // final Applied event. EOF establishes that no reply remains.
+                if !self.shutdown_started
+                    || !status.success()
+                    || (self.output_closed && !self.stop_applied)
+                {
+                    return self.fault(format!("media worker exited unexpectedly: {status}"));
+                }
             }
         }
         if !(self.exited && self.stop_applied)
@@ -798,17 +845,11 @@ impl MediaProcess {
                 Instant::now() + self.timeout,
             )?;
         }
-        self.wake_pending();
         Ok(())
     }
 
     fn wake_pending(&self) {
-        let inbox = self
-            .shared
-            .inbox
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !self.output.is_empty() || !inbox.notices.is_empty() || inbox.failure.is_some() {
+        if !self.output.is_empty() || self.shared.dirty.load(Ordering::Acquire) {
             crate::native::wake_thread(self.shared.thread_id, self.shared.wake);
         }
     }
@@ -1776,5 +1817,19 @@ while ($null -ne ($request = Read-Command)) {
         assert!(process.exited);
         assert_eq!(process.child.id(), original_pid);
         assert!(process.child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[test]
+    fn dirty_flag_tracks_pending_notices_and_clears_after_poll() {
+        let mut process = worker("normal");
+        ready(&mut process);
+        assert!(!process.has_pending_work());
+        process.shared.push_write_complete(1, false);
+        assert!(process.has_pending_work());
+        // Pushing an unexpected write serial faults cleanly when polled, proving
+        // non-urgent write completions are still observed on the next poll.
+        assert!(process.poll().is_err());
+        assert!(!process.has_pending_work());
+        assert!(process.shutdown().is_err());
     }
 }

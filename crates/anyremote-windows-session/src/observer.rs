@@ -73,6 +73,7 @@ fn notification(event: u32) -> SessionCauses {
 struct State {
     current: Option<SessionSnapshot>,
     refreshing: bool,
+    signaled: bool,
     revision: u64,
     pending: Option<SessionChange>,
     failure: Option<Error>,
@@ -100,7 +101,7 @@ impl Shared {
         }
         let Some(revision) = state.revision.checked_add(1) else {
             state.failure = Some(Error::InvalidData("observer revision exhausted"));
-            self.signal();
+            self.signal(&mut state);
             return;
         };
         state.revision = revision;
@@ -113,7 +114,7 @@ impl Shared {
             snapshot,
             causes,
         });
-        self.signal();
+        self.signal(&mut state);
     }
     fn fail(&self, error: Error) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -121,16 +122,17 @@ impl Shared {
             state.failure = Some(error);
         }
         state.pending = None;
-        self.signal();
+        self.signal(&mut state);
     }
     fn refreshing(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.failure.is_none() {
             state.refreshing = true;
-            self.signal();
+            self.signal(&mut state);
         }
     }
-    fn signal(&self) {
+    fn signal(&self, state: &mut State) {
+        state.signaled = true;
         // SAFETY: Shared retains the event for all users and worker operations.
         unsafe {
             let _ = SetEvent(native::handle(&self.event));
@@ -175,6 +177,7 @@ impl SessionObserver {
             state: Mutex::new(State {
                 current: None,
                 refreshing: false,
+                signaled: false,
                 revision: 0,
                 pending: None,
                 failure: None,
@@ -246,10 +249,13 @@ impl SessionObserver {
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
-        // SAFETY: The event remains live and publication holds this same mutex,
-        // so a concurrent update cannot be erased by resetting the event here.
-        unsafe { ResetEvent(self.event()) }
-            .map_err(|e| Error::native("reset session observer event", e))?;
+        if state.signaled {
+            // SAFETY: The event remains live and publication holds this same mutex,
+            // so a concurrent update cannot be erased by resetting the event here.
+            unsafe { ResetEvent(self.event()) }
+                .map_err(|e| Error::native("reset session observer event", e))?;
+            state.signaled = false;
+        }
         if state.refreshing {
             return Err(Error::StateChanged);
         }

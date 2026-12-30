@@ -387,6 +387,7 @@ fn broker_runtime_with_supervisor(
         application_fault: None,
         authority: crate::windows_session::tests::local_granted(),
         input_desktop: super::super::desktop_state::Observer::test_default(),
+        last_desktop_recheck_at: None,
         desktop_ready_revision: Some(1),
         desktop_ready_announced: Some(1),
         last_ordinary_owner: None,

@@ -73,7 +73,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics,
-                GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsWindowVisible,
+                GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow, IsWindowVisible,
                 SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
                 SetCursorPos, SetForegroundWindow,
             },
@@ -97,6 +97,11 @@ const WATCHED_POLL_INTERVAL_MS: u32 = 5_000;
 /// debounced window open/close activity still refresh promptly); disconnected
 /// sessions wait with `INFINITE`.
 const IDLE_CONNECTED_POLL_INTERVAL_MS: u32 = 15_000;
+/// Periodic safety interval for a full `NotifyIconSettings` + session-window
+/// rescan in case a silent `NIM_ADD` reuses an existing registry subkey without
+/// triggering `RegNotifyChangeKeyValue` or opening a window. Routine 5 s / 15 s
+/// polls verify only already-known live icons directly.
+const FULL_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 /// Minimum interval between activity-triggered tray scans during bursts of
 /// window open/close events.
 const ACTIVITY_COALESCE: Duration = Duration::from_millis(750);
@@ -431,12 +436,26 @@ impl Drop for RegKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LiveTrayKey {
+    Guid(u128),
+    HwndUid(isize, u32),
+}
+
+#[derive(Clone, Copy)]
+enum LiveTrayProbe {
+    Guid(GUID),
+    HwndUid(isize, u32),
+}
+
 #[derive(Clone)]
 struct LiveIcon {
     info: TrayIconInfo,
     rect: RECT,
     is_promoted: Option<u32>,
     owner_pids: Vec<u32>,
+    probe: LiveTrayProbe,
+    initial_tip: Option<String>,
 }
 
 struct WorkerState {
@@ -447,6 +466,12 @@ struct WorkerState {
     /// Original `IsPromoted` value before AnyRemote promoted an opted-in icon.
     original_promoted: HashMap<String, Option<u32>>,
     friendly_name_cache: HashMap<String, Option<String>>,
+    /// Last verified `(hwnd, uid)` per non-GUID `icon_id` so full rescans probe
+    /// the live HWND first instead of fanning out across every `HWND_MESSAGE`.
+    known_hwnds: HashMap<String, (isize, u32)>,
+    /// Live icons discovered by the most recent scan, reused by periodic
+    /// liveness/tooltip polls to avoid full registry + window enumeration.
+    known_live: Vec<LiveIcon>,
     last_published: Option<Vec<TrayIconInfo>>,
     uia: Option<IUIAutomation>,
 }
@@ -504,11 +529,74 @@ impl WorkerState {
     }
 
     fn scan(&mut self, include_uia_tooltips: bool) -> Vec<LiveIcon> {
-        scan_live_icons(
+        let live = scan_live_icons(
             self.session_id,
             include_uia_tooltips.then_some(self.uia.as_ref()).flatten(),
             &mut self.friendly_name_cache,
-        )
+            &mut self.known_hwnds,
+        );
+        self.known_live = live.clone();
+        live
+    }
+
+    fn refresh_live_icons(&mut self, include_uia_tooltips: bool) -> Vec<LiveIcon> {
+        if self.known_live.is_empty() {
+            return Vec::new();
+        }
+        let chevron = explorer_chevron_rect();
+        let need_uia = include_uia_tooltips
+            && self
+                .known_live
+                .iter()
+                .any(|icon| icon.is_promoted == Some(1));
+        let uia_tooltips = need_uia
+            .then_some(self.uia.as_ref())
+            .flatten()
+            .map(read_promoted_tray_tooltips)
+            .unwrap_or_default();
+
+        let mut next = Vec::with_capacity(self.known_live.len());
+        for mut icon in self.known_live.iter().cloned() {
+            let live_rect = match icon.probe {
+                LiveTrayProbe::Guid(guid) => notify_icon_rect(HWND::default(), 0, guid),
+                LiveTrayProbe::HwndUid(hw, uid) => {
+                    let hwnd = HWND(hw as *mut _);
+                    // SAFETY: read-only HWND validity probe before querying Explorer.
+                    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                        notify_icon_rect(hwnd, uid, GUID::zeroed())
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(rect) = live_rect else {
+                self.known_hwnds.remove(&icon.info.icon_id);
+                continue;
+            };
+            icon.rect = rect;
+            if need_uia && icon.is_promoted == Some(1) && is_distinct_tray_rect(rect, chevron) {
+                let cx = (rect.left + rect.right) / 2;
+                let cy = (rect.top + rect.bottom) / 2;
+                let uia_tip = uia_tooltips
+                    .iter()
+                    .find(|(r, _)| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+                    .and_then(|(_, raw)| clean_uia_tooltip(raw, icon.initial_tip.as_deref()));
+                icon.info.title = uia_tip
+                    .or_else(|| icon.initial_tip.clone())
+                    .or_else(|| icon.info.app_name.clone())
+                    .unwrap_or_else(|| format!("托盘图标 {}", icon.info.icon_id));
+            }
+            next.push(icon);
+        }
+        next.sort_by(|a, b| {
+            b.is_promoted
+                .unwrap_or(0)
+                .cmp(&a.is_promoted.unwrap_or(0))
+                .then_with(|| a.info.title.cmp(&b.info.title))
+                .then_with(|| a.info.icon_id.cmp(&b.info.icon_id))
+        });
+        self.known_live = next.clone();
+        next
     }
 
     fn activate_icon(&mut self, icon_id: &str, action: TrayIconAction) -> Result<TrayActivation> {
@@ -631,6 +719,8 @@ fn run_worker(
         watched_by_conn: HashMap::new(),
         original_promoted: HashMap::new(),
         friendly_name_cache: HashMap::new(),
+        known_hwnds: HashMap::new(),
+        known_live: Vec::new(),
         last_published: None,
         uia,
     };
@@ -665,6 +755,7 @@ fn run_worker(
     };
 
     let mut last_scan_at: Option<Instant> = None;
+    let mut last_full_scan_at: Option<Instant> = None;
     let mut pending_activity_at: Option<Instant> = None;
 
     loop {
@@ -713,7 +804,9 @@ fn run_worker(
                 } => {
                     let icons: Vec<TrayIconInfo> =
                         state.scan(true).into_iter().map(|i| i.info).collect();
-                    last_scan_at = Some(Instant::now());
+                    let now = Instant::now();
+                    last_scan_at = Some(now);
+                    last_full_scan_at = Some(now);
                     pending_activity_at = None;
                     state.last_published = Some(icons.clone());
                     outcomes.push(TrayOutcome::Listed {
@@ -736,7 +829,9 @@ fn run_worker(
                     state.reconcile_promotions();
                     let icons: Vec<TrayIconInfo> =
                         state.scan(true).into_iter().map(|i| i.info).collect();
-                    last_scan_at = Some(Instant::now());
+                    let now = Instant::now();
+                    last_scan_at = Some(now);
+                    last_full_scan_at = Some(now);
                     pending_activity_at = None;
                     let delta =
                         diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons);
@@ -782,7 +877,9 @@ fn run_worker(
                 .into_iter()
                 .map(|i| i.info)
                 .collect();
-            last_scan_at = Some(Instant::now());
+            let now = Instant::now();
+            last_scan_at = Some(now);
+            last_full_scan_at = Some(now);
             pending_activity_at = None;
             if let Some(delta_icons) =
                 diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
@@ -840,7 +937,9 @@ fn run_worker(
                     .into_iter()
                     .map(|i| i.info)
                     .collect();
-                last_scan_at = Some(Instant::now());
+                let now = Instant::now();
+                last_scan_at = Some(now);
+                last_full_scan_at = Some(now);
                 pending_activity_at = None;
                 if let Some(delta_icons) =
                     diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
@@ -853,15 +952,21 @@ fn run_worker(
                 }
             }
         } else if wait.0 != WAIT_OBJECT_0.0 && !state.connected.is_empty() {
-            // Periodic active-connection liveness check or coalesced activity scan.
+            // Coalesced activity scan or periodic active-connection liveness check.
+            let now = Instant::now();
             let has_watched = !state.active_watch_union().is_empty();
-            let icons: Vec<TrayIconInfo> = state
-                .scan(has_watched)
-                .into_iter()
-                .map(|i| i.info)
-                .collect();
-            last_scan_at = Some(Instant::now());
-            pending_activity_at = None;
+            let full = should_run_full_periodic_scan(now, last_full_scan_at, pending_activity_at);
+            let icons: Vec<TrayIconInfo> = if full {
+                last_full_scan_at = Some(now);
+                pending_activity_at = None;
+                state.scan(has_watched)
+            } else {
+                state.refresh_live_icons(has_watched)
+            }
+            .into_iter()
+            .map(|i| i.info)
+            .collect();
+            last_scan_at = Some(now);
             if let Some(delta_icons) =
                 diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
             {
@@ -1045,10 +1150,22 @@ fn write_is_promoted(icon_id: &str, value: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+fn should_run_full_periodic_scan(
+    now: Instant,
+    last_full_scan_at: Option<Instant>,
+    pending_activity_at: Option<Instant>,
+) -> bool {
+    if pending_activity_at.is_some_and(|due| now >= due) {
+        return true;
+    }
+    last_full_scan_at.is_none_or(|last| now.saturating_duration_since(last) >= FULL_RESCAN_INTERVAL)
+}
+
 fn scan_live_icons(
     session_id: u32,
     uia: Option<&IUIAutomation>,
     friendly_cache: &mut HashMap<String, Option<String>>,
+    known_hwnds: &mut HashMap<String, (isize, u32)>,
 ) -> Vec<LiveIcon> {
     let Ok(root) = open_notify_settings_key(KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE) else {
         return Vec::new();
@@ -1091,15 +1208,10 @@ fn scan_live_icons(
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum LiveTrayKey {
-        Guid(u128),
-        HwndUid(isize, u32),
-    }
-
     let chevron = explorer_chevron_rect();
     let mut pid_aumid_cache: HashMap<u32, Option<String>> = HashMap::new();
     let mut discovered: BTreeMap<LiveTrayKey, LiveIcon> = BTreeMap::new();
+    let mut next_known_hwnds: HashMap<String, (isize, u32)> = HashMap::new();
     for key_name in subkeys {
         if discovered.len() >= MAX_TRAY_ICONS {
             break;
@@ -1137,23 +1249,62 @@ fn scan_live_icons(
         let live_match = if let Some(gs) = guid_str.as_deref()
             && let Some(guid) = parse_braced_guid(gs)
         {
-            notify_icon_rect(HWND::default(), 0, guid)
-                .map(|rect| (LiveTrayKey::Guid(guid.to_u128()), rect))
+            notify_icon_rect(HWND::default(), 0, guid).map(|rect| {
+                (
+                    LiveTrayKey::Guid(guid.to_u128()),
+                    LiveTrayProbe::Guid(guid),
+                    rect,
+                )
+            })
         } else if let Some(exe) = resolved_exe.as_deref() {
-            let lower = exe.to_ascii_lowercase();
-            session_windows.get(&lower).and_then(|hwnds| {
-                hwnds.iter().find_map(|&hw| {
-                    notify_icon_rect(hw, uid, GUID::zeroed())
-                        .map(|rect| (LiveTrayKey::HwndUid(hw.0 as isize, uid), rect))
+            let cached = known_hwnds
+                .get(&key_name)
+                .copied()
+                .filter(|&(_, cached_uid)| cached_uid == uid);
+            let cached_hit = cached.and_then(|(hw, _)| {
+                let hwnd = HWND(hw as *mut _);
+                // SAFETY: read-only validity check on previously matched tray callback HWND.
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    notify_icon_rect(hwnd, uid, GUID::zeroed()).map(|rect| {
+                        (
+                            LiveTrayKey::HwndUid(hw, uid),
+                            LiveTrayProbe::HwndUid(hw, uid),
+                            rect,
+                        )
+                    })
+                } else {
+                    None
+                }
+            });
+            cached_hit.or_else(|| {
+                let lower = exe.to_ascii_lowercase();
+                let skip_hw = cached.map(|(hw, _)| hw);
+                session_windows.get(&lower).and_then(|hwnds| {
+                    hwnds.iter().find_map(|&hw| {
+                        let raw_hw = hw.0 as isize;
+                        if skip_hw == Some(raw_hw) {
+                            return None;
+                        }
+                        notify_icon_rect(hw, uid, GUID::zeroed()).map(|rect| {
+                            (
+                                LiveTrayKey::HwndUid(raw_hw, uid),
+                                LiveTrayProbe::HwndUid(raw_hw, uid),
+                                rect,
+                            )
+                        })
+                    })
                 })
             })
         } else {
             None
         };
 
-        let Some((live_key, rect)) = live_match else {
+        let Some((live_key, probe, rect)) = live_match else {
             continue;
         };
+        if let LiveTrayProbe::HwndUid(hw, matched_uid) = probe {
+            next_known_hwnds.insert(key_name.clone(), (hw, matched_uid));
+        }
 
         let app_name = resolved_exe.as_deref().and_then(|exe| {
             let lower = exe.to_ascii_lowercase();
@@ -1178,7 +1329,7 @@ fn scan_live_icons(
         };
 
         let title = uia_tip
-            .or(initial_tip)
+            .or_else(|| initial_tip.clone())
             .or_else(|| app_name.clone())
             .unwrap_or_else(|| format!("托盘图标 {key_name}"));
 
@@ -1247,6 +1398,8 @@ fn scan_live_icons(
             rect,
             is_promoted,
             owner_pids,
+            probe,
+            initial_tip,
         };
         let replace = match discovered.get(&live_key) {
             None => true,
@@ -1264,6 +1417,7 @@ fn scan_live_icons(
             discovered.insert(live_key, candidate);
         }
     }
+    *known_hwnds = next_known_hwnds;
 
     let mut list: Vec<LiveIcon> = discovered.into_values().collect();
     list.sort_by(|a, b| {
@@ -1844,5 +1998,31 @@ mod tests {
         };
         assert!(point_in_rect(2972, 2112, tray));
         assert!(!point_in_rect(5800, 2610, tray));
+    }
+
+    #[test]
+    fn periodic_tray_poll_uses_incremental_refresh_between_full_rescans() {
+        let t0 = Instant::now();
+        assert!(should_run_full_periodic_scan(t0, None, None));
+        assert!(!should_run_full_periodic_scan(
+            t0 + Duration::from_secs(5),
+            Some(t0),
+            None,
+        ));
+        assert!(should_run_full_periodic_scan(
+            t0 + Duration::from_secs(5),
+            Some(t0),
+            Some(t0 + Duration::from_secs(4)),
+        ));
+        assert!(!should_run_full_periodic_scan(
+            t0 + Duration::from_secs(5),
+            Some(t0),
+            Some(t0 + Duration::from_secs(6)),
+        ));
+        assert!(should_run_full_periodic_scan(
+            t0 + FULL_RESCAN_INTERVAL,
+            Some(t0),
+            None,
+        ));
     }
 }

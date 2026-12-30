@@ -714,5 +714,39 @@ fn eligible_cached_handles_discover_visible_stub_owned_apps_and_untracked_gaps()
 
         let grant_second = eligible_cached(&tracker, &snapshot, &mut cache, |_| false).unwrap();
         assert_eq!(grant_second.roots, HashSet::from([props_id]));
+        assert!(
+            cache.uncloaked_revisions.contains_key(&props_id),
+            "confirmed uncloaked root should populate uncloaked revision cache"
+        );
+
+        // Cloaking the window emits EVENT_OBJECT_CLOAKED, advances its
+        // event_revision, invalidates the uncloaked cache entry, and excludes it.
+        let cloak = BOOL(1);
+        // SAFETY: cloak only this owned private desktop test fixture.
+        unsafe {
+            DwmSetWindowAttribute(
+                props_sheet.0,
+                DWMWA_CLOAK,
+                (&cloak as *const BOOL).cast(),
+                size_of::<BOOL>() as u32,
+            )
+            .unwrap();
+        }
+        let rev_before_cloak = selected(&snapshot, props_sheet.0).target.event_revision();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while selected(&snapshot, props_sheet.0).target.event_revision() == rev_before_cloak {
+            assert!(Instant::now() < deadline, "cloak WinEvent did not arrive");
+            let _ = tracker.wait_for_change(tracker.revision(), Some(Duration::from_millis(10)));
+        }
+        let after_cloak = tracker.discover_visible().unwrap();
+        let grant_cloaked = eligible_cached(&tracker, &after_cloak, &mut cache, |_| false).unwrap();
+        assert!(
+            !grant_cloaked.roots.contains(&props_id),
+            "cloaked window must be excluded even with a warm EligibilityCache"
+        );
+        assert!(
+            !cache.uncloaked_revisions.contains_key(&props_id),
+            "cloaked window must be evicted from uncloaked_revisions"
+        );
     });
 }
