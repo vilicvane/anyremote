@@ -2087,8 +2087,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         // Partial debug build (e.g. `cargo test -p anyremote-windows-host`) has
         // a newer host binary without matching text service / TIP DLL siblings.
-        fs::write(debug_dir.join("anyremote-windows-host.exe"), b"debug-host")
-            .expect("debug host");
+        fs::write(debug_dir.join("anyremote-windows-host.exe"), b"debug-host").expect("debug host");
 
         assert_eq!(
             find_bundled_host_binary_from(Some(&desktop_exe), None),
