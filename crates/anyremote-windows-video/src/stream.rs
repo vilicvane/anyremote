@@ -464,12 +464,7 @@ impl Decoder {
     pub fn decode_native(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<DecodedFrame> {
         self.decode_with_mode(packet, wait, true)
     }
-    fn decode_with_mode(
-        &mut self,
-        packet: &EncodedFrame,
-        wait: Wait<'_>,
-        preserve_nv12: bool,
-    ) -> Result<DecodedFrame> {
+    fn prepare_codec(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<bool> {
         validate_limits(
             packet.description(),
             packet.frame_rate(),
@@ -489,28 +484,68 @@ impl Decoder {
                 return Err(error);
             }
         };
-        if rebuild || self.codec.is_none() {
-            let (selection, gpu) = match self.options.backend {
-                DecoderBackend::D3d11 => (codec::DecodeSelection::D3d11, Some(self.device.clone())),
-                DecoderBackend::Software => (codec::DecodeSelection::Software, None),
-            };
-            match codec::Decoder::new(
-                packet.codec(),
-                packet.description().coded_size()?,
-                packet.frame_rate(),
-                selection,
-                gpu,
-                self.options.max_frame_bytes,
-                self.options.max_packet_bytes,
-            ) {
-                Ok(codec) => self.codec = Some(codec),
-                Err(error) => {
-                    self.reset();
-                    return Err(error.into());
-                }
+        let fresh = rebuild || self.codec.is_none();
+        if fresh {
+            self.recreate_codec(packet)?;
+        }
+        Ok(fresh)
+    }
+
+    fn recreate_codec(&mut self, packet: &EncodedFrame) -> Result<()> {
+        let (selection, gpu) = match self.options.backend {
+            DecoderBackend::D3d11 => (codec::DecodeSelection::D3d11, Some(self.device.clone())),
+            DecoderBackend::Software => (codec::DecodeSelection::Software, None),
+        };
+        match codec::Decoder::new(
+            packet.codec(),
+            packet.description().coded_size()?,
+            packet.frame_rate(),
+            selection,
+            gpu,
+            self.options.max_frame_bytes,
+            self.options.max_packet_bytes,
+        ) {
+            Ok(codec) => {
+                self.codec = Some(codec);
+                Ok(())
+            }
+            Err(error) => {
+                self.reset();
+                Err(error.into())
             }
         }
-        match self.decode_inner(packet, wait, preserve_nv12) {
+    }
+
+    fn should_retry_keyframe_with_fresh_codec(
+        fresh_codec: bool,
+        packet: &EncodedFrame,
+        error: &Error,
+        wait: Wait<'_>,
+    ) -> bool {
+        !fresh_codec
+            && packet.is_keyframe()
+            && !matches!(error.kind(), ErrorKind::Cancelled | ErrorKind::DeviceLost)
+            && wait.check().is_ok()
+    }
+
+    fn decode_with_mode(
+        &mut self,
+        packet: &EncodedFrame,
+        wait: Wait<'_>,
+        preserve_nv12: bool,
+    ) -> Result<DecodedFrame> {
+        let fresh = self.prepare_codec(packet, wait)?;
+        let result = match self.decode_inner(packet, wait, preserve_nv12) {
+            Ok(frame) => Ok(frame),
+            Err(error)
+                if Self::should_retry_keyframe_with_fresh_codec(fresh, packet, &error, wait) =>
+            {
+                self.recreate_codec(packet)?;
+                self.decode_inner(packet, wait, preserve_nv12)
+            }
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(frame) => {
                 self.state.accept(packet);
                 Ok(frame)
@@ -521,61 +556,21 @@ impl Decoder {
             }
         }
     }
+
     /// Advance the H.264 reference chain for a superseded intermediate frame
     /// without running GPU NV12 copy, D3D11 flush, or BGRA8 color conversion.
     pub fn decode_discard(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<()> {
-        validate_limits(
-            packet.description(),
-            packet.frame_rate(),
-            self.options.max_frame_bytes,
-            self.options.max_packet_bytes,
-        )?;
-        if packet.payload_len() > self.options.max_packet_bytes {
-            return Err(Error::invalid("packet exceeds decoder byte limit"));
-        }
-        wait.check()?;
-        let rebuild = match self.state.check(packet) {
-            Ok(rebuild) => rebuild,
-            Err(error) => {
-                if error.kind() == ErrorKind::MissingKeyframe {
-                    self.reset();
-                }
-                return Err(error);
+        let fresh = self.prepare_codec(packet, wait)?;
+        let result = match self.decode_discard_inner(packet, wait) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if Self::should_retry_keyframe_with_fresh_codec(fresh, packet, &error, wait) =>
+            {
+                self.recreate_codec(packet)?;
+                self.decode_discard_inner(packet, wait)
             }
+            Err(error) => Err(error),
         };
-        if rebuild || self.codec.is_none() {
-            let (selection, gpu) = match self.options.backend {
-                DecoderBackend::D3d11 => (codec::DecodeSelection::D3d11, Some(self.device.clone())),
-                DecoderBackend::Software => (codec::DecodeSelection::Software, None),
-            };
-            match codec::Decoder::new(
-                packet.codec(),
-                packet.description().coded_size()?,
-                packet.frame_rate(),
-                selection,
-                gpu,
-                self.options.max_frame_bytes,
-                self.options.max_packet_bytes,
-            ) {
-                Ok(codec) => self.codec = Some(codec),
-                Err(error) => {
-                    self.reset();
-                    return Err(error.into());
-                }
-            }
-        }
-        let timing = packet.timing();
-        let result = self
-            .codec
-            .as_mut()
-            .expect("decoder initialized before processing")
-            .decode_discard(
-                packet.data(),
-                timing.timestamp_100ns,
-                timing.duration_100ns,
-                &wait.native(),
-            )
-            .map_err(Error::from);
         match result {
             Ok(()) => {
                 self.state.accept(packet);
@@ -586,6 +581,20 @@ impl Decoder {
                 Err(error)
             }
         }
+    }
+
+    fn decode_discard_inner(&mut self, packet: &EncodedFrame, wait: Wait<'_>) -> Result<()> {
+        let timing = packet.timing();
+        self.codec
+            .as_mut()
+            .expect("decoder initialized before processing")
+            .decode_discard(
+                packet.data(),
+                timing.timestamp_100ns,
+                timing.duration_100ns,
+                &wait.native(),
+            )
+            .map_err(Error::from)
     }
     fn decode_inner(
         &mut self,
@@ -952,5 +961,177 @@ mod tests {
                 "{codec:?} progressive static refinement did not sharpen enough: f0={psnr0:.1} -> {psnrs:?}"
             );
         }
+    }
+
+    #[test]
+    fn mid_stream_keyframe_failure_on_reused_decoder_rebuilds_and_recovers_in_place() {
+        use crate::Cancellation;
+        use anyremote_windows_graphics::DevicePolicy;
+        use std::time::{Duration, Instant};
+
+        let device = Device::new(DevicePolicy::Warp).unwrap();
+        let desc = StreamDescription {
+            stream_id: 91,
+            generation: 1,
+            size: [64, 64],
+        };
+        let mut enc = Encoder::new(
+            device.clone(),
+            desc,
+            EncoderOptions {
+                backend: EncoderBackend::Software,
+                codec: VideoCodec::H264,
+                frame_rate: [60, 1],
+                bitrate: 1_000_000,
+                gop_frames: 600,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cancel = Cancellation::new().unwrap();
+        let wait = || Wait {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: &cancel,
+        };
+        let solid = |color: [u8; 4]| {
+            let mut pixels = Vec::with_capacity(64 * 64 * 4);
+            for _ in 0..(64 * 64) {
+                pixels.extend_from_slice(&color);
+            }
+            device
+                .upload(PixelFormat::Bgra8, [64, 64], &pixels, 64 * 4)
+                .unwrap()
+        };
+
+        // Sequence: IDR #1 -> P #2 -> mid-generation IDR #3 -> P #4 -> IDR #5 -> P #6.
+        let mut packets = Vec::new();
+        let colors = [
+            [40, 180, 70, 255],
+            [180, 60, 50, 255],
+            [50, 90, 220, 255],
+            [210, 180, 40, 255],
+            [140, 60, 190, 255],
+            [60, 200, 190, 255],
+        ];
+        for (idx, color) in colors.into_iter().enumerate() {
+            if idx == 2 || idx == 4 {
+                enc.request_keyframe();
+            }
+            let frame = enc
+                .encode(
+                    &solid(color),
+                    FrameTiming {
+                        timestamp_100ns: (idx as i64) * 166_667,
+                        duration_100ns: 166_667,
+                    },
+                    wait(),
+                )
+                .unwrap();
+            packets.push((frame, color));
+        }
+        assert!(packets[0].0.is_keyframe());
+        assert!(!packets[1].0.is_keyframe());
+        assert!(packets[2].0.is_keyframe());
+        assert!(!packets[3].0.is_keyframe());
+        assert!(packets[4].0.is_keyframe());
+        assert!(!packets[5].0.is_keyframe());
+
+        // 1. Reused decoder failure on mid-stream IDR recovers in-place on `decode`,
+        //    and the immediately following P-frame decodes cleanly.
+        let mut dec = Decoder::new(
+            device.clone(),
+            DecoderOptions {
+                backend: DecoderBackend::Software,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        dec.decode(&packets[0].0, wait()).unwrap();
+        dec.decode(&packets[1].0, wait()).unwrap();
+        dec.codec.as_mut().unwrap().poison_for_test();
+        let recovered = dec.decode(&packets[2].0, wait()).unwrap();
+        let sample = recovered
+            .image()
+            .crop([32, 32], [1, 1])
+            .unwrap()
+            .readback()
+            .unwrap();
+        for (ch, (&got, &expected)) in sample.iter().zip(&packets[2].1).take(3).enumerate() {
+            assert!(
+                (i16::from(got) - i16::from(expected)).abs() <= 16,
+                "recovered IDR channel {ch}: got {got} expected {expected}",
+            );
+        }
+        dec.decode(&packets[3].0, wait()).unwrap();
+
+        // 2. Reused decoder failure on mid-stream IDR also recovers in-place on
+        //    `decode_discard`, keeping DPB valid for the next P-frame.
+        dec.codec.as_mut().unwrap().poison_for_test();
+        dec.decode_discard(&packets[4].0, wait()).unwrap();
+        let after_discard = dec.decode(&packets[5].0, wait()).unwrap();
+        assert_eq!(after_discard.sequence(), packets[5].0.sequence());
+
+        // 3. P-frame failure on a reused decoder must NOT retry; it resets and
+        //    requires a keyframe.
+        let mut dec_p = Decoder::new(
+            device.clone(),
+            DecoderOptions {
+                backend: DecoderBackend::Software,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        dec_p.decode(&packets[0].0, wait()).unwrap();
+        dec_p.codec.as_mut().unwrap().poison_for_test();
+        let err = dec_p
+            .decode(&packets[1].0, wait())
+            .err()
+            .expect("poisoned P-frame decode must fail without retrying");
+        assert_eq!(err.kind(), ErrorKind::ResetRequired);
+        assert!(dec_p.codec.is_none());
+        assert_eq!(
+            dec_p
+                .decode(&packets[3].0, wait())
+                .err()
+                .expect("subsequent P-frame must require a keyframe")
+                .kind(),
+            ErrorKind::MissingKeyframe
+        );
+
+        // 4. Retry policy explicitly rejects fresh decoders, cancelled waits,
+        //    and DeviceLost errors.
+        let platform_err = Error::message(ErrorKind::Platform, "need more input");
+        let cancelled_err = Error::message(ErrorKind::Cancelled, "cancelled");
+        let lost_err = Error::message(ErrorKind::DeviceLost, "device lost");
+        assert!(Decoder::should_retry_keyframe_with_fresh_codec(
+            false,
+            &packets[2].0,
+            &platform_err,
+            wait()
+        ));
+        assert!(!Decoder::should_retry_keyframe_with_fresh_codec(
+            true,
+            &packets[2].0,
+            &platform_err,
+            wait()
+        ));
+        assert!(!Decoder::should_retry_keyframe_with_fresh_codec(
+            false,
+            &packets[1].0,
+            &platform_err,
+            wait()
+        ));
+        assert!(!Decoder::should_retry_keyframe_with_fresh_codec(
+            false,
+            &packets[2].0,
+            &cancelled_err,
+            wait()
+        ));
+        assert!(!Decoder::should_retry_keyframe_with_fresh_codec(
+            false,
+            &packets[2].0,
+            &lost_err,
+            wait()
+        ));
     }
 }

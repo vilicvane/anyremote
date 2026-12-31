@@ -246,33 +246,27 @@ impl WindowStream {
     }
 
     pub fn set_video_tier(&mut self, tier: VideoTier) -> Result<()> {
-        let SceneSource::WindowFamily {
-            video_tier: current,
-            ..
-        } = &mut self.scene.source
-        else {
-            anyhow::bail!("window stream requires a window family");
-        };
-        if *current != tier {
-            *current = tier;
-            self.refresh()?;
+        if let Some(needs_refresh) = apply_window_mode_update(&mut self.scene, None, tier)? {
+            if needs_refresh {
+                self.refresh()?;
+            } else {
+                self.media
+                    .borrow_mut()
+                    .set_scene(Some(self.scene.clone()))?;
+            }
         }
         Ok(())
     }
 
     pub fn set_active_mode(&mut self, allow: bool, tier: VideoTier) -> Result<()> {
-        let SceneSource::WindowFamily {
-            allow_translation,
-            video_tier: current_tier,
-            ..
-        } = &mut self.scene.source
-        else {
-            anyhow::bail!("window stream requires a window family");
-        };
-        if *allow_translation != allow || *current_tier != tier {
-            *allow_translation = allow;
-            *current_tier = tier;
-            self.refresh()?;
+        if let Some(needs_refresh) = apply_window_mode_update(&mut self.scene, Some(allow), tier)? {
+            if needs_refresh {
+                self.refresh()?;
+            } else {
+                self.media
+                    .borrow_mut()
+                    .set_scene(Some(self.scene.clone()))?;
+            }
         }
         Ok(())
     }
@@ -1237,6 +1231,36 @@ fn window_point_hits_hwnd(hwnd: HWND, screen: [i32; 2]) -> bool {
     }
 }
 
+/// Updates a window-family scene's translation allowance and video tier.
+/// Returns `Ok(None)` if unchanged, `Ok(Some(true))` when `allow_translation`
+/// changed (requiring a `scene.revision` bump), or `Ok(Some(false))` when only
+/// `video_tier` changed (policy-only update that must preserve `scene.revision`
+/// so in-flight P-frames publish cleanly without forced IDRs).
+fn apply_window_mode_update(
+    scene: &mut SceneSpec,
+    allow: Option<bool>,
+    tier: VideoTier,
+) -> Result<Option<bool>> {
+    let SceneSource::WindowFamily {
+        allow_translation,
+        video_tier: current_tier,
+        ..
+    } = &mut scene.source
+    else {
+        anyhow::bail!("window stream requires a window family");
+    };
+    let translation_changed = allow.is_some_and(|next| *allow_translation != next);
+    let tier_changed = *current_tier != tier;
+    if !translation_changed && !tier_changed {
+        return Ok(None);
+    }
+    if let Some(next) = allow {
+        *allow_translation = next;
+    }
+    *current_tier = tier;
+    Ok(Some(translation_changed))
+}
+
 fn same_visual_surface_spec(a: &SurfaceSpec, b: &SurfaceSpec) -> bool {
     a.window_id == b.window_id
         && a.hwnd == b.hwnd
@@ -1532,5 +1556,50 @@ mod tests {
             &SurfaceSpec::from_snapshot(&base),
             &SurfaceSpec::from_snapshot(&unfocused),
         ));
+    }
+
+    #[test]
+    fn pure_video_tier_changes_preserve_scene_revision_while_translation_changes_refresh() {
+        let mut scene = SceneSpec {
+            identity: Attachment {
+                id: 7,
+                connection_id: 1,
+                target: anyremote_session::ViewTarget::Window {
+                    app_id: 1,
+                    window_id: 10,
+                },
+            },
+            revision: 5,
+            capture_epoch: 1,
+            source: SceneSource::WindowFamily {
+                surfaces: Vec::new(),
+                drag_visual: None,
+                allow_translation: false,
+                preserve_alpha: false,
+                video_tier: VideoTier::Occluded,
+            },
+        };
+
+        // Pure tier promotion (Occluded -> Active) keeps scene.revision intact.
+        assert_eq!(
+            apply_window_mode_update(&mut scene, None, VideoTier::Active).unwrap(),
+            Some(false)
+        );
+        assert_eq!(scene.revision, 5);
+        assert_eq!(
+            apply_window_mode_update(&mut scene, Some(false), VideoTier::Active).unwrap(),
+            None
+        );
+        // Active -> Background via set_active_mode without translation change also preserves revision.
+        assert_eq!(
+            apply_window_mode_update(&mut scene, Some(false), VideoTier::Background).unwrap(),
+            Some(false)
+        );
+        assert_eq!(scene.revision, 5);
+        // Changing allow_translation requires a revision bump (refresh).
+        assert_eq!(
+            apply_window_mode_update(&mut scene, Some(true), VideoTier::Active).unwrap(),
+            Some(true)
+        );
     }
 }

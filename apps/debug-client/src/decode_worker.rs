@@ -156,6 +156,14 @@ impl DecodeWorker {
         state.result.is_some() || state.failure.is_some()
     }
 
+    pub fn wake_routed(&self) {
+        let mut state = self.shared.state.lock().expect("decoder queue poisoned");
+        if state.route.is_some() && !state.paused {
+            state.frame_signal = state.frame_signal.wrapping_add(1);
+            self.shared.work.notify_one();
+        }
+    }
+
     pub fn is_routed(&self) -> bool {
         self.shared
             .state
@@ -370,9 +378,10 @@ impl DecodeWorker {
             anyhow::bail!("{failure}");
         }
         let result = state.result.take();
-        if result.is_some() {
+        if matches!(result, Some(Ok(_))) {
             // Immediately wake the decoder thread so Decode(N+1) overlaps with
-            // Present(N) on the GUI thread.
+            // Present(N) on the GUI thread. On Err, let VideoView reconcile
+            // FrameQueue recovery before pulling any already-queued IDR.
             if state.route.is_some() && !state.paused {
                 state.frame_signal = state.frame_signal.wrapping_add(1);
                 self.shared.work.notify_one();

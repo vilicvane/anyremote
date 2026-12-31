@@ -282,14 +282,15 @@ impl VideoView {
         }
         Ok(self.take_update())
     }
-    fn recover(&mut self) -> Result<()> {
+    fn recover_from_decode_error(&mut self) {
         let revision = {
             let mut queue = self.frames.lock().expect("frame queue poisoned");
-            queue.recover();
-            queue.recovery_revision()
+            queue.recover_from_decode_error()
         };
-        self.request_recovery(revision);
-        Ok(())
+        match revision {
+            Some(revision) => self.request_recovery(revision),
+            None => self.decoder.wake_routed(),
+        }
     }
 
     fn request_recovery(&mut self, revision: u64) {
@@ -358,7 +359,7 @@ impl VideoView {
                     self.update.decode_failed = true;
                     self.update.hevc_decode_failed |= is_hevc;
                     self.record_error(0, "decode", error);
-                    self.recover()?;
+                    self.recover_from_decode_error();
                 }
             }
         }

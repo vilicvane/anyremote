@@ -130,7 +130,13 @@ impl FrameQueue {
     }
 
     pub fn push(&mut self, frame: VideoFrame) {
-        if self.frames.len() + self.reorder.len() >= CAPACITY {
+        let supersedes_queue = !self.waiting_keyframe
+            && frame.header.keyframe
+            && self.expected.is_some_and(|(cur_gen, next_seq)| {
+                frame.header.generation > cur_gen
+                    || (frame.header.generation == cur_gen && frame.header.sequence >= next_seq)
+            });
+        if !supersedes_queue && self.frames.len() + self.reorder.len() >= CAPACITY {
             self.recover();
         }
         let generation = frame.header.generation;
@@ -325,6 +331,23 @@ impl FrameQueue {
         self.expected = None;
         self.waiting_keyframe = true;
         self.notice = true;
+    }
+
+    /// Reconcile queue state after an asynchronous decode failure.
+    ///
+    /// If a fresh recovery or newer-generation IDR has already arrived at the
+    /// front of the queue while the worker was failing on an older batch, keep
+    /// that ready chain (forcing a fresh decoder reset on its leading IDR) and
+    /// return `None` instead of wiping it and requesting a redundant keyframe.
+    pub fn recover_from_decode_error(&mut self) -> Option<u64> {
+        if let Some(front) = self.frames.front_mut()
+            && front.frame.header.keyframe
+        {
+            front.reset_decoder = true;
+            return None;
+        }
+        self.recover();
+        Some(self.recovery_revision)
     }
 
     pub fn clear(&mut self) {
@@ -611,5 +634,63 @@ mod tests {
         assert_eq!(catchup.len(), 3);
         assert_eq!(catchup[2].frame.header.sequence, 6);
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn decode_error_recovery_preserves_already_queued_idr_and_resets_only_orphaned_deltas() {
+        let mut queue = FrameQueue::new();
+        queue.push(frame(1, true));
+        assert_eq!(queue.pop().unwrap().frame.header.sequence, 1);
+        let initial_rev = queue.recovery_revision();
+
+        // Already-arrived IDR + trailing delta stay intact with reset_decoder forced on the IDR.
+        queue.push(frame(2, true));
+        queue.push(frame(3, false));
+        assert_eq!(queue.recover_from_decode_error(), None);
+        assert_eq!(queue.recovery_revision(), initial_rev);
+        assert!(!queue.waiting_keyframe());
+        let idr = queue.pop().unwrap();
+        assert_eq!((idr.frame.header.sequence, idr.reset_decoder), (2, true));
+        let delta = queue.pop().unwrap();
+        assert_eq!(
+            (delta.frame.header.sequence, delta.reset_decoder),
+            (3, false)
+        );
+
+        // Without a leading IDR, orphaned deltas are cleared and a new recovery revision is issued.
+        queue.push(frame(4, false));
+        queue.push(frame(5, false));
+        let next_rev = queue.recover_from_decode_error().unwrap();
+        assert_eq!(next_rev, initial_rev + 1);
+        assert!(queue.waiting_keyframe());
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn superseding_keyframe_at_full_capacity_replaces_backlog_without_bumping_recovery() {
+        let mut queue = FrameQueue::new();
+        queue.push(frame(1, true));
+        let _ = queue.pop().unwrap();
+        let initial_rev = queue.recovery_revision();
+
+        for seq in 2..=(CAPACITY as u64 + 1) {
+            queue.push(frame(seq, false));
+        }
+        assert_eq!(queue.len(), CAPACITY);
+        assert_eq!(queue.recovery_revision(), initial_rev);
+
+        // Next arrival is itself a superseding keyframe: replace the stale
+        // backlog directly without triggering a spurious recovery_revision bump.
+        let idr_seq = CAPACITY as u64 + 2;
+        queue.push(frame(idr_seq, true));
+        assert_eq!(queue.recovery_revision(), initial_rev);
+        assert!(!queue.waiting_keyframe());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.dropped(), CAPACITY as u64);
+        let idr = queue.pop().unwrap();
+        assert_eq!(
+            (idr.frame.header.sequence, idr.reset_decoder),
+            (idr_seq, true)
+        );
     }
 }

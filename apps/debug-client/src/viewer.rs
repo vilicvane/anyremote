@@ -13,7 +13,10 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Dwm::{
+                DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush,
+                DwmGetWindowAttribute, DwmSetWindowAttribute,
+            },
             Gdi::*,
         },
         System::Threading::{AttachThreadInput, GetCurrentThreadId},
@@ -2597,17 +2600,33 @@ impl Viewer {
         let result = (|| -> Result<()> {
             // SAFETY: position only the new mapping within its chosen monitor's work area.
             unsafe {
-                SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)?;
                 // Pre-apply WS_MAXIMIZE while the window is still hidden so the
                 // initial viewport negotiates the exact maximized size and DWM
-                // plays a single open transition instead of nesting a Normal
-                // open zoom into a subsequent SW_SHOWMAXIMIZED zoom.
+                // plays a single reveal instead of nesting a Normal open zoom
+                // into a subsequent SW_SHOWMAXIMIZED zoom. Keep a centered
+                // normal restore rect in `rcNormalPosition` rather than
+                // overwriting it with the full-screen maximized extent.
                 if maximize_hidden
                     && !IsWindowVisible(self.hwnd).as_bool()
                     && !IsZoomed(self.hwnd).as_bool()
                 {
+                    let norm_w = ((1100 * u64::from(dpi) / 96) as i32).min(work.right - work.left);
+                    let norm_h = ((760 * u64::from(dpi) / 96) as i32).min(work.bottom - work.top);
+                    let norm_x = work.left + (work.right - work.left - norm_w) / 2;
+                    let norm_y = work.top + (work.bottom - work.top - norm_h) / 2;
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        norm_x,
+                        norm_y,
+                        norm_w,
+                        norm_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
                     maximize_hidden_in_place(self.hwnd, work, dpi)?;
                     self.state.window_mode.set(Some(WindowMode::Maximized));
+                } else {
+                    SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)?;
                 }
             }
             Ok(())

@@ -100,6 +100,19 @@ pub(super) fn observe(hwnd: HWND) {
     }
 }
 
+fn should_skip_maximized_open_transition(
+    was_visible: bool,
+    was_zoomed: bool,
+    hidden_caption: bool,
+    command: SHOW_WINDOW_CMD,
+) -> bool {
+    let revealing = !matches!(
+        command,
+        SW_HIDE | SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE
+    );
+    revealing && !was_visible && hidden_caption && (was_zoomed || command == SW_SHOWMAXIMIZED)
+}
+
 impl Viewer {
     /// Measure the viewport User32 will show without changing the visible HWND.
     /// After the transition we still read the actual size (work area, DPI or
@@ -154,8 +167,51 @@ impl Viewer {
 
     pub(super) fn show_without_mode_intent(&self, command: SHOW_WINDOW_CMD) {
         let previous = self.state.applying_mode.replace(true);
+        // Windows 11 DWM's open animation on a hidden maximized window whose
+        // `WM_NCCALCSIZE` removes the system caption overshoots past the top
+        // monitor edge by the frame overhang before snapping back at animation
+        // end. Suppress only that initial hidden->visible transition and
+        // restore DWM transitions immediately after the first composed frame so
+        // later minimize/restore/unmaximize actions keep native animations.
+        let skip_transition = should_skip_maximized_open_transition(
+            // SAFETY: read-only visibility query on this thread's live HWND.
+            unsafe { IsWindowVisible(self.hwnd).as_bool() },
+            // SAFETY: read-only zoom state query on this thread's live HWND.
+            unsafe { IsZoomed(self.hwnd).as_bool() },
+            self.has_hidden_caption(),
+            command,
+        );
+        if skip_transition {
+            let disable = windows::core::BOOL(1);
+            // SAFETY: temporarily disables DWM transitions on this owned HWND.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&raw const disable).cast(),
+                    size_of::<windows::core::BOOL>() as u32,
+                );
+            }
+        }
         // SAFETY: ShowWindow can synchronously deliver WM_SIZE on this same thread.
         let _ = unsafe { ShowWindow(self.hwnd, command) };
+        if skip_transition {
+            // Wait for DWM to latch the initial visible frame before clearing
+            // the attribute so DWM cannot observe `0` early and still play the
+            // buggy open zoom. Returns immediately when composition is off.
+            // SAFETY: DwmFlush takes no pointers.
+            let _ = unsafe { DwmFlush() };
+            let enable = windows::core::BOOL(0);
+            // SAFETY: re-enables default DWM transitions on this owned HWND.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&raw const enable).cast(),
+                    size_of::<windows::core::BOOL>() as u32,
+                );
+            }
+        }
         self.state.window_mode.set(Some(read(self.hwnd)));
         self.state.applying_mode.set(previous);
     }
@@ -272,7 +328,67 @@ impl Viewer {
 
 #[cfg(test)]
 mod restore_bounds_tests {
-    use super::clamp_restored_bounds;
+    use super::{clamp_restored_bounds, should_skip_maximized_open_transition};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA,
+    };
+
+    #[test]
+    fn skips_dwm_open_transition_only_for_hidden_maximized_custom_caption_reveals() {
+        // Hidden pre-maximized custom-caption window revealed via SW_SHOWNA or SW_SHOWMAXIMIZED.
+        assert!(should_skip_maximized_open_transition(
+            false, true, true, SW_SHOWNA
+        ));
+        assert!(should_skip_maximized_open_transition(
+            false,
+            true,
+            true,
+            SW_SHOWMAXIMIZED
+        ));
+        assert!(should_skip_maximized_open_transition(
+            false, true, true, SW_SHOW
+        ));
+        assert!(should_skip_maximized_open_transition(
+            false,
+            false,
+            true,
+            SW_SHOWMAXIMIZED
+        ));
+        // Standard system-caption windows keep native DWM open animation.
+        assert!(!should_skip_maximized_open_transition(
+            false, true, false, SW_SHOWNA
+        ));
+        // Normal (non-maximized) windows keep native DWM open animation.
+        assert!(!should_skip_maximized_open_transition(
+            false, false, true, SW_SHOWNA
+        ));
+        // Already-visible transitions (minimize/restore/maximize) keep native animations.
+        assert!(!should_skip_maximized_open_transition(
+            true,
+            true,
+            true,
+            SW_SHOWMAXIMIZED
+        ));
+        assert!(!should_skip_maximized_open_transition(
+            true, false, true, SW_RESTORE
+        ));
+        // Hiding or minimizing a hidden window never suppresses transitions.
+        assert!(!should_skip_maximized_open_transition(
+            false,
+            true,
+            true,
+            SW_SHOWMINNOACTIVE
+        ));
+        assert!(!should_skip_maximized_open_transition(
+            false,
+            true,
+            true,
+            SW_MINIMIZE
+        ));
+        assert!(!should_skip_maximized_open_transition(
+            false, true, true, SW_HIDE
+        ));
+    }
 
     #[test]
     fn preserves_normal_and_snapped_bounds_within_work_area() {

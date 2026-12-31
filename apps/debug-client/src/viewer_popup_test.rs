@@ -596,9 +596,14 @@ fn deferred_maximize_and_passive_restore() {
     );
 
     // Pre-maximizing a hidden mapping avoids a nested Normal->Maximized DWM
-    // zoom animation when the first frame reveals the window.
+    // zoom animation when the first frame reveals the window, while preserving
+    // a genuine normal restore rect instead of clobbering rcNormalPosition with
+    // the full-screen maximized client extent.
     let max_viewer = Viewer::new(false, true).unwrap();
+    let work = work_area(max_viewer.hwnd).unwrap();
     let mut max_source = test_support::window(false, 2);
+    max_source.monitor_dpi = max_viewer.window_dpi();
+    max_source.geometry.client = [work.left, work.top, work.right, work.bottom];
     max_source.mode = Some(WindowMode::Maximized);
     max_viewer.configure_mapping(44, &max_source).unwrap();
     drain_routed();
@@ -611,7 +616,15 @@ fn deferred_maximize_and_passive_restore() {
             ..Default::default()
         };
         GetWindowPlacement(max_viewer.hwnd, &mut placement).unwrap();
-        assert!(placement.rcNormalPosition.right > placement.rcNormalPosition.left);
+        let norm_w = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+        let norm_h = placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
+        assert!(norm_w > 0 && norm_h > 0);
+        if work.right - work.left > norm_w {
+            assert!(
+                norm_w < work.right - work.left,
+                "pre-maximized normal width {norm_w} should stay strictly smaller than work width"
+            );
+        }
         assert!(max_viewer.reflect_mode(WindowMode::Maximized));
         max_viewer.show_background();
         assert!(IsWindowVisible(max_viewer.hwnd).as_bool());

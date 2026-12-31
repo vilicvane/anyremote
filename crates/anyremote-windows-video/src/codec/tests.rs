@@ -248,6 +248,7 @@ fn pending_input_release_preserves_cancellation_deadline_and_original_hresult() 
                 deadline,
                 cancellation: &cancellation,
             },
+            D3D11_INPUT_RELEASE_GRACE,
             windows::core::Error::from_hresult(MF_E_TRANSFORM_NEED_MORE_INPUT).into(),
         )
         .unwrap_err();
@@ -704,5 +705,134 @@ fn hardware_hevc_encode_and_d3d11_decode_roundtrip_low_latency() {
             },
         );
         eprintln!("HEVC encoder init for {dim:?}: ok={}", small.is_ok());
+    }
+}
+
+#[test]
+fn unreleased_tracked_input_after_need_more_input_fails_fast_as_platform_error() {
+    let _runtime = Runtime::new().unwrap();
+    // Simulate a synchronous MFT that parked the compressed sample waiting for
+    // more input (never releasing its refcount) while the caller passed a 2 s
+    // outer frame deadline.
+    // SAFETY: This thread owns the MF runtime and both sample references.
+    let sample: IMFSample = unsafe { MFCreateTrackedSample().unwrap() }.cast().unwrap();
+    let parked = sample.clone();
+    let cancellation = Cancellation::new().unwrap();
+    let start = Instant::now();
+    let outer = Wait {
+        deadline: start + Duration::from_secs(2),
+        cancellation: &cancellation,
+    };
+    let original = wait_input_release(
+        sample,
+        &outer,
+        D3D11_INPUT_RELEASE_GRACE,
+        windows::core::Error::from_hresult(MF_E_TRANSFORM_NEED_MORE_INPUT).into(),
+    )
+    .unwrap()
+    .expect("grace expiry with live outer wait must return original NEED_MORE_INPUT error");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "parked input release wait must fail fast instead of blocking for 2 s (took {elapsed:?})"
+    );
+    let public = crate::Error::from(decoder_output_error(original));
+    assert_eq!(public.kind(), crate::ErrorKind::Platform);
+    assert_eq!(public.hresult(), Some(MF_E_TRANSFORM_NEED_MORE_INPUT.0));
+    drop(parked);
+}
+
+#[test]
+fn hardware_h264_tier_promotion_and_mid_stream_idr_roundtrip_on_d3d11_decoder() {
+    let Ok(hw) = Device::new(anyremote_windows_graphics::DevicePolicy::Hardware) else {
+        return;
+    };
+    let cancellation = Cancellation::new().unwrap();
+    let desc = crate::StreamDescription {
+        stream_id: 88,
+        generation: 1,
+        size: [1920, 1080],
+    };
+    let Ok(mut enc) = crate::Encoder::new(
+        hw.clone(),
+        desc,
+        crate::EncoderOptions {
+            backend: crate::EncoderBackend::Hardware,
+            codec: crate::VideoCodec::H264,
+            bitrate: 24_000_000,
+            peak_bitrate: Some(36_000_000),
+            frame_rate: [60, 1],
+            gop_frames: 65_535,
+            alpha: crate::AlphaMode::Opaque,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let mut dec = crate::Decoder::new(
+        hw.clone(),
+        crate::DecoderOptions {
+            backend: crate::DecoderBackend::D3d11,
+            codec: crate::VideoCodec::H264,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let upload = |color: [u8; 4]| {
+        let mut pixels = Vec::with_capacity(1920 * 1080 * 4);
+        for _ in 0..(1920 * 1080) {
+            pixels.extend_from_slice(&color);
+        }
+        hw.upload(PixelFormat::Bgra8, [1920, 1080], &pixels, 1920 * 4)
+            .unwrap()
+    };
+    let wait = || crate::Wait {
+        deadline: Instant::now() + Duration::from_secs(2),
+        cancellation: &cancellation,
+    };
+
+    // Active IDR + P-frame, then Background tier drop + settle MaxQP, then
+    // Active promotion with mid-generation forced IDR + decode_discard + delta.
+    let colors = [
+        [30, 140, 210, 255],
+        [200, 70, 50, 255],
+        [45, 190, 95, 255],
+        [180, 160, 40, 255],
+        [90, 80, 210, 255],
+        [210, 110, 160, 255],
+    ];
+    for (index, color) in colors.into_iter().enumerate() {
+        match index {
+            2 => {
+                enc.set_bitrate(2_000_000, Some(3_000_000)).unwrap();
+                enc.set_max_qp(Some(20)).unwrap();
+            }
+            4 => {
+                enc.set_bitrate(24_000_000, Some(36_000_000)).unwrap();
+                enc.set_max_qp(None).unwrap();
+                enc.request_keyframe();
+            }
+            _ => {}
+        }
+        let image = upload(color);
+        let packet = enc
+            .encode(
+                &image,
+                crate::FrameTiming {
+                    timestamp_100ns: (index as i64) * 166_667,
+                    duration_100ns: 166_667,
+                },
+                wait(),
+            )
+            .unwrap();
+        assert_eq!(packet.is_keyframe(), index == 0 || index == 4);
+        if index == 3 {
+            dec.decode_discard(&packet, wait()).unwrap();
+        } else {
+            let decoded = dec.decode_native(&packet, wait()).unwrap();
+            assert_eq!(decoded.image().format(), PixelFormat::Nv12);
+            assert_eq!(decoded.sequence(), (index + 1) as u64);
+        }
     }
 }

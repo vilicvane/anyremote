@@ -1019,6 +1019,16 @@ impl Encoder {
     }
 }
 
+/// Bounded grace wait when a synchronous D3D11/DXVA decoder MFT returns
+/// `MF_E_TRANSFORM_NEED_MORE_INPUT` while retaining the tracked compressed
+/// input sample (~1 VBlank). Event-driven wake returns in 1-3 ms if an internal
+/// worker finishes and releases the sample, while genuinely parked inputs fail
+/// fast instead of stalling for the caller's full 2 s frame deadline.
+const D3D11_INPUT_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
+/// Wider grace for synchronous software MFTs whose internal CPU worker threads
+/// can be preempted under heavy core contention.
+const SOFTWARE_INPUT_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+
 pub(crate) struct Decoder {
     core: Core,
     codec: crate::VideoCodec,
@@ -1128,11 +1138,22 @@ impl Decoder {
             let attributes = core.transform.GetAttributes()?;
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
-            let _ = set(
+            // Microsoft's H.264 decoder MFT specifies VT_UI4 (ULONG) for
+            // CODECAPI_AVLowLatencyMode via ICodecAPI; fall back to VT_BOOL for
+            // MFTs that accept the boolean variant form.
+            if set(
                 &core.transform,
                 &CODECAPI_AVLowLatencyMode,
-                VARIANT::from(true),
-            );
+                VARIANT::from(1u32),
+            )
+            .is_err()
+            {
+                let _ = set(
+                    &core.transform,
+                    &CODECAPI_AVLowLatencyMode,
+                    VARIANT::from(true),
+                );
+            }
             if codec == crate::VideoCodec::H264 {
                 attributes.SetUINT32(
                     &CODECAPI_AVDecVideoAcceleration_H264,
@@ -1262,6 +1283,10 @@ impl Decoder {
         self.poisoned = false;
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&mut self) {
+        self.poisoned = true;
+    }
     fn decode(
         &mut self,
         encoded: &[u8],
@@ -1329,14 +1354,29 @@ impl Decoder {
             {
                 let input = input.take().unwrap();
                 metadata = Some(input_metadata(&input));
+                let grace = if self.core.device.is_some() {
+                    D3D11_INPUT_RELEASE_GRACE
+                } else {
+                    SOFTWARE_INPUT_RELEASE_GRACE
+                };
                 // One ownership wake permits one new output observation. It
                 // consumes neither another input nor a format-change retry.
-                wait_input_release(input, wait, outcome.unwrap_err())?;
-                outcome = output_sample(
-                    &self.core.transform,
-                    self.core.output,
-                    self.max_sample_bytes,
-                );
+                match wait_input_release(input, wait, grace, outcome.unwrap_err())? {
+                    None => {
+                        outcome = output_sample(
+                            &self.core.transform,
+                            self.core.output,
+                            self.max_sample_bytes,
+                        );
+                    }
+                    Some(original) => {
+                        // Grace elapsed while outer wait is still live: the MFT
+                        // parked the input waiting for more samples rather than
+                        // finishing an async release. Preserve the native
+                        // NEED_MORE_INPUT error so the caller recovers fast.
+                        outcome = Err(original);
+                    }
+                }
             }
             match outcome {
                 Ok(Some(output)) => {
@@ -1476,17 +1516,38 @@ fn input_metadata(input: &IMFSample) -> String {
     }
 }
 
-fn wait_input_release(input: IMFSample, wait: &Wait<'_>, original: anyhow::Error) -> Result<()> {
-    let result = events::SampleRelease::new(input).and_then(|released| released.wait(wait));
-    result.map_err(|error| {
-        // Keep both the original native cause and the typed cancellation/deadline.
-        // A notification failure never turns into a successful decode or replay.
-        if let Some(failure) = error.downcast_ref::<Failure>() {
-            original.context(*failure)
-        } else {
-            original.context(format!("wait for compressed input release: {error:#}"))
+fn wait_input_release(
+    input: IMFSample,
+    wait: &Wait<'_>,
+    grace: std::time::Duration,
+    original: anyhow::Error,
+) -> Result<Option<anyhow::Error>> {
+    let bounded = Wait {
+        deadline: wait.deadline.min(std::time::Instant::now() + grace),
+        cancellation: wait.cancellation,
+    };
+    match events::SampleRelease::new(input).and_then(|released| released.wait(&bounded)) {
+        Ok(()) => Ok(None),
+        Err(error) => {
+            if error.downcast_ref::<Failure>() == Some(&Failure::Deadline) {
+                match wait.check() {
+                    Ok(()) => return Ok(Some(original)),
+                    Err(outer) => {
+                        if let Some(failure) = outer.downcast_ref::<Failure>() {
+                            return Err(original.context(*failure));
+                        }
+                    }
+                }
+            }
+            // Keep both the original native cause and the typed cancellation/deadline.
+            // A notification failure never turns into a successful decode or replay.
+            if let Some(failure) = error.downcast_ref::<Failure>() {
+                Err(original.context(*failure))
+            } else {
+                Err(original.context(format!("wait for compressed input release: {error:#}")))
+            }
         }
-    })
+    }
 }
 
 fn decoder_output_error(error: anyhow::Error) -> anyhow::Error {
