@@ -703,9 +703,15 @@ impl Worker {
             Command::RefreshFrame { attachment } => {
                 if let Some(configured) = &mut self.configured
                     && configured.spec.identity.id == attachment
-                    && let Some(stream) = &mut configured.stream
                 {
-                    stream.refresh_frame();
+                    if let Ok(members) = configured.members(&self.tracker)
+                        && let Some(WorkerStream::Window(stream)) = &mut configured.stream
+                    {
+                        let _ = stream.observe(configured.spec.revision, &members);
+                    }
+                    if let Some(stream) = &mut configured.stream {
+                        stream.refresh_frame();
+                    }
                 }
             }
             Command::SetBitrateScale { scale_pct } => {

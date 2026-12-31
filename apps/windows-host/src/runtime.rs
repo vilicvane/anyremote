@@ -1709,7 +1709,7 @@ impl Runtime {
                         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.last_satisfied_tray_request = None;
                     let total_budget = if action == anyremote_session::TrayIconAction::Hover {
-                        Duration::from_millis(900)
+                        Duration::from_millis(1_600)
                     } else {
                         Duration::from_millis(2_500)
                     };
@@ -1717,6 +1717,7 @@ impl Runtime {
                         connection,
                         request_id: request.id,
                         icon_id: icon_id.clone(),
+                        action,
                         started_at: now,
                         click_started: std::sync::Arc::clone(&started_flag),
                         click_completed_at: None,
@@ -1945,7 +1946,7 @@ impl Runtime {
                         );
                         let post_wait =
                             if activation.action == anyremote_session::TrayIconAction::Hover {
-                                Duration::from_millis(750)
+                                Duration::from_millis(1_200)
                             } else {
                                 Duration::from_millis(1_500)
                             };
@@ -1956,7 +1957,8 @@ impl Runtime {
                             {
                                 self.last_satisfied_tray_request = None;
                                 crate::diagnostic!(
-                                    "tray_popup_resolved icon={} popup={} total_ms={} click_ms={} detect_ms=0 dismiss_wait_ms={} fast_path={}",
+                                    "tray_popup_resolved action={:?} icon={} popup={} total_ms={} click_ms={} detect_ms=0 dismiss_wait_ms={} fast_path={}",
+                                    activation.action,
                                     activation.icon_id,
                                     popup_window_id,
                                     started_at.elapsed().as_millis(),
@@ -2006,6 +2008,7 @@ impl Runtime {
                                     connection,
                                     request_id,
                                     icon_id: activation.icon_id,
+                                    action: activation.action,
                                     started_at: now,
                                     click_started: std::sync::Arc::new(
                                         std::sync::atomic::AtomicBool::new(true),
@@ -2047,6 +2050,10 @@ impl Runtime {
                         }
                     }
                     Err(error) => {
+                        crate::diagnostic!(
+                            "tray_activate_err req={} err={error:#}",
+                            request_id.get()
+                        );
                         if self
                             .pending_tray_popup
                             .as_ref()
@@ -5068,7 +5075,8 @@ impl Runtime {
     fn expire_pending_tray_popup(&mut self) {
         if let Some(pending) = self.pending_tray_popup.take() {
             crate::diagnostic!(
-                "tray_popup_expired icon={} total_ms={} click_ms={} dismiss_wait_ms={} fast_path={} click_completed={}",
+                "tray_popup_expired action={:?} icon={} total_ms={} click_ms={} dismiss_wait_ms={} fast_path={} click_completed={}",
+                pending.action,
                 pending.icon_id,
                 pending.started_at.elapsed().as_millis(),
                 pending.click_ms,
@@ -5143,6 +5151,7 @@ struct PendingTrayPopup {
     connection: u64,
     request_id: RequestId,
     icon_id: String,
+    action: anyremote_session::TrayIconAction,
     started_at: Instant,
     click_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     click_completed_at: Option<Instant>,

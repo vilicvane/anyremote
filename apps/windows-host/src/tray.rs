@@ -2520,21 +2520,36 @@ fn hover_tray_rect(rect: RECT) -> Result<()> {
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
     };
-    let (ax, ay) = normalize_virtual_desktop_point(cx, cy, vx, vy, vw, vh);
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: ax,
-                dy: ay,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ..Default::default()
+    let send_move = |x: i32, y: i32| -> Result<()> {
+        let (ax, ay) = normalize_virtual_desktop_point(x, y, vx, vy, vw, vh);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
+                },
             },
-        },
+        };
+        // SAFETY: inject absolute pointer move onto the tray icon tile.
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        ensure!(sent == 1, "SendInput(HOVER_MOVE) failed");
+        Ok(())
     };
-    // SAFETY: inject single absolute pointer move onto the tray icon tile.
-    let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-    ensure!(sent == 1, "SendInput(HOVER_MOVE) failed");
+    // Deliver a short entry + settle motion across the tile center so Windows 11
+    // XAML SystemTray always dispatches fresh WM_MOUSEMOVE hover callbacks even
+    // when the host pointer was already parked at (cx, cy).
+    let x_enter = (cx - 4).clamp(rect.left + 1, rect.right.saturating_sub(1));
+    let x_settle = (cx + 2).clamp(rect.left + 1, rect.right.saturating_sub(1));
+    send_move(x_enter, cy)?;
+    thread::sleep(Duration::from_millis(25));
+    send_move(cx, cy)?;
+    if x_settle != cx {
+        thread::sleep(Duration::from_millis(25));
+        send_move(x_settle, cy)?;
+    }
     Ok(())
 }
 
