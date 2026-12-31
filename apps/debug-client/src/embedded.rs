@@ -551,6 +551,18 @@ impl EmbeddedClient {
         Ok(())
     }
 
+    /// Record the latest local physical screen coordinate `[x, y]` of a tray
+    /// right-click or hover before the remote popup window arrives so
+    /// `WindowOpened` with `popup_anchor_remote` translates natively on frame 1.
+    pub fn hint_local_tray_anchor(&self, local: [i32; 2]) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::HintLocalTrayAnchor { local })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
     /// Re-apply remembered per-topology placements to already-open mapped
     /// windows after a live display topology switch (e.g. unplugging VR).
     pub fn apply_window_placements(

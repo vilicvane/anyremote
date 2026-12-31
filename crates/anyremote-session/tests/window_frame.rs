@@ -183,6 +183,21 @@ fn app_group_id_is_optional_and_ignored_by_frozen_v4_readers() {
 }
 
 #[test]
+fn popup_anchor_remote_is_optional_and_ignored_by_frozen_v4_readers() {
+    let mut info = window();
+    assert_eq!(info.popup_anchor_remote, None);
+    info.transient_popup = true;
+    info.popup_anchor_remote = Some([1842, 1054]);
+    info.validate().unwrap();
+    let wire = serde_json::to_vec(&info).unwrap();
+    assert_eq!(serde_json::from_slice::<WindowInfo>(&wire).unwrap(), info);
+    assert_eq!(
+        serde_json::from_slice::<v4::WindowInfo>(&wire).unwrap(),
+        legacy_window()
+    );
+}
+
+#[test]
 fn frozen_v4_reader_ignores_every_combination_of_new_frame_flags() {
     for bits in 0..16 {
         let mut current = window();

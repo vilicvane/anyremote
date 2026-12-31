@@ -58,6 +58,7 @@ fn window_info(window_id: u64, app_id: u64, pid: u32, role: WindowRole, popup: b
         parent_window_id: None,
         role,
         transient_popup: popup,
+        popup_anchor_remote: None,
         floating_overlay: false,
         no_activate: false,
         fullscreen: false,

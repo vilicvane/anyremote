@@ -151,6 +151,9 @@ pub enum Incoming {
         window_id: u64,
         anchor: crate::embedded::PopupAnchor,
     },
+    HintLocalTrayAnchor {
+        local: [i32; 2],
+    },
     ApplyWindowPlacements {
         connection_id: u64,
         placements: Vec<(u64, crate::embedded::MappedWindowPlacement)>,

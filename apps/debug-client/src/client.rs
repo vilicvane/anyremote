@@ -503,10 +503,22 @@ impl Client {
                 }
                 if let Some(target) = self.viewport_target() {
                     let catalog_remote_driven = window.transient_popup || window.floating_overlay;
-                    let new_popup_anchor = window
-                        .transient_popup
-                        .then(|| self.views.popup_anchors.remove(&window.window_id))
-                        .flatten();
+                    let remote_anchor_updated = window.transient_popup
+                        && window.popup_anchor_remote.is_some()
+                        && self
+                            .view
+                            .viewer
+                            .transient_popup_anchor()
+                            .is_some_and(|a| a.remote != window.popup_anchor_remote);
+                    let new_popup_anchor = if window.transient_popup
+                        && (!self.view.configured
+                            || remote_anchor_updated
+                            || self.views.popup_anchors.contains_key(&window.window_id))
+                    {
+                        self.views.resolve_popup_anchor(&window)
+                    } else {
+                        None
+                    };
                     if let Some(anchor) = new_popup_anchor {
                         self.view.viewer.set_transient_popup_anchor(anchor);
                     }
@@ -548,7 +560,15 @@ impl Client {
                             && self.view.picture.present_remote_driven(&header)
                             && self.defer_window_focus
                         {
-                            self.view.viewer.show_background_topmost();
+                            if (self.view.viewer.is_transient_popup()
+                                || (self.view.viewer.is_floating_overlay()
+                                    && std::mem::take(&mut self.view.related_born_foreground)))
+                                && !self.view.viewer.is_no_activate_overlay()
+                            {
+                                self.view.viewer.show_mapping();
+                            } else {
+                                self.view.viewer.show_background_topmost();
+                            }
                         }
                     } else {
                         match viewport_state::open_step(
@@ -1141,7 +1161,15 @@ impl Client {
                 && self.view.picture.present_remote_driven(&header)
             {
                 if self.defer_window_focus {
-                    self.view.viewer.show_background_topmost();
+                    if (self.view.viewer.is_transient_popup()
+                        || (self.view.viewer.is_floating_overlay()
+                            && std::mem::take(&mut self.view.related_born_foreground)))
+                        && !self.view.viewer.is_no_activate_overlay()
+                    {
+                        self.view.viewer.show_mapping();
+                    } else {
+                        self.view.viewer.show_background_topmost();
+                    }
                 }
                 if self.observer.is_some()
                     && self.view.viewer.has_input_focus()
@@ -2336,6 +2364,9 @@ impl Client {
                     slot.viewer.set_transient_popup_anchor(anchor);
                 }
             }
+            Incoming::HintLocalTrayAnchor { local } => {
+                self.views.last_local_tray_anchor = Some((local, Instant::now()));
+            }
             Incoming::ApplyWindowPlacements {
                 connection_id,
                 placements,
@@ -2550,6 +2581,7 @@ impl Client {
                 self.views.resume = Default::default();
                 self.views.suspended.clear();
                 self.views.related = Default::default();
+                self.views.last_local_tray_anchor = None;
                 self.views.background_restores.clear();
                 self.ime = crate::ime::Ime::default();
                 self.core.on_disconnected(&reason)?;
@@ -2801,6 +2833,7 @@ impl Client {
                     self.abandon_pointer_gesture()?;
                     if self.observer.is_some()
                         && self.view.viewer.is_transient_popup()
+                        && !self.view.viewer.is_no_activate_overlay()
                         && self.transient_popup_focused
                     {
                         self.transient_popup_focused = false;

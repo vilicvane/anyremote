@@ -519,6 +519,7 @@ struct Observation {
     window_slots: std::collections::HashMap<u64, (String, usize)>,
     last_mapped_snapshots: Vec<ReconnectWindowSnapshot>,
     last_source: Option<EmbeddedDirectory>,
+    recent_tray_context: Option<activation::TrackedTrayPopup>,
     tracked_tray_popup: Option<activation::TrackedTrayPopup>,
     followup_intent: Option<activation::ActivationIntent>,
     notification_requests: BTreeMap<u64, oneshot::Sender<Result<Option<u64>, String>>>,
@@ -736,6 +737,7 @@ impl Observer {
             observed.synced_tray_watch = None;
             observed.desktop_saved_windows.clear();
             observed.last_source = None;
+            observed.recent_tray_context = None;
             observed.tracked_tray_popup = None;
             observed.followup_intent = None;
             observed.media_controls.clear();
@@ -795,6 +797,7 @@ impl Observer {
                     observed.reads.clear();
                     observed.launcher_icon_cache.clear();
                     observed.presented_attachments.clear();
+                    observed.recent_tray_context = None;
                     observed.tracked_tray_popup = None;
                     observed.followup_intent = None;
                     for (_, tx) in std::mem::take(&mut observed.notification_requests) {
@@ -920,6 +923,24 @@ impl Observer {
                 }
                 let mut followup_open = None;
                 let now = std::time::Instant::now();
+                if let Some(recent) = &observed.recent_tray_context {
+                    if !source.remote_allowed
+                        || connection != Some(recent.session)
+                        || now >= recent.expires
+                    {
+                        observed.recent_tray_context = None;
+                    } else if let Some(popup) = source.windows.iter().find(|w| {
+                        w.role == WindowRole::Independent
+                            && w.transient_popup
+                            && w.visible
+                            && !w.minimized
+                    }) {
+                        let mut tracked = observed.recent_tray_context.take().expect("checked");
+                        tracked.popup_window_id = popup.window_id;
+                        tracked.expires = now + std::time::Duration::from_secs(30);
+                        observed.tracked_tray_popup = Some(tracked);
+                    }
+                }
                 if let Some(tracked) = &observed.tracked_tray_popup {
                     if !source.remote_allowed
                         || connection != Some(tracked.session)
@@ -1914,6 +1935,29 @@ impl RemoteSession {
             ((session, connection), raw_id, in_desktop, intent)
         };
 
+        if intent.want_context && !in_desktop {
+            if let Some(local) = local_anchor {
+                let guard = self.runtime.lock().unwrap();
+                if let Some(client) = guard.client.as_ref() {
+                    let _ = client.hint_local_tray_anchor(local);
+                }
+            }
+            if action == anyremote_session::TrayIconAction::ContextClick {
+                let mut observed = self.observer.observed.lock().unwrap();
+                if observed.connection == Some(session) && observed.allowed {
+                    let now = std::time::Instant::now();
+                    observed.recent_tray_context = Some(activation::TrackedTrayPopup {
+                        session,
+                        popup_window_id: 0,
+                        preferred_app_group_id: intent.preferred_app_group_id.clone(),
+                        preferred_app_name: intent.preferred_app_name.clone(),
+                        prior: intent.prior.clone(),
+                        expires: now + std::time::Duration::from_secs(3),
+                    });
+                }
+            }
+        }
+
         let (remote_anchor, popup_window_id) = self
             .send_tray_action(
                 session,
@@ -1928,10 +1972,8 @@ impl RemoteSession {
             return Ok(None);
         }
 
-        if intent.want_context
-            && let Some(wid) = popup_window_id
-        {
-            if let Some(local) = local_anchor {
+        if intent.want_context {
+            if let (Some(wid), Some(local)) = (popup_window_id, local_anchor) {
                 let guard = self.runtime.lock().unwrap();
                 if let Some(client) = guard.client.as_ref() {
                     let _ = client.hint_popup_anchor(
@@ -1943,6 +1985,8 @@ impl RemoteSession {
                     );
                 }
             }
+            if action == anyremote_session::TrayIconAction::ContextClick
+                && let Some(wid) = popup_window_id
             {
                 let mut observed = self.observer.observed.lock().unwrap();
                 if observed.connection == Some(session) && observed.allowed {
@@ -1952,6 +1996,7 @@ impl RemoteSession {
                         .as_ref()
                         .map(activation::snapshot_prior_windows)
                         .unwrap_or_else(|| intent.prior.clone());
+                    observed.recent_tray_context = None;
                     observed.tracked_tray_popup = Some(activation::TrackedTrayPopup {
                         session,
                         popup_window_id: wid,
@@ -1962,23 +2007,15 @@ impl RemoteSession {
                     });
                 }
             }
-            return Ok(Some((
-                self.attempt().window(session.0, session.1, wid),
-                true,
-            )));
-        }
-
-        if action == anyremote_session::TrayIconAction::Hover {
+            // Context menus and hover flyouts auto-map directly in `RelatedWindows`
+            // on `WindowOpened` using `popup_anchor_remote` + `last_local_tray_anchor`,
+            // avoiding any round-trip wait or `mapping_operation` lock contention.
             return Ok(None);
         }
 
         // Start the discovery budget AFTER the host confirms the tray click
         // (temporary promotion onto Shell_TrayWnd can take up to 400 ms).
-        // When a ContextClick returned no transient popup after the host's
-        // 1.5 s wait, still check the already-updated catalog briefly in case
-        // right-clicking opened an ordinary window.
-        let wait_ms = if intent.want_context { 150 } else { 1_500 };
-        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
 
         let target = self.await_activation_intent(intent).await;
         if let Some((wid, is_popup)) = target {

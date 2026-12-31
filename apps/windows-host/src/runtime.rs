@@ -321,8 +321,7 @@ struct Runtime {
     notifications: crate::notifications::NotificationHost,
     media_controls: crate::media_controls::MediaControlsHost,
     occluded_attachments: HashSet<u64>,
-    pending_tray_popup: Option<PendingTrayPopup>,
-    last_satisfied_tray_request: Option<(RequestId, u64, Instant)>,
+    last_tray_interaction: Option<TrayInteractionHint>,
     cursor: crate::cursor::Watcher,
     displays: DisplayTracker,
     desktop_authorized: bool,
@@ -550,8 +549,7 @@ pub(crate) fn run(
             notifications,
             media_controls,
             occluded_attachments: HashSet::new(),
-            pending_tray_popup: None,
-            last_satisfied_tray_request: None,
+            last_tray_interaction: None,
             cursor: crate::cursor::Watcher::default(),
             displays: DisplayTracker::new()?,
             desktop_authorized: settings.desktop,
@@ -892,15 +890,6 @@ impl Runtime {
             .chain(self.broker_attach_wait.as_ref().map(|wait| wait.deadline))
             .chain(self.hit_tests.shield_deadline())
             .chain(self.cursor.deadline())
-            .chain(self.pending_tray_popup.as_ref().map(|p| {
-                if p.click_completed_at.is_some()
-                    || p.click_started.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    p.next_check.min(p.deadline)
-                } else {
-                    p.deadline
-                }
-            }))
             .chain(self.deferred_observe_at)
             .min()
             .map_or(INFINITE, |deadline| {
@@ -1466,8 +1455,9 @@ impl Runtime {
                 let selected_member = crate::family::select_activation_target(&members)
                     .context("window family has no activatable surface")?;
                 let target = selected_member.target.clone();
-                let is_no_activate_overlay =
-                    selected_member.floating_overlay && selected_member.no_activate;
+                let is_no_activate_overlay = (selected_member.floating_overlay
+                    || selected_member.transient_popup)
+                    && selected_member.no_activate;
                 ensure!(
                     self.activation.is_none(),
                     "another activation is awaiting its observation"
@@ -1659,6 +1649,13 @@ impl Runtime {
                     "tray interaction is unavailable"
                 );
                 if action == anyremote_session::TrayIconAction::HoverLeave {
+                    if self
+                        .last_tray_interaction
+                        .as_ref()
+                        .is_some_and(|hint| hint.action == anyremote_session::TrayIconAction::Hover)
+                    {
+                        self.last_tray_interaction = None;
+                    }
                     self.tray
                         .activate(connection, request.id, icon_id, action, Vec::new(), None);
                     return Ok(());
@@ -1683,19 +1680,6 @@ impl Runtime {
                         | anyremote_session::TrayIconAction::Hover
                 );
                 let click_started = if is_popup_action {
-                    if let Some(old) = self.pending_tray_popup.take()
-                        && old.click_completed_at.is_some()
-                    {
-                        self.control_event(
-                            old.connection,
-                            ServerEvent::TrayIconActivated {
-                                request_id: old.request_id,
-                                icon_id: old.icon_id,
-                                anchor: old.click_anchor,
-                                popup_window_id: None,
-                            },
-                        );
-                    }
                     let mut pre_existing: std::collections::HashSet<isize> =
                         crate::tray::snapshot_visible_top_level_hwnds()
                             .into_iter()
@@ -1707,28 +1691,17 @@ impl Runtime {
                     let now = Instant::now();
                     let started_flag =
                         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    self.last_satisfied_tray_request = None;
-                    let total_budget = if action == anyremote_session::TrayIconAction::Hover {
-                        Duration::from_millis(1_600)
-                    } else {
-                        Duration::from_millis(2_500)
-                    };
-                    self.pending_tray_popup = Some(PendingTrayPopup {
+                    self.last_tray_interaction = Some(TrayInteractionHint {
                         connection,
                         request_id: request.id,
-                        icon_id: icon_id.clone(),
                         action,
-                        started_at: now,
                         click_started: std::sync::Arc::clone(&started_flag),
-                        click_completed_at: None,
+                        click_completed: false,
                         click_anchor: None,
-                        click_ms: 0,
-                        dismiss_wait_ms: 0,
-                        fast_path: false,
                         owner_pids,
                         pre_existing,
-                        next_check: now + PENDING_TRAY_POPUP_POLL,
-                        deadline: now + total_budget,
+                        matched_window_id: None,
+                        expires_at: now + TRAY_INTERACTION_HINT_TTL,
                     });
                     Some(started_flag)
                 } else {
@@ -1944,110 +1917,69 @@ impl Runtime {
                             anyremote_session::TrayIconAction::ContextClick
                                 | anyremote_session::TrayIconAction::Hover
                         );
-                        let post_wait =
-                            if activation.action == anyremote_session::TrayIconAction::Hover {
-                                Duration::from_millis(1_200)
-                            } else {
-                                Duration::from_millis(1_500)
-                            };
+                        let mut popup_window_id = None;
                         if is_popup_action {
-                            if let Some((satisfied_req, popup_window_id, started_at)) =
-                                self.last_satisfied_tray_request
-                                && satisfied_req == request_id
+                            let now = Instant::now();
+                            let matched_early = self
+                                .last_tray_interaction
+                                .as_ref()
+                                .filter(|hint| hint.request_id == request_id)
+                                .and_then(|hint| hint.matched_window_id);
+                            if let Some(early_id) = matched_early {
+                                self.last_tray_interaction = None;
+                                popup_window_id = Some(early_id);
+                                if self.catalog.update_transient_popup_anchor(
+                                    early_id,
+                                    activation.click_anchor,
+                                ) {
+                                    self.observed = 0;
+                                    self.observe();
+                                }
+                            } else if let Some(hint) = &mut self.last_tray_interaction
+                                && hint.request_id == request_id
                             {
-                                self.last_satisfied_tray_request = None;
-                                crate::diagnostic!(
-                                    "tray_popup_resolved action={:?} icon={} popup={} total_ms={} click_ms={} detect_ms=0 dismiss_wait_ms={} fast_path={}",
-                                    activation.action,
-                                    activation.icon_id,
-                                    popup_window_id,
-                                    started_at.elapsed().as_millis(),
-                                    activation.click_ms,
-                                    activation.dismiss_wait_ms,
-                                    activation.fast_path
-                                );
-                                self.control_event(
-                                    connection,
-                                    ServerEvent::TrayIconActivated {
-                                        request_id,
-                                        icon_id: activation.icon_id,
-                                        anchor: activation.click_anchor,
-                                        popup_window_id: Some(popup_window_id),
-                                    },
-                                );
-                            } else if let Some(pending) = &mut self.pending_tray_popup
-                                && pending.request_id == request_id
-                            {
-                                let now = Instant::now();
-                                pending.click_completed_at = Some(now);
-                                pending.click_anchor = activation.click_anchor;
-                                pending.click_ms = activation.click_ms;
-                                pending.dismiss_wait_ms = activation.dismiss_wait_ms;
-                                pending.fast_path = activation.fast_path;
-                                pending.owner_pids.extend(activation.owner_pids);
+                                hint.click_completed = true;
+                                hint.click_anchor = activation.click_anchor;
+                                hint.owner_pids.extend(activation.owner_pids);
                                 if !activation.pre_existing_hwnds.is_empty() {
                                     let mut pre_existing: std::collections::HashSet<isize> =
                                         activation.pre_existing_hwnds.into_iter().collect();
                                     for transient_hwnd in self.catalog.transient_popup_hwnds() {
                                         pre_existing.remove(&transient_hwnd);
                                     }
-                                    pending.pre_existing = pre_existing;
+                                    hint.pre_existing = pre_existing;
                                 }
-                                pending.next_check = now;
-                                pending.deadline = now + post_wait;
+                                hint.expires_at = now + TRAY_INTERACTION_HINT_TTL;
                                 self.observed = 0;
                                 self.observe();
-                            } else if self.pending_tray_popup.is_none() {
-                                let now = Instant::now();
-                                let mut pre_existing: std::collections::HashSet<isize> =
-                                    activation.pre_existing_hwnds.into_iter().collect();
-                                for transient_hwnd in self.catalog.transient_popup_hwnds() {
-                                    pre_existing.remove(&transient_hwnd);
+                                if self.last_tray_interaction.is_none() {
+                                    popup_window_id = self
+                                        .catalog
+                                        .members
+                                        .iter()
+                                        .find_map(|(&id, m)| m.transient_popup.then_some(id));
                                 }
-                                self.pending_tray_popup = Some(PendingTrayPopup {
-                                    connection,
-                                    request_id,
-                                    icon_id: activation.icon_id,
-                                    action: activation.action,
-                                    started_at: now,
-                                    click_started: std::sync::Arc::new(
-                                        std::sync::atomic::AtomicBool::new(true),
-                                    ),
-                                    click_completed_at: Some(now),
-                                    click_anchor: activation.click_anchor,
-                                    click_ms: activation.click_ms,
-                                    dismiss_wait_ms: activation.dismiss_wait_ms,
-                                    fast_path: activation.fast_path,
-                                    owner_pids: activation.owner_pids.into_iter().collect(),
-                                    pre_existing,
-                                    next_check: now,
-                                    deadline: now + post_wait,
-                                });
-                                self.observed = 0;
-                                self.observe();
-                            } else {
-                                // Superseded by a newer ContextClick before this worker reply arrived.
-                                self.control_event(
-                                    connection,
-                                    ServerEvent::TrayIconActivated {
-                                        request_id,
-                                        icon_id: activation.icon_id,
-                                        anchor: activation.click_anchor,
-                                        popup_window_id: None,
-                                    },
-                                );
                             }
-                        } else {
-                            self.control_event(
-                                connection,
-                                ServerEvent::TrayIconActivated {
-                                    request_id,
-                                    icon_id: activation.icon_id,
-                                    anchor: activation.click_anchor,
-                                    popup_window_id: None,
-                                },
+                        }
+                        if activation.click_ms >= 200 {
+                            crate::diagnostic!(
+                                "tray_activate_slow action={:?} icon={} click_ms={} dismiss_wait_ms={} fast_path={}",
+                                activation.action,
+                                activation.icon_id,
+                                activation.click_ms,
+                                activation.dismiss_wait_ms,
+                                activation.fast_path
                             );
                         }
+                        self.control_event(
+                            connection,
+                            ServerEvent::TrayIconActivated {
+                                request_id,
+                                icon_id: activation.icon_id,
+                                anchor: activation.click_anchor,
+                                popup_window_id,
+                            },
+                        );
                     }
                     Err(error) => {
                         crate::diagnostic!(
@@ -2055,11 +1987,11 @@ impl Runtime {
                             request_id.get()
                         );
                         if self
-                            .pending_tray_popup
+                            .last_tray_interaction
                             .as_ref()
-                            .is_some_and(|pending| pending.request_id == request_id)
+                            .is_some_and(|hint| hint.request_id == request_id)
                         {
-                            self.pending_tray_popup = None;
+                            self.last_tray_interaction = None;
                         }
                         self.control_event(
                             connection,
@@ -2743,11 +2675,11 @@ impl Runtime {
             self.log_pipeline_snapshot(connection, "disconnect", true);
         }
         if self
-            .pending_tray_popup
+            .last_tray_interaction
             .as_ref()
-            .is_some_and(|pending| pending.connection == connection)
+            .is_some_and(|hint| hint.connection == connection)
         {
-            self.pending_tray_popup = None;
+            self.last_tray_interaction = None;
         }
         let had_client = self.clients.contains_key(&connection);
         let had_active = self
@@ -3863,35 +3795,20 @@ impl Runtime {
             && (fg == view.target.hwnd() || view.target.owns_thread_window(fg).unwrap_or(false))
     }
 
-    fn pending_tray_popup_due(&self, now: Instant) -> bool {
-        self.pending_tray_popup.as_ref().is_some_and(|pending| {
-            pending_tray_popup_is_due(
-                now,
-                pending.next_check,
-                pending.deadline,
-                pending.click_completed_at.is_some()
-                    || pending
-                        .click_started
-                        .load(std::sync::atomic::Ordering::Acquire),
-            )
-        })
-    }
-
     fn observe_background(&mut self) {
         const BACKGROUND_OBSERVE_COALESCE: Duration = Duration::from_millis(40);
         let desktop_revision = self.desktop_catalog_revision();
         let now = Instant::now();
         if self
-            .pending_tray_popup
+            .last_tray_interaction
             .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
+            .is_some_and(|hint| now >= hint.expires_at)
         {
-            self.expire_pending_tray_popup();
+            self.last_tray_interaction = None;
         }
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
             && self.observed_desktop_revision == desktop_revision
-            && !self.pending_tray_popup_due(now)
         {
             self.deferred_observe_at = None;
             return;
@@ -3905,7 +3822,7 @@ impl Runtime {
                 && self.activation.is_none()
                 && self.pending_attaches.is_empty()
                 && self.pending_audio_starts.is_empty()
-                && self.pending_tray_popup.is_none()
+                && self.last_tray_interaction.is_none()
                 && !self.thread_drag_active()
                 && !self.thread_drag_pending()
                 && self.retained_drag.is_none()
@@ -4023,17 +3940,15 @@ impl Runtime {
         }
         let now = Instant::now();
         if self
-            .pending_tray_popup
+            .last_tray_interaction
             .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
+            .is_some_and(|hint| now >= hint.expires_at)
         {
-            self.expire_pending_tray_popup();
+            self.last_tray_interaction = None;
         }
-        let tray_poll_due = self.pending_tray_popup_due(now);
         if self.observed == self.tracker.revision()
             && self.observation_recovery.is_none()
             && self.observed_desktop_revision == desktop_revision
-            && !tray_poll_due
         {
             return;
         }
@@ -4051,7 +3966,7 @@ impl Runtime {
             let after_discover = Instant::now();
             t_discover = after_discover.saturating_duration_since(t0).as_millis();
             let revision = desktop.revision;
-            let desktop_grant = desktop_revision
+            let mut desktop_grant = desktop_revision
                 .map(|_| {
                     native::desktop_windows::eligible_cached(
                         &self.tracker,
@@ -4068,8 +3983,7 @@ impl Runtime {
             if self.desktop_catalog_revision() != desktop_revision {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
-            let satisfied_tray_popup =
-                self.reconcile_pending_tray_popup(&desktop, desktop_grant.as_ref());
+            self.apply_tray_interaction_hint(&desktop, desktop_grant.as_mut());
             let mapped = self
                 .active
                 .iter()
@@ -4098,7 +4012,7 @@ impl Runtime {
             let replay = self.observed_desktop_revision != desktop_revision;
             let mut media_identity_changed = replay;
             let mut independent_window_opened = false;
-            let updates: Vec<_> = directory
+            let mut updates: Vec<_> = directory
                 .iter()
                 .filter_map(|(id, window)| match self.announced.get(id) {
                     None => {
@@ -4136,6 +4050,7 @@ impl Runtime {
                     Some(_) => None,
                 })
                 .collect();
+            sort_directory_updates(&mut updates);
             // Once the new authority graph is committed, a later failure must
             // not preserve input using the superseded directory.
             published = true;
@@ -4215,34 +4130,6 @@ impl Runtime {
             }
             for update in updates {
                 self.broadcast(update);
-            }
-            if let Some(candidate) = satisfied_tray_popup
-                && let Some(pending) = self.pending_tray_popup.take()
-            {
-                if let Some(click_done) = pending.click_completed_at {
-                    crate::diagnostic!(
-                        "tray_popup_resolved icon={} popup={} total_ms={} click_ms={} detect_ms={} dismiss_wait_ms={} fast_path={}",
-                        pending.icon_id,
-                        candidate,
-                        pending.started_at.elapsed().as_millis(),
-                        pending.click_ms,
-                        click_done.elapsed().as_millis(),
-                        pending.dismiss_wait_ms,
-                        pending.fast_path
-                    );
-                    self.control_event(
-                        pending.connection,
-                        ServerEvent::TrayIconActivated {
-                            request_id: pending.request_id,
-                            icon_id: pending.icon_id,
-                            anchor: pending.click_anchor,
-                            popup_window_id: Some(candidate),
-                        },
-                    );
-                } else {
-                    self.last_satisfied_tray_request =
-                        Some((pending.request_id, candidate, pending.started_at));
-                }
             }
             self.refresh_family()?;
             self.refresh_parallel_families()?;
@@ -5072,97 +4959,85 @@ impl Runtime {
         );
     }
 
-    fn expire_pending_tray_popup(&mut self) {
-        if let Some(pending) = self.pending_tray_popup.take() {
-            crate::diagnostic!(
-                "tray_popup_expired action={:?} icon={} total_ms={} click_ms={} dismiss_wait_ms={} fast_path={} click_completed={}",
-                pending.action,
-                pending.icon_id,
-                pending.started_at.elapsed().as_millis(),
-                pending.click_ms,
-                pending.dismiss_wait_ms,
-                pending.fast_path,
-                pending.click_completed_at.is_some()
-            );
-            if pending.click_completed_at.is_some() {
-                self.control_event(
-                    pending.connection,
-                    ServerEvent::TrayIconActivated {
-                        request_id: pending.request_id,
-                        icon_id: pending.icon_id,
-                        anchor: pending.click_anchor,
-                        popup_window_id: None,
-                    },
-                );
-            }
-        }
-    }
-
-    fn reconcile_pending_tray_popup(
+    fn apply_tray_interaction_hint(
         &mut self,
         desktop: &anyremote_windows_control::DesktopSnapshot,
-        desktop_grant: Option<&native::desktop_windows::DesktopEligible>,
-    ) -> Option<u64> {
+        desktop_grant: Option<&mut native::desktop_windows::DesktopEligible>,
+    ) {
         let now = Instant::now();
-        let Some(pending) = &self.pending_tray_popup else {
-            return None;
+        let Some(hint) = &mut self.last_tray_interaction else {
+            return;
         };
-        if now >= pending.deadline || desktop_grant.is_none() {
-            self.expire_pending_tray_popup();
-            return None;
+        if now >= hint.expires_at {
+            self.last_tray_interaction = None;
+            return;
         }
-        if pending.click_completed_at.is_none()
-            && !pending
+        let Some(grant) = desktop_grant else {
+            self.last_tray_interaction = None;
+            return;
+        };
+        if hint.matched_window_id.is_some() {
+            return;
+        }
+        if !hint.click_completed
+            && !hint
                 .click_started
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            return None;
+            return;
         }
-        let grant = desktop_grant?;
-        let candidate = find_tray_popup_candidate(desktop, grant, pending, |id| {
+        let candidate = find_tray_popup_candidate(desktop, grant, hint, |id| {
             self.catalog.is_reusable_transient_popup(id)
         });
         if let Some(candidate) = candidate {
-            self.catalog.admit_transient_popup(candidate);
-            Some(candidate)
-        } else {
-            if let Some(pending) = &mut self.pending_tray_popup
-                && now >= pending.next_check
-            {
-                pending.next_check = now + PENDING_TRAY_POPUP_POLL;
+            // Promote out of `owned` into standalone `roots` so tray menus and
+            // hover flyouts stay anchored beside the local tray icon even when
+            // the application's main window is visible on the same thread.
+            grant.owned.remove(&candidate);
+            grant.roots.insert(candidate);
+            let is_hover = hint.action == anyremote_session::TrayIconAction::Hover;
+            self.catalog
+                .admit_transient_popup(candidate, hint.click_anchor, is_hover);
+            if hint.click_completed {
+                self.last_tray_interaction = None;
+            } else {
+                hint.matched_window_id = Some(candidate);
             }
-            None
         }
     }
 }
 
-const PENDING_TRAY_POPUP_POLL: Duration = Duration::from_millis(30);
+const TRAY_INTERACTION_HINT_TTL: Duration = Duration::from_secs(2);
 
-fn pending_tray_popup_is_due(
-    now: Instant,
-    next_check: Instant,
-    deadline: Instant,
-    click_active: bool,
-) -> bool {
-    now >= deadline || (click_active && now >= next_check)
-}
-
-struct PendingTrayPopup {
+struct TrayInteractionHint {
     connection: u64,
     request_id: RequestId,
-    icon_id: String,
     action: anyremote_session::TrayIconAction,
-    started_at: Instant,
     click_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    click_completed_at: Option<Instant>,
+    click_completed: bool,
     click_anchor: Option<[i32; 2]>,
-    click_ms: u64,
-    dismiss_wait_ms: u64,
-    fast_path: bool,
     owner_pids: std::collections::HashSet<u32>,
     pre_existing: std::collections::HashSet<isize>,
-    next_check: Instant,
-    deadline: Instant,
+    matched_window_id: Option<u64>,
+    expires_at: Instant,
+}
+
+/// Orders directory events from a single sweep deterministically so windows
+/// that minimized, hid, or lost foreground ALWAYS precede windows gaining
+/// foreground or opening, preserving causal foreground-fallback detection.
+fn sort_directory_updates(updates: &mut [ServerEvent]) {
+    updates.sort_by_key(|event| match event {
+        ServerEvent::WindowChanged { window, .. } => {
+            let priority = if !window.visible || window.minimized || !window.foreground {
+                0u8
+            } else {
+                1u8
+            };
+            (priority, window.window_id)
+        }
+        ServerEvent::WindowOpened { window } => (2u8, window.window_id),
+        _ => (3u8, 0u64),
+    });
 }
 
 fn is_tray_popup_window_eligible(
@@ -5222,14 +5097,14 @@ fn is_tray_popup_window_eligible(
 fn find_tray_popup_candidate(
     desktop: &anyremote_windows_control::DesktopSnapshot,
     grant: &native::desktop_windows::DesktopEligible,
-    pending: &PendingTrayPopup,
+    hint: &TrayInteractionHint,
     is_reusable_transient: impl Fn(u64) -> bool,
 ) -> Option<u64> {
     let mut fallback: Option<u64> = None;
     for w in &desktop.windows {
         let id = w.target.id().value();
-        let blocked_pre_existing = pending.pre_existing.contains(&(w.snapshot.hwnd.0 as isize))
-            && !is_reusable_transient(id);
+        let blocked_pre_existing =
+            hint.pre_existing.contains(&(w.snapshot.hwnd.0 as isize)) && !is_reusable_transient(id);
         if !w.snapshot.visible
             || w.snapshot.minimized
             || w.snapshot.window.width() == 0
@@ -5239,25 +5114,25 @@ fn find_tray_popup_candidate(
         {
             continue;
         }
+        if !grant.roots.contains(&id) && !grant.owned.contains(&id) {
+            continue;
+        }
         if !is_tray_popup_window_eligible(id, &w.class_name, w.style, w.extended_style, grant) {
             continue;
         }
         let is_menu_class = w.class_name == "#32768";
-        let pid_matches = if pending.owner_pids.is_empty() {
+        let pid_matches = if hint.owner_pids.is_empty() {
             is_menu_class || w.snapshot.foreground
         } else {
-            pending.owner_pids.contains(&w.snapshot.pid)
+            hint.owner_pids.contains(&w.snapshot.pid)
                 || (is_menu_class
                     && menu_owner_pid(w.snapshot.thread_id)
-                        .is_some_and(|pid| pending.owner_pids.contains(&pid)))
+                        .is_some_and(|pid| hint.owner_pids.contains(&pid)))
         };
         if !pid_matches {
             continue;
         }
-        if !native::desktop_windows::permits_drag_landing(&w.target).unwrap_or(false) {
-            continue;
-        }
-        if !pending.owner_pids.is_empty() {
+        if !hint.owner_pids.is_empty() {
             return Some(id);
         }
         fallback.get_or_insert(id);
@@ -5655,6 +5530,7 @@ mod target_tests {
             no_activate,
             click_through,
             transient_popup: false,
+            popup_anchor_remote: None,
             floating_overlay: false,
             z_order,
         };
@@ -5860,6 +5736,7 @@ mod target_tests {
             mode: None,
             foreground: false,
             transient_popup: false,
+            popup_anchor_remote: None,
             floating_overlay: false,
             no_activate: true,
             fullscreen: false,
@@ -5912,6 +5789,7 @@ mod target_tests {
             mode: None,
             foreground: false,
             transient_popup: false,
+            popup_anchor_remote: None,
             floating_overlay: false,
             no_activate: false,
             fullscreen: false,
@@ -6037,40 +5915,62 @@ mod target_tests {
     }
 
     #[test]
-    fn pending_tray_popup_due_always_wakes_at_deadline_and_skips_pre_click_polling() {
-        let t0 = Instant::now();
-        let next_check = t0 + Duration::from_millis(30);
-        let deadline = t0 + Duration::from_millis(1_500);
-
-        // Before the activator begins clicking, never busy-poll observe() every 30 ms.
-        assert!(!pending_tray_popup_is_due(t0, next_check, deadline, false));
-        assert!(!pending_tray_popup_is_due(
-            next_check, next_check, deadline, false
-        ));
-        assert!(!pending_tray_popup_is_due(
-            t0 + Duration::from_millis(500),
-            next_check,
-            deadline,
-            false
-        ));
-
-        // Once the click has started/completed, poll on `next_check`.
-        assert!(!pending_tray_popup_is_due(t0, next_check, deadline, true));
-        assert!(pending_tray_popup_is_due(
-            next_check, next_check, deadline, true
-        ));
-
-        // At and past `deadline`, ALWAYS report due regardless of `click_active`
-        // so expiration fires immediately instead of busy-spinning `wait_timeout() == 0`.
-        assert!(pending_tray_popup_is_due(
-            deadline, next_check, deadline, false
-        ));
-        assert!(pending_tray_popup_is_due(
-            deadline + Duration::from_millis(10),
-            deadline + Duration::from_millis(30),
-            deadline,
-            true
-        ));
+    fn sort_directory_updates_places_minimized_and_defocused_before_newly_foreground() {
+        let make = |id: u64, minimized: bool, foreground: bool| WindowInfo {
+            window_id: id,
+            app_id: id,
+            parent_window_id: None,
+            role: WindowRole::Independent,
+            frame: None,
+            title: format!("win-{id}"),
+            app_name: None,
+            app_group_id: None,
+            process_id: id as u32,
+            process_start_time: None,
+            dpi: 96,
+            monitor_dpi: 96,
+            geometry: anyremote_session::Geometry {
+                position_revision: 1,
+                layout_revision: 1,
+                input_revision: 1,
+                window: [0, 0, 400, 300],
+                client: [0, 0, 400, 300],
+                capture_origin: [0, 0],
+            },
+            visible: true,
+            enabled: true,
+            minimized,
+            mode: None,
+            foreground,
+            transient_popup: false,
+            popup_anchor_remote: None,
+            floating_overlay: false,
+            no_activate: false,
+            fullscreen: false,
+        };
+        let mut updates = vec![
+            ServerEvent::WindowOpened {
+                window: make(30, false, true),
+            },
+            ServerEvent::WindowChanged {
+                root_translation: None,
+                window: make(20, false, true),
+            },
+            ServerEvent::WindowChanged {
+                root_translation: None,
+                window: make(10, true, false),
+            },
+        ];
+        sort_directory_updates(&mut updates);
+        let ids: Vec<u64> = updates
+            .iter()
+            .map(|e| match e {
+                ServerEvent::WindowChanged { window, .. }
+                | ServerEvent::WindowOpened { window } => window.window_id,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ids, vec![10, 20, 30]);
     }
 
     #[test]

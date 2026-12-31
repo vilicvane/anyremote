@@ -139,6 +139,11 @@ pub struct WindowInfo {
     /// near the triggering pointer without moving or resizing the host window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transient_popup: bool,
+    /// Optional remote physical screen anchor `[x, y]` of the tray click or
+    /// hover that triggered this transient popup. Clients pair it with their
+    /// local tray anchor to translate the popup natively beside the local icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_anchor_remote: Option<[i32; 2]>,
     /// Standalone top-level interactive overlay surface (such as a floating
     /// password prompt, SSH approval card, or quick palette) admitted without
     /// an owning ordinary application window. Client viewers auto-map newly

@@ -452,7 +452,7 @@ mod tests {
         let (viewer, configured) = Viewer::for_mapping_with_overlay(
             None,
             Some(99),
-            crate::viewer::OverlayKind::TransientPopup,
+            crate::viewer::OverlayKind::TransientPopup { no_activate: false },
         )
         .unwrap();
         assert!(!configured);

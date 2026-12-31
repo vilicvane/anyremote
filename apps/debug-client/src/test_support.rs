@@ -58,6 +58,7 @@ pub fn window(foreground: bool, revision: u64) -> WindowInfo {
         frame: None,
         mode: None,
         transient_popup: false,
+        popup_anchor_remote: None,
         floating_overlay: false,
         no_activate: false,
         fullscreen: false,

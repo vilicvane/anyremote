@@ -87,6 +87,7 @@ pub(super) struct Views {
     pub(super) placement_hints:
         std::collections::HashMap<u64, crate::embedded::MappedWindowPlacement>,
     pub(super) popup_anchors: std::collections::HashMap<u64, crate::embedded::PopupAnchor>,
+    pub(super) last_local_tray_anchor: Option<([i32; 2], Instant)>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
     pub(super) focus_request: Option<u64>,
     pub(super) native_selection: Option<u64>,
@@ -146,6 +147,7 @@ impl Views {
             background_restores: Default::default(),
             placement_hints: Default::default(),
             popup_anchors: Default::default(),
+            last_local_tray_anchor: None,
             deferred_api_view: None,
             focus_request: None,
             native_selection: None,
@@ -162,6 +164,24 @@ impl Views {
             wake,
             remote_cursor: None,
         }
+    }
+
+    pub(super) fn resolve_popup_anchor(
+        &mut self,
+        window: &anyremote_session::WindowInfo,
+    ) -> Option<crate::embedded::PopupAnchor> {
+        if let Some(anchor) = self.popup_anchors.remove(&window.window_id) {
+            return Some(anchor);
+        }
+        if let Some((local, recorded_at)) = self.last_local_tray_anchor
+            && recorded_at.elapsed() <= std::time::Duration::from_secs(3)
+        {
+            return Some(crate::embedded::PopupAnchor {
+                local,
+                remote: window.popup_anchor_remote,
+            });
+        }
+        None
     }
 
     pub(super) fn landing_view<'a>(
@@ -452,11 +472,6 @@ impl Client {
             });
             if active_local.is_some() {
                 self.views.follow.update(local, true);
-            }
-            if window.foreground && active_local.is_some() {
-                self.views
-                    .related
-                    .queue_activated(&self.core, window, Instant::now());
             }
             let tracked_target = self.views.related.expects(window.window_id)
                 || self.core.retained.values().any(|a| {
@@ -1174,7 +1189,7 @@ impl Client {
             {
                 if !view.configured {
                     if window.transient_popup
-                        && let Some(anchor) = self.views.popup_anchors.remove(&window.window_id)
+                        && let Some(anchor) = self.views.resolve_popup_anchor(window)
                     {
                         view.viewer.set_transient_popup_anchor(anchor);
                     }
@@ -1218,7 +1233,10 @@ impl Client {
                 // Selection is confirmed separately. Showing a second window
                 // must never start sending it input before the selection ACK.
                 if !self.defer_window_focus {
-                    if view.viewer.is_floating_overlay() || view.viewer.is_transient_popup() {
+                    if view.viewer.is_transient_popup() && !view.viewer.is_no_activate_overlay() {
+                        view.viewer.show_mapping();
+                    } else if view.viewer.is_floating_overlay() || view.viewer.is_transient_popup()
+                    {
                         view.viewer.show_background_topmost();
                     } else {
                         view.viewer.show_background();
@@ -1540,7 +1558,7 @@ impl Client {
             }
             viewer::Event::Focus(false) => {
                 view.modes.lost_focus();
-                if view.viewer.is_transient_popup() {
+                if view.viewer.is_transient_popup() && !view.viewer.is_no_activate_overlay() {
                     self.views.close_requests.insert(id);
                 }
             }
@@ -1904,7 +1922,11 @@ impl Client {
                             view.viewer.show_background_topmost();
                         }
                     } else if view.viewer.is_transient_popup() {
-                        view.viewer.show_background_topmost();
+                        if !view.viewer.is_no_activate_overlay() && !defer_focus {
+                            view.viewer.show_mapping();
+                        } else {
+                            view.viewer.show_background_topmost();
+                        }
                     } else if focus_related && !defer_focus {
                         view.viewer.show_mapping();
                     } else if focus_related {

@@ -428,10 +428,17 @@ fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popu
             Some(hidden_stub.0),
         );
         let child_popup = Fixture::new(WS_POPUP | WS_VISIBLE, WS_EX_APPWINDOW, Some(props_sheet.0));
-        // Owned popup without WS_EX_APPWINDOW under a hidden stub stays ineligible as a root.
+        // Visible non-transparent popup owned by a hidden stub (matching tray
+        // menus / Electron / Qt popups owned by a hidden tray HWND) is admitted
+        // as a standalone overlay root; click-through shims remain excluded.
         let non_app_owned = Fixture::new(
             WS_POPUP | WS_VISIBLE,
             WINDOW_EX_STYLE(0),
+            Some(hidden_stub.0),
+        );
+        let hidden_owned_click_through = Fixture::new(
+            WS_POPUP | WS_VISIBLE,
+            WS_EX_TRANSPARENT,
             Some(hidden_stub.0),
         );
         let tracker = WindowTracker::new().unwrap();
@@ -442,11 +449,18 @@ fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popu
         let props_id = selected(&snapshot, props_sheet.0).target.id().value();
         let child_id = selected(&snapshot, child_popup.0).target.id().value();
         let non_app_id = selected(&snapshot, non_app_owned.0).target.id().value();
+        let ct_id = selected(&snapshot, hidden_owned_click_through.0)
+            .target
+            .id()
+            .value();
 
-        assert_eq!(grant.roots, HashSet::from([props_id]));
+        assert!(grant.roots.contains(&props_id));
+        assert!(!grant.overlays.contains(&props_id));
         assert!(grant.owned.contains(&child_id));
         assert!(!grant.roots.contains(&stub_id));
         assert!(!grant.roots.contains(&non_app_id));
+        assert!(!grant.roots.contains(&ct_id));
+        assert!(!grant.overlays.contains(&ct_id));
 
         let mut catalog = crate::family::Catalog::default();
         let obs = catalog
@@ -458,13 +472,38 @@ fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popu
             anyremote_session::WindowRole::Independent
         );
         assert_eq!(catalog.members[&props_id].parent, None);
+        assert!(!catalog.members[&props_id].floating_overlay);
         assert_eq!(
             catalog.members[&child_id].role,
             anyremote_session::WindowRole::Owned
         );
         assert_eq!(catalog.members[&child_id].parent, Some(props_id));
         assert!(!catalog.members.contains_key(&stub_id));
-        assert!(!catalog.members.contains_key(&non_app_id));
+        assert!(!catalog.members.contains_key(&ct_id));
+
+        // Once the visible ordinary roots hide (simulating a hidden-to-tray app),
+        // a visible non-transparent popup owned by a hidden stub is admitted as a
+        // standalone floating overlay while click-through shims remain excluded.
+        // SAFETY: hides only these private desktop test fixtures.
+        unsafe {
+            let _ = ShowWindow(props_sheet.0, SW_HIDE);
+            let _ = ShowWindow(child_popup.0, SW_HIDE);
+        }
+        let (after_hide, _) = observed(&tracker);
+        let grant_hidden = eligible(&tracker, &after_hide, |_| false).unwrap();
+        assert!(grant_hidden.roots.contains(&non_app_id));
+        assert!(grant_hidden.overlays.contains(&non_app_id));
+        assert!(!grant_hidden.roots.contains(&ct_id));
+        assert!(!grant_hidden.overlays.contains(&ct_id));
+        let obs_hidden = catalog
+            .observe(after_hide, Some(&grant_hidden), &HashSet::new())
+            .unwrap();
+        catalog.apply(obs_hidden);
+        assert_eq!(
+            catalog.members[&non_app_id].role,
+            anyremote_session::WindowRole::Independent
+        );
+        assert!(catalog.members[&non_app_id].floating_overlay);
     });
 }
 
@@ -509,7 +548,27 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
             )
             .unwrap()
         });
-        // Click-through helper shim (Tao Thread Event Target style) must be excluded.
+        // WeChat-style tray hover unread preview: WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        // with neither WS_POPUP nor WS_EX_TOPMOST must be admitted by default.
+        // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
+        let wechat_hover = Fixture(unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Weixin"),
+                WS_VISIBLE,
+                160,
+                160,
+                353,
+                222,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        // Click-through helper shim (Tao Thread Event Target / transparent tooltip) must be excluded.
         // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
         let click_through = Fixture(unsafe {
             CreateWindowExW(
@@ -528,7 +587,7 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
             )
             .unwrap()
         });
-        // Tiny non-transparent helper must also be excluded.
+        // Tiny (< 16x16 physical even at high DPI) non-transparent helper shim must be excluded.
         // SAFETY: isolated private non-input test desktop fixture owned and destroyed by Fixture.
         let tiny_helper = Fixture(unsafe {
             CreateWindowExW(
@@ -538,8 +597,8 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
                 WS_POPUP | WS_VISIBLE,
                 10,
                 10,
-                24,
-                24,
+                4,
+                4,
                 None,
                 None,
                 None,
@@ -547,7 +606,8 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
             )
             .unwrap()
         });
-        // Non-topmost WS_EX_NOACTIVATE passive window must be excluded.
+        // Non-topmost WS_EX_NOACTIVATE visible non-transparent surface is admitted
+        // as a standalone overlay when no visible ordinary root shares its thread.
         let passive = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_NOACTIVATE, None);
 
         let tracker = WindowTracker::new().unwrap();
@@ -556,21 +616,22 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
 
         let ssh_id = selected(&snapshot, ssh_card.0).target.id().value();
         let pwd_id = selected(&snapshot, password_popup.0).target.id().value();
+        let wechat_id = selected(&snapshot, wechat_hover.0).target.id().value();
         let ct_id = selected(&snapshot, click_through.0).target.id().value();
         let tiny_id = selected(&snapshot, tiny_helper.0).target.id().value();
         let passive_id = selected(&snapshot, passive.0).target.id().value();
 
-        assert!(grant.roots.contains(&ssh_id));
-        assert!(grant.overlays.contains(&ssh_id));
-        assert!(grant.roots.contains(&pwd_id));
-        assert!(grant.overlays.contains(&pwd_id));
-        for excluded in [ct_id, tiny_id, passive_id] {
+        for admitted in [ssh_id, pwd_id, wechat_id, passive_id] {
+            assert!(grant.roots.contains(&admitted));
+            assert!(grant.overlays.contains(&admitted));
+        }
+        for excluded in [ct_id, tiny_id] {
             assert!(!grant.roots.contains(&excluded));
             assert!(!grant.overlays.contains(&excluded));
         }
 
-        // Once a visible ordinary root exists on the exact same thread, a same-thread
-        // WS_EX_TOOLWINDOW popup reverts to owned-popup membership instead of standalone overlay.
+        // Once a visible ordinary root exists on the exact same thread, same-thread
+        // tool/no-activate popups revert to owned-popup membership instead of standalone overlays.
         let normal = Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
         let (with_normal, _) = observed(&tracker);
         let grant_with_normal = eligible(&tracker, &with_normal, |_| false).unwrap();
@@ -578,7 +639,10 @@ fn standalone_interactive_overlays_admit_topmost_noactivate_and_popup_tool_windo
         assert!(grant_with_normal.roots.contains(&normal_id));
         assert!(!grant_with_normal.overlays.contains(&pwd_id));
         assert!(grant_with_normal.owned.contains(&pwd_id));
+        assert!(!grant_with_normal.overlays.contains(&wechat_id));
+        assert!(grant_with_normal.owned.contains(&wechat_id));
         assert!(!grant_with_normal.overlays.contains(&ssh_id));
+        assert!(grant_with_normal.owned.contains(&passive_id));
     });
 }
 
@@ -645,12 +709,31 @@ fn remote_ime_candidate_and_status_overlays_are_never_admitted() {
 
 #[test]
 fn explorer_snap_layouts_and_xaml_shell_flyouts_are_excluded_from_overlays() {
+    for universal_cls in [
+        "tooltips_class32",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "TaskListThumbnailWnd",
+        "TaskSwitcherWnd",
+        "TaskSwitcherOverlayWnd",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+        "Shell_Dim",
+        "Shell_LightDismissOverlay",
+    ] {
+        assert!(
+            is_universal_shell_chrome_class(universal_cls),
+            "expected cross-Windows shell chrome class to be excluded: {universal_cls}"
+        );
+    }
     for shell_cls in [
         "Xaml_WindowedPopupClass",
         "XamlExplorerHostIslandWindow",
         "XamlExplorerHostIslandWindow_WASDK",
         "MultitaskingViewFrame",
         "Shell_TrayWnd",
+        "TrayNotifyWnd",
+        "#32768",
     ] {
         assert!(
             is_shell_overlay_class(shell_cls),
@@ -661,10 +744,42 @@ fn explorer_snap_layouts_and_xaml_shell_flyouts_are_excluded_from_overlays() {
         "CabinetWClass",
         "OperationStatusWindow",
         "Chrome_WidgetWin_1",
+        "Open With",
+        "Credential Dialog Xaml Host",
     ] {
         assert!(
             !is_shell_overlay_class(ordinary_cls),
             "non-overlay class must not be in shell overlay exclusion list: {ordinary_cls}"
+        );
+        assert!(
+            !is_universal_shell_chrome_class(ordinary_cls),
+            "non-overlay class must not be in universal shell chrome list: {ordinary_cls}"
+        );
+    }
+    for shell_proc in [
+        "ShellExperienceHost",
+        "StartMenuExperienceHost",
+        "SearchApp",
+        "SearchHost",
+        "SearchUI",
+        "LockApp",
+        "Cortana",
+    ] {
+        assert!(
+            is_shell_experience_process(shell_proc),
+            "expected Win10/Win11 shell experience process to be excluded: {shell_proc}"
+        );
+    }
+    for app_proc in [
+        "Weixin",
+        "Telegram",
+        "Discord",
+        "CredentialUIBroker",
+        "OpenWith",
+    ] {
+        assert!(
+            !is_shell_experience_process(app_proc),
+            "legitimate app/dialog process must not be excluded as shell experience: {app_proc}"
         );
     }
 }

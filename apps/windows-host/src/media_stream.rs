@@ -559,7 +559,7 @@ impl MediaStream {
                 ) {
                     Ok(capture) => SurfaceCapture::Wgc(capture),
                     Err(error)
-                        if (!is_root || self.preserve_alpha)
+                        if member.target.validate().is_ok()
                             && error
                                 .downcast_ref::<anyremote_windows_capture::Error>()
                                 .is_some_and(|e| {
@@ -568,11 +568,12 @@ impl MediaStream {
                                 }) =>
                     {
                         // Windows 10 WGC rejects owned dialogs (`GW_OWNER`),
-                        // `WS_EX_TOOLWINDOW` popups, and `#32768` menus with
-                        // `E_INVALIDARG`; fall back to `PrintWindow` so modal
-                        // dialogs and menus still render and composite live.
+                        // `WS_EX_TOOLWINDOW` popups, `#32768` menus, and some
+                        // frameless `WS_POPUP` roots with `E_INVALIDARG`; fall
+                        // back to `PrintWindow` for any validated live surface
+                        // so Win10 captures standalone and owned popups alike.
                         crate::diagnostic!(
-                            "WGC rejected live popup surface id={id} (is_root={is_root}); using PrintWindow fallback: {error:#}"
+                            "WGC rejected live surface id={id} (is_root={is_root}); using PrintWindow fallback: {error:#}"
                         );
                         SurfaceCapture::PrintWindow(PrintWindowCapture::new(
                             member.target.hwnd(),

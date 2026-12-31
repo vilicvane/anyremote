@@ -290,6 +290,7 @@ impl Configured {
                 no_activate: false,
                 click_through: false,
                 transient_popup: false,
+                popup_anchor_remote: None,
                 floating_overlay: false,
                 z_order: index as u32,
             });
@@ -1178,6 +1179,7 @@ mod tests {
                     no_activate: true,
                     click_through: false,
                     transient_popup: false,
+                    popup_anchor_remote: None,
                     floating_overlay: false,
                     z_order: 0,
                 },
@@ -1192,6 +1194,7 @@ mod tests {
                     no_activate: false,
                     click_through: false,
                     transient_popup: false,
+                    popup_anchor_remote: None,
                     floating_overlay: false,
                     z_order: 1,
                 },

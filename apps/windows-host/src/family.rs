@@ -245,6 +245,12 @@ fn admit_same_thread_popups(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrayPopupMeta {
+    anchor: Option<[i32; 2]>,
+    hover: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Member {
     pub target: TrackedWindow,
@@ -257,6 +263,7 @@ pub(crate) struct Member {
     pub no_activate: bool,
     pub click_through: bool,
     pub transient_popup: bool,
+    pub popup_anchor_remote: Option<[i32; 2]>,
     pub floating_overlay: bool,
     pub z_order: u32,
 }
@@ -328,6 +335,7 @@ impl Member {
             mode,
             foreground: self.snapshot.foreground,
             transient_popup: self.transient_popup,
+            popup_anchor_remote: self.popup_anchor_remote,
             floating_overlay: self.floating_overlay,
             no_activate: self.no_activate,
             fullscreen,
@@ -342,9 +350,10 @@ pub(crate) struct Catalog {
     // grant or a managed Job. Keep its identity across hide/show while the
     // tracker still observes the same lifetime on the authorized desktop.
     desktop_apps: HashMap<u64, u64>,
-    /// Standalone transient popups (such as notification-area context menus)
-    /// explicitly admitted on the authorized desktop until they hide or close.
-    transient_popups: HashSet<u64>,
+    /// Standalone transient popups (such as notification-area context menus
+    /// and hover flyouts) tagged with their triggering remote anchor until
+    /// they hide or close.
+    transient_popups: HashMap<u64, TrayPopupMeta>,
     /// Transient popups that were explicitly dismissed on client detach and
     /// must not be re-absorbed into their parent app's window family while
     /// they finish hiding asynchronously.
@@ -374,6 +383,7 @@ struct MemberInfoKey {
     parent: Option<u64>,
     role: WindowRole,
     transient_popup: bool,
+    popup_anchor_remote: Option<[i32; 2]>,
     floating_overlay: bool,
     no_activate: bool,
     window: anyremote_windows_control::Rect,
@@ -397,6 +407,7 @@ impl MemberInfoKey {
             parent: member.parent,
             role: member.role,
             transient_popup: member.transient_popup,
+            popup_anchor_remote: member.popup_anchor_remote,
             floating_overlay: member.floating_overlay,
             no_activate: member.no_activate,
             window: member.snapshot.window,
@@ -462,14 +473,34 @@ impl Observation {
 }
 
 impl Catalog {
-    pub(crate) fn admit_transient_popup(&mut self, window_id: u64) {
+    pub(crate) fn admit_transient_popup(
+        &mut self,
+        window_id: u64,
+        anchor: Option<[i32; 2]>,
+        hover: bool,
+    ) {
         self.dismissed_transient_popups.remove(&window_id);
         self.transient_popups.clear();
-        self.transient_popups.insert(window_id);
+        self.transient_popups
+            .insert(window_id, TrayPopupMeta { anchor, hover });
+    }
+
+    pub(crate) fn update_transient_popup_anchor(
+        &mut self,
+        window_id: u64,
+        anchor: Option<[i32; 2]>,
+    ) -> bool {
+        if let Some(meta) = self.transient_popups.get_mut(&window_id)
+            && meta.anchor != anchor
+        {
+            meta.anchor = anchor;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn retire_transient_popup(&mut self, window_id: u64) -> bool {
-        if self.transient_popups.remove(&window_id) {
+        if self.transient_popups.remove(&window_id).is_some() {
             self.dismissed_transient_popups.insert(window_id);
             true
         } else {
@@ -478,17 +509,17 @@ impl Catalog {
     }
 
     pub(crate) fn is_transient_popup(&self, window_id: u64) -> bool {
-        self.transient_popups.contains(&window_id)
+        self.transient_popups.contains_key(&window_id)
     }
 
     pub(crate) fn is_reusable_transient_popup(&self, window_id: u64) -> bool {
-        self.transient_popups.contains(&window_id)
+        self.transient_popups.contains_key(&window_id)
             || self.dismissed_transient_popups.contains(&window_id)
     }
 
     pub(crate) fn transient_popup_hwnds(&self) -> Vec<isize> {
         self.transient_popups
-            .iter()
+            .keys()
             .chain(self.dismissed_transient_popups.iter())
             .filter_map(|id| self.members.get(id).map(|m| m.target.hwnd().0 as isize))
             .collect()
@@ -676,6 +707,7 @@ impl Catalog {
                 no_activate,
                 click_through,
                 transient_popup: false,
+                popup_anchor_remote: None,
                 floating_overlay: false,
                 z_order: u32::MAX,
             },
@@ -707,7 +739,7 @@ impl Catalog {
             roots.retain(|id| !self.dismissed_transient_popups.contains(id));
             for window in &desktop.windows {
                 let id = window.target.id().value();
-                if self.transient_popups.contains(&id)
+                if self.transient_popups.contains_key(&id)
                     && window.snapshot.visible
                     && !window.snapshot.minimized
                     && window.snapshot.window.width() > 0
@@ -790,19 +822,19 @@ impl Catalog {
                 .applications
                 .values()
                 .any(|app| app.seeds.contains(&id));
-            let is_desktop_root = desktop_roots.is_some_and(|roots| roots.contains(&id));
+            let is_desktop_ordinary_root = desktop_roots.is_some_and(|roots| roots.contains(&id))
+                && !desktop_overlays.is_some_and(|overlays| overlays.contains(&id))
+                && !self.transient_popups.contains_key(&id);
             let ordinary_candidate = window.class_name != "#32768"
                 && !is_hosted_core_window_class(&window.class_name)
                 && (window.style.0 & WS_CHILD.0) == 0
-                && ((window.extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
-                    || native::desktop_windows::is_interactive_system_dialog(
-                        &window.class_name,
-                        window.extended_style,
-                    ))
+                && (window.extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
+                && (window.extended_style.0 & WS_EX_NOACTIVATE.0) == 0
                 && !native::desktop_windows::is_unowned_frameless_popup(window);
-            if explicit
-                || is_desktop_root
-                || (ordinary_candidate && window.snapshot.owner.is_none())
+            if !window.snapshot.minimized
+                && (explicit
+                    || is_desktop_ordinary_root
+                    || (ordinary_candidate && window.snapshot.owner.is_none()))
             {
                 threads_with_root.insert((window.snapshot.pid, window.snapshot.thread_id));
             }
@@ -869,7 +901,7 @@ impl Catalog {
                                 .any(|app| app.seeds.contains(&owner_id))
                     },
                 );
-            let is_transient = self.transient_popups.contains(&id);
+            let is_transient = self.transient_popups.contains_key(&id);
             let tool_popup = !menu
                 && !explicit
                 && !is_transient
@@ -908,11 +940,7 @@ impl Catalog {
                     && !frameless_popup
                     && (owner.is_none() || stub_owned_app)
                     && window.style.0 & WS_CHILD.0 == 0
-                    && (window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0
-                        || native::desktop_windows::is_interactive_system_dialog(
-                            &window.class_name,
-                            window.extended_style,
-                        )),
+                    && window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0,
                 same_thread_popup,
                 visible_non_minimized,
                 foreground: window.snapshot.foreground,
@@ -971,6 +999,7 @@ impl Catalog {
                 } else {
                     crate::app_identity::ResolvedIdentity::default()
                 };
+                let tray_meta = self.transient_popups.get(&id).copied();
                 members.insert(
                     id,
                     Member {
@@ -981,11 +1010,13 @@ impl Catalog {
                         app_group_id: identity.app_group_id,
                         parent: relation.parent,
                         role: relation.role,
-                        no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0,
+                        no_activate: (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0
+                            || tray_meta.is_some_and(|m| m.hover),
                         click_through: (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0,
-                        transient_popup: self.transient_popups.contains(&id),
+                        transient_popup: tray_meta.is_some(),
+                        popup_anchor_remote: tray_meta.and_then(|m| m.anchor),
                         floating_overlay: relation.role == WindowRole::Independent
-                            && !self.transient_popups.contains(&id)
+                            && tray_meta.is_none()
                             && desktop_overlays.is_some_and(|overlays| overlays.contains(&id)),
                         z_order: window.z_order,
                     },
@@ -1041,7 +1072,7 @@ impl Catalog {
         }
         self.desktop_apps = observation.desktop_apps;
         self.transient_popups
-            .retain(|id| self.members.contains_key(id));
+            .retain(|id, _| self.members.contains_key(id));
         self.dismissed_transient_popups
             .retain(|id| observation.still_visible_dismissed.contains(id));
         observation.changes
@@ -1721,7 +1752,7 @@ mod tests {
 
             let mut catalog = Catalog::default();
             let empty_desktop = native::desktop_windows::DesktopEligible::default();
-            catalog.admit_transient_popup(popup_id);
+            catalog.admit_transient_popup(popup_id, None, false);
 
             let obs = catalog
                 .observe(discover(), Some(&empty_desktop), &Default::default())
@@ -1839,7 +1870,7 @@ mod tests {
             let mut desktop_grant = native::desktop_windows::DesktopEligible::default();
             desktop_grant.roots.insert(parent_id);
             desktop_grant.owned.insert(popup_id);
-            catalog.admit_transient_popup(popup_id);
+            catalog.admit_transient_popup(popup_id, None, false);
 
             let obs = catalog
                 .observe(
@@ -1889,7 +1920,7 @@ mod tests {
             unsafe {
                 let _ = ShowWindow(popup.0, SW_SHOWNOACTIVATE);
             }
-            catalog.admit_transient_popup(popup_id);
+            catalog.admit_transient_popup(popup_id, None, false);
             let reopened = catalog
                 .observe(
                     discover(),

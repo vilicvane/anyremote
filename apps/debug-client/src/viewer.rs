@@ -96,14 +96,16 @@ const UNMAP_COMMAND: usize = 0x1e10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayKind {
     None,
-    TransientPopup,
+    TransientPopup { no_activate: bool },
     FloatingOverlay { frameless: bool, no_activate: bool },
 }
 
 impl OverlayKind {
     pub(crate) fn for_window(window: &WindowInfo) -> Self {
         if window.transient_popup {
-            Self::TransientPopup
+            Self::TransientPopup {
+                no_activate: window.no_activate,
+            }
         } else if window.floating_overlay {
             let frameless = window
                 .frame
@@ -1693,7 +1695,7 @@ impl Viewer {
     ) -> Result<Self> {
         let dpi = state::Dpi::acquire()?;
         let state = NativeState::new(mapped_only);
-        let transient_popup = matches!(overlay, OverlayKind::TransientPopup);
+        let transient_popup = matches!(overlay, OverlayKind::TransientPopup { .. });
         let floating_overlay = matches!(overlay, OverlayKind::FloatingOverlay { .. });
         let floating_frameless = matches!(
             overlay,
@@ -1704,10 +1706,11 @@ impl Viewer {
         );
         let no_activate_overlay = matches!(
             overlay,
-            OverlayKind::FloatingOverlay {
-                no_activate: true,
-                ..
-            }
+            OverlayKind::TransientPopup { no_activate: true }
+                | OverlayKind::FloatingOverlay {
+                    no_activate: true,
+                    ..
+                }
         );
         let frameless_overlay = transient_popup || floating_frameless;
         state.transient_popup.set(transient_popup);
@@ -2385,12 +2388,17 @@ impl Viewer {
         self.state.transient_popup_anchor.set(Some(anchor));
     }
 
+    pub(crate) fn transient_popup_anchor(&self) -> Option<crate::embedded::PopupAnchor> {
+        self.state.transient_popup_anchor.get()
+    }
+
     fn configure_transient_popup(&self, attachment: u64, window: &WindowInfo) -> Result<()> {
         let _scope = self.state.enter();
         popup::clear();
         self.state.transient_popup.set(true);
         self.state.floating_overlay.set(false);
         self.state.floating_frameless.set(false);
+        self.state.no_activate_overlay.set(window.no_activate);
         self.state.frame.set(window.frame);
         let anchor = self.state.transient_popup_anchor.get().unwrap_or_else(|| {
             let mut pt = POINT::default();
@@ -3974,7 +3982,13 @@ mod tests {
         source.geometry.window = [2078, 1736, 2278, 1836];
         source.geometry.client = [2078, 1736, 2278, 1836];
 
-        let viewer = Viewer::create(true, true, None, OverlayKind::TransientPopup).unwrap();
+        let viewer = Viewer::create(
+            true,
+            true,
+            None,
+            OverlayKind::TransientPopup { no_activate: false },
+        )
+        .unwrap();
         viewer.set_transient_popup_anchor(anchor);
         viewer.configure_mapping(55, &source).unwrap();
         assert_eq!(viewer.state.transient_popup_anchor.get(), Some(anchor));

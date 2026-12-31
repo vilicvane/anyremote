@@ -115,6 +115,7 @@ fn owned_popup(fixture: &mut Fixture, index: usize) -> Window {
             no_activate: false,
             click_through: false,
             transient_popup: false,
+            popup_anchor_remote: None,
             floating_overlay: false,
             z_order: u32::MAX,
         },

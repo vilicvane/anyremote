@@ -1,13 +1,48 @@
-//! Follow new independent roots of mapped application instances. The directory
-//! describes relationships; an ordinary authorized Attach grants each view.
+//! Connect-baseline auto-mapping for newly opened, restored, or actively
+//! foreground-pulled remote windows, overlays, and transient popups.
+//!
+//! Policy:
+//! - On connect (`ServerEvent::Windows`), snapshot all existing remote windows
+//!   into `known` without auto-mapping them (they remain accessible in the
+//!   Launcher and preview list; unexpected-disconnect reconnect restores
+//!   previously mapped instances separately).
+//! - After baseline is ready (even when 0 ordinary windows are mapped), any
+//!   newly opened window, any hidden/minimized -> visible transition, or any
+//!   baseline window actively pulled to foreground (displacing a still-visible,
+//!   unminimized previous ordinary foreground window) auto-maps automatically.
+//! - Win32 Z-order fallback when the previous foreground window closed, hid,
+//!   or minimized is never auto-mapped.
 use crate::core::{ClientCore, MAX_WINDOW_VIEWS, ViewAction};
 use anyremote_session::{RetirementReason, ServerEvent, WindowInfo, WindowRole};
 use std::{
-    collections::{BTreeSet, VecDeque},
-    time::{Duration, Instant},
+    collections::{BTreeSet, HashMap, VecDeque},
+    time::Instant,
 };
 
-const SOURCE_CLOSE_FOLLOW_GRACE: Duration = Duration::from_secs(2);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KnownWindow {
+    visible: bool,
+    minimized: bool,
+    foreground: bool,
+}
+
+impl KnownWindow {
+    fn from_info(w: &WindowInfo) -> Self {
+        Self {
+            visible: w.visible,
+            minimized: w.minimized,
+            foreground: w.foreground,
+        }
+    }
+}
+
+fn is_ordinary_foreground_candidate(w: &WindowInfo) -> bool {
+    w.role == WindowRole::Independent
+        && !w.transient_popup
+        && !w.floating_overlay
+        && w.visible
+        && !w.minimized
+}
 
 #[derive(Clone, Copy)]
 struct Instance {
@@ -76,12 +111,13 @@ pub(super) struct RelatedWindows {
     workspace_displays: bool,
     workspace_origin: [i32; 2],
     twin_bounds: Vec<[i32; 4]>,
-    desktop_active: bool,
-    desktop_grace_until: Option<Instant>,
-    desktop_seen: BTreeSet<u64>,
-    twin_seen: BTreeSet<u64>,
-    overlay_baseline_ready: bool,
-    overlay_seen: BTreeSet<u64>,
+    baseline_ready: bool,
+    known: HashMap<u64, KnownWindow>,
+    /// Most recently observed foreground ordinary window ID. Intentionally
+    /// retained across `WindowClosed` so when that window closes, hides, or
+    /// minimizes, the next Win32 Z-order fallback window sees its predecessor
+    /// is no longer visible/unminimized and is not falsely auto-mapped.
+    last_foreground_ordinary: Option<u64>,
     foreground_born: BTreeSet<u64>,
     retried: BTreeSet<u64>,
     last_anchor: Option<Anchor>,
@@ -257,26 +293,18 @@ impl RelatedWindows {
         scope.is_some()
     }
 
-    fn twin_following(&self, core: &ClientCore, resume_pending: bool, now: Instant) -> bool {
-        !core.exclusive_session
-            && core.workspace_displays
-            && !self.twin_bounds.is_empty()
-            && (resume_pending
-                || core.retained.keys().any(|&id| !core.closing_view(id))
-                || self.desktop_grace_until.is_some_and(|until| now < until))
-    }
-
     fn born_on_twin(&self, w: &WindowInfo) -> bool {
         window_in_bounds(&self.twin_bounds, w)
     }
 
-    fn desktop_following(&self, core: &ClientCore, resume_pending: bool, now: Instant) -> bool {
-        core.exclusive_session
-            && !core.displays.is_empty()
-            && self.desktop_active
-            && (resume_pending
-                || core.retained.keys().any(|&id| !core.closing_view(id))
-                || self.desktop_grace_until.is_some_and(|until| now < until))
+    fn allowed_by_session_scope(&self, core: &ClientCore, w: &WindowInfo) -> bool {
+        if core.exclusive_session || w.transient_popup || w.floating_overlay {
+            return true;
+        }
+        if self.watches.iter().any(|watch| watch.instance.includes(w)) {
+            return true;
+        }
+        core.workspace_displays && !self.twin_bounds.is_empty() && self.born_on_twin(w)
     }
 
     fn enqueue(&mut self, window_id: u64) {
@@ -288,6 +316,45 @@ impl RelatedWindows {
         }
     }
 
+    fn seed_baseline(&mut self, windows: &[WindowInfo]) {
+        for w in windows {
+            if w.role != WindowRole::Independent {
+                continue;
+            }
+            self.known.insert(w.window_id, KnownWindow::from_info(w));
+            if is_ordinary_foreground_candidate(w) && w.foreground {
+                self.last_foreground_ordinary = Some(w.window_id);
+            }
+        }
+        self.baseline_ready = true;
+    }
+
+    fn already_mapped(core: &ClientCore, window_id: u64) -> bool {
+        core.retained
+            .values()
+            .any(|a| a.target.window_id() == Some(window_id))
+    }
+
+    /// Returns `true` when baseline window `window` actively displaced the
+    /// previous ordinary foreground window (still visible and unminimized),
+    /// and `false` when `window` only received Win32 Z-order fallback because
+    /// the previous foreground window closed, hid, or minimized, or regained
+    /// focus after a popup/overlay dismissed.
+    fn is_causal_foreground_pull(&self, core: &ClientCore, window: &WindowInfo) -> bool {
+        if window.transient_popup || window.floating_overlay {
+            return false;
+        }
+        let Some(prev_id) = self.last_foreground_ordinary else {
+            return true;
+        };
+        if prev_id == window.window_id {
+            return false;
+        }
+        core.windows
+            .iter()
+            .any(|w| w.window_id == prev_id && w.visible && !w.minimized)
+    }
+
     /// Called only after the Host has attached this root. Subsequent native
     /// retirements do not end the watch: the application can briefly own no
     /// mapped HWND while recreating one. A deliberate last close ends it.
@@ -296,39 +363,19 @@ impl RelatedWindows {
         self.attached_with_resume(core, w, false);
     }
 
-    pub fn attached_with_resume(&mut self, core: &ClientCore, w: &WindowInfo, reopening: bool) {
+    pub fn attached_with_resume(&mut self, core: &ClientCore, w: &WindowInfo, _reopening: bool) {
         if !self.sync(core) || w.role != WindowRole::Independent {
             return;
         }
+        if !self.baseline_ready {
+            self.seed_baseline(&core.windows);
+        }
+        self.known.insert(w.window_id, KnownWindow::from_info(w));
+        if is_ordinary_foreground_candidate(w) && w.foreground {
+            self.last_foreground_ordinary = Some(w.window_id);
+        }
         if w.floating_overlay || w.transient_popup {
-            if w.floating_overlay {
-                self.overlay_seen.insert(w.window_id);
-            }
             return;
-        }
-        if core.retained.len() == 1 && !reopening && !self.is_opening(Some(w.window_id)) {
-            self.watches.clear();
-            self.pending.clear();
-            self.desktop_seen.clear();
-            self.twin_seen.clear();
-            self.foreground_born.clear();
-            self.retried.clear();
-            self.desktop_active = false;
-            self.desktop_grace_until = None;
-        }
-        if core.exclusive_session && !core.displays.is_empty() {
-            if !self.desktop_active {
-                self.desktop_seen = core.windows.iter().map(|win| win.window_id).collect();
-                self.desktop_active = true;
-            }
-            self.desktop_seen.insert(w.window_id);
-            self.desktop_grace_until = None;
-        } else if core.workspace_displays {
-            if self.twin_seen.is_empty() {
-                self.twin_seen = core.windows.iter().map(|win| win.window_id).collect();
-            }
-            self.twin_seen.insert(w.window_id);
-            self.desktop_grace_until = None;
         }
         if let Some(watch) = self
             .watches
@@ -364,116 +411,107 @@ impl RelatedWindows {
         });
     }
 
-    /// Queue an existing unmapped independent window that just acquired remote
-    /// foreground while the user was interacting with a mapped window (for
-    /// example, double-clicking a `.txt` file in Explorer handing off to an
-    /// already-running background Notepad instance).
-    pub fn queue_activated(
-        &mut self,
-        core: &ClientCore,
-        window: &WindowInfo,
-        now: Instant,
-    ) -> bool {
-        if !self.sync(core)
-            || !self.desktop_following(core, false, now)
-            || window.role != WindowRole::Independent
-            || window.transient_popup
-            || !window.visible
-            || window.minimized
-            || core
-                .retained
-                .values()
-                .any(|a| a.target.window_id() == Some(window.window_id))
-        {
-            return false;
-        }
-        self.desktop_seen.insert(window.window_id);
-        self.foreground_born.insert(window.window_id);
-        self.enqueue(window.window_id);
-        self.expects(window.window_id)
-    }
-
-    fn observe_root(
-        &mut self,
-        w: &WindowInfo,
-        desktop_following: bool,
-        twin_following: bool,
-        from_opened: bool,
-    ) {
-        if w.floating_overlay && w.role == WindowRole::Independent && !w.transient_popup {
-            if from_opened {
-                self.overlay_baseline_ready = true;
-            }
-            if self.overlay_baseline_ready && self.overlay_seen.insert(w.window_id) {
-                if w.foreground && !w.no_activate {
-                    self.foreground_born.insert(w.window_id);
-                }
-                self.enqueue(w.window_id);
-            }
+    fn observe_opened(&mut self, core: &ClientCore, w: &WindowInfo) {
+        if w.role != WindowRole::Independent {
             return;
         }
-        let mut matched = false;
+        if !self.baseline_ready {
+            self.seed_baseline(&core.windows);
+        }
+        self.known.insert(w.window_id, KnownWindow::from_info(w));
         if let Some(watch) = self
             .watches
             .iter_mut()
             .find(|watch| watch.instance.includes(w))
         {
-            matched = watch.seen.insert(w.window_id);
+            watch.seen.insert(w.window_id);
         }
-        if desktop_following {
-            matched |= self.desktop_seen.insert(w.window_id);
-        } else if twin_following && self.twin_seen.insert(w.window_id) && self.born_on_twin(w) {
-            matched = true;
+        if is_ordinary_foreground_candidate(w) && w.foreground {
+            self.last_foreground_ordinary = Some(w.window_id);
         }
-        if matched && w.role == WindowRole::Independent && !w.transient_popup {
-            if w.foreground {
+        if Self::already_mapped(core, w.window_id) {
+            return;
+        }
+        if !self.allowed_by_session_scope(core, w) {
+            return;
+        }
+        if (w.transient_popup || w.foreground) && !w.no_activate {
+            self.foreground_born.insert(w.window_id);
+        }
+        self.enqueue(w.window_id);
+    }
+
+    fn observe_changed(&mut self, core: &ClientCore, w: &WindowInfo) {
+        if w.role != WindowRole::Independent {
+            return;
+        }
+        if !self.baseline_ready {
+            self.seed_baseline(&core.windows);
+        }
+        let prev = self.known.insert(w.window_id, KnownWindow::from_info(w));
+        let became_visible =
+            w.visible && !w.minimized && !prev.is_some_and(|p| p.visible && !p.minimized);
+        let became_foreground =
+            w.visible && !w.minimized && w.foreground && !prev.is_some_and(|p| p.foreground);
+        let actively_pulled = became_foreground && self.is_causal_foreground_pull(core, w);
+
+        if is_ordinary_foreground_candidate(w) && w.foreground {
+            self.last_foreground_ordinary = Some(w.window_id);
+        }
+
+        if Self::already_mapped(core, w.window_id) {
+            return;
+        }
+        let allow_retrigger = core.exclusive_session || w.transient_popup || w.floating_overlay;
+        if allow_retrigger
+            && (became_visible || actively_pulled)
+            && self.allowed_by_session_scope(core, w)
+        {
+            if (w.transient_popup || w.foreground) && !w.no_activate {
                 self.foreground_born.insert(w.window_id);
             }
             self.enqueue(w.window_id);
+        } else if w.foreground && !w.no_activate && self.expects(w.window_id) {
+            self.foreground_born.insert(w.window_id);
         }
     }
 
-    pub fn on_desktop_ready(&mut self, core: &ClientCore, resume_pending: bool, now: Instant) {
+    pub fn on_desktop_ready(&mut self, core: &ClientCore, _resume_pending: bool, _now: Instant) {
         if !self.sync(core) {
             return;
         }
-        if !self.overlay_baseline_ready && !core.windows.is_empty() {
-            for w in &core.windows {
-                if w.floating_overlay {
-                    self.overlay_seen.insert(w.window_id);
-                }
-            }
-            self.overlay_baseline_ready = true;
-        }
-        if self.watches.is_empty() && !self.desktop_active {
+        if !self.baseline_ready {
+            self.seed_baseline(&core.windows);
             return;
         }
-        if self.desktop_active && resume_pending {
-            self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
-        }
-        let desktop_following = self.desktop_following(core, resume_pending, now);
-        let twin_following = self.twin_following(core, resume_pending, now);
         for w in &core.windows {
+            if w.role != WindowRole::Independent {
+                continue;
+            }
+            let was_known = self
+                .known
+                .insert(w.window_id, KnownWindow::from_info(w))
+                .is_some();
+            if is_ordinary_foreground_candidate(w) && w.foreground {
+                self.last_foreground_ordinary = Some(w.window_id);
+            }
+            if was_known || !w.visible || w.minimized || Self::already_mapped(core, w.window_id) {
+                continue;
+            }
             // After a temporary desktop interruption (such as UAC), only auto-map
             // genuinely new foreground elevated windows, watched app windows, or
-            // new floating overlays. Absorb all other non-foreground background
-            // windows into the seen baseline so pre-existing unmapped desktop
+            // new floating overlays/popups. Absorb all other non-foreground
+            // background windows into `known` so pre-existing unmapped desktop
             // windows can never burst open all at once after UAC closes.
             let watched = self.watches.iter().any(|watch| watch.instance.includes(w));
-            let new_foreground = w.foreground
-                && w.visible
-                && !w.minimized
-                && w.role == WindowRole::Independent
-                && !w.transient_popup;
-            if w.floating_overlay || watched || new_foreground {
-                self.observe_root(w, desktop_following, twin_following, false);
-            } else {
-                if desktop_following {
-                    self.desktop_seen.insert(w.window_id);
+            let new_foreground = w.foreground && !w.transient_popup;
+            if (w.floating_overlay || w.transient_popup || watched || new_foreground)
+                && self.allowed_by_session_scope(core, w)
+            {
+                if (w.transient_popup || w.foreground) && !w.no_activate {
+                    self.foreground_born.insert(w.window_id);
                 }
-                if twin_following {
-                    self.twin_seen.insert(w.window_id);
-                }
+                self.enqueue(w.window_id);
             }
         }
     }
@@ -487,82 +525,39 @@ impl RelatedWindows {
         &mut self,
         core: &ClientCore,
         event: &ServerEvent,
-        resume_pending: bool,
-        now: Instant,
+        _resume_pending: bool,
+        _now: Instant,
     ) {
         if !self.sync(core) {
             return;
         }
-        if !self.overlay_baseline_ready {
-            if let ServerEvent::Windows { windows, .. } = event {
-                for w in windows {
-                    if w.floating_overlay {
-                        self.overlay_seen.insert(w.window_id);
-                    }
-                }
-                self.overlay_baseline_ready = true;
-            } else if !core.windows.is_empty() {
-                for w in &core.windows {
-                    if w.floating_overlay {
-                        self.overlay_seen.insert(w.window_id);
-                    }
-                }
-                self.overlay_baseline_ready = true;
-            }
-        }
-        if core.exclusive_session
-            && let ServerEvent::Displays { displays, .. } = event
-            && !displays.is_empty()
-            && !self.desktop_active
-            && (resume_pending || core.retained.keys().any(|&id| !core.closing_view(id)))
-        {
-            self.desktop_seen = core.windows.iter().map(|win| win.window_id).collect();
-            self.desktop_active = true;
-            self.desktop_grace_until = None;
-        }
-        if let ServerEvent::AttachmentRetired {
-            attachment,
-            reason: RetirementReason::SourceClosed,
-            ..
-        } = event
-            && self.desktop_active
-            && !core
-                .retained
-                .keys()
-                .any(|&id| id != *attachment && !core.closing_view(id))
-        {
-            self.desktop_grace_until = Some(now + SOURCE_CLOSE_FOLLOW_GRACE);
-        }
-        let desktop_following = self.desktop_following(core, resume_pending, now);
-        let twin_following = self.twin_following(core, resume_pending, now);
         match event {
-            ServerEvent::WindowOpened { window } => {
-                self.observe_root(window, desktop_following, twin_following, true)
-            }
-            ServerEvent::WindowChanged { window, .. } => {
-                if window.foreground && !window.no_activate && self.expects(window.window_id) {
-                    self.foreground_born.insert(window.window_id);
-                }
-            }
             ServerEvent::Windows { windows, .. } => {
-                for w in windows {
-                    self.observe_root(w, desktop_following, twin_following, false);
+                if !self.baseline_ready {
+                    self.seed_baseline(windows);
+                } else {
+                    for w in windows {
+                        if w.role != WindowRole::Independent {
+                            continue;
+                        }
+                        self.known.insert(w.window_id, KnownWindow::from_info(w));
+                        if is_ordinary_foreground_candidate(w) && w.foreground {
+                            self.last_foreground_ordinary = Some(w.window_id);
+                        }
+                    }
                 }
             }
+            ServerEvent::WindowOpened { window } => self.observe_opened(core, window),
+            ServerEvent::WindowChanged { window, .. } => self.observe_changed(core, window),
             ServerEvent::WindowClosed { window_id } => {
                 self.pending.retain(|id| id != window_id);
-                self.overlay_seen.remove(window_id);
+                self.known.remove(window_id);
                 self.foreground_born.remove(window_id);
                 self.retried.remove(window_id);
             }
             ServerEvent::Error { request_id, .. } => {
                 if let Some(window_id) = core.pending_native_open(request_id.get())
-                    && self.can_retry_live_window(
-                        core,
-                        window_id,
-                        desktop_following,
-                        twin_following,
-                    )
+                    && self.can_retry_live_window(core, window_id)
                     && self.retried.insert(window_id)
                 {
                     if self.opening == Some(window_id) {
@@ -580,12 +575,7 @@ impl RelatedWindows {
                     .retained
                     .get(attachment)
                     .and_then(|a| a.target.window_id())
-                    && self.can_retry_live_window(
-                        core,
-                        window_id,
-                        desktop_following,
-                        twin_following,
-                    )
+                    && self.can_retry_live_window(core, window_id)
                     && self.retried.insert(window_id)
                 {
                     if self.opening == Some(window_id) {
@@ -598,22 +588,13 @@ impl RelatedWindows {
         }
     }
 
-    fn can_retry_live_window(
-        &self,
-        core: &ClientCore,
-        window_id: u64,
-        desktop_following: bool,
-        twin_following: bool,
-    ) -> bool {
+    fn can_retry_live_window(&self, core: &ClientCore, window_id: u64) -> bool {
         core.windows.iter().any(|w| {
             w.window_id == window_id
                 && w.role == WindowRole::Independent
                 && w.visible
                 && !w.minimized
-                && (w.floating_overlay
-                    || desktop_following
-                    || (twin_following && self.born_on_twin(w))
-                    || self.watches.iter().any(|watch| watch.instance.includes(w)))
+                && self.allowed_by_session_scope(core, w)
         })
     }
 
@@ -623,24 +604,14 @@ impl RelatedWindows {
                 .iter()
                 .find(|w| a.target.window_id() == Some(w.window_id))
         });
-        if source.is_some_and(|w| w.floating_overlay || w.transient_popup) {
-            return;
-        }
-        let has_other_live = core
-            .retained
-            .keys()
-            .any(|&id| id != attachment && !core.closing_view(id));
-        if !has_other_live {
-            self.desktop_active = false;
-            self.desktop_grace_until = None;
-            self.desktop_seen.clear();
-            self.twin_seen.clear();
-            self.retried.clear();
-            self.pending.clear();
-        }
         let Some(source) = source else {
             return;
         };
+        self.pending.retain(|id| *id != source.window_id);
+        self.foreground_born.remove(&source.window_id);
+        if source.floating_overlay || source.transient_popup {
+            return;
+        }
         self.watches.retain(|watch| {
             !watch.instance.includes(source) || watch.instance.mapped(core, Some(attachment))
         });
@@ -664,20 +635,25 @@ impl RelatedWindows {
         if core.retained.len() >= MAX_WINDOW_VIEWS {
             self.pending.clear();
         }
-        let desktop_following = !drag_active && self.desktop_following(core, false, now);
-        let twin_following = !drag_active && self.twin_following(core, false, now);
-        let twin_bounds = &self.twin_bounds;
         let watches = &self.watches;
+        let twin_bounds = &self.twin_bounds;
+        let exclusive = core.exclusive_session;
+        let workspace_displays = core.workspace_displays;
         let mut next = None;
         self.pending.retain(|&id| {
             let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {
                 return false;
             };
             let watched = watches.iter().any(|watch| watch.instance.includes(w));
-            let on_twin = twin_following && window_in_bounds(twin_bounds, w);
-            let overlay = w.floating_overlay && !w.transient_popup;
+            let in_scope = exclusive
+                || w.transient_popup
+                || w.floating_overlay
+                || watched
+                || (workspace_displays
+                    && !twin_bounds.is_empty()
+                    && window_in_bounds(twin_bounds, w));
             if w.role != WindowRole::Independent
-                || (!overlay && !desktop_following && !on_twin && !watched && !drag_active)
+                || !in_scope
                 || core
                     .retained
                     .values()
@@ -685,7 +661,11 @@ impl RelatedWindows {
             {
                 return false;
             }
-            if next.is_none() && w.visible && !w.minimized && (!drag_active || watched) {
+            if next.is_none()
+                && w.visible
+                && !w.minimized
+                && (!drag_active || watched || w.transient_popup || w.floating_overlay)
+            {
                 next = Some(id);
                 return false;
             }
@@ -1060,6 +1040,219 @@ mod placement_tests {
         assert!(
             related.expects(40),
             "newly elevated foreground window 40 must auto-map"
+        );
+    }
+
+    #[test]
+    fn connect_baseline_distinguishes_causal_foreground_pull_from_win32_fallback() {
+        let now = Instant::now();
+        let mut core = ClientCore::new(None);
+        core.connect(1).unwrap();
+        core.on_connected();
+        core.server(
+            ServerEvent::Welcome {
+                version: anyremote_session::PROTOCOL_VERSION,
+                session_id: 1,
+                connection_id: 1,
+                window_close: true,
+                window_mode_control: true,
+                desktop_text: false,
+                mapped_pointer_gestures: false,
+                mapped_window_layout: true,
+                workspace_displays: false,
+                workspace_launch: false,
+                exclusive_session: true,
+                tray_icons: true,
+                hover_pointer: true,
+                cursor_shape: true,
+                clipboard_exchange: false,
+                clipboard_sync: false,
+                notifications: false,
+                media_controls: false,
+                window_occlusion: false,
+                video_config: false,
+                tray_audio: false,
+                pointer_input: false,
+                client_telemetry: false,
+                client_identity: false,
+                video_codecs: Vec::new(),
+                host_version: None,
+                host_build: None,
+                app_audio: false,
+                app_audio_opus10: false,
+                session_audio: false,
+                microphone: false,
+                microphone_session: false,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::WindowsSessionChanged {
+                status: WindowsSessionInfo {
+                    windows_session_id: 1,
+                    session_identity: "0".repeat(64),
+                    state: WindowsSessionState::RemoteAllowed,
+                    revision: 1,
+                    generation: 1,
+                    reason: None,
+                    cleanup: anyremote_session::CleanupResult::Complete,
+                },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::InputDesktopChanged {
+                revision: 1,
+                state: InputDesktopState::DefaultActive,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::InputDesktopReady { revision: 1 }, now)
+            .unwrap();
+
+        // Pre-existing windows at connect: A (foreground), B (visible background),
+        // C (minimized background). Zero windows are mapped initially.
+        let mut win_a = crate::test_support::window(true, 1);
+        win_a.window_id = 10;
+        win_a.app_id = 1;
+        let mut win_b = crate::test_support::window(false, 2);
+        win_b.window_id = 20;
+        win_b.app_id = 2;
+        let mut win_c = crate::test_support::window(false, 3);
+        win_c.window_id = 30;
+        win_c.app_id = 3;
+        win_c.minimized = true;
+
+        let mut related = RelatedWindows::default();
+        let initial = ServerEvent::Windows {
+            request_id: RequestId::new(1).unwrap(),
+            windows: vec![win_a.clone(), win_b.clone(), win_c.clone()],
+        };
+        related.observe(&core, &initial);
+        core.server(initial, now).unwrap();
+        assert!(!related.expects(10));
+        assert!(!related.expects(20));
+        assert!(!related.expects(30));
+
+        // 1. Newly opened transient tray popup auto-maps immediately even with 0 mapped windows!
+        let mut tray_menu = crate::test_support::window(false, 4);
+        tray_menu.window_id = 40;
+        tray_menu.app_id = 4;
+        tray_menu.transient_popup = true;
+        tray_menu.popup_anchor_remote = Some([1800, 1050]);
+        let open_menu = ServerEvent::WindowOpened {
+            window: tray_menu.clone(),
+        };
+        related.observe(&core, &open_menu);
+        core.server(open_menu, now).unwrap();
+        assert!(related.expects(40));
+
+        // Dismissing tray menu restores foreground to A (the same prior ordinary fg) -> NOT auto-mapped!
+        let close_menu = ServerEvent::WindowClosed { window_id: 40 };
+        related.observe(&core, &close_menu);
+        core.server(close_menu, now).unwrap();
+        let mut win_a_unfg = win_a.clone();
+        win_a_unfg.foreground = false;
+        let a_unfg = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_a_unfg,
+        };
+        related.observe(&core, &a_unfg);
+        core.server(a_unfg, now).unwrap();
+        let a_refg = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_a.clone(),
+        };
+        related.observe(&core, &a_refg);
+        core.server(a_refg, now).unwrap();
+        assert!(
+            !related.expects(10),
+            "regaining foreground after popup dismiss must not auto-map baseline window A"
+        );
+
+        // 2. Causal pull: A is STILL visible & unminimized, yet B actively becomes foreground -> AUTO-MAP B!
+        let mut win_b_fg = win_b.clone();
+        win_b_fg.foreground = true;
+        let b_pulled = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_b_fg.clone(),
+        };
+        related.observe(&core, &b_pulled);
+        core.server(b_pulled, now).unwrap();
+        assert!(
+            related.expects(20),
+            "actively pulled baseline window B displacing live visible A must auto-map"
+        );
+        // Simulate B opening and finishing pending queue.
+        related.advance(&mut core, now).unwrap();
+        assert!(related.is_opening(Some(20)));
+
+        // 3. Win32 fallback on close: B closes -> A gets fallback foreground -> NOT auto-mapped!
+        let close_b = ServerEvent::WindowClosed { window_id: 20 };
+        related.observe(&core, &close_b);
+        core.server(close_b, now).unwrap();
+        let mut win_a_fallback = win_a.clone();
+        win_a_fallback.foreground = true;
+        let a_fallback = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_a_fallback.clone(),
+        };
+        related.observe(&core, &a_fallback);
+        core.server(a_fallback, now).unwrap();
+        assert!(
+            !related.expects(10),
+            "Win32 Z-order fallback to A after B closed must NOT auto-map A"
+        );
+
+        // 4. Win32 fallback on minimize: A minimizes -> D (visible baseline) gets fallback fg -> NOT auto-mapped!
+        let mut win_d = crate::test_support::window(false, 5);
+        win_d.window_id = 50;
+        win_d.app_id = 5;
+        // Inject D into baseline via Windows resync.
+        let resync = ServerEvent::Windows {
+            request_id: RequestId::new(2).unwrap(),
+            windows: vec![win_a_fallback.clone(), win_c.clone(), win_d.clone()],
+        };
+        related.observe(&core, &resync);
+        core.server(resync, now).unwrap();
+        let mut win_a_min = win_a_fallback.clone();
+        win_a_min.minimized = true;
+        win_a_min.foreground = false;
+        let a_min = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_a_min,
+        };
+        related.observe(&core, &a_min);
+        core.server(a_min, now).unwrap();
+        let mut win_d_fg = win_d.clone();
+        win_d_fg.foreground = true;
+        let d_fallback = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_d_fg,
+        };
+        related.observe(&core, &d_fallback);
+        core.server(d_fallback, now).unwrap();
+        assert!(
+            !related.expects(50),
+            "Win32 Z-order fallback to D after A minimized must NOT auto-map D"
+        );
+
+        // 5. Minimized baseline window C restores -> AUTO-MAP C!
+        let mut win_c_restored = win_c.clone();
+        win_c_restored.minimized = false;
+        win_c_restored.foreground = true;
+        let c_restored = ServerEvent::WindowChanged {
+            root_translation: None,
+            window: win_c_restored,
+        };
+        related.observe(&core, &c_restored);
+        core.server(c_restored, now).unwrap();
+        assert!(
+            related.expects(30),
+            "restoring minimized baseline window C must auto-map"
         );
     }
 }

@@ -228,6 +228,7 @@ mod tests {
             minimized,
             foreground,
             transient_popup,
+            popup_anchor_remote: None,
             floating_overlay: false,
             no_activate: false,
             fullscreen: false,

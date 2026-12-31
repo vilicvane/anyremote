@@ -202,23 +202,16 @@ fn has_extent_or_minimized(snapshot: &anyremote_windows_control::WindowSnapshot)
     snapshot.minimized || (snapshot.window.width() > 0 && snapshot.window.height() > 0)
 }
 
-pub(crate) fn is_interactive_system_dialog(
-    class_name: &str,
-    extended_style: WINDOW_EX_STYLE,
-) -> bool {
-    extended_style.0 & WS_EX_NOACTIVATE.0 == 0
-        && matches!(class_name, "Open With" | "Credential Dialog Xaml Host")
-}
-
-pub(crate) fn has_hidden_stub_owner_chain(
+/// True when `window` has a Win32 `GW_OWNER` chain consisting solely of hidden
+/// non-retained top-level stub/helper windows (for example `StubWindow32` or a
+/// hidden notification-area message HWND), meaning there is no visible parent
+/// window to composite `window` into.
+pub(crate) fn has_hidden_owner_chain(
     window: &DiscoveredWindow,
     desktop: &DesktopSnapshot,
     by_hwnd: &HashMap<usize, &DiscoveredWindow>,
     mut is_retained_root: impl FnMut(u64) -> bool,
 ) -> bool {
-    if window.extended_style.0 & WS_EX_APPWINDOW.0 == 0 {
-        return false;
-    }
     let Some(mut cursor) = window.snapshot.owner else {
         return false;
     };
@@ -231,9 +224,9 @@ pub(crate) fn has_hidden_stub_owner_chain(
         }
         let Some(&owner) = by_hwnd.get(&(cursor.0 as usize)) else {
             // Under `discover_visible()`, untracked permanently hidden stub
-            // owners (such as `StubWindow32`) are omitted from `desktop.windows`.
-            // Follow live hidden top-level desktop owners directly without
-            // opening processes or tracking them.
+            // owners (such as `StubWindow32` or hidden tray message HWNDs) are
+            // omitted from `desktop.windows`. Follow live hidden top-level
+            // desktop owners directly without opening processes or tracking them.
             // SAFETY: read-only kernel queries on an observed owner HWND.
             let hidden_stub = unsafe {
                 let desktop_root = GetDesktopWindow();
@@ -268,6 +261,74 @@ pub(crate) fn has_hidden_stub_owner_chain(
     window.root_owner == cursor
 }
 
+pub(crate) fn has_hidden_stub_owner_chain(
+    window: &DiscoveredWindow,
+    desktop: &DesktopSnapshot,
+    by_hwnd: &HashMap<usize, &DiscoveredWindow>,
+    is_retained_root: impl FnMut(u64) -> bool,
+) -> bool {
+    window.extended_style.0 & WS_EX_APPWINDOW.0 != 0
+        && has_hidden_owner_chain(window, desktop, by_hwnd, is_retained_root)
+}
+
+/// Windows Shell chrome classes that must never be admitted as standalone
+/// remote application windows across both Windows 10 (19044/19045) and
+/// Windows 11 (22H2–26300).
+pub(crate) fn is_universal_shell_chrome_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Windows.UI.Core.CoreWindow"
+            | "Windows.UI.Core.CoreComponentInputSource"
+            | "tooltips_class32"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "TaskListThumbnailWnd"
+            | "TaskSwitcherWnd"
+            | "TaskSwitcherOverlayWnd"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "Shell_Dim"
+            | "Shell_LightDismissOverlay"
+    )
+}
+
+/// Explorer (`shell_pid`) chrome classes excluded from standalone admission
+/// while preserving real File Explorer windows (`CabinetWClass`, dialogs,
+/// `OperationStatusWindow`, and owned `#32768` menus inside `CabinetWClass`).
+pub(crate) fn is_shell_overlay_class(class_name: &str) -> bool {
+    is_universal_shell_chrome_class(class_name)
+        || matches!(
+            class_name,
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "EdgeUiInputTopWndClass"
+                | "TrayNotifyWnd"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "Xaml_WindowedPopupClass"
+                | "XamlExplorerHostIslandWindow"
+                | "XamlExplorerHostIslandWindow_WASDK"
+                | "#32768"
+        )
+}
+
+/// Windows Shell experience host processes (Start Menu, Action Center,
+/// Taskbar Search, Lock Screen) across Windows 10 and Windows 11 whose
+/// surfaces must never be mapped as standalone remote application windows.
+pub(crate) fn is_shell_experience_process(image_stem: &str) -> bool {
+    matches!(
+        image_stem.to_ascii_lowercase().as_str(),
+        "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "searchapp"
+            | "searchhost"
+            | "searchui"
+            | "lockapp"
+            | "cortana"
+    )
+}
+
 #[cfg(test)]
 fn ordinary(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWND) -> bool {
     ordinary_with_owner_mode(window, false, shell_pid, shell, desktop)
@@ -287,24 +348,16 @@ fn ordinary_with_owner_mode(
         && window.root == snapshot.hwnd
         && window.style.0 & WS_CHILD.0 == 0
         && window.extended_style.0 & WS_EX_NOACTIVATE.0 == 0
-        && (window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0
-            || is_interactive_system_dialog(&window.class_name, window.extended_style))
+        && window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0
+        && window.extended_style.0 & WS_EX_TRANSPARENT.0 == 0
         && snapshot.hwnd != shell
         && snapshot.hwnd != desktop
-        && !matches!(
-            window.class_name.as_str(),
-            "#32768" | "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
-        )
+        && window.class_name != "#32768"
+        && !is_universal_shell_chrome_class(&window.class_name)
+        && !is_ime_overlay_class(&window.class_name)
         && !(shell_pid != 0
             && snapshot.pid == shell_pid
-            && matches!(
-                window.class_name.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "EdgeUiInputTopWndClass"
-            ))
+            && is_shell_overlay_class(&window.class_name))
 }
 
 fn owned_popup(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWND) -> bool {
@@ -425,6 +478,8 @@ pub(crate) fn is_same_thread_tool_popup(
     desktop: HWND,
 ) -> bool {
     let snapshot = &window.snapshot;
+    let is_tool = (window.extended_style.0 & WS_EX_TOOLWINDOW.0) != 0;
+    let is_no_activate = (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0;
     if !snapshot.visible
         || snapshot.minimized
         || snapshot.window.width() == 0
@@ -433,34 +488,19 @@ pub(crate) fn is_same_thread_tool_popup(
         || (window.style.0 & WS_CHILD.0) != 0
         || snapshot.hwnd == shell
         || snapshot.hwnd == desktop
-        || (window.extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
+        || (!is_tool && !is_no_activate)
         || (window.extended_style.0 & WS_EX_APPWINDOW.0) != 0
         || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
-        || is_interactive_system_dialog(&window.class_name, window.extended_style)
         || is_ime_overlay_class(&window.class_name)
-        || matches!(
-            window.class_name.as_str(),
-            "#32768"
-                | "Windows.UI.Core.CoreWindow"
-                | "Windows.UI.Core.CoreComponentInputSource"
-                | "tooltips_class32"
-        )
+        || is_universal_shell_chrome_class(&window.class_name)
+        || window.class_name == "#32768"
         || (shell_pid != 0
             && snapshot.pid == shell_pid
-            && matches!(
-                window.class_name.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "EdgeUiInputTopWndClass"
-            ))
+            && is_shell_overlay_class(&window.class_name))
     {
         return false;
     }
-    let no_activate = (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0;
-    let is_popup = (window.style.0 & WS_POPUP.0) != 0;
-    !no_activate || (is_popup && snapshot.window.width() >= 16 && snapshot.window.height() >= 16)
+    !is_no_activate || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16)
 }
 
 /// True for a visible unowned frameless `WS_POPUP` (no frame/caption/resize
@@ -483,39 +523,21 @@ pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
         && (window.extended_style.0 & WS_EX_APPWINDOW.0) == 0
         && (window.extended_style.0 & WS_EX_TRANSPARENT.0) == 0
         && !is_ime_overlay_class(&window.class_name)
-        && !matches!(
-            window.class_name.as_str(),
-            "#32768"
-                | "Windows.UI.Core.CoreWindow"
-                | "Windows.UI.Core.CoreComponentInputSource"
-                | "tooltips_class32"
-        )
+        && !is_universal_shell_chrome_class(&window.class_name)
+        && window.class_name != "#32768"
         && ((window.extended_style.0 & WS_EX_NOACTIVATE.0) == 0
             || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16))
 }
 
-pub(crate) fn is_shell_overlay_class(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "EdgeUiInputTopWndClass"
-            | "Xaml_WindowedPopupClass"
-            | "XamlExplorerHostIslandWindow"
-            | "XamlExplorerHostIslandWindow_WASDK"
-            | "MultitaskingViewFrame"
-    )
-}
-
-/// True for a standalone visible, non-click-through interactive overlay
-/// (such as a floating password unlock prompt, SSH approval card, or quick
-/// palette) that has no explicit Win32 owner and no visible ordinary root on
-/// the same `(pid, thread_id)`. Excludes tiny helper shims, click-through
-/// surfaces (`WS_EX_TRANSPARENT`), and Windows shell/IME popups.
-pub(crate) fn is_standalone_interactive_overlay(
+/// Default-admit (blocklist-only) classifier for standalone top-level overlay
+/// and popup surfaces that have no visible ordinary parent window to composite
+/// into (including tray menus, hover flyouts like WeChat `WS_EX_LAYERED |
+/// WS_EX_TOOLWINDOW`, approval cards, password unlock popups, system dialogs,
+/// and notification cards). Excludes only OS structural chrome, click-through
+/// helpers (`WS_EX_TRANSPARENT`), tiny `< 16x16` shims, and remote IME UI.
+pub(crate) fn is_standalone_overlay(
     window: &DiscoveredWindow,
+    hidden_owner_chain: bool,
     shell_pid: u32,
     shell: HWND,
     desktop: HWND,
@@ -523,42 +545,24 @@ pub(crate) fn is_standalone_interactive_overlay(
     let snapshot = &window.snapshot;
     if !snapshot.visible
         || snapshot.minimized
-        || snapshot.window.width() < 80
-        || snapshot.window.height() < 40
-        || snapshot.owner.is_some()
-        || window.root_owner != snapshot.hwnd
+        || snapshot.window.width() < 16
+        || snapshot.window.height() < 16
+        || !((snapshot.owner.is_none() && window.root_owner == snapshot.hwnd) || hidden_owner_chain)
         || window.root != snapshot.hwnd
         || (window.style.0 & WS_CHILD.0) != 0
         || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
         || snapshot.hwnd == shell
         || snapshot.hwnd == desktop
         || is_ime_overlay_class(&window.class_name)
-        || matches!(
-            window.class_name.as_str(),
-            "#32768"
-                | "Windows.UI.Core.CoreWindow"
-                | "Windows.UI.Core.CoreComponentInputSource"
-                | "ApplicationFrameWindow"
-                | "tooltips_class32"
-                | "NotifyIconOverflowWindow"
-                | "TopLevelWindowForOverflowXamlIsland"
-        )
+        || is_universal_shell_chrome_class(&window.class_name)
+        || window.class_name == "ApplicationFrameWindow"
         || (shell_pid != 0
             && snapshot.pid == shell_pid
             && is_shell_overlay_class(&window.class_name))
     {
         return false;
     }
-    let no_activate = (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0;
-    let topmost = (window.extended_style.0 & WS_EX_TOPMOST.0) != 0;
-    let tool = (window.extended_style.0 & WS_EX_TOOLWINDOW.0) != 0;
-    let popup = (window.style.0 & WS_POPUP.0) != 0;
-    // Pattern 1: topmost non-activating interactive card (e.g. bottom-right SSH
-    // approval overlays using `WS_EX_TOPMOST | WS_EX_NOACTIVATE`).
-    // Pattern 2: standalone activatable popup/topmost tool window (e.g.
-    // password manager Quick Access / unlock dialogs using `WS_EX_TOOLWINDOW`
-    // with `WS_POPUP` or `WS_EX_TOPMOST`).
-    (no_activate && topmost) || (tool && !no_activate && (popup || topmost))
+    true
 }
 
 fn style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -> Result<u32> {
@@ -581,15 +585,8 @@ fn unchanged(
     const DWM_CLOAKED_APP: u32 = 0x1;
     const MAX_UNCLOAKED_CACHE_ENTRIES: usize = 1024;
     const STYLE_MASK: u32 = WS_CHILD.0;
-    let extended_mask = WS_EX_TOOLWINDOW.0
-        | WS_EX_NOACTIVATE.0
-        | WS_EX_APPWINDOW.0
-        | WS_EX_TRANSPARENT.0
-        | if (window.extended_style.0 & WS_EX_NOACTIVATE.0) != 0 {
-            WS_EX_TOPMOST.0
-        } else {
-            0
-        };
+    let extended_mask =
+        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0 | WS_EX_TRANSPARENT.0;
     let target = &window.target;
     target.validate()?;
     let rev_before = target.event_revision();
@@ -872,17 +869,19 @@ fn eligible_for_login(
     }
     let mut result = DesktopEligible::default();
     for window in &desktop.windows {
-        let stub_owned_app = has_hidden_stub_owner_chain(window, desktop, &by_hwnd, &was_published);
+        let hidden_owner_chain = has_hidden_owner_chain(window, desktop, &by_hwnd, &was_published);
+        let stub_owned_app = window.extended_style.0 & WS_EX_APPWINDOW.0 != 0 && hidden_owner_chain;
         let frameless_same_thread_popup = is_unowned_frameless_popup(window)
             && threads_with_ordinary_root
                 .contains(&(window.snapshot.pid, window.snapshot.thread_id));
         let is_ordinary_root = !frameless_same_thread_popup
+            && !is_unowned_frameless_popup(window)
             && ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd);
         let is_overlay = !is_ordinary_root
             && !frameless_same_thread_popup
             && !threads_with_visible_ordinary_root
                 .contains(&(window.snapshot.pid, window.snapshot.thread_id))
-            && is_standalone_interactive_overlay(window, shell_pid, shell, desktop_hwnd);
+            && is_standalone_overlay(window, hidden_owner_chain, shell_pid, shell, desktop_hwnd);
         let is_root = is_ordinary_root || is_overlay;
         let is_owned = !is_root
             && (frameless_same_thread_popup || owned_popup(window, shell_pid, shell, desktop_hwnd));
@@ -900,6 +899,8 @@ fn eligible_for_login(
                 continue;
             }
         }
+        let excluded_process =
+            |stem: &str| is_ime_overlay_process(stem) || is_shell_experience_process(stem);
         let cache_key = window
             .target
             .process_start_time()
@@ -912,7 +913,7 @@ fn eligible_for_login(
             if !admission.permitted {
                 continue;
             }
-            if is_overlay {
+            if is_root {
                 let stem = match &admission.image_stem {
                     Some(stem) => stem.as_deref(),
                     None => {
@@ -940,7 +941,7 @@ fn eligible_for_login(
                         admission.image_stem.as_ref().and_then(|s| s.as_deref())
                     }
                 };
-                if stem.is_some_and(is_ime_overlay_process) {
+                if stem.is_some_and(excluded_process) {
                     continue;
                 }
             }
@@ -981,7 +982,7 @@ fn eligible_for_login(
             if !live {
                 continue;
             }
-            let image_stem = is_overlay.then(|| process_image_stem(process));
+            let image_stem = is_root.then(|| process_image_stem(process));
             if let (Some(c), Some(key)) = (cache.as_deref_mut(), cache_key) {
                 if c.processes.len() >= MAX_PROCESS_CACHE_ENTRIES {
                     c.processes.clear();
@@ -997,7 +998,7 @@ fn eligible_for_login(
             if image_stem
                 .as_ref()
                 .and_then(|s| s.as_deref())
-                .is_some_and(is_ime_overlay_process)
+                .is_some_and(excluded_process)
             {
                 continue;
             }

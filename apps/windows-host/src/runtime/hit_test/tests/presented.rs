@@ -69,6 +69,7 @@ fn only_a_read_only_hit_on_the_same_changed_window_can_use_a_new_frame() {
             no_activate: false,
             click_through: false,
             transient_popup: false,
+            popup_anchor_remote: None,
             floating_overlay: false,
             z_order: 0,
         };

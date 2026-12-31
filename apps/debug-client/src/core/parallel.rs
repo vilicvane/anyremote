@@ -863,12 +863,16 @@ mod tests {
         let _ = core.take_effects();
 
         // Single-instance handoff to the pre-existing unmapped window queues OpenWindow.
-        let now = Instant::now();
         let mut activated = preexisting;
         activated.foreground = true;
-        core.update_window(&activated);
-        assert!(follow.queue_activated(&core, &activated, now));
-        follow.advance(&mut core, now).unwrap();
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowChanged {
+                window: activated,
+                root_translation: None,
+            },
+        );
         assert!(follow.is_opening(Some(40)));
 
         // Transient attach failure on a live window retries at most once.
@@ -941,9 +945,14 @@ mod tests {
         // or PowerToys/shell activating another window) must NEVER auto-map.
         let mut activated = unrelated_existing;
         activated.foreground = true;
-        core.update_window(&activated);
-        assert!(!follow.queue_activated(&core, &activated, Instant::now()));
-        follow.advance(&mut core, Instant::now()).unwrap();
+        deliver(
+            &mut core,
+            &mut follow,
+            ServerEvent::WindowChanged {
+                window: activated,
+                root_translation: None,
+            },
+        );
         assert!(!follow.is_opening(Some(40)));
 
         // Unrelated brand-new window on the shared host desktop must NEVER auto-map.
