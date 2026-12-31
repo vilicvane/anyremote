@@ -429,6 +429,14 @@ impl Runtime {
             .is_some_and(|twins| twins.connection == connection)
     }
 
+    pub(in crate::runtime) fn rebind_workspace_displays(&mut self, from: &[u64], to: u64) {
+        if let Some(twins) = &mut self.viewport.twins
+            && from.contains(&twins.connection)
+        {
+            twins.connection = to;
+        }
+    }
+
     pub(in crate::runtime) fn confirm_workspace_displays(
         &mut self,
         connection: u64,

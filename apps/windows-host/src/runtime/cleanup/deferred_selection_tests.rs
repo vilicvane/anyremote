@@ -434,3 +434,94 @@ fn expired_selection_fails_once_without_later_switch_or_restoring_input_lease() 
     assert!(selections(&later).is_empty() && errors(&later, 506).is_empty());
     fixture.assert_unactivated();
 }
+
+#[test]
+fn attach_defers_across_text_cleanup_in_progress_and_fails_closed_on_quarantine() {
+    if isolated("attach_defers_across_text_cleanup_in_progress_and_fails_closed_on_quarantine") {
+        return;
+    }
+    let extra_window = Window::new();
+    let mut fixture = Fixture::new();
+    let extra = fixture.host.tracker.track(extra_window.0).unwrap();
+    fixture
+        .host
+        .catalog
+        .authorize(extra.clone(), false)
+        .unwrap();
+    fixture
+        .host
+        .media_routes
+        .add_test_worker(Rc::new(RefCell::new(MediaProcess::idle_test_worker())));
+    let target_id = extra.id().value();
+
+    // Native input quarantine (`CleanupPending`) must still fail closed immediately.
+    fixture.releasing(CleanupResult::Pending {
+        error: Runtime::failure(
+            ErrorCode::CleanupPending,
+            "native quarantine must fail closed",
+        ),
+    });
+    fixture.host.message(Message::Control {
+        connection: fixture.connection,
+        request: ControlRequest {
+            id: RequestId::new(601).unwrap(),
+            command: Command::Attach {
+                window_id: target_id,
+            },
+        },
+    });
+    let quarantine_events = fixture.drain();
+    assert_eq!(errors(&quarantine_events, 601), [ErrorCode::CleanupPending]);
+    assert!(fixture.host.pending_attaches.is_empty());
+
+    // An active asynchronous TSF text-session close defers `Attach` instead of hard-failing.
+    fixture
+        .host
+        .text
+        .set_cleanup_observation_for_test(1, crate::text::pending_cleanup());
+    fixture.host.message(Message::Control {
+        connection: fixture.connection,
+        request: ControlRequest {
+            id: RequestId::new(602).unwrap(),
+            command: Command::Attach {
+                window_id: target_id,
+            },
+        },
+    });
+    let deferred = fixture.drain();
+    assert!(errors(&deferred, 602).is_empty(), "{deferred:?}");
+    assert_eq!(fixture.host.pending_attaches.len(), 1);
+
+    // Remains queued across ticks while text cleanup has not completed.
+    fixture.host.advance_window_attaches();
+    let still_waiting = fixture.drain();
+    assert!(errors(&still_waiting, 602).is_empty(), "{still_waiting:?}");
+    assert_eq!(fixture.host.pending_attaches.len(), 1);
+
+    // Completes promptly once text cleanup finishes and catalog observes.
+    fixture.complete();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture.host.pending_attaches.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "deferred attach did not complete after text cleanup finished"
+        );
+        fixture.host.observe();
+        fixture.host.advance_window_attaches();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let done = fixture.drain();
+    assert!(errors(&done, 602).is_empty(), "{done:?}");
+    assert!(
+        done.iter().any(|event| matches!(
+            event,
+            ServerEvent::Attached {
+                request_id,
+                selected: false,
+                ..
+            } if request_id.get() == 602
+        )),
+        "{done:?}"
+    );
+    assert_eq!(fixture.host.state.snapshot().lease, LeaseState::Available);
+}

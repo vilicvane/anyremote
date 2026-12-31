@@ -84,10 +84,12 @@ fn drain(events: &mut mpsc::Receiver<Outbound>) -> Vec<ServerEvent> {
 }
 
 fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
+    static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let peer_num = NEXT_PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (events, received) = mpsc::channel(64);
     let (result, mut response) = oneshot::channel();
     runtime.message(Message::Connect {
-        peer: "catalog snapshot fixture".into(),
+        peer: format!("catalog snapshot fixture-{peer_num}"),
         events: events.into(),
         media: mpsc::channel(1).0,
         persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -98,7 +100,7 @@ fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
         telemetry: None,
         result,
     });
-    (response.try_recv().unwrap(), received)
+    (response.try_recv().unwrap().0, received)
 }
 
 fn list(

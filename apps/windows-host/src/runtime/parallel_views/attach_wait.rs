@@ -3,6 +3,8 @@ use super::attach_preparation::{AttachRead, AttachTarget};
 use super::*;
 use std::collections::VecDeque;
 
+const TEXT_CLEANUP_ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub(in crate::runtime) struct AttachWait {
     queue: VecDeque<Pending>,
@@ -123,9 +125,10 @@ impl Runtime {
             );
             return Ok(());
         }
-        // Existing cleanup is a separate operation. Its failure is terminal;
-        // pending viewport work and unsettled catalog reads can wait before commit.
-        self.check_window_attach(window_id)?;
+        // Native input quarantine is terminal; only an active, tracked async
+        // text-session close, pending viewport work, and unsettled catalog
+        // reads may defer admission before resource allocation.
+        let text_cleanup_busy = self.check_window_attach_deferring_text_cleanup(window_id, true)?;
         // A returning tab can publish its replacement HWND while the other
         // mapping is still restoring its viewport. Keep the actual open
         // request through that transaction, before allocating any resources.
@@ -133,6 +136,9 @@ impl Runtime {
         let mut budget = Duration::from_secs(1);
         if viewport_busy {
             budget += viewport::CHANGE_TIMEOUT;
+        }
+        if text_cleanup_busy {
+            budget += TEXT_CLEANUP_ATTACH_TIMEOUT;
         }
         let mut pending = Pending {
             connection,
@@ -150,9 +156,11 @@ impl Runtime {
             after_observation: None,
             wait_stage: None,
         };
-        if viewport_busy || !self.pending_attaches.queue.is_empty() {
+        if viewport_busy || text_cleanup_busy || !self.pending_attaches.queue.is_empty() {
             pending.waiting(if viewport_busy {
                 "viewport"
+            } else if text_cleanup_busy {
+                "text_cleanup"
             } else {
                 "prior_open"
             });
@@ -238,11 +246,39 @@ impl Runtime {
             }
         }
         while let Some(p) = self.pending_attaches.queue.front() {
+            if self.viewport.busy() {
+                break;
+            }
+            if matches!(self.state.snapshot().lease, LeaseState::Releasing { .. }) {
+                let window_id = p.target.target.id().value();
+                let poll_requested = p.wait_stage != Some("text_cleanup");
+                match self.check_window_attach_deferring_text_cleanup(window_id, poll_requested) {
+                    Ok(true) => {
+                        if let Some(front) = self.pending_attaches.queue.front_mut() {
+                            front.waiting("text_cleanup");
+                        }
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let p = self
+                            .pending_attaches
+                            .queue
+                            .pop_front()
+                            .expect("front exists");
+                        self.reject_attach_wait(
+                            p,
+                            Self::failure(control_error_code(&error), error),
+                        );
+                        continue;
+                    }
+                }
+            }
+            let p = self.pending_attaches.queue.front().expect("front exists");
             let sibling_ready = self.passive_sibling_attach_ready();
-            if self.viewport.busy()
-                || (!sibling_ready
-                    && (p.after_observation == Some(self.observation_generation)
-                        || self.check_observed().is_err()))
+            if !sibling_ready
+                && (p.after_observation == Some(self.observation_generation)
+                    || self.check_observed().is_err())
             {
                 break;
             }
@@ -251,9 +287,20 @@ impl Runtime {
                 .queue
                 .pop_front()
                 .expect("front exists");
-            if let Err(error) = self.check_window_attach(p.target.target.id().value()) {
-                self.reject_attach_wait(p, Self::failure(control_error_code(&error), error));
-                continue;
+            match self
+                .check_window_attach_deferring_text_cleanup(p.target.target.id().value(), true)
+            {
+                Ok(true) => {
+                    let mut p = p;
+                    p.waiting("text_cleanup");
+                    self.pending_attaches.queue.push_front(p);
+                    break;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.reject_attach_wait(p, Self::failure(control_error_code(&error), error));
+                    continue;
+                }
             }
             if let Some(waiting) = self.attempt_window_attach(p) {
                 self.pending_attaches.queue.push_front(waiting);
@@ -264,10 +311,20 @@ impl Runtime {
 
     fn attach_wait_scope(&self, p: &Pending) -> std::result::Result<(), Failure> {
         if Instant::now() >= p.deadline {
-            return Err(Self::failure(
-                ErrorCode::StaleGeometry,
-                "window open observation timed out",
-            ));
+            let (code, message) = if p.wait_stage == Some("text_cleanup")
+                && matches!(self.state.snapshot().lease, LeaseState::Releasing { .. })
+            {
+                (
+                    ErrorCode::TextCleanupInProgress,
+                    "previous text session cleanup did not finish in time",
+                )
+            } else {
+                (
+                    ErrorCode::StaleGeometry,
+                    "window open observation timed out",
+                )
+            };
+            return Err(Self::failure(code, message));
         }
         if !self.clients.contains_key(&p.connection) {
             return Err(Self::failure(

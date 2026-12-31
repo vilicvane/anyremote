@@ -143,7 +143,7 @@ pub(crate) enum Message {
         microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
         cancellation: Cancellation,
         telemetry: Option<std::sync::Arc<crate::network::HostNetTelemetry>>,
-        result: oneshot::Sender<u64>,
+        result: oneshot::Sender<(u64, Vec<u64>)>,
     },
     Control {
         connection: u64,
@@ -1079,110 +1079,149 @@ impl Runtime {
                 cancellation,
                 telemetry,
                 result,
-            } => match self.state.connect(peer.clone()) {
-                Ok(connection) => {
-                    let direct_datagram = audio_datagram.zip(telemetry.clone());
-                    let direct_audio = crate::audio::DirectAudioTx::new(direct_datagram, audio);
-                    self.clients.insert(
-                        connection,
-                        Client {
-                            peer,
-                            events,
-                            media,
-                            persistent_video,
-                            audio: direct_audio,
-                            microphone,
-                            cancellation,
-                            telemetry,
-                        },
-                    );
-                    if self.clients.len() == 1 {
-                        // Reset codec to H.264 until the new peer explicitly
-                        // negotiates HEVC via Command::ConfigureVideo.
-                        self.media_routes
-                            .set_video_codec(anyremote_session::media::VideoCodec::H264);
-                    }
-                    let workspace_displays = self.open_workspace_displays(connection);
-                    let exclusive_session = self.workspace_drag
-                        || self
-                            .authority
-                            .remote_display_grant()
-                            .ok()
-                            .flatten()
-                            .is_some();
-                    self.control_event(
-                        connection,
-                        ServerEvent::Welcome {
-                            version: anyremote_session::PROTOCOL_VERSION,
-                            session_id: self.state.session_id(),
-                            connection_id: connection,
-                            window_close: self.authority.allowed(),
-                            window_mode_control: self.authority.allowed(),
-                            desktop_text: false,
-                            mapped_pointer_gestures: false,
-                            mapped_window_layout: self.authority.allowed(),
-                            workspace_displays,
-                            workspace_launch: workspace_displays,
-                            exclusive_session,
-                            tray_icons: self.desktop_authorized,
-                            hover_pointer: self.authority.allowed(),
-                            cursor_shape: self.authority.allowed(),
-                            clipboard_exchange: self.clipboard_exchange.enabled,
-                            clipboard_sync: self.clipboard_exchange.enabled && !self.diagnostics,
-                            notifications: self.desktop_authorized,
-                            media_controls: self.desktop_authorized,
-                            window_occlusion: self.authority.allowed(),
-                            video_config: self.authority.allowed(),
-                            tray_audio: self.app_audio && self.desktop_authorized,
-                            pointer_input: self.authority.allowed(),
-                            client_telemetry: true,
-                            client_identity: true,
-                            video_codecs: self.video_codecs.clone(),
-                            host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-                            host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
-                            app_audio: self.app_audio,
-                            app_audio_opus10: self.app_audio,
-                            session_audio: self.app_audio && self.desktop_authorized,
-                            microphone: self.microphone_endpoint.is_some()
-                                || self.session_microphone.is_some(),
-                            microphone_session: self.session_microphone.is_some(),
-                        },
-                    );
-                    if self
-                        .session_microphone
-                        .as_ref()
-                        .is_some_and(|m| m.is_demanded())
-                    {
-                        self.control_event(
-                            connection,
-                            ServerEvent::MicrophoneDemand { active: true },
-                        );
-                    }
-                    self.control_event(connection, self.input_desktop_event());
-                    if let Some(revision) = self.announced_ready_revision() {
-                        self.control_event(connection, ServerEvent::InputDesktopReady { revision });
-                    }
-                    if let Some(error) = &self.worker_error {
-                        self.control_event(
-                            connection,
-                            ServerEvent::Fault {
-                                attachment: None,
-                                error: error.clone(),
-                            },
-                        );
-                    }
-                    if self.desktop_authorized {
-                        self.tray.connect(connection);
-                    }
-                    self.sync_text_profile_lease();
-                    let _ = result.send(connection);
+            } => {
+                // Evict any half-open zombie connection(s) from the exact same
+                // authenticated peer before registering the replacement so its
+                // stale views never block reconnect for QUIC's 30 s idle timeout.
+                let superseded: Vec<u64> = if peer.is_empty() {
+                    Vec::new()
+                } else {
+                    self.clients
+                        .iter()
+                        .filter_map(|(&id, client)| (client.peer == peer).then_some(id))
+                        .collect()
+                };
+                for &old_id in &superseded {
                     crate::diagnostic!(
                         "{}",
-                        serde_json::json!({"event":"connected","connection_id":connection})
+                        serde_json::json!({
+                            "event": "peer_reconnect_evict",
+                            "superseded_connection_id": old_id,
+                        })
                     );
+                    self.disconnect_inner(old_id, true);
                 }
-                Err(error) => crate::diagnostic!("connection rejected: {error:#}"),
-            },
+                match self.state.connect(peer.clone()) {
+                    Ok(connection) => {
+                        let direct_datagram = audio_datagram.zip(telemetry.clone());
+                        let direct_audio = crate::audio::DirectAudioTx::new(direct_datagram, audio);
+                        self.clients.insert(
+                            connection,
+                            Client {
+                                peer,
+                                events,
+                                media,
+                                persistent_video,
+                                audio: direct_audio,
+                                microphone,
+                                cancellation,
+                                telemetry,
+                            },
+                        );
+                        if self.clients.len() == 1 {
+                            // Reset codec to H.264 until the new peer explicitly
+                            // negotiates HEVC via Command::ConfigureVideo.
+                            self.media_routes
+                                .set_video_codec(anyremote_session::media::VideoCodec::H264);
+                        }
+                        // Keep already-attached virtual monitors live across
+                        // same-peer reconnect instead of unplugging/replugging.
+                        self.rebind_workspace_displays(&superseded, connection);
+                        let workspace_displays = self.open_workspace_displays(connection);
+                        let exclusive_session = self.workspace_drag
+                            || self
+                                .authority
+                                .remote_display_grant()
+                                .ok()
+                                .flatten()
+                                .is_some();
+                        self.control_event(
+                            connection,
+                            ServerEvent::Welcome {
+                                version: anyremote_session::PROTOCOL_VERSION,
+                                session_id: self.state.session_id(),
+                                connection_id: connection,
+                                window_close: self.authority.allowed(),
+                                window_mode_control: self.authority.allowed(),
+                                desktop_text: false,
+                                mapped_pointer_gestures: false,
+                                mapped_window_layout: self.authority.allowed(),
+                                workspace_displays,
+                                workspace_launch: workspace_displays,
+                                exclusive_session,
+                                tray_icons: self.desktop_authorized,
+                                hover_pointer: self.authority.allowed(),
+                                cursor_shape: self.authority.allowed(),
+                                clipboard_exchange: self.clipboard_exchange.enabled,
+                                clipboard_sync: self.clipboard_exchange.enabled
+                                    && !self.diagnostics,
+                                notifications: self.desktop_authorized,
+                                media_controls: self.desktop_authorized,
+                                window_occlusion: self.authority.allowed(),
+                                video_config: self.authority.allowed(),
+                                tray_audio: self.app_audio && self.desktop_authorized,
+                                pointer_input: self.authority.allowed(),
+                                client_telemetry: true,
+                                client_identity: true,
+                                video_codecs: self.video_codecs.clone(),
+                                host_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                                host_build: Some(env!("ANYREMOTE_BUILD_ID").to_owned()),
+                                app_audio: self.app_audio,
+                                app_audio_opus10: self.app_audio,
+                                session_audio: self.app_audio && self.desktop_authorized,
+                                microphone: self.microphone_endpoint.is_some()
+                                    || self.session_microphone.is_some(),
+                                microphone_session: self.session_microphone.is_some(),
+                            },
+                        );
+                        if self
+                            .session_microphone
+                            .as_ref()
+                            .is_some_and(|m| m.is_demanded())
+                        {
+                            self.control_event(
+                                connection,
+                                ServerEvent::MicrophoneDemand { active: true },
+                            );
+                        }
+                        self.control_event(connection, self.input_desktop_event());
+                        if let Some(revision) = self.announced_ready_revision() {
+                            self.control_event(
+                                connection,
+                                ServerEvent::InputDesktopReady { revision },
+                            );
+                        }
+                        if let Some(error) = &self.worker_error {
+                            self.control_event(
+                                connection,
+                                ServerEvent::Fault {
+                                    attachment: None,
+                                    error: error.clone(),
+                                },
+                            );
+                        }
+                        if self.desktop_authorized {
+                            self.tray.connect(connection);
+                        }
+                        self.sync_text_profile_lease();
+                        let _ = result.send((connection, superseded));
+                        crate::diagnostic!(
+                            "{}",
+                            serde_json::json!({"event":"connected","connection_id":connection})
+                        );
+                    }
+                    Err(error) => {
+                        if !superseded.is_empty()
+                            && let Err(restore_error) = self.restore_workspace_displays()
+                        {
+                            crate::diagnostic!(
+                                "workspace display restore after rejected reconnect: {restore_error:#}"
+                            );
+                        }
+                        crate::diagnostic!("connection rejected: {error:#}");
+                    }
+                }
+            }
             Message::Control {
                 connection,
                 request,
@@ -2700,6 +2739,10 @@ impl Runtime {
     }
 
     fn disconnect(&mut self, connection: u64) {
+        self.disconnect_inner(connection, false);
+    }
+
+    fn disconnect_inner(&mut self, connection: u64, preserve_twins: bool) {
         if self
             .clients
             .get(&connection)
@@ -2797,7 +2840,7 @@ impl Runtime {
         }
         self.state.disconnect(connection);
         self.sync_text_profile_lease();
-        if let Err(error) = self.restore_workspace_displays() {
+        if !preserve_twins && let Err(error) = self.restore_workspace_displays() {
             crate::diagnostic!("workspace display restore on disconnect: {error:#}");
         }
         self.sync_uac_target();

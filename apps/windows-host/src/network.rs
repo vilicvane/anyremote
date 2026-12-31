@@ -340,14 +340,25 @@ async fn client(
             result: reply,
         })
         .await?;
-    let id = response
+    let (id, superseded) = response
         .await
         .context("host rejected session registration")?;
-    live_connections
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, connection.clone());
+    let superseded_conns: Vec<_> = {
+        let mut live = live_connections.lock().unwrap_or_else(|e| e.into_inner());
+        let old = superseded
+            .iter()
+            .filter_map(|old_id| live.remove(old_id))
+            .collect();
+        live.insert(id, connection.clone());
+        old
+    };
+    for old_conn in superseded_conns {
+        old_conn.close(0_u32.into(), b"superseded by reconnect");
+    }
     if let Some(tracker) = &status_tracker {
+        for &old_id in &superseded {
+            tracker.client_disconnected(old_id);
+        }
         let closer_conn = connection.clone();
         tracker.client_connected(
             id,

@@ -751,46 +751,51 @@ fn capture(
                     last_active_capture = None;
                     return Ok(());
                 };
-                if !decision.resumed
-                    && !packet.discontinuity
-                    && let Some((prev_at, prev_qpc, prev_frames)) = last_active_capture
-                {
-                    let dt_ms = produced.saturating_duration_since(prev_at).as_millis() as u32;
-                    let qpc_err_ms = if packet.timestamp_valid && prev_qpc != 0 {
-                        let dq_ms = packet.qpc_100ns.saturating_sub(prev_qpc) as f64 / 10_000.0;
-                        let exp_ms = f64::from(prev_frames) / 48.0;
-                        (dq_ms - exp_ms).abs()
-                    } else {
-                        0.0
-                    };
-                    if dt_ms > 35 || qpc_err_ms > 5.0 {
-                        cap_stall_count = cap_stall_count.saturating_add(1);
-                        if last_cap_stall_log.is_none_or(|t| {
-                            produced.saturating_duration_since(t) >= Duration::from_secs(5)
-                        }) {
-                            last_cap_stall_log = Some(produced);
-                            crate::diagnostic!(
-                                "host_audio_capture_anomaly attachment={} generation={} count={} dt_ms={} qpc_err_ms={:.1} prev_frames={} frames={}",
-                                scope.attachment,
-                                scope.generation,
-                                cap_stall_count,
-                                dt_ms,
-                                qpc_err_ms,
-                                prev_frames,
-                                packet.frames,
-                            );
+                if decision.force_silent {
+                    last_active_capture = None;
+                } else {
+                    if !decision.resumed
+                        && !packet.discontinuity
+                        && let Some((prev_at, prev_qpc, prev_frames)) = last_active_capture
+                    {
+                        let dt_ms = produced.saturating_duration_since(prev_at).as_millis() as u32;
+                        let qpc_err_ms = if packet.timestamp_valid && prev_qpc != 0 {
+                            let dq_ms =
+                                packet.qpc_100ns.saturating_sub(prev_qpc) as f64 / 10_000.0;
+                            let exp_ms = f64::from(prev_frames) / 48.0;
+                            (dq_ms - exp_ms).abs()
+                        } else {
+                            0.0
+                        };
+                        if dt_ms > 35 || qpc_err_ms > 5.0 {
+                            cap_stall_count = cap_stall_count.saturating_add(1);
+                            if last_cap_stall_log.is_none_or(|t| {
+                                produced.saturating_duration_since(t) >= Duration::from_secs(5)
+                            }) {
+                                last_cap_stall_log = Some(produced);
+                                crate::diagnostic!(
+                                    "host_audio_capture_anomaly attachment={} generation={} count={} dt_ms={} qpc_err_ms={:.1} prev_frames={} frames={}",
+                                    scope.attachment,
+                                    scope.generation,
+                                    cap_stall_count,
+                                    dt_ms,
+                                    qpc_err_ms,
+                                    prev_frames,
+                                    packet.frames,
+                                );
+                            }
                         }
                     }
+                    last_active_capture = Some((
+                        produced,
+                        if packet.timestamp_valid {
+                            packet.qpc_100ns
+                        } else {
+                            0
+                        },
+                        packet.frames,
+                    ));
                 }
-                last_active_capture = Some((
-                    produced,
-                    if packet.timestamp_valid {
-                        packet.qpc_100ns
-                    } else {
-                        0
-                    },
-                    packet.frames,
-                ));
                 if packet.discontinuity && !decision.resumed {
                     discontinuity_count = discontinuity_count.saturating_add(1);
                     if last_discontinuity_log

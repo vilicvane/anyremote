@@ -843,3 +843,72 @@ fn a_new_fifo_view_cannot_keep_an_older_pending_intent_alive() {
         },
     );
 }
+
+#[test]
+fn same_peer_reconnect_evicts_stale_views_and_preserves_other_peers() {
+    run(
+        "same_peer_reconnect_evicts_stale_views_and_preserves_other_peers",
+        || {
+            let mut fixture = Fixture::new();
+            let old_conn = fixture.connection;
+            let root_id = fixture.targets[0].id().value();
+            fixture.host.clients.get_mut(&old_conn).unwrap().peer = "peer-alpha".into();
+            assert!(fixture.host.check_window_attach(root_id).is_err());
+
+            // A different peer does NOT evict `old_conn` or its views.
+            let (other_tx, _other_rx) = mpsc::channel(64);
+            let (other_reply, mut other_res) = oneshot::channel();
+            fixture.host.message(Message::Connect {
+                peer: "peer-beta".into(),
+                events: other_tx.into(),
+                media: mpsc::channel(1).0,
+                persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                audio: mpsc::channel(1).0,
+                audio_datagram: None,
+                microphone: tokio::sync::watch::channel(None).0,
+                cancellation: Cancellation::new().unwrap(),
+                telemetry: None,
+                result: other_reply,
+            });
+            let (other_conn, other_superseded) = other_res.try_recv().unwrap();
+            assert!(other_superseded.is_empty());
+            assert!(fixture.host.clients.contains_key(&old_conn));
+            assert!(fixture.host.clients.contains_key(&other_conn));
+            assert_eq!(fixture.host.state.snapshot().attachments.len(), 1);
+
+            // Reconnecting with the exact same peer immediately evicts `old_conn`,
+            // retires its views, and unlocks the window for immediate attach.
+            let (new_tx, mut new_rx) = mpsc::channel(64);
+            let (new_reply, mut new_res) = oneshot::channel();
+            fixture.host.message(Message::Connect {
+                peer: "peer-alpha".into(),
+                events: new_tx.into(),
+                media: mpsc::channel(1).0,
+                persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                audio: mpsc::channel(1).0,
+                audio_datagram: None,
+                microphone: tokio::sync::watch::channel(None).0,
+                cancellation: Cancellation::new().unwrap(),
+                telemetry: None,
+                result: new_reply,
+            });
+            let (new_conn, superseded) = new_res.try_recv().unwrap();
+            assert_eq!(superseded, vec![old_conn]);
+            assert!(!fixture.host.clients.contains_key(&old_conn));
+            assert!(fixture.host.clients.contains_key(&new_conn));
+            assert!(fixture.host.clients.contains_key(&other_conn));
+            assert!(fixture.host.parallel.parked.is_empty());
+            assert!(fixture.host.state.snapshot().attachments.is_empty());
+            assert!(fixture.host.check_window_attach(root_id).is_ok());
+
+            // Late Message::Disconnect from the evicted old task is an idempotent no-op.
+            fixture.host.message(Message::Disconnect {
+                connection: old_conn,
+            });
+            assert!(fixture.host.clients.contains_key(&new_conn));
+            let welcome = std::iter::from_fn(|| new_rx.try_recv().ok())
+                .any(|out| matches!(out, Outbound::Control(ServerEvent::Welcome { connection_id, .. }) if connection_id == new_conn));
+            assert!(welcome);
+        },
+    );
+}

@@ -513,10 +513,12 @@ mod actor {
             .collect()
     }
     pub(super) fn connect(runtime: &mut Runtime) -> (u64, mpsc::Receiver<Outbound>) {
+        static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let peer_num = NEXT_PEER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (events, mut received) = mpsc::channel(16);
         let (result, mut connection) = oneshot::channel();
         runtime.message(Message::Connect {
-            peer: "own Shell actor fixture".into(),
+            peer: format!("own Shell actor fixture-{peer_num}"),
             events: events.into(),
             media: mpsc::channel(1).0,
             persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -528,7 +530,7 @@ mod actor {
             result,
         });
         drain(&mut received);
-        (connection.try_recv().unwrap(), received)
+        (connection.try_recv().unwrap().0, received)
     }
     pub(super) fn list(
         runtime: &mut Runtime,

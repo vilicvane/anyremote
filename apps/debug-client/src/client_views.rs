@@ -1969,6 +1969,16 @@ impl Client {
                 // surface. Keep early media queued until selection sizes the HWND.
                 continue;
             }
+            let source_capturable = match attachment.target {
+                anyremote_session::ViewTarget::Desktop { .. } => true,
+                anyremote_session::ViewTarget::Window { window_id, .. } => self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == window_id)
+                    .is_none_or(|w| w.visible && !w.minimized),
+            };
+            view.video.set_source_capturable(source_capturable);
             let update = view
                 .video
                 .tick(Some(attachment), &view.viewer, view.parked_presentation)

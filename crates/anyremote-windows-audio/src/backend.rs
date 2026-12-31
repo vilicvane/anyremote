@@ -3,17 +3,14 @@ use std::{
     ffi::c_void,
     mem::{ManuallyDrop, size_of},
     sync::{Arc, Mutex, OnceLock, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, ERROR_FILE_NOT_FOUND,
-            ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
+        Foundation::{CloseHandle, E_INVALIDARG, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::*,
         System::{
-            Com::{BLOB, StructuredStorage::*},
+            Com::{BLOB, CoTaskMemFree, StructuredStorage::*},
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Threading::*,
             Variant::VT_BLOB,
@@ -26,6 +23,126 @@ use windows::{
 /// capture still wakes every native ~10 ms engine quantum (zero added latency),
 /// while providing ample safety headroom against host CPU preemption spikes.
 const LOOPBACK_BUFFER_100NS: i64 = 1_000_000;
+/// Idle detection delay before synthesizing trailing silence when a shared
+/// render endpoint stops signaling loopback events on pause/stop.
+const LOOPBACK_IDLE_DETECT: Duration = Duration::from_millis(25);
+/// Cadence and frame count (10 ms @ 48 kHz) for synthetic loopback silence-tail
+/// packets so host `SilenceGate` hangover completes in real time ahead of the
+/// client's buffer drain even under 15.6 ms quantized Windows timer ticks.
+const LOOPBACK_SYNTH_FRAMES: u32 = 480;
+const LOOPBACK_SYNTH_INTERVAL: Duration = Duration::from_millis(10);
+/// 250 ms of trailing silence covers host `SilenceGate` hangover (200 ms) plus
+/// any unfinished Opus frame and the suppression transition packet, after which
+/// the capture loop returns to `INFINITE` wait (0% idle CPU).
+const LOOPBACK_IDLE_FLUSH_FRAMES: u32 = 12_000;
+
+/// Two-stage idle-silence flusher for WASAPI render-endpoint loopback capture.
+///
+/// Classic `AUDCLNT_STREAMFLAGS_LOOPBACK | EVENTCALLBACK` stops signaling when
+/// the last render stream pauses. Without flushing trailing silence, host
+/// `SilenceGate` never completes its hangover tail and the client drains on
+/// active audio, triggering a false underrun on pause.
+struct IdleFlusher {
+    enabled: bool,
+    trailing_silent_frames: u32,
+    last_real_packet_at: Option<Instant>,
+    next_synth_at: Option<Instant>,
+    emitted_synthetic: bool,
+}
+
+impl IdleFlusher {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            // Start already flushed so cold-start idle sleeps with INFINITE (0% CPU).
+            trailing_silent_frames: LOOPBACK_IDLE_FLUSH_FRAMES,
+            last_real_packet_at: None,
+            next_synth_at: None,
+            emitted_synthetic: false,
+        }
+    }
+
+    fn on_real_packet(&mut self, frames: u32, flags: &mut u32, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        if self.emitted_synthetic {
+            // Returning mid-hangover after synthetic zeros: tag discontinuity so
+            // downstream encoders reset cleanly instead of splicing across a pause.
+            *flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+            self.emitted_synthetic = false;
+        }
+        self.next_synth_at = None;
+        self.last_real_packet_at = Some(now);
+        if *flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+            self.trailing_silent_frames = self.trailing_silent_frames.saturating_add(frames);
+        } else {
+            self.trailing_silent_frames = 0;
+        }
+    }
+
+    fn wait_timeout_ms(&self, now: Instant) -> u32 {
+        if !self.enabled || self.trailing_silent_frames >= LOOPBACK_IDLE_FLUSH_FRAMES {
+            return INFINITE;
+        }
+        let deadline = self
+            .next_synth_at
+            .or_else(|| self.last_real_packet_at.map(|t| t + LOOPBACK_IDLE_DETECT));
+        match deadline {
+            None => INFINITE,
+            Some(at) => {
+                let remaining = at.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    0
+                } else {
+                    remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+                }
+            }
+        }
+    }
+
+    fn due_synthetic_packets(&mut self, now: Instant) -> u32 {
+        if !self.enabled || self.trailing_silent_frames >= LOOPBACK_IDLE_FLUSH_FRAMES {
+            self.next_synth_at = None;
+            return 0;
+        }
+        let mut next = match self.next_synth_at {
+            Some(at) => at,
+            None => match self.last_real_packet_at {
+                Some(t) if now >= t + LOOPBACK_IDLE_DETECT => t + LOOPBACK_IDLE_DETECT,
+                _ => return 0,
+            },
+        };
+        let mut count = 0u32;
+        while now >= next && self.trailing_silent_frames < LOOPBACK_IDLE_FLUSH_FRAMES && count < 4 {
+            count += 1;
+            self.trailing_silent_frames = self
+                .trailing_silent_frames
+                .saturating_add(LOOPBACK_SYNTH_FRAMES);
+            self.emitted_synthetic = true;
+            next += LOOPBACK_SYNTH_INTERVAL;
+        }
+        self.next_synth_at =
+            (self.trailing_silent_frames < LOOPBACK_IDLE_FLUSH_FRAMES).then_some(next);
+        count
+    }
+}
+
+/// Queries the native engine mix sample rate for an initialized `IAudioClient`.
+/// Returns `None` on virtual devices (such as `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`)
+/// that do not expose `GetMixFormat`.
+unsafe fn client_mix_rate(client: &IAudioClient) -> Option<u32> {
+    // SAFETY: read-only mix-format query on a live client; freed via CoTaskMemFree.
+    let ptr = unsafe { client.GetMixFormat() }.ok()?;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: non-null WAVEFORMATEX allocated by WASAPI.
+    let rate = unsafe { std::ptr::addr_of!((*ptr).nSamplesPerSec).read_unaligned() };
+    // SAFETY: buffer allocated by GetMixFormat.
+    unsafe { CoTaskMemFree(Some(ptr.cast())) };
+    Some(rate)
+}
 
 type AvSetMmThreadCharacteristicsWFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> *mut c_void;
 type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(*mut c_void) -> i32;
@@ -396,22 +513,6 @@ fn activate_process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IA
         .context("process loopback activation result")
 }
 
-fn is_process_loopback_unsupported(error: &anyhow::Error) -> bool {
-    let Some(win_err) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<windows::core::Error>())
-    else {
-        return false;
-    };
-    let code = win_err.code();
-    code == E_INVALIDARG
-        || code == E_NOTIMPL
-        || code == E_NOINTERFACE
-        || code == ERROR_NOT_FOUND.to_hresult()
-        || code == ERROR_FILE_NOT_FOUND.to_hresult()
-        || code == ERROR_NOT_SUPPORTED.to_hresult()
-}
-
 // Device callbacks only signal an event. COM registration is owned by the
 // capture thread and removed before releasing the notification interface.
 #[implement(IMMNotificationClient)]
@@ -546,6 +647,14 @@ pub struct Capture {
     ready: Event,
     target: Option<HANDLE>,
     device_watch: Option<DeviceWatch>,
+    /// True when WASAPI `AUTOCONVERTPCM` resamples a non-48 kHz hardware device
+    /// (e.g. 44.1 kHz RDP `Remote Audio` or 16 kHz Bluetooth HFP mic). In that
+    /// mode `pu64DevicePosition` advances in native device frames (e.g. +441)
+    /// rather than 48 kHz output frames (+480), so we normalize it to 0.
+    normalize_device_position: bool,
+    /// True for render-endpoint loopback captures that stop signaling when
+    /// playback pauses and need bounded idle-silence flushing.
+    endpoint_loopback: bool,
     pub endpoint_info: Option<EndpointInfo>,
 }
 impl Capture {
@@ -582,6 +691,8 @@ impl Capture {
                 ready,
                 target: Some(target),
                 device_watch: None,
+                normalize_device_position: true,
+                endpoint_loopback: false,
                 endpoint_info: None,
             })
         })();
@@ -634,16 +745,16 @@ impl Capture {
     unsafe fn init_loopback_client(
         client: IAudioClient,
         device_watch: Option<DeviceWatch>,
-        extra_flags: u32,
+        endpoint_loopback: bool,
     ) -> Result<Self> {
         // SAFETY: caller supplies a freshly activated `IAudioClient` on this MTA thread.
         unsafe {
+            let normalize_device_position = client_mix_rate(&client) != Some(RATE);
             Self::initialize_loopback_buffer(
                 &client,
                 AUDCLNT_STREAMFLAGS_LOOPBACK
                     | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | extra_flags,
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             )?;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
@@ -655,13 +766,21 @@ impl Capture {
                 ready,
                 target: None,
                 device_watch,
+                normalize_device_position,
+                endpoint_loopback,
                 endpoint_info: None,
             })
         }
     }
 
-    /// Standard WASAPI endpoint loopback fallback for Windows 10 builds (< 20348)
-    /// that do not implement `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`.
+    /// Standard WASAPI render-endpoint loopback (`eRender`, `eConsole`).
+    ///
+    /// Preferred for session-wide loopback on both Windows 10 and Windows 11:
+    /// unlike `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` (which hard-caps its ring
+    /// to a single 10 ms / 480-frame packet and excludes child apps launched by
+    /// `anyremote-windows-host.exe`), endpoint loopback allocates a true 100 ms
+    /// (4,800-frame) kernel ring, captures all session apps including host-launched
+    /// children, and installs a `DeviceWatch` to reopen seamlessly on endpoint swap.
     unsafe fn start_default_render_loopback() -> Result<Self> {
         use windows::Win32::System::Com::*;
         // SAFETY: MTA is initialized by the caller; COM objects stay owned for setup.
@@ -670,32 +789,26 @@ impl Capture {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
-                .context("default render endpoint for loopback fallback")?;
+                .context("default render endpoint for loopback")?;
             let device_watch = DeviceWatch::new(enumerator, &device, true, eRender, eConsole)?;
             let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
-            Self::init_loopback_client(
-                client,
-                Some(device_watch),
-                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            )
-            .context("initialize default render loopback capture")
+            Self::init_loopback_client(client, Some(device_watch), true)
+                .context("initialize default render loopback capture")
         }
     }
 
     pub fn start_session_loopback() -> Result<Self> {
         // SAFETY: client, format and event remain owned; GetService and Start precede publishing the complete capture.
         unsafe {
-            match activate_session_loopback() {
-                Ok(client) => Self::init_loopback_client(client, None, 0)
-                    .context("initialize session loopback capture"),
-                Err(error) if is_process_loopback_unsupported(&error) => {
-                    Self::start_default_render_loopback().with_context(|| {
+            match Self::start_default_render_loopback() {
+                Ok(capture) => Ok(capture),
+                Err(default_err) => activate_session_loopback()
+                    .and_then(|client| Self::init_loopback_client(client, None, false))
+                    .with_context(|| {
                         format!(
-                            "default render loopback fallback failed after process loopback error: {error:#}"
+                            "session loopback failed after default render loopback error ({default_err:#})"
                         )
-                    })
-                }
-                Err(error) => Err(error),
+                    }),
             }
         }
     }
@@ -738,6 +851,7 @@ impl Capture {
             )?;
             let (client, endpoint_info) =
                 open_endpoint(&device, processing).context("initialize microphone capture")?;
+            let normalize_device_position = endpoint_info.mix_format.rate != RATE;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
             let capture = client.GetService()?;
@@ -748,6 +862,8 @@ impl Capture {
                 ready,
                 target: None,
                 device_watch: Some(device_watch),
+                normalize_device_position,
+                endpoint_loopback: false,
                 endpoint_info: Some(endpoint_info),
             })
         }
@@ -828,23 +944,26 @@ impl Capture {
         mut consume: impl FnMut(&mut S) -> Result<bool>,
     ) -> Result<crate::StopReason> {
         let _boost = AudioThreadBoost::enter();
+        let mut idle_flusher = IdleFlusher::new(self.endpoint_loopback);
+        let mut handles = Vec::with_capacity(4);
+        handles.push(stop);
+        let target_index = self.target.map(|target| {
+            let i = handles.len() as u32;
+            handles.push(target);
+            i
+        });
+        let device_index = self.device_watch.as_ref().map(|watch| {
+            let i = handles.len() as u32;
+            handles.push(watch.changed.handle());
+            i
+        });
+        let ready_index = handles.len() as u32;
+        handles.push(self.ready.handle());
         // SAFETY: all waited handles are owned for this call; each WASAPI buffer is validated, copied and released before invoking user code.
         unsafe {
             loop {
-                let mut handles = vec![stop];
-                let target_index = self.target.map(|target| {
-                    let i = handles.len() as u32;
-                    handles.push(target);
-                    i
-                });
-                let device_index = self.device_watch.as_ref().map(|watch| {
-                    let i = handles.len() as u32;
-                    handles.push(watch.changed.handle());
-                    i
-                });
-                let ready_index = handles.len() as u32;
-                handles.push(self.ready.handle());
-                let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                let wait_ms = idle_flusher.wait_timeout_ms(Instant::now());
+                let wait = WaitForMultipleObjects(&handles, false, wait_ms);
                 if wait == WAIT_OBJECT_0 {
                     return Ok(crate::StopReason::Cancelled);
                 }
@@ -855,7 +974,36 @@ impl Capture {
                 if exited {
                     return Ok(crate::StopReason::ProcessExited);
                 }
-                if wait.0 != WAIT_OBJECT_0.0 + ready_index {
+                if wait == WAIT_TIMEOUT {
+                    // Drain any queued real packets first in case WASAPI woke concurrently.
+                    if self.capture.GetNextPacketSize()? == 0 {
+                        let synth_count = idle_flusher.due_synthetic_packets(Instant::now());
+                        let synth_flags = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+                            | AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32;
+                        for _ in 0..synth_count {
+                            copy_buffer(
+                                state,
+                                std::ptr::null(),
+                                LOOPBACK_SYNTH_FRAMES,
+                                synth_flags,
+                                0,
+                                0,
+                            )?;
+                            if !consume(state)? {
+                                return Ok(crate::StopReason::ConsumerStopped);
+                            }
+                            if WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 {
+                                return Ok(crate::StopReason::Cancelled);
+                            }
+                            if self.device_watch.as_ref().is_some_and(|w| {
+                                WaitForSingleObject(w.changed.handle(), 0) == WAIT_OBJECT_0
+                            }) {
+                                return Ok(crate::StopReason::DeviceChanged);
+                            }
+                        }
+                        continue;
+                    }
+                } else if wait.0 != WAIT_OBJECT_0.0 + ready_index {
                     return Err(windows::core::Error::from_thread()).context("wait for audio");
                 }
                 while self.capture.GetNextPacketSize()? != 0 {
@@ -868,6 +1016,10 @@ impl Capture {
                         Some(&mut device_position),
                         Some(&mut qpc_100ns),
                     )?;
+                    idle_flusher.on_real_packet(frames, &mut flags, Instant::now());
+                    if self.normalize_device_position {
+                        device_position = 0;
+                    }
                     let result =
                         copy_buffer(state, data, frames, flags, device_position, qpc_100ns);
                     self.capture.ReleaseBuffer(frames)?;
@@ -1064,29 +1216,101 @@ mod tests {
     }
 
     #[test]
-    fn process_loopback_unsupported_matches_capability_errors_only() {
-        use windows::Win32::Foundation::E_ACCESSDENIED;
-        for hr in [
-            E_INVALIDARG,
-            E_NOTIMPL,
-            E_NOINTERFACE,
-            ERROR_NOT_FOUND.to_hresult(),
-            ERROR_FILE_NOT_FOUND.to_hresult(),
-            ERROR_NOT_SUPPORTED.to_hresult(),
-        ] {
-            let err = anyhow::Error::from(windows::core::Error::from_hresult(hr))
-                .context("process loopback activation result");
-            assert!(
-                is_process_loopback_unsupported(&err),
-                "expected 0x{:08X} to trigger loopback fallback",
-                hr.0 as u32
-            );
+    fn idle_flusher_cold_start_and_active_audio_behavior() {
+        let t0 = Instant::now();
+        let mut disabled = IdleFlusher::new(false);
+        assert_eq!(disabled.wait_timeout_ms(t0), INFINITE);
+        let mut flags = 0u32;
+        disabled.on_real_packet(480, &mut flags, t0);
+        assert_eq!(disabled.wait_timeout_ms(t0), INFINITE);
+        assert_eq!(
+            disabled.due_synthetic_packets(t0 + Duration::from_secs(1)),
+            0
+        );
+
+        let mut flusher = IdleFlusher::new(true);
+        // Cold-start sleeps infinitely (0% idle CPU) until audio actually plays.
+        assert_eq!(flusher.wait_timeout_ms(t0), INFINITE);
+        assert_eq!(
+            flusher.due_synthetic_packets(t0 + Duration::from_secs(1)),
+            0
+        );
+
+        // Active non-silent packet arms the 25 ms idle detector.
+        flusher.on_real_packet(480, &mut flags, t0);
+        assert_eq!(flags, 0);
+        assert_eq!(
+            flusher.wait_timeout_ms(t0),
+            LOOPBACK_IDLE_DETECT.as_millis() as u32
+        );
+        // Another real packet arriving at 10 ms resets the detector without synthesizing.
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(flusher.due_synthetic_packets(t1), 0);
+        flusher.on_real_packet(480, &mut flags, t1);
+        assert_eq!(flags, 0);
+        assert_eq!(
+            flusher.wait_timeout_ms(t1),
+            LOOPBACK_IDLE_DETECT.as_millis() as u32
+        );
+    }
+
+    #[test]
+    fn idle_flusher_flushes_trailing_silence_under_quantized_ticks_then_sleeps() {
+        let t0 = Instant::now();
+        let mut flusher = IdleFlusher::new(true);
+        let mut active_flags = 0u32;
+        flusher.on_real_packet(480, &mut active_flags, t0);
+
+        // One real silent packet (480 frames) arrives before WASAPI goes quiet.
+        let mut silent_flags = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+        let t1 = t0 + Duration::from_millis(10);
+        flusher.on_real_packet(480, &mut silent_flags, t1);
+
+        // Advance past idle detect and simulate coarse 16 ms Windows timer ticks.
+        let mut now = t1 + LOOPBACK_IDLE_DETECT;
+        let mut emitted = 0u32;
+        for _ in 0..40 {
+            let count = flusher.due_synthetic_packets(now);
+            assert!(count <= 4, "per-tick synthetic burst must stay bounded");
+            emitted += count;
+            if flusher.wait_timeout_ms(now) == INFINITE {
+                break;
+            }
+            now += Duration::from_millis(16);
         }
-        let denied = anyhow::Error::from(windows::core::Error::from_hresult(E_ACCESSDENIED))
-            .context("process loopback activation result");
-        assert!(!is_process_loopback_unsupported(&denied));
-        let deadline = anyhow::anyhow!("audio activation deadline");
-        assert!(!is_process_loopback_unsupported(&deadline));
+
+        // 480 real silent frames + 24 synthetic packets (11,520 frames) = 12,000 frames (250 ms).
+        assert_eq!(emitted, 24);
+        assert_eq!(flusher.wait_timeout_ms(now), INFINITE);
+        assert_eq!(
+            flusher.due_synthetic_packets(now + Duration::from_secs(1)),
+            0
+        );
+    }
+
+    #[test]
+    fn idle_flusher_tags_discontinuity_on_mid_hangover_resume() {
+        let t0 = Instant::now();
+        let mut flusher = IdleFlusher::new(true);
+        let mut flags = 0u32;
+        flusher.on_real_packet(480, &mut flags, t0);
+
+        let t_idle = t0 + LOOPBACK_IDLE_DETECT;
+        assert_eq!(flusher.due_synthetic_packets(t_idle), 1);
+        assert_ne!(flusher.wait_timeout_ms(t_idle), INFINITE);
+
+        // Real audio resumes mid-hangover: must tag DATA_DISCONTINUITY once.
+        let mut resume_flags = 0u32;
+        flusher.on_real_packet(480, &mut resume_flags, t_idle + Duration::from_millis(5));
+        assert_ne!(
+            resume_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32,
+            0
+        );
+
+        // Next real packet carries no discontinuity.
+        let mut next_flags = 0u32;
+        flusher.on_real_packet(480, &mut next_flags, t_idle + Duration::from_millis(15));
+        assert_eq!(next_flags, 0);
     }
 
     #[test]

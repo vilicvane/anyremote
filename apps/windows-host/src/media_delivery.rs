@@ -238,6 +238,9 @@ impl<S> MediaDelivery<S> {
     pub fn request_keyframe(&mut self) {
         self.state.request_keyframe();
     }
+    pub fn forcing_keyframe(&self) -> bool {
+        self.state.force_keyframe
+    }
     pub fn set_max_in_flight(&mut self, limit: u8) {
         self.state.set_max_in_flight(limit);
     }

@@ -7,19 +7,26 @@ use anyhow::{Context, Result, ensure};
 use anyremote_windows_control::TrackedWindow;
 use std::{
     mem::size_of,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, SIZE},
         Graphics::Gdi::*,
-        System::Threading::{
-            GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+        Storage::EnhancedStorage::PKEY_AppUserModel_RelaunchIconResource,
+        System::{
+            Environment::ExpandEnvironmentStringsW,
+            Threading::{
+                GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
         },
         UI::{
             Shell::{
                 FOLDERID_AppsFolder, IShellItemImageFactory, KF_FLAG_DONT_VERIFY,
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
                 SHCreateItemFromParsingName, SHCreateItemInKnownFolder, SHDefExtractIconW,
                 SIIGBF_ICONONLY,
             },
@@ -31,6 +38,8 @@ use windows::{
 
 const MESSAGE_BUDGET: Duration = Duration::from_millis(150);
 const MAX_EDGE: u32 = 256;
+const MAX_RELAUNCH_ICON_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ICON_LOCATION_CHARS: usize = 32768;
 
 mod executable;
 pub(crate) use executable::read_executable;
@@ -57,6 +66,13 @@ pub(crate) fn read(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
         current_thread != snapshot.thread_id,
         "icon query requires a separate worker thread"
     );
+    // Match Windows Explorer taskbar precedence: an explicit per-window
+    // PKEY_AppUserModel_RelaunchIconResource (used by multi-profile browsers,
+    // PWAs, and Shell-integrated apps) takes priority over WM_GETICON.
+    if let Some(icon) = relaunch_icon_resource(target, edge)? {
+        target.validate()?;
+        return Ok(Some(icon));
+    }
     let deadline = Instant::now() + MESSAGE_BUDGET;
     let mut owned = None;
     let mut from_big_message = false;
@@ -424,14 +440,189 @@ fn process_icon(target: &TrackedWindow, pid: u32, edge: u32) -> Result<Option<Ow
 }
 
 fn extract_file(path: &[u16], edge: u32) -> Option<OwnedIcon> {
-    let mut icon = HICON::default();
-    // SAFETY: default PE/icon extraction receives a terminated path from the
-    // authorized source, without executing the image or a shell extension.
-    let result =
-        unsafe { SHDefExtractIconW(PCWSTR(path.as_ptr()), 0, 0, Some(&mut icon), None, edge) };
-    let owned = (!icon.is_invalid()).then_some(OwnedIcon(icon));
-    // Missing/unreadable executable resources are an unavailable fallback.
-    if result.is_ok() { owned } else { None }
+    extract_file_index(path, 0, edge)
+}
+
+fn extract_file_index(path: &[u16], index: i32, edge: u32) -> Option<OwnedIcon> {
+    let try_extract = |idx: i32| -> Option<OwnedIcon> {
+        let mut icon = HICON::default();
+        // SAFETY: default PE/icon extraction receives a terminated path from the
+        // authorized source, without executing the image or a shell extension.
+        let result = unsafe {
+            SHDefExtractIconW(PCWSTR(path.as_ptr()), idx, 0, Some(&mut icon), None, edge)
+        };
+        let owned = (!icon.is_invalid()).then_some(OwnedIcon(icon));
+        if result.is_ok() { owned } else { None }
+    };
+    if let Some(icon) = try_extract(index) {
+        return Some(icon);
+    }
+    // Win32 treats iIndex == -1 as a sentinel for icon counting rather than
+    // resource ID 1; fall back to index 0 when -1 returns no icon handle.
+    if index == -1 {
+        return try_extract(0);
+    }
+    None
+}
+
+/// Parses a Windows icon location string (`"path",index`, `path,index`, or `path`)
+/// without invoking mutable Shell path APIs. Preserves commas inside quoted paths.
+fn parse_icon_location(raw: &str) -> Option<(String, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ICON_LOCATION_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let close = after_open.find('"')?;
+        let path = &after_open[..close];
+        if path.is_empty() {
+            return None;
+        }
+        let rest = after_open[close + 1..].trim();
+        if rest.is_empty() {
+            if !is_allowed_icon_resource_extension(Path::new(path))
+                && let Some((inner, right)) = path.rsplit_once(',')
+                && let Ok(index) = right.trim().parse::<i32>()
+            {
+                let inner_path = inner.trim();
+                if !inner_path.is_empty() {
+                    return Some((inner_path.to_owned(), index));
+                }
+            }
+            return Some((path.to_owned(), 0));
+        }
+        let idx = rest.strip_prefix(',')?.trim();
+        let index = idx.parse::<i32>().ok()?;
+        return Some((path.to_owned(), index));
+    }
+    if let Some((left, right)) = trimmed.rsplit_once(',')
+        && let Ok(index) = right.trim().parse::<i32>()
+    {
+        let path = left.trim();
+        if path.is_empty() || path.contains('"') {
+            return None;
+        }
+        return Some((path.to_owned(), index));
+    }
+    if trimmed.contains('"') {
+        return None;
+    }
+    Some((trimmed.to_owned(), 0))
+}
+
+fn expand_env_vars(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_owned());
+    }
+    let wide: Vec<u16> = raw.encode_utf16().chain(Some(0)).collect();
+    if wide.len() > MAX_ICON_LOCATION_CHARS {
+        return None;
+    }
+    // SAFETY: read-only size query on a NUL-terminated UTF-16 string.
+    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None) };
+    if needed == 0 || needed as usize > MAX_ICON_LOCATION_CHARS {
+        return None;
+    }
+    let mut out = vec![0u16; needed as usize];
+    // SAFETY: `out` has the exact UTF-16 capacity reported by the size query.
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut out)) };
+    if written == 0 || written as usize > out.len() {
+        return None;
+    }
+    let end = out[..written as usize]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(written as usize);
+    let expanded = String::from_utf16(&out[..end]).ok()?;
+    if expanded.is_empty() || expanded.contains('%') || expanded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(expanded)
+}
+
+fn is_allowed_icon_resource_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("ico")
+            || ext.eq_ignore_ascii_case("exe")
+            || ext.eq_ignore_ascii_case("dll")
+            || ext.eq_ignore_ascii_case("mun")
+            || ext.eq_ignore_ascii_case("icl")
+    })
+}
+
+fn resolve_relaunch_icon_path(raw: &str) -> Option<(PathBuf, i32)> {
+    let (raw_path, index) = parse_icon_location(raw)?;
+    let expanded = expand_env_vars(&raw_path)?;
+    let path = PathBuf::from(expanded);
+    if !is_allowed_icon_resource_extension(&path) || !crate::local_executable::lexical(&path) {
+        return None;
+    }
+    Some((path, index))
+}
+
+fn read_window_relaunch_icon_resource_string(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Option<String> {
+    // SAFETY: read-only Shell property query for an already-authorized top-level HWND.
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    // SAFETY: `store` is live and `PKEY_AppUserModel_RelaunchIconResource` is static.
+    let value = unsafe { store.GetValue(&PKEY_AppUserModel_RelaunchIconResource) }.ok()?;
+    if value.is_empty() {
+        return None;
+    }
+    let text = value.to_string();
+    let trimmed = text.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= MAX_ICON_LOCATION_CHARS
+        && !trimmed.chars().any(char::is_control))
+    .then(|| trimmed.to_owned())
+}
+
+fn relaunch_icon_resource(target: &TrackedWindow, edge: u32) -> Result<Option<Icon>> {
+    target.validate()?;
+    let Some(raw) = read_window_relaunch_icon_resource_string(target.hwnd()) else {
+        return Ok(None);
+    };
+    target.validate()?;
+    let Some((path, index)) = resolve_relaunch_icon_path(&raw) else {
+        return Ok(None);
+    };
+    // Pin the full local directory chain and leaf file on a fixed drive so
+    // untrusted window properties cannot leak NTLM credentials to UNC paths
+    // or swap symlinks/junctions between check and extraction.
+    let Some(pins) = crate::local_executable::retain(&path, false, true) else {
+        return Ok(None);
+    };
+    let Some(length) = pins
+        .last()
+        .and_then(|file| file.metadata().ok())
+        .map(|m| m.len())
+    else {
+        return Ok(None);
+    };
+    if length == 0 || length > MAX_RELAUNCH_ICON_BYTES {
+        return Ok(None);
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if let Some(icon) = extract_file_index(&wide, index, edge) {
+        let render_edge = icon_native_edge(&icon)
+            .map(|native| native.clamp(16, edge))
+            .unwrap_or(edge);
+        if let Ok(Some(pixels)) = rasterize(&icon, render_edge) {
+            target.validate()?;
+            return Ok(Some(pixels));
+        }
+    }
+    if index == 0
+        && let Ok(Some(pixels)) = read_shell_file_icon_wide(&wide, edge)
+    {
+        target.validate()?;
+        return Ok(Some(pixels));
+    }
+    Ok(None)
 }
 
 struct Process(HANDLE);

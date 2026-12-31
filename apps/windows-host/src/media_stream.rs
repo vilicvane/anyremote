@@ -649,6 +649,13 @@ impl MediaStream {
         self.delivery.request_keyframe();
     }
 
+    /// True when the window family currently has no visible/capturable surfaces
+    /// (for example minimized or hidden) and a keyframe is already armed for
+    /// the first frame after restore, so duplicate keyframe requests are no-ops.
+    pub fn is_uncapturable_empty(&self) -> bool {
+        self.order.is_empty() && self.delivery.forcing_keyframe()
+    }
+
     pub fn refresh_frame(&mut self) {
         self.delivery.dirty(true);
     }

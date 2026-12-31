@@ -117,6 +117,12 @@ impl WorkerStream {
             Self::Monitor(s) => s.request_keyframe(),
         }
     }
+    fn is_uncapturable_empty(&self) -> bool {
+        match self {
+            Self::Window(s) => s.is_uncapturable_empty(),
+            Self::Monitor(_) => false,
+        }
+    }
     fn refresh_frame(&mut self) {
         match self {
             Self::Window(s) => s.refresh_frame(),
@@ -744,6 +750,7 @@ impl Worker {
                 if let Some(configured) = &mut self.configured
                     && configured.spec.identity.id == attachment
                     && let Some(stream) = &mut configured.stream
+                    && !stream.is_uncapturable_empty()
                 {
                     crate::diagnostic!(
                         "media_worker_keyframe invalidated={} {}",

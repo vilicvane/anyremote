@@ -386,3 +386,149 @@ fn same_ui_thread_is_rejected_before_any_window_message() {
         );
     }
 }
+
+#[test]
+fn parse_icon_location_handles_quotes_commas_indices_and_rejects_malformed() {
+    assert_eq!(
+        parse_icon_location(
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Google Profile.ico,0"
+        ),
+        Some((
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Google Profile.ico"
+                .to_owned(),
+            0
+        ))
+    );
+    assert_eq!(
+        parse_icon_location(r#""C:\Users\Doe, John\Google Profile.ico",0"#),
+        Some((r"C:\Users\Doe, John\Google Profile.ico".to_owned(), 0))
+    );
+    assert_eq!(
+        parse_icon_location(r"C:\Windows\System32\shell32.dll,-16739"),
+        Some((r"C:\Windows\System32\shell32.dll".to_owned(), -16739))
+    );
+    assert_eq!(
+        parse_icon_location(r"C:\Icons\badge.ico"),
+        Some((r"C:\Icons\badge.ico".to_owned(), 0))
+    );
+    assert_eq!(
+        parse_icon_location(r#""C:\Icons\badge, 1.ico""#),
+        Some((r"C:\Icons\badge, 1.ico".to_owned(), 0))
+    );
+    assert_eq!(
+        parse_icon_location(r#""C:\Path\badge.ico,0""#),
+        Some((r"C:\Path\badge.ico".to_owned(), 0))
+    );
+    assert_eq!(
+        parse_icon_location(r#""C:\Windows\System32\shell32.dll,-16739""#),
+        Some((r"C:\Windows\System32\shell32.dll".to_owned(), -16739))
+    );
+
+    assert_eq!(parse_icon_location(""), None);
+    assert_eq!(parse_icon_location(r#""C:\unclosed.ico"#), None);
+    assert_eq!(parse_icon_location(r#""C:\bad.ico" extra"#), None);
+    assert_eq!(parse_icon_location(r#""C:\bad.ico",notanint"#), None);
+    assert_eq!(parse_icon_location("C:\\bad\n.ico,0"), None);
+}
+
+#[test]
+fn relaunch_icon_resource_policy_rejects_unc_relative_and_disallowed_extensions() {
+    assert!(resolve_relaunch_icon_path(r"\\attacker\share\badge.ico,0").is_none());
+    assert!(resolve_relaunch_icon_path(r"..\badge.ico,0").is_none());
+    assert!(resolve_relaunch_icon_path(r"C:\Windows\notepad.txt,0").is_none());
+    assert!(resolve_relaunch_icon_path(r"%ANYREMOTE_UNSET_ENV_VAR_999%\badge.ico,0").is_none());
+    assert!(resolve_relaunch_icon_path(r"%SystemRoot%\explorer.exe,0").is_some());
+}
+
+fn build_solid_32x32_ico(bgra: [u8; 4]) -> Vec<u8> {
+    let pixel_bytes = 32usize * 32 * 4;
+    let mask_bytes = 32usize * 4; // 32 rows * 32 bits padded to 4-byte boundary
+    let dib_size = 40 + pixel_bytes + mask_bytes;
+    let mut ico = Vec::with_capacity(22 + dib_size);
+    // ICONDIR (6 bytes)
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+    ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+    // ICONDIRENTRY (16 bytes)
+    ico.push(32); // width
+    ico.push(32); // height
+    ico.push(0); // color count
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    ico.extend_from_slice(&(dib_size as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes()); // offset
+    // BITMAPINFOHEADER (40 bytes; height doubled for XOR + AND planes)
+    ico.extend_from_slice(&40u32.to_le_bytes());
+    ico.extend_from_slice(&32i32.to_le_bytes());
+    ico.extend_from_slice(&64i32.to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&32u16.to_le_bytes());
+    ico.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    ico.extend_from_slice(&((pixel_bytes + mask_bytes) as u32).to_le_bytes());
+    ico.extend_from_slice(&[0u8; 16]);
+    for _ in 0..(32 * 32) {
+        ico.extend_from_slice(&bgra);
+    }
+    ico.extend(std::iter::repeat_n(0u8, mask_bytes));
+    ico
+}
+
+#[test]
+fn relaunch_icon_resource_precedes_wm_geticon_on_native_window() {
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let ico_path = std::env::temp_dir().join(format!(
+        "anyremote-relaunch-icon-test-{}.ico",
+        std::process::id()
+    ));
+    let _temp = TempFile(ico_path.clone());
+    // Solid blue BGRA = [255, 0, 0, 255] -> straight RGBA = [0, 0, 255, 255]
+    std::fs::write(&ico_path, build_solid_32x32_ico([255, 0, 0, 255])).unwrap();
+
+    // Fixture Mode::Custom serves semi-transparent red via WM_GETICON.
+    let fixture = Fixture::new(Mode::Custom);
+    let resource = format!("{},0", ico_path.display());
+    // SAFETY: sets PKEY_AppUserModel_RelaunchIconResource on our own hidden fixture HWND.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(fixture.hwnd).unwrap();
+        store
+            .SetValue(
+                &PKEY_AppUserModel_RelaunchIconResource,
+                &PROPVARIANT::from(resource.as_str()),
+            )
+            .unwrap();
+    }
+
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let icon = read(&target, 32).unwrap().unwrap();
+    assert_eq!((icon.width, icon.height), (32, 32));
+    assert!(
+        icon.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [0, 0, 255, 255]),
+        "expected PKEY_AppUserModel_RelaunchIconResource blue pixels, got {:?}",
+        &icon.rgba[..16]
+    );
+
+    // Clear the window property before Fixture destroys its HWND.
+    // SAFETY: clears our own hidden fixture HWND's property store entry.
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(fixture.hwnd) {
+            let _ = store.SetValue(
+                &PKEY_AppUserModel_RelaunchIconResource,
+                &PROPVARIANT::default(),
+            );
+        }
+    }
+}

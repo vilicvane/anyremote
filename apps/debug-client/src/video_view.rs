@@ -47,6 +47,7 @@ pub(crate) struct VideoView {
     sample: Option<Sample>,
     device: Arc<Device>,
     frames: Arc<Mutex<FrameQueue>>,
+    source_capturable: bool,
     recovery_requested: Option<(u64, Instant)>,
     rendered: u64,
     last_present: Option<Instant>,
@@ -85,6 +86,7 @@ impl VideoView {
             sample: None,
             device,
             frames,
+            source_capturable: true,
             recovery_requested: None,
             rendered: 0,
             last_present: None,
@@ -147,14 +149,24 @@ impl VideoView {
     pub fn sample_id(&self) -> Option<u64> {
         self.sample.as_ref().map(|s| s.id)
     }
+    pub fn set_source_capturable(&mut self, capturable: bool) {
+        self.source_capturable = capturable;
+        if !capturable {
+            self.recovery_requested = None;
+        }
+    }
     pub fn deadline(&self) -> Option<Instant> {
-        let retry = self.recovery_requested.and_then(|(_, requested_at)| {
-            self.frames
-                .lock()
-                .expect("frame queue poisoned")
-                .waiting_keyframe()
-                .then_some(requested_at + KEYFRAME_RETRY_INTERVAL)
-        });
+        let retry = self
+            .source_capturable
+            .then_some(self.recovery_requested)
+            .flatten()
+            .and_then(|(_, requested_at)| {
+                self.frames
+                    .lock()
+                    .expect("frame queue poisoned")
+                    .waiting_keyframe()
+                    .then_some(requested_at + KEYFRAME_RETRY_INTERVAL)
+            });
         [
             self.sample.as_ref().map(|s| s.deadline),
             retry,
@@ -214,6 +226,7 @@ impl VideoView {
         self.image = None;
         self.latest = None;
         self.decoder.clear()?;
+        self.source_capturable = true;
         self.recovery_requested = None;
         self.last_present = None;
         self.stats_window_start = None;
@@ -242,6 +255,7 @@ impl VideoView {
         self.latest = None;
         self.presenters = Presenters::default();
         self.decoder.clear()?;
+        self.source_capturable = true;
         self.recovery_requested = None;
         self.last_present = None;
         self.stats_window_start = None;
@@ -294,6 +308,9 @@ impl VideoView {
     }
 
     fn request_recovery(&mut self, revision: u64) {
+        if !self.source_capturable {
+            return;
+        }
         let should_request = match self.recovery_requested {
             None => true,
             Some((requested, requested_at)) => {
@@ -605,4 +622,43 @@ fn sample_pixels(pixels: &[u8], size: [u32; 2], points: &[[u32; 2]]) -> Result<V
             Ok(json!({"point":point,"bgra":&pixels[offset..offset+4]}))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyremote_windows_graphics::DevicePolicy;
+
+    #[test]
+    fn uncapturable_source_suppresses_keyframe_retry_until_restored() {
+        let device = Device::new(DevicePolicy::Warp).unwrap();
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let mut view = VideoView::new(
+            device,
+            DecoderOptions::default(),
+            frames.clone(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let rev = frames.lock().unwrap().recover_from_decode_error().unwrap();
+        assert!(frames.lock().unwrap().waiting_keyframe());
+
+        // Capturable source requests recovery and schedules a retry deadline.
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, Some(rev));
+        view.mark_keyframe_requested(rev);
+        assert!(view.deadline().is_some());
+
+        // Minimized/hidden source suppresses retry timers and further requests.
+        view.set_source_capturable(false);
+        assert!(view.deadline().is_none());
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, None);
+
+        // Restoring the source re-enables immediate recovery without waiting.
+        view.set_source_capturable(true);
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, Some(rev));
+    }
 }

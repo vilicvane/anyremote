@@ -1210,6 +1210,17 @@ impl Client {
         }
         Ok(())
     }
+    pub(super) fn target_source_capturable(&self, target: anyremote_session::ViewTarget) -> bool {
+        match target {
+            anyremote_session::ViewTarget::Desktop { .. } => true,
+            anyremote_session::ViewTarget::Window { window_id, .. } => self
+                .core
+                .windows
+                .iter()
+                .find(|w| w.window_id == window_id)
+                .is_none_or(|w| w.visible && !w.minimized),
+        }
+    }
     fn activate(&mut self, id: u64) -> Result<()> {
         if !self.input_geometry_ready() {
             ensure!(id == 0, "waiting for the new viewport to be presented");
@@ -3537,6 +3548,9 @@ impl ViewerPump {
         } else {
             viewport_state::Presentation::Unrestricted
         };
+        let source_capturable =
+            attachment.is_none_or(|a| client.target_source_capturable(a.target));
+        client.view.video.set_source_capturable(source_capturable);
         let update = client
             .view
             .video

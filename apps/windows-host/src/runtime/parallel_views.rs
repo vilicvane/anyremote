@@ -272,6 +272,7 @@ impl Runtime {
 
     /// Existing cleanup is separate from retryable attachment reads. Any error
     /// here is terminal for the request, even if it contains StateChanged.
+    #[cfg(test)]
     pub(in crate::runtime) fn check_window_attach(&mut self, window_id: u64) -> Result<()> {
         self.window_attach_available(window_id)?;
         CleanupPending::check(self.advance_parked_placements(true))?;
@@ -279,6 +280,37 @@ impl Runtime {
             CleanupPending::check(self.poll_cleanup(true))?;
         }
         Ok(())
+    }
+
+    /// Checks whether a window open can proceed or must wait for an in-flight
+    /// asynchronous TSF text-session close (`Ok(true)`). Native input quarantine
+    /// (`CleanupPending`) and any other error still fail closed immediately.
+    pub(in crate::runtime) fn check_window_attach_deferring_text_cleanup(
+        &mut self,
+        window_id: u64,
+        poll_requested: bool,
+    ) -> Result<bool> {
+        self.window_attach_available(window_id)?;
+        CleanupPending::check(self.advance_parked_placements(true))?;
+        if let LeaseState::Releasing { attachment } = self.state.snapshot().lease {
+            let text = self.text.cleanup(attachment);
+            if let CleanupResult::Pending { error } = &text
+                && error.code != ErrorCode::TextCleanupInProgress
+            {
+                CleanupPending::check(text)?;
+            }
+            match self.poll_cleanup(poll_requested) {
+                CleanupResult::Complete => {}
+                CleanupResult::Pending { error }
+                    if error.code == ErrorCode::TextCleanupInProgress
+                        && self.text.closing_generation(attachment).is_some() =>
+                {
+                    return Ok(true);
+                }
+                pending => CleanupPending::check(pending)?,
+            }
+        }
+        Ok(false)
     }
 
     /// Consumes freshly prepared reads once. No error from this method is a
