@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -12,6 +13,21 @@ import type { LocalServerSnapshot, ServerConfigDraft } from '../domain/model';
 import { useI18n } from '../i18n/context';
 import { errorMessage } from '../state/directory';
 import { SettingsHeader } from './settings-tabs';
+
+function splitEndpointAddress(endpoint: string): {
+  host: string;
+  port: string;
+} {
+  const sep = endpoint.lastIndexOf(':');
+  if (sep <= 0) return { host: endpoint, port: '' };
+  if (endpoint.startsWith('[') && endpoint[sep - 1] !== ']') {
+    return { host: endpoint, port: '' };
+  }
+  return {
+    host: endpoint.slice(0, sep),
+    port: endpoint.slice(sep),
+  };
+}
 
 function toDraft(
   snapshot: LocalServerSnapshot,
@@ -51,6 +67,8 @@ export function ServerPanel({
   const passwordInputRef = useRef<HTMLInputElement>(null);
   const liveRef = useRef(false);
   const busyRef = useRef(false);
+  const copiedEndpointTimerRef = useRef<number | null>(null);
+  const endpointsLabelId = useId();
 
   const [snapshot, setSnapshot] = useState<LocalServerSnapshot | null>(null);
   const [serverName, setServerName] = useState('');
@@ -59,6 +77,7 @@ export function ServerPanel({
   const [working, setWorking] = useState(false);
   const [editingService, setEditingService] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [copiedEndpoint, setCopiedEndpoint] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [serviceFeedback, setServiceFeedback] = useState<{
@@ -95,6 +114,10 @@ export function ServerPanel({
 
     return () => {
       liveRef.current = false;
+      if (copiedEndpointTimerRef.current !== null) {
+        window.clearTimeout(copiedEndpointTimerRef.current);
+        copiedEndpointTimerRef.current = null;
+      }
     };
   }, [localServer]);
 
@@ -160,6 +183,23 @@ export function ServerPanel({
       if (liveRef.current) setNotice(t.server.copied(label));
     } catch {
       if (liveRef.current) setError(t.server.copyFailed(label));
+    }
+  }
+
+  async function copyEndpoint(address: string) {
+    try {
+      await navigator.clipboard.writeText(address);
+      if (!liveRef.current) return;
+      setCopiedEndpoint(address);
+      if (copiedEndpointTimerRef.current !== null) {
+        window.clearTimeout(copiedEndpointTimerRef.current);
+      }
+      copiedEndpointTimerRef.current = window.setTimeout(() => {
+        copiedEndpointTimerRef.current = null;
+        if (liveRef.current) setCopiedEndpoint(null);
+      }, 1500);
+    } catch {
+      if (liveRef.current) setError(t.server.copyFailed(address));
     }
   }
 
@@ -295,102 +335,153 @@ export function ServerPanel({
                 className="server-card server-hero"
                 aria-label={t.server.heroAria}
               >
-                <div className="server-hero-main">
-                  <div className="server-hero-title-row">
-                    <span className="server-hero-title">
-                      {t.server.heroTitle}
-                    </span>
-                    <span
-                      className="server-status-pill"
-                      data-status={snapshot.status}
-                    >
-                      {t.server.status[snapshot.status]}
-                    </span>
-                  </div>
-                  {heroDetail && (
-                    <p className="server-hero-detail">{heroDetail}</p>
-                  )}
-                  {snapshot.candidateAddresses.length > 0 && (
-                    <p className="server-hero-endpoints">
-                      {t.server.localAddresses(
-                        snapshot.candidateAddresses.join(' · '),
-                      )}
-                    </p>
-                  )}
-                </div>
-
-                <div className="server-hero-actions">
-                  {snapshot.status === 'error' &&
-                    snapshot.config.enabled &&
-                    snapshot.exclusiveReadiness.serviceRunning && (
-                      <button
-                        type="button"
-                        className="launcher-footer-button launcher-primary"
-                        disabled={working}
-                        onClick={() =>
-                          void runOp(
-                            () => localServer.controlSession('restart'),
-                            t.server.retryStartDone,
-                          )
-                        }
+                <div className="server-hero-top">
+                  <div className="server-hero-main">
+                    <div className="server-hero-title-row">
+                      <span className="server-hero-title">
+                        {t.server.heroTitle}
+                      </span>
+                      <span
+                        className="server-status-pill"
+                        data-status={snapshot.status}
                       >
-                        {t.server.retryStart}
-                      </button>
+                        {t.server.status[snapshot.status]}
+                      </span>
+                    </div>
+                    {heroDetail && (
+                      <p className="server-hero-detail">{heroDetail}</p>
                     )}
-                  {snapshot.config.enabled &&
-                    snapshot.status === 'connected' &&
-                    snapshot.exclusiveReadiness.serviceRunning && (
+                  </div>
+
+                  <div className="server-hero-actions">
+                    {snapshot.status === 'error' &&
+                      snapshot.config.enabled &&
+                      snapshot.exclusiveReadiness.serviceRunning && (
+                        <button
+                          type="button"
+                          className="launcher-footer-button launcher-primary"
+                          disabled={working}
+                          onClick={() =>
+                            void runOp(
+                              () => localServer.controlSession('restart'),
+                              t.server.retryStartDone,
+                            )
+                          }
+                        >
+                          {t.server.retryStart}
+                        </button>
+                      )}
+                    {snapshot.config.enabled &&
+                      snapshot.status === 'connected' &&
+                      snapshot.exclusiveReadiness.serviceRunning && (
+                        <button
+                          type="button"
+                          className="launcher-footer-button"
+                          disabled={working}
+                          onClick={() =>
+                            void runOp(
+                              () => localServer.controlSession('returnControl'),
+                              t.server.returnControlDone,
+                            )
+                          }
+                        >
+                          {t.server.returnControl}
+                        </button>
+                      )}
+                    {snapshot.activeClientCount > 0 && (
                       <button
                         type="button"
                         className="launcher-footer-button"
                         disabled={working}
                         onClick={() =>
                           void runOp(
-                            () => localServer.controlSession('returnControl'),
-                            t.server.returnControlDone,
+                            () => localServer.disconnectClients(),
+                            t.server.disconnectAllDone,
                           )
                         }
                       >
-                        {t.server.returnControl}
+                        {t.server.disconnectAll}
                       </button>
                     )}
-                  {snapshot.activeClientCount > 0 && (
                     <button
                       type="button"
-                      className="launcher-footer-button"
+                      className={
+                        snapshot.config.enabled || needsExclusiveSetup
+                          ? 'launcher-footer-button'
+                          : 'launcher-footer-button launcher-primary'
+                      }
                       disabled={working}
-                      onClick={() =>
-                        void runOp(
-                          () => localServer.disconnectClients(),
-                          t.server.disconnectAllDone,
-                        )
-                      }
+                      onClick={() => {
+                        if (!snapshot.config.enabled && needsExclusiveSetup) {
+                          setEditingService(true);
+                          passwordInputRef.current?.focus();
+                          return;
+                        }
+                        updateConfig({ enabled: !snapshot.config.enabled });
+                      }}
                     >
-                      {t.server.disconnectAll}
+                      {snapshot.config.enabled
+                        ? t.server.stopServer
+                        : t.server.startServer}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className={
-                      snapshot.config.enabled || needsExclusiveSetup
-                        ? 'launcher-footer-button'
-                        : 'launcher-footer-button launcher-primary'
-                    }
-                    disabled={working}
-                    onClick={() => {
-                      if (!snapshot.config.enabled && needsExclusiveSetup) {
-                        setEditingService(true);
-                        passwordInputRef.current?.focus();
-                        return;
-                      }
-                      updateConfig({ enabled: !snapshot.config.enabled });
-                    }}
-                  >
-                    {snapshot.config.enabled
-                      ? t.server.stopServer
-                      : t.server.startServer}
-                  </button>
+                  </div>
                 </div>
+
+                {snapshot.candidateAddresses.length > 0 && (
+                  <div
+                    className="server-hero-endpoints"
+                    role="group"
+                    aria-labelledby={endpointsLabelId}
+                  >
+                    <span
+                      id={endpointsLabelId}
+                      className="server-hero-endpoints-label"
+                    >
+                      {t.server.localAddressesLabel}
+                    </span>
+                    <div className="server-endpoint-list">
+                      {snapshot.candidateAddresses.map((address) => {
+                        const { host, port } = splitEndpointAddress(address);
+                        const copied = copiedEndpoint === address;
+                        return (
+                          <button
+                            key={address}
+                            type="button"
+                            className="server-endpoint-chip"
+                            data-copied={copied ? 'true' : undefined}
+                            aria-label={t.server.copyAddressAria(address)}
+                            title={
+                              copied
+                                ? t.server.copied(address)
+                                : t.server.copyAddressTitle
+                            }
+                            onClick={() => void copyEndpoint(address)}
+                          >
+                            <span className="server-endpoint-text">
+                              <span>{host}</span>
+                              {port && (
+                                <span className="server-endpoint-port">
+                                  {port}
+                                </span>
+                              )}
+                            </span>
+                            {copied ? (
+                              <Check
+                                className="server-endpoint-icon"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Copy
+                                className="server-endpoint-icon"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </section>
 
               <section

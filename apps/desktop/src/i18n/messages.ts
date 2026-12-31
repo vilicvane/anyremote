@@ -259,7 +259,9 @@ const zhCN = {
     refreshTitle: '刷新状态',
     heroAria: '被控运行状态',
     heroTitle: '允许受信任设备控制这台电脑',
-    localAddresses: (addrs: string) => `本机地址：${addrs}`,
+    localAddressesLabel: '本机地址',
+    copyAddressTitle: '点击复制地址',
+    copyAddressAria: (addr: string) => `复制地址 ${addr}`,
     status: {
       stopped: '未开启',
       starting: '启动中',
@@ -695,7 +697,9 @@ const en: Messages = {
     refreshTitle: 'Refresh status',
     heroAria: 'Host status',
     heroTitle: 'Allow trusted devices to control this PC',
-    localAddresses: (addrs: string) => `Local addresses: ${addrs}`,
+    localAddressesLabel: 'Local addresses',
+    copyAddressTitle: 'Click to copy address',
+    copyAddressAria: (addr: string) => `Copy address ${addr}`,
     status: {
       stopped: 'Off',
       starting: 'Starting',

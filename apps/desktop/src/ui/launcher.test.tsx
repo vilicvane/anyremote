@@ -1926,7 +1926,11 @@ describe('online pairing and unified local server panel', () => {
       statusDetail: '',
       autoStartUserLogin: false,
       serverFingerprint: '0123456789abcdef0123456789abcdef',
-      candidateAddresses: ['192.168.1.50:24946'],
+      candidateAddresses: [
+        '100.69.178.77:24946',
+        '172.24.112.1:24946',
+        '192.168.31.10:24946',
+      ],
       activeClientCount: 0,
       activePairing: null,
       authorizedClients: [
@@ -2067,6 +2071,23 @@ describe('online pairing and unified local server panel', () => {
     // Stopped state does not repeat redundant detail text below the status pill.
     expect(screen.queryByText('本机被控未开启')).not.toBeInTheDocument();
     expect(screen.queryByText(/自动重新进入独占待命/)).not.toBeInTheDocument();
+
+    // Candidate endpoints render as individual copyable chips with host + port.
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const addrChip = screen.getByRole('button', {
+      name: '复制地址 100.69.178.77:24946',
+    });
+    expect(addrChip).toHaveTextContent('100.69.178.77:24946');
+    expect(
+      screen.getByRole('button', { name: '复制地址 192.168.31.10:24946' }),
+    ).toHaveTextContent('192.168.31.10:24946');
+    await user.click(addrChip);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('100.69.178.77:24946');
+    expect(addrChip).toHaveAttribute('data-copied', 'true');
 
     await user.click(screen.getByRole('button', { name: '开启被控' }));
     expect(localServer.saveConfig).toHaveBeenCalledWith(
