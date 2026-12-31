@@ -448,14 +448,21 @@ impl Output {
                 continue;
             }
             let gap_max = stream.output.take_max_arrival_gap_ms(d_ur > 0);
+            let pad_min = stream
+                .output
+                .take_min_padding_ms()
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+            let wake_max = stream.output.take_max_render_wake_ms();
             crate::log_diagnostic(&format!(
-                "client_audio_stats att={} gen={} win={:.1}s d_ren={} buf={}ms tgt={}ms ur={}(+{}) plc={}(+{}) rst={}(+{}) skip={}(+{}) exp_f={}(+{}) cmp_f={}(+{}) gap_max={}ms",
+                "client_audio_stats att={} gen={} win={:.1}s d_ren={} buf={}ms tgt={}ms pad_min={} wake_max={}ms ur={}(+{}) plc={}(+{}) rst={}(+{}) skip={}(+{}) exp_f={}(+{}) cmp_f={}(+{}) gap_max={}ms",
                 stream.binding.attachment,
                 stream.binding.generation,
                 elapsed.as_secs_f64(),
                 d_ren,
                 stats.buffered_ms,
                 stats.target_ms,
+                pad_min,
+                wake_max,
                 stats.underruns,
                 d_ur,
                 plc_frames,
@@ -1110,7 +1117,15 @@ impl Output {
         let worker = thread::Builder::new()
             .name(format!("remote-audio-{}", binding.attachment))
             .spawn(move || {
-                if let Err(error) = worker_stream.output.run(Endpoint::DefaultSpeaker, || {}) {
+                let info_stream = Arc::clone(&worker_stream);
+                if let Err(error) = worker_stream.output.run(Endpoint::DefaultSpeaker, move || {
+                    if let Some(info) = info_stream.output.open_info() {
+                        crate::log_diagnostic(&format!(
+                            "client_audio_open att={} gen={} {info}",
+                            binding.attachment, binding.generation
+                        ));
+                    }
+                }) {
                     if error.is::<RenderEndpointChanged>() {
                         worker_stream
                             .endpoint_changed

@@ -54,6 +54,10 @@ use windows::{
 };
 
 const TOAST_AUMID: &str = "AnyRemote.Desktop";
+/// Canonical shell AppUserModelID matching `tauri.conf.json` (`identifier`) and
+/// Tauri NSIS Start Menu shortcut (`AnyRemote.lnk`), used by client SMTC so
+/// Windows 11 Quick Settings displays "AnyRemote" instead of "Unknown app".
+pub(crate) const DESKTOP_SHELL_AUMID: &str = "dev.anyremote.desktop";
 const TOAST_DISPLAY_NAME: &str = "AnyRemote";
 const TOAST_APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 const TOAST_ACTIVATOR_CLSID_STR: &str = "{9E4B7C2D-5A31-4F8E-8B62-1D4C7A9E3F10}";
@@ -283,6 +287,23 @@ fn ensure_aumid_registered() {
     REGISTERED.get_or_init(|| {
         if let Err(err) = register_hkcu_aumid(TOAST_AUMID, TOAST_DISPLAY_NAME) {
             diagnostic!("Cannot register local Toast AUMID: {err}");
+        }
+    });
+}
+
+static SMTC_AUMID_REGISTERED: OnceLock<()> = OnceLock::new();
+
+/// Ensures `HKCU\Software\Classes\AppUserModelId\dev.anyremote.desktop` carries
+/// a friendly `DisplayName` and `IconUri` even in portable or dev runs where no
+/// NSIS Start Menu shortcut exists.
+pub(crate) fn ensure_smtc_aumid_registered() {
+    SMTC_AUMID_REGISTERED.get_or_init(|| {
+        let aumid_key = format!(r"Software\Classes\AppUserModelId\{DESKTOP_SHELL_AUMID}");
+        if let Err(err) = write_hkcu_reg_sz(&aumid_key, Some("DisplayName"), TOAST_DISPLAY_NAME) {
+            diagnostic!("Cannot register SMTC shell AUMID DisplayName: {err}");
+        }
+        if let Some(icon_path) = write_brand_aumid_icon() {
+            let _ = write_hkcu_reg_sz(&aumid_key, Some("IconUri"), &icon_path);
         }
     });
 }

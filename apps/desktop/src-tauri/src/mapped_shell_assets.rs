@@ -266,7 +266,7 @@ impl Mapped {
         let mut slot = self.smtc.borrow_mut();
         if let Some(ctrl) = controls.as_ref() {
             if slot.is_none() {
-                match smtc::WindowSmtc::new(self.hwnd, invoker.clone()) {
+                match smtc::WindowSmtc::new(invoker.clone()) {
                     Ok(instance) => *slot = Some(instance),
                     Err(error) => {
                         diagnostic!("Cannot create mapped window SMTC bridge: {error}");
@@ -276,7 +276,7 @@ impl Mapped {
             }
             if let Some(instance) = slot.as_mut() {
                 instance.set_invoker(invoker);
-                if let Err(error) = instance.apply(self.hwnd, Some(ctrl)) {
+                if let Err(error) = instance.apply(Some(self.hwnd), Some(ctrl)) {
                     diagnostic!("Cannot update mapped window SMTC bridge: {error}");
                 }
             }

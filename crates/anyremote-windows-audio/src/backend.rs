@@ -594,32 +594,39 @@ impl Capture {
         result
     }
     /// Initializes a shared-mode loopback `IAudioClient` preferring a 100 ms
-    /// ring buffer for CPU preemption headroom, falling back to `0` if a
-    /// platform build requires zero duration for virtual process loopback.
+    /// ring buffer (CPU preemption headroom) and `SRC_DEFAULT_QUALITY` (so
+    /// 44.1 kHz endpoints such as RDP `Remote Audio` resample to 48 kHz with
+    /// WASAPI's polyphase sinc converter instead of legacy linear SRC),
+    /// falling back gracefully on older Windows builds if either is rejected.
     unsafe fn initialize_loopback_buffer(
         client: &IAudioClient,
         stream_flags: u32,
     ) -> windows::core::Result<()> {
         let fmt = format();
-        // SAFETY: caller supplies a freshly activated `IAudioClient` on this MTA thread.
-        unsafe {
-            match client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                stream_flags,
-                LOOPBACK_BUFFER_100NS,
-                0,
-                &fmt,
-                None,
-            ) {
+        let hq_flags = stream_flags | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let attempts = [
+            (hq_flags, LOOPBACK_BUFFER_100NS),
+            (hq_flags, 0),
+            (stream_flags, LOOPBACK_BUFFER_100NS),
+            (stream_flags, 0),
+        ];
+        let mut last_err = None;
+        for (flags, duration) in attempts {
+            // SAFETY: caller supplies a freshly activated `IAudioClient` on this MTA thread.
+            match unsafe {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, duration, 0, &fmt, None)
+            } {
+                Ok(()) => return Ok(()),
                 Err(error)
                     if error.code() == E_INVALIDARG
                         || error.code() == AUDCLNT_E_BUFFER_SIZE_ERROR =>
                 {
-                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 0, 0, &fmt, None)
+                    last_err = Some(error);
                 }
-                other => other,
+                Err(error) => return Err(error),
             }
         }
+        Err(last_err.expect("at least one loopback initialize attempt ran"))
     }
 
     /// Initializes an already-activated loopback `IAudioClient` for event-driven

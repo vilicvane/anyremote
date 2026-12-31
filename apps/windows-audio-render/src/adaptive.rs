@@ -2,9 +2,10 @@
 //! continuous 4-point Catmull-Rom cubic micro-resampling, and click-free
 //! underrun recovery for 48 kHz stereo PCM16 playback.
 //!
-//! Keeps WASAPI's hardware buffer modest (~40 ms) while managing total playback
-//! cushion (`wasapi_padding + queue_frames`) between 100 ms (normal LAN/Wi-Fi,
-//! lip-sync friendly) and 200 ms (heavy Wi-Fi PSM / off-channel scan bursts).
+//! Keeps WASAPI's hardware buffer at 80 ms (immune to 35–65 ms client GPU/DPC
+//! scheduling spikes) while managing total playback cushion
+//! (`wasapi_padding + queue_frames`) between 120 ms (normal LAN/Wi-Fi, lip-sync
+//! friendly) and 240 ms (heavy Wi-Fi PSM / off-channel scan bursts).
 //!
 //! Key invariant: regulation decisions are driven by the sliding 800 ms **upper
 //! envelope** (`window_max_ms`, the post-burst base cushion) rather than
@@ -23,12 +24,12 @@ use std::{
 };
 
 pub(super) const FRAMES_PER_MS: u32 = 48;
-/// Default steady-state total cushion (WASAPI padding + queue). 100 ms absorbs
-/// routine 30–95 ms Wi-Fi PSM / contention bursts bit-exactly on the very first
-/// spike while staying well inside lip-sync tolerance (~65 ms ahead of video).
-pub(super) const MIN_TARGET_MS: u32 = 100;
+/// Default steady-state total cushion (WASAPI padding + queue). 120 ms absorbs
+/// routine 30–115 ms Wi-Fi PSM / off-channel scan bursts bit-exactly on the
+/// very first spike while staying comfortably inside lip-sync tolerance.
+pub(super) const MIN_TARGET_MS: u32 = 120;
 /// Adaptive ceiling under heavy Wi-Fi off-channel scan / Tailscale jitter bursts.
-pub(super) const MAX_TARGET_MS: u32 = 200;
+pub(super) const MAX_TARGET_MS: u32 = 240;
 const TARGET_STEP_UP_MS: u32 = 30;
 const TARGET_STEP_DOWN_MS: u32 = 10;
 /// 30 seconds of clean rendered audio with safe burst troughs before stepping
@@ -84,12 +85,24 @@ const SILENCE_PEAK_THRESHOLD: u16 = 4;
 const SILENT_TAIL_FRAMES: u32 = FRAMES_PER_MS * 100;
 /// Cap on cold-start / warm-resume pre-roll so startup stays crisp while
 /// starting directly at working `target_ms` (avoiding intro stretching).
-const MAX_START_PREBUFFER_MS: u32 = 140;
+const MAX_START_PREBUFFER_MS: u32 = 180;
 /// Flush a short UI burst (e.g. a 20 ms notification sound) once no new audio
-/// has entered the prebuffer for 35 ms, without cutting off an actively filling
-/// continuous stream before it reaches `prebuffer_frames`.
-const COLD_START_QUIET_FLUSH_MS: u64 = 35;
-const PREBUFFER_EXTRA_WAIT_MS: u64 = 80;
+/// has entered the cold-start / warm-resume prebuffer for 120 ms — long enough
+/// to ride through routine 35–95 ms Wi-Fi bursts without cutting prebuffer
+/// short on music startup or track switches.
+const COLD_START_QUIET_FLUSH_MS: u64 = 120;
+/// During active-audio underrun recovery (`rebuffering`), never abort early on
+/// transient Wi-Fi pauses; only flush if the stream genuinely stopped (250 ms).
+const REBUFFER_QUIET_FLUSH_MS: u64 = 250;
+const PREBUFFER_EXTRA_WAIT_MS: u64 = 120;
+
+/// If a multi-second link stall dumps a huge queued burst into `Queue`,
+/// crossfade-trim excess backlog back toward `target_ms + 30 ms` so lip-sync
+/// recovers immediately instead of lagging 0.5 s for minutes.
+const BACKLOG_TRIM_ABOVE_MS: u32 = 120;
+const BACKLOG_TRIM_GOAL_ABOVE_MS: u32 = 30;
+const BACKLOG_TRIM_MIN_DROP_FRAMES: usize = FRAMES_PER_MS as usize * 30;
+const CROSSFADE_FRAMES: usize = FRAMES_PER_MS as usize * 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegulationMode {
@@ -325,7 +338,7 @@ impl AdaptivePacer {
     /// from frame 0 without intro stretching or post-underrun thrashing.
     pub fn prebuffer_frames(&self, max_queue_frames: usize) -> usize {
         let ms = if self.rebuffering {
-            self.target_ms.saturating_sub(15).clamp(70, 160)
+            self.target_ms.saturating_sub(15).clamp(80, 180)
         } else {
             self.target_ms.clamp(MIN_TARGET_MS, MAX_START_PREBUFFER_MS)
         };
@@ -362,7 +375,11 @@ impl AdaptivePacer {
             }
         };
         let quiet_for = now.saturating_duration_since(last_growth);
-        let quiet_limit = Duration::from_millis(COLD_START_QUIET_FLUSH_MS);
+        let quiet_limit = Duration::from_millis(if self.rebuffering {
+            REBUFFER_QUIET_FLUSH_MS
+        } else {
+            COLD_START_QUIET_FLUSH_MS
+        });
         let needed_ms = (needed as u64).div_ceil(u64::from(FRAMES_PER_MS));
         let total_limit = Duration::from_millis(needed_ms + PREBUFFER_EXTRA_WAIT_MS);
         let total_elapsed = now.saturating_duration_since(since);
@@ -387,10 +404,12 @@ impl AdaptivePacer {
         self.mode = RegulationMode::Normal;
     }
 
-    /// Called when the WASAPI render ring hits zero while `started == true` and
-    /// `queue` is empty. Returns `true` if this was a genuine active-audio
-    /// underrun (and enters rebuffering with 2 ms fade-in), or `false` if the
-    /// stream had already faded into trailing silence (entering warm prebuffer).
+    /// Called whenever the WASAPI hardware render ring hits zero (`padding == 0`)
+    /// during active playback — even if `queue` already holds lookahead or a
+    /// newly arrived burst. Returns `true` if this was a genuine active-audio
+    /// underrun (bumping `target_ms`, entering rebuffering, and arming a 2 ms
+    /// click-free fade-in), or `false` if the stream had already drained through
+    /// trailing silence (entering warm prebuffer).
     pub fn on_empty_ring(&mut self) -> bool {
         if self.rebuffering {
             return false;
@@ -532,20 +551,81 @@ impl AdaptivePacer {
             self.since_last_bump_frames = 0;
         }
 
-        let mode = self.update_mode(level_ms);
         let queue_before = queue.frames();
+        let mut backlog_trimmed = 0usize;
+        let mut prefix_out = 0usize;
+
+        // Post-freeze backlog cap: if a multi-second link stall dumps a huge
+        // burst into `Queue`, crossfade-trim excess backlog back toward
+        // `target_ms + 30 ms` in 4 ms with zero click instead of lagging half
+        // a second behind video for minutes.
+        let trim_limit_frames = self
+            .target_ms
+            .saturating_add(BACKLOG_TRIM_ABOVE_MS)
+            .saturating_mul(FRAMES_PER_MS);
+        if total_frames > trim_limit_frames
+            && max_out_frames >= CROSSFADE_FRAMES
+            && self.fade_in_pos >= FADE_FRAMES
+        {
+            let goal_frames = self
+                .target_ms
+                .saturating_add(BACKLOG_TRIM_GOAL_ABOVE_MS)
+                .saturating_mul(FRAMES_PER_MS);
+            let desired_drop = total_frames.saturating_sub(goal_frames) as usize;
+            let max_droppable = queue.frames().saturating_sub(CROSSFADE_FRAMES + 3);
+            let drop_n = desired_drop.min(max_droppable);
+            if drop_n >= BACKLOG_TRIM_MIN_DROP_FRAMES {
+                out.reserve(CROSSFADE_FRAMES * FRAME_BYTES);
+                let denom = (CROSSFADE_FRAMES + 1) as f64;
+                for i in 0..CROSSFADE_FRAMES {
+                    let old = queue.peek_frame(i).unwrap();
+                    let new = queue.peek_frame(drop_n + i).unwrap();
+                    let alpha = (i + 1) as f64 / denom;
+                    let inv = 1.0 - alpha;
+                    let blended = [
+                        (f64::from(old[0]) * inv + f64::from(new[0]) * alpha)
+                            .round()
+                            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                            as i16,
+                        (f64::from(old[1]) * inv + f64::from(new[1]) * alpha)
+                            .round()
+                            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                            as i16,
+                    ];
+                    self.emit_frame(blended, out);
+                }
+                if let Some(prev0) = queue.peek_frame(drop_n + CROSSFADE_FRAMES - 2) {
+                    self.push_src_prev(prev0);
+                }
+                if let Some(prev1) = queue.peek_frame(drop_n + CROSSFADE_FRAMES - 1) {
+                    self.push_src_prev(prev1);
+                }
+                queue.discard_frames(drop_n + CROSSFADE_FRAMES);
+                self.phase = 0.0;
+                self.step = 1.0;
+                self.mode = RegulationMode::Normal;
+                self.envelope.reset();
+                backlog_trimmed = drop_n;
+                prefix_out = CROSSFADE_FRAMES;
+            }
+        }
+
+        let mode = if backlog_trimmed > 0 {
+            RegulationMode::Normal
+        } else {
+            self.update_mode(level_ms)
+        };
         self.try_snap_phase_to_integer(mode, queue);
         let bit_exact_state = self.phase == 0.0 && (self.step - 1.0).abs() < 1e-9;
 
         // Silence-first transparent adjustment (0 cents, zero artifacts).
-        let mut silence_pad_out = 0usize;
-        if bit_exact_state && self.fade_in_pos >= FADE_FRAMES {
+        if backlog_trimmed == 0 && bit_exact_state && self.fade_in_pos >= FADE_FRAMES {
             match mode {
                 RegulationMode::Expand if self.can_silence_pad(queue) => {
                     let pad = SILENCE_PAD_FRAMES.min(max_out_frames);
                     out.resize(pad * FRAME_BYTES, 0);
                     self.observe_quiet_zeros(pad);
-                    silence_pad_out = pad;
+                    prefix_out = pad;
                 }
                 RegulationMode::Compress if self.can_silence_drop(queue) => {
                     let drop_n = SILENCE_PAD_FRAMES.min(queue.frames().saturating_sub(3));
@@ -555,24 +635,24 @@ impl AdaptivePacer {
             }
         }
 
-        let remaining_out = max_out_frames.saturating_sub(silence_pad_out);
+        let remaining_out = max_out_frames.saturating_sub(prefix_out);
         let use_fast_path = mode == RegulationMode::Normal
             && self.phase == 0.0
             && (self.step - 1.0).abs() < 1e-9
             && self.fade_in_pos >= FADE_FRAMES;
 
         let produced = if remaining_out == 0 {
-            silence_pad_out
+            prefix_out
         } else if use_fast_path {
             let frames = remaining_out.min(queue.frames());
             let start_byte = out.len();
             out.resize(start_byte + frames * FRAME_BYTES, 0);
             queue.fill(&mut out[start_byte..]);
             self.observe_raw_bytes(&out[start_byte..]);
-            silence_pad_out + frames
+            prefix_out + frames
         } else {
             out.reserve(remaining_out * FRAME_BYTES);
-            let mut written = silence_pad_out;
+            let mut written = prefix_out;
             while written < max_out_frames {
                 if queue.frames() == 0 {
                     break;
@@ -694,10 +774,12 @@ impl AdaptivePacer {
         }
 
         if produced > 0 {
-            self.envelope.observe(total_frames, produced as u32);
-            self.envelope.shift_delta(net_delta);
+            let observed_total = total_frames.saturating_sub(backlog_trimmed as u32);
+            let envelope_shift = net_delta.saturating_add(backlog_trimmed as i32);
+            self.envelope.observe(observed_total, produced as u32);
+            self.envelope.shift_delta(envelope_shift);
             if self.silent_tail_frames < SILENT_TAIL_FRAMES {
-                self.decay_min_frames = self.decay_min_frames.min(total_frames);
+                self.decay_min_frames = self.decay_min_frames.min(observed_total);
             }
             self.since_last_bump_frames =
                 self.since_last_bump_frames.saturating_add(produced as u64);
@@ -866,11 +948,11 @@ impl Default for SoftwareSink {
 }
 
 impl SoftwareSink {
-    /// Create a fresh headless sink mirroring `Playback::render` (150 ms ring,
-    /// 40 ms target hardware padding, 480 ms queue capacity).
+    /// Create a fresh headless sink mirroring `Playback::render` (200 ms ring,
+    /// 80 ms target hardware padding, 560 ms queue capacity).
     pub fn new() -> Self {
-        let ring_capacity = FRAMES_PER_MS * 150;
-        let target_padding = FRAMES_PER_MS * 40;
+        let ring_capacity = FRAMES_PER_MS * 200;
+        let target_padding = FRAMES_PER_MS * 80;
         Self {
             queue: Queue::default(),
             pacer: AdaptivePacer::default(),
@@ -945,7 +1027,7 @@ impl SoftwareSink {
         let free = self.ring_capacity.saturating_sub(padding);
         let queued = self.queue.frames();
 
-        if self.started && padding == 0 && queued == 0 {
+        if self.started && !self.pacer.needs_prebuffer() && padding == 0 {
             let _ = self.pacer.on_empty_ring();
         }
 
@@ -1132,14 +1214,14 @@ mod tests {
         let pcm = dual_tone_bytes(0, 480 * 4, 12_000);
         queue.push(&pcm).unwrap();
 
-        // Total buffered = 60 ms padding + 40 ms queue = 100 ms (inside deadband).
+        // Total buffered = 80 ms padding + 40 ms queue = 120 ms (inside deadband).
         let mut out = Vec::new();
-        let n = pacer.pull_into(&mut queue, 480, 48 * 60, &mut out);
+        let n = pacer.pull_into(&mut queue, 480, 48 * 80, &mut out);
         assert_eq!(n, 480);
         assert_eq!(out, &pcm[..480 * FRAME_BYTES]);
 
-        // Warm 400 ms envelope bit-exact, then force sustained Expand (2 s) and
-        // Compress (2 s) and verify smooth cushion adjustment, <= 3.8 cents pitch
+        // Warm 400 ms envelope bit-exact, then force sustained Expand (3 s) and
+        // Compress (3 s) and verify smooth cushion adjustment, <= 3.8 cents pitch
         // accuracy, and zero waveform clicks.
         let mut pacer = AdaptivePacer::default();
         let mut q = Queue::default();
@@ -1149,7 +1231,7 @@ mod tests {
         for _ in 0..40 {
             q.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
             pos += 480;
-            pacer.pull_into(&mut q, 480, 48 * 100, &mut out);
+            pacer.pull_into(&mut q, 480, 48 * 120, &mut out);
             for c in out.as_chunks::<2>().0 {
                 rendered_i16.push(i16::from_le_bytes(*c));
             }
@@ -1162,7 +1244,7 @@ mod tests {
         for _ in 0..300 {
             q.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
             pos += 480;
-            pacer.pull_into(&mut q, 480, 48 * 40, &mut out);
+            pacer.pull_into(&mut q, 480, 48 * 50, &mut out);
             for c in out.as_chunks::<2>().0 {
                 rendered_i16.push(i16::from_le_bytes(*c));
             }
@@ -1178,7 +1260,7 @@ mod tests {
         for _ in 0..300 {
             q.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
             pos += 480;
-            pacer.pull_into(&mut q, 480, 48 * 160, &mut out);
+            pacer.pull_into(&mut q, 480, 48 * 180, &mut out);
             for c in out.as_chunks::<2>().0 {
                 rendered_i16.push(i16::from_le_bytes(*c));
             }
@@ -1193,7 +1275,7 @@ mod tests {
         for _ in 0..40 {
             q.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
             pos += 480;
-            pacer.pull_into(&mut q, 480, 48 * 100, &mut out);
+            pacer.pull_into(&mut q, 480, 48 * 120, &mut out);
             for c in out.as_chunks::<2>().0 {
                 rendered_i16.push(i16::from_le_bytes(*c));
             }
@@ -1264,7 +1346,7 @@ mod tests {
             "routine Wi-Fi bursts must never trigger compress"
         );
 
-        // Part B: Heavier 80 ms Wi-Fi bursts (90 ms arrival gaps, 20 ms trough)
+        // Part B: Heavier 100 ms Wi-Fi bursts (110 ms arrival gaps, 20 ms trough)
         // smoothly widen target once and then settle 100% bit-exact with zero
         // pump-and-dump compress oscillation.
         for tick in 3_000..6_000usize {
@@ -1273,7 +1355,7 @@ mod tests {
             sent_pos += 480;
 
             let phase_in_sec = tick % 100;
-            if (20..28).contains(&phase_in_sec) {
+            if (20..30).contains(&phase_in_sec) {
                 held_packets.push(pkt);
             } else {
                 for delayed in held_packets.drain(..) {
@@ -1291,7 +1373,7 @@ mod tests {
             sent_pos += 480;
 
             let phase_in_sec = tick % 100;
-            if (20..28).contains(&phase_in_sec) {
+            if (20..30).contains(&phase_in_sec) {
                 held_packets.push(pkt);
             } else {
                 for delayed in held_packets.drain(..) {
@@ -1377,16 +1459,16 @@ mod tests {
         assert_eq!(pacer.target_ms(), MIN_TARGET_MS + TARGET_STEP_UP_MS);
         assert!(pacer.is_rebuffering());
 
-        // Rebuffering resumes once (target_ms - 15) = 115 ms is queued so playback
+        // Rebuffering resumes once (target_ms - 15) = 135 ms is queued so playback
         // restarts at working cushion without post-underrun thrashing.
         let now = Instant::now();
-        assert!(pacer.check_prebuffer(48 * 60, 48 * 480, now).is_err());
-        assert!(pacer.check_prebuffer(48 * 115, 48 * 480, now).is_ok());
+        assert!(pacer.check_prebuffer(48 * 80, 48 * 560, now).is_err());
+        assert!(pacer.check_prebuffer(48 * 135, 48 * 560, now).is_ok());
         assert!(!pacer.is_rebuffering());
 
         // First frame after underrun starts at zero gain (smooth 2 ms fade-in).
         queue.push(&vec![0x7f; 480 * FRAME_BYTES]).unwrap();
-        let produced = pacer.pull_into(&mut queue, 480, 48 * 40, &mut out);
+        let produced = pacer.pull_into(&mut queue, 480, 48 * 80, &mut out);
         assert_eq!(produced, 480);
         let first_l = i16::from_le_bytes([out[0], out[1]]);
         let later_l = i16::from_le_bytes([out[200 * 4], out[200 * 4 + 1]]);
@@ -1398,16 +1480,17 @@ mod tests {
     fn short_cold_start_burst_flushes_after_bounded_delay() {
         let mut pacer = AdaptivePacer::default();
         let t0 = Instant::now();
-        // A 20 ms UI click sits below 100 ms cold-start prebuffer, then flushes after 35 ms quiet.
-        assert!(pacer.check_prebuffer(48 * 20, 48 * 480, t0).is_err());
+        // A 20 ms UI click sits below 120 ms cold-start prebuffer, rides through
+        // routine <= 100 ms Wi-Fi gaps, then flushes once quiet for 120 ms.
+        assert!(pacer.check_prebuffer(48 * 20, 48 * 560, t0).is_err());
         assert!(
             pacer
-                .check_prebuffer(48 * 20, 48 * 480, t0 + Duration::from_millis(20))
+                .check_prebuffer(48 * 20, 48 * 560, t0 + Duration::from_millis(80))
                 .is_err()
         );
         assert!(
             pacer
-                .check_prebuffer(48 * 20, 48 * 480, t0 + Duration::from_millis(40))
+                .check_prebuffer(48 * 20, 48 * 560, t0 + Duration::from_millis(125))
                 .is_ok()
         );
     }
@@ -1506,24 +1589,25 @@ mod tests {
     }
 
     #[test]
-    fn near_miss_92ms_wifi_burst_draining_queue_leaves_wasapi_padding_intact_with_zero_click() {
-        // Reproduces a 90 ms burst (arrival gap 100 ms) that drains `queue` to 0
-        // and dips WASAPI hardware padding down to 10 ms -> 8 ms without hitting 0.
-        // Remaining hardware padding must stay untouched so the delayed burst
-        // joins sample-exact with zero notch or hard click.
+    fn near_miss_102ms_wifi_burst_draining_queue_leaves_wasapi_padding_intact_with_zero_click() {
+        // Reproduces a 100 ms burst (arrival gap 110 ms) on a 120 ms cushion
+        // (`70 ms` ring + `40 ms` queue = `110 ms` after tick 49) that drains
+        // `queue` to 0 and dips WASAPI hardware padding down to 10 ms -> 8 ms
+        // without hitting 0. Remaining hardware padding must stay untouched so
+        // the delayed burst joins sample-exact with zero notch or hard click.
         let mut sink = SoftwareSink::new();
         let mut speaker = Vec::new();
         let t0 = Instant::now();
         let mut sent_pos = 0usize;
         let mut held: Vec<Vec<u8>> = Vec::new();
 
-        for tick in 0..120usize {
+        for tick in 0..140usize {
             let now = t0 + Duration::from_millis(tick as u64 * 10);
             let pkt = dual_tone_bytes(sent_pos, 480, 12_000);
             sent_pos += 480;
-            // Hold 9 packets (ticks 50..59 -> 90 ms gap), draining queue to 0 and
-            // pulling WASAPI padding to 10 ms; probe mid-tick at 92 ms (padding 8 ms).
-            if (50..59).contains(&tick) {
+            // Hold 10 packets (ticks 50..60 -> 100 ms held), draining queue to 0 and
+            // pulling WASAPI padding to 10 ms; probe mid-tick at 102 ms (padding 8 ms).
+            if (50..60).contains(&tick) {
                 held.push(pkt);
             } else {
                 for delayed in held.drain(..) {
@@ -1531,7 +1615,7 @@ mod tests {
                 }
                 sink.push_at(&pkt, now, false).unwrap();
             }
-            if tick == 58 {
+            if tick == 59 {
                 // Consume 2 ms (96 frames) leaving 8 ms (< 10 ms) in ring with empty queue.
                 let _ = sink.render_tick(now, 96, &mut speaker);
                 // Render once more with queue empty and padding = 8 ms (< 10 ms).
@@ -1577,7 +1661,7 @@ mod tests {
             for _ in 0..40 {
                 queue.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
                 pos += 480;
-                pacer.pull_into(&mut queue, 480, 48 * 100, &mut out);
+                pacer.pull_into(&mut queue, 480, 48 * 120, &mut out);
             }
             queue.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
             pos += 480;
@@ -1592,7 +1676,7 @@ mod tests {
             for ms in 0..45usize {
                 queue.push(&dual_tone_bytes(pos, 48, 12_000)).unwrap();
                 pos += 48;
-                let n = pacer.pull_into(&mut queue, 48, 48 * 100, &mut out);
+                let n = pacer.pull_into(&mut queue, 48, 48 * 120, &mut out);
                 assert_eq!(n, 48);
                 for c in out.as_chunks::<2>().0 {
                     rendered.push(i16::from_le_bytes(*c));
@@ -1637,7 +1721,7 @@ mod tests {
             let exact_pkt = dual_tone_bytes(pos, 480, 12_000);
             queue.clear();
             queue.push(&exact_pkt).unwrap();
-            let n = pacer.pull_into(&mut queue, 480, 48 * 100, &mut out);
+            let n = pacer.pull_into(&mut queue, 480, 48 * 120, &mut out);
             assert_eq!(n, 480);
             assert_eq!(out, exact_pkt);
         }
@@ -1709,17 +1793,151 @@ mod tests {
         let mut out = Vec::new();
         let mut pos = 0usize;
 
-        // Every 10 ms: packet lands raising total depth to 100 ms (`observe_level`),
-        // while `pull_into` only runs 10 ms later at 80 ms (`target - 20 ms`).
-        // Because `observe_level` captures the true 100 ms upper envelope, `pacer`
+        // Every 10 ms: packet lands raising total depth to 120 ms (`observe_level`),
+        // while `pull_into` only runs 10 ms later at 100 ms (`target - 20 ms`).
+        // Because `observe_level` captures the true 120 ms upper envelope, `pacer`
         // stays 100% bit-exact instead of falsely entering `Expand`.
         for _ in 0..100 {
-            pacer.observe_level(48 * 100);
+            pacer.observe_level(48 * 120);
             queue.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
             pos += 480;
-            pacer.pull_into(&mut queue, 480, 48 * 70, &mut out);
+            pacer.pull_into(&mut queue, 480, 48 * 90, &mut out);
         }
         assert_eq!(pacer.expand_frames(), 0);
         assert_eq!(pacer.compress_frames(), 0);
+    }
+
+    #[test]
+    fn hardware_empty_with_queued_frames_records_underrun_and_fades_in_cleanly() {
+        // Reproduces both L67 (delayed burst already landed in Queue when render
+        // wakes to `padding == 0`) and L89 (`queue` held 2 cubic lookahead frames
+        // when `padding` hit 0): hardware ring emptying during active audio MUST
+        // record an underrun, bump target_ms, and resume with a click-free 2 ms fade-in.
+        let mut sink = SoftwareSink::new();
+        let mut speaker = Vec::new();
+        let t0 = Instant::now();
+        let mut pos = 0usize;
+
+        for tick in 0..40usize {
+            let now = t0 + Duration::from_millis(tick as u64 * 10);
+            sink.push_at(&dual_tone_bytes(pos, 480, 12_000), now, tick == 0)
+                .unwrap();
+            pos += 480;
+            let _ = sink.render_tick(now, 480, &mut speaker);
+        }
+        assert_eq!(sink.underruns(), 0);
+
+        // Simulate a 90 ms OS/DPC wakeup delay that drains WASAPI's 80 ms ring
+        // completely to `padding == 0` while `Queue` still holds active audio!
+        sink.ring_pcm.clear();
+        assert!(sink.queue.frames() > 0);
+        let before_resume = speaker.len();
+        let now = t0 + Duration::from_millis(400);
+        let tick = sink.render_tick(now, 480, &mut speaker);
+        assert_eq!(tick.underruns, 1);
+        assert_eq!(tick.target_ms, MIN_TARGET_MS + TARGET_STEP_UP_MS);
+
+        // Ensure enough frames arrive to clear rebuffering and verify the first
+        // emitted sample starts at 0 (smooth 2 ms fade-in, no hard click).
+        for i in 1..=20usize {
+            let t = now + Duration::from_millis(i as u64 * 10);
+            sink.push_at(&dual_tone_bytes(pos, 480, 12_000), t, false)
+                .unwrap();
+            pos += 480;
+            let _ = sink.render_tick(t, 480, &mut speaker);
+        }
+        let resumed = &speaker[before_resume..];
+        let first_nonzero = resumed.iter().position(|&s| s != 0).unwrap();
+        assert!(
+            resumed[first_nonzero].unsigned_abs() < 600,
+            "resumed audio after hardware ring empty must fade in smoothly (first nonzero={})",
+            resumed[first_nonzero]
+        );
+    }
+
+    #[test]
+    fn rebuffering_and_cold_start_ignore_transient_wifi_gaps_without_premature_flush() {
+        // Reproduces L24 (35 ms cold-start Wi-Fi gap) and L286 (146 ms gap during
+        // rebuffering): transient Wi-Fi pauses must not prematurely abort prebuffer.
+        let mut pacer = AdaptivePacer::default();
+        let t0 = Instant::now();
+        assert!(pacer.check_prebuffer(48 * 70, 48 * 560, t0).is_err());
+        assert!(
+            pacer
+                .check_prebuffer(48 * 70, 48 * 560, t0 + Duration::from_millis(90))
+                .is_err(),
+            "90 ms Wi-Fi gap during cold start must not flush prebuffer early"
+        );
+
+        // Enter rebuffering after active underrun (needs 135 ms).
+        let mut q = Queue::default();
+        let mut out = Vec::new();
+        q.push(&dual_tone_bytes(0, 480 * 2, 12_000)).unwrap();
+        pacer.pull_into(&mut q, 480 * 2, 48 * 80, &mut out);
+        assert!(pacer.on_empty_ring());
+        assert!(pacer.is_rebuffering());
+
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(pacer.check_prebuffer(48 * 50, 48 * 560, t1).is_err());
+        assert!(
+            pacer
+                .check_prebuffer(48 * 50, 48 * 560, t1 + Duration::from_millis(160))
+                .is_err(),
+            "160 ms Wi-Fi gap during rebuffering must not trigger double-underrun cascade"
+        );
+        assert!(
+            pacer
+                .check_prebuffer(48 * 135, 48 * 560, t1 + Duration::from_millis(170))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn post_freeze_backlog_crossfade_trims_to_working_depth_without_click() {
+        // Reproduces L341: a multi-second freeze dumps ~480 ms of queued audio
+        // into `Queue` (`total_frames = 500 ms` vs `target_ms = 200 ms`).
+        // `pull_into` must crossfade-trim excess backlog down to `target + 30 ms`
+        // immediately without an audible click.
+        let mut pacer = AdaptivePacer::default();
+        let mut queue = Queue::default();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+
+        for _ in 0..40 {
+            queue.push(&dual_tone_bytes(pos, 480, 12_000)).unwrap();
+            pos += 480;
+            pacer.pull_into(&mut queue, 480, 48 * 120, &mut out);
+        }
+        // Dump 400 ms of backlogged packets (total = 80 ms pad + 400 ms queue = 480 ms).
+        queue.push(&dual_tone_bytes(pos, 48 * 400, 12_000)).unwrap();
+
+        let n = pacer.pull_into(&mut queue, 480, 48 * 80, &mut out);
+        assert_eq!(n, 480);
+        let remaining_ms = 80 + (queue.frames() as u32 / FRAMES_PER_MS);
+        assert!(
+            remaining_ms <= pacer.target_ms() + BACKLOG_TRIM_GOAL_ABOVE_MS + 5,
+            "post-freeze backlog must trim promptly (remaining_ms={remaining_ms}, target={})",
+            pacer.target_ms()
+        );
+        assert!(pacer.compress_frames() >= 48 * 200);
+
+        // Verify zero click across the 4 ms crossfade seam.
+        let samples: Vec<i16> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        let mut max_delta = 0i32;
+        for frame in 1..(samples.len() / 2) {
+            let dl = (i32::from(samples[frame * 2]) - i32::from(samples[(frame - 1) * 2])).abs();
+            let dr =
+                (i32::from(samples[frame * 2 + 1]) - i32::from(samples[(frame - 1) * 2 + 1])).abs();
+            max_delta = max_delta.max(dl).max(dr);
+        }
+        assert!(
+            max_delta < 1_800,
+            "backlog crossfade trim must stay click-free (max_delta={max_delta})"
+        );
     }
 }

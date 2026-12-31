@@ -20,12 +20,12 @@ use windows::{
     core::{Interface, PCWSTR},
 };
 
-/// 150 ms shared-mode WASAPI render buffer (in 100 ns units).
-const RENDER_BUFFER_100NS: i64 = 1_500_000;
-/// Keep WASAPI's own hardware ring compact (~40 ms at 48 kHz) while holding the
-/// adaptive jitter cushion inside `Queue` where the micro-resampler regulates
-/// total buffered depth (`wasapi_padding + queue_frames`) without clicks.
-const TARGET_PADDING_FRAMES: u32 = FRAMES_PER_MS * 40;
+/// 240 ms shared-mode WASAPI render buffer (in 100 ns units).
+const RENDER_BUFFER_100NS: i64 = 2_400_000;
+/// Hold 80 ms inside WASAPI's hardware ring (leaving 70 ms after each 10 ms
+/// quantum, immune to 35–65 ms client GPU/DPC scheduling spikes) while keeping
+/// the remaining adaptive jitter cushion inside `Queue`.
+const TARGET_PADDING_FRAMES: u32 = FRAMES_PER_MS * 80;
 /// Silent wake-up prime written when the first cold-start packet arrives so
 /// Bluetooth / USB-C / DSP render hardware wakes in parallel with prebuffering.
 const WAKE_PRIME_FRAMES: u32 = FRAMES_PER_MS * 10;
@@ -110,7 +110,10 @@ pub struct Playback {
     buffered_ms: AtomicU32,
     arrival_gap_ms: AtomicU32,
     max_arrival_gap_ms: AtomicU32,
+    min_padding_ms: AtomicU32,
+    max_render_wake_ms: AtomicU32,
     last_push: Mutex<Option<Instant>>,
+    open_info: Mutex<Option<String>>,
 }
 
 impl Playback {
@@ -130,7 +133,10 @@ impl Playback {
             buffered_ms: AtomicU32::new(0),
             arrival_gap_ms: AtomicU32::new(0),
             max_arrival_gap_ms: AtomicU32::new(0),
+            min_padding_ms: AtomicU32::new(u32::MAX),
+            max_render_wake_ms: AtomicU32::new(0),
             last_push: Mutex::new(None),
+            open_info: Mutex::new(None),
         })
     }
     /// Queue whole stereo frames. After stop, packets are rejected; allocate a
@@ -208,6 +214,25 @@ impl Playback {
             .filter(|&ms| ms <= 2_000)
             .unwrap_or(0);
         recorded.max(ongoing)
+    }
+
+    /// Returns and resets the minimum WASAPI hardware padding (ms) observed
+    /// during active rendering in the last telemetry window (`None` if idle).
+    pub fn take_min_padding_ms(&self) -> Option<u32> {
+        let min_pad = self.min_padding_ms.swap(u32::MAX, Ordering::Relaxed);
+        (min_pad != u32::MAX).then_some(min_pad)
+    }
+
+    /// Returns and resets the maximum wall-clock interval (ms) between
+    /// consecutive active render-loop wakeups in the last telemetry window.
+    pub fn take_max_render_wake_ms(&self) -> u32 {
+        self.max_render_wake_ms.swap(0, Ordering::Relaxed)
+    }
+
+    /// Summary of the opened WASAPI render endpoint's buffer size, engine
+    /// period, and mix format (populated immediately before `run`'s `ready` callback).
+    pub fn open_info(&self) -> Option<String> {
+        self.open_info.lock().unwrap().clone()
     }
 
     #[cfg(test)]
@@ -326,10 +351,37 @@ impl Playback {
             )
         };
         ensure!(capacity > 0, "empty WASAPI render buffer");
+        let target_padding = capacity.clamp(1, TARGET_PADDING_FRAMES);
+        // SAFETY: read-only WASAPI period and mix-format queries on the opened client.
+        let open_summary = unsafe {
+            let mut def_p = 0i64;
+            let mut min_p = 0i64;
+            let _ = client.GetDevicePeriod(Some(&mut def_p), Some(&mut min_p));
+            let mix_desc = match client.GetMixFormat() {
+                Ok(ptr) if !ptr.is_null() => {
+                    let wf = *ptr;
+                    let rate = wf.nSamplesPerSec;
+                    let ch = wf.nChannels;
+                    let bits = wf.wBitsPerSample;
+                    CoTaskMemFree(Some(ptr.cast()));
+                    format!("{rate}Hz/{ch}ch/{bits}bit")
+                }
+                _ => "unknown".to_owned(),
+            };
+            format!(
+                "cap={}ms target_pad={}ms def_period={}us min_period={}us mix={mix_desc}",
+                capacity / FRAMES_PER_MS,
+                target_padding / FRAMES_PER_MS,
+                def_p / 10,
+                min_p / 10,
+            )
+        };
+        *self.open_info.lock().unwrap() = Some(open_summary);
         let stream = Stream(client);
         let mut started = false;
         let mut cold_starting = true;
         let mut idle_since: Option<Instant> = None;
+        let mut last_active_wake: Option<Instant> = None;
         let mut pacer = AdaptivePacer::default();
         let mut scratch = Vec::new();
         let events = [
@@ -341,7 +393,6 @@ impl Playback {
         if !self.stopped.load(Ordering::Acquire) {
             ready();
         }
-        let target_padding = capacity.clamp(1, TARGET_PADDING_FRAMES);
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Ok(());
@@ -361,14 +412,34 @@ impl Playback {
                 padding.saturating_add(queued as u32) / FRAMES_PER_MS,
                 Ordering::Relaxed,
             );
-            if started && !cold_starting && padding == 0 && queued == 0 {
+            if started && !cold_starting && !pacer.needs_prebuffer() {
+                let wake_now = Instant::now();
+                if let Some(prev_wake) = last_active_wake {
+                    let wake_ms = wake_now
+                        .saturating_duration_since(prev_wake)
+                        .as_millis()
+                        .min(9_999) as u32;
+                    self.max_render_wake_ms
+                        .fetch_max(wake_ms, Ordering::Relaxed);
+                }
+                last_active_wake = Some(wake_now);
+                self.min_padding_ms
+                    .fetch_min(padding / FRAMES_PER_MS, Ordering::Relaxed);
+            } else {
+                last_active_wake = None;
+            }
+            if started && !cold_starting && !pacer.needs_prebuffer() && padding == 0 {
                 let was_warm = pacer.is_warm_resuming();
                 if pacer.on_empty_ring() {
                     self.underruns.store(pacer.underruns(), Ordering::Relaxed);
                     self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+                    last_active_wake = None;
                 } else if !was_warm && pacer.is_warm_resuming() {
-                    *self.last_push.lock().unwrap() = None;
-                    self.arrival_gap_ms.store(0, Ordering::Relaxed);
+                    if queued == 0 {
+                        *self.last_push.lock().unwrap() = None;
+                        self.arrival_gap_ms.store(0, Ordering::Relaxed);
+                    }
+                    last_active_wake = None;
                 }
             }
             if started && !cold_starting && !pacer.needs_prebuffer() {
@@ -453,6 +524,7 @@ impl Playback {
                     started = false;
                     cold_starting = true;
                     idle_since = None;
+                    last_active_wake = None;
                     pacer.on_idle_stop();
                     *self.last_push.lock().unwrap() = None;
                     self.arrival_gap_ms.store(0, Ordering::Relaxed);
@@ -493,7 +565,14 @@ fn open(device: &IMMDevice, raw: bool) -> windows::core::Result<IAudioClient> {
     let props = AudioClientProperties {
         cbSize: size_of::<AudioClientProperties>() as u32,
         bIsOffload: false.into(),
-        eCategory: AudioCategory_Other,
+        // Use `AudioCategory_Media` for continuous remote speaker playback so
+        // Windows 11 ARM64 / Qualcomm audio engines do not power-coalesce or
+        // deprioritize render callbacks like `AudioCategory_Other`.
+        eCategory: if raw {
+            AudioCategory_Other
+        } else {
+            AudioCategory_Media
+        },
         Options: if raw {
             AUDCLNT_STREAMOPTIONS_RAW
         } else {

@@ -8,6 +8,7 @@
 //! real-time playback activity.
 
 use super::MediaInvoker;
+use crate::notification_bridge::{DESKTOP_SHELL_AUMID, ensure_smtc_aumid_registered};
 use anyremote_session::{MediaControlAction, WindowMediaControls};
 use std::sync::{Arc, Mutex};
 use windows::{
@@ -18,15 +19,27 @@ use windows::{
     },
     Win32::{
         Foundation::HWND,
-        System::WinRT::ISystemMediaTransportControlsInterop,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetWindowTextLengthW, GetWindowTextW, WS_POPUP,
+        Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+        System::{
+            Com::StructuredStorage::PROPVARIANT, WinRT::ISystemMediaTransportControlsInterop,
+        },
+        UI::{
+            Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowTextLengthW, GetWindowTextW, WS_POPUP,
+            },
         },
     },
     core::{HSTRING, Result, w},
 };
 
 pub(super) struct WindowSmtc {
+    /// Dedicated hidden top-level owner HWND stamped with `DESKTOP_SHELL_AUMID`
+    /// (`dev.anyremote.desktop`), matching Tauri's installed Start Menu shortcut
+    /// and HKCU `AppUserModelId` metadata so Windows 11 Quick Settings displays
+    /// "AnyRemote" rather than "Unknown app" while mapped viewer windows retain
+    /// their per-app taskbar grouping AUMIDs (`AnyRemote.App.<hash>`).
+    owner_hwnd: HWND,
     smtc: SystemMediaTransportControls,
     button_token: i64,
     invoker: Arc<Mutex<Option<MediaInvoker>>>,
@@ -34,48 +47,85 @@ pub(super) struct WindowSmtc {
 }
 
 impl WindowSmtc {
-    pub(super) fn new(hwnd: HWND, invoker: Option<MediaInvoker>) -> Result<Self> {
-        let interop: ISystemMediaTransportControlsInterop = windows::core::factory::<
-            SystemMediaTransportControls,
-            ISystemMediaTransportControlsInterop,
-        >()?;
-        // SAFETY: `hwnd` is a live top-level window owned by the current process.
-        let smtc: SystemMediaTransportControls = unsafe { interop.GetForWindow(hwnd)? };
-        let shared_invoker = Arc::new(Mutex::new(invoker));
-        let callback_invoker = Arc::clone(&shared_invoker);
-        let handler = TypedEventHandler::<
-            SystemMediaTransportControls,
-            SystemMediaTransportControlsButtonPressedEventArgs,
-        >::new(move |_, args| {
-            let Some(args) = args.as_ref() else {
-                return Ok(());
-            };
-            let action = match args.Button()? {
-                SystemMediaTransportControlsButton::Play => Some(MediaControlAction::Play),
-                SystemMediaTransportControlsButton::Pause => Some(MediaControlAction::Pause),
-                SystemMediaTransportControlsButton::Stop => Some(MediaControlAction::Stop),
-                SystemMediaTransportControlsButton::Next => Some(MediaControlAction::Next),
-                SystemMediaTransportControlsButton::Previous => Some(MediaControlAction::Previous),
-                _ => None,
-            };
-            if let Some(action) = action {
-                let target = callback_invoker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(invoke) = target {
-                    invoke(action);
-                }
+    pub(super) fn new(invoker: Option<MediaInvoker>) -> Result<Self> {
+        ensure_smtc_aumid_registered();
+        // SAFETY: private hidden top-level WS_POPUP owned by this STA thread
+        // so SMTC binds to `DESKTOP_SHELL_AUMID` without creating a taskbar button.
+        let owner_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("AnyRemote"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let setup = (|| -> Result<Self> {
+            // SAFETY: `owner_hwnd` is live on this STA; stamp canonical shell AUMID
+            // before `GetForWindow` so Global SMTC resolves "AnyRemote".
+            unsafe {
+                let store: IPropertyStore = SHGetPropertyStoreForWindow(owner_hwnd)?;
+                store.SetValue(
+                    &PKEY_AppUserModel_ID,
+                    &PROPVARIANT::from(DESKTOP_SHELL_AUMID),
+                )?;
             }
-            Ok(())
-        });
-        let button_token = smtc.ButtonPressed(&handler)?;
-        Ok(Self {
-            smtc,
-            button_token,
-            invoker: shared_invoker,
-            active: false,
-        })
+            let interop: ISystemMediaTransportControlsInterop = windows::core::factory::<
+                SystemMediaTransportControls,
+                ISystemMediaTransportControlsInterop,
+            >()?;
+            // SAFETY: `owner_hwnd` is a live top-level window owned by the current process.
+            let smtc: SystemMediaTransportControls = unsafe { interop.GetForWindow(owner_hwnd)? };
+            let shared_invoker = Arc::new(Mutex::new(invoker));
+            let callback_invoker = Arc::clone(&shared_invoker);
+            let handler = TypedEventHandler::<
+                SystemMediaTransportControls,
+                SystemMediaTransportControlsButtonPressedEventArgs,
+            >::new(move |_, args| {
+                let Some(args) = args.as_ref() else {
+                    return Ok(());
+                };
+                let action = match args.Button()? {
+                    SystemMediaTransportControlsButton::Play => Some(MediaControlAction::Play),
+                    SystemMediaTransportControlsButton::Pause => Some(MediaControlAction::Pause),
+                    SystemMediaTransportControlsButton::Stop => Some(MediaControlAction::Stop),
+                    SystemMediaTransportControlsButton::Next => Some(MediaControlAction::Next),
+                    SystemMediaTransportControlsButton::Previous => {
+                        Some(MediaControlAction::Previous)
+                    }
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    let target = callback_invoker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(invoke) = target {
+                        invoke(action);
+                    }
+                }
+                Ok(())
+            });
+            let button_token = smtc.ButtonPressed(&handler)?;
+            Ok(Self {
+                owner_hwnd,
+                smtc,
+                button_token,
+                invoker: shared_invoker,
+                active: false,
+            })
+        })();
+        if setup.is_err() {
+            clear_owner_hwnd(owner_hwnd);
+        }
+        setup
     }
 
     pub(super) fn set_invoker(&self, invoker: Option<MediaInvoker>) {
@@ -84,7 +134,7 @@ impl WindowSmtc {
 
     pub(super) fn apply(
         &mut self,
-        hwnd: HWND,
+        fallback_title_hwnd: Option<HWND>,
         controls: Option<&WindowMediaControls>,
     ) -> Result<()> {
         let Some(ctrl) = controls else {
@@ -107,7 +157,7 @@ impl WindowSmtc {
         })?;
         let updater = self.smtc.DisplayUpdater()?;
         updater.SetType(MediaPlaybackType::Music)?;
-        let fallback_title = window_title(hwnd);
+        let fallback_title = fallback_title_hwnd.and_then(window_title);
         let title = ctrl
             .title
             .as_deref()
@@ -138,55 +188,37 @@ impl WindowSmtc {
     }
 }
 
+fn clear_owner_hwnd(hwnd: HWND) {
+    // SAFETY: clear window property store before destroying our private STA HWND.
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
+            let _ = store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::default());
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
 impl Drop for WindowSmtc {
     fn drop(&mut self) {
         *self.invoker.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.clear();
         let _ = self.smtc.RemoveButtonPressed(self.button_token);
+        clear_owner_hwnd(self.owner_hwnd);
     }
 }
 
-/// Hidden top-level owner HWND that publishes SMTC for remote media sessions
-/// whose source window is not currently mapped on the client (for example full
-/// desktop mode or a player minimized to the remote tray).
+/// Hidden SMTC publisher for remote media sessions whose source window is not
+/// currently mapped on the client (for example full desktop mode or a player
+/// minimized to the remote tray).
 pub(super) struct FallbackProxy {
-    hwnd: HWND,
     smtc: WindowSmtc,
     last_controls: Option<WindowMediaControls>,
 }
 
 impl FallbackProxy {
     pub(super) fn new() -> Result<Self> {
-        // SAFETY: private hidden top-level WS_POPUP owned by this STA thread
-        // so Windows SMTC can associate a fallback session without creating a
-        // visible window or taskbar button.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                w!("STATIC"),
-                w!("AnyRemote Media"),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                None,
-                None,
-            )?
-        };
-        let smtc = match WindowSmtc::new(hwnd, None) {
-            Ok(smtc) => smtc,
-            Err(error) => {
-                // SAFETY: clean up the freshly created private HWND on failure.
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return Err(error);
-            }
-        };
         Ok(Self {
-            hwnd,
-            smtc,
+            smtc: WindowSmtc::new(None)?,
             last_controls: None,
         })
     }
@@ -199,7 +231,7 @@ impl FallbackProxy {
             Some((ctrl, invoker)) => {
                 self.smtc.set_invoker(Some(invoker));
                 if self.last_controls.as_ref() != Some(&ctrl) {
-                    self.smtc.apply(self.hwnd, Some(&ctrl))?;
+                    self.smtc.apply(None, Some(&ctrl))?;
                     self.last_controls = Some(ctrl);
                 }
                 Ok(())
@@ -219,8 +251,6 @@ impl Drop for FallbackProxy {
     fn drop(&mut self) {
         self.smtc.set_invoker(None);
         let _ = self.smtc.clear();
-        // SAFETY: `self.hwnd` is exclusively owned by this FallbackProxy on the STA.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
 
@@ -318,6 +348,14 @@ mod tests {
         }
 
         let session = found.expect("Windows Global SMTC must observe bridged remote session");
+        let aumid = session
+            .SourceAppUserModelId()
+            .expect("read SMTC SourceAppUserModelId")
+            .to_string();
+        assert_eq!(
+            aumid, DESKTOP_SHELL_AUMID,
+            "client SMTC must publish canonical shell AUMID so Windows 11 Quick Settings never shows Unknown app"
+        );
         let status = session
             .GetPlaybackInfo()
             .expect("read playback info")

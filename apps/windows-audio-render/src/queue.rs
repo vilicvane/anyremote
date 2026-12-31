@@ -2,9 +2,9 @@ use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
 pub(super) const FRAME_BYTES: usize = 4;
-// 480 ms of stereo PCM gives the adaptive jitter cushion (100–200 ms target)
+// 560 ms of stereo PCM gives the adaptive jitter cushion (120–240 ms target)
 // plus 150+ ms Wi-Fi burst arrivals ample headroom without hard-dropping audio.
-pub(super) const CAPACITY_FRAMES: usize = 48 * 480;
+pub(super) const CAPACITY_FRAMES: usize = 48 * 560;
 const CAPACITY: usize = CAPACITY_FRAMES * FRAME_BYTES;
 
 #[derive(Default)]
