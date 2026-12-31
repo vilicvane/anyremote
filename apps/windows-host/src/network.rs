@@ -53,6 +53,26 @@ pub(crate) struct HostNetTelemetry {
 }
 
 impl HostNetTelemetry {
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        Self {
+            started: Instant::now(),
+            video_started: AtomicU64::new(0),
+            video_acked: AtomicU64::new(0),
+            video_failed: AtomicU64::new(0),
+            video_in_flight: AtomicU64::new(0),
+            last_video_tx_ms: AtomicU64::new(u64::MAX),
+            audio_sent: AtomicU64::new(0),
+            audio_dropped: AtomicU64::new(0),
+            audio_in_flight: AtomicU64::new(0),
+            rate_scale_pct: AtomicU64::new(100),
+            last_min_rtt_ms: AtomicU64::new(0),
+            last_qdelay_ms: AtomicU64::new(0),
+            rate_backoffs: AtomicU64::new(0),
+            quic_stats: Arc::new(|| "test".into()),
+        }
+    }
+
     pub(crate) fn new(connection: anyremote_session::passkey::Connection) -> Self {
         Self {
             started: Instant::now(),

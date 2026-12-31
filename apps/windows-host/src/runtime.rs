@@ -1647,8 +1647,20 @@ impl Runtime {
                     detached_feedback.then_some((connection, attachment, request.id));
             }
             Command::RequestKeyframe { attachment } => {
-                self.log_pipeline_snapshot(connection, "keyframe_req", true);
-                self.state.attachment(connection, attachment)?;
+                let target = self.state.attachment(connection, attachment)?.target;
+                let capturable = match target {
+                    ViewTarget::Desktop { .. } => true,
+                    ViewTarget::Window { window_id, .. } => {
+                        self.catalog.members.get(&window_id).is_some_and(|member| {
+                            member.snapshot.visible
+                                && !member.snapshot.minimized
+                                && crate::media_stream::has_valid_surface_geometry(&member.snapshot)
+                        })
+                    }
+                };
+                if capturable {
+                    self.log_pipeline_snapshot(connection, "keyframe_req", false);
+                }
                 self.view_mut(attachment)
                     .context("attachment is no longer active")?
                     .request_keyframe();
@@ -4067,9 +4079,11 @@ impl Runtime {
                 .chain(self.parallel.parked.values().map(|v| &v.identity))
                 .filter_map(|identity| identity.target.window_id())
                 .collect();
-            let observation = self
+            let mut observation = self
                 .catalog
                 .observe(desktop, desktop_grant.as_ref(), &mapped)?;
+            let staged_handoffs =
+                self.stage_launch_handoffs_in_observation(&mut observation, &mapped)?;
             let after_catalog = Instant::now();
             t_catalog = after_catalog
                 .saturating_duration_since(after_eligible)
@@ -4130,6 +4144,7 @@ impl Runtime {
             // Once the new authority graph is committed, a later failure must
             // not preserve input using the superseded directory.
             published = true;
+            self.commit_staged_launch_handoffs(staged_handoffs);
             let changes = self.catalog.apply(observation);
             let independent_window_closed = changes.closed.iter().any(|id| {
                 self.announced

@@ -1211,15 +1211,7 @@ impl Client {
         Ok(())
     }
     pub(super) fn target_source_capturable(&self, target: anyremote_session::ViewTarget) -> bool {
-        match target {
-            anyremote_session::ViewTarget::Desktop { .. } => true,
-            anyremote_session::ViewTarget::Window { window_id, .. } => self
-                .core
-                .windows
-                .iter()
-                .find(|w| w.window_id == window_id)
-                .is_none_or(|w| w.visible && !w.minimized),
-        }
+        self.core.target_source_capturable(target)
     }
     fn activate(&mut self, id: u64) -> Result<()> {
         if !self.input_geometry_ready() {

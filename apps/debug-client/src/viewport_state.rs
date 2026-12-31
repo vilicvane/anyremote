@@ -156,6 +156,24 @@ impl Presentation {
         }
     }
 
+    pub fn is_ready(self, header: &VideoHeader) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Wait | Self::Awaiting(_) => false,
+            Self::From(floor) => floor.admits(header),
+        }
+    }
+
+    pub fn discard_stale<T>(self, latest: &mut Option<T>, header: impl FnOnce(&T) -> &VideoHeader) {
+        if let Self::From(floor) = self
+            && latest
+                .as_ref()
+                .is_some_and(|frame| !floor.admits(header(frame)))
+        {
+            *latest = None;
+        }
+    }
+
     pub fn take_ready<T>(
         self,
         latest: &mut Option<T>,

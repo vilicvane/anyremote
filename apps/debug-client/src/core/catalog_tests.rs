@@ -306,3 +306,107 @@ fn launch_from_the_directory_sends_workspace_without_an_open_view() {
         assert!(core.attachment.is_none());
     }
 }
+
+#[test]
+fn target_source_capturable_matches_host_geometry_and_sync_state() {
+    use anyremote_session::{Geometry, WindowRole};
+
+    let mut core = tests::active();
+    let now = Instant::now();
+    let target = ViewTarget::Window {
+        app_id: 1,
+        window_id: 42,
+    };
+
+    // Before `ServerEvent::Windows` syncs the catalog, allow recovery so
+    // early reconnect reopens or minimal harnesses are not falsely suppressed.
+    assert!(!core.windows_synced);
+    assert!(core.target_source_capturable(target));
+    assert!(core.target_source_capturable(ViewTarget::Desktop { display_id: 1 }));
+
+    let make_window = |visible, minimized, win: [i32; 4], client: [i32; 4]| WindowInfo {
+        window_id: 42,
+        app_id: 1,
+        title: "Test".into(),
+        app_name: None,
+        app_group_id: None,
+        parent_window_id: None,
+        role: WindowRole::Independent,
+        process_id: 100,
+        process_start_time: None,
+        visible,
+        enabled: true,
+        minimized,
+        foreground: false,
+        transient_popup: false,
+        popup_anchor_remote: None,
+        floating_overlay: false,
+        no_activate: false,
+        fullscreen: false,
+        dpi: 96,
+        monitor_dpi: 96,
+        frame: None,
+        mode: None,
+        geometry: Geometry {
+            position_revision: 1,
+            layout_revision: 1,
+            input_revision: 1,
+            window: win,
+            client,
+            capture_origin: [0, 0],
+        },
+    };
+
+    // Synced empty catalog -> unknown window is not capturable.
+    core.server(
+        ServerEvent::Windows {
+            request_id: RequestId::new(1).unwrap(),
+            windows: vec![],
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.windows_synced);
+    assert!(!core.target_source_capturable(target));
+    assert!(core.target_source_capturable(ViewTarget::Desktop { display_id: 1 }));
+
+    // Minimized, hidden, or zero-sized window/client rects are uncapturable.
+    for uncapturable in [
+        make_window(true, true, [0, 0, 800, 600], [0, 0, 800, 600]),
+        make_window(false, false, [0, 0, 800, 600], [0, 0, 800, 600]),
+        make_window(true, false, [100, 100, 100, 500], [0, 0, 800, 600]),
+        make_window(true, false, [0, 0, 800, 600], [10, 10, 10, 200]),
+        make_window(true, false, [0, 0, 800, 600], [10, 20, 400, 20]),
+    ] {
+        core.server(
+            ServerEvent::Windows {
+                request_id: RequestId::new(2).unwrap(),
+                windows: vec![uncapturable],
+            },
+            now,
+        )
+        .unwrap();
+        assert!(!core.target_source_capturable(target));
+    }
+
+    // Visible, non-minimized window with non-empty window & client rects is capturable.
+    core.server(
+        ServerEvent::Windows {
+            request_id: RequestId::new(3).unwrap(),
+            windows: vec![make_window(
+                true,
+                false,
+                [10, 20, 810, 620],
+                [18, 52, 802, 612],
+            )],
+        },
+        now,
+    )
+    .unwrap();
+    assert!(core.target_source_capturable(target));
+
+    // Disconnect clears `windows_synced`.
+    core.on_disconnected("bye").unwrap();
+    assert!(!core.windows_synced);
+    assert!(core.target_source_capturable(target));
+}

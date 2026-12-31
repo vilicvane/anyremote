@@ -17,10 +17,24 @@ pub(super) struct LaunchHandoff {
     info: anyremote_session::AppInfo,
     target: HandoffTarget,
     prior_windows: HashSet<u64>,
+    saw_fresh_target_window: bool,
     exited_at: Option<Instant>,
     exit_code: Option<u32>,
     deadline: Option<Instant>,
     console_handoff_deadline: Option<Instant>,
+}
+
+pub(super) struct StagedLaunchHandoff {
+    app_id: u64,
+    window_id: u64,
+    prior_handoff_app: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct StagedLaunchHandoffs {
+    superseded: Vec<u64>,
+    adopted: Vec<StagedLaunchHandoff>,
+    fresh_seen: Vec<u64>,
 }
 
 pub(super) struct ElevatingLaunch {
@@ -512,6 +526,7 @@ impl Runtime {
                             info: app.clone(),
                             target,
                             prior_windows,
+                            saw_fresh_target_window: false,
                             exited_at: None,
                             exit_code: None,
                             deadline: None,
@@ -645,6 +660,7 @@ impl Runtime {
                                         info: app.clone(),
                                         target,
                                         prior_windows: finished.prior_windows,
+                                        saw_fresh_target_window: false,
                                         exited_at: (!has_process).then_some(now),
                                         exit_code: (!has_process).then_some(0),
                                         deadline: (!has_process)
@@ -678,9 +694,11 @@ impl Runtime {
 
     pub(super) fn observe_apps(&mut self, force: bool) {
         let result = (|| -> Result<()> {
-            let observation = self
-                .applications
-                .observe(force || self.observed != self.tracker.revision())?;
+            let observation = self.applications.observe(
+                force
+                    || self.observed != self.tracker.revision()
+                    || self.observation_recovery.is_some(),
+            )?;
             for (id, members) in observation.members {
                 if self.catalog.update_managed(id, members)? {
                     self.observed = 0;
@@ -691,7 +709,7 @@ impl Runtime {
                     .catalog
                     .members
                     .values()
-                    .any(|m| m.app_id == app_id && m.role == WindowRole::Independent);
+                    .any(|m| m.app_id == app_id && is_handoff_candidate_root(m));
                 if self.desktop_authorized
                     && !job_created_window
                     && let Some(handoff) = self.launch_handoffs.get_mut(&app_id)
@@ -744,6 +762,202 @@ impl Runtime {
             .min()
     }
 
+    /// Stages fresh single-instance and console handoff adoptions onto an
+    /// uncommitted catalog observation BEFORE `WindowOpened` is broadcast,
+    /// preventing client auto-mapping from claiming a brand-new window under
+    /// a transient desktop `app_id` and forcing a fallback onto an older window.
+    /// Mutates only `observation`; all `Runtime`/`Catalog` mutations occur in
+    /// [`Self::commit_staged_launch_handoffs`] after the revision fence.
+    pub(super) fn stage_launch_handoffs_in_observation(
+        &self,
+        observation: &mut crate::family::Observation,
+        mapped: &HashSet<u64>,
+    ) -> Result<StagedLaunchHandoffs> {
+        let mut staged = StagedLaunchHandoffs::default();
+        if self.launch_handoffs.is_empty()
+            || !self.desktop_authorized
+            || !self.authority.allowed()
+            || !self.ordinary_desktop_ready()
+        {
+            return Ok(staged);
+        }
+
+        let now = Instant::now();
+        let mut app_ids: Vec<u64> = self.launch_handoffs.keys().copied().collect();
+        app_ids.sort_unstable();
+
+        let mut remaining = Vec::with_capacity(app_ids.len());
+        for app_id in app_ids {
+            if observation
+                .members()
+                .values()
+                .any(|m| m.app_id == app_id && is_handoff_candidate_root(m))
+            {
+                staged.superseded.push(app_id);
+            } else {
+                remaining.push(app_id);
+            }
+        }
+
+        let mut claimed_windows = HashSet::new();
+        let mut staged_apps = HashSet::new();
+        for app_id in remaining {
+            let Some(handoff) = self.launch_handoffs.get(&app_id) else {
+                continue;
+            };
+            let check_console = handoff.exited_at.is_none()
+                && handoff
+                    .console_handoff_deadline
+                    .is_some_and(|deadline| now < deadline);
+
+            let mut fresh_candidate: Option<(bool, bool, u64, Option<u64>)> = None;
+            let mut saw_fresh = false;
+            for (&window_id, member) in observation.members() {
+                if !is_handoff_candidate_root(member)
+                    || !(member.snapshot.visible || member.snapshot.minimized)
+                    || member.app_id == app_id
+                    || handoff.prior_windows.contains(&window_id)
+                {
+                    continue;
+                }
+                let matches_target = window_matches_handoff_target(member, &handoff.target);
+                let matches_console = !matches_target
+                    && check_console
+                    && window_matches_default_terminal_host(member);
+                if !matches_target && !matches_console {
+                    continue;
+                }
+                // A multi-process app can spawn a child GUI process inside its
+                // own managed Job between `observe_apps` and `discover()`. Never
+                // detach the Job as an external handoff: if `Catalog` has not
+                // synced that Job PID yet, bail with `StateChanged` so the next
+                // tick's `observe_apps` picks it up; if `Catalog` ALREADY knows
+                // the PID and deliberately declined this window as the managed
+                // root, skip it without looping `StateChanged`.
+                if handoff.exited_at.is_none()
+                    && self.member_in_managed_job(app_id, member, &handoff.target, matches_console)
+                {
+                    if !self.catalog_managed_contains_member(
+                        app_id,
+                        member,
+                        &handoff.target,
+                        matches_console,
+                    ) {
+                        return Err(anyremote_windows_control::Error::StateChanged.into());
+                    }
+                    continue;
+                }
+
+                saw_fresh = true;
+                if mapped.contains(&window_id) || claimed_windows.contains(&window_id) {
+                    continue;
+                }
+                let prior_handoff_app = self
+                    .handoff_adopted_apps
+                    .contains_key(&member.app_id)
+                    .then_some(member.app_id);
+                if !observation.is_desktop_root(window_id) && prior_handoff_app.is_none() {
+                    continue;
+                }
+
+                let rank = (
+                    !member.snapshot.foreground,
+                    member.snapshot.minimized,
+                    window_id,
+                );
+                if fresh_candidate
+                    .as_ref()
+                    .is_none_or(|(fg, min, id, _)| rank < (*fg, *min, *id))
+                {
+                    fresh_candidate = Some((rank.0, rank.1, rank.2, prior_handoff_app));
+                }
+            }
+
+            if let Some((_, _, window_id, prior_handoff_app)) = fresh_candidate {
+                observation.stage_handoff_seed(&self.catalog, app_id, window_id)?;
+                claimed_windows.insert(window_id);
+                staged_apps.insert(app_id);
+                staged.adopted.push(StagedLaunchHandoff {
+                    app_id,
+                    window_id,
+                    prior_handoff_app,
+                });
+            } else if saw_fresh {
+                staged.fresh_seen.push(app_id);
+            }
+        }
+
+        if !staged_apps.is_empty() {
+            observation.recompute_applications_closed(&self.catalog, &staged_apps);
+        }
+        Ok(staged)
+    }
+
+    pub(super) fn commit_staged_launch_handoffs(&mut self, staged: StagedLaunchHandoffs) {
+        for app_id in staged.superseded {
+            self.launch_handoffs.remove(&app_id);
+        }
+        for app_id in staged.fresh_seen {
+            if let Some(handoff) = self.launch_handoffs.get_mut(&app_id) {
+                handoff.saw_fresh_target_window = true;
+            }
+        }
+        for adopted in staged.adopted {
+            self.catalog.commit_staged_handoff_seed(
+                adopted.app_id,
+                adopted.window_id,
+                adopted.prior_handoff_app,
+            );
+            self.applications.detach_handoff(adopted.app_id);
+            if let Some(done) = self.launch_handoffs.remove(&adopted.app_id) {
+                self.handoff_adopted_apps.insert(adopted.app_id, done.info);
+            }
+        }
+    }
+
+    fn member_in_managed_job(
+        &self,
+        app_id: u64,
+        member: &crate::family::Member,
+        target: &HandoffTarget,
+        matches_console: bool,
+    ) -> bool {
+        if self.applications.is_in_job(app_id, member.snapshot.pid) {
+            return true;
+        }
+        if matches_console || matches!(target, HandoffTarget::PackageFamily(_)) {
+            let hosted =
+                crate::app_identity::hosted_uwp_pid(member.target.hwnd(), member.snapshot.pid);
+            if hosted != member.snapshot.pid && self.applications.is_in_job(app_id, hosted) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn catalog_managed_contains_member(
+        &self,
+        app_id: u64,
+        member: &crate::family::Member,
+        target: &HandoffTarget,
+        matches_console: bool,
+    ) -> bool {
+        if self
+            .catalog
+            .managed_contains_pid(app_id, member.snapshot.pid)
+        {
+            return true;
+        }
+        if matches_console || matches!(target, HandoffTarget::PackageFamily(_)) {
+            let hosted =
+                crate::app_identity::hosted_uwp_pid(member.target.hwnd(), member.snapshot.pid);
+            if hosted != member.snapshot.pid && self.catalog.managed_contains_pid(app_id, hosted) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn advance_launch_handoffs(&mut self) {
         if self.launch_handoffs.is_empty() {
             return;
@@ -776,7 +990,7 @@ impl Runtime {
                 .catalog
                 .members
                 .values()
-                .any(|m| m.app_id == app_id && m.role == WindowRole::Independent)
+                .any(|m| m.app_id == app_id && is_handoff_candidate_root(m))
         });
 
         let now = Instant::now();
@@ -791,13 +1005,14 @@ impl Runtime {
             }
         }
 
-        let active_console: Vec<u64> = self
+        let mut active_console: Vec<u64> = self
             .launch_handoffs
             .iter()
             .filter_map(|(&id, h)| {
                 (h.exited_at.is_none() && h.console_handoff_deadline.is_some()).then_some(id)
             })
             .collect();
+        active_console.sort_unstable();
 
         let mut changed = false;
         for app_id in active_console {
@@ -829,29 +1044,47 @@ impl Runtime {
             }
         }
 
-        let active_exited: Vec<u64> = self
+        let mut active_exited: Vec<u64> = self
             .launch_handoffs
             .iter()
             .filter_map(|(&id, h)| h.exited_at.is_some().then_some(id))
             .collect();
+        active_exited.sort_unstable();
 
         for app_id in active_exited {
-            let Some(handoff) = self.launch_handoffs.get(&app_id) else {
+            let Some((allow_existing_fallback, saw_fresh_already)) =
+                self.launch_handoffs.get(&app_id).map(|handoff| {
+                    (
+                        handoff.exited_at.is_some_and(|exited| {
+                            now.saturating_duration_since(exited) >= HANDOFF_EXISTING_FALLBACK
+                        }),
+                        handoff.saw_fresh_target_window,
+                    )
+                })
+            else {
                 continue;
             };
-            let allow_existing_fallback = handoff.exited_at.is_some_and(|exited| {
-                now.saturating_duration_since(exited) >= HANDOFF_EXISTING_FALLBACK
-            });
 
-            if let Some((target, prior_handoff_app)) = self.find_handoff_window(
-                app_id,
-                &handoff.target,
-                &handoff.prior_windows,
-                allow_existing_fallback,
-            ) && self
-                .catalog
-                .bind_handoff_seed(app_id, &target, prior_handoff_app)
-                .is_ok()
+            let (matched, saw_fresh_now) = {
+                let Some(handoff) = self.launch_handoffs.get(&app_id) else {
+                    continue;
+                };
+                self.find_handoff_window(
+                    app_id,
+                    &handoff.target,
+                    &handoff.prior_windows,
+                    allow_existing_fallback && !saw_fresh_already,
+                )
+            };
+            if saw_fresh_now && let Some(handoff) = self.launch_handoffs.get_mut(&app_id) {
+                handoff.saw_fresh_target_window = true;
+            }
+
+            if let Some((target, prior_handoff_app)) = matched
+                && self
+                    .catalog
+                    .bind_handoff_seed(app_id, &target, prior_handoff_app)
+                    .is_ok()
             {
                 self.applications.detach_handoff(app_id);
                 if let Some(done) = self.launch_handoffs.remove(&app_id) {
@@ -861,7 +1094,11 @@ impl Runtime {
                 continue;
             }
 
-            if handoff.deadline.is_some_and(|deadline| now >= deadline) {
+            if self
+                .launch_handoffs
+                .get(&app_id)
+                .is_some_and(|handoff| handoff.deadline.is_some_and(|deadline| now >= deadline))
+            {
                 let exit_code = self
                     .launch_handoffs
                     .remove(&app_id)
@@ -898,19 +1135,31 @@ impl Runtime {
         expected: &HandoffTarget,
         prior_windows: &HashSet<u64>,
         allow_existing_fallback: bool,
-    ) -> Option<(TrackedWindow, Option<u64>)> {
-        let mut fallback: Option<(TrackedWindow, Option<u64>)> = None;
+    ) -> (Option<(TrackedWindow, Option<u64>)>, bool) {
+        let mut fallback: Option<(bool, bool, u64, TrackedWindow, Option<u64>)> = None;
         let mut fresh_candidate: Option<(bool, bool, u64, TrackedWindow, Option<u64>)> = None;
+        let mut saw_fresh_matching = false;
+        let mut mapped_target_is_foreground = false;
 
         for (&window_id, member) in &self.catalog.members {
-            if member.role != WindowRole::Independent
+            if !is_handoff_candidate_root(member)
                 || !(member.snapshot.visible || member.snapshot.minimized)
                 || member.app_id == app_id
-                || self.is_window_mapped(window_id)
             {
                 continue;
             }
             if !window_matches_handoff_target(member, expected) {
+                continue;
+            }
+
+            let is_fresh = !prior_windows.contains(&window_id);
+            if is_fresh {
+                saw_fresh_matching = true;
+            }
+            if self.is_window_mapped(window_id) {
+                if member.snapshot.foreground {
+                    mapped_target_is_foreground = true;
+                }
                 continue;
             }
 
@@ -919,7 +1168,10 @@ impl Runtime {
                 .contains_key(&member.app_id)
                 .then_some(member.app_id);
 
-            if !prior_windows.contains(&window_id) {
+            if is_fresh {
+                if !self.catalog.is_desktop_member(window_id) && prior_handoff_app.is_none() {
+                    continue;
+                }
                 let rank = (
                     !member.snapshot.foreground,
                     member.snapshot.minimized,
@@ -939,15 +1191,36 @@ impl Runtime {
                 }
             } else if allow_existing_fallback
                 && (self.catalog.is_desktop_member(window_id) || prior_handoff_app.is_some())
-                && (member.snapshot.foreground || fallback.is_none())
             {
-                fallback = Some((member.target.clone(), prior_handoff_app));
+                let rank = (
+                    !member.snapshot.foreground,
+                    member.snapshot.minimized,
+                    window_id,
+                );
+                if fallback
+                    .as_ref()
+                    .is_none_or(|(fg, min, id, _, _)| rank < (*fg, *min, *id))
+                {
+                    fallback = Some((
+                        rank.0,
+                        rank.1,
+                        rank.2,
+                        member.target.clone(),
+                        prior_handoff_app,
+                    ));
+                }
             }
         }
 
-        fresh_candidate
+        let matched = fresh_candidate
             .map(|(_, _, _, target, prior)| (target, prior))
-            .or(fallback)
+            .or_else(|| {
+                (!saw_fresh_matching && !mapped_target_is_foreground)
+                    .then_some(fallback)
+                    .flatten()
+                    .map(|(_, _, _, target, prior)| (target, prior))
+            });
+        (matched, saw_fresh_matching)
     }
 
     fn find_default_terminal_window(
@@ -957,10 +1230,12 @@ impl Runtime {
     ) -> Option<TrackedWindow> {
         let mut fresh_candidate: Option<(bool, bool, u64, TrackedWindow)> = None;
         for (&window_id, member) in &self.catalog.members {
-            if member.role != WindowRole::Independent
+            if !is_handoff_candidate_root(member)
                 || !(member.snapshot.visible || member.snapshot.minimized)
                 || member.app_id == app_id
                 || prior_windows.contains(&window_id)
+                || self.is_window_mapped(window_id)
+                || !self.catalog.is_desktop_member(window_id)
                 || !window_matches_default_terminal_host(member)
             {
                 continue;
@@ -979,6 +1254,53 @@ impl Runtime {
         }
         fresh_candidate.map(|(_, _, _, target)| target)
     }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_launch_handoff(
+        &mut self,
+        app_id: u64,
+        exe: PathBuf,
+        prior_windows: HashSet<u64>,
+        exited_at: Option<Instant>,
+    ) {
+        self.launch_handoffs.insert(
+            app_id,
+            LaunchHandoff {
+                info: anyremote_session::AppInfo {
+                    app_id,
+                    launcher_id: None,
+                    label: "TestHandoff".into(),
+                    process_id: None,
+                    state: anyremote_session::AppState::Running,
+                },
+                target: HandoffTarget::Executable(canonical_exe(&exe).unwrap_or(exe)),
+                prior_windows,
+                saw_fresh_target_window: false,
+                exited_at,
+                exit_code: exited_at.map(|_| 1),
+                deadline: exited_at.map(|t| t + HANDOFF_WINDOW_DEADLINE),
+                console_handoff_deadline: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn find_handoff_window_for_test(
+        &self,
+        app_id: u64,
+        exe: &Path,
+        prior_windows: &HashSet<u64>,
+        allow_existing_fallback: bool,
+    ) -> (Option<u64>, bool) {
+        let target = HandoffTarget::Executable(canonical_exe(exe).unwrap_or_else(|| exe.into()));
+        let (matched, saw_fresh) =
+            self.find_handoff_window(app_id, &target, prior_windows, allow_existing_fallback);
+        (matched.map(|(w, _)| w.id().value()), saw_fresh)
+    }
+}
+
+fn is_handoff_candidate_root(member: &crate::family::Member) -> bool {
+    member.role == WindowRole::Independent && !member.floating_overlay && !member.transient_popup
 }
 
 fn is_console_handoff_target(target: &HandoffTarget) -> bool {

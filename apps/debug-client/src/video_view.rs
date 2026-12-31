@@ -18,10 +18,20 @@ use std::{
 };
 use windows::Win32::Foundation::HANDLE;
 
-/// Re-request a recovery IDR if `FrameQueue` is still waiting for a keyframe
-/// after a previous request went unanswered (for example when an IDR stream was
-/// lost or the window remained static after a focus switch).
-const KEYFRAME_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
+/// Base and cap for exponential multi-stage backoff when `FrameQueue` stays
+/// waiting for a keyframe (for example when an IDR stream was lost or a
+/// parked window remains static/cloaked on the host).
+const KEYFRAME_RETRY_BASE_MS: u64 = 1_500;
+const KEYFRAME_RETRY_MAX_MS: u64 = 30_000;
+
+fn keyframe_retry_delay(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    Duration::from_millis(
+        KEYFRAME_RETRY_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(KEYFRAME_RETRY_MAX_MS),
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct VideoUpdate {
@@ -48,7 +58,7 @@ pub(crate) struct VideoView {
     device: Arc<Device>,
     frames: Arc<Mutex<FrameQueue>>,
     source_capturable: bool,
-    recovery_requested: Option<(u64, Instant)>,
+    recovery_requested: Option<(u64, Instant, u32)>,
     rendered: u64,
     last_present: Option<Instant>,
     stats_window_start: Option<Instant>,
@@ -155,17 +165,20 @@ impl VideoView {
             self.recovery_requested = None;
         }
     }
+    pub fn reset_recovery_backoff(&mut self) {
+        self.recovery_requested = None;
+    }
     pub fn deadline(&self) -> Option<Instant> {
         let retry = self
             .source_capturable
             .then_some(self.recovery_requested)
             .flatten()
-            .and_then(|(_, requested_at)| {
+            .and_then(|(_, requested_at, attempts)| {
                 self.frames
                     .lock()
                     .expect("frame queue poisoned")
                     .waiting_keyframe()
-                    .then_some(requested_at + KEYFRAME_RETRY_INTERVAL)
+                    .then_some(requested_at + keyframe_retry_delay(attempts))
             });
         [
             self.sample.as_ref().map(|s| s.deadline),
@@ -182,10 +195,28 @@ impl VideoView {
         }
     }
     pub fn mark_present_waitable_signaled(&mut self, handle: HANDLE) -> bool {
-        self.presenters.mark_waitable_signaled(handle)
+        if self.presenters.mark_waitable_signaled(handle) {
+            self.present_deferred = false;
+            self.present_retry_at = None;
+            true
+        } else {
+            false
+        }
     }
     pub fn mark_keyframe_requested(&mut self, revision: u64) {
-        self.recovery_requested = Some((revision, Instant::now()));
+        let attempts = match self.recovery_requested {
+            Some((requested, _, attempts)) if requested == revision => attempts.saturating_add(1),
+            _ => 1,
+        };
+        self.recovery_requested = Some((revision, Instant::now(), attempts));
+    }
+    pub fn has_unpresented_ready(&self, presentation: Presentation, now: Instant) -> bool {
+        self.sample.is_none()
+            && (!self.present_deferred || self.present_retry_at.is_some_and(|at| now >= at))
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(|frame| presentation.is_ready(&frame.header))
     }
     pub fn can_submit(&self) -> bool {
         if self.sample.is_some() {
@@ -281,8 +312,18 @@ impl VideoView {
         viewer: &Viewer,
         presentation: Presentation,
     ) -> Result<VideoUpdate> {
+        self.tick_with_present_budget(attachment, viewer, presentation, true)
+    }
+
+    pub fn tick_with_present_budget(
+        &mut self,
+        attachment: Option<&anyremote_session::Attachment>,
+        viewer: &Viewer,
+        presentation: Presentation,
+        allow_present: bool,
+    ) -> Result<VideoUpdate> {
         if let Some(attachment) = attachment {
-            self.frame(attachment, viewer, presentation)?;
+            self.frame(attachment, viewer, presentation, allow_present)?;
         }
         let sample_id = self.sample_id();
         if let Err(error) = self.poll_sample(viewer) {
@@ -313,8 +354,8 @@ impl VideoView {
         }
         let should_request = match self.recovery_requested {
             None => true,
-            Some((requested, requested_at)) => {
-                requested != revision || requested_at.elapsed() >= KEYFRAME_RETRY_INTERVAL
+            Some((requested, requested_at, attempts)) => {
+                requested != revision || requested_at.elapsed() >= keyframe_retry_delay(attempts)
             }
         };
         if should_request {
@@ -327,6 +368,7 @@ impl VideoView {
         attachment: &anyremote_session::Attachment,
         viewer: &Viewer,
         presentation: Presentation,
+        allow_present: bool,
     ) -> Result<()> {
         // Keep the displayed image stable until its compositor sample is captured.
         // Also retain initial media until the independently delivered attach reply.
@@ -380,8 +422,13 @@ impl VideoView {
                 }
             }
         }
-        if let Some(decoded) = presentation.take_ready(&mut self.latest, |frame| &frame.header) {
-            self.present(decoded, viewer)?;
+        if allow_present {
+            if let Some(decoded) = presentation.take_ready(&mut self.latest, |frame| &frame.header)
+            {
+                self.present(decoded, viewer)?;
+            }
+        } else {
+            presentation.discard_stale(&mut self.latest, |frame| &frame.header);
         }
         if !self.decoder.is_routed() && self.decoder.available() {
             let batch = self
@@ -485,9 +532,10 @@ impl VideoView {
             self.stats_gap_ms_max = 0;
             self.stats_bytes_sum = 0;
         }
-        if header.keyframe {
-            self.recovery_requested = None;
-        }
+        // Any successfully presented frame proves a valid decoded reference chain
+        // even if a recovery keyframe in `self.latest` was superseded by a delta
+        // frame before `present()` ran.
+        self.recovery_requested = None;
         if self.rendered == 1 || header.keyframe || self.rendered.is_multiple_of(60) {
             let (queued, dropped) = {
                 let queue = self.frames.lock().expect("frame queue poisoned");
@@ -660,5 +708,150 @@ mod tests {
         view.set_source_capturable(true);
         view.request_recovery(rev);
         assert_eq!(view.take_update().keyframe, Some(rev));
+    }
+
+    #[test]
+    fn keyframe_retry_uses_exponential_backoff_and_resets_on_promotion_or_revision() {
+        assert_eq!(keyframe_retry_delay(1), Duration::from_millis(1_500));
+        assert_eq!(keyframe_retry_delay(2), Duration::from_millis(3_000));
+        assert_eq!(keyframe_retry_delay(3), Duration::from_millis(6_000));
+        assert_eq!(keyframe_retry_delay(4), Duration::from_millis(12_000));
+        assert_eq!(keyframe_retry_delay(5), Duration::from_millis(24_000));
+        assert_eq!(keyframe_retry_delay(6), Duration::from_millis(30_000));
+        assert_eq!(keyframe_retry_delay(20), Duration::from_millis(30_000));
+
+        let device = Device::new(DevicePolicy::Warp).unwrap();
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let mut view = VideoView::new(
+            device,
+            DecoderOptions::default(),
+            frames.clone(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let rev = frames.lock().unwrap().recover_from_decode_error().unwrap();
+        view.mark_keyframe_requested(rev);
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev, 1))
+        );
+        // Immediately after requesting, another request is gated by backoff.
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, None);
+
+        // Repeated retries on the same revision increment the backoff stage.
+        view.mark_keyframe_requested(rev);
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev, 2))
+        );
+        view.mark_keyframe_requested(rev);
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev, 3))
+        );
+
+        // Promoting a parked view to active resets backoff for instant recovery.
+        view.reset_recovery_backoff();
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, Some(rev));
+
+        // Advancing recovery revision restarts backoff at stage 1.
+        view.mark_keyframe_requested(rev);
+        view.mark_keyframe_requested(rev);
+        view.mark_keyframe_requested(rev + 1);
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev + 1, 1))
+        );
+    }
+
+    #[test]
+    fn unpresented_ready_respects_presentation_floor_and_deferred_busy_gate() {
+        use crate::viewport_state::{FrameFloor, Presentation, Target as ViewportTarget};
+        use anyremote_session::{
+            Geometry,
+            media::{VideoCodec, ViewMapping},
+        };
+
+        let device = Device::new(DevicePolicy::Warp).unwrap();
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let mut view = VideoView::new(
+            device.clone(),
+            DecoderOptions::default(),
+            frames,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let make_decoded = |mapping_id: u64| Decoded {
+            header: VideoHeader {
+                attachment: 7,
+                mapping_id,
+                mapping: ViewMapping::Window {
+                    window_id: 42,
+                    geometry: Geometry {
+                        position_revision: 1,
+                        layout_revision: 1,
+                        input_revision: 1,
+                        window: [0, 0, 64, 64],
+                        client: [0, 0, 64, 64],
+                        capture_origin: [0, 0],
+                    },
+                    surfaces: Vec::new(),
+                },
+                stream_id: 1,
+                generation: 1,
+                sequence: mapping_id,
+                size: [64, 64],
+                frame_rate: [60, 1],
+                timestamp_100ns: 0,
+                capture_timestamp_100ns: 0,
+                duration_100ns: 166_666,
+                keyframe: true,
+                codec: VideoCodec::H264,
+            },
+            image: device
+                .upload(PixelFormat::Bgra8, [4, 4], &[0u8; 64], 16)
+                .unwrap(),
+            decode_us: 100,
+            h264_bytes: 32,
+            alpha_bytes: 0,
+        };
+
+        assert!(!view.has_unpresented_ready(Presentation::Unrestricted, now));
+        view.latest = Some(make_decoded(5));
+        assert!(view.has_unpresented_ready(Presentation::Unrestricted, now));
+        assert!(!view.has_unpresented_ready(Presentation::Wait, now));
+
+        let floor_stale = Presentation::From(FrameFloor {
+            target: ViewportTarget {
+                attachment: 7,
+                root: 42,
+            },
+            mapping: 6,
+        });
+        let floor_ok = Presentation::From(FrameFloor {
+            target: ViewportTarget {
+                attachment: 7,
+                root: 42,
+            },
+            mapping: 5,
+        });
+        assert!(!view.has_unpresented_ready(floor_stale, now));
+        assert!(view.has_unpresented_ready(floor_ok, now));
+
+        // Deferred swapchain blocks busy-spin until its retry deadline arrives.
+        view.present_deferred = true;
+        view.present_retry_at = Some(now + Duration::from_millis(16));
+        assert!(!view.has_unpresented_ready(Presentation::Unrestricted, now));
+        assert!(
+            view.has_unpresented_ready(Presentation::Unrestricted, now + Duration::from_millis(16))
+        );
+
+        // Stale frame is discarded even when present budget is skipped.
+        floor_stale.discard_stale(&mut view.latest, |f| &f.header);
+        assert!(view.latest.is_none());
     }
 }

@@ -256,6 +256,7 @@ pub(crate) struct ClientCore {
     pending: HashMap<u64, Pending>,
     pub input: InputState,
     pub windows: Vec<WindowInfo>,
+    pub windows_synced: bool,
     pub displays: Vec<DisplayInfo>,
     pub apps: Vec<AppInfo>,
     pub launchers: Vec<LauncherInfo>,
@@ -416,6 +417,7 @@ impl ClientCore {
             pending: HashMap::new(),
             input: InputState::default(),
             windows: Vec::new(),
+            windows_synced: false,
             displays: Vec::new(),
             apps: Vec::new(),
             launchers: Vec::new(),
@@ -479,6 +481,25 @@ impl ClientCore {
             .or_else(|| self.gesture_lease.map(|g| g.attachment))
     }
 
+    pub fn target_source_capturable(&self, target: ViewTarget) -> bool {
+        let rect_non_empty = |r: [i32; 4]| r[2] > r[0] && r[3] > r[1];
+        match target {
+            ViewTarget::Desktop { .. } => true,
+            ViewTarget::Window { window_id, .. } => {
+                !self.windows_synced
+                    || self
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == window_id)
+                        .is_some_and(|w| {
+                            w.visible
+                                && !w.minimized
+                                && rect_non_empty(w.geometry.window)
+                                && rect_non_empty(w.geometry.client)
+                        })
+            }
+        }
+    }
     pub fn connected(&self) -> bool {
         self.connection == Connection::Connected
     }
@@ -1902,6 +1923,7 @@ impl ClientCore {
         self.desktop_text = false;
         self.microphone = false;
         self.microphone_session = false;
+        self.windows_synced = false;
         self.connection = Connection::Disconnected;
         self.authority.disconnected();
         self.text_observation = None;
@@ -2357,6 +2379,7 @@ impl ClientCore {
                     self.launch_by_path = false;
                     self.clear_search();
                     self.windows.clear();
+                    self.windows_synced = false;
                     self.displays.clear();
                     self.effects.push(Effect::WindowsChanged);
                     self.log(json!({"event":"session_changed","previous":self.session,"current":session_id,"reattach_required":true}));
@@ -2562,6 +2585,7 @@ impl ClientCore {
             }
             ServerEvent::Windows { windows, .. } => {
                 self.windows.clone_from(windows);
+                self.windows_synced = true;
                 self.retire_asset_reads(false);
                 self.effects.push(Effect::WindowsChanged);
             }

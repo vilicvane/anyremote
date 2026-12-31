@@ -112,6 +112,7 @@ pub(super) struct Views {
     pub(super) layout: window_layout::WindowLayout,
     pub(super) occlusion: WindowOcclusion,
     pub(super) parked: BTreeMap<u64, ViewSlot>,
+    last_parked_presented: Option<u64>,
     /// Mapped viewer HWNDs preserved frozen in-place across a temporary
     /// secure-desktop interruption (such as UAC) and rebound as `DesktopResume`
     /// reattaches each source, avoiding destroy/recreate and taskbar flicker.
@@ -178,6 +179,7 @@ impl Views {
     ) -> Self {
         Self {
             parked: BTreeMap::new(),
+            last_parked_presented: None,
             suspended: std::collections::HashMap::new(),
             layout: Default::default(),
             occlusion: Default::default(),
@@ -1407,6 +1409,7 @@ impl Client {
         next_view.focus_after_drag = false;
         next_view.viewer.set_drag_passthrough(false);
         next_view.viewer.exit_capture_carrier_mode();
+        next_view.video.reset_recovery_backoff();
         let mut previous = std::mem::replace(&mut self.view, next_view);
         if !was_carrier {
             // Never restore a normal GDI region on a dying capture carrier
@@ -1955,11 +1958,22 @@ impl Client {
         let mut defer_foreground_follow = false;
         let mut hevc_downgrade = false;
         let mut ready = false;
-        for (id, view) in &mut self.views.parked {
+        let mut ids: Vec<u64> = self.views.parked.keys().copied().collect();
+        if let Some(last) = self.views.last_parked_presented {
+            let split = ids.partition_point(|&id| id <= last);
+            ids.rotate_left(split);
+        }
+        let now = Instant::now();
+        let mut parked_presented = false;
+        let mut presented_id = None;
+        for id in ids {
+            let Some(view) = self.views.parked.get_mut(&id) else {
+                continue;
+            };
             let Some(attachment) = self
                 .core
                 .retained
-                .get(id)
+                .get(&id)
                 .filter(|_| self.core.remote_allowed())
             else {
                 continue;
@@ -1969,21 +1983,22 @@ impl Client {
                 // surface. Keep early media queued until selection sizes the HWND.
                 continue;
             }
-            let source_capturable = match attachment.target {
-                anyremote_session::ViewTarget::Desktop { .. } => true,
-                anyremote_session::ViewTarget::Window { window_id, .. } => self
-                    .core
-                    .windows
-                    .iter()
-                    .find(|w| w.window_id == window_id)
-                    .is_none_or(|w| w.visible && !w.minimized),
-            };
+            let source_capturable = self.core.target_source_capturable(attachment.target);
             view.video.set_source_capturable(source_capturable);
             let update = view
                 .video
-                .tick(Some(attachment), &view.viewer, view.parked_presentation)
+                .tick_with_present_budget(
+                    Some(attachment),
+                    &view.viewer,
+                    view.parked_presentation,
+                    !parked_presented,
+                )
                 .inspect_err(|error| view.picture.fail(&error.to_string()))?;
             hevc_downgrade |= update.hevc_decode_failed;
+            if update.presented {
+                parked_presented = true;
+                presented_id = Some(id);
+            }
             if update.presented
                 && let Some(header) = view.video.header()
                 && self.core.accepts_view_frame(header)
@@ -2059,12 +2074,18 @@ impl Client {
                 }
             }
             if let Some(revision) = update.keyframe {
-                self.core.request_view_keyframe(*id, Instant::now())?;
+                self.core.request_view_keyframe(id, Instant::now())?;
                 view.video.mark_keyframe_requested(revision);
             }
             ready |= view.video.has_decoded_result()
+                || view
+                    .video
+                    .has_unpresented_ready(view.parked_presentation, now)
                 || (view.video.can_submit()
                     && view.frames.lock().expect("frame queue poisoned").len() != 0);
+        }
+        if let Some(id) = presented_id {
+            self.views.last_parked_presented = Some(id);
         }
         if defer_foreground_follow {
             self.views.follow.changed = true;

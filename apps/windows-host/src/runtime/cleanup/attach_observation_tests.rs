@@ -912,3 +912,344 @@ fn same_peer_reconnect_evicts_stale_views_and_preserves_other_peers() {
         },
     );
 }
+
+struct DesktopRootWindow(HWND);
+
+impl DesktopRootWindow {
+    fn new(title: &str) -> Self {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: top-level window on the isolated private non-input test desktop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                windows::core::PCWSTR(wide.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                40,
+                40,
+                320,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        // SAFETY: isolated on private non-input test desktop; never touches live user desktop.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        Self(hwnd)
+    }
+}
+
+impl Drop for DesktopRootWindow {
+    fn drop(&mut self) {
+        // SAFETY: destroys only this private fixture HWND.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+#[test]
+fn handoff_stages_fresh_window_before_broadcast_and_suppresses_old_window_fallback() {
+    run(
+        "handoff_stages_fresh_window_before_broadcast_and_suppresses_old_window_fallback",
+        || {
+            let _apartment = native::Apartment::new().unwrap();
+            let _dpi = native::PhysicalPixels::new().unwrap();
+            let current_exe = std::env::current_exe().unwrap();
+
+            let (mut host, peer, _, _) = broker_runtime(true, false);
+            host.input_broker.take();
+            drop(peer);
+            host.state = SessionState::new(1).unwrap();
+            let connection = host.state.connect("handoff-test".into()).unwrap();
+            let (sender, mut events) = mpsc::channel(256);
+            host.clients.get_mut(&connection).unwrap().events = sender.into();
+
+            // 1. Pre-existing window of the target executable (`win_old`).
+            let win_old_hwnd = DesktopRootWindow::new("prior-window");
+            let win_old_target = host.tracker.track(win_old_hwnd.0).unwrap();
+            let win_old = win_old_target.id().value();
+            host.observed = 0;
+            host.observe();
+            assert!(
+                host.catalog.members.contains_key(&win_old),
+                "prior desktop window must be observed"
+            );
+            let old_desktop_app = host.catalog.members[&win_old].app_id;
+            while events.try_recv().is_ok() {}
+
+            // 2. Register an active pre-exit `LaunchHandoff` (exited_at = None)
+            //    whose `prior_windows` includes `win_old`, then open `win_fresh`.
+            let launched_app_1 = host.catalog.reserve_managed().unwrap();
+            let prior_1: HashSet<u64> = HashSet::from([win_old]);
+            host.insert_test_launch_handoff(launched_app_1, current_exe.clone(), prior_1, None);
+
+            let win_fresh_hwnd = DesktopRootWindow::new("fresh-window");
+            let win_fresh_target = host.tracker.track(win_fresh_hwnd.0).unwrap();
+            let win_fresh = win_fresh_target.id().value();
+            host.observed = 0;
+            host.observe();
+
+            // Fresh window must be adopted BEFORE `WindowOpened` is broadcast,
+            // leaving `win_old` untouched and emitting no phantom desktop `AppClosed`.
+            assert!(!host.launch_handoffs.contains_key(&launched_app_1));
+            assert!(host.handoff_adopted_apps.contains_key(&launched_app_1));
+            assert_eq!(host.catalog.members[&win_fresh].app_id, launched_app_1);
+            assert_eq!(host.catalog.members[&win_old].app_id, old_desktop_app);
+
+            let emitted: Vec<ServerEvent> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|out| match out {
+                    Outbound::Control(ev) => Some(ev),
+                    _ => None,
+                })
+                .collect();
+            let opened_fresh: Vec<_> = emitted
+                .iter()
+                .filter_map(|ev| match ev {
+                    ServerEvent::WindowOpened { window } if window.window_id == win_fresh => {
+                        Some(window.app_id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                opened_fresh,
+                vec![launched_app_1],
+                "initial WindowOpened must already carry the launched app_id"
+            );
+            assert!(
+                !emitted
+                    .iter()
+                    .any(|ev| matches!(ev, ServerEvent::AppClosed { .. })),
+                "staging a fresh handoff root must not emit a phantom desktop AppClosed"
+            );
+
+            // 3. Transaction boundary / rollback check: staging onto `Observation`
+            //    without committing must leave `host.catalog` and `launch_handoffs` untouched.
+            let launched_app_2 = host.catalog.reserve_managed().unwrap();
+            let prior_2: HashSet<u64> = HashSet::from([win_old, win_fresh]);
+            host.insert_test_launch_handoff(launched_app_2, current_exe.clone(), prior_2, None);
+            let win_third_hwnd = DesktopRootWindow::new("rollback-window");
+            let win_third_target = host.tracker.track(win_third_hwnd.0).unwrap();
+            let win_third = win_third_target.id().value();
+
+            let desktop = host.tracker.discover_visible().unwrap();
+            let grant = native::desktop_windows::eligible_cached(
+                &host.tracker,
+                &desktop,
+                &mut host.eligibility_cache,
+                |id| host.catalog.is_desktop_member(id),
+            )
+            .unwrap();
+            let mapped = HashSet::new();
+            let mut observation = host
+                .catalog
+                .observe(desktop, Some(&grant), &mapped)
+                .unwrap();
+            let _staged_dropped = host
+                .stage_launch_handoffs_in_observation(&mut observation, &mapped)
+                .unwrap();
+            assert_eq!(observation.members()[&win_third].app_id, launched_app_2);
+            assert!(!observation.is_desktop_root(win_third));
+            drop(observation);
+            assert!(host.launch_handoffs.contains_key(&launched_app_2));
+            assert!(!host.catalog.members.contains_key(&win_third));
+            host.launch_handoffs.remove(&launched_app_2);
+            host.catalog.retire_managed(launched_app_2);
+            drop(win_third_hwnd);
+
+            // 4. Fallback guards (`find_handoff_window`):
+            //    Map `win_fresh` as a parked attachment while `win_old` stays unmapped.
+            let identity = host
+                .state
+                .attach(
+                    connection,
+                    ViewTarget::Window {
+                        app_id: launched_app_1,
+                        window_id: win_fresh,
+                    },
+                )
+                .unwrap();
+            let members = host.catalog.family(win_fresh).unwrap();
+            let stream = WindowStream::new(
+                identity.clone(),
+                &win_fresh_target,
+                &members,
+                host.worker.clone(),
+                false,
+            )
+            .unwrap();
+            let passive =
+                parallel_views::Passive::new_for_test(identity, win_fresh_target.clone(), stream)
+                    .unwrap();
+            host.parallel.parked.insert(passive.identity.id, passive);
+
+            let launched_app_3 = host.catalog.reserve_managed().unwrap();
+            // 4a. Fresh window already mapped -> NEVER fall back to old unmapped `win_old`.
+            let prior_only_old = HashSet::from([win_old]);
+            assert_eq!(
+                host.find_handoff_window_for_test(
+                    launched_app_3,
+                    &current_exe,
+                    &prior_only_old,
+                    true,
+                ),
+                (None, true)
+            );
+
+            // 4b. Already-mapped prior window is foreground -> NEVER hijack background `win_old`.
+            let prior_both = HashSet::from([win_old, win_fresh]);
+            host.catalog
+                .members
+                .get_mut(&win_fresh)
+                .unwrap()
+                .snapshot
+                .foreground = true;
+            assert_eq!(
+                host.find_handoff_window_for_test(launched_app_3, &current_exe, &prior_both, true,),
+                (None, false)
+            );
+
+            // 4c. No fresh window and no mapped foreground window -> single-window reuse
+            //     still falls back to unmapped `win_old` after grace period.
+            host.catalog
+                .members
+                .get_mut(&win_fresh)
+                .unwrap()
+                .snapshot
+                .foreground = false;
+            assert_eq!(
+                host.find_handoff_window_for_test(launched_app_3, &current_exe, &prior_both, true,),
+                (Some(win_old), false)
+            );
+
+            // 4d. Floating overlays and transient popups are never adopted as handoff roots.
+            host.catalog
+                .members
+                .get_mut(&win_old)
+                .unwrap()
+                .floating_overlay = true;
+            assert_eq!(
+                host.find_handoff_window_for_test(launched_app_3, &current_exe, &prior_both, true,),
+                (None, false)
+            );
+            let old_member = host.catalog.members.get_mut(&win_old).unwrap();
+            old_member.floating_overlay = false;
+            old_member.transient_popup = true;
+            assert_eq!(
+                host.find_handoff_window_for_test(launched_app_3, &current_exe, &prior_both, true,),
+                (None, false)
+            );
+
+            host.parallel.parked.clear();
+        },
+    );
+}
+
+#[test]
+fn request_keyframe_skips_snapshot_for_uncapturable_window_and_throttles_capturable() {
+    run(
+        "request_keyframe_skips_snapshot_for_uncapturable_window_and_throttles_capturable",
+        || {
+            let mut fixture = Fixture::new();
+            let conn = fixture.connection;
+            let root_id = fixture.targets[0].id().value();
+            fixture.host.clients.get_mut(&conn).unwrap().telemetry = Some(std::sync::Arc::new(
+                crate::network::HostNetTelemetry::dummy(),
+            ));
+            assert!(fixture.host.last_stall_dump.is_none());
+
+            // 1. Uncapturable (hidden/minimized) parked window replies cleanly
+            //    without recording a pipeline snapshot.
+            {
+                let member = fixture.host.catalog.members.get_mut(&root_id).unwrap();
+                member.snapshot.visible = false;
+            }
+            fixture.host.message(Message::Control {
+                connection: conn,
+                request: ControlRequest {
+                    id: RequestId::new(901).unwrap(),
+                    command: Command::RequestKeyframe { attachment: 1 },
+                },
+            });
+            assert!(
+                fixture.host.last_stall_dump.is_none(),
+                "uncapturable window must not spam host_pipeline_snapshot"
+            );
+            assert!(fixture.drain().iter().any(|ev| matches!(
+                ev,
+                ServerEvent::KeyframeRequested { request_id, attachment: 1 } if request_id.get() == 901
+            )));
+
+            // 2. Zero-rect client geometry is also uncapturable.
+            {
+                let member = fixture.host.catalog.members.get_mut(&root_id).unwrap();
+                member.snapshot.visible = true;
+                member.snapshot.minimized = false;
+                member.snapshot.client = anyremote_windows_control::Rect {
+                    left: 10,
+                    top: 10,
+                    right: 10,
+                    bottom: 100,
+                };
+            }
+            fixture.host.message(Message::Control {
+                connection: conn,
+                request: ControlRequest {
+                    id: RequestId::new(902).unwrap(),
+                    command: Command::RequestKeyframe { attachment: 1 },
+                },
+            });
+            assert!(fixture.host.last_stall_dump.is_none());
+            fixture.drain();
+
+            // 3. Capturable window records one snapshot and respects the 5s cooldown
+            //    on immediate follow-up requests (`force = false`).
+            {
+                let member = fixture.host.catalog.members.get_mut(&root_id).unwrap();
+                member.snapshot.window = anyremote_windows_control::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 320,
+                    bottom: 180,
+                };
+                member.snapshot.client = anyremote_windows_control::Rect {
+                    left: 8,
+                    top: 30,
+                    right: 312,
+                    bottom: 172,
+                };
+            }
+            fixture.host.message(Message::Control {
+                connection: conn,
+                request: ControlRequest {
+                    id: RequestId::new(903).unwrap(),
+                    command: Command::RequestKeyframe { attachment: 1 },
+                },
+            });
+            let first_dump = fixture
+                .host
+                .last_stall_dump
+                .expect("capturable keyframe_req should record initial snapshot");
+            fixture.host.message(Message::Control {
+                connection: conn,
+                request: ControlRequest {
+                    id: RequestId::new(904).unwrap(),
+                    command: Command::RequestKeyframe { attachment: 1 },
+                },
+            });
+            assert_eq!(
+                fixture.host.last_stall_dump,
+                Some(first_dump),
+                "back-to-back keyframe_req must respect snapshot cooldown"
+            );
+            fixture.drain();
+        },
+    );
+}

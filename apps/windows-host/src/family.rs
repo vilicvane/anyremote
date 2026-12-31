@@ -494,6 +494,76 @@ pub(crate) struct DirectoryInfoCache {
 }
 
 impl Observation {
+    pub(crate) fn members(&self) -> &HashMap<u64, Member> {
+        &self.members
+    }
+
+    pub(crate) fn is_desktop_root(&self, window_id: u64) -> bool {
+        self.desktop_apps.contains_key(&window_id)
+    }
+
+    /// Stages a single-instance / console handoff seed directly on the
+    /// uncommitted observation so `directory_cached()` publishes the adopted
+    /// `app_id` on the initial `WindowOpened` event without mutating `Catalog`
+    /// before the revision fence and `published = true` commit boundary.
+    pub(crate) fn stage_handoff_seed(
+        &mut self,
+        catalog: &Catalog,
+        app_id: u64,
+        window_id: u64,
+    ) -> Result<()> {
+        if !catalog.applications.contains_key(&app_id) {
+            anyhow::bail!("managed APP identity is retired");
+        }
+        let target = self
+            .members
+            .get(&window_id)
+            .context("handoff candidate is no longer in observation")?
+            .target
+            .clone();
+        target.validate()?;
+        let parents: HashMap<u64, Option<u64>> = self
+            .members
+            .iter()
+            .map(|(&id, member)| (id, member.parent))
+            .collect();
+        for (&id, member) in &mut self.members {
+            if id == window_id
+                || descends(id, window_id, |child| {
+                    parents.get(&child).copied().flatten()
+                })
+            {
+                member.app_id = app_id;
+            }
+        }
+        self.desktop_apps.remove(&window_id);
+        Ok(())
+    }
+
+    pub(crate) fn recompute_applications_closed(
+        &mut self,
+        catalog: &Catalog,
+        staged_apps: &HashSet<u64>,
+    ) {
+        let mut applications_closed: Vec<_> = catalog
+            .applications
+            .keys()
+            .copied()
+            .filter(|id| {
+                (catalog.applications[id].managed.is_none() || staged_apps.contains(id))
+                    && !self.members.values().any(|member| member.app_id == *id)
+            })
+            .collect();
+        applications_closed.extend(
+            catalog.desktop_apps.iter().filter_map(|(window, app)| {
+                (!self.desktop_apps.contains_key(window)).then_some(*app)
+            }),
+        );
+        applications_closed.sort_unstable();
+        applications_closed.dedup();
+        self.changes.applications_closed = applications_closed;
+    }
+
     pub fn directory_cached(
         &self,
         cache: &mut DirectoryInfoCache,
@@ -670,22 +740,40 @@ impl Catalog {
         if !self.applications.contains_key(&id) {
             anyhow::bail!("managed APP identity is retired");
         }
+        self.commit_staged_handoff_seed(id, window_id, previous_handoff_app);
+        Ok(())
+    }
+
+    /// Infallible post-fence commit for a handoff seed previously validated and
+    /// staged via [`Observation::stage_handoff_seed`].
+    pub(crate) fn commit_staged_handoff_seed(
+        &mut self,
+        id: u64,
+        window_id: u64,
+        previous_handoff_app: Option<u64>,
+    ) {
         if let Some(previous_id) = previous_handoff_app
             && previous_id != id
             && let Some(previous) = self.applications.get_mut(&previous_id)
         {
             previous.seeds.remove(&window_id);
         }
-        let app = self
-            .applications
-            .get_mut(&id)
-            .context("managed APP identity is retired")?;
-        app.seeds.insert(window_id);
-        // Switch lifetime tracking from the exited launcher shim job to the
-        // explicit window seed so Catalog closes the APP once this window closes.
-        app.managed = None;
-        Ok(())
+        if let Some(app) = self.applications.get_mut(&id) {
+            app.seeds.insert(window_id);
+            // Switch lifetime tracking from the exited launcher shim job to the
+            // explicit window seed so Catalog closes the APP once this window closes.
+            app.managed = None;
+        }
     }
+    pub(crate) fn managed_contains_pid(&self, id: u64, pid: u32) -> bool {
+        self.applications.get(&id).is_some_and(|app| {
+            app.process
+                .iter()
+                .chain(app.managed.iter().flatten())
+                .any(|p| p.pid() == pid && p.alive())
+        })
+    }
+
     pub fn update_managed(
         &mut self,
         id: u64,

@@ -578,6 +578,36 @@ impl Applications {
     pub fn contains(&self, id: u64) -> bool {
         self.apps.contains_key(&id)
     }
+    pub fn is_in_job(&self, id: u64, pid: u32) -> bool {
+        let Some(app) = self.apps.get(&id) else {
+            return false;
+        };
+        match &app.lifetime {
+            Lifetime::Process { lease, .. } => lease.alive() && lease.pid() == pid,
+            Lifetime::Job { job, .. } => {
+                if app
+                    .members
+                    .get(&pid)
+                    .is_some_and(native::ProcessLease::alive)
+                {
+                    return true;
+                }
+                let Ok(process) = native::ProcessLease::open(pid) else {
+                    return false;
+                };
+                if !process.alive() {
+                    return false;
+                }
+                let mut belongs = windows::core::BOOL(0);
+                // SAFETY: both process and job handles are retained open handles.
+                unsafe {
+                    IsProcessInJob(process.handle(), Some(job.0), &mut belongs).is_ok()
+                        && belongs.as_bool()
+                        && process.alive()
+                }
+            }
+        }
+    }
     pub fn root_exit_code(&self, id: u64) -> Option<u32> {
         self.apps.get(&id)?.exit_code()
     }
