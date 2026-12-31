@@ -327,6 +327,111 @@ fn bitmap_scaled_custom_caption_and_captionless_frames_classify_without_system_b
 }
 
 #[test]
+fn maximized_and_mixed_dpi_custom_frames_classify_without_system_caption() {
+    let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(fixture.hwnd).unwrap();
+    let base = snapshot(&target);
+
+    // Case 1: Maximized custom-chrome window (e.g. Electron/VS Code) on a 96-DPI
+    // monitor whose maximized border overhang stayed at 192 DPI (13px > 96-DPI
+    // native_top - caption_height = 8px). `top == border` still proves no caption.
+    let mut stale_overhang = base.clone();
+    stale_overhang.dpi = 96;
+    stale_overhang.maximized = true;
+    stale_overhang.window = Rect {
+        left: -13,
+        top: -13,
+        right: 3853,
+        bottom: 1045,
+    };
+    stale_overhang.client = Rect {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 1032,
+    };
+    let attrs_96 = Attributes {
+        style: WS_OVERLAPPEDWINDOW.0,
+        extended: 0,
+        menu: 0,
+        monitor_dpi: 96,
+        caption_height: 23,
+        native_top: 31,
+    };
+    assert_eq!(classify(&stale_overhang, attrs_96), Some(all(false)));
+
+    // Case 2: Maximized custom-chrome window with slightly asymmetric side/bottom
+    // frame overhangs (e.g. left=7, top=7, right=9, bottom=9).
+    let mut asymmetric = stale_overhang.clone();
+    asymmetric.window = Rect {
+        left: -7,
+        top: -7,
+        right: 3849,
+        bottom: 1041,
+    };
+    assert_eq!(classify(&asymmetric, attrs_96), Some(all(false)));
+
+    // Case 3: Mixed-DPI (`!same_dpi`) maximized custom-chrome window (`top == border > 0`).
+    let mut mixed_max_custom = stale_overhang.clone();
+    mixed_max_custom.window = Rect {
+        left: -16,
+        top: -16,
+        right: 3856,
+        bottom: 1048,
+    };
+    let attrs_mixed = Attributes {
+        monitor_dpi: 192,
+        ..attrs_96
+    };
+    assert_eq!(classify(&mixed_max_custom, attrs_mixed), Some(all(false)));
+
+    // Case 4: Mixed-DPI normal custom-chrome window with 1px/2px top border (`top <= border`).
+    let mut mixed_normal_custom = base.clone();
+    mixed_normal_custom.dpi = 96;
+    mixed_normal_custom.maximized = false;
+    mixed_normal_custom.window = Rect {
+        left: 100,
+        top: 100,
+        right: 1100,
+        bottom: 900,
+    };
+    mixed_normal_custom.client = Rect {
+        left: 116,
+        top: 102,
+        right: 1084,
+        bottom: 884,
+    };
+    assert_eq!(
+        classify(&mixed_normal_custom, attrs_mixed),
+        Some(all(false))
+    );
+
+    // Case 5: Mixed-DPI maximized standard system-caption window (`top = border + caption`)
+    // must remain unknown (`None`), never misclassified as custom chrome.
+    let mut mixed_max_system = mixed_max_custom.clone();
+    mixed_max_system.client.top = 46; // top inset = 62 > border = 16
+    assert_eq!(classify(&mixed_max_system, attrs_mixed), None);
+
+    // Case 6: Odd mixed-DPI frame with zero bottom inset and nonzero top stays unknown.
+    let mut odd_zero_bottom = mixed_max_custom.clone();
+    odd_zero_bottom.window.bottom = odd_zero_bottom.client.bottom;
+    assert_eq!(classify(&odd_zero_bottom, attrs_mixed), None);
+
+    // Case 7: Menu-bearing window with `top == border` remains unknown.
+    assert_eq!(
+        classify(
+            &stale_overhang,
+            Attributes {
+                menu: 1,
+                ..attrs_96
+            }
+        ),
+        None
+    );
+}
+
+#[test]
 fn native_frame_metadata_only_leaves_the_independent_root_directory() {
     let fixture = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::System);
     let tracker = WindowTracker::new().unwrap();

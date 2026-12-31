@@ -139,17 +139,23 @@ fn classify(snapshot: &WindowSnapshot, attributes: Attributes) -> Option<WindowF
         return None;
     }
     let same_dpi = snapshot.dpi == attributes.monitor_dpi;
+    let left = i64::from(client.left) - i64::from(window.left);
     let top = i64::from(client.top) - i64::from(window.top);
+    let right = i64::from(window.right) - i64::from(client.right);
+    let bottom = i64::from(window.bottom) - i64::from(client.bottom);
+    let border = left.min(right).min(bottom);
     let system_caption = if attributes.style & WS_CAPTION.0 != WS_CAPTION.0 {
         false
-    } else if attributes.menu == 0 && top == 0 {
-        // Zero nonclient top inset (client.top == window.top with no menu)
-        // proves a custom WM_NCCALCSIZE title bar at any DPI, including
-        // DPI-unaware / system-aware bitmap-scaled apps on high-DPI monitors.
+    } else if attributes.menu == 0 && top <= border {
+        // A real system caption always adds SM_CYCAPTION/SM_CYSMCAPTION on top
+        // of the frame border (`top > border`) at every DPI. `top <= border`
+        // (subsuming `top == 0`, 1px custom borders, and maximized custom-chrome
+        // overhangs even when stale after a DPI/resolution switch or under mixed
+        // DPI) proves a custom WM_NCCALCSIZE title bar.
         false
     } else if !same_dpi {
-        // Nonzero nonclient top inset under mismatched window/monitor DPI
-        // stays unknown rather than mixing 96-DPI metrics with physical pixels.
+        // Remaining nonzero nonclient top insets under mismatched window/monitor
+        // DPI stay unknown rather than mixing 96-DPI metrics with physical pixels.
         return None;
     } else if top == i64::from(attributes.native_top)
         || (attributes.menu != 0 && top > i64::from(attributes.native_top))

@@ -104,6 +104,7 @@ impl Runtime {
                 status: self.authority.info(),
             });
         }
+        self.sync_clipboard_sync_authority();
         observed.map(|_| ())
     }
 

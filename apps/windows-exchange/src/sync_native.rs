@@ -605,19 +605,30 @@ impl Drop for OpenedClipboard {
     }
 }
 
-fn open_clipboard_retry(hwnd: HWND) -> Result<OpenedClipboard> {
-    for attempt in 0..5 {
-        // SAFETY: opens session clipboard associated with our live message-only HWND.
-        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
-            return Ok(OpenedClipboard);
+const OPEN_CLIPBOARD_BACKOFF_MS: [u64; 8] = [0, 2, 4, 8, 16, 32, 64, 128];
+
+fn open_clipboard_retry(hwnd: HWND, expected_seq: Option<u32>) -> Result<OpenedClipboard> {
+    let mut last_err = None;
+    for &delay_ms in &OPEN_CLIPBOARD_BACKOFF_MS {
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+            if let Some(seq) = expected_seq {
+                // SAFETY: read-only sequence counter query for supersession check.
+                if unsafe { GetClipboardSequenceNumber() } != seq {
+                    bail!("clipboard sequence superseded while waiting to open clipboard");
+                }
+            }
         }
-        if attempt < 4 {
-            thread::sleep(Duration::from_millis(8));
+        // SAFETY: opens session clipboard associated with our live message-only HWND.
+        match unsafe { OpenClipboard(Some(hwnd)) } {
+            Ok(()) => return Ok(OpenedClipboard),
+            Err(err) => last_err = Some(err),
         }
     }
-    // SAFETY: final OpenClipboard attempt returning exact Win32 error.
-    unsafe { OpenClipboard(Some(hwnd)).context("OpenClipboard")? };
-    Ok(OpenedClipboard)
+    Err(anyhow::Error::from(
+        last_err.expect("at least one OpenClipboard attempt"),
+    ))
+    .context("OpenClipboard")
 }
 
 unsafe fn read_global_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>> {
@@ -703,8 +714,12 @@ fn apply_remote_offer(offer: ClipboardOffer) {
     // `OpenClipboard` / `EmptyClipboard` / `SetClipboardData` / `CloseClipboard`
     // because `EmptyClipboard` synchronously dispatches `WM_DESTROYCLIPBOARD` to
     // `sync_wnd_proc` whenever `hwnd` already owns the clipboard.
-    let Ok(_open) = open_clipboard_retry(hwnd) else {
-        return;
+    let _open = match open_clipboard_retry(hwnd, None) {
+        Ok(open) => open,
+        Err(err) => {
+            eprintln!("clipboard sync apply_remote_offer skipped: {err:#}");
+            return;
+        }
     };
     // SAFETY: holds open clipboard owned by `hwnd`; passing `None` registers
     // delayed-rendering placeholders resolved on demand in `WM_RENDERFORMAT`.
@@ -787,7 +802,7 @@ fn clear_remote_if_owned() {
     // without holding any `STA_STATE` borrow across `EmptyClipboard` (`WM_DESTROYCLIPBOARD`).
     let new_seq = unsafe {
         if GetClipboardOwner() == Ok(hwnd)
-            && let Ok(_open) = open_clipboard_retry(hwnd)
+            && let Ok(_open) = open_clipboard_retry(hwnd, None)
         {
             let _ = EmptyClipboard();
             drop(_open);
@@ -842,8 +857,15 @@ fn handle_clipboard_update() {
     });
     drop(retired_ole);
 
-    let Ok(_open) = open_clipboard_retry(hwnd) else {
-        return;
+    let _open = match open_clipboard_retry(hwnd, Some(seq)) {
+        Ok(open) => open,
+        Err(err) => {
+            // SAFETY: read-only sequence counter check to avoid logging superseded updates.
+            if unsafe { GetClipboardSequenceNumber() } == seq {
+                eprintln!("clipboard sync handle_clipboard_update skipped: {err:#}");
+            }
+            return;
+        }
     };
 
     // Enumerate format IDs ONLY without calling GetClipboardData on large payloads.
@@ -970,7 +992,7 @@ fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>
         generation == local_generation && !ours,
         "requested clipboard generation is stale"
     );
-    let _open = open_clipboard_retry(hwnd)?;
+    let _open = open_clipboard_retry(hwnd, None)?;
 
     // SAFETY: reads requested format from open clipboard with strict size bounds,
     // without holding any `STA_STATE` borrow across reentrant delayed-render fetches.

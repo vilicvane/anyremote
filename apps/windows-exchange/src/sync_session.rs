@@ -24,16 +24,23 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
 
 const FORMAT_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const FILE_OPEN_TIMEOUT: Duration = Duration::from_secs(12);
 const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const OFFERS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const OFFERS_RECONNECT_MIN_BACKOFF: Duration = Duration::from_millis(250);
+const OFFERS_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const OFFERS_HEALTHY_DURATION: Duration = Duration::from_secs(2);
 
 struct LocalOfferTable {
     generation: u64,
@@ -45,7 +52,9 @@ struct Shared {
     allowed: AtomicBool,
     backend: Arc<ClipboardSyncBackend>,
     local_files: Mutex<Option<LocalOfferTable>>,
-    outbound_offers: Mutex<Option<mpsc::Sender<OfferMessage>>>,
+    last_sent_seq: AtomicU64,
+    outbound_offers: watch::Sender<(u64, OfferMessage)>,
+    active_channel_cancel: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Shared {
@@ -53,15 +62,21 @@ impl Shared {
         self.allowed.load(Ordering::Acquire) && self.connection.close_reason().is_none()
     }
 
-    fn send_offer_message(&self, msg: OfferMessage) {
-        let sender = self
-            .outbound_offers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(tx) = sender {
-            let _ = tx.try_send(msg);
-        }
+    fn publish_outbound(&self, msg: OfferMessage) {
+        self.outbound_offers.send_modify(|slot| {
+            slot.0 = slot.0.saturating_add(1);
+            slot.1 = msg;
+        });
+    }
+
+    fn suppress_local_reannounce(&self) {
+        let mut observed_seq = 0;
+        self.outbound_offers.send_if_modified(|slot| {
+            observed_seq = slot.0;
+            slot.1 = OfferMessage::Clear;
+            false
+        });
+        self.last_sent_seq.fetch_max(observed_seq, Ordering::AcqRel);
     }
 }
 
@@ -72,7 +87,8 @@ struct QuicRemoteFetcher {
 }
 
 struct QuicByteStream {
-    rx: std_mpsc::Receiver<Result<Option<Vec<u8>>>>,
+    rx: mpsc::Receiver<Result<Option<Vec<u8>>>>,
+    runtime: tokio::runtime::Handle,
     task: Option<JoinHandle<()>>,
     finished: bool,
 }
@@ -82,13 +98,16 @@ impl RemoteByteStream for QuicByteStream {
         if self.finished {
             return Ok(None);
         }
-        match self.rx.recv_timeout(FILE_CHUNK_TIMEOUT) {
-            Ok(Ok(Some(chunk))) => Ok(Some(chunk)),
-            Ok(Ok(None)) => {
+        match self
+            .runtime
+            .block_on(tokio::time::timeout(FILE_CHUNK_TIMEOUT, self.rx.recv()))
+        {
+            Ok(Some(Ok(Some(chunk)))) => Ok(Some(chunk)),
+            Ok(Some(Ok(None))) | Ok(None) => {
                 self.finished = true;
                 Ok(None)
             }
-            Ok(Err(err)) => {
+            Ok(Some(Err(err))) => {
                 self.finished = true;
                 Err(err)
             }
@@ -178,7 +197,7 @@ impl RemoteFetcher for QuicRemoteFetcher {
             .context("virtual file open timed out")?
         })?;
 
-        let (tx, rx) = std_mpsc::sync_channel::<Result<Option<Vec<u8>>>>(8);
+        let (tx, rx) = mpsc::channel::<Result<Option<Vec<u8>>>>(8);
         let task = self.runtime.spawn(async move {
             let mut left = remaining;
             while left > 0 {
@@ -192,27 +211,30 @@ impl RemoteFetcher for QuicRemoteFetcher {
                 {
                     Ok(Ok(_)) => {
                         left -= step as u64;
-                        if tx.send(Ok(Some(buf))).is_err() {
+                        if tx.send(Ok(Some(buf))).await.is_err() {
                             // Consumer dropped IStream -> drop resets QUIC stream immediately!
                             return;
                         }
                     }
                     Ok(Err(err)) => {
-                        let _ = tx.send(Err(err.into()));
+                        let _ = tx.send(Err(err.into())).await;
                         return;
                     }
                     Err(_) => {
-                        let _ = tx.send(Err(anyhow::anyhow!("virtual file chunk read timed out")));
+                        let _ = tx
+                            .send(Err(anyhow::anyhow!("virtual file chunk read timed out")))
+                            .await;
                         return;
                     }
                 }
             }
             stream.complete();
-            let _ = tx.send(Ok(None));
+            let _ = tx.send(Ok(None)).await;
         });
 
         Ok(Box::new(QuicByteStream {
             rx,
+            runtime: self.runtime.clone(),
             task: Some(task),
             finished: false,
         }))
@@ -250,16 +272,7 @@ impl ClipboardSyncSession {
     /// `Offers` stream to the host.
     pub fn start_client(connection: Connection, initial_allowed: bool) -> Result<Self> {
         let session = Self::start_inner(connection.clone(), initial_allowed, None)?;
-        let shared = Arc::downgrade(&session.shared);
-        let offer_task = tokio::spawn(async move {
-            let Ok(stream) = Stream::open(&connection, &StreamOpen::Offers).await else {
-                return;
-            };
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            run_offers_channel(shared, stream).await;
-        });
+        let offer_task = spawn_client_offers_loop(connection, Arc::downgrade(&session.shared));
         session
             ._guard
             .tasks
@@ -300,12 +313,15 @@ impl ClipboardSyncSession {
             ev_tx,
         )?);
 
+        let (outbound_offers, _) = watch::channel((0u64, OfferMessage::Clear));
         let shared = Arc::new(Shared {
             connection,
             allowed: AtomicBool::new(initial_allowed),
             backend: Arc::clone(&backend),
             local_files: Mutex::new(None),
-            outbound_offers: Mutex::new(None),
+            last_sent_seq: AtomicU64::new(0),
+            outbound_offers,
+            active_channel_cancel: Mutex::new(None),
         });
 
         // Use a regular async task holding a `Weak<Shared>` rather than a
@@ -325,13 +341,13 @@ impl ClipboardSyncSession {
                                 file_paths,
                             });
                         if shared.is_allowed() {
-                            shared.send_offer_message(OfferMessage::Offer(offer));
+                            shared.publish_outbound(OfferMessage::Offer(offer));
                         }
                     }
                     LocalClipboardEvent::Cleared => {
                         *shared.local_files.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if shared.is_allowed() {
-                            shared.send_offer_message(OfferMessage::Clear);
+                            shared.publish_outbound(OfferMessage::Clear);
                         }
                     }
                 }
@@ -358,7 +374,7 @@ impl ClipboardSyncSession {
         let previous = self.shared.allowed.swap(allowed, Ordering::AcqRel);
         if previous && !allowed {
             self.shared.backend.clear_remote();
-            self.shared.send_offer_message(OfferMessage::Clear);
+            self.shared.publish_outbound(OfferMessage::Clear);
         }
     }
 
@@ -368,7 +384,10 @@ impl ClipboardSyncSession {
         let open = stream.read_open().await?;
         match open {
             StreamOpen::Offers => {
-                run_offers_channel(Arc::clone(&self.shared), stream).await;
+                let reason = run_offers_channel(Arc::clone(&self.shared), stream).await;
+                if reason != "session ended" && self.shared.connection.close_reason().is_none() {
+                    eprintln!("clipboard sync offers channel ended: {reason}");
+                }
                 Ok(())
             }
             StreamOpen::FetchFormat { generation, format } => {
@@ -383,52 +402,135 @@ impl ClipboardSyncSession {
     }
 }
 
-async fn run_offers_channel(shared: Arc<Shared>, stream: Stream) {
+fn spawn_client_offers_loop(
+    connection: Connection,
+    shared: std::sync::Weak<Shared>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff = OFFERS_RECONNECT_MIN_BACKOFF;
+        let mut logged_failure = false;
+        loop {
+            if connection.close_reason().is_some() {
+                break;
+            }
+            let Some(active_shared) = shared.upgrade() else {
+                break;
+            };
+            match Stream::open(&connection, &StreamOpen::Offers).await {
+                Ok(stream) => {
+                    let opened_at = Instant::now();
+                    let reason = run_offers_channel(active_shared, stream).await;
+                    let healthy = opened_at.elapsed() >= OFFERS_HEALTHY_DURATION;
+                    if healthy {
+                        backoff = OFFERS_RECONNECT_MIN_BACKOFF;
+                        logged_failure = false;
+                    }
+                    if reason != "session ended"
+                        && connection.close_reason().is_none()
+                        && !logged_failure
+                    {
+                        eprintln!("clipboard sync offers channel ended: {reason}");
+                        logged_failure = true;
+                    }
+                }
+                Err(error) => {
+                    if connection.close_reason().is_some() {
+                        break;
+                    }
+                    if !logged_failure {
+                        eprintln!("clipboard sync offers open failed: {error:#}");
+                        logged_failure = true;
+                    }
+                }
+            }
+            if connection.close_reason().is_some() || shared.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(OFFERS_RECONNECT_MAX_BACKOFF);
+        }
+    })
+}
+
+async fn run_offers_channel(shared: Arc<Shared>, stream: Stream) -> &'static str {
     let (mut send, mut recv) = stream.into_parts();
-    let (tx, mut rx) = mpsc::channel::<OfferMessage>(32);
-    *shared
-        .outbound_offers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    // Immediately drop any previous `oneshot::Sender` so an older
+    // `run_offers_channel` exits right away. Exiting channels never touch this slot.
+    drop(
+        shared
+            .active_channel_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(cancel_tx),
+    );
 
-    let writer = async {
-        while let Some(msg) = rx.recv().await {
-            if tokio::time::timeout(Duration::from_secs(10), write_message(&mut send, &msg))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        let _ = send.finish();
-    };
-
-    let reader = async {
-        while let Ok(msg) = read_message::<_, OfferMessage>(&mut recv).await {
-            if msg.validate().is_err() {
-                break;
-            }
-            if !shared.is_allowed() {
-                continue;
-            }
-            match msg {
-                OfferMessage::Offer(offer) => shared.backend.apply_remote_offer(offer),
-                OfferMessage::Clear => shared.backend.clear_remote(),
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = writer => {}
-        _ = reader => {}
+    let mut rx = shared.outbound_offers.subscribe();
+    if rx.borrow().0 > shared.last_sent_seq.load(Ordering::Acquire) {
+        rx.mark_changed();
     }
 
-    shared
-        .outbound_offers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    shared.backend.clear_remote();
+    let reason = {
+        let writer = async {
+            loop {
+                if rx.changed().await.is_err() {
+                    return "session ended";
+                }
+                let (seq, msg) = rx.borrow_and_update().clone();
+                if seq <= shared.last_sent_seq.load(Ordering::Acquire) {
+                    continue;
+                }
+                match tokio::time::timeout(OFFERS_WRITE_TIMEOUT, write_message(&mut send, &msg))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        shared.last_sent_seq.fetch_max(seq, Ordering::AcqRel);
+                    }
+                    Ok(Err(_)) => return "write error",
+                    Err(_) => return "write timed out",
+                }
+            }
+        };
+
+        let reader = async {
+            loop {
+                match read_message::<_, OfferMessage>(&mut recv).await {
+                    Ok(msg) => {
+                        if msg.validate().is_err() {
+                            return "invalid offer message";
+                        }
+                        if !shared.is_allowed() {
+                            continue;
+                        }
+                        match msg {
+                            OfferMessage::Offer(offer) => {
+                                shared.suppress_local_reannounce();
+                                shared.backend.apply_remote_offer(offer);
+                            }
+                            OfferMessage::Clear => shared.backend.clear_remote(),
+                        }
+                    }
+                    Err(_) => return "peer closed or read error",
+                }
+            }
+        };
+
+        tokio::select! {
+            r = writer => r,
+            r = reader => r,
+            _ = cancel_rx => "replaced by newer offers channel",
+        }
+    };
+
+    if reason == "session ended" {
+        let _ = send.finish();
+    } else {
+        // Explicit RESET_STREAM prevents Quinn's Drop from implicitly sending
+        // a clean FIN after a timed-out or partial frame.
+        let _ = send.reset(0u32.into());
+        let _ = recv.stop(0u32.into());
+    }
+    reason
 }
 
 async fn serve_fetch_format(
@@ -533,7 +635,211 @@ async fn serve_fetch_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync_worker::MockBackendState;
+    use anyremote_session::{
+        clipboard_sync::{ClientStream, ClipboardOffer},
+        transport::{Identity, Server, connect, generate_identity_pair},
+    };
     use std::fs;
+
+    fn text_offer(generation: u64) -> ClipboardOffer {
+        ClipboardOffer {
+            generation,
+            formats: vec![ClipboardFormat::Text],
+            files: Vec::new(),
+        }
+    }
+
+    fn make_mock_shared(connection: Connection) -> (Arc<Shared>, Arc<MockBackendState>) {
+        let state = Arc::new(MockBackendState::default());
+        let backend = Arc::new(ClipboardSyncBackend::Mock(Arc::clone(&state)));
+        let (outbound_offers, _) = watch::channel((0u64, OfferMessage::Clear));
+        let shared = Arc::new(Shared {
+            connection,
+            allowed: AtomicBool::new(true),
+            backend,
+            local_files: Mutex::new(None),
+            last_sent_seq: AtomicU64::new(0),
+            outbound_offers,
+            active_channel_cancel: Mutex::new(None),
+        });
+        (shared, state)
+    }
+
+    #[test]
+    fn offers_channel_reconnects_after_reset_without_stale_swap_or_clearing_remote() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            generate_identity_pair(dir.path()).unwrap();
+            let server_id = Identity::load(&dir.path().join("server.json")).unwrap();
+            let client_id = Identity::load(&dir.path().join("client.json")).unwrap();
+            let server = Server::bind("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let (server_link, client_link) =
+                tokio::try_join!(server.accept(), connect(addr, &client_id)).unwrap();
+            let (host_shared, host_mock) = make_mock_shared(server_link.connection.clone());
+            let (client_shared, client_mock) = make_mock_shared(client_link.connection.clone());
+
+            // Publish an offer on host BEFORE the Offers stream opens (startup race).
+            host_shared.publish_outbound(OfferMessage::Offer(text_offer(1)));
+
+            let host_conn = server_link.connection.clone();
+            let host_for_accept = Arc::clone(&host_shared);
+            let host_accept_task = tokio::spawn(async move {
+                while let Ok(ClientStream::ClipboardSync(mut stream)) =
+                    ClientStream::accept(&host_conn).await
+                {
+                    let shared = Arc::clone(&host_for_accept);
+                    tokio::spawn(async move {
+                        if matches!(stream.read_open().await, Ok(StreamOpen::Offers)) {
+                            run_offers_channel(shared, stream).await;
+                        }
+                    });
+                }
+            });
+
+            let client_offer_task = spawn_client_offers_loop(
+                client_link.connection.clone(),
+                Arc::downgrade(&client_shared),
+            );
+
+            // Wait for startup-race offer gen=1 to arrive on client.
+            let wait_for = |mock: &Arc<MockBackendState>, expected: &[u64]| {
+                let mock = Arc::clone(mock);
+                let expected = expected.to_vec();
+                async move {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let gens: Vec<u64> = mock
+                            .applied_offers
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|o| o.generation)
+                            .collect();
+                        if gens == expected {
+                            return;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for offers {expected:?}, got {gens:?}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            };
+
+            wait_for(&client_mock, &[1]).await;
+
+            // Simulate a mid-session Offers stream drop/reset by cancelling the active
+            // host offers channel (which resets the QUIC stream). Wait for the client
+            // to observe RESET_STREAM and drop its old channel (entering reconnect
+            // backoff), then publish a new local copy on the client while disconnected.
+            {
+                let old_cancel = host_shared.active_channel_cancel.lock().unwrap().take();
+                drop(old_cancel);
+            }
+            let reset_deadline = Instant::now() + Duration::from_secs(2);
+            while !client_shared
+                .active_channel_cancel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(oneshot::Sender::is_closed)
+            {
+                assert!(
+                    Instant::now() < reset_deadline,
+                    "timed out waiting for client offers channel to observe RESET_STREAM"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client_shared.publish_outbound(OfferMessage::Offer(text_offer(10)));
+
+            // Client must automatically reopen Offers and deliver gen=10 to host,
+            // while host must NOT re-send already-delivered gen=1 (zero swap!) and
+            // neither side should wipe remote clipboard on channel reset.
+            wait_for(&host_mock, &[10]).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                client_mock
+                    .applied_offers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|o| o.generation)
+                    .collect::<Vec<_>>(),
+                vec![1],
+                "already-delivered host offer must not be re-announced after idle reconnect"
+            );
+            assert_eq!(client_mock.clear_count.load(Ordering::Acquire), 0);
+            assert_eq!(host_mock.clear_count.load(Ordering::Acquire), 0);
+
+            // Subsequent host copy after recovery must sync to client cleanly.
+            host_shared.publish_outbound(OfferMessage::Offer(text_offer(2)));
+            wait_for(&client_mock, &[1, 2]).await;
+
+            // Opening a replacement Offers stream on the host WITHOUT resetting
+            // the active stream must immediately drop the previous channel's
+            // cancel sender and terminate/reset that old stream on the wire.
+            let old_client_cancel_closed = || {
+                client_shared
+                    .active_channel_cancel
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(oneshot::Sender::is_closed)
+            };
+            assert!(
+                !old_client_cancel_closed(),
+                "client offers channel should be live before replacement probe"
+            );
+            let replacement_stream = Stream::open(&client_link.connection, &StreamOpen::Offers)
+                .await
+                .unwrap();
+            let replace_deadline = Instant::now() + Duration::from_secs(2);
+            while !old_client_cancel_closed() {
+                assert!(
+                    Instant::now() < replace_deadline,
+                    "opening a replacement Offers stream on host must immediately cancel the prior channel"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Reset the probe replacement stream and wait for the host to observe
+            // it closing, then publish gen=3 so client's reconnect loop delivers it.
+            let (mut r_send, mut r_recv) = replacement_stream.into_parts();
+            let _ = r_send.reset(0u32.into());
+            let _ = r_recv.stop(0u32.into());
+            let host_reset_deadline = Instant::now() + Duration::from_secs(2);
+            while !host_shared
+                .active_channel_cancel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(oneshot::Sender::is_closed)
+            {
+                assert!(
+                    Instant::now() < host_reset_deadline,
+                    "timed out waiting for host to observe probe stream reset"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            host_shared.publish_outbound(OfferMessage::Offer(text_offer(3)));
+            wait_for(&client_mock, &[1, 2, 3]).await;
+
+            client_offer_task.abort();
+            host_accept_task.abort();
+            server_link.connection.close(0u32.into(), b"test done");
+            client_link.connection.close(0u32.into(), b"test done");
+            server.close();
+        });
+    }
 
     #[test]
     fn describe_virtual_sources_collects_metadata_tree_and_verifies_offset_reads() {
@@ -579,14 +885,14 @@ mod tests {
 
     #[test]
     fn dropping_session_shuts_down_backend_and_runtime_without_deadlock() {
-        let shut_down = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(MockBackendState::default());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let (_ev_tx, mut ev_rx) = mpsc::channel::<LocalClipboardEvent>(8);
         rt.block_on(async {
-            let backend = Arc::new(ClipboardSyncBackend::Noop(Arc::clone(&shut_down)));
+            let backend = Arc::new(ClipboardSyncBackend::Mock(Arc::clone(&state)));
             let weak = Arc::downgrade(&backend);
             // Keep `_ev_tx` alive externally to simulate a backend thread holding
             // the sender until `shutdown()` runs; `SessionGuard::drop` must still
@@ -604,7 +910,8 @@ mod tests {
             };
             drop(guard);
         });
-        assert!(shut_down.load(Ordering::Acquire));
+        assert!(state.shut_down.load(Ordering::Acquire));
+        assert_eq!(state.clear_count.load(Ordering::Acquire), 1);
         let started = std::time::Instant::now();
         rt.shutdown_timeout(Duration::from_secs(2));
         assert!(

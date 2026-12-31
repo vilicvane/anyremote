@@ -38,7 +38,9 @@ impl Viewer {
             || self.state.floating_frameless.get()
             || self.state.transient_popup.get()
         {
-            self.state.frame.set(window.frame);
+            if let Some(frame) = window.frame {
+                self.state.frame.set(Some(frame));
+            }
             return Ok(());
         }
         let Some(frame) = window.frame else {
@@ -150,7 +152,9 @@ impl Viewer {
             || self.state.floating_frameless.get()
             || self.state.is_app_fullscreen()
         {
-            self.state.frame.set(frame);
+            if let Some(frame) = frame {
+                self.state.frame.set(Some(frame));
+            }
             return Ok(());
         }
         // A mapping HWND is bound to one source for its lifetime. Minimized
@@ -800,5 +804,39 @@ mod tests {
         let readback = max_viewer.position().unwrap();
         assert!(readback.maximized);
         assert_eq!(readback.bounds, saved_max.bounds);
+    }
+
+    #[test]
+    fn app_fullscreen_preserves_known_custom_frame_across_transient_none_hints() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let custom = WindowFrame {
+            system_caption: false,
+            ..STANDARD
+        };
+        let mut source = crate::test_support::window(false, 1);
+        // SAFETY: read-only DPI query on this test's hidden HWND.
+        source.monitor_dpi = unsafe { GetDpiForWindow(viewer.hwnd) };
+        source.geometry.client = [0, 0, 640, 480];
+        source.frame = Some(custom);
+        viewer.configure_mapping(51, &source).unwrap();
+        assert!(viewer.has_hidden_caption());
+
+        // Enter app-fullscreen and deliver transient `None` frame hints (as can
+        // happen during a resolution/DPI transition); known custom chrome must
+        // never be downgraded back to `None` (`STANDARD`).
+        source.fullscreen = true;
+        source.frame = None;
+        viewer.sync_source_frame(&source).unwrap();
+        viewer.update_frame(None).unwrap();
+        assert!(
+            viewer.has_hidden_caption(),
+            "transient None during app-fullscreen must not erase known custom frame"
+        );
+
+        // Exiting app-fullscreen while frame is still None keeps custom chrome.
+        source.fullscreen = false;
+        viewer.sync_source_frame(&source).unwrap();
+        assert!(viewer.has_hidden_caption());
     }
 }
