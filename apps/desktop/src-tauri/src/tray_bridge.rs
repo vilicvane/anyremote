@@ -230,8 +230,32 @@ impl OwnedIcon {
             dst_px[3] = src_px[3]; // A
         }
 
-        // SAFETY: allocates a 1bpp monochrome mask bitmap matching icon dimensions.
-        let mask_bmp = unsafe { CreateBitmap(width as i32, height as i32, 1, 1, None) };
+        // Build an exact 1bpp AND mask (WORD-aligned rows, MSB-first, 1 = transparent,
+        // 0 = opaque). When every pixel in `hbmColor` has `alpha == 0` (such as an
+        // all-transparent blank blink frame), Win32 `CreateIconIndirect` treats the
+        // color bitmap as legacy RGBX and relies on `hbmMask`; a zeroed mask would
+        // render an opaque black square instead of transparency.
+        let mask_stride = (width as usize).div_ceil(16) * 2;
+        let mut mask_bits = vec![0u8; mask_stride * height as usize];
+        for y in 0..height as usize {
+            let row_off = y * mask_stride;
+            for x in 0..width as usize {
+                let alpha = rgba[(y * width as usize + x) * 4 + 3];
+                if alpha == 0 {
+                    mask_bits[row_off + (x >> 3)] |= 0x80 >> (x & 7);
+                }
+            }
+        }
+        // SAFETY: allocates a 1bpp monochrome AND mask bitmap from WORD-aligned `mask_bits`.
+        let mask_bmp = unsafe {
+            CreateBitmap(
+                width as i32,
+                height as i32,
+                1,
+                1,
+                Some(mask_bits.as_ptr().cast()),
+            )
+        };
         if mask_bmp.is_invalid() {
             // SAFETY: releases `color_bmp` before returning on failure.
             let _ = unsafe { DeleteObject(color_bmp.into()) };
@@ -1217,6 +1241,62 @@ mod tests {
                 .is_some()
         );
         drop(active);
+    }
+
+    #[test]
+    fn fully_transparent_owned_icon_draws_without_opaque_black_square() {
+        use windows::Win32::{
+            Graphics::Gdi::{CreateCompatibleDC, DeleteDC, SelectObject},
+            UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx},
+        };
+
+        let blank_img = Image::new_owned(vec![0u8; 16 * 16 * 4], 16, 16);
+        let blank_icon = OwnedIcon::from_image(&blank_img).expect("build transparent HICON");
+
+        let header = BITMAPV5HEADER {
+            bV5Size: size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: 16,
+            bV5Height: -16,
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5RedMask: 0x00FF_0000,
+            bV5GreenMask: 0x0000_FF00,
+            bV5BlueMask: 0x0000_00FF,
+            bV5AlphaMask: 0xFF00_0000,
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        // SAFETY: private 16x16 DIB + memory DC strictly for verifying DrawIconEx pixels.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let dib = CreateDIBSection(
+                Some(dc),
+                (&raw const header).cast::<BITMAPINFO>(),
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .expect("CreateDIBSection");
+            let old = SelectObject(dc, dib.into());
+            let canvas = std::slice::from_raw_parts_mut(bits.cast::<u8>(), 16 * 16 * 4);
+            for px in canvas.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[0x66, 0x44, 0x22, 0xFF]); // BGRA
+            }
+            DrawIconEx(dc, 0, 0, blank_icon.raw(), 16, 16, 0, None, DI_NORMAL).expect("DrawIconEx");
+            for (idx, px) in canvas.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(
+                    &px[..3],
+                    &[0x66, 0x44, 0x22],
+                    "transparent HICON painted over pixel {idx}: {px:?}"
+                );
+            }
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(dc);
+        }
     }
 
     #[test]
