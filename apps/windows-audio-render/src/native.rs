@@ -157,7 +157,7 @@ impl Playback {
                 let gap = now.saturating_duration_since(prev).as_millis() as u32;
                 self.max_arrival_gap_ms
                     .fetch_max(gap.min(9_999), Ordering::Relaxed);
-                if (65..=1_000).contains(&gap) {
+                if (1..=1_000).contains(&gap) {
                     self.arrival_gap_ms.fetch_max(gap, Ordering::Relaxed);
                 }
             }

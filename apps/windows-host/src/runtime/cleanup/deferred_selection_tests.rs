@@ -506,9 +506,22 @@ fn attach_defers_across_text_cleanup_in_progress_and_fails_closed_on_quarantine(
             Instant::now() < deadline,
             "deferred attach did not complete after text cleanup finished"
         );
+        let wake = fixture.host.tracker.revision();
         fixture.host.observe();
         fixture.host.advance_window_attaches();
-        std::thread::sleep(Duration::from_millis(5));
+        if fixture.host.pending_attaches.is_empty() {
+            break;
+        }
+        let next = fixture
+            .host
+            .observation_recovery
+            .as_ref()
+            .map_or(deadline, |recovery| recovery.next.min(deadline));
+        fixture
+            .host
+            .tracker
+            .wait_for_change(wake, Some(next.saturating_duration_since(Instant::now())))
+            .unwrap();
     }
     let done = fixture.drain();
     assert!(errors(&done, 602).is_empty(), "{done:?}");

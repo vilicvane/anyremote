@@ -3,9 +3,11 @@
 //! underrun recovery for 48 kHz stereo PCM16 playback.
 //!
 //! Keeps WASAPI's hardware buffer at 80 ms (immune to 35–65 ms client GPU/DPC
-//! scheduling spikes) while managing total playback cushion
-//! (`wasapi_padding + queue_frames`) between 120 ms (normal LAN/Wi-Fi, lip-sync
-//! friendly) and 240 ms (heavy Wi-Fi PSM / off-channel scan bursts).
+//! scheduling spikes) while dynamically managing total playback cushion
+//! (`wasapi_padding + queue_frames`) between 120 ms (clean LAN / healthy Wi-Fi,
+//! lip-sync friendly) and 400 ms (heavy Wi-Fi off-channel scan / Tailscale
+//! burst spells) via a valley-immune Peaks-Over-Threshold (POT) tail estimator
+//! targeting `P(underrun within 1 minute) <= 3%` without fixed heuristic margins.
 //!
 //! Key invariant: regulation decisions are driven by the sliding 800 ms **upper
 //! envelope** (`window_max_ms`, the post-burst base cushion) rather than
@@ -25,15 +27,18 @@ use std::{
 
 pub(super) const FRAMES_PER_MS: u32 = 48;
 /// Default steady-state total cushion (WASAPI padding + queue). 120 ms absorbs
-/// routine 30–115 ms Wi-Fi PSM / off-channel scan bursts bit-exactly on the
+/// routine 30–105 ms Wi-Fi PSM / off-channel scan bursts bit-exactly on the
 /// very first spike while staying comfortably inside lip-sync tolerance.
 pub(super) const MIN_TARGET_MS: u32 = 120;
 /// Adaptive ceiling under heavy Wi-Fi off-channel scan / Tailscale jitter bursts.
-pub(super) const MAX_TARGET_MS: u32 = 240;
+/// Allows clearing `300..365 ms` radio scan storms so 1-minute glitch probability
+/// stays `<= 3%` on bursty Wi-Fi while clean links remain pinned at `MIN_TARGET_MS`.
+pub(super) const MAX_TARGET_MS: u32 = 400;
 const TARGET_STEP_UP_MS: u32 = 30;
 const TARGET_STEP_DOWN_MS: u32 = 10;
+const TARGET_FAST_STEP_DOWN_MS: u32 = 20;
 /// 30 seconds of clean rendered audio with safe burst troughs before stepping
-/// `target_ms` back down.
+/// `target_ms` back down toward the statistical floor.
 const DECAY_CLEAN_FRAMES: u64 = 48_000 * 30;
 /// Never decay `target_ms` down while worst-case burst troughs dipped below
 /// 50 ms during the decay window.
@@ -42,6 +47,22 @@ const DECAY_SAFE_FLOOR_MS: u32 = 50;
 const PROACTIVE_BUMP_COOLDOWN_FRAMES: u64 = 48_000 * 3;
 /// Low-water mark that triggers a proactive cushion increase before underrun.
 const LOW_WATER_MS: u32 = 25;
+
+/// Quantile-budgeted jitter estimator constants:
+/// - Target 1-minute underrun probability `P_1MIN_TARGET = 3%` maps via
+///   Extreme Value Theory over 1-second block maxima (`48_000` rendered frames)
+///   to per-second exceedance `p_sec = -ln(1 - 0.03) / 60 ~= 0.00050766`.
+/// - Exponentially weighted 1-second block-maxima histogram (`128 x 5 ms`
+///   centroid bins up to 640 ms) with 60 s half-life retains recurring 2–3 min
+///   Wi-Fi scan patterns while allowing isolated shocks to age out cleanly.
+const JITTER_EPOCH_FRAMES: u32 = 48_000;
+const JITTER_HIST_BINS: usize = 128;
+const JITTER_BIN_WIDTH_MS: u32 = 5;
+const JITTER_HALF_LIFE_S: f64 = 60.0;
+const JITTER_P_1MIN_TARGET: f64 = 0.03;
+const JITTER_POT_MIN_WEIGHT: f64 = 40.0;
+const JITTER_POT_MIN_TAIL_WEIGHT: f64 = 4.0;
+const JITTER_DENORMAL_FLOOR: f64 = 1e-9;
 
 /// Envelope-based hysteresis band around `target_ms`: normal Wi-Fi arrival
 /// bursts leave `window_max_ms` pinned at `base_cushion` inside this deadband
@@ -208,6 +229,204 @@ impl EnvelopeWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct HistBin {
+    weight: f64,
+    sum_ms: f64,
+}
+
+impl HistBin {
+    const ZERO: Self = Self {
+        weight: 0.0,
+        sum_ms: 0.0,
+    };
+
+    fn centroid(&self) -> f64 {
+        if self.weight > 0.0 {
+            self.sum_ms / self.weight
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Exponentially weighted 1-second block-maxima arrival-gap estimator.
+///
+/// Combines the direct empirical survival quantile `Q_emp(1 - p_sec)` with a
+/// valley-immune two-point Peaks-Over-Threshold (POT) exponential tail fit so:
+/// - True heavy exponential tails (e.g. Wi-Fi jitter) proactively extrapolate
+///   to the `P(underrun in 1 min) <= 3%` quantile with zero fixed headroom;
+/// - Bimodal rare scans stay floored by `Q_emp(1 - p_sec)` without dilution;
+/// - Bounded periodic bursts or decaying isolated shocks yield `beta == 0`
+///   with zero bimodal over-inflation.
+struct JitterEstimator {
+    bins: [HistBin; JITTER_HIST_BINS],
+    w_total: f64,
+    current_sec_peak_ms: u32,
+    saw_arrival_in_sec: bool,
+    sec_frames: u32,
+}
+
+impl Default for JitterEstimator {
+    fn default() -> Self {
+        Self {
+            bins: [HistBin::ZERO; JITTER_HIST_BINS],
+            w_total: 0.0,
+            current_sec_peak_ms: 0,
+            saw_arrival_in_sec: false,
+            sec_frames: 0,
+        }
+    }
+}
+
+impl JitterEstimator {
+    fn decay_factor() -> f64 {
+        0.5_f64.powf(1.0 / JITTER_HALF_LIFE_S)
+    }
+
+    fn p_sec_target() -> f64 {
+        1.0 - (1.0 - JITTER_P_1MIN_TARGET).powf(1.0 / 60.0)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe_gap_ms(&mut self, gap_ms: u32) {
+        if (1..=1_000).contains(&gap_ms) {
+            self.current_sec_peak_ms = self.current_sec_peak_ms.max(gap_ms);
+            self.saw_arrival_in_sec = true;
+        }
+    }
+
+    /// Advance rendered playback clock; commits one 1-second block maximum into
+    /// the decaying histogram whenever `48_000` active frames elapsed with at
+    /// least one observed continuous-stream arrival. Returns `true` when an
+    /// epoch committed.
+    fn advance_frames(&mut self, produced_frames: u32) -> bool {
+        self.sec_frames = self.sec_frames.saturating_add(produced_frames);
+        if self.sec_frames < JITTER_EPOCH_FRAMES {
+            return false;
+        }
+        self.sec_frames %= JITTER_EPOCH_FRAMES;
+        if !self.saw_arrival_in_sec {
+            return false;
+        }
+        let peak_ms = self.current_sec_peak_ms;
+        self.current_sec_peak_ms = 0;
+        self.saw_arrival_in_sec = false;
+        self.commit_second_peak(peak_ms);
+        true
+    }
+
+    fn commit_second_peak(&mut self, peak_ms: u32) {
+        let decay = Self::decay_factor();
+        let mut total = 0.0;
+        for bin in &mut self.bins {
+            if bin.weight > 0.0 {
+                let w = bin.weight * decay;
+                if w < JITTER_DENORMAL_FLOOR {
+                    *bin = HistBin::ZERO;
+                } else {
+                    bin.weight = w;
+                    bin.sum_ms *= decay;
+                    total += w;
+                }
+            }
+        }
+        let idx = (peak_ms / JITTER_BIN_WIDTH_MS).min((JITTER_HIST_BINS - 1) as u32) as usize;
+        self.bins[idx].weight += 1.0;
+        self.bins[idx].sum_ms += f64::from(peak_ms);
+        self.w_total = total + 1.0;
+    }
+
+    /// Empirical upper quantile `Q_emp(1 - p_exceed)` from populated centroids.
+    fn upper_quantile_ms(&self, p_exceed: f64) -> f64 {
+        if self.w_total <= 0.0 {
+            return 0.0;
+        }
+        let target_tail = (p_exceed * self.w_total).max(0.0);
+        let mut acc = 0.0;
+        let mut lowest = 0.0;
+        for bin in self.bins.iter().rev() {
+            if bin.weight > 0.0 {
+                let c = bin.centroid();
+                lowest = c;
+                acc += bin.weight;
+                if acc >= target_tail {
+                    return c;
+                }
+            }
+        }
+        lowest
+    }
+
+    /// Valley-immune two-point POT tail estimate for exceedance probability
+    /// `p_sec` anchored at threshold exceedance `p_u`.
+    fn pot_estimate_ms(&self, p_u: f64, p_sec: f64) -> f64 {
+        let p_hi = p_u * 0.5;
+        let u_lo = self.upper_quantile_ms(p_u);
+        let u_hi = self.upper_quantile_ms(p_hi);
+        let beta_1 = ((u_hi - u_lo) / std::f64::consts::LN_2).max(0.0);
+        let tail_w = p_hi * self.w_total;
+        let mut excess_sum = 0.0;
+        for bin in self.bins.iter().rev() {
+            if bin.weight > 0.0 {
+                let c = bin.centroid();
+                if c > u_hi {
+                    excess_sum += (c - u_hi) * bin.weight;
+                } else {
+                    break;
+                }
+            }
+        }
+        let beta_2 = if tail_w > 0.0 {
+            (excess_sum / tail_w).max(0.0)
+        } else {
+            0.0
+        };
+        let beta = beta_1.min(beta_2);
+        if beta <= 0.0 || p_sec >= p_hi {
+            u_hi
+        } else {
+            u_hi + beta * (p_hi / p_sec).ln()
+        }
+    }
+
+    /// Estimated 1-second peak gap quantile `Q_{1 - p_sec}` in milliseconds.
+    fn estimated_peak_ms(&self) -> f64 {
+        if self.w_total <= 0.0 {
+            return 0.0;
+        }
+        let p_sec = Self::p_sec_target();
+        let q_emp = self.upper_quantile_ms(p_sec);
+        if self.w_total < JITTER_POT_MIN_WEIGHT {
+            return q_emp;
+        }
+        let mut pot_min: Option<f64> = None;
+        for p_u in [0.10_f64, 0.05_f64] {
+            if p_u * self.w_total >= JITTER_POT_MIN_TAIL_WEIGHT {
+                let est = self.pot_estimate_ms(p_u, p_sec);
+                pot_min = Some(pot_min.map_or(est, |prev| prev.min(est)));
+            }
+        }
+        pot_min.map_or(q_emp, |pot| q_emp.max(pot))
+    }
+
+    /// Deterministic mapping from statistical quantile `Q_{1 - p_sec}` to
+    /// `target_ms`: adds only `EXPAND_BELOW_MS` (the lower edge of the bit-exact
+    /// `Normal` deadband) so `window_max_ms >= Q_{1 - p_sec}` holds everywhere
+    /// inside steady-state playback without heuristic padding.
+    fn target_ms(&self, min_target_ms: u32, max_target_ms: u32) -> u32 {
+        if self.w_total <= 0.0 {
+            return min_target_ms;
+        }
+        let q = self.estimated_peak_ms().ceil().clamp(0.0, 10_000.0) as u32;
+        q.saturating_add(EXPAND_BELOW_MS)
+            .clamp(min_target_ms, max_target_ms)
+    }
+}
+
 pub(super) struct AdaptivePacer {
     target_ms: u32,
     mode: RegulationMode,
@@ -229,6 +448,7 @@ pub(super) struct AdaptivePacer {
     fade_in_pos: u32,
     last_arrival: Option<Instant>,
     envelope: EnvelopeWindow,
+    jitter: JitterEstimator,
     /// Last two unmodified source frames consumed from `queue` (`src_prev[1]`
     /// immediately precedes `queue[0]`), anchoring the 4-point Catmull-Rom stencil.
     src_prev: [[i16; 2]; 2],
@@ -258,6 +478,7 @@ impl Default for AdaptivePacer {
             fade_in_pos: FADE_FRAMES,
             last_arrival: None,
             envelope: EnvelopeWindow::default(),
+            jitter: JitterEstimator::default(),
             src_prev: [[0, 0]; 2],
             phase: 0.0,
             step: 1.0,
@@ -280,18 +501,28 @@ impl AdaptivePacer {
     /// measured on the packet producer thread (excluding deliberate source
     /// `discontinuity` pauses).
     pub fn observe_gap_ms(&mut self, gap_ms: u32) {
-        // Routine Wi-Fi micro-jitter already absorbed by `target_ms` does not
-        // bump target; only bursts genuinely threatening the current cushion
-        // (`gap_ms >= target_ms - 15`) widen `target_ms`.
-        let threat_floor = self.target_ms.saturating_sub(15);
-        if (threat_floor..=1_000).contains(&gap_ms) {
-            let desired = (gap_ms.saturating_add(30)).clamp(MIN_TARGET_MS, MAX_TARGET_MS);
-            if desired >= self.target_ms.saturating_add(15) {
-                self.target_ms = desired;
-                self.clean_frames = 0;
-                self.decay_min_frames = u32::MAX;
-                self.since_last_bump_frames = 0;
-            }
+        if !(1..=1_000).contains(&gap_ms) {
+            return;
+        }
+        self.jitter.observe_gap_ms(gap_ms);
+        // Immediate shock protection (before the current 1-second histogram
+        // epoch closes): map raw shock via deterministic deadband offset
+        // (`EXPAND_BELOW_MS = 15 ms`) plus half-quantum (`5 ms`).
+        let shock = gap_ms
+            .saturating_add(EXPAND_BELOW_MS + 5)
+            .clamp(MIN_TARGET_MS, MAX_TARGET_MS);
+        self.maybe_raise_target(shock);
+    }
+
+    fn maybe_raise_target(&mut self, desired_ms: u32) {
+        let clamped = desired_ms.clamp(MIN_TARGET_MS, MAX_TARGET_MS);
+        if self.target_ms < MAX_TARGET_MS
+            && clamped >= self.target_ms.saturating_add(15).min(MAX_TARGET_MS)
+        {
+            self.target_ms = clamped;
+            self.clean_frames = 0;
+            self.decay_min_frames = u32::MAX;
+            self.since_last_bump_frames = 0;
         }
     }
 
@@ -338,7 +569,9 @@ impl AdaptivePacer {
     /// from frame 0 without intro stretching or post-underrun thrashing.
     pub fn prebuffer_frames(&self, max_queue_frames: usize) -> usize {
         let ms = if self.rebuffering {
-            self.target_ms.saturating_sub(15).clamp(80, 180)
+            self.target_ms
+                .saturating_sub(15)
+                .clamp(80, MAX_TARGET_MS - 15)
         } else {
             self.target_ms.clamp(MIN_TARGET_MS, MAX_START_PREBUFFER_MS)
         };
@@ -430,10 +663,14 @@ impl AdaptivePacer {
             return false;
         }
         self.underruns = self.underruns.saturating_add(1);
-        self.target_ms = (self.target_ms + TARGET_STEP_UP_MS).min(MAX_TARGET_MS);
+        // Avoid double-bumping when a delayed burst landed on the exact same
+        // wake that `padding` hit 0 and `observe_gap_ms` already widened target.
+        if self.since_last_bump_frames > 0 {
+            self.target_ms = (self.target_ms + TARGET_STEP_UP_MS).min(MAX_TARGET_MS);
+            self.since_last_bump_frames = 0;
+        }
         self.clean_frames = 0;
         self.decay_min_frames = u32::MAX;
-        self.since_last_bump_frames = 0;
         self.rebuffering = true;
         self.warm_resuming = false;
         self.prebuffer_since = None;
@@ -452,6 +689,7 @@ impl AdaptivePacer {
         self.target_ms = MIN_TARGET_MS;
         self.clean_frames = 0;
         self.decay_min_frames = u32::MAX;
+        self.since_last_bump_frames = PROACTIVE_BUMP_COOLDOWN_FRAMES;
         self.rebuffering = false;
         self.warm_resuming = false;
         self.prebuffer_since = None;
@@ -462,6 +700,7 @@ impl AdaptivePacer {
         self.quiet_tail_frames = QUIET_BOUNDARY_FRAMES as u32;
         self.last_arrival = None;
         self.envelope.reset();
+        self.jitter.reset();
         self.src_prev = [[0, 0]; 2];
         self.phase = 0.0;
         self.step = 1.0;
@@ -783,17 +1022,24 @@ impl AdaptivePacer {
             }
             self.since_last_bump_frames =
                 self.since_last_bump_frames.saturating_add(produced as u64);
+            if self.jitter.advance_frames(produced as u32) {
+                let stat_target = self.jitter.target_ms(MIN_TARGET_MS, MAX_TARGET_MS);
+                self.maybe_raise_target(stat_target);
+            }
             self.clean_frames = self.clean_frames.saturating_add(produced as u64);
             if self.clean_frames >= DECAY_CLEAN_FRAMES {
                 self.clean_frames = 0;
                 let safe_to_decay = self.decay_min_frames == u32::MAX
                     || self.decay_min_frames >= DECAY_SAFE_FLOOR_MS * FRAMES_PER_MS;
                 self.decay_min_frames = u32::MAX;
-                if safe_to_decay && self.target_ms > MIN_TARGET_MS {
-                    self.target_ms = self
-                        .target_ms
-                        .saturating_sub(TARGET_STEP_DOWN_MS)
-                        .max(MIN_TARGET_MS);
+                let floor_ms = self.jitter.target_ms(MIN_TARGET_MS, MAX_TARGET_MS);
+                if safe_to_decay && self.target_ms > floor_ms {
+                    let step_down = if self.target_ms > floor_ms.saturating_add(60) {
+                        TARGET_FAST_STEP_DOWN_MS
+                    } else {
+                        TARGET_STEP_DOWN_MS
+                    };
+                    self.target_ms = self.target_ms.saturating_sub(step_down).max(floor_ms);
                 }
             }
         }
@@ -949,7 +1195,7 @@ impl Default for SoftwareSink {
 
 impl SoftwareSink {
     /// Create a fresh headless sink mirroring `Playback::render` (200 ms ring,
-    /// 80 ms target hardware padding, 560 ms queue capacity).
+    /// 80 ms target hardware padding, 800 ms queue capacity).
     pub fn new() -> Self {
         let ring_capacity = FRAMES_PER_MS * 200;
         let target_padding = FRAMES_PER_MS * 80;
@@ -1583,8 +1829,8 @@ mod tests {
         pacer.observe_arrival(t0 + Duration::from_millis(380), true);
         assert_eq!(pacer.target_ms(), MIN_TARGET_MS);
 
-        // Genuine continuous 340 ms network stall (`discontinuity = false`) bumps target to ceiling.
-        pacer.observe_arrival(t0 + Duration::from_millis(720), false);
+        // Genuine continuous 390 ms network stall (`discontinuity = false`) bumps target to ceiling.
+        pacer.observe_arrival(t0 + Duration::from_millis(770), false);
         assert_eq!(pacer.target_ms(), MAX_TARGET_MS);
     }
 
@@ -1939,5 +2185,158 @@ mod tests {
             max_delta < 1_800,
             "backlog crossfade trim must stay click-free (max_delta={max_delta})"
         );
+    }
+
+    #[test]
+    fn jitter_estimator_keeps_clean_lan_at_floor_and_avoids_bimodal_blowup() {
+        // 1) Clean LAN (10..15 ms peaks) stays well below MIN_TARGET_MS.
+        let mut lan = JitterEstimator::default();
+        for i in 0..180u32 {
+            lan.commit_second_peak(10 + (i % 6));
+        }
+        assert!(lan.estimated_peak_ms() < 30.0);
+        assert_eq!(lan.target_ms(MIN_TARGET_MS, MAX_TARGET_MS), MIN_TARGET_MS);
+
+        // 2) Bounded alternating 50/70 ms periodic bursts must never inflate past 70 ms.
+        let mut periodic = JitterEstimator::default();
+        for i in 0..180u32 {
+            periodic.commit_second_peak(if i % 2 == 0 { 50 } else { 70 });
+        }
+        assert!(
+            periodic.estimated_peak_ms() <= 75.0,
+            "bounded periodic bursts over-inflated to {}",
+            periodic.estimated_peak_ms()
+        );
+        assert_eq!(
+            periodic.target_ms(MIN_TARGET_MS, MAX_TARGET_MS),
+            MIN_TARGET_MS
+        );
+
+        // 3) Isolated 215 ms shock decaying on a 20 ms link must NEVER blow up
+        // via bimodal POT valley inflation and must return to MIN_TARGET_MS once aged out.
+        let mut shock = JitterEstimator::default();
+        for _ in 0..90 {
+            shock.commit_second_peak(20);
+        }
+        shock.commit_second_peak(215);
+        for sec in 0..420 {
+            let est = shock.estimated_peak_ms();
+            assert!(
+                est <= 220.0,
+                "isolated 215 ms shock blew up to {est:.1} ms at decay sec {sec}"
+            );
+            shock.commit_second_peak(20);
+        }
+        assert_eq!(shock.target_ms(MIN_TARGET_MS, MAX_TARGET_MS), MIN_TARGET_MS);
+
+        // 4) Three-mode bounded link (91% @ 20 ms, 5% @ 60 ms, 4% @ 180 ms)
+        // must settle at the true 180 ms upper bound once p_u=0.05 is supported.
+        let mut trimodal = JitterEstimator::default();
+        for i in 0..300u32 {
+            let slot = i % 100;
+            let peak = if slot < 4 {
+                180
+            } else if slot < 9 {
+                60
+            } else {
+                20
+            };
+            trimodal.commit_second_peak(peak);
+        }
+        assert!(
+            trimodal.estimated_peak_ms() <= 185.0,
+            "trimodal bounded link over-inflated to {:.1} ms",
+            trimodal.estimated_peak_ms()
+        );
+    }
+
+    #[test]
+    fn jitter_estimator_handles_rare_bimodal_scans_heavy_exponential_tails_and_denormals() {
+        // 1) Trap A: rare 300 ms scan (1 every 180 s = 0.55%/s >> p_sec 0.05%/s)
+        // must NOT be diluted by 99.4% routine 20 ms seconds.
+        let mut bimodal = JitterEstimator::default();
+        for i in 0..360u32 {
+            bimodal.commit_second_peak(if i % 180 == 179 { 300 } else { 20 });
+        }
+        assert!(
+            bimodal.estimated_peak_ms() >= 295.0,
+            "rare 300 ms scan was diluted to {}",
+            bimodal.estimated_peak_ms()
+        );
+        assert!(bimodal.target_ms(MIN_TARGET_MS, MAX_TARGET_MS) >= 315);
+
+        // 2) True exponential tail (deterministic stratified quantiles of Exp(beta=45 ms)):
+        // two-point POT must proactively extrapolate to the 3%/min (~99.95%) tail
+        // even though the empirical max sample in 120 samples is only ~215 ms.
+        let mut exp_est = JitterEstimator::default();
+        let n = 120usize;
+        let beta = 45.0_f64;
+        for k in 0..n {
+            // Deterministic van der Corput / coprime permutation so exponential
+            // decay weights every quantile evenly across recent time.
+            let rank = (k * 37 + 13) % n;
+            let u = (rank as f64 + 0.5) / n as f64;
+            let g = (20.0 - beta * (1.0 - u).ln()).round() as u32;
+            exp_est.commit_second_peak(g);
+        }
+        let est = exp_est.estimated_peak_ms();
+        assert!(
+            (280.0..=450.0).contains(&est),
+            "exponential tail (beta=45ms) POT estimate out of expected range: {est:.1}ms"
+        );
+
+        // 3) Denormal float guard: after 10,000 epochs of 15 ms, old bins are exact 0.0.
+        for _ in 0..10_000 {
+            exp_est.commit_second_peak(15);
+        }
+        let sum_w: f64 = exp_est.bins.iter().map(|b| b.weight).sum();
+        assert!((sum_w - exp_est.w_total).abs() < 1e-6);
+        assert!(
+            exp_est
+                .bins
+                .iter()
+                .all(|b| b.weight == 0.0 || b.weight >= JITTER_DENORMAL_FLOOR)
+        );
+        assert_eq!(
+            exp_est.target_ms(MIN_TARGET_MS, MAX_TARGET_MS),
+            MIN_TARGET_MS
+        );
+    }
+
+    #[test]
+    fn repeated_300ms_wifi_scan_blackout_survives_second_blackout_without_underrun() {
+        let mut sink = SoftwareSink::new();
+        let mut speaker = Vec::new();
+        let t0 = Instant::now();
+        let mut sent_pos = 0usize;
+        let mut held: Vec<Vec<u8>> = Vec::new();
+
+        // 0..1000 ms: steady 10 ms music stream at MIN_TARGET_MS (120 ms).
+        // 1000..1310 ms (ticks 100..131): first 310 ms radio blackout -> 1 underrun,
+        // widens target_ms and rebuffers immediately from the landed 310 ms burst.
+        // 7300..7600 ms (ticks 730..760): second 300 ms radio blackout 6 s later
+        // -> must be absorbed with ZERO additional underrun!
+        for tick in 0..1_200usize {
+            let now = t0 + Duration::from_millis(tick as u64 * 10);
+            let pkt = polyphonic_music_bytes(sent_pos, 480);
+            sent_pos += 480;
+            if (100..131).contains(&tick) || (730..760).contains(&tick) {
+                held.push(pkt);
+            } else {
+                for delayed in held.drain(..) {
+                    sink.push_at(&delayed, now, false).unwrap();
+                }
+                sink.push_at(&pkt, now, tick == 0).unwrap();
+            }
+            let _ = sink.render_tick(now, 480, &mut speaker);
+        }
+
+        assert_eq!(
+            sink.underruns(),
+            1,
+            "first 310 ms blackout adapts target and absorbs the second 300 ms blackout 6 s later"
+        );
+        assert!(sink.target_ms() >= 320 && sink.target_ms() <= MAX_TARGET_MS);
+        assert_eq!(sink.overrun_dropped_frames(), 0);
     }
 }
