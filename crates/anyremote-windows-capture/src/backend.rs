@@ -44,8 +44,55 @@ use windows::{
         },
         UI::WindowsAndMessaging::{IsWindow, IsWindowVisible},
     },
-    core::{HRESULT, IInspectable, Interface},
+    core::{GUID, HRESULT, IInspectable, Interface},
 };
+
+unsafe extern "C" {
+    fn anyremote_wgc_create_for_window(
+        interop: *mut std::ffi::c_void,
+        hwnd: windows::Win32::Foundation::HWND,
+        iid: *const GUID,
+        out: *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+    fn anyremote_wgc_create_for_monitor(
+        interop: *mut std::ffi::c_void,
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        iid: *const GUID,
+        out: *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+}
+
+fn create_capture_item(
+    interop: &IGraphicsCaptureItemInterop,
+    target: crate::Target,
+) -> windows::core::Result<GraphicsCaptureItem> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: `interop` is a live COM pointer matching `IGraphicsCaptureItemInterop`;
+    // the C++ wrapper catches Win10's leaked 0xE06D7363 exception and converts it
+    // to E_INVALIDARG, writing an owned `GraphicsCaptureItem` ABI pointer on S_OK.
+    let hr = unsafe {
+        match target {
+            crate::Target::Window(hwnd) => anyremote_wgc_create_for_window(
+                interop.as_raw(),
+                hwnd,
+                &GraphicsCaptureItem::IID,
+                &mut raw,
+            ),
+            crate::Target::Monitor(monitor) => anyremote_wgc_create_for_monitor(
+                interop.as_raw(),
+                monitor,
+                &GraphicsCaptureItem::IID,
+                &mut raw,
+            ),
+        }
+    };
+    hr.ok()?;
+    if raw.is_null() {
+        return Err(windows::core::Error::from(E_INVALIDARG));
+    }
+    // SAFETY: S_OK + non-null `raw` transfers one COM reference to `GraphicsCaptureItem`.
+    Ok(unsafe { GraphicsCaptureItem::from_raw(raw) })
+}
 
 const BUFFER_COUNT: i32 = 2;
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -245,14 +292,8 @@ impl WindowCapture {
             device,
             Some(target),
             |interop| {
-                // SAFETY: handles are passed opaquely to WGC, which validates the target; interop remains live.
-                unsafe {
-                    match target {
-                        crate::Target::Window(hwnd) => interop.CreateForWindow(hwnd),
-                        crate::Target::Monitor(monitor) => interop.CreateForMonitor(monitor),
-                    }
-                }
-                .map_err(|error| classify_create_target_error(target, error))
+                create_capture_item(interop, target)
+                    .map_err(|error| classify_create_target_error(target, error))
             },
             options.include_secondary_windows,
             Some(options.cursor),
@@ -785,5 +826,33 @@ mod tests {
             0,
             "expected RenderSupported, DisplaySupported, or SoftwareDevice bit in 0x{flags:08x}"
         );
+    }
+
+    #[test]
+    fn interop_cpp_guard_rejects_null_pointers_with_invalidarg() {
+        let mut out = ptr::null_mut();
+        // SAFETY: null interop/iid pointers are explicitly checked before dereferencing.
+        let win_hr = unsafe {
+            anyremote_wgc_create_for_window(
+                ptr::null_mut(),
+                windows::Win32::Foundation::HWND(ptr::null_mut()),
+                &GraphicsCaptureItem::IID,
+                &mut out,
+            )
+        };
+        assert_eq!(win_hr, E_INVALIDARG);
+        assert!(out.is_null());
+
+        // SAFETY: null interop/iid pointers are explicitly checked before dereferencing.
+        let mon_hr = unsafe {
+            anyremote_wgc_create_for_monitor(
+                ptr::null_mut(),
+                windows::Win32::Graphics::Gdi::HMONITOR(ptr::null_mut()),
+                &GraphicsCaptureItem::IID,
+                &mut out,
+            )
+        };
+        assert_eq!(mon_hr, E_INVALIDARG);
+        assert!(out.is_null());
     }
 }

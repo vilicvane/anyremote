@@ -398,8 +398,10 @@ struct Renderer {
 
 impl Renderer {
     fn new(device: Arc<Device>, source: &str) -> Result<Self, Error> {
-        let vs = shader(VERTEX, s!("vs_5_0"))?;
-        let ps = shader(source, s!("ps_5_0"))?;
+        // Shader Model 4.0 runs on D3D11 Feature Level 10_0+ (including VM
+        // virtual GPUs that do not expose Feature Level 11_0 / SM 5.0).
+        let vs = shader(VERTEX, s!("vs_4_0"))?;
+        let ps = shader(source, s!("ps_4_0"))?;
         let (mut vertex, mut pixel, mut constants, mut rasterizer) = (None, None, None, None);
         // SAFETY: compiled shader slices and initialized descriptors remain valid throughout each native call.
         unsafe {

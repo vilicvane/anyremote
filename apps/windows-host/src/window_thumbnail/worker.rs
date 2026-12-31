@@ -115,7 +115,7 @@ fn capture(request: &Request, cancellation: HANDLE) -> Result<Option<Thumbnail>>
     let device = anyremote_windows_graphics::Device::new(if request.software {
         anyremote_windows_graphics::DevicePolicy::Warp
     } else {
-        anyremote_windows_graphics::DevicePolicy::Hardware
+        anyremote_windows_graphics::DevicePolicy::HardwareOrWarp
     })?;
     if cancelled(cancellation) {
         return Ok(None);

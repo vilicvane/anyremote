@@ -44,10 +44,15 @@ pub(crate) struct Compositor {
     target: Option<Target>,
 }
 
+const VERTEX_PROFILE: PCSTR = s!("vs_4_0");
+const PIXEL_PROFILE: PCSTR = s!("ps_4_0");
+
 impl Compositor {
     pub(crate) fn new(device: Arc<Device>) -> Result<Self> {
-        let vertex_code = shader(VERTEX, s!("vs_5_0"))?;
-        let pixel_code = shader(PIXEL, s!("ps_5_0"))?;
+        // Shader Model 4.0 runs on D3D11 Feature Level 10_0+ (avoiding
+        // E_INVALIDARG 0x80070057 on VM virtual GPUs below Feature Level 11_0).
+        let vertex_code = shader(VERTEX, VERTEX_PROFILE)?;
+        let pixel_code = shader(PIXEL, PIXEL_PROFILE)?;
         let (mut vertex, mut pixel, mut constants, mut rasterizer, mut blend) =
             (None, None, None, None, None);
         // SAFETY: shader byte slices and fully initialized descriptors outlive each native call.
@@ -478,5 +483,46 @@ mod tests {
         );
         let alpha = device.upload(PixelFormat::R8, [1, 1], &[255], 1).unwrap();
         assert!(compositor.compose(&[(alpha, [0, 0])]).is_err());
+    }
+
+    #[test]
+    fn compositor_shaders_load_on_feature_level_10_0_device() {
+        use windows::Win32::{
+            Foundation::HMODULE,
+            Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0},
+                Dxgi::IDXGIAdapter,
+            },
+        };
+
+        let (mut raw, mut context) = (None, None);
+        let levels = [D3D_FEATURE_LEVEL_10_0];
+        // SAFETY: explicit Feature Level 10_0 WARP device reproduces VM adapters below FL 11_0.
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut raw),
+                None,
+                Some(&mut context),
+            )
+        }
+        .unwrap();
+        let raw = raw.unwrap();
+        let vertex_code = shader(VERTEX, VERTEX_PROFILE).unwrap();
+        let pixel_code = shader(PIXEL, PIXEL_PROFILE).unwrap();
+        let (mut vertex, mut pixel) = (None, None);
+        // SAFETY: compiled shader byte slices outlive CreateVertexShader / CreatePixelShader.
+        unsafe {
+            raw.CreateVertexShader(&vertex_code, None, Some(&mut vertex))
+                .expect("compositor vertex shader must load on FL 10_0");
+            raw.CreatePixelShader(&pixel_code, None, Some(&mut pixel))
+                .expect("compositor pixel shader must load on FL 10_0");
+        }
+        assert!(vertex.is_some() && pixel.is_some());
     }
 }

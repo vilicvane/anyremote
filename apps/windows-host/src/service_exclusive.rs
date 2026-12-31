@@ -1001,6 +1001,18 @@ fn wait_for_remote_session_unlocked(
     }
 }
 
+fn format_exclusive_launch_error(err: anyremote_windows_session::Error) -> anyhow::Error {
+    let hint = match &err {
+        anyremote_windows_session::Error::TokenPolicyViolation { elevated: true, .. } => {
+            "（当前 Windows 会话主令牌本身处于高权限状态，常见于内置 Administrator 账号或关闭了 UAC；请确认已启用 UAC 并使用标准拆分令牌账号）"
+        }
+        _ => "",
+    };
+    anyhow::Error::new(err).context(format!(
+        "在虚拟屏独占会话内启动 anyremote-windows-host 失败{hint}"
+    ))
+}
+
 /// Reason a live [`ExclusiveRun`] ended during supervision.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ExclusiveEnd {
@@ -1266,7 +1278,7 @@ impl ExclusiveRun {
             Err(err) => {
                 drop(display_server);
                 rollback(&mut rdp, &fresh_session);
-                return Err(err).context("在虚拟屏独占会话内启动 anyremote-windows-host 失败");
+                return Err(format_exclusive_launch_error(err));
             }
         };
 
@@ -1560,5 +1572,81 @@ mod tests {
         );
         gate.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_launch_error_preserves_inner_cause_and_hints_elevated_tokens() {
+        let elevated_err = anyremote_windows_session::Error::TokenPolicyViolation {
+            policy: TokenPolicy::RequireNonElevated,
+            elevated: true,
+            integrity_rid: 0x3000,
+        };
+        let formatted = format!(
+            "Failed to start loopback RDP session: {:#}",
+            format_exclusive_launch_error(elevated_err)
+        );
+        assert!(formatted.contains("在虚拟屏独占会话内启动 anyremote-windows-host 失败"));
+        assert!(formatted.contains("UAC"));
+        assert!(formatted.contains("elevated=true"));
+        assert!(formatted.contains("0x3000"));
+
+        let stale = format!(
+            "Failed to start loopback RDP session: {:#}",
+            format_exclusive_launch_error(anyremote_windows_session::Error::StaleSession)
+        );
+        assert!(stale.contains("original logon lifetime no longer exists"));
+        assert!(!stale.contains("Administrator"));
+    }
+
+    #[test]
+    #[ignore = "requires NT AUTHORITY\\SYSTEM inside Win10 lab VM with RDP enabled"]
+    fn probe_loopback_rdp_launch_in_win10_vm() {
+        enable_session_privileges();
+        let user = std::env::var("ANYREMOTE_LAB_USER").unwrap_or_else(|_| "Win10Test".into());
+        let pass =
+            std::env::var("ANYREMOTE_LAB_PASS").unwrap_or_else(|_| "AnyRemoteTest!2026".into());
+        let session = find_owner_user_session(None).expect("find active user session");
+        let sid = session.id();
+        let started_on_console = session.read().ok().is_some_and(|s| s.is_console());
+        eprintln!("[rdp-probe] found session id={sid} on_console={started_on_console}");
+        // SAFETY: private manual-reset stop event for loopback RDP probe.
+        let stop_ev = OwnedHandle(unsafe { CreateEventW(None, true, false, None).unwrap() });
+        let port = read_rdp_listen_port();
+        let mut rdp = LoopbackRdpSession::connect(
+            LoopbackRdpConfig {
+                port,
+                domain: ".".into(),
+                user,
+                password: crate::loopback_rdp::ZeroizingSecret::from_str_for_test(&pass),
+                initial_width: 1280,
+                initial_height: 720,
+                initial_scale_percent: 100,
+                allow_audio_capture: true,
+            },
+            Some(stop_ev.0),
+        )
+        .expect("LoopbackRdpSession::connect");
+        eprintln!("[rdp-probe] LoopbackRdpSession::connect succeeded");
+        let unlock =
+            wait_for_remote_session_unlocked(&session, rdp.disconnected_event(), stop_ev.0);
+        eprintln!("[rdp-probe] wait_for_remote_session_unlocked => {unlock:#?}");
+        let launch_res = unlock.and_then(|()| {
+            let fresh = Session::open(sid).context("reopen unlocked remote session")?;
+            let mut opts = LaunchOptions::new(r"C:\Windows\System32\cmd.exe");
+            opts.args = vec!["/c".into(), "exit".into(), "0".into()];
+            opts.create_no_window = true;
+            opts.token_policy = TokenPolicy::RequireNonElevatedUiAccess;
+            let proc = fresh
+                .launch(&opts)
+                .context("在虚拟屏独占会话内启动测试进程失败")?;
+            let code = proc.wait(Duration::from_secs(5)).ok().flatten();
+            Ok((proc.identity().pid, code))
+        });
+        eprintln!("[rdp-probe] fresh_session.launch => {launch_res:#?}");
+        rdp.disconnect();
+        if started_on_console {
+            let _ = session.connect_console();
+        }
+        launch_res.expect("loopback RDP session launch failed");
     }
 }

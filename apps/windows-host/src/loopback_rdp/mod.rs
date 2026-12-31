@@ -28,6 +28,8 @@ pub(crate) use client::{
     DisconnectReason, LoopbackRdpConfig, LoopbackRdpHandle, LoopbackRdpSession,
 };
 pub(crate) use protocol::DisplayMonitorSpec;
+#[cfg(test)]
+pub(crate) use sspi::ZeroizingSecret;
 pub(crate) use sspi::unprotect_dpapi_password;
 
 use anyhow::Result;

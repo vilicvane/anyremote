@@ -1,6 +1,8 @@
 //! Child-owned capture binding, composition and encoding delivery.
 mod drag_visual;
+mod print_window;
 pub(crate) use drag_visual::{VisualWorker, feedback_worker};
+use print_window::PrintWindowCapture;
 
 use crate::{
     compositor::Compositor,
@@ -118,16 +120,22 @@ impl<C, B> Binding<C, B> {
         }
     }
 }
+enum SurfaceCapture {
+    Wgc(Capture),
+    PrintWindow(PrintWindowCapture),
+}
+
 struct Surface {
     is_root: bool,
     target: TrackedWindow,
-    capture: Capture,
+    capture: SurfaceCapture,
     max_fps: u16,
     device: Arc<Device>,
     wake: (u32, u32),
     capture_started_at: Instant,
     last_observed: WindowSnapshot,
     last_layout_revision: u64,
+    last_position_revision: u64,
     restarts: u8,
     wgc_frames: u64,
     binding: Binding<Candidate, BoundSurface>,
@@ -138,19 +146,41 @@ impl Surface {
             return;
         }
         self.max_fps = max_fps;
-        let _ = self.capture.set_max_fps(max_fps);
+        if let SurfaceCapture::Wgc(capture) = &mut self.capture {
+            let _ = capture.set_max_fps(max_fps);
+        }
     }
 
     fn poll(&mut self) -> Result<bool> {
-        // Reuse the snapshot freshly captured by `media_worker::Configured::members`
-        // on this tick as the pre-WGC bracket; only re-query Win32 after `try_frame`
-        // when a candidate frame needs post-capture layout verification.
         let before = self.last_observed.clone();
         if before.layout_revision != self.last_layout_revision {
             self.last_layout_revision = before.layout_revision;
             self.restarts = 0;
         }
-        let frame = self.capture.try_frame().map_err(|error| {
+        let needs_fresh = self.needs_fresh_bind(&self.last_observed);
+        if let SurfaceCapture::PrintWindow(pw) = &mut self.capture {
+            let moved = before.position_revision != self.last_position_revision;
+            let force = self.binding.bound.is_none() || moved || needs_fresh;
+            if let Some((image, origin, captured)) = pw.capture_now(&self.last_observed, force)? {
+                self.last_position_revision = self.last_observed.position_revision;
+                self.wgc_frames = self.wgc_frames.saturating_add(1);
+                self.binding.bound = Some(BoundSurface {
+                    image,
+                    captured,
+                    snapshot: self.last_observed.clone(),
+                    origin,
+                });
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let SurfaceCapture::Wgc(wgc) = &mut self.capture else {
+            unreachable!()
+        };
+        // Reuse the snapshot freshly captured by `media_worker::Configured::members`
+        // on this tick as the pre-WGC bracket; only re-query Win32 after `try_frame`
+        // when a candidate frame needs post-capture layout verification.
+        let frame = wgc.try_frame().map_err(|error| {
             if error.kind() == anyremote_windows_capture::ErrorKind::SourceClosed
                 && let Err(closed) = self.target.validate()
             {
@@ -235,12 +265,12 @@ impl Surface {
             && self.capture_started_at.elapsed() >= retry_after
         {
             self.binding.candidate = None;
-            self.capture = start_surface_capture(
+            self.capture = SurfaceCapture::Wgc(start_surface_capture(
                 self.device.clone(),
                 self.target.hwnd(),
                 self.max_fps,
                 self.wake,
-            )?;
+            )?);
             self.capture_started_at = Instant::now();
             self.restarts += 1;
         }
@@ -255,6 +285,9 @@ impl Surface {
     }
 
     fn pending_wait_ms(&self) -> Option<u32> {
+        if let SurfaceCapture::PrintWindow(pw) = &self.capture {
+            return pw.pending_wait_ms();
+        }
         if self.binding.candidate.is_some() {
             return Some(16);
         }
@@ -524,17 +557,34 @@ impl MediaStream {
                     max_fps,
                     wake,
                 ) {
-                    Ok(capture) => capture,
+                    Ok(capture) => SurfaceCapture::Wgc(capture),
+                    Err(error)
+                        if (!is_root || self.preserve_alpha)
+                            && error
+                                .downcast_ref::<anyremote_windows_capture::Error>()
+                                .is_some_and(|e| {
+                                    e.kind()
+                                        == anyremote_windows_capture::ErrorKind::InvalidArgument
+                                }) =>
+                    {
+                        // Windows 10 WGC rejects owned dialogs (`GW_OWNER`),
+                        // `WS_EX_TOOLWINDOW` popups, and `#32768` menus with
+                        // `E_INVALIDARG`; fall back to `PrintWindow` so modal
+                        // dialogs and menus still render and composite live.
+                        crate::diagnostic!(
+                            "WGC rejected live popup surface id={id} (is_root={is_root}); using PrintWindow fallback: {error:#}"
+                        );
+                        SurfaceCapture::PrintWindow(PrintWindowCapture::new(
+                            member.target.hwnd(),
+                            self.device.clone(),
+                        ))
+                    }
                     Err(error)
                         if !is_root
                             && error
                                 .downcast_ref::<anyremote_windows_capture::Error>()
                                 .is_some_and(|e| {
-                                    matches!(
-                                        e.kind(),
-                                        anyremote_windows_capture::ErrorKind::SourceClosed
-                                            | anyremote_windows_capture::ErrorKind::InvalidArgument
-                                    )
+                                    e.kind() == anyremote_windows_capture::ErrorKind::SourceClosed
                                 }) =>
                     {
                         self.order.retain(|&ordered| ordered != id);
@@ -554,6 +604,7 @@ impl MediaStream {
                         capture_started_at: Instant::now(),
                         last_observed: member.snapshot.clone(),
                         last_layout_revision: member.snapshot.layout_revision,
+                        last_position_revision: member.snapshot.position_revision,
                         restarts: 0,
                         wgc_frames: 0,
                         binding: Binding {

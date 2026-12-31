@@ -1409,7 +1409,8 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         wake_allowed_at = Some(Instant::now() + LOCAL_TAKEOVER_WAKE_COOLDOWN);
                     }
                     Err(error) => {
-                        last_error = Some(format!("Failed to start loopback RDP session: {error}"));
+                        last_error =
+                            Some(format!("Failed to start loopback RDP session: {error:#}"));
                         failed_exclusive_config = Some(config.clone());
                         next_retry_after = None;
                     }
@@ -1423,7 +1424,7 @@ fn run_supervisor_loop(config_root: &Path, stop_event: HANDLE) -> Result<()> {
                         active = Some(ActiveChild::ExclusiveStandby(gate));
                     }
                     Err(error) => {
-                        last_error = Some(format!("Loopback RDP standby not ready: {error}"));
+                        last_error = Some(format!("Loopback RDP standby not ready: {error:#}"));
                         failed_exclusive_config = Some(config.clone());
                         next_retry_after = None;
                     }

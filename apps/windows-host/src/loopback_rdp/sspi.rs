@@ -257,6 +257,11 @@ impl ZeroizingSecret {
         Self(words)
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_str_for_test(text: &str) -> Self {
+        Self::from_utf16(text.encode_utf16().collect())
+    }
+
     /// Return a NUL-terminated copy for SSPI FFI; caller must scrub its copy.
     fn to_wide_nul(&self) -> Vec<u16> {
         let mut out = Vec::with_capacity(self.0.len() + 1);

@@ -10,7 +10,7 @@ description = "Event-driven Windows Graphics Capture with owned GPU frames"
 readme = "README.md"
 keywords = ["windows", "remoting", "capture"]
 categories = ["os::windows-apis"]
-include = ["src/**", "examples/**", "tests/**", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["src/**", "build.rs", "examples/**", "tests/**", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [lints]
 workspace = true
@@ -18,6 +18,9 @@ workspace = true
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
 targets = ["x86_64-pc-windows-msvc"]
+
+[target.'cfg(windows)'.build-dependencies]
+cc = "1"
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
