@@ -624,6 +624,12 @@ impl MediaReceiver {
     pub async fn recv_packet(&mut self) -> Result<MediaPacket> {
         self.next_packet(Duration::from_secs(10)).await
     }
+    /// Receives the next media packet from unidirectional QUIC streams only,
+    /// allowing callers to read unreliable audio datagrams on a dedicated task
+    /// isolated from uni-stream and viewer channel backpressure.
+    pub async fn recv_stream_packet(&mut self) -> Result<MediaPacket> {
+        self.next_stream_packet(Duration::from_secs(10)).await
+    }
     /// For sessions that have only requested video.
     pub async fn recv(&mut self) -> Result<VideoFrame> {
         self.recv_with_timeout(Duration::from_secs(10)).await
@@ -652,6 +658,21 @@ impl MediaReceiver {
                         return Ok(MediaPacket::Audio(first));
                     }
                 }
+                result = self.reads.join_next(), if !self.reads.is_empty() => {
+                    return result.context("media reader ended")?.context("media reader panicked")?;
+                }
+                stream = self.connection.accept_uni(), if self.reads.len() < super::MEDIA_STREAMS => {
+                    let guard = ReceiveGuard { stream: stream?, complete: false };
+                    self.reads.spawn(read(guard, Instant::now() + timeout));
+                }
+            }
+        }
+    }
+    async fn next_stream_packet(&mut self, timeout: Duration) -> Result<MediaPacket> {
+        ensure!(!timeout.is_zero(), "frame timeout must be positive");
+        loop {
+            tokio::select! {
+                biased;
                 result = self.reads.join_next(), if !self.reads.is_empty() => {
                     return result.context("media reader ended")?.context("media reader panicked")?;
                 }

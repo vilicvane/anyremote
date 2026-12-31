@@ -72,7 +72,8 @@ fn host(
         .unwrap()
         .id;
     let (audio, packets) = mpsc::channel(4);
-    host.clients.get_mut(&connection).unwrap().audio = audio;
+    host.clients.get_mut(&connection).unwrap().audio =
+        crate::audio::DirectAudioTx::from_channel(audio);
     (host, control, packets, connection, attachment, target)
 }
 

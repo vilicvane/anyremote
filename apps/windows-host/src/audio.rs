@@ -81,24 +81,94 @@ impl Default for SilenceGate {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GateDecision {
+    resumed: bool,
+    force_silent: bool,
+}
+
 impl SilenceGate {
-    /// Returns `Some(resumed)` when `packet` should be encoded and transmitted
-    /// (`resumed == true` marks a discontinuity after suppressed silence), or
-    /// `None` when the app is silent beyond the hangover tail.
-    fn admit(&mut self, packet: &anyremote_windows_audio::Packet) -> Option<bool> {
+    /// Returns `Some(decision)` when `packet` should be encoded and transmitted
+    /// (`resumed == true` marks a discontinuity after suppressed silence;
+    /// `force_silent == true` marks hangover packets whose PCM should be zeroed
+    /// with `silent: true` even when `AUTOCONVERTPCM` injects ±1 LSB dither),
+    /// or `None` when the app is silent beyond the hangover tail.
+    fn admit(&mut self, packet: &anyremote_windows_audio::Packet) -> Option<GateDecision> {
         let is_silent = packet.silent || pcm_is_silent(&packet.pcm);
         if !is_silent {
             let resumed = self.suppressed;
             self.suppressed = false;
             self.hangover_remaining = SILENCE_HANGOVER_FRAMES;
-            return Some(resumed);
+            return Some(GateDecision {
+                resumed,
+                force_silent: false,
+            });
         }
         if self.hangover_remaining > 0 {
             self.hangover_remaining = self.hangover_remaining.saturating_sub(packet.frames.max(1));
-            return Some(false);
+            return Some(GateDecision {
+                resumed: false,
+                force_silent: true,
+            });
         }
         self.suppressed = true;
         None
+    }
+}
+
+/// Direct delivery handle for an admitted audio slot: transmits `Opus10`
+/// datagrams straight from the MMCSS `"Pro Audio"` capture thread (bypassing
+/// Tokio `mpsc` and connection `select!` contention) and falls back to the
+/// async uni-stream channel for `Pcm` or non-datagram peers.
+#[derive(Clone)]
+pub(crate) struct DirectAudioTx {
+    datagram: Option<(
+        anyremote_session::AudioSender,
+        Arc<crate::network::HostNetTelemetry>,
+    )>,
+    fallback: tokio::sync::mpsc::Sender<Delivery>,
+}
+
+impl DirectAudioTx {
+    pub(crate) fn new(
+        datagram: Option<(
+            anyremote_session::AudioSender,
+            Arc<crate::network::HostNetTelemetry>,
+        )>,
+        fallback: tokio::sync::mpsc::Sender<Delivery>,
+    ) -> Self {
+        Self { datagram, fallback }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_channel(fallback: tokio::sync::mpsc::Sender<Delivery>) -> Self {
+        Self {
+            datagram: None,
+            fallback,
+        }
+    }
+
+    pub(crate) fn try_send(&self, mut delivery: Delivery) -> Result<(), ()> {
+        if Instant::now() >= delivery.expires || !*delivery.allowed.borrow_and_update() {
+            if let Some((_, telemetry)) = &self.datagram {
+                telemetry.on_audio_drop();
+            }
+            return Err(());
+        }
+        if let Some((sender, telemetry)) = &self.datagram {
+            match sender.try_send_datagram(&delivery.frame) {
+                Ok(true) => {
+                    telemetry.on_audio_datagram();
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    telemetry.on_audio_drop();
+                    return Err(());
+                }
+            }
+        }
+        self.fallback.try_send(delivery).map_err(|_| ())
     }
 }
 
@@ -159,7 +229,7 @@ struct Slot {
     start_request: Option<RequestId>,
     stop_request: Option<RequestId>,
     admitted: Arc<AtomicBool>,
-    direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+    direct_sender: Option<DirectAudioTx>,
     cancelled: Arc<AtomicBool>,
     cancellation: Cancellation,
     grant: tokio::sync::watch::Sender<bool>,
@@ -240,7 +310,7 @@ impl Audio {
         attachment: u64,
         target: TrackedWindow,
         profile: AudioProfile,
-        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+        direct_sender: Option<DirectAudioTx>,
     ) -> Result<u64> {
         self.check_start(connection, attachment)?;
         target.validate()?;
@@ -260,7 +330,7 @@ impl Audio {
         request: RequestId,
         attachment: u64,
         profile: AudioProfile,
-        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+        direct_sender: Option<DirectAudioTx>,
     ) -> Result<u64> {
         self.check_start(connection, attachment)?;
         self.start_target(
@@ -279,7 +349,7 @@ impl Audio {
         request: RequestId,
         attachment: u64,
         profile: AudioProfile,
-        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+        direct_sender: Option<DirectAudioTx>,
     ) -> Result<u64> {
         self.check_start(connection, attachment)?;
         self.start_target(
@@ -301,7 +371,7 @@ impl Audio {
         icon_id: String,
         pid: u32,
         profile: AudioProfile,
-        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+        direct_sender: Option<DirectAudioTx>,
     ) -> Result<u64> {
         self.check_start(connection, attachment)?;
         ensure!(pid != 0, "tray audio process ID must be nonzero");
@@ -328,7 +398,7 @@ impl Audio {
         attachment: u64,
         target: AudioTarget,
         profile: AudioProfile,
-        direct_sender: Option<tokio::sync::mpsc::Sender<Delivery>>,
+        direct_sender: Option<DirectAudioTx>,
     ) -> Result<u64> {
         let generation = self.next;
         self.next = self
@@ -599,7 +669,7 @@ fn capture(
     grant: &tokio::sync::watch::Sender<bool>,
     mailbox: &Mutex<Mailbox>,
     event: &OwnedHandle,
-    direct_sender: Option<&tokio::sync::mpsc::Sender<Delivery>>,
+    direct_sender: Option<&DirectAudioTx>,
 ) -> Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
@@ -674,10 +744,10 @@ fn capture(
                     }
                     AudioTarget::Desktop | AudioTarget::Session => {}
                 }
-                let Some(resumed) = silence_gate.admit(packet) else {
+                let Some(decision) = silence_gate.admit(packet) else {
                     return Ok(());
                 };
-                if packet.discontinuity && !resumed {
+                if packet.discontinuity && !decision.resumed {
                     discontinuity_count = discontinuity_count.saturating_add(1);
                     if last_discontinuity_log
                         .is_none_or(|t| produced.saturating_duration_since(t) >= Duration::from_secs(5))
@@ -693,7 +763,18 @@ fn capture(
                         );
                     }
                 }
-                let frames = if resumed && !packet.discontinuity {
+                let frames = if decision.force_silent && !packet.silent {
+                    let silent_packet = anyremote_windows_audio::Packet {
+                        pcm: vec![0u8; packet.pcm.len()],
+                        frames: packet.frames,
+                        device_position: packet.device_position,
+                        qpc_100ns: packet.qpc_100ns,
+                        timestamp_valid: packet.timestamp_valid,
+                        discontinuity: packet.discontinuity,
+                        silent: true,
+                    };
+                    encoder.encode(&silent_packet, produced)?
+                } else if decision.resumed && !packet.discontinuity {
                     let resumed_packet = anyremote_windows_audio::Packet {
                         pcm: packet.pcm.clone(),
                         frames: packet.frames,

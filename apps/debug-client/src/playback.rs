@@ -70,9 +70,10 @@ impl Receiver {
         let (reorder, decoder) = &mut *state;
         let ordered = reorder.push(frame);
         for packet in ordered {
+            let discontinuity = packet.header().discontinuity;
             match decoder.decode(packet) {
                 Ok(Some(pcm)) => {
-                    let _ = stream.output.push(&pcm);
+                    let _ = stream.output.push_with_discontinuity(&pcm, discontinuity);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -270,8 +271,8 @@ struct AudioTelemetryWindow {
     plc_frames: u64,
     gap_resets: u64,
     reorder_skips: u64,
-    wsola_expands: u64,
-    wsola_compresses: u64,
+    expand_frames: u64,
+    compress_frames: u64,
 }
 
 pub(crate) struct Output {
@@ -340,8 +341,8 @@ impl Output {
                 "underruns": stats.underruns,
                 "target_ms": stats.target_ms,
                 "buffered_ms": stats.buffered_ms,
-                "wsola_expands": stats.wsola_expands,
-                "wsola_compresses": stats.wsola_compresses,
+                "expand_frames": stats.expand_frames,
+                "compress_frames": stats.compress_frames,
                 "plc_frames": guard.1.plc_frames(),
                 "gap_resets": guard.1.gap_resets(),
                 "reorder_skips": guard.0.skipped_packets(),
@@ -373,7 +374,7 @@ impl Output {
                 let stats = stream.output.stats();
                 let guard = stream.decoder.lock().unwrap();
                 format!(
-                    "att={} buf={}ms tgt={}ms ur={} plc={} rst={} skip={} exp={} cmp={}",
+                    "att={} buf={}ms tgt={}ms ur={} plc={} rst={} skip={} exp_f={} cmp_f={}",
                     stream.binding.attachment,
                     stats.buffered_ms,
                     stats.target_ms,
@@ -381,8 +382,8 @@ impl Output {
                     guard.1.plc_frames(),
                     guard.1.gap_resets(),
                     guard.0.skipped_packets(),
-                    stats.wsola_expands,
-                    stats.wsola_compresses,
+                    stats.expand_frames,
+                    stats.compress_frames,
                 )
             })
             .collect::<Vec<_>>()
@@ -429,8 +430,8 @@ impl Output {
                     plc_frames,
                     gap_resets,
                     reorder_skips,
-                    wsola_expands: stats.wsola_expands,
-                    wsola_compresses: stats.wsola_compresses,
+                    expand_frames: stats.expand_frames,
+                    compress_frames: stats.compress_frames,
                 });
             let elapsed = now.saturating_duration_since(prev.last_log);
             let d_ren = stats.rendered_frames.saturating_sub(prev.rendered_frames);
@@ -438,17 +439,17 @@ impl Output {
             let d_plc = plc_frames.saturating_sub(prev.plc_frames);
             let d_rst = gap_resets.saturating_sub(prev.gap_resets);
             let d_skip = reorder_skips.saturating_sub(prev.reorder_skips);
-            let d_exp = stats.wsola_expands.saturating_sub(prev.wsola_expands);
-            let d_cmp = stats.wsola_compresses.saturating_sub(prev.wsola_compresses);
+            let d_exp = stats.expand_frames.saturating_sub(prev.expand_frames);
+            let d_cmp = stats.compress_frames.saturating_sub(prev.compress_frames);
             let has_anomaly = d_ur > 0 || d_plc > 0 || d_rst > 0 || d_skip > 0;
             let should_log = (has_anomaly && elapsed >= ANOMALY_COOLDOWN)
                 || (elapsed >= PERIODIC_INTERVAL && (d_ren > 0 || d_exp > 0 || d_cmp > 0));
             if !should_log {
                 continue;
             }
-            let gap_max = stream.output.take_max_arrival_gap_ms();
+            let gap_max = stream.output.take_max_arrival_gap_ms(d_ur > 0);
             crate::log_diagnostic(&format!(
-                "client_audio_stats att={} gen={} win={:.1}s d_ren={} buf={}ms tgt={}ms ur={}(+{}) plc={}(+{}) rst={}(+{}) skip={}(+{}) exp={}(+{}) cmp={}(+{}) gap_max={}ms",
+                "client_audio_stats att={} gen={} win={:.1}s d_ren={} buf={}ms tgt={}ms ur={}(+{}) plc={}(+{}) rst={}(+{}) skip={}(+{}) exp_f={}(+{}) cmp_f={}(+{}) gap_max={}ms",
                 stream.binding.attachment,
                 stream.binding.generation,
                 elapsed.as_secs_f64(),
@@ -463,9 +464,9 @@ impl Output {
                 d_rst,
                 reorder_skips,
                 d_skip,
-                stats.wsola_expands,
+                stats.expand_frames,
                 d_exp,
-                stats.wsola_compresses,
+                stats.compress_frames,
                 d_cmp,
                 gap_max,
             ));
@@ -476,8 +477,8 @@ impl Output {
                 plc_frames,
                 gap_resets,
                 reorder_skips,
-                wsola_expands: stats.wsola_expands,
-                wsola_compresses: stats.wsola_compresses,
+                expand_frames: stats.expand_frames,
+                compress_frames: stats.compress_frames,
             };
         }
     }

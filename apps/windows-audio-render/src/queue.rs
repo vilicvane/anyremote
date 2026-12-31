@@ -2,9 +2,9 @@ use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
 pub(super) const FRAME_BYTES: usize = 4;
-// 320 ms of stereo PCM gives the adaptive jitter buffer (60–160 ms target)
-// ample headroom for Wi-Fi/Tailscale arrival bursts without hard-dropping audio.
-pub(super) const CAPACITY_FRAMES: usize = 48 * 320;
+// 480 ms of stereo PCM gives the adaptive jitter cushion (100–200 ms target)
+// plus 150+ ms Wi-Fi burst arrivals ample headroom without hard-dropping audio.
+pub(super) const CAPACITY_FRAMES: usize = 48 * 480;
 const CAPACITY: usize = CAPACITY_FRAMES * FRAME_BYTES;
 
 #[derive(Default)]
@@ -44,17 +44,6 @@ impl Queue {
         let frame = self.peek_frame(0)?;
         self.bytes.drain(..FRAME_BYTES);
         Some(frame)
-    }
-
-    pub fn peek_frames_into(&self, count: usize, dst: &mut Vec<[i16; 2]>) -> usize {
-        let available = self.frames().min(count);
-        dst.reserve(available);
-        for i in 0..available {
-            if let Some(frame) = self.peek_frame(i) {
-                dst.push(frame);
-            }
-        }
-        available
     }
 
     pub fn discard_frames(&mut self, count: usize) -> usize {

@@ -576,13 +576,47 @@ async fn connected(
             input_events.send(Incoming::Server(Box::new(event))).await?;
         }
     });
+    // Dedicated audio datagram reader isolated from uni-stream video and
+    // viewer `DragFeedback` channel backpressure.
+    let datagram_conn = connection.clone();
+    let datagram_audio = audio.clone();
+    let datagram_telemetry = Arc::clone(telemetry);
+    let datagram_events = events.clone();
+    readers.spawn(async move {
+        loop {
+            match datagram_conn.read_datagram().await {
+                Ok(bytes) => match anyremote_session::audio::decode_opus_datagram_batch(&bytes) {
+                    Ok(batch) => {
+                        for frame in batch {
+                            datagram_telemetry.on_audio();
+                            datagram_audio.packet(frame);
+                        }
+                    }
+                    Err(error) => {
+                        datagram_telemetry.on_media_error();
+                        let _ = datagram_events
+                            .try_send(Incoming::MediaError(format!("audio datagram: {error:#}")));
+                    }
+                },
+                Err(error) => {
+                    if let Some(reason) = datagram_conn.close_reason() {
+                        anyhow::bail!("{reason}");
+                    }
+                    // If datagrams are disabled/unsupported on this peer, park cleanly
+                    // while uni-stream audio continues on the media stream task.
+                    let _ = error;
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    });
     let media_events = events.clone();
     let media_frames = frames.clone();
     let media_audio = audio.clone();
     let media_telemetry = Arc::clone(telemetry);
     readers.spawn(async move {
         loop {
-            match media.recv_packet().await {
+            match media.recv_stream_packet().await {
                 Ok(anyremote_session::MediaPacket::DragFeedback(packet)) => {
                     media_events.send(Incoming::DragFeedback(packet)).await?
                 }

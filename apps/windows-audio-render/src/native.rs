@@ -59,10 +59,10 @@ pub struct PlaybackStats {
     pub target_ms: u32,
     /// Most recent observed total buffered depth (WASAPI padding + queue) in ms.
     pub buffered_ms: u32,
-    /// Cumulative non-silent WSOLA expansion splices performed.
-    pub wsola_expands: u64,
-    /// Cumulative non-silent WSOLA compression splices performed.
-    pub wsola_compresses: u64,
+    /// Cumulative stereo frames inserted by silence-pad or smooth micro-resampling.
+    pub expand_frames: u64,
+    /// Cumulative stereo frames removed by silence-drop or smooth micro-resampling.
+    pub compress_frames: u64,
 }
 
 mod watch;
@@ -104,8 +104,8 @@ pub struct Playback {
     claimed: AtomicBool,
     rendered: AtomicU64,
     underruns: AtomicU64,
-    wsola_expands: AtomicU64,
-    wsola_compresses: AtomicU64,
+    expand_frames: AtomicU64,
+    compress_frames: AtomicU64,
     target_ms: AtomicU32,
     buffered_ms: AtomicU32,
     arrival_gap_ms: AtomicU32,
@@ -124,8 +124,8 @@ impl Playback {
             claimed: AtomicBool::new(false),
             rendered: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
-            wsola_expands: AtomicU64::new(0),
-            wsola_compresses: AtomicU64::new(0),
+            expand_frames: AtomicU64::new(0),
+            compress_frames: AtomicU64::new(0),
             target_ms: AtomicU32::new(MIN_TARGET_MS),
             buffered_ms: AtomicU32::new(0),
             arrival_gap_ms: AtomicU32::new(0),
@@ -136,15 +136,22 @@ impl Playback {
     /// Queue whole stereo frames. After stop, packets are rejected; allocate a
     /// new sink for any subsequent attachment or generation.
     pub fn push(&self, pcm: &[u8]) -> Result<()> {
+        self.push_with_discontinuity(pcm, false)
+    }
+
+    /// Queue whole stereo frames while tagging whether this packet starts a
+    /// fresh segment after deliberate host silence/discontinuity so genuine
+    /// network stalls (including >= 300 ms Wi-Fi stalls) are measured cleanly
+    /// without mistaking deliberate app pauses for network jitter.
+    pub fn push_with_discontinuity(&self, pcm: &[u8], discontinuity: bool) -> Result<()> {
         let now = Instant::now();
         {
             let mut last = self.last_push.lock().unwrap();
-            if let Some(prev) = *last {
+            if !discontinuity && let Some(prev) = *last {
                 let gap = now.saturating_duration_since(prev).as_millis() as u32;
-                if gap < 300 {
-                    self.max_arrival_gap_ms.fetch_max(gap, Ordering::Relaxed);
-                }
-                if (65..=280).contains(&gap) {
+                self.max_arrival_gap_ms
+                    .fetch_max(gap.min(9_999), Ordering::Relaxed);
+                if (65..=1_000).contains(&gap) {
                     self.arrival_gap_ms.fetch_max(gap, Ordering::Relaxed);
                 }
             }
@@ -179,15 +186,28 @@ impl Playback {
             underruns: self.underruns.load(Ordering::Relaxed),
             target_ms: self.target_ms.load(Ordering::Relaxed),
             buffered_ms: self.buffered_ms.load(Ordering::Relaxed),
-            wsola_expands: self.wsola_expands.load(Ordering::Relaxed),
-            wsola_compresses: self.wsola_compresses.load(Ordering::Relaxed),
+            expand_frames: self.expand_frames.load(Ordering::Relaxed),
+            compress_frames: self.compress_frames.load(Ordering::Relaxed),
         }
     }
 
-    /// Returns and resets the peak sub-300 ms packet arrival gap observed since
-    /// the last call, for periodic client audio telemetry windows.
-    pub fn take_max_arrival_gap_ms(&self) -> u32 {
-        self.max_arrival_gap_ms.swap(0, Ordering::Relaxed)
+    /// Returns and resets the peak continuous-stream packet arrival gap observed
+    /// since the last call. If an active underrun just occurred mid-stall before
+    /// the delayed burst landed, includes the ongoing stall age (capped at 2 s)
+    /// so anomaly logs capture the real stall duration immediately.
+    pub fn take_max_arrival_gap_ms(&self, include_ongoing_stall: bool) -> u32 {
+        let recorded = self.max_arrival_gap_ms.swap(0, Ordering::Relaxed);
+        if !include_ongoing_stall {
+            return recorded;
+        }
+        let ongoing = self
+            .last_push
+            .lock()
+            .unwrap()
+            .map(|prev| prev.elapsed().as_millis() as u32)
+            .filter(|&ms| ms <= 2_000)
+            .unwrap_or(0);
+        recorded.max(ongoing)
     }
 
     #[cfg(test)]
@@ -233,10 +253,10 @@ impl Playback {
         };
         write(scratch)?;
         self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
-        self.wsola_expands
-            .store(pacer.wsola_expands(), Ordering::Relaxed);
-        self.wsola_compresses
-            .store(pacer.wsola_compresses(), Ordering::Relaxed);
+        self.expand_frames
+            .store(pacer.expand_frames(), Ordering::Relaxed);
+        self.compress_frames
+            .store(pacer.compress_frames(), Ordering::Relaxed);
         self.buffered_ms
             .store(buffered_after / FRAMES_PER_MS, Ordering::Relaxed);
         Ok(true)
@@ -336,19 +356,23 @@ impl Playback {
             let free = capacity
                 .checked_sub(padding)
                 .context("invalid WASAPI render padding")?;
-            let queued = self
-                .queue
-                .lock()
-                .unwrap()
-                .frames()
-                .saturating_add(pacer.pending_frames());
+            let queued = self.queue.lock().unwrap().frames();
             self.buffered_ms.store(
                 padding.saturating_add(queued as u32) / FRAMES_PER_MS,
                 Ordering::Relaxed,
             );
-            if started && !cold_starting && padding == 0 && queued == 0 && pacer.on_empty_ring() {
-                self.underruns.store(pacer.underruns(), Ordering::Relaxed);
-                self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+            if started && !cold_starting && padding == 0 && queued == 0 {
+                let was_warm = pacer.is_warm_resuming();
+                if pacer.on_empty_ring() {
+                    self.underruns.store(pacer.underruns(), Ordering::Relaxed);
+                    self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+                } else if !was_warm && pacer.is_warm_resuming() {
+                    *self.last_push.lock().unwrap() = None;
+                    self.arrival_gap_ms.store(0, Ordering::Relaxed);
+                }
+            }
+            if started && !cold_starting && !pacer.needs_prebuffer() {
+                pacer.observe_level(padding.saturating_add(queued as u32));
             }
             let mut prebuffer_wait: Option<Duration> = None;
             let desired_fill = if started && !cold_starting && !pacer.needs_prebuffer() {
@@ -430,6 +454,8 @@ impl Playback {
                     cold_starting = true;
                     idle_since = None;
                     pacer.on_idle_stop();
+                    *self.last_push.lock().unwrap() = None;
+                    self.arrival_gap_ms.store(0, Ordering::Relaxed);
                     self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
                     wait_handles = &events[..3];
                     INFINITE

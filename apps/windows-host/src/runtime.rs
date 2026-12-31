@@ -139,6 +139,7 @@ pub(crate) enum Message {
         media: mpsc::Sender<VideoTx>,
         persistent_video: std::sync::Arc<std::sync::atomic::AtomicBool>,
         audio: mpsc::Sender<crate::audio::Delivery>,
+        audio_datagram: Option<anyremote_session::AudioSender>,
         microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
         cancellation: Cancellation,
         telemetry: Option<std::sync::Arc<crate::network::HostNetTelemetry>>,
@@ -218,7 +219,7 @@ struct Client {
     events: crate::network::outbox::Sender,
     media: mpsc::Sender<VideoTx>,
     persistent_video: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    audio: mpsc::Sender<crate::audio::Delivery>,
+    audio: crate::audio::DirectAudioTx,
     microphone: tokio::sync::watch::Sender<Option<crate::microphone::Route>>,
     cancellation: Cancellation,
     telemetry: Option<std::sync::Arc<crate::network::HostNetTelemetry>>,
@@ -1073,12 +1074,15 @@ impl Runtime {
                 media,
                 persistent_video,
                 audio,
+                audio_datagram,
                 microphone,
                 cancellation,
                 telemetry,
                 result,
             } => match self.state.connect(peer.clone()) {
                 Ok(connection) => {
+                    let direct_datagram = audio_datagram.zip(telemetry.clone());
+                    let direct_audio = crate::audio::DirectAudioTx::new(direct_datagram, audio);
                     self.clients.insert(
                         connection,
                         Client {
@@ -1086,7 +1090,7 @@ impl Runtime {
                             events,
                             media,
                             persistent_video,
-                            audio,
+                            audio: direct_audio,
                             microphone,
                             cancellation,
                             telemetry,

@@ -115,7 +115,7 @@ impl HostNetTelemetry {
         self.audio_in_flight.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn on_audio_datagram(&self) {
+    pub(crate) fn on_audio_datagram(&self) {
         self.audio_sent.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -127,7 +127,7 @@ impl HostNetTelemetry {
             });
     }
 
-    fn on_audio_drop(&self) {
+    pub(crate) fn on_audio_drop(&self) {
         self.audio_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -333,6 +333,7 @@ async fn client(
             media,
             persistent_video: Arc::clone(&persistent_video),
             audio,
+            audio_datagram: Some(audio_sender.clone()),
             microphone,
             cancellation: cancellation.clone(),
             telemetry: Some(Arc::clone(&telemetry)),

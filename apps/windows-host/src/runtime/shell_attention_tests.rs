@@ -521,6 +521,7 @@ mod actor {
             media: mpsc::channel(1).0,
             persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio: mpsc::channel(4).0,
+            audio_datagram: None,
             microphone: tokio::sync::watch::channel(None).0,
             cancellation: Cancellation::new().unwrap(),
             telemetry: None,

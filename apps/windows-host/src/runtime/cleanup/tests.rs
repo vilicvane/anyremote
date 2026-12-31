@@ -341,7 +341,7 @@ fn broker_runtime_with_supervisor(
                 events: events.into(),
                 media,
                 persistent_video: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                audio: mpsc::channel(4).0,
+                audio: crate::audio::DirectAudioTx::from_channel(mpsc::channel(4).0),
                 microphone: tokio::sync::watch::channel(None).0,
                 cancellation: Cancellation::new().unwrap(),
                 telemetry: None,

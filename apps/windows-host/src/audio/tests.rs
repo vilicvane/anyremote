@@ -317,22 +317,53 @@ fn silence_gate_suppresses_idle_audio_keeps_hangover_tail_and_marks_resume_disco
     assert_eq!(gate.admit(&silent_packet(false)), None);
 
     // First non-silent packet resumes transmission and flags discontinuity.
-    assert_eq!(gate.admit(&active_packet()), Some(true));
+    assert_eq!(
+        gate.admit(&active_packet()),
+        Some(GateDecision {
+            resumed: true,
+            force_silent: false,
+        })
+    );
     // Continuous sound stays seamless with discontinuity=false.
-    assert_eq!(gate.admit(&active_packet()), Some(false));
+    assert_eq!(
+        gate.admit(&active_packet()),
+        Some(GateDecision {
+            resumed: false,
+            force_silent: false,
+        })
+    );
 
     // After sound stops, 200 ms (9600 frames = 20 x 480-frame packets) of
-    // trailing silence pass through cleanly so the speaker buffer drains to zero.
+    // trailing silence pass through cleanly with `force_silent = true` so the
+    // speaker buffer drains deterministically to zero.
     for _ in 0..20 {
-        assert_eq!(gate.admit(&silent_packet(true)), Some(false));
+        assert_eq!(
+            gate.admit(&silent_packet(true)),
+            Some(GateDecision {
+                resumed: false,
+                force_silent: true,
+            })
+        );
     }
     // Subsequent silence is suppressed again.
     assert_eq!(gate.admit(&silent_packet(true)), None);
     assert_eq!(gate.admit(&silent_packet(false)), None);
 
     // Sound starting again flags discontinuity for clean codec/playback resume.
-    assert_eq!(gate.admit(&active_packet()), Some(true));
-    assert_eq!(gate.admit(&active_packet()), Some(false));
+    assert_eq!(
+        gate.admit(&active_packet()),
+        Some(GateDecision {
+            resumed: true,
+            force_silent: false,
+        })
+    );
+    assert_eq!(
+        gate.admit(&active_packet()),
+        Some(GateDecision {
+            resumed: false,
+            force_silent: false,
+        })
+    );
 }
 
 #[test]
@@ -368,12 +399,31 @@ fn silence_gate_suppresses_wasapi_dither_noise_floor_and_admits_quiet_signal() {
     }
 
     // Real audio above the noise floor immediately opens the gate with discontinuity.
-    assert_eq!(gate.admit(&packet_with_sample(5)), Some(true));
-    assert_eq!(gate.admit(&packet_with_sample(i16::MIN)), Some(false));
+    assert_eq!(
+        gate.admit(&packet_with_sample(5)),
+        Some(GateDecision {
+            resumed: true,
+            force_silent: false,
+        })
+    );
+    assert_eq!(
+        gate.admit(&packet_with_sample(i16::MIN)),
+        Some(GateDecision {
+            resumed: false,
+            force_silent: false,
+        })
+    );
 
-    // After returning to ±1 LSB dither, drain the 200 ms hangover tail then suppress.
+    // After returning to ±1 LSB dither, drain the 200 ms hangover tail (forcing
+    // deterministic silent zeros) then suppress.
     for _ in 0..20 {
-        assert_eq!(gate.admit(&packet_with_sample(1)), Some(false));
+        assert_eq!(
+            gate.admit(&packet_with_sample(1)),
+            Some(GateDecision {
+                resumed: false,
+                force_silent: true,
+            })
+        );
     }
     assert_eq!(gate.admit(&packet_with_sample(-1)), None);
 }
@@ -519,7 +569,7 @@ fn admit_direct_flushes_pre_admission_frames_in_fifo_order_and_marks_expiry_gap(
     let generation = capture.scope.generation;
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let slot = audio.slots.get_mut(&generation).unwrap();
-    slot.direct_sender = Some(tx);
+    slot.direct_sender = Some(DirectAudioTx::from_channel(tx));
 
     // Queue an expired packet followed by two fresh packets before admission.
     let now = Instant::now();
@@ -664,6 +714,81 @@ fn own_process_loopback_stops_only_after_native_capture_and_original_thread_exit
         }
     }
     assert!(stopped);
+}
+
+#[test]
+fn silence_gate_zeros_autoconvert_dither_hangover_packets_for_deterministic_silent_tail() {
+    use anyremote_session::audio::OPUS_FRAMES;
+    use anyremote_windows_audio_render::{AppDecoder, AppEncoder};
+
+    let mut gate = SilenceGate::default();
+    let mut enc = AppEncoder::new(1, 1, AudioProfile::Opus10).unwrap();
+    let mut dec = AppDecoder::new(1, 1, AudioProfile::Opus10).unwrap();
+    let now = Instant::now();
+
+    // 1. Active loud packet opens the gate with `resumed = true, force_silent = false`.
+    let loud_pcm: Vec<u8> = (0..OPUS_FRAMES as usize)
+        .flat_map(|i| {
+            let s = ((i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+            [s, s].into_iter().flat_map(i16::to_le_bytes)
+        })
+        .collect();
+    let loud = anyremote_windows_audio::Packet {
+        pcm: loud_pcm,
+        frames: OPUS_FRAMES,
+        device_position: 0,
+        qpc_100ns: 0,
+        timestamp_valid: true,
+        discontinuity: false,
+        silent: false,
+    };
+    let d0 = gate.admit(&loud).expect("loud packet admitted");
+    assert!(d0.resumed);
+    assert!(!d0.force_silent);
+    for (_, pkt) in enc.encode(&loud, now).unwrap() {
+        let _ = dec.decode(pkt).unwrap();
+    }
+
+    // 2. WASAPI AUTOCONVERTPCM ±2 LSB dither (`silent = false`) during hangover
+    //    must set `force_silent = true`, producing `header.silent = true` and exact 0s.
+    let dither_pcm: Vec<u8> = (0..OPUS_FRAMES as usize)
+        .flat_map(|i| {
+            let s: i16 = if i % 2 == 0 { 2 } else { -2 };
+            [s, -s].into_iter().flat_map(i16::to_le_bytes)
+        })
+        .collect();
+    let mut hangover_count = 0usize;
+    loop {
+        let dither = anyremote_windows_audio::Packet {
+            pcm: dither_pcm.clone(),
+            frames: OPUS_FRAMES,
+            device_position: 0,
+            qpc_100ns: 0,
+            timestamp_valid: true,
+            discontinuity: false,
+            silent: false,
+        };
+        let Some(dec_gate) = gate.admit(&dither) else {
+            break;
+        };
+        assert!(!dec_gate.resumed);
+        assert!(dec_gate.force_silent);
+        let zeroed = anyremote_windows_audio::Packet {
+            pcm: vec![0u8; dither.pcm.len()],
+            silent: true,
+            ..dither
+        };
+        for (_, pkt) in enc.encode(&zeroed, now).unwrap() {
+            assert!(pkt.header().silent);
+            let decoded = dec.decode(pkt).unwrap().unwrap();
+            assert!(decoded.iter().all(|&b| b == 0));
+        }
+        hangover_count += 1;
+    }
+    assert_eq!(
+        hangover_count,
+        (SILENCE_HANGOVER_FRAMES / OPUS_FRAMES) as usize
+    );
 }
 
 fn wait_owned_audio(audio: &Audio, deadline: Instant) {
