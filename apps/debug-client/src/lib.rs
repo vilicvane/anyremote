@@ -339,8 +339,10 @@ pub fn set_diagnostic_sink(sink: DiagnosticSink) {
     let _ = DIAGNOSTIC_SINK.set(sink);
 }
 
+/// Appends a diagnostic line to the client ring buffer and emits it to the
+/// registered diagnostic sink (or `stderr` when no sink is set).
 #[cfg(windows)]
-pub(crate) fn log_diagnostic(message: &str) {
+pub fn log_diagnostic(message: &str) {
     if let Some(clean) = sanitize_diagnostic_line(message) {
         let urgent = is_urgent_diagnostic(&clean);
         let mut ring = diagnostic_ring().lock().unwrap_or_else(|e| e.into_inner());

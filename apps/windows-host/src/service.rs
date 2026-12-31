@@ -41,9 +41,10 @@ use windows::{
         },
         System::{
             Registry::{
-                HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
-                REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
-                RegQueryValueExW, RegSetValueExW,
+                HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE,
+                KEY_WOW64_32KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+                RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
+                RegSetValueExW,
             },
             Services::*,
             Threading::{
@@ -428,6 +429,8 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         "anyremote-windows-input-broker.exe",
         "anyremote_windows_text_tip.dll",
         "anyremote-windows-text-service.exe",
+        "anyremote_windows_text_tip_x86.dll",
+        "anyremote-windows-text-service-x86.exe",
     ] {
         let candidate = source_bin.join(optional_bin);
         let dest = bin_dir.join(optional_bin);
@@ -565,6 +568,9 @@ fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
             } else {
                 let _ = apply_sddl(&registered, TIP_FILE_SDDL);
             }
+            if let Some(tip_dir) = registered.parent() {
+                ensure_wow64_text_service_tip(tip_dir, bin_dir, TIP_FILE_SDDL);
+            }
         }
         return true;
     }
@@ -599,9 +605,151 @@ fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
         && output.status.success()
     {
         let _ = apply_sddl(&target_dll, TIP_FILE_SDDL);
+        ensure_wow64_text_service_tip(&tip_dir, bin_dir, TIP_FILE_SDDL);
         return registered_tip_dll_from_registry().is_some();
     }
     false
+}
+
+/// Stages and registers the 32-bit x86 WoW64 companion TIP DLL and hook helper
+/// under `tip_dir` and `HKLM\SOFTWARE\WOW6432Node\Classes\CLSID\{CLSID}` so
+/// 32-bit applications (such as QQ Music) get full native TSF composition.
+/// `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}` is shared by Windows across 32/64-bit.
+fn ensure_wow64_text_service_tip(tip_dir: &Path, bin_dir: &Path, tip_file_sddl: &str) {
+    let staged_x86_dll = bin_dir.join("anyremote_windows_text_tip_x86.dll");
+    let staged_x86_helper = bin_dir.join("anyremote-windows-text-service-x86.exe");
+    if !staged_x86_dll.is_file() || !staged_x86_helper.is_file() {
+        return;
+    }
+    let target_x86_dll = tip_dir.join("anyremote_windows_text_tip_x86.dll");
+    let target_x86_helper = tip_dir.join("anyremote-windows-text-service-x86.exe");
+    for (src, dst) in [
+        (&staged_x86_dll, &target_x86_dll),
+        (&staged_x86_helper, &target_x86_helper),
+    ] {
+        if src != dst
+            && let Ok(new_bytes) = fs::read(src)
+        {
+            let needs_replace = fs::read(dst).map(|cur| cur != new_bytes).unwrap_or(true);
+            if needs_replace {
+                if replace_protected_binary(dst, &new_bytes, tip_file_sddl).is_err() {
+                    return;
+                }
+            } else {
+                let _ = apply_sddl(dst, tip_file_sddl);
+            }
+        }
+    }
+
+    let clsid_subkey = wide(format!(
+        r"Software\Classes\CLSID\{{{:?}}}",
+        anyremote_windows_text::service_support::CLSID
+    ));
+    let inproc_subkey = wide("InprocServer32");
+    let profile_val = format!("{:?}", anyremote_windows_text::service_support::PROFILE);
+    let dll_str = target_x86_dll.to_string_lossy().into_owned();
+    let dll_w = wide(&dll_str);
+    let model_w = wide("Apartment");
+    let profile_w = wide(&profile_val);
+    let profile_name = wide("AnyRemoteProfile");
+    let model_name = wide("ThreadingModel");
+
+    // SAFETY: Elevated setup writes the 32-bit WoW64 COM class view for our
+    // own TIP CLSID and closes every opened registry handle before returning.
+    unsafe {
+        let mut root_key = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(clsid_subkey.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY,
+            None,
+            &mut root_key,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let _ = RegSetValueExW(
+            root_key,
+            PCWSTR(profile_name.as_ptr()),
+            None,
+            REG_SZ,
+            Some(std::slice::from_raw_parts(
+                profile_w.as_ptr().cast(),
+                profile_w.len() * 2,
+            )),
+        );
+        let mut inproc_key = HKEY::default();
+        if RegCreateKeyExW(
+            root_key,
+            PCWSTR(inproc_subkey.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY,
+            None,
+            &mut inproc_key,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = RegSetValueExW(
+                inproc_key,
+                PCWSTR::null(),
+                None,
+                REG_SZ,
+                Some(std::slice::from_raw_parts(
+                    dll_w.as_ptr().cast(),
+                    dll_w.len() * 2,
+                )),
+            );
+            let _ = RegSetValueExW(
+                inproc_key,
+                PCWSTR(model_name.as_ptr()),
+                None,
+                REG_SZ,
+                Some(std::slice::from_raw_parts(
+                    model_w.as_ptr().cast(),
+                    model_w.len() * 2,
+                )),
+            );
+            let _ = RegCloseKey(inproc_key);
+        }
+        let _ = RegCloseKey(root_key);
+    }
+}
+
+fn uninstall_wow64_text_service_tip() {
+    let clsid_subkey = wide(format!(
+        r"Software\Classes\CLSID\{{{:?}}}",
+        anyremote_windows_text::service_support::CLSID
+    ));
+    // SAFETY: Remove only our own CLSID subkey from the 32-bit WoW64 registry view.
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(clsid_subkey.as_ptr()),
+            Some(0),
+            KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY,
+            &mut key,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteTreeW(key, PCWSTR::null());
+            let _ = RegCloseKey(key);
+        }
+        let _ = RegDeleteKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(clsid_subkey.as_ptr()),
+            KEY_WOW64_32KEY.0,
+            Some(0),
+        );
+    }
 }
 
 fn enable_terminal_server_connections() -> Result<()> {
@@ -820,6 +968,7 @@ pub fn reset_service(config_root: &Path) -> Result<()> {
     if text_svc.is_file() {
         let _ = Command::new(&text_svc).arg("uninstall").output();
     }
+    uninstall_wow64_text_service_tip();
 
     let _ = fs::remove_file(protected_dir.join("credential.dpapi"));
     let _ = fs::remove_dir_all(&bin_dir);

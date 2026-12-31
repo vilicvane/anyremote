@@ -1895,7 +1895,11 @@ impl RemoteSession {
                     }
                     None => (false, Default::default(), None, None),
                 };
-            let want_context = matches!(action, anyremote_session::TrayIconAction::ContextClick);
+            let want_context = matches!(
+                action,
+                anyremote_session::TrayIconAction::ContextClick
+                    | anyremote_session::TrayIconAction::Hover
+            );
             let now = std::time::Instant::now();
             let intent = activation::ActivationIntent {
                 session: (session, connection),
@@ -1920,7 +1924,7 @@ impl RemoteSession {
             )
             .await?;
 
-        if in_desktop {
+        if in_desktop || action == anyremote_session::TrayIconAction::HoverLeave {
             return Ok(None);
         }
 
@@ -1962,6 +1966,10 @@ impl RemoteSession {
                 self.attempt().window(session.0, session.1, wid),
                 true,
             )));
+        }
+
+        if action == anyremote_session::TrayIconAction::Hover {
+            return Ok(None);
         }
 
         // Start the discovery budget AFTER the host confirms the tray click

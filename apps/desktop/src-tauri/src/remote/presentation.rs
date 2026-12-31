@@ -335,10 +335,35 @@ impl RemoteSession {
         origin: isize,
         guard: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), String> {
+        self.focus_presented_inner(presented, Some(task_view), origin, guard)
+            .await
+    }
+
+    /// Focuses a presented transient popup (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`)
+    /// without invoking `IVirtualDesktopManager` / Task View desktop switching.
+    pub(crate) async fn focus_presented_popup(
+        &self,
+        presented: &PresentedView,
+        guard: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), String> {
+        self.focus_presented_inner(presented, None, 0, guard).await
+    }
+
+    async fn focus_presented_inner(
+        &self,
+        presented: &PresentedView,
+        task_view: Option<std::sync::Arc<crate::task_view::TaskView>>,
+        origin: isize,
+        guard: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), String> {
         let (session, target) = self.presented_target(presented).ok_or("画面已变化。")?;
+        if matches!(target, Target::Display(_)) && task_view.is_none() {
+            return Err("任务视图不可用。".to_owned());
+        }
         self.mapping_step(session, Some(presented.grant), |client, id| match target {
             Target::Window(window) => {
                 let remote = self.observer.config.backend_id.clone();
+                let task_view = task_view.clone();
                 client.focus_presented(
                     id,
                     session.1,
@@ -352,16 +377,21 @@ impl RemoteSession {
                         if !guard() {
                             return false;
                         }
-                        task_view.leave_for_window(
-                            &remote,
-                            windows::Win32::Foundation::HWND(hwnd as _),
-                            &guard,
-                        );
+                        if let Some(task_view) = &task_view {
+                            task_view.leave_for_window(
+                                &remote,
+                                windows::Win32::Foundation::HWND(hwnd as _),
+                                &guard,
+                            );
+                        }
                         guard()
                     },
                 )
             }
             Target::Display(display) => {
+                let task_view = task_view
+                    .clone()
+                    .expect("task_view checked before mapping_step");
                 let remote = self.observer.config.backend_id.clone();
                 let name = self.observer.config.name.clone();
                 let preferred_monitor = (origin == 0)
@@ -460,10 +490,13 @@ impl RemoteSession {
                 grant,
             )
         };
+        let select_started = std::time::Instant::now();
         let selected = match target {
             Target::Window(window) => self.select_window_target(session, window, grant).await,
             Target::Display(display) => self.select_display_target(session, display, grant).await,
         };
+        let select_ms = select_started.elapsed().as_millis();
+        let wait_started = std::time::Instant::now();
         let result = match selected {
             Err(error) => Err(error),
             Ok(()) => {
@@ -487,6 +520,15 @@ impl RemoteSession {
                 .unwrap_or_else(|_| Err(format!("等待{}首帧超时。", target.label())))
             }
         };
+        let wait_frame_ms = wait_started.elapsed().as_millis();
+        if select_ms + wait_frame_ms >= 350 {
+            let msg = format!(
+                "open_target_slow target={target:?} select_ms={select_ms} wait_frame_ms={wait_frame_ms} ok={}",
+                result.is_ok()
+            );
+            diagnostic!("{msg}");
+            anyremote_debug_client::log_diagnostic(&msg);
+        }
         let (result, cleanup) = {
             let mut state = self.observer.observed.lock().unwrap();
             // A directory or frame can advance between waking and releasing the

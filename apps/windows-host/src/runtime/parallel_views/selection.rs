@@ -10,6 +10,7 @@ pub(super) struct Pending {
     generation: u64,
     desktop_revision: u64,
     authority_revision: u64,
+    started_at: Instant,
     deadline: Instant,
     after_generation: Option<u64>,
 }
@@ -34,6 +35,13 @@ impl Runtime {
         let Some(generation) = self.text.closing_generation(source) else {
             return false;
         };
+        let now = Instant::now();
+        crate::diagnostic!(
+            "view_selection_deferred source={} target={} text_gen={}",
+            source,
+            target,
+            generation
+        );
         self.parallel.pending_selection = Some(Pending {
             connection,
             request,
@@ -42,9 +50,10 @@ impl Runtime {
             generation,
             desktop_revision: self.input_desktop.current().revision,
             authority_revision: self.authority.info().revision,
+            started_at: now,
             // Bound the reply even if the adapter loses its terminal event.
             // Expiry leaves the original keyboard and text cleanup in force.
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: now + Duration::from_secs(5),
             after_generation: None,
         });
         true
@@ -121,6 +130,15 @@ impl Runtime {
                 // and settled the request. Only the retained request may commit.
                 if self.parallel.pending_selection == Some(p) {
                     self.parallel.pending_selection = None;
+                    let waited_ms = p.started_at.elapsed().as_millis();
+                    if waited_ms >= 50 {
+                        crate::diagnostic!(
+                            "view_selection_resumed source={} target={} waited_ms={}",
+                            p.source,
+                            p.target,
+                            waited_ms
+                        );
+                    }
                     if let Err(error) =
                         self.finish_view_selection(p.connection, p.request, p.target)
                     {

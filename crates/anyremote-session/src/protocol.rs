@@ -428,6 +428,11 @@ pub enum TrayIconAction {
     PrimaryClick,
     DoubleClick,
     ContextClick,
+    /// Pointer dwelled over a mirrored tray icon (triggers hover flyouts such
+    /// as WeChat/QQ unread message previews without stealing focus).
+    Hover,
+    /// Pointer left both the mirrored tray icon and its hover flyout.
+    HoverLeave,
 }
 
 /// One live remote Windows Toast notification mirrored to the client.

@@ -897,22 +897,40 @@ pub(crate) async fn open_tray_window(
     let activation = crate::launcher::activation();
     let (session, local) = host.route(&window_id)?;
     let presented = session.open_tray(local).await?;
-    let task_view = app
-        .state::<std::sync::Arc<crate::task_view::TaskView>>()
-        .inner()
-        .clone();
     // Clicking a tray icon (especially inside Windows 11's overflow flyout)
     // naturally shifts local foreground away from the taskbar/flyout before
     // the remote popup/window finishes presenting. Guard only against a newer
     // launcher activation so tray-triggered menus and windows always focus.
-    session
-        .focus_presented(&presented, task_view, 0, move || {
-            crate::launcher::activation() == activation
-        })
-        .await?;
-    if !is_popup {
+    if is_popup {
+        // Transient popups (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) appear on all
+        // virtual desktops and must skip `IVirtualDesktopManager` switching.
+        session
+            .focus_presented_popup(&presented, move || {
+                crate::launcher::activation() == activation
+            })
+            .await?;
+    } else {
+        let task_view = app
+            .state::<std::sync::Arc<crate::task_view::TaskView>>()
+            .inner()
+            .clone();
+        session
+            .focus_presented(&presented, task_view, 0, move || {
+                crate::launcher::activation() == activation
+            })
+            .await?;
         session.restore_parked_after_desktop().await;
     }
+    Ok(())
+}
+
+/// Presents a tray hover flyout (such as WeChat/QQ unread message previews)
+/// topmost without stealing foreground keyboard focus from the user's current app.
+#[cfg(windows)]
+pub(crate) async fn open_tray_hover_popup(app: AppHandle, window_id: String) -> Result<(), String> {
+    let host = app.state::<Host>();
+    let (session, local) = host.route(&window_id)?;
+    let _ = session.open_tray(local).await?;
     Ok(())
 }
 

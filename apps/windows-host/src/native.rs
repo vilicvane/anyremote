@@ -333,7 +333,18 @@ pub(crate) fn is_monitor_fullscreen(target: &TrackedWindow, snapshot: &WindowSna
     )
 }
 
-pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationAttempt {
+    Foreground,
+    Pending,
+    NotForeground,
+}
+
+pub(crate) fn activate(
+    target: &TrackedWindow,
+    connection: u64,
+    request_id: u64,
+) -> Result<ActivationAttempt> {
     target.validate()?;
     let started = Instant::now();
     let requested_at_unix_us = SystemTime::now()
@@ -387,10 +398,13 @@ pub(crate) fn activate(target: &TrackedWindow, connection: u64, request_id: u64)
         })
     );
     validation?;
-    if after != target.hwnd() {
-        return Err(anyremote_windows_control::Error::NotForeground.into());
+    if after == target.hwnd() {
+        Ok(ActivationAttempt::Foreground)
+    } else if returned {
+        Ok(ActivationAttempt::Pending)
+    } else {
+        Ok(ActivationAttempt::NotForeground)
     }
-    Ok(())
 }
 
 pub(crate) fn resize(target: &TrackedWindow, size: [u32; 2]) -> Result<[u32; 2]> {

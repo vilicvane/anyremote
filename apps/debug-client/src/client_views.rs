@@ -1871,7 +1871,9 @@ impl Client {
                 };
                 let recovered =
                     std::mem::take(&mut view.background_once) && view.picture.unrestricted();
-                let requested = view.picture.presented(header);
+                let remote_driven_ready =
+                    view.viewer.is_remote_driven() && view.picture.present_remote_driven(header);
+                let requested = view.picture.presented(header) || remote_driven_ready;
                 if view.related_dragging && drag_active {
                     if recovered || requested {
                         let _ = std::mem::take(&mut view.related_born_foreground);

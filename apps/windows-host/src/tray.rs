@@ -1052,6 +1052,20 @@ impl ActivatorState {
             "remote session does not currently allow tray interaction"
         );
 
+        if action == TrayIconAction::HoverLeave {
+            leave_tray_rect();
+            return Ok(TrayActivation {
+                icon_id: icon_id.to_owned(),
+                action,
+                click_anchor: None,
+                owner_pids: cached_live.map(|c| c.owner_pids).unwrap_or_default(),
+                pre_existing_hwnds: Vec::new(),
+                click_ms: started.elapsed().as_millis() as u64,
+                dismiss_wait_ms: 0,
+                fast_path: true,
+            });
+        }
+
         let temp_promoted = {
             let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
             if promos.original_promoted.contains_key(icon_id) {
@@ -1128,11 +1142,12 @@ impl ActivatorState {
             let dismiss_wait_ms =
                 wait_for_dismissed_popups(dismissing_hwnds, Duration::from_millis(120));
 
-            let pre_existing_hwnds = if matches!(action, TrayIconAction::ContextClick) {
-                snapshot_visible_top_level_hwnds()
-            } else {
-                Vec::new()
-            };
+            let pre_existing_hwnds =
+                if matches!(action, TrayIconAction::ContextClick | TrayIconAction::Hover) {
+                    snapshot_visible_top_level_hwnds()
+                } else {
+                    Vec::new()
+                };
             if let Some(flag) = click_started {
                 flag.store(true, Ordering::Release);
             }
@@ -1161,6 +1176,12 @@ impl ActivatorState {
                 TrayIconAction::ContextClick => {
                     click_tray_rect(click_rect, TrayIconAction::ContextClick)?;
                 }
+                TrayIconAction::Hover => {
+                    hover_tray_rect(click_rect)?;
+                }
+                TrayIconAction::HoverLeave => {
+                    leave_tray_rect();
+                }
             }
             Ok(TrayActivation {
                 icon_id: icon_id.to_owned(),
@@ -1175,7 +1196,9 @@ impl ActivatorState {
         })();
 
         if let Some(orig) = temp_promoted {
-            if matches!(action, TrayIconAction::ContextClick) && result.is_ok() {
+            if matches!(action, TrayIconAction::ContextClick | TrayIconAction::Hover)
+                && result.is_ok()
+            {
                 {
                     let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
                     promos.deferred_unpromote.insert(
@@ -2471,6 +2494,94 @@ fn click_tray_rect(rect: RECT, action: TrayIconAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Moves the host pointer onto a promoted tray icon tile without clicking or
+/// stealing foreground so apps that display hover flyouts (e.g. WeChat/QQ
+/// unread previews) trigger their native mouse-hover popup.
+fn hover_tray_rect(rect: RECT) -> Result<()> {
+    let _dpi = crate::native::PhysicalPixels::new().ok();
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    // SAFETY: verify target lies inside Shell_TrayWnd before injecting pointer motion.
+    let (vx, vy, vw, vh) = unsafe {
+        let tray_hwnd = FindWindowW(w!("Shell_TrayWnd"), None)?;
+        ensure!(!tray_hwnd.0.is_null(), "Shell_TrayWnd not found");
+        let mut tray_rect = RECT::default();
+        GetWindowRect(tray_hwnd, &mut tray_rect).context("query Shell_TrayWnd bounds")?;
+        ensure!(
+            point_in_rect(cx, cy, tray_rect),
+            "tray icon center ({cx}, {cy}) lies outside Shell_TrayWnd"
+        );
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    };
+    let (ax, ay) = normalize_virtual_desktop_point(cx, cy, vx, vy, vw, vh);
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: inject single absolute pointer move onto the tray icon tile.
+    let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    ensure!(sent == 1, "SendInput(HOVER_MOVE) failed");
+    Ok(())
+}
+
+/// Nudges the host pointer just outside `Shell_TrayWnd` ONLY when it is still
+/// resting on the taskbar, allowing hover flyouts to dismiss naturally without
+/// yanking the cursor if the user already moved into the flyout or another window.
+fn leave_tray_rect() {
+    let _dpi = crate::native::PhysicalPixels::new().ok();
+    // SAFETY: read-only taskbar and cursor bounds queries plus single move when on taskbar.
+    unsafe {
+        let Ok(tray_hwnd) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return;
+        };
+        if tray_hwnd.0.is_null() {
+            return;
+        }
+        let mut tray_rect = RECT::default();
+        let mut pt = POINT::default();
+        if GetWindowRect(tray_hwnd, &mut tray_rect).is_err() || GetCursorPos(&mut pt).is_err() {
+            return;
+        }
+        if !point_in_rect(pt.x, pt.y, tray_rect) {
+            return;
+        }
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let target_y = if tray_rect.top > vy + 48 {
+            tray_rect.top - 32
+        } else {
+            (tray_rect.bottom + 32).min(vy + vh - 1)
+        };
+        let (ax, ay) = normalize_virtual_desktop_point(pt.x, target_y, vx, vy, vw, vh);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ..Default::default()
+                },
+            },
+        };
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
 }
 
 fn resolve_known_folder_path(raw: &str) -> String {

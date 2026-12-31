@@ -100,12 +100,20 @@ $desktopTargetBase = if ($desktopTargetOverride) { $desktopTargetOverride } else
 $workspaceTargetDir = Join-Path $workspaceTargetBase "$rustTarget\release"
 $desktopReleaseDir = Join-Path $desktopTargetBase "$rustTarget\release"
 
-Write-Host "==> Building Windows Host binaries ($Arch / $rustTarget)..." -ForegroundColor Cyan
+$x86RustTarget = 'i686-pc-windows-msvc'
+$x86TargetDir = Join-Path $workspaceTargetBase "$x86RustTarget\release"
+
+Write-Host "==> Building Windows Host binaries ($Arch / $rustTarget + WoW64 $x86RustTarget TIP)..." -ForegroundColor Cyan
 $hostBuildArgs = @(
     'build', '--release', '--locked',
     '--target', $rustTarget,
     '-p', 'anyremote-windows-host',
     '-p', 'anyremote-windows-input-broker',
+    '-p', 'anyremote-windows-text-service'
+)
+$x86TextBuildArgs = @(
+    'build', '--release', '--locked',
+    '--target', $x86RustTarget,
     '-p', 'anyremote-windows-text-service'
 )
 Push-Location $repoRoot
@@ -118,6 +126,10 @@ try {
     & cargo @hostBuildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to build Windows Host binaries (exit $LASTEXITCODE)."
+    }
+    & cargo @x86TextBuildArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to build x86 WoW64 text-service companion binaries (exit $LASTEXITCODE)."
     }
 } finally {
     if ($null -ne $originalCargoTargetDir) {
@@ -146,7 +158,20 @@ foreach ($file in $requiredHostFiles) {
     Copy-Item -Path $src -Destination $dst -Force
     Assert-PeMachine $dst $expectedMachine
 }
-Write-Host "==> Staged 4 host binaries into $bundleStageDir" -ForegroundColor Green
+$x86CompanionFiles = @(
+    @{ Src = 'anyremote_windows_text_tip.dll'; Dst = 'anyremote_windows_text_tip_x86.dll' },
+    @{ Src = 'anyremote-windows-text-service.exe'; Dst = 'anyremote-windows-text-service-x86.exe' }
+)
+foreach ($pair in $x86CompanionFiles) {
+    $src = Join-Path $x86TargetDir $pair.Src
+    if (-not (Test-Path $src -PathType Leaf)) {
+        throw "Expected x86 WoW64 text-service artifact missing: $src"
+    }
+    $dst = Join-Path $bundleStageDir $pair.Dst
+    Copy-Item -Path $src -Destination $dst -Force
+    Assert-PeMachine $dst 0x014C
+}
+Write-Host "==> Staged 6 host binaries (4 native + 2 x86 WoW64 TIP) into $bundleStageDir" -ForegroundColor Green
 
 Write-Host "==> Building AnyRemote Desktop ($Arch / $rustTarget)..." -ForegroundColor Cyan
 $noFrontendConfig = $null

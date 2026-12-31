@@ -497,7 +497,7 @@ unsafe extern "system" fn notice(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM)
         // SAFETY: Windows supplies a live CREATESTRUCTW for this message.
         let create = unsafe { &*(l.0 as *const CREATESTRUCTW) };
         // SAFETY: Store an opaque pointer, whose owner outlives the window.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as _) };
     }
     // SAFETY: GWLP_USERDATA is either zero or the live Rc allocation set above.
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Signals;

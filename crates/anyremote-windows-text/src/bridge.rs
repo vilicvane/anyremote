@@ -6,8 +6,12 @@ use anyremote_windows_control::TrackedWindow;
 use std::{
     cell::RefCell,
     mem::transmute,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command as ProcessCommand, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +22,12 @@ use windows::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom};
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Com::CoCreateGuid, LibraryLoader::*, Threading::*},
+        System::{
+            Com::CoCreateGuid,
+            LibraryLoader::*,
+            SystemInformation::{IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN},
+            Threading::*,
+        },
         UI::WindowsAndMessaging::*,
     },
     core::{BOOL, PCWSTR, s, w},
@@ -105,13 +114,143 @@ impl Drop for RequestAtom {
     }
 }
 
+const X86_TIP_DLL_NAME: &str = "anyremote_windows_text_tip_x86.dll";
+const X86_HOOK_HELPER_NAME: &str = "anyremote-windows-text-service-x86.exe";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+enum HookOwner {
+    InProcess {
+        hook: HHOOK,
+        module: HMODULE,
+    },
+    Helper {
+        child: Child,
+        stop_event: OwnedHandle,
+    },
+}
+
+impl Drop for HookOwner {
+    fn drop(&mut self) {
+        match self {
+            Self::InProcess { hook, module } => {
+                // SAFETY: hook and module are uniquely owned by this Bridge.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(*hook);
+                    let _ = FreeLibrary(*module);
+                }
+            }
+            Self::Helper { child, stop_event } => {
+                // SAFETY: signal the owned stop event so the helper unhooks cleanly.
+                unsafe {
+                    let _ = SetEvent(HANDLE(stop_event.as_raw_handle()));
+                    let _ = WaitForSingleObject(HANDLE(child.as_raw_handle()), 500);
+                }
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_x86_companion(native_dll: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = native_dll.parent()?;
+    let x86_dll = dir.join(X86_TIP_DLL_NAME);
+    let x86_helper = dir.join(X86_HOOK_HELPER_NAME);
+    (x86_dll.is_file() && x86_helper.is_file()).then_some((x86_dll, x86_helper))
+}
+
+/// Computes a non-zero 32-bit-safe target marker value so 64-bit `SetPropW`
+/// and 32-bit WoW64 `GetPropW` observe the exact same integer value.
+fn target_marker_value(lease_head: u64) -> u64 {
+    u64::from((lease_head as u32).max(1))
+}
+
+fn spawn_x86_hook_helper(
+    x86_helper: &Path,
+    x86_dll: &Path,
+    dispatch_tid: u32,
+    lease: [u64; 2],
+    timeout: Duration,
+) -> Result<HookOwner> {
+    let dll_path = normalize_dll_path(x86_dll)?;
+    let pid = std::process::id();
+    let ready_name = format!(
+        "Local\\AnyRemote.Text.HookReady.{pid}.{:016x}{:016x}",
+        lease[0], lease[1]
+    );
+    let stop_name = format!(
+        "Local\\AnyRemote.Text.HookStop.{pid}.{:016x}{:016x}",
+        lease[0], lease[1]
+    );
+    // SAFETY: NUL-terminated names and newly created unique manual-reset events.
+    let (ready_event, stop_event) = unsafe {
+        let ready = CreateEventW(None, true, false, PCWSTR(wide(&ready_name).as_ptr()))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(ready);
+            anyhow::bail!("x86 hook-bridge ready event collision");
+        }
+        let ready = OwnedHandle::from_raw_handle(ready.0);
+        let stop = CreateEventW(None, true, false, PCWSTR(wide(&stop_name).as_ptr()))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(stop);
+            anyhow::bail!("x86 hook-bridge stop event collision");
+        }
+        let stop = OwnedHandle::from_raw_handle(stop.0);
+        (ready, stop)
+    };
+
+    let mut child = ProcessCommand::new(x86_helper)
+        .args([
+            "hook-bridge",
+            "--tid",
+            &dispatch_tid.to_string(),
+            "--dll",
+            &dll_path,
+            "--ready-event",
+            &ready_name,
+            "--stop-event",
+            &stop_name,
+            "--parent-pid",
+            &pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("spawn x86 text hook bridge")?;
+
+    let wait_ms = timeout.as_millis().clamp(250, 5_000) as u32;
+    let handles = [
+        HANDLE(ready_event.as_raw_handle()),
+        HANDLE(child.as_raw_handle()),
+    ];
+    // SAFETY: both handles remain owned and live during WaitForMultipleObjects.
+    let status = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+    if status == WAIT_OBJECT_0 {
+        return Ok(HookOwner::Helper { child, stop_event });
+    }
+    // Helper exited early or timed out before signalling readiness.
+    // SAFETY: stop_event is owned; ensure child terminates cleanly.
+    unsafe {
+        let _ = SetEvent(HANDLE(stop_event.as_raw_handle()));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if status == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+        anyhow::bail!("x86 text hook bridge exited before installing hook");
+    }
+    anyhow::bail!("x86 text hook bridge did not become ready before deadline");
+}
+
 pub(crate) struct Bridge {
     target: TrackedWindow,
     dispatch_hwnd: HWND,
     pid: u32,
     tid: u32,
-    hook: HHOOK,
-    module: HMODULE,
+    _hook_owner: HookOwner,
     lease: [u64; 2],
     marker: Vec<u16>,
     marker_value: u64,
@@ -294,62 +433,69 @@ impl Bridge {
             let checked = IsWow64Process2(arch_handle, &mut target_arch, None)
                 .and_then(|_| IsWow64Process2(GetCurrentProcess(), &mut caller_arch, None));
             checked?;
-            ensure!(
-                target_arch == caller_arch,
-                "text service requires matching target architecture"
-            );
             let target_thread = OpenThread(THREAD_SYNCHRONIZE, false, dispatch_tid)
                 .ok()
                 .map(|h| OwnedHandle::from_raw_handle(h.0));
-            let dll_path = normalize_dll_path(dll)?;
-            let module = LoadLibraryExW(
-                PCWSTR(wide(&dll_path).as_ptr()),
-                None,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-            )?;
-            let hook = (|| -> Result<HHOOK> {
-                let version = GetProcAddress(module, s!("AnyRemoteTextAbiVersion"))
-                    .context("text service ABI export missing")?;
-                ensure!(
-                    transmute::<
-                        unsafe extern "system" fn() -> isize,
-                        unsafe extern "system" fn() -> u32,
-                    >(version)()
-                        == crate::service_support::ABI_VERSION,
-                    "text service ABI version mismatch"
-                );
-                let entry = GetProcAddress(module, s!("AnyRemoteTextHook"))
-                    .context("text service DLL export missing")?;
-                Ok(SetWindowsHookExW(
-                    WH_CALLWNDPROC,
-                    Some(transmute::<
-                        unsafe extern "system" fn() -> isize,
-                        unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
-                    >(entry)),
-                    Some(HINSTANCE(module.0)),
-                    dispatch_tid,
-                )?)
-            })();
-            let hook = match hook {
-                Ok(hook) => hook,
-                Err(error) => {
-                    let _ = FreeLibrary(module);
-                    return Err(error);
+            let hook_owner = if target_arch == caller_arch {
+                let dll_path = normalize_dll_path(dll)?;
+                let module = LoadLibraryExW(
+                    PCWSTR(wide(&dll_path).as_ptr()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )?;
+                let hook = (|| -> Result<HHOOK> {
+                    let version = GetProcAddress(module, s!("AnyRemoteTextAbiVersion"))
+                        .context("text service ABI export missing")?;
+                    ensure!(
+                        transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            unsafe extern "system" fn() -> u32,
+                        >(version)()
+                            == crate::service_support::ABI_VERSION,
+                        "text service ABI version mismatch"
+                    );
+                    let entry = GetProcAddress(module, s!("AnyRemoteTextHook"))
+                        .context("text service DLL export missing")?;
+                    Ok(SetWindowsHookExW(
+                        WH_CALLWNDPROC,
+                        Some(transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
+                        >(entry)),
+                        Some(HINSTANCE(module.0)),
+                        dispatch_tid,
+                    )?)
+                })();
+                match hook {
+                    Ok(hook) => HookOwner::InProcess { hook, module },
+                    Err(error) => {
+                        let _ = FreeLibrary(module);
+                        return Err(error);
+                    }
                 }
+            } else if target_arch == IMAGE_FILE_MACHINE_I386
+                && caller_arch == IMAGE_FILE_MACHINE_UNKNOWN
+            {
+                let (x86_dll, x86_helper) = resolve_x86_companion(dll).context(
+                    "text service requires matching target architecture (x86 companion binaries unavailable)",
+                )?;
+                spawn_x86_hook_helper(&x86_helper, &x86_dll, dispatch_tid, lease, timeout)?
+            } else {
+                anyhow::bail!("text service requires matching target architecture");
             };
             // Use one constant marker name (still matching the agent's
-            // `AnyRemote.Text.Target.` prefix check) with a random 64-bit value
-            // so repeated text leases never leak session Global Atoms.
+            // `AnyRemote.Text.Target.` prefix check) with a random 32-bit-safe
+            // value so repeated text leases never leak session Global Atoms and
+            // 32-bit WoW64 targets read the exact same `GetPropW` value.
             let marker_name = "AnyRemote.Text.Target.v1".to_owned();
             let marker = wide(&marker_name);
-            let marker_value = (lease[0] as usize).max(1) as u64;
+            let marker_value = target_marker_value(lease[0]);
             let this = Self {
                 target,
                 dispatch_hwnd,
                 pid: dispatch_pid,
                 tid: dispatch_tid,
-                hook,
-                module,
+                _hook_owner: hook_owner,
                 lease,
                 marker,
                 marker_value,
@@ -525,17 +671,15 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         // Drop the reusable request atom before releasing the hook and module.
         self.request_atom.borrow_mut().take();
-        // SAFETY: only this exact lease marker is removed; the hook and module
-        // are owned by the bridge. No synchronous target callback occurs here.
+        // SAFETY: only this exact lease marker is removed; the hook owner
+        // drops immediately after this body. No synchronous target callback occurs here.
         unsafe {
             if self.target.validate().is_ok()
-                && GetPropW(self.target.hwnd(), PCWSTR(self.marker.as_ptr())).0 as u64
+                && GetPropW(self.target.hwnd(), PCWSTR(self.marker.as_ptr())).0 as usize as u64
                     == self.marker_value
             {
                 let _ = RemovePropW(self.target.hwnd(), PCWSTR(self.marker.as_ptr()));
             }
-            let _ = UnhookWindowsHookEx(self.hook);
-            let _ = FreeLibrary(self.module);
         }
     }
 }
@@ -615,5 +759,43 @@ mod tests {
         let rotated = RequestAtom::allocate().expect("rotate away from tainted slot");
         assert_ne!(rotated.slot, first_slot);
         drop(rotated);
+    }
+
+    #[test]
+    fn target_marker_value_fits_32bit_wow64_handle() {
+        assert_eq!(target_marker_value(0), 1);
+        assert_eq!(target_marker_value(0xDEAD_BEEF_0000_0000), 1);
+        assert_eq!(target_marker_value(0xDEAD_BEEF_1234_5678), 0x1234_5678);
+        assert!(target_marker_value(u64::MAX) <= u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn resolve_x86_companion_requires_both_dll_and_helper() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-x86-companion-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let native = dir.join("anyremote_windows_text_tip.dll");
+        let x86_dll = dir.join(X86_TIP_DLL_NAME);
+        let x86_helper = dir.join(X86_HOOK_HELPER_NAME);
+
+        std::fs::write(&native, b"native").unwrap();
+        assert!(resolve_x86_companion(&native).is_none());
+
+        std::fs::write(&x86_dll, b"x86-dll").unwrap();
+        assert!(resolve_x86_companion(&native).is_none());
+
+        std::fs::write(&x86_helper, b"x86-helper").unwrap();
+        assert_eq!(
+            resolve_x86_companion(&native),
+            Some((x86_dll.clone(), x86_helper.clone()))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

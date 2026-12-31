@@ -116,7 +116,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},i686-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:

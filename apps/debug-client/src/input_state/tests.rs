@@ -746,3 +746,51 @@ fn no_activate_floating_overlay_flushes_move_and_up_without_foreground() {
         "no_activate overlay must return to Ready after UP"
     );
 }
+
+#[test]
+fn click_mapping_promotes_to_focus_reset_when_remote_becomes_foreground_without_click() {
+    let now = Instant::now();
+    let mut input = InputState::default();
+    input.focus(true);
+    input.invalidate().unwrap();
+    input.activate(1, 10, 1, now);
+    // Simulate host replying NotForeground before async SetForegroundWindow completes.
+    assert!(
+        input
+            .activation(1, ActivationOutcome::NotForeground, 20, 2)
+            .unwrap()
+    );
+    assert!(input.arming());
+    assert!(input.needs_activation_click());
+
+    // Once the remote window becomes foreground and presents a fresh frame
+    // while local focus is still held, promote directly to FocusReset so typing
+    // works immediately without requiring a second click.
+    let frame = header(2, 2);
+    let windows = [crate::test_support::window(true, 2)];
+    let effects = input.poll(Some(&frame), true, &windows, now).unwrap();
+    assert!(matches!(&effects[..], [PointerEffect::FlushKeys]));
+    assert!(!input.needs_activation_click());
+
+    let (_, cmd) = input.prepare().unwrap().expect("queued KeyboardReset");
+    let InputCommand::Keyboard { sequence, events } = cmd else {
+        panic!("expected KeyboardReset command");
+    };
+    assert_eq!(events.len(), 1);
+    assert!(
+        !input
+            .snapshot(
+                Some(sequence),
+                &anyremote_input::KeyboardState {
+                    epoch: input.epoch(),
+                    synchronized: true,
+                    pressed: Vec::new(),
+                },
+            )
+            .unwrap()
+    );
+    let effects = input.poll(Some(&frame), true, &windows, now).unwrap();
+    assert!(effects.is_empty());
+    assert!(!input.arming());
+    assert!(input.synchronized());
+}

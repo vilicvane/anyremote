@@ -163,6 +163,7 @@ pub(crate) enum PointerEffect {
     Send(PlannedPointer),
     Key(RawKey),
     BeginClick { point: [i32; 2], button: Button },
+    FlushKeys,
     Release(&'static str),
 }
 
@@ -826,12 +827,26 @@ impl InputState {
         if !compatible {
             return Ok(vec![PointerEffect::Release("gesture_scene_changed")]);
         }
-        if matches!(self.phase, Handshake::ClickMapping(_)) {
+        if let Handshake::ClickMapping(barrier) = self.phase {
             if !fresh {
                 return Ok(Vec::new());
             }
             if !self.focused || !compatible {
                 return Ok(vec![PointerEffect::Release("gesture_cancelled")]);
+            }
+            if self.gesture.is_empty() {
+                // Cross-process SetForegroundWindow can complete right after an
+                // early NotForeground reply. Once a fresh mapping confirms the
+                // remote window is foreground while the local viewer still owns
+                // focus, proceed directly into keyboard synchronization instead
+                // of stranding typing until a second click.
+                if foreground {
+                    let reset = self.reset_sender()?;
+                    self.keys.push_back((reset, 0));
+                    self.phase = Handshake::FocusReset(barrier);
+                    return Ok(vec![PointerEffect::FlushKeys]);
+                }
+                return Ok(Vec::new());
             }
             let Some(first) = self.gesture.front() else {
                 return Ok(Vec::new());

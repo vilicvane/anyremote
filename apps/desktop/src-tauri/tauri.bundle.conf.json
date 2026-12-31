@@ -8,7 +8,9 @@
       "host-bundle/anyremote-windows-host.exe": "host/anyremote-windows-host.exe",
       "host-bundle/anyremote-windows-input-broker.exe": "host/anyremote-windows-input-broker.exe",
       "host-bundle/anyremote-windows-text-service.exe": "host/anyremote-windows-text-service.exe",
-      "host-bundle/anyremote_windows_text_tip.dll": "host/anyremote_windows_text_tip.dll"
+      "host-bundle/anyremote_windows_text_tip.dll": "host/anyremote_windows_text_tip.dll",
+      "host-bundle/anyremote-windows-text-service-x86.exe": "host/anyremote-windows-text-service-x86.exe",
+      "host-bundle/anyremote_windows_text_tip_x86.dll": "host/anyremote_windows_text_tip_x86.dll"
     }
   }
 }

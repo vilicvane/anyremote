@@ -45,7 +45,7 @@ use windows::{
             BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, CreateBitmap, CreateDIBSection,
             DIB_RGB_COLORS, DeleteObject,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{
             Input::KeyboardAndMouse::GetDoubleClickTime,
             Shell::{
@@ -54,10 +54,12 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CW_USEDEFAULT, ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW,
-                DefWindowProcW, DestroyIcon, DestroyWindow, GetCursorPos, HICON, ICONINFO,
-                KillTimer, MSGFLT_ALLOW, RegisterClassW, RegisterWindowMessageW, SetTimer, WM_APP,
-                WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+                DefWindowProcW, DestroyIcon, DestroyWindow, GA_ROOT, GetAncestor, GetCursorPos,
+                GetWindowThreadProcessId, HICON, ICONINFO, IsWindowVisible, KillTimer,
+                MSGFLT_ALLOW, RegisterClassW, RegisterWindowMessageW, SPI_GETMOUSEHOVERTIME,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SystemParametersInfoW, WM_APP,
+                WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WindowFromPoint,
             },
         },
     },
@@ -66,10 +68,141 @@ use windows::{
 
 const WM_MIRRORED_TRAY: u32 = WM_APP + 77;
 const PRIMARY_CLICK_TIMER_ID: usize = 1;
+const HOVER_DWELL_TIMER_ID: usize = 2;
+const HOVER_LEAVE_TIMER_ID: usize = 3;
+const HOVER_LEAVE_POLL_MS: u32 = 150;
 const ICON_CACHE_PER_TRAY: usize = 8;
 const SUPPRESS_DBLCLICK_UP_WINDOW: Duration = Duration::from_millis(600);
 const MIRRORED_UID_BASE: u32 = 0x4000_0000;
 const MIRRORED_UID_MASK: u32 = 0x3FFF_FFFF;
+
+#[derive(Debug, Default)]
+struct TrayHoverStateMachine {
+    candidate: Option<(u32, Option<[i32; 2]>)>,
+    active_uid: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HoverDecision {
+    Ignore,
+    ArmDwell,
+    DispatchHover { uid: u32, anchor: Option<[i32; 2]> },
+    DispatchLeave { uid: u32 },
+    CancelTimers,
+}
+
+impl TrayHoverStateMachine {
+    fn on_move(&mut self, uid: u32, anchor: Option<[i32; 2]>) -> HoverDecision {
+        if self.active_uid == Some(uid) {
+            return HoverDecision::Ignore;
+        }
+        if self.active_uid.is_some() {
+            self.active_uid = None;
+            self.candidate = Some((uid, anchor));
+            return HoverDecision::ArmDwell;
+        }
+        if let Some((cand_uid, cand_anchor)) = &mut self.candidate
+            && *cand_uid == uid
+        {
+            *cand_anchor = anchor;
+            return HoverDecision::Ignore;
+        }
+        self.candidate = Some((uid, anchor));
+        HoverDecision::ArmDwell
+    }
+
+    fn on_dwell_timer(&mut self, still_over_icon: bool) -> HoverDecision {
+        let Some((uid, anchor)) = self.candidate.take() else {
+            return HoverDecision::CancelTimers;
+        };
+        if still_over_icon {
+            self.active_uid = Some(uid);
+            HoverDecision::DispatchHover { uid, anchor }
+        } else {
+            HoverDecision::CancelTimers
+        }
+    }
+
+    fn on_leave_poll(&mut self, over_icon_or_popup: bool) -> HoverDecision {
+        if over_icon_or_popup {
+            return HoverDecision::Ignore;
+        }
+        if let Some(uid) = self.active_uid.take() {
+            HoverDecision::DispatchLeave { uid }
+        } else {
+            HoverDecision::CancelTimers
+        }
+    }
+
+    fn on_click(&mut self) -> bool {
+        self.candidate.take().is_some() | self.active_uid.take().is_some()
+    }
+}
+
+static HOVER_MACHINE: Mutex<TrayHoverStateMachine> = Mutex::new(TrayHoverStateMachine {
+    candidate: None,
+    active_uid: None,
+});
+
+fn system_hover_dwell_ms() -> u32 {
+    let mut ms = 400u32;
+    // SAFETY: reads OS mouse hover threshold (`SPI_GETMOUSEHOVERTIME`) into stack u32.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEHOVERTIME,
+            0,
+            Some((&raw mut ms).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ms.clamp(200, 500)
+}
+
+fn cursor_is_over_icon(hwnd: HWND, uid: u32) -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: reads current physical pointer coordinates.
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let ident = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: uid,
+        guidItem: Default::default(),
+    };
+    // SAFETY: read-only Shell query for our own mirrored tray icon rect.
+    unsafe { Shell_NotifyIconGetRect(&ident) }.is_ok_and(|rect| {
+        const TOL: i32 = 4;
+        rect.right > rect.left
+            && rect.bottom > rect.top
+            && pt.x >= rect.left - TOL
+            && pt.x <= rect.right + TOL
+            && pt.y >= rect.top - TOL
+            && pt.y <= rect.bottom + TOL
+    })
+}
+
+fn cursor_is_over_own_visible_popup() -> bool {
+    let mut pt = POINT::default();
+    // SAFETY: reads current cursor position and inspects the top-level window under it.
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let check = if root.0.is_null() { hit } else { root };
+        if !IsWindowVisible(check).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(check, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
 
 #[derive(Debug, Default)]
 struct TrayClickStateMachine {
@@ -586,10 +719,105 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
         return LRESULT(0);
     }
 
+    if msg == WM_TIMER && wparam.0 == HOVER_DWELL_TIMER_ID {
+        // SAFETY: cancels our private one-shot hover dwell timer on this HWND.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_DWELL_TIMER_ID);
+        }
+        let candidate_uid = {
+            let machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            machine.candidate.map(|(uid, _)| uid)
+        };
+        let still_over = candidate_uid.is_some_and(|uid| cursor_is_over_icon(hwnd, uid));
+        let decision = {
+            let mut machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            machine.on_dwell_timer(still_over)
+        };
+        match decision {
+            HoverDecision::DispatchHover { uid, anchor } => {
+                spawn_uid_activation(uid, TrayIconAction::Hover, anchor);
+                // SAFETY: arms leave check timer only while a tray icon hover is active.
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID, HOVER_LEAVE_POLL_MS, None);
+                }
+            }
+            HoverDecision::CancelTimers => {
+                // SAFETY: stops leave check timer when hover dwell was cancelled.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
+                }
+            }
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_TIMER && wparam.0 == HOVER_LEAVE_TIMER_ID {
+        let active_uid = {
+            let machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            machine.active_uid
+        };
+        let over = active_uid.is_some_and(|uid| {
+            cursor_is_over_icon(hwnd, uid) || cursor_is_over_own_visible_popup()
+        });
+        let decision = {
+            let mut machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            machine.on_leave_poll(over)
+        };
+        match decision {
+            HoverDecision::DispatchLeave { uid } => {
+                // SAFETY: stops leave check timer now that pointer exited both icon and flyout.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
+                }
+                spawn_uid_activation(uid, TrayIconAction::HoverLeave, None);
+            }
+            HoverDecision::CancelTimers => {
+                // SAFETY: stops leave check timer when no hover is active.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
+                }
+            }
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+
     if msg == WM_MIRRORED_TRAY {
         let uid = wparam.0 as u32;
         let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+        if mouse_msg == WM_MOUSEMOVE {
+            let anchor = mirrored_icon_anchor(hwnd, uid);
+            let decision = {
+                let mut machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+                machine.on_move(uid, anchor)
+            };
+            if decision == HoverDecision::ArmDwell {
+                // SAFETY: arms OS-configured hover dwell timer on this private tray host HWND.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
+                    let _ = SetTimer(
+                        Some(hwnd),
+                        HOVER_DWELL_TIMER_ID,
+                        system_hover_dwell_ms(),
+                        None,
+                    );
+                }
+            }
+            return LRESULT(0);
+        }
         if matches!(mouse_msg, WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP) {
+            let had_hover = {
+                let mut machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+                machine.on_click()
+            };
+            if had_hover {
+                // SAFETY: cancels pending hover timers so clicks take priority cleanly.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), HOVER_DWELL_TIMER_ID);
+                    let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
+                }
+            }
             let restore_icon = {
                 let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
                 guard.as_ref().and_then(|reg| {
@@ -1045,6 +1273,11 @@ pub(crate) fn remove_all(_app: &AppHandle) {
     };
     if raw_hwnd != 0 {
         let hwnd = HWND(raw_hwnd as *mut c_void);
+        // SAFETY: cancels any active hover timers before destroying the tray host window.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_DWELL_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
+        }
         for old in removed {
             shell_delete_icon(hwnd, old.uid);
             drop(old);
@@ -1052,6 +1285,10 @@ pub(crate) fn remove_all(_app: &AppHandle) {
         // SAFETY: destroys the private hidden tray window on shutdown.
         let _ = unsafe { DestroyWindow(hwnd) };
     }
+    let _ = HOVER_MACHINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_click();
     *BLANK_ICON.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -1069,17 +1306,26 @@ async fn dispatch_tray_activation(
     let activate_ms = started.elapsed().as_millis();
     let has_window = window_to_open.is_some();
     let open_started = Instant::now();
-    if let Some((window_id, is_popup)) = window_to_open
-        && let Err(error) = crate::host::open_tray_window(app, window_id, is_popup).await
-    {
-        diagnostic!("Opening tray-activated window failed (is_popup={is_popup}): {error}");
+    if let Some((window_id, is_popup)) = window_to_open {
+        let open_res = if action == TrayIconAction::Hover {
+            crate::host::open_tray_hover_popup(app, window_id).await
+        } else {
+            crate::host::open_tray_window(app, window_id, is_popup).await
+        };
+        if let Err(error) = open_res {
+            diagnostic!(
+                "Opening tray-activated window failed (action={action:?} is_popup={is_popup}): {error}"
+            );
+        }
     }
     let total_ms = started.elapsed().as_millis();
     if action == TrayIconAction::ContextClick && total_ms >= 400 {
         let open_ms = open_started.elapsed().as_millis();
-        diagnostic!(
+        let msg = format!(
             "tray_open_slow total_ms={total_ms} activate_ms={activate_ms} open_ms={open_ms} has_window={has_window}"
         );
+        diagnostic!("{msg}");
+        anyremote_debug_client::log_diagnostic(&msg);
     }
     Ok(())
 }
@@ -1369,5 +1615,44 @@ mod tests {
             }
         );
         assert_eq!(sm.on_timer(), None);
+    }
+
+    #[test]
+    fn tray_hover_state_machine_dwells_keeps_flyout_alive_and_clears_on_leave_or_click() {
+        let mut hm = TrayHoverStateMachine::default();
+        let uid_a = 0x4000_0010;
+        let uid_b = 0x4000_0020;
+
+        // First move arms dwell; jitter on the same icon does not re-arm.
+        assert_eq!(hm.on_move(uid_a, Some([100, 200])), HoverDecision::ArmDwell);
+        assert_eq!(hm.on_move(uid_a, Some([101, 201])), HoverDecision::Ignore);
+
+        // Dwell fires while still over icon -> DispatchHover.
+        assert_eq!(
+            hm.on_dwell_timer(true),
+            HoverDecision::DispatchHover {
+                uid: uid_a,
+                anchor: Some([101, 201]),
+            }
+        );
+        // Additional moves on the active icon are ignored; moving into popup keeps it open.
+        assert_eq!(hm.on_move(uid_a, Some([102, 201])), HoverDecision::Ignore);
+        assert_eq!(hm.on_leave_poll(true), HoverDecision::Ignore);
+
+        // Leaving both icon and popup dispatches HoverLeave once.
+        assert_eq!(
+            hm.on_leave_poll(false),
+            HoverDecision::DispatchLeave { uid: uid_a }
+        );
+        assert_eq!(hm.on_leave_poll(false), HoverDecision::CancelTimers);
+
+        // Moving off before dwell completes cancels cleanly.
+        assert_eq!(hm.on_move(uid_b, Some([150, 200])), HoverDecision::ArmDwell);
+        assert_eq!(hm.on_dwell_timer(false), HoverDecision::CancelTimers);
+
+        // Clicking clears pending hover immediately.
+        assert_eq!(hm.on_move(uid_a, Some([100, 200])), HoverDecision::ArmDwell);
+        assert!(hm.on_click());
+        assert!(!hm.on_click());
     }
 }

@@ -228,7 +228,21 @@ struct Activation {
     request: RequestId,
     attachment: u64,
     target: TrackedWindow,
+    /// Bounded protocol settle deadline when `SetForegroundWindow` returned
+    /// `true` but `GetForegroundWindow()` has not switched cross-process yet.
+    /// Woken immediately by `EVENT_SYSTEM_FOREGROUND` WinEvents.
+    settle_deadline: Option<Instant>,
     deadline: Instant,
+}
+
+const ACTIVATION_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
+
+fn should_wait_for_activation_settle(
+    foreground: bool,
+    settle_deadline: Option<Instant>,
+    now: Instant,
+) -> bool {
+    !foreground && settle_deadline.is_some_and(|deadline| now < deadline)
 }
 struct ObservationRecovery {
     started: Instant,
@@ -855,7 +869,7 @@ impl Runtime {
     fn wait_timeout(&self) -> u32 {
         self.activation
             .as_ref()
-            .map(|a| a.deadline)
+            .map(|a| a.settle_deadline.map_or(a.deadline, |s| s.min(a.deadline)))
             .into_iter()
             .chain(self.observation_recovery.as_ref().map(|r| r.next))
             .chain(self.held_move_deadline())
@@ -1496,21 +1510,16 @@ impl Runtime {
                     );
                     return Ok(());
                 }
-                let activation = native::activate(&target, connection, request.id.get());
-                if let Err(error) = &activation
-                    && !matches!(
-                        error.downcast_ref::<anyremote_windows_control::Error>(),
-                        Some(anyremote_windows_control::Error::NotForeground)
-                    )
-                {
-                    return activation;
-                }
+                let attempt = native::activate(&target, connection, request.id.get())?;
+                let now = Instant::now();
                 self.activation = Some(Activation {
                     connection,
                     request: request.id,
                     attachment,
                     target,
-                    deadline: Instant::now() + Duration::from_secs(3),
+                    settle_deadline: (attempt == native::ActivationAttempt::Pending)
+                        .then_some(now + ACTIVATION_SETTLE_TIMEOUT),
+                    deadline: now + Duration::from_secs(3),
                 });
             }
             Command::Resize { attachment, size } => {
@@ -1649,9 +1658,14 @@ impl Runtime {
                         && self.ordinary_desktop_ready(),
                     "tray interaction is unavailable"
                 );
+                if action == anyremote_session::TrayIconAction::HoverLeave {
+                    self.tray
+                        .activate(connection, request.id, icon_id, action, Vec::new(), None);
+                    return Ok(());
+                }
                 // Dismiss any still-open remote transient popup before injecting
-                // the new taskbar click so a lingering modal menu loop cannot
-                // swallow the incoming right-click or primary click.
+                // the new taskbar click/hover so a lingering modal menu loop
+                // cannot swallow the incoming interaction.
                 let active_popups: Vec<(HWND, u32)> = self
                     .catalog
                     .members
@@ -1663,7 +1677,12 @@ impl Runtime {
                     dismiss_transient_popup(hwnd, thread_id);
                 }
                 let dismissing_hwnds = self.catalog.transient_popup_hwnds();
-                let click_started = if action == anyremote_session::TrayIconAction::ContextClick {
+                let is_popup_action = matches!(
+                    action,
+                    anyremote_session::TrayIconAction::ContextClick
+                        | anyremote_session::TrayIconAction::Hover
+                );
+                let click_started = if is_popup_action {
                     if let Some(old) = self.pending_tray_popup.take()
                         && old.click_completed_at.is_some()
                     {
@@ -1689,6 +1708,11 @@ impl Runtime {
                     let started_flag =
                         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.last_satisfied_tray_request = None;
+                    let total_budget = if action == anyremote_session::TrayIconAction::Hover {
+                        Duration::from_millis(900)
+                    } else {
+                        Duration::from_millis(2_500)
+                    };
                     self.pending_tray_popup = Some(PendingTrayPopup {
                         connection,
                         request_id: request.id,
@@ -1703,7 +1727,7 @@ impl Runtime {
                         owner_pids,
                         pre_existing,
                         next_check: now + PENDING_TRAY_POPUP_POLL,
-                        deadline: now + Duration::from_millis(2_500),
+                        deadline: now + total_budget,
                     });
                     Some(started_flag)
                 } else {
@@ -1914,7 +1938,18 @@ impl Runtime {
                     result,
                 } => match result {
                     Ok(activation) => {
-                        if activation.action == anyremote_session::TrayIconAction::ContextClick {
+                        let is_popup_action = matches!(
+                            activation.action,
+                            anyremote_session::TrayIconAction::ContextClick
+                                | anyremote_session::TrayIconAction::Hover
+                        );
+                        let post_wait =
+                            if activation.action == anyremote_session::TrayIconAction::Hover {
+                                Duration::from_millis(750)
+                            } else {
+                                Duration::from_millis(1_500)
+                            };
+                        if is_popup_action {
                             if let Some((satisfied_req, popup_window_id, started_at)) =
                                 self.last_satisfied_tray_request
                                 && satisfied_req == request_id
@@ -1957,7 +1992,7 @@ impl Runtime {
                                     pending.pre_existing = pre_existing;
                                 }
                                 pending.next_check = now;
-                                pending.deadline = now + Duration::from_millis(1_500);
+                                pending.deadline = now + post_wait;
                                 self.observed = 0;
                                 self.observe();
                             } else if self.pending_tray_popup.is_none() {
@@ -1983,7 +2018,7 @@ impl Runtime {
                                     owner_pids: activation.owner_pids.into_iter().collect(),
                                     pre_existing,
                                     next_check: now,
-                                    deadline: now + Duration::from_millis(1_500),
+                                    deadline: now + post_wait,
                                 });
                                 self.observed = 0;
                                 self.observe();
@@ -4929,6 +4964,14 @@ impl Runtime {
         })();
         match result {
             Ok((window, popup_fg)) => {
+                if should_wait_for_activation_settle(
+                    window.foreground || popup_fg,
+                    pending.settle_deadline,
+                    Instant::now(),
+                ) {
+                    self.activation = Some(pending);
+                    return;
+                }
                 let outcome = if window.foreground || popup_fg {
                     ActivationOutcome::Foreground
                 } else {
@@ -6018,6 +6061,20 @@ mod target_tests {
             deadline + Duration::from_millis(30),
             deadline,
             true
+        ));
+    }
+
+    #[test]
+    fn activation_settle_waits_only_while_pending_and_before_deadline() {
+        let now = Instant::now();
+        let future = now + Duration::from_millis(100);
+        assert!(should_wait_for_activation_settle(false, Some(future), now));
+        assert!(!should_wait_for_activation_settle(true, Some(future), now));
+        assert!(!should_wait_for_activation_settle(false, None, now));
+        assert!(!should_wait_for_activation_settle(
+            false,
+            Some(now),
+            now + Duration::from_millis(1),
         ));
     }
 }

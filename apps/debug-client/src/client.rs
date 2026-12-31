@@ -2919,6 +2919,7 @@ impl Client {
                 PointerEffect::BeginClick { point, button } => {
                     self.begin_click(0, point, button)?
                 }
+                PointerEffect::FlushKeys => self.core.flush_keys(Instant::now())?,
                 PointerEffect::Release(reason) => {
                     if self.observer.is_some() && reason == "activation_timeout" {
                         self.log_pipeline_snapshot("activation_timeout", None, true);

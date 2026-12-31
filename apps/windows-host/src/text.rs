@@ -55,6 +55,7 @@ struct Transition {
 struct Lifecycle {
     pending: Option<Pending>,
     close_request: Option<RequestId>,
+    close_started_at: Option<std::time::Instant>,
     closing: bool,
     closing_announced: bool,
     failed: Option<Failure>,
@@ -66,6 +67,7 @@ impl Lifecycle {
         Self {
             pending: Some(Pending::Open(request)),
             close_request: None,
+            close_started_at: None,
             closing: false,
             closing_announced: false,
             failed: None,
@@ -94,6 +96,8 @@ impl Lifecycle {
             return Err(failure(FailureKind::Busy, "text close is already pending"));
         }
         self.close_request = Some(request);
+        self.close_started_at
+            .get_or_insert_with(std::time::Instant::now);
         self.closing = true;
         Ok(())
     }
@@ -744,6 +748,21 @@ impl TextHost {
                         lease.identity.id,
                         failure.kind
                     );
+                }
+                Event::Closed { cleanup } => {
+                    let elapsed_ms = lease
+                        .lifecycle
+                        .close_started_at
+                        .map_or(0, |started| started.elapsed().as_millis());
+                    if elapsed_ms >= 50 || *cleanup != Cleanup::Complete {
+                        crate::diagnostic!(
+                            "text lease closed: attachment={} generation={} elapsed_ms={} cleanup={:?}",
+                            lease.identity.id,
+                            lease.generation,
+                            elapsed_ms,
+                            cleanup
+                        );
+                    }
                 }
                 _ => {}
             }
