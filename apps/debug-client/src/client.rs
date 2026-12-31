@@ -3145,7 +3145,14 @@ fn run_viewer(
     crate::log_diagnostic(&format!(
         "client HEVC D3D11 decoder probe: available={local_hevc_decoder}"
     ));
-    let views = Views::new(device.clone(), decoder_options.clone(), events.wake.clone());
+    let mut startup = startup;
+    let placement_resolver = startup.as_mut().and_then(|s| s.placement_resolver.take());
+    let views = Views::new(
+        device.clone(),
+        decoder_options.clone(),
+        events.wake.clone(),
+        placement_resolver,
+    );
     let video = VideoView::new(device, decoder_options, frames.clone(), events.wake.clone())?;
     let audio = crate::playback::Output::new(events.wake.clone());
     let (network, worker, telemetry) = network::start(
@@ -3863,7 +3870,7 @@ mod retained_drag_e2e_tests {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let (tx, mut rx) = mpsc::channel::<Outgoing>(128);
         let frames = Arc::new(Mutex::new(FrameQueue::new()));
-        let views = Views::new(device.clone(), decoder_options.clone(), wake.clone());
+        let views = Views::new(device.clone(), decoder_options.clone(), wake.clone(), None);
         let video =
             VideoView::new(device, decoder_options, frames.clone(), wake.clone()).expect("video");
         let audio = crate::playback::Output::new(wake.clone());

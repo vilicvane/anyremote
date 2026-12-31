@@ -791,3 +791,147 @@ fn reconnect_window_matching_requires_exact_remote_process_instance() {
     let matched = super::match_reconnect_windows(&snapshots, &live);
     assert_eq!(matched, vec![(9001, Some(placement))]);
 }
+
+#[test]
+fn fixed_size_or_non_maximizable_dialogs_never_inherit_or_overwrite_app_layout_slots() {
+    use anyremote_debug_client::MappedWindowPlacement;
+    use anyremote_session::WindowFrame;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::window_layout_store::WindowLayoutStore::new(
+        dir.path().to_path_buf(),
+    ));
+    let topo = crate::window_layout_store::current_topology_key();
+    let main_saved = MappedWindowPlacement {
+        bounds: [-7, 0, 967, 1039],
+        maximized: false,
+        minimized: false,
+    };
+    store.record_app_placement("r1", &topo, "app-chat", 0, main_saved);
+
+    let mut directory = source();
+    let template = directory.windows[0].clone();
+    let main_win = WindowInfo {
+        window_id: 100,
+        app_id: 50,
+        app_group_id: Some("app-chat".into()),
+        frame: Some(WindowFrame {
+            system_caption: false,
+            can_minimize: true,
+            can_maximize: true,
+            can_resize: true,
+        }),
+        ..template.clone()
+    };
+    let fixed_login = WindowInfo {
+        window_id: 101,
+        app_id: 50,
+        app_group_id: Some("app-chat".into()),
+        frame: Some(WindowFrame {
+            system_caption: false,
+            can_minimize: true,
+            can_maximize: false,
+            can_resize: false,
+        }),
+        ..template.clone()
+    };
+    let non_max_dialog = WindowInfo {
+        window_id: 102,
+        app_id: 50,
+        app_group_id: Some("app-chat".into()),
+        frame: Some(WindowFrame {
+            system_caption: false,
+            can_minimize: true,
+            can_maximize: false,
+            can_resize: true,
+        }),
+        ..template
+    };
+    directory.windows = vec![main_win, fixed_login, non_max_dialog];
+
+    let config = RemoteConfig::profile(
+        "r1".into(),
+        "Host".into(),
+        "127.0.0.1:12345".parse().unwrap(),
+        PathBuf::from("client.json"),
+    );
+    let session = RemoteSession::new(
+        config,
+        Attempt(1),
+        Some(store.clone()),
+        |_| {},
+        |_, _| {},
+        |_| {},
+    );
+    let observer = session.observer.clone();
+    {
+        let mut obs = observer.observed.lock().unwrap();
+        obs.connection = Some((11, 21));
+        obs.allowed = true;
+        obs.active_topology = topo.clone();
+        obs.last_source = Some(directory);
+
+        // Resizable+maximizable main window inherits the saved slot.
+        assert_eq!(
+            observer.resolve_placement_hint(&mut obs, 100, None, false),
+            Some(main_saved)
+        );
+        // Fixed-size and non-maximizable dialogs sharing app_group_id must NOT
+        // inherit the main window's saved bounds (avoiding top-left corner pin).
+        assert_eq!(
+            observer.resolve_placement_hint(&mut obs, 101, None, false),
+            None
+        );
+        assert_eq!(
+            observer.resolve_placement_hint(&mut obs, 102, None, false),
+            None
+        );
+    }
+
+    // Moving/closing the login dialog must NOT overwrite slot 0 in WindowLayoutStore.
+    observer.event(EmbeddedEvent::WindowPositionChanged {
+        connection_id: 21,
+        window_id: 101,
+        placement: MappedWindowPlacement {
+            bounds: [400, 300, 696, 688],
+            maximized: false,
+            minimized: false,
+        },
+    });
+    assert_eq!(
+        store.resolve_exact_slot_placement("r1", &topo, "app-chat", 0),
+        Some(main_saved)
+    );
+
+    // Minimizing a snapped main window reports Win32's stale rcNormalPosition;
+    // it must NEVER overwrite the saved snapped bounds in WindowLayoutStore or
+    // replace live non-minimized bounds.
+    observer.event(EmbeddedEvent::WindowPositionChanged {
+        connection_id: 21,
+        window_id: 100,
+        placement: main_saved,
+    });
+    observer.event(EmbeddedEvent::WindowPositionChanged {
+        connection_id: 21,
+        window_id: 100,
+        placement: MappedWindowPlacement {
+            bounds: [200, 150, 1000, 750],
+            maximized: false,
+            minimized: true,
+        },
+    });
+    assert_eq!(
+        store.resolve_exact_slot_placement("r1", &topo, "app-chat", 0),
+        Some(main_saved)
+    );
+    let live = observer
+        .observed
+        .lock()
+        .unwrap()
+        .live_positions
+        .get(&100)
+        .copied()
+        .unwrap();
+    assert_eq!(live.bounds, main_saved.bounds);
+    assert!(live.minimized);
+}

@@ -620,6 +620,18 @@ impl Observation {
     }
 }
 
+/// True when an independent remote window is eligible for per-app persisted
+/// layout slot restoration and recording. Fixed-size or non-maximizable
+/// dialogs (e.g. login/auth windows, splash prompts, compact tools) share the
+/// same `app_group_id` as their main app window and must neither inherit nor
+/// overwrite the main window's saved bounds.
+fn is_layout_slot_window(window: &anyremote_session::WindowInfo) -> bool {
+    window.role == WindowRole::Independent
+        && !window.transient_popup
+        && !window.floating_overlay
+        && window.frame.is_none_or(|f| f.can_resize && f.can_maximize)
+}
+
 impl Observer {
     pub(super) fn desktop_monitor_hint(&self) -> Option<[i32; 4]> {
         let store = self.layout_store.as_ref()?;
@@ -646,13 +658,15 @@ impl Observer {
         {
             return None;
         }
+        let slot_eligible = is_layout_slot_window(window);
         let app_group_id = window.app_group_id.clone();
 
         if let Some(mut placement) = explicit {
             if !preserve_minimized {
                 placement.minimized = false;
             }
-            if let Some(group) = app_group_id
+            if slot_eligible
+                && let Some(group) = app_group_id
                 && !observed.window_slots.contains_key(&window_id)
             {
                 let occupied = observed.occupied_slots_for_group(&group, Some(window_id));
@@ -674,6 +688,10 @@ impl Observer {
                 live.minimized = false;
             }
             return Some(live);
+        }
+
+        if !slot_eligible {
+            return None;
         }
 
         let (Some(store), Some(group)) = (&self.layout_store, app_group_id.as_deref()) else {
@@ -1433,34 +1451,56 @@ impl Observer {
                         // incoming topology are never overwritten.
                         return;
                     }
-                    observed.live_positions.insert(window_id, placement);
-                    let app_group_id = observed
-                        .window_slots
-                        .get(&window_id)
-                        .map(|(g, _)| g.clone())
-                        .or_else(|| {
-                            observed
-                                .last_source
-                                .as_ref()
-                                .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id))
-                                .and_then(|w| w.app_group_id.clone())
-                        });
-                    let slot = app_group_id.map(|group| {
-                        let idx = if let Some((_, existing)) = observed.window_slots.get(&window_id)
-                        {
-                            *existing
-                        } else {
-                            let occupied =
-                                observed.occupied_slots_for_group(&group, Some(window_id));
-                            let next_slot =
-                                (0..8usize).find(|i| !occupied.contains(i)).unwrap_or(0);
-                            observed
-                                .window_slots
-                                .insert(window_id, (group.clone(), next_slot));
-                            next_slot
-                        };
-                        (group, idx)
-                    });
+                    // Minimized windows report Win32's rcNormalPosition (which
+                    // is stale pre-snap floating bounds for Windows Snap /
+                    // FancyZones windows). Keep the previously recorded live
+                    // normal bounds while updating minimized/maximized flags,
+                    // and never overwrite the persisted layout store while minimized.
+                    let effective_live = if placement.minimized
+                        && let Some(prev) = observed.live_positions.get(&window_id).copied()
+                    {
+                        anyremote_debug_client::MappedWindowPlacement {
+                            bounds: prev.bounds,
+                            maximized: placement.maximized,
+                            minimized: true,
+                        }
+                    } else {
+                        placement
+                    };
+                    observed.live_positions.insert(window_id, effective_live);
+                    let source_window = observed
+                        .last_source
+                        .as_ref()
+                        .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id));
+                    let slot_eligible = source_window.map_or_else(
+                        || observed.window_slots.contains_key(&window_id),
+                        is_layout_slot_window,
+                    );
+                    let slot = if !placement.minimized && slot_eligible {
+                        let app_group_id = observed
+                            .window_slots
+                            .get(&window_id)
+                            .map(|(g, _)| g.clone())
+                            .or_else(|| source_window.and_then(|w| w.app_group_id.clone()));
+                        app_group_id.map(|group| {
+                            let idx =
+                                if let Some((_, existing)) = observed.window_slots.get(&window_id) {
+                                    *existing
+                                } else {
+                                    let occupied =
+                                        observed.occupied_slots_for_group(&group, Some(window_id));
+                                    let next_slot =
+                                        (0..8usize).find(|i| !occupied.contains(i)).unwrap_or(0);
+                                    observed
+                                        .window_slots
+                                        .insert(window_id, (group.clone(), next_slot));
+                                    next_slot
+                                };
+                            (group, idx)
+                        })
+                    } else {
+                        None
+                    };
                     if let Some(src) = observed.last_source.clone()
                         && src.connected
                         && src.remote_allowed
@@ -1506,22 +1546,15 @@ impl Observer {
                             let Some(window_id) = att.target.window_id() else {
                                 continue;
                             };
-                            let Some((is_independent, app_group_id)) = observed
+                            let Some((is_slot_eligible, app_group_id)) = observed
                                 .last_source
                                 .as_ref()
                                 .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id))
-                                .map(|win| {
-                                    (
-                                        win.role == WindowRole::Independent
-                                            && !win.transient_popup
-                                            && !win.floating_overlay,
-                                        win.app_group_id.clone(),
-                                    )
-                                })
+                                .map(|win| (is_layout_slot_window(win), win.app_group_id.clone()))
                             else {
                                 continue;
                             };
-                            if !is_independent {
+                            if !is_slot_eligible {
                                 continue;
                             }
                             let Some((group, slot_idx)) =
@@ -2273,10 +2306,34 @@ impl RemoteSession {
         }
         let events = self.observer.clone();
         let config = &self.observer.config;
-        match EmbeddedClient::start_for_launcher(
+        let layout_store = self.observer.layout_store.clone();
+        let backend_id = config.backend_id.clone();
+        let placement_resolver: anyremote_debug_client::PlacementResolver =
+            Arc::new(move |window| {
+                let store = layout_store.as_ref()?;
+                if !is_layout_slot_window(window)
+                    || !window.frame.is_some_and(|f| f.can_resize && f.can_maximize)
+                {
+                    return None;
+                }
+                let group = window.app_group_id.as_deref()?;
+                let topo = crate::window_layout_store::current_topology_key();
+                let fallback_work = crate::window_layout_store::cursor_monitor_work_area();
+                store
+                    .resolve_app_placement(
+                        &backend_id,
+                        &topo,
+                        group,
+                        &std::collections::BTreeSet::new(),
+                        fallback_work,
+                    )
+                    .map(|(_, placement)| placement)
+            });
+        match EmbeddedClient::start_for_launcher_with_placement(
             config.address,
             config.identity.clone(),
             config.software,
+            placement_resolver,
             move |event| events.event(event),
         ) {
             Ok(embedded) => {

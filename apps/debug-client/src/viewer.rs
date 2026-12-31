@@ -1581,7 +1581,7 @@ fn clamp_rect_to_work(rect: [i32; 4], work: [i32; 4]) -> Option<[i32; 4]> {
         return None;
     }
     // Preserve normal snapped windows with invisible DWM border overhang.
-    let overhang = 24;
+    let overhang = 32;
     let offscreen = r <= wl + 48 || l >= wr - 48 || b <= wt + 48 || t >= wb - 48;
     let titlebar_unreachable = t < wt - overhang || t > wb - 48;
     let oversized = w > ww + overhang * 2 || h > wh + overhang * 2;
@@ -1630,32 +1630,65 @@ unsafe fn maximize_hidden_in_place(hwnd: HWND, work: RECT, dpi: u32) -> Result<(
     Ok(())
 }
 
-fn outer_for_client(
-    hwnd: HWND,
-    work: RECT,
-    dpi: u32,
-    extent: [u32; 2],
-    preserve_within_work: bool,
-) -> Result<[i32; 2]> {
+fn clamp_extent_origin(
+    origin: Option<[i32; 2]>,
+    outer_size: [i32; 2],
+    frame: [i32; 4],
+    work: [i32; 4],
+) -> [i32; 2] {
+    let [w, h] = outer_size;
+    let [fl, ft, fr, fb] = frame;
+    let [wl, wt, wr, wb] = work;
+    // Allow left, right, and bottom non-client resize borders to overhang the
+    // work area so snapped/full-height client areas remain flush without drift,
+    // while keeping the top edge (title bar) strictly inside `work.top`.
+    let min_x = wl.saturating_add(fl.min(0));
+    let max_x = wr.saturating_add(fr.max(0)).saturating_sub(w).max(min_x);
+    let min_y = wt;
+    let max_y = wb.saturating_add(fb.max(0)).saturating_sub(h).max(min_y);
+    if let Some([cx, cy]) = origin {
+        [
+            cx.saturating_add(fl).clamp(min_x, max_x),
+            cy.saturating_add(ft).clamp(min_y, max_y),
+        ]
+    } else {
+        [
+            (wl + (wr - wl - w) / 2).clamp(min_x, max_x),
+            (wt + (wb - wt - h) / 2).clamp(min_y, max_y),
+        ]
+    }
+}
+
+fn should_recenter_hint_rejection(
+    restored_from_hint: bool,
+    visible: bool,
+    fixed_source: bool,
+    requested: [u32; 2],
+    actual: [u32; 2],
+) -> bool {
+    if !restored_from_hint || visible {
+        return false;
+    }
+    fixed_source
+        || actual[0].saturating_mul(4) < requested[0].saturating_mul(3)
+        || actual[1].saturating_mul(4) < requested[1].saturating_mul(3)
+}
+
+fn outer_for_client(hwnd: HWND, work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> {
     let mut frame = RECT::default();
     frame::outer_rect(hwnd, &mut frame, dpi)?;
     let inv = frame::invisible_insets(hwnd, &frame);
-    let visible_w = if preserve_within_work {
+    // Win10/11 side and bottom resize borders overhang the monitor work area
+    // (including while a newly created HWND is still hidden and DWM has not yet
+    // populated DWMWA_EXTENDED_FRAME_BOUNDS). Only a visible system title bar
+    // consumes usable client height inside `work`.
+    let visible_h = if frame::hidden_caption() {
         0
     } else {
-        (frame.right - frame.left - inv[0] - inv[2]).max(0)
-    };
-    let visible_h = if preserve_within_work {
-        if frame::hidden_caption() {
-            0
-        } else {
-            (-frame.top - inv[1]).max(0)
-        }
-    } else {
-        (frame.bottom - frame.top - inv[1] - inv[3]).max(0)
+        (-frame.top - inv[1]).max(0)
     };
     let usable = [
-        (work.right - work.left - visible_w).max(1) as u32,
+        (work.right - work.left).max(1) as u32,
         (work.bottom - work.top - visible_h).max(1) as u32,
     ];
     let fitted = if extent[0] > usable[0] || extent[1] > usable[1] {
@@ -2342,22 +2375,20 @@ impl Viewer {
                 );
                 (w, h, x, y)
             } else {
-                let [w, h] = outer_for_client(self.hwnd, work, dpi, extent, false)?;
+                let [w, h] = outer_for_client(self.hwnd, work, dpi, extent)?;
                 let mut frame_rect = RECT::default();
                 frame::outer_rect(self.hwnd, &mut frame_rect, dpi)?;
-                let [x, y] = if let Some([ox, oy]) = origin {
+                let [x, y] = clamp_extent_origin(
+                    origin,
+                    [w, h],
                     [
-                        ox.saturating_add(frame_rect.left)
-                            .clamp(work.left, (work.right - w).max(work.left)),
-                        oy.saturating_add(frame_rect.top)
-                            .clamp(work.top, (work.bottom - h).max(work.top)),
-                    ]
-                } else {
-                    [
-                        work.left + (work.right - work.left - w) / 2,
-                        work.top + (work.bottom - work.top - h) / 2,
-                    ]
-                };
+                        frame_rect.left,
+                        frame_rect.top,
+                        frame_rect.right,
+                        frame_rect.bottom,
+                    ],
+                    [work.left, work.top, work.right, work.bottom],
+                );
                 (w, h, x, y)
             };
             self.state.mapped_view.set(Some(MappedView {
@@ -2533,22 +2564,15 @@ impl Viewer {
         let _scope = self.state.enter();
         popup::clear();
         let work = work_area(self.hwnd)?;
-        let [w, h] = outer_for_client(self.hwnd, work, dpi, extent, false)?;
-        let [x, y] = if let Some([x, y]) = origin {
-            let mut frame = RECT::default();
-            frame::outer_rect(self.hwnd, &mut frame, dpi)?;
-            [
-                x.saturating_add(frame.left)
-                    .clamp(work.left, (work.right - w).max(work.left)),
-                y.saturating_add(frame.top)
-                    .clamp(work.top, (work.bottom - h).max(work.top)),
-            ]
-        } else {
-            [
-                work.left + (work.right - work.left - w) / 2,
-                work.top + (work.bottom - work.top - h) / 2,
-            ]
-        };
+        let [w, h] = outer_for_client(self.hwnd, work, dpi, extent)?;
+        let mut frame = RECT::default();
+        frame::outer_rect(self.hwnd, &mut frame, dpi)?;
+        let [x, y] = clamp_extent_origin(
+            origin,
+            [w, h],
+            [frame.left, frame.top, frame.right, frame.bottom],
+            [work.left, work.top, work.right, work.bottom],
+        );
         self.state.preserve_outer_on_first_frame.set(false);
         self.state.mapped_view.set(mapping);
         self.state.last_frame_click.set(None);
@@ -2677,17 +2701,39 @@ impl Viewer {
                 return Ok(());
             }
             let work = work_area(self.hwnd)?;
-            let [w, h] = outer_for_client(self.hwnd, work, view.dpi, actual, true)?;
-            let previous = self.state.exact_video_resize.replace(true);
-            let result = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                w,
-                h,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            let [w, h] = outer_for_client(self.hwnd, work, view.dpi, actual)?;
+            let visible = IsWindowVisible(self.hwnd).as_bool();
+            let recenter = should_recenter_hint_rejection(
+                self.state.restored_from_hint.get(),
+                visible,
+                self.fixed_source_size(),
+                current,
+                actual,
             );
+            let previous = self.state.exact_video_resize.replace(true);
+            let result = if recenter {
+                self.state.restored_from_hint.set(false);
+                self.state.skip_layout_persist.set(true);
+                let mut frame = RECT::default();
+                frame::outer_rect(self.hwnd, &mut frame, view.dpi)?;
+                let [x, y] = clamp_extent_origin(
+                    None,
+                    [w, h],
+                    [frame.left, frame.top, frame.right, frame.bottom],
+                    [work.left, work.top, work.right, work.bottom],
+                );
+                SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+            } else {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
             self.state.exact_video_resize.set(previous);
             result?;
             view.last_viewport = Some(LocalViewport {
@@ -3076,7 +3122,16 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn mark_restored_from_hint(&self) {
+        self.state.restored_from_hint.set(true);
+    }
+
+    pub(crate) fn skips_layout_persist(&self) -> bool {
+        self.state.skip_layout_persist.get()
+    }
+
     pub(crate) fn show_background(&self) {
+        self.state.restored_from_hint.set(false);
         let command = if self.state.resume_minimized.replace(false) {
             SW_SHOWMINNOACTIVE
         } else {
@@ -3126,6 +3181,7 @@ impl Viewer {
     }
 
     pub fn show_mapping(&self) {
+        self.state.restored_from_hint.set(false);
         // SAFETY: restore/show and request foreground for this process's own
         // window. Any thread-input attachment is strictly limited to another UI
         // thread of this same process (e.g. launcher -> viewer handoff) and is
@@ -3842,10 +3898,218 @@ mod tests {
         };
         let mut frame = RECT::default();
         frame::outer_rect(viewer.hwnd, &mut frame, 192).unwrap();
-        let [w, h] = outer_for_client(viewer.hwnd, work, 192, [1918, 2062], true).unwrap();
+        let [w, h] = outer_for_client(viewer.hwnd, work, 192, [1918, 2062]).unwrap();
         assert_eq!(w, 1918 + frame.right - frame.left);
         assert_eq!(h, 2062 + frame.bottom - frame.top);
         viewer.hide_mapping();
+    }
+
+    #[test]
+    fn configure_extent_preserves_full_height_and_edge_snapped_bounds_across_restores() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let viewer = Viewer::new(true, true).unwrap();
+        let _scope = viewer.state.enter();
+        viewer
+            .update_frame(Some(anyremote_session::WindowFrame {
+                system_caption: false,
+                can_minimize: true,
+                can_maximize: true,
+                can_resize: true,
+            }))
+            .unwrap();
+
+        // Hidden newly created HWND on a 3840x1032 @ 96 DPI work area (VR ultrawide):
+        // left-quarter, middle-half, and right-quarter full-height snapped windows must
+        // keep exact outer/client bounds with zero left/right/bottom drift.
+        let work_vr = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+        };
+        let mut frame_96 = RECT::default();
+        frame::outer_rect(viewer.hwnd, &mut frame_96, 96).unwrap();
+        let f96 = [frame_96.left, frame_96.top, frame_96.right, frame_96.bottom];
+        let w_vr = [work_vr.left, work_vr.top, work_vr.right, work_vr.bottom];
+
+        // Left quarter: client [1, 0, 959, 1031] -> outer [-7, 0, 967, 1039].
+        let [w_left, h_left] = outer_for_client(viewer.hwnd, work_vr, 96, [958, 1031]).unwrap();
+        assert_eq!(
+            [w_left, h_left],
+            [958 + f96[2] - f96[0], 1031 + f96[3] - f96[1]]
+        );
+        assert_eq!(
+            clamp_extent_origin(Some([1, 0]), [w_left, h_left], f96, w_vr),
+            [1 + f96[0], 0]
+        );
+
+        // Middle half: client [961, 0, 2879, 1031] -> outer [953, 0, 2887, 1039].
+        let [w_mid, h_mid] = outer_for_client(viewer.hwnd, work_vr, 96, [1918, 1031]).unwrap();
+        assert_eq!(
+            [w_mid, h_mid],
+            [1918 + f96[2] - f96[0], 1031 + f96[3] - f96[1]]
+        );
+        assert_eq!(
+            clamp_extent_origin(Some([961, 0]), [w_mid, h_mid], f96, w_vr),
+            [961 + f96[0], 0]
+        );
+
+        // Right quarter: client [2881, 0, 3839, 1031] -> outer [2873, 0, 3847, 1039].
+        assert_eq!(
+            clamp_extent_origin(Some([2881, 0]), [w_left, h_left], f96, w_vr),
+            [2881 + f96[0], 0]
+        );
+
+        // 192 DPI (2880x1824) flush full-height client [0, 0, 1912, 1824] keeps exact height.
+        let work_hi = RECT {
+            left: 0,
+            top: 0,
+            right: 2880,
+            bottom: 1824,
+        };
+        let mut frame_192 = RECT::default();
+        frame::outer_rect(viewer.hwnd, &mut frame_192, 192).unwrap();
+        let f192 = [
+            frame_192.left,
+            frame_192.top,
+            frame_192.right,
+            frame_192.bottom,
+        ];
+        let [w_hi, h_hi] = outer_for_client(viewer.hwnd, work_hi, 192, [1912, 1824]).unwrap();
+        assert_eq!(
+            [w_hi, h_hi],
+            [1912 + f192[2] - f192[0], 1824 + f192[3] - f192[1]]
+        );
+        assert_eq!(
+            clamp_extent_origin(Some([0, 0]), [w_hi, h_hi], f192, [0, 0, 2880, 1824]),
+            [f192[0], 0]
+        );
+
+        // Centered full-height window never shifts top above work.top.
+        assert_eq!(clamp_extent_origin(None, [w_mid, h_mid], f96, w_vr)[1], 0);
+
+        viewer.hide_mapping();
+    }
+
+    #[test]
+    fn hint_rejected_small_dialog_recenters_instead_of_pinning_to_top_left() {
+        assert!(should_recenter_hint_rejection(
+            true,
+            false,
+            false,
+            [951, 1024],
+            [280, 380]
+        ));
+        assert!(should_recenter_hint_rejection(
+            true,
+            false,
+            true,
+            [951, 1024],
+            [900, 950]
+        ));
+        // Small rounding adjustments (e.g. terminal cell rounding) stay anchored.
+        assert!(!should_recenter_hint_rejection(
+            true,
+            false,
+            false,
+            [951, 1024],
+            [944, 1018]
+        ));
+        // Already-visible windows never auto-recenter.
+        assert!(!should_recenter_hint_rejection(
+            true,
+            true,
+            true,
+            [951, 1024],
+            [280, 380]
+        ));
+        // Non-hint windows never trigger hint-rejection recentering.
+        assert!(!should_recenter_hint_rejection(
+            false,
+            false,
+            true,
+            [951, 1024],
+            [280, 380]
+        ));
+
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let saved = crate::desktop_resume::WindowPosition {
+            frame: Some(anyremote_session::WindowFrame {
+                system_caption: false,
+                can_minimize: true,
+                can_maximize: true,
+                can_resize: true,
+            }),
+            bounds: [0, 0, 967, 1032],
+            maximized: false,
+            minimized: false,
+        };
+        let (viewer, configured) = Viewer::for_mapping(Some(saved), Some(77)).unwrap();
+        assert!(configured);
+        viewer.mark_restored_from_hint();
+        let initial = viewer.local_viewport(77).unwrap();
+        viewer.retry_viewport(77);
+        drain_routed();
+
+        // Remote fixed/max-constrained dialog (e.g. login prompt) rejects the
+        // large saved main-window viewport and returns 280x380 while still hidden.
+        viewer.accept_native_size(77, initial, [280, 380]).unwrap();
+        assert!(viewer.skips_layout_persist());
+        let mut rect = RECT::default();
+        // SAFETY: read-only rect query on this test thread's owned hidden HWND.
+        unsafe { GetWindowRect(viewer.hwnd(), &mut rect) }.unwrap();
+        let work = work_area(viewer.hwnd()).unwrap();
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let expected_x = work.left + (work.right - work.left - w) / 2;
+        let expected_y = (work.top + (work.bottom - work.top - h) / 2).max(work.top);
+        assert_eq!((rect.left, rect.top), (expected_x, expected_y));
+        assert_ne!((rect.left, rect.top), (0, 0));
+        viewer.hide_mapping();
+
+        // Pre-maximized hidden hint window whose real WindowFrame arrives as
+        // fixed-size (!can_resize) must unmaximize while staying hidden, resize,
+        // and re-center without flashing or persisting over the main slot.
+        let saved_max = crate::desktop_resume::WindowPosition {
+            frame: Some(anyremote_session::WindowFrame {
+                system_caption: false,
+                can_minimize: true,
+                can_maximize: true,
+                can_resize: true,
+            }),
+            bounds: [0, 0, 967, 1032],
+            maximized: true,
+            minimized: false,
+        };
+        let (max_viewer, max_configured) = Viewer::for_mapping(Some(saved_max), Some(78)).unwrap();
+        assert!(max_configured);
+        max_viewer.mark_restored_from_hint();
+        let mut fixed_info = test_support::window(false, 1);
+        fixed_info.frame = Some(anyremote_session::WindowFrame {
+            system_caption: false,
+            can_minimize: true,
+            can_maximize: false,
+            can_resize: false,
+        });
+        fixed_info.monitor_dpi = max_viewer.window_dpi();
+        fixed_info.geometry.client = [0, 0, 280, 380];
+        fixed_info.geometry.window = [0, 0, 296, 388];
+        max_viewer.sync_source_frame(&fixed_info).unwrap();
+        assert!(max_viewer.skips_layout_persist());
+        let mut max_rect = RECT::default();
+        // SAFETY: read-only queries on this test thread's owned hidden HWND.
+        unsafe {
+            assert!(!IsWindowVisible(max_viewer.hwnd()).as_bool());
+            assert!(!IsZoomed(max_viewer.hwnd()).as_bool());
+            GetWindowRect(max_viewer.hwnd(), &mut max_rect).unwrap();
+        }
+        let max_work = work_area(max_viewer.hwnd()).unwrap();
+        let mw = max_rect.right - max_rect.left;
+        let mh = max_rect.bottom - max_rect.top;
+        let exp_mx = max_work.left + (max_work.right - max_work.left - mw) / 2;
+        let exp_my = (max_work.top + (max_work.bottom - max_work.top - mh) / 2).max(max_work.top);
+        assert_eq!((max_rect.left, max_rect.top), (exp_mx, exp_my));
+        max_viewer.hide_mapping();
     }
 
     #[test]

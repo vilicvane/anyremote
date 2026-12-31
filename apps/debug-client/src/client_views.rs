@@ -123,6 +123,7 @@ pub(super) struct Views {
     pub(super) background_restores: std::collections::BTreeSet<u64>,
     pub(super) placement_hints:
         std::collections::HashMap<u64, crate::embedded::MappedWindowPlacement>,
+    placement_resolver: Option<crate::embedded::PlacementResolver>,
     pub(super) popup_anchors: std::collections::HashMap<u64, crate::embedded::PopupAnchor>,
     pub(super) last_local_tray_anchor: Option<([i32; 2], Instant)>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
@@ -173,6 +174,7 @@ impl Views {
         device: Arc<Device>,
         decoder: DecoderOptions,
         wake: Arc<dyn Fn() + Send + Sync>,
+        placement_resolver: Option<crate::embedded::PlacementResolver>,
     ) -> Self {
         Self {
             parked: BTreeMap::new(),
@@ -183,6 +185,7 @@ impl Views {
             close_requests: Default::default(),
             background_restores: Default::default(),
             placement_hints: Default::default(),
+            placement_resolver,
             popup_anchors: Default::default(),
             last_local_tray_anchor: None,
             deferred_api_view: None,
@@ -323,28 +326,47 @@ impl Views {
         picture: presentation::Picture,
         overlay: viewer::OverlayKind,
         window: Option<&anyremote_session::WindowInfo>,
+        allow_saved_auto_placement: bool,
     ) -> Result<ViewSlot> {
         let resume_pos = self.resume.placement(attachment.target);
         let mut restored_hint_maximized = None;
+        let mut from_layout_hint = false;
         let saved = if resume_pos.is_some() {
             resume_pos
         } else if overlay == viewer::OverlayKind::None {
-            attachment
+            let explicit_hint = attachment
                 .target
                 .window_id()
-                .and_then(|wid| self.placement_hints.remove(&wid))
-                .map(|hint| {
-                    let can_max = window
-                        .is_none_or(|w| !w.fullscreen && w.frame.is_none_or(|f| f.can_maximize));
-                    let maximized = hint.maximized && can_max;
-                    restored_hint_maximized = Some(maximized);
-                    crate::desktop_resume::WindowPosition {
-                        frame: window.and_then(|w| w.frame),
-                        bounds: hint.bounds,
-                        maximized,
-                        minimized: hint.minimized,
-                    }
-                })
+                .and_then(|wid| self.placement_hints.remove(&wid));
+            let resolved_hint = explicit_hint.or_else(|| {
+                if !allow_saved_auto_placement {
+                    return None;
+                }
+                let info = window?;
+                if info.role != anyremote_session::WindowRole::Independent
+                    || info.transient_popup
+                    || info.floating_overlay
+                    || !info.frame.is_some_and(|f| f.can_resize && f.can_maximize)
+                {
+                    return None;
+                }
+                self.placement_resolver
+                    .as_ref()
+                    .and_then(|resolve| resolve(info))
+            });
+            resolved_hint.map(|hint| {
+                from_layout_hint = true;
+                let can_max =
+                    window.is_none_or(|w| !w.fullscreen && w.frame.is_none_or(|f| f.can_maximize));
+                let maximized = hint.maximized && can_max;
+                restored_hint_maximized = Some(maximized);
+                crate::desktop_resume::WindowPosition {
+                    frame: window.and_then(|w| w.frame),
+                    bounds: hint.bounds,
+                    maximized,
+                    minimized: hint.minimized,
+                }
+            })
         } else {
             None
         };
@@ -353,6 +375,9 @@ impl Views {
             attachment.target.window_id().map(|_| attachment.id),
             overlay,
         )?;
+        if configured && from_layout_hint {
+            viewer.mark_restored_from_hint();
+        }
         if !configured {
             restored_hint_maximized = None;
         }
@@ -1174,8 +1199,29 @@ impl Client {
                 suspended.configured = true;
                 suspended
             } else {
-                self.views
-                    .create(attachment, picture, overlay, window_info.as_ref())?
+                let has_mapped_same_group = window_info.as_ref().is_some_and(|w| {
+                    self.core.retained.values().any(|other| {
+                        other.id != attachment.id
+                            && other.target.window_id().is_some_and(|other_wid| {
+                                self.core.windows.iter().any(|ow| {
+                                    ow.window_id == other_wid
+                                        && !ow.transient_popup
+                                        && !ow.floating_overlay
+                                        && (ow.app_id == w.app_id
+                                            || (w.app_group_id.is_some()
+                                                && ow.app_group_id == w.app_group_id))
+                                })
+                            })
+                    })
+                });
+                let allow_saved_auto = !self.is_pointer_drag_active() && !has_mapped_same_group;
+                self.views.create(
+                    attachment,
+                    picture,
+                    overlay,
+                    window_info.as_ref(),
+                    allow_saved_auto,
+                )?
             };
             let reopening = self.views.resume.is_reopening(attachment.target)
                 || attachment
@@ -1260,14 +1306,19 @@ impl Client {
                         view.modes.accept_remote_normal();
                     } else {
                         view.modes.observe(window.mode, false);
-                        if let Some(desired_max) = view.restored_hint_maximized.take()
-                            && !desired_max
-                            && window.mode == Some(anyremote_session::WindowMode::Maximized)
-                        {
-                            view.modes.local(
-                                anyremote_session::WindowMode::Maximized,
-                                anyremote_session::WindowMode::Normal,
-                            );
+                        if let Some(desired_max) = view.restored_hint_maximized.take() {
+                            match (desired_max, window.mode) {
+                                (false, Some(anyremote_session::WindowMode::Maximized)) => {
+                                    view.modes.local(
+                                        anyremote_session::WindowMode::Maximized,
+                                        anyremote_session::WindowMode::Normal,
+                                    );
+                                }
+                                (true, Some(anyremote_session::WindowMode::Normal)) => {
+                                    view.modes.defer_local_maximize();
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -2030,6 +2081,7 @@ impl Client {
             || slot.viewer.is_floating_overlay()
             || slot.viewer.is_transient_popup()
             || slot.viewer.is_desktop_fullscreen()
+            || slot.viewer.skips_layout_persist()
         {
             return;
         }

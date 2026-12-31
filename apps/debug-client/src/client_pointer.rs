@@ -2834,7 +2834,7 @@ mod tests {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let (tx, mut rx) = mpsc::channel::<Outgoing>(512);
         let frames = Arc::new(Mutex::new(FrameQueue::new()));
-        let views = Views::new(device.clone(), decoder_options.clone(), wake.clone());
+        let views = Views::new(device.clone(), decoder_options.clone(), wake.clone(), None);
         let video =
             VideoView::new(device, decoder_options, frames.clone(), wake.clone()).expect("video");
         let audio = crate::playback::Output::new(wake.clone());

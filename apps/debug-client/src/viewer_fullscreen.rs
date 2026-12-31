@@ -202,7 +202,14 @@ impl Viewer {
                     length: size_of::<WINDOWPLACEMENT>() as u32,
                     ..Default::default()
                 };
-                let saved_rect = if GetWindowPlacement(self.hwnd, &mut placement).is_ok() {
+                let saved_rect = if !was_maximized {
+                    // For normal and snapped windows (Windows Snap / FancyZones),
+                    // GetWindowRect captures the live snapped bounds rather than
+                    // GetWindowPlacement's stale pre-snap floating rect.
+                    let mut r = RECT::default();
+                    GetWindowRect(self.hwnd, &mut r)?;
+                    r
+                } else if GetWindowPlacement(self.hwnd, &mut placement).is_ok() {
                     let r = placement.rcNormalPosition;
                     let dx = info.rcWork.left - info.rcMonitor.left;
                     let dy = info.rcWork.top - info.rcMonitor.top;

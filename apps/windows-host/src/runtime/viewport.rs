@@ -920,7 +920,8 @@ impl Runtime {
                         i32::try_from(snapshot.window.width()).unwrap_or(1).max(1),
                         i32::try_from(snapshot.window.height()).unwrap_or(1).max(1),
                     ];
-                    if let Ok(outer) = native::fit_outer_rect(anchor, current_extent, dest_work)
+                    let hop_fit = native::fit_for_invisible_frame(&snapshot, dest_work);
+                    if let Ok(outer) = native::fit_outer_rect(anchor, current_extent, hop_fit)
                         && let Ok(plan) = native::ResizePlan::fit_to(
                             &snapshot,
                             [
@@ -928,7 +929,7 @@ impl Runtime {
                                 content.height().clamp(64, 8192),
                             ],
                             area,
-                            dest_work,
+                            hop_fit,
                         )
                     {
                         let mut hop_plan = plan;

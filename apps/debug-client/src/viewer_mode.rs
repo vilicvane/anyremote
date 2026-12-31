@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn clamp_restored_bounds(bounds: [i32; 4], work: [i32; 4]) -> Option<[i32; 4]> {
-    const SNAP_OVERHANG: i32 = 24;
+    const SNAP_OVERHANG: i32 = 32;
     let [left, top, right, bottom] = bounds;
     let [w_left, w_top, w_right, w_bottom] = work;
     let width = right.checked_sub(left).filter(|w| *w > 0)?;

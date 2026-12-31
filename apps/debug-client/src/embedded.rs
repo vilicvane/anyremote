@@ -299,10 +299,17 @@ pub(crate) fn desktop_picture(
     .then_some((attachment.id, *revision))
 }
 
+/// Synchronous placement resolver queried on the viewer thread when an
+/// independent window opens without an explicit pre-staged hint (e.g.
+/// auto-mapped on relaunch or tray restore).
+pub type PlacementResolver =
+    Arc<dyn Fn(&WindowInfo) -> Option<MappedWindowPlacement> + Send + Sync>;
+
 pub(crate) struct Startup {
     pub ready: mpsc::SyncSender<Events>,
     pub stop: Arc<AtomicBool>,
     pub defer_window_focus: bool,
+    pub placement_resolver: Option<PlacementResolver>,
 }
 
 pub struct EmbeddedClient {
@@ -772,7 +779,7 @@ impl EmbeddedClient {
         software: bool,
         observer: impl Fn(EmbeddedEvent) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_viewer(address, identity, software, false, observer)
+        Self::start_viewer(address, identity, software, false, None, observer)
     }
 
     /// Start an embedded viewer whose explicitly opened APPs and displays first
@@ -783,7 +790,27 @@ impl EmbeddedClient {
         software: bool,
         observer: impl Fn(EmbeddedEvent) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_viewer(address, identity, software, true, observer)
+        Self::start_viewer(address, identity, software, true, None, observer)
+    }
+
+    /// Start an embedded launcher viewer with a synchronous placement resolver
+    /// so auto-mapped primary windows inherit saved per-topology layouts with
+    /// zero round-trip race.
+    pub fn start_for_launcher_with_placement(
+        address: SocketAddr,
+        identity: PathBuf,
+        software: bool,
+        placement_resolver: PlacementResolver,
+        observer: impl Fn(EmbeddedEvent) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_viewer(
+            address,
+            identity,
+            software,
+            true,
+            Some(placement_resolver),
+            observer,
+        )
     }
 
     fn start_viewer(
@@ -791,6 +818,7 @@ impl EmbeddedClient {
         identity: PathBuf,
         software: bool,
         defer_window_focus: bool,
+        placement_resolver: Option<PlacementResolver>,
         observer: impl Fn(EmbeddedEvent) + Send + 'static,
     ) -> Result<Self> {
         let (ready, initialized) = mpsc::sync_channel(1);
@@ -799,6 +827,7 @@ impl EmbeddedClient {
             ready,
             stop: stop.clone(),
             defer_window_focus,
+            placement_resolver,
         };
         let worker = thread::Builder::new()
             .name("desktop-mapped-viewer".into())

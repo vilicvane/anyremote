@@ -63,6 +63,32 @@ impl Viewer {
             return Ok(());
         }
         if !frame.can_resize {
+            // If a fixed-size window was pre-maximized from a saved app slot
+            // before its real WindowFrame arrived, clear WS_MAXIMIZE while still
+            // hidden (never SW_SHOWNOACTIVATE, which would show the HWND before
+            // the first frame and bypass hidden recentering) so
+            // `resize_native_client` can resize and center it cleanly.
+            if self.state.restored_from_hint.get()
+                // SAFETY: read-only visibility/mode queries on this GUI thread's HWND.
+                && unsafe { !IsWindowVisible(self.hwnd).as_bool() && IsZoomed(self.hwnd).as_bool() }
+            {
+                let prev_exact = self.state.exact_video_resize.replace(true);
+                // SAFETY: updates style of this GUI thread's hidden top-level HWND.
+                unsafe {
+                    let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                    SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_MAXIMIZE.0) as i32);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                self.state.exact_video_resize.set(prev_exact);
+            }
             self.resize_native_client(view, local.size, natural)?;
         } else if previous.is_some_and(|(old, _)| old == frame) {
             // A running viewport request may already be settling. Only a

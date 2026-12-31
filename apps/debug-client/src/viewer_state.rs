@@ -29,6 +29,8 @@ pub(crate) struct NativeState {
     pub(super) mapped_view: Cell<Option<MappedView>>,
     pub(super) frame: Cell<Option<anyremote_session::WindowFrame>>,
     pub(super) preserve_outer_on_first_frame: Cell<bool>,
+    pub(super) restored_from_hint: Cell<bool>,
+    pub(super) skip_layout_persist: Cell<bool>,
     pub(super) window_mode: Cell<Option<anyremote_session::WindowMode>>,
     pub(super) applying_mode: Cell<bool>,
     pub(super) releasing_capture: Cell<bool>,
