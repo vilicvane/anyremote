@@ -2353,8 +2353,20 @@ impl Client {
             }
             Incoming::HintPopupAnchor { window_id, anchor } => {
                 self.views.popup_anchors.insert(window_id, anchor);
+                let window = self
+                    .core
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == window_id)
+                    .cloned();
                 if self.view.window_id == Some(window_id) {
                     self.view.viewer.set_transient_popup_anchor(anchor);
+                    if self.view.configured
+                        && let (Some(att), Some(win)) = (self.view.attachment, window.as_ref())
+                        && win.transient_popup
+                    {
+                        let _ = self.view.viewer.configure_mapping(att, win);
+                    }
                 } else if let Some(slot) = self
                     .views
                     .parked
@@ -2362,6 +2374,12 @@ impl Client {
                     .find(|slot| slot.window_id == Some(window_id))
                 {
                     slot.viewer.set_transient_popup_anchor(anchor);
+                    if slot.configured
+                        && let (Some(att), Some(win)) = (slot.attachment, window.as_ref())
+                        && win.transient_popup
+                    {
+                        let _ = slot.viewer.configure_mapping(att, win);
+                    }
                 }
             }
             Incoming::HintLocalTrayAnchor { local } => {

@@ -69,6 +69,7 @@ pub(crate) use selection_press::SelectionPress;
 mod thumbnail;
 #[path = "viewer_transient_dismiss.rs"]
 mod transient_dismiss;
+pub use transient_dismiss::{ActiveTransientPopup, inspect_visible_transient_popups};
 #[path = "viewer_ui.rs"]
 mod ui;
 pub use ui::Action;
@@ -3061,7 +3062,11 @@ impl Viewer {
             );
         }
         if self.state.transient_popup.get() {
-            transient_dismiss::arm(self.hwnd, self.state.popup.hwnd());
+            transient_dismiss::arm(
+                self.hwnd,
+                self.state.popup.hwnd(),
+                self.state.no_activate_overlay.get(),
+            );
         }
     }
 
@@ -3073,7 +3078,11 @@ impl Viewer {
         };
         self.show_without_mode_intent(command);
         if self.state.transient_popup.get() && command != SW_SHOWMINNOACTIVE {
-            transient_dismiss::arm(self.hwnd, self.state.popup.hwnd());
+            transient_dismiss::arm(
+                self.hwnd,
+                self.state.popup.hwnd(),
+                self.state.no_activate_overlay.get(),
+            );
         }
     }
 
@@ -3215,7 +3224,11 @@ impl Viewer {
             }
         }
         if self.state.transient_popup.get() {
-            transient_dismiss::arm(self.hwnd, self.state.popup.hwnd());
+            transient_dismiss::arm(
+                self.hwnd,
+                self.state.popup.hwnd(),
+                self.state.no_activate_overlay.get(),
+            );
         }
     }
 

@@ -7,17 +7,41 @@
 //! while a transient popup is visible on the viewer's GUI thread and passes
 //! every mouse event through unmodified.
 use super::DISMISS_TRANSIENT_POPUP;
-use std::cell::Cell;
+use std::{cell::Cell, ffi::c_void, sync::Mutex};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, GetWindowRect, HC_ACTION, HHOOK, IsWindow, IsWindowVisible, MSLLHOOKSTRUCT,
-        PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        CallNextHookEx, GA_ROOT, GetAncestor, GetWindowRect, HC_ACTION, HHOOK, IsWindow,
+        IsWindowVisible, MSLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+        WindowFromPoint,
     },
 };
+
+/// Snapshot of a currently visible remote-driven transient popup window
+/// (tray context menu or tray hover flyout) used by local shell bridges to
+/// distinguish genuine popup interaction from ordinary mapped remote windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveTransientPopup {
+    /// Physical screen rect `[left, top, right, bottom]` of the popup root HWND.
+    pub rect: [i32; 4],
+    /// Whether the popup is non-activating (e.g. a tray hover flyout).
+    pub no_activate: bool,
+    /// Whether the queried physical point hits this popup (or its owned sub-popup)
+    /// without being occluded by another top-level window.
+    pub contains_point: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActivePopupRecord {
+    root: isize,
+    owned_popup: isize,
+    no_activate: bool,
+}
+
+static ACTIVE_POPUPS: Mutex<Vec<ActivePopupRecord>> = Mutex::new(Vec::new());
 
 thread_local! {
     static HOOK: Cell<HHOOK> = const { Cell::new(HHOOK(std::ptr::null_mut())) };
@@ -25,9 +49,23 @@ thread_local! {
     static TARGET_POPUP: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
-pub(super) fn arm(root: HWND, owned_popup: HWND) {
+pub(super) fn arm(root: HWND, owned_popup: HWND, no_activate: bool) {
     if root.0.is_null() {
         return;
+    }
+
+    {
+        let mut active = ACTIVE_POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+        let record = ActivePopupRecord {
+            root: root.0 as isize,
+            owned_popup: owned_popup.0 as isize,
+            no_activate,
+        };
+        if let Some(existing) = active.iter_mut().find(|r| r.root == record.root) {
+            *existing = record;
+        } else {
+            active.push(record);
+        }
     }
 
     TARGET_ROOT.set(root);
@@ -51,12 +89,23 @@ pub(super) fn arm(root: HWND, owned_popup: HWND) {
 }
 
 pub(super) fn sync_owned_popup(root: HWND, owned_popup: HWND) {
+    {
+        let mut active = ACTIVE_POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = active.iter_mut().find(|r| r.root == root.0 as isize) {
+            existing.owned_popup = owned_popup.0 as isize;
+        }
+    }
     if TARGET_ROOT.get() == root {
         TARGET_POPUP.set(owned_popup);
     }
 }
 
 pub(super) fn disarm(root: HWND) {
+    if !root.0.is_null() {
+        let mut active = ACTIVE_POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|r| r.root != root.0 as isize);
+    }
+
     if TARGET_ROOT.get() != root {
         return;
     }
@@ -71,6 +120,63 @@ pub(super) fn disarm(root: HWND) {
             let _ = UnhookWindowsHookEx(hook);
         }
     }
+}
+
+/// Inspects currently visible remote-driven transient popup windows against
+/// physical screen point `pt`. Ignores ordinary mapped remote windows and
+/// launcher windows so tray hover-leave detection never mistakes moving onto
+/// another mapped window for staying inside the hover flyout.
+pub fn inspect_visible_transient_popups(pt: [i32; 2]) -> Vec<ActiveTransientPopup> {
+    let snapshot: Vec<ActivePopupRecord> = {
+        let active = ACTIVE_POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+        active.clone()
+    };
+    if snapshot.is_empty() {
+        return Vec::new();
+    }
+
+    let point = POINT { x: pt[0], y: pt[1] };
+    // SAFETY: read-only root window hit-test at the queried physical point.
+    let top_root = unsafe {
+        let hit = WindowFromPoint(point);
+        if hit.0.is_null() {
+            None
+        } else {
+            let root = GetAncestor(hit, GA_ROOT);
+            Some(if root.0.is_null() { hit } else { root })
+        }
+    };
+
+    let mut out = Vec::with_capacity(snapshot.len());
+    for entry in snapshot {
+        let root = HWND(entry.root as *mut c_void);
+        let owned = HWND(entry.owned_popup as *mut c_void);
+        // SAFETY: read-only liveness, visibility, rect, and region checks on
+        // registered popup HWNDs owned by this process.
+        unsafe {
+            if !IsWindow(Some(root)).as_bool() || !IsWindowVisible(root).as_bool() {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(root, &mut rect).is_err() {
+                continue;
+            }
+            let in_root = point_in_rect(point, rect);
+            let in_owned = !owned.0.is_null()
+                && IsWindow(Some(owned)).as_bool()
+                && IsWindowVisible(owned).as_bool()
+                && point_in_popup_window(owned, point);
+            let not_occluded = top_root.is_none()
+                || top_root == Some(root)
+                || (!owned.0.is_null() && top_root == Some(owned));
+            out.push(ActiveTransientPopup {
+                rect: [rect.left, rect.top, rect.right, rect.bottom],
+                no_activate: entry.no_activate,
+                contains_point: (in_root || in_owned) && not_occluded,
+            });
+        }
+    }
+    out
 }
 
 fn is_dismiss_mouse_message(message: u32) -> bool {
@@ -301,11 +407,27 @@ mod tests {
             POINT { x: 500, y: 500 }
         ));
 
-        // Arm/disarm hook lifecycle cleans up completely.
-        arm(root.0, sub.0);
+        // Arm/disarm hook lifecycle cleans up completely and updates the
+        // cross-thread visible transient popup registry.
+        assert!(inspect_visible_transient_popups([-9_950, -9_900]).is_empty());
+
+        arm(root.0, sub.0, true);
         assert_eq!(TARGET_ROOT.get(), root.0);
         assert_eq!(TARGET_POPUP.get(), sub.0);
         assert!(!HOOK.get().0.is_null());
+
+        let inside = inspect_visible_transient_popups([-9_950, -9_900]);
+        assert_eq!(inside.len(), 1);
+        assert!(inside[0].no_activate);
+        assert!(inside[0].contains_point);
+
+        let inside_sub = inspect_visible_transient_popups([-9_850, -9_970]);
+        assert_eq!(inside_sub.len(), 1);
+        assert!(inside_sub[0].contains_point);
+
+        let outside = inspect_visible_transient_popups([500, 500]);
+        assert_eq!(outside.len(), 1);
+        assert!(!outside[0].contains_point);
 
         // Disarming a different HWND does not clear the active target.
         disarm(sub.0);
@@ -315,6 +437,7 @@ mod tests {
         assert!(TARGET_ROOT.get().0.is_null());
         assert!(TARGET_POPUP.get().0.is_null());
         assert!(HOOK.get().0.is_null());
+        assert!(inspect_visible_transient_popups([-9_950, -9_900]).is_empty());
 
         // SAFETY: hide before drop and restore original DPI awareness.
         unsafe {

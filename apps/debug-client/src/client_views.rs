@@ -170,10 +170,22 @@ impl Views {
         &mut self,
         window: &anyremote_session::WindowInfo,
     ) -> Option<crate::embedded::PopupAnchor> {
-        if let Some(anchor) = self.popup_anchors.remove(&window.window_id) {
+        Self::resolve_popup_anchor_from(
+            &mut self.popup_anchors,
+            self.last_local_tray_anchor,
+            window,
+        )
+    }
+
+    fn resolve_popup_anchor_from(
+        popup_anchors: &mut std::collections::HashMap<u64, crate::embedded::PopupAnchor>,
+        last_local_tray_anchor: Option<([i32; 2], Instant)>,
+        window: &anyremote_session::WindowInfo,
+    ) -> Option<crate::embedded::PopupAnchor> {
+        if let Some(anchor) = popup_anchors.remove(&window.window_id) {
             return Some(anchor);
         }
-        if let Some((local, recorded_at)) = self.last_local_tray_anchor
+        if let Some((local, recorded_at)) = last_local_tray_anchor
             && recorded_at.elapsed() <= std::time::Duration::from_secs(3)
         {
             return Some(crate::embedded::PopupAnchor {
@@ -1045,6 +1057,26 @@ impl Client {
                     .iter()
                     .find(|window| Some(window.window_id) == attachment.target.window_id())
                 {
+                    if window.transient_popup {
+                        let remote_anchor_updated = window.popup_anchor_remote.is_some()
+                            && view
+                                .viewer
+                                .transient_popup_anchor()
+                                .is_none_or(|a| a.remote != window.popup_anchor_remote);
+                        if (!view.configured
+                            || remote_anchor_updated
+                            || self.views.popup_anchors.contains_key(&window.window_id))
+                            && let Some(anchor) = Views::resolve_popup_anchor_from(
+                                &mut self.views.popup_anchors,
+                                self.views.last_local_tray_anchor,
+                                window,
+                            )
+                        {
+                            view.viewer.set_transient_popup_anchor(anchor);
+                            view.viewer.configure_mapping(attachment.id, window)?;
+                            view.configured = true;
+                        }
+                    }
                     view.viewer.sync_source_frame(window)?;
                     if view.related_dragging
                         && let Some(rect) = self
@@ -1145,7 +1177,13 @@ impl Client {
                 .find(|w| attachment.target.window_id() == Some(w.window_id))
             {
                 if !view.configured {
-                    if window.floating_overlay {
+                    if window.transient_popup {
+                        if let Some(anchor) = self.views.resolve_popup_anchor(window) {
+                            view.viewer.set_transient_popup_anchor(anchor);
+                        }
+                        view.viewer.configure_mapping(attachment.id, window)?;
+                        view.configured = true;
+                    } else if window.floating_overlay {
                         let work = view.viewer.work_area_rect().unwrap_or([0, 0, 1920, 1080]);
                         let extent =
                             crate::viewport::local_client_extent(window, view.viewer.window_dpi());

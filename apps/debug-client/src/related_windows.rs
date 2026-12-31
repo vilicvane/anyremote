@@ -162,11 +162,17 @@ impl RelatedWindows {
     }
 
     pub fn opening_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
+        if window.transient_popup {
+            return None;
+        }
         self.is_opening(Some(window.window_id)).then_some(())?;
         self.project_origin(window)
     }
 
     pub fn project_origin(&self, window: &WindowInfo) -> Option<[i32; 2]> {
+        if window.transient_popup {
+            return None;
+        }
         if self.workspace_displays
             && (!window.floating_overlay
                 || self.born_on_twin(window)
@@ -1351,5 +1357,30 @@ mod placement_tests {
             related.expects(61),
             "explicit user-triggered tray menu must still open for blacklisted app"
         );
+    }
+
+    #[test]
+    fn transient_popup_never_uses_related_windows_opening_origin() {
+        let mut related = RelatedWindows {
+            workspace_displays: true,
+            workspace_origin: [0, 0],
+            opening: Some(80),
+            ..Default::default()
+        };
+
+        let mut ordinary = crate::test_support::window(false, 8);
+        ordinary.window_id = 80;
+        ordinary.app_id = 8;
+        ordinary.geometry.client = [1800, 1400, 2380, 1816];
+        assert_eq!(related.opening_origin(&ordinary), Some([1800, 1400]));
+        assert_eq!(related.project_origin(&ordinary), Some([1800, 1400]));
+
+        let mut tray_menu = ordinary.clone();
+        tray_menu.transient_popup = true;
+        tray_menu.popup_anchor_remote = Some([2076, 1872]);
+        assert_eq!(related.opening_origin(&tray_menu), None);
+        assert_eq!(related.project_origin(&tray_menu), None);
+
+        related.opening = None;
     }
 }
