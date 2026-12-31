@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use anyremote_text::{Operation, Reply};
 use anyremote_windows_control::TrackedWindow;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashSet,
     mem::transmute,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -18,7 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom};
+use windows::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom, GlobalGetAtomNameW};
 use windows::{
     Win32::{
         Foundation::*,
@@ -43,9 +44,57 @@ pub(crate) fn unique() -> Result<[u64; 2]> {
     let value = guid.to_u128();
     Ok([(value >> 64) as u64, value as u64])
 }
+/// High-16-bit tag placed in `SendMessageTimeoutW` `LPARAM` to pass a numeric
+/// request slot directly without allocating any Windows session Global Atom.
+/// Disjoint from all valid Win32 Global Atoms (`0x0000..=0xFFFF`) and positive
+/// in both 32-bit WoW64 signed `LPARAM` (`i32`) and 64-bit `LPARAM`.
+pub(crate) const DIRECT_SLOT_TAG: u32 = 0x4152_0000;
+
+pub(crate) fn encode_direct_slot_lparam(slot: u16) -> LPARAM {
+    LPARAM((DIRECT_SLOT_TAG | u32::from(slot)) as isize)
+}
+
+pub(crate) fn request_mapping_name(sender_pid: u32, slot: u16) -> String {
+    format!("Local\\AnyRemote.Text.{sender_pid}.s{slot}")
+}
+
+/// Decodes the shared-memory mapping name from an incoming `WH_CALLWNDPROC`
+/// message. Prefers zero-atom direct slot encoding (`DIRECT_SLOT_TAG | slot`)
+/// and falls back to `GlobalGetAtomNameW` for pre-upgrade legacy interoperability.
+pub(crate) fn decode_dispatch_mapping_name(sender_pid: u32, lparam: LPARAM) -> Option<String> {
+    let raw = lparam.0 as u32;
+    if (raw & 0xFFFF_0000) == DIRECT_SLOT_TAG {
+        let slot = (raw & 0xFFFF) as u16;
+        return Some(request_mapping_name(sender_pid, slot));
+    }
+    if raw == 0 || raw > u32::from(u16::MAX) {
+        return None;
+    }
+    let mut name = [0u16; 256];
+    // SAFETY: reads the legacy Global Atom string into our stack buffer.
+    let len = unsafe { GlobalGetAtomNameW(raw as u16, &mut name) };
+    if len == 0 {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name[..len as usize]);
+    name.starts_with(&format!("Local\\AnyRemote.Text.{sender_pid}."))
+        .then_some(name)
+}
+
+struct SlotEntry {
+    slot: u16,
+    name: String,
+    /// Optional lazily allocated legacy Global Atom cached across clean slot
+    /// reuses for pre-upgrade already-running processes whose loaded TIP DLL
+    /// predates `DIRECT_SLOT_TAG`. Keeping clean atoms cached avoids repeated
+    /// `GlobalAddAtomW` / `GlobalDeleteAtom` cycles that trigger Windows 11's
+    /// kernel atom allocation burst limit (`ERROR_NOT_ENOUGH_MEMORY` / `0x80070008`).
+    legacy_atom: Option<u16>,
+}
+
 struct SlotPool {
-    next: u32,
-    free: Vec<u32>,
+    next: u16,
+    free: Vec<SlotEntry>,
 }
 
 static REQUEST_SLOTS: Mutex<SlotPool> = Mutex::new(SlotPool {
@@ -53,66 +102,169 @@ static REQUEST_SLOTS: Mutex<SlotPool> = Mutex::new(SlotPool {
     free: Vec::new(),
 });
 
-fn acquire_request_slot() -> u32 {
+/// Bounded set of live target PIDs known to have an older pre-upgrade TIP DLL
+/// mapped in memory that only decodes legacy Global Atom `LPARAM` values.
+static LEGACY_ATOM_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+fn is_legacy_atom_pid(pid: u32) -> bool {
+    let guard = LEGACY_ATOM_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|set| set.contains(&pid))
+}
+
+fn mark_legacy_atom_pid(pid: u32) {
+    let mut guard = LEGACY_ATOM_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if set.len() >= 256 {
+        set.clear();
+    }
+    set.insert(pid);
+}
+
+fn acquire_request_slot() -> SlotEntry {
     let mut pool = REQUEST_SLOTS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let Some(slot) = pool.free.pop() {
-        return slot;
+    if let Some(entry) = pool.free.pop() {
+        return entry;
     }
     let slot = pool.next;
     pool.next = pool.next.wrapping_add(1);
-    slot
-}
-
-fn release_request_slot(slot: u32) {
-    let mut pool = REQUEST_SLOTS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if pool.free.len() < 64 && !pool.free.contains(&slot) {
-        pool.free.push(slot);
+    SlotEntry {
+        slot,
+        name: request_mapping_name(std::process::id(), slot),
+        legacy_atom: None,
     }
 }
 
-struct RequestAtom {
-    slot: u32,
-    name: String,
-    atom: u16,
+fn release_request_slot(entry: SlotEntry, tainted: bool) {
+    if tainted {
+        if let Some(atom) = entry.legacy_atom {
+            // SAFETY: `atom` was allocated by `GlobalAddAtomW` for this slot.
+            unsafe {
+                let _ = GlobalDeleteAtom(atom);
+            }
+        }
+        return;
+    }
+    let evicted = {
+        let mut pool = REQUEST_SLOTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pool.free.len() < 64 {
+            pool.free.push(entry);
+            None
+        } else {
+            entry.legacy_atom
+        }
+    };
+    if let Some(atom) = evicted {
+        // SAFETY: `atom` was allocated by `GlobalAddAtomW` for this evicted slot.
+        unsafe {
+            let _ = GlobalDeleteAtom(atom);
+        }
+    }
+}
+
+/// Releases any idle cached legacy Global Atoms held for pre-upgrade TIP DLL
+/// compatibility (called when the last remote session ends or host shuts down).
+pub(crate) fn release_cached_atoms() {
+    let atoms: Vec<u16> = {
+        let mut pool = REQUEST_SLOTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pool.free
+            .iter_mut()
+            .filter_map(|entry| entry.legacy_atom.take())
+            .collect()
+    };
+    for atom in atoms {
+        // SAFETY: each cached atom was allocated by `GlobalAddAtomW` in this process.
+        unsafe {
+            let _ = GlobalDeleteAtom(atom);
+        }
+    }
+}
+
+fn allocate_legacy_atom(name: &str) -> Result<u16> {
+    let wide_name = wide(name);
+    let backoffs = [
+        Duration::from_millis(40),
+        Duration::from_millis(120),
+        Duration::from_millis(250),
+    ];
+    let mut attempt = 0usize;
+    loop {
+        // SAFETY: `wide_name` is NUL-terminated and stays alive for GlobalAddAtomW.
+        let atom = unsafe { GlobalAddAtomW(PCWSTR(wide_name.as_ptr())) };
+        if atom != 0 {
+            return Ok(atom);
+        }
+        let os_err = windows::core::Error::from_thread();
+        let is_transient_oom = os_err.code() == ERROR_NOT_ENOUGH_MEMORY.to_hresult();
+        if is_transient_oom && attempt < backoffs.len() {
+            std::thread::sleep(backoffs[attempt]);
+            attempt += 1;
+            continue;
+        }
+        anyhow::bail!("allocate text request atom: {os_err}");
+    }
+}
+
+struct RequestSlot {
+    entry: Option<SlotEntry>,
     tainted: bool,
 }
 
-impl RequestAtom {
-    fn allocate() -> Result<Self> {
-        let slot = acquire_request_slot();
-        let name = format!("Local\\AnyRemote.Text.{}.s{slot}", std::process::id());
-        let wide_name = wide(&name);
-        // SAFETY: `wide_name` is NUL-terminated and stays alive for GlobalAddAtomW.
-        let atom = unsafe { GlobalAddAtomW(PCWSTR(wide_name.as_ptr())) };
-        if atom == 0 {
-            let os_err = windows::core::Error::from_thread();
-            release_request_slot(slot);
-            anyhow::bail!("allocate text request atom: {os_err}");
-        }
-        Ok(Self {
-            slot,
-            name,
-            atom,
+impl RequestSlot {
+    fn acquire() -> Self {
+        Self {
+            entry: Some(acquire_request_slot()),
             tainted: false,
-        })
+        }
+    }
+
+    fn slot(&self) -> u16 {
+        self.entry.as_ref().expect("active request slot").slot
+    }
+
+    fn name(&self) -> &str {
+        &self.entry.as_ref().expect("active request slot").name
+    }
+
+    fn lparam(&mut self, use_legacy_atom: bool) -> Result<LPARAM> {
+        if !use_legacy_atom {
+            return Ok(encode_direct_slot_lparam(self.slot()));
+        }
+        let entry = self.entry.as_mut().expect("active request slot");
+        if let Some(atom) = entry.legacy_atom {
+            return Ok(LPARAM(atom as isize));
+        }
+        let atom = allocate_legacy_atom(&entry.name)?;
+        entry.legacy_atom = Some(atom);
+        Ok(LPARAM(atom as isize))
     }
 }
 
-impl Drop for RequestAtom {
+impl Drop for RequestSlot {
     fn drop(&mut self) {
-        // SAFETY: `self.atom` was allocated by GlobalAddAtomW in RequestAtom::allocate.
-        unsafe {
-            let _ = GlobalDeleteAtom(self.atom);
-        }
-        if !self.tainted {
-            release_request_slot(self.slot);
+        if let Some(entry) = self.entry.take() {
+            release_request_slot(entry, self.tainted);
         }
     }
 }
+
+#[derive(Debug)]
+struct AttachUnclaimedError;
+
+impl std::fmt::Display for AttachUnclaimedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "text hook did not receive attach command (hook injection blocked or access denied)",
+        )
+    }
+}
+
+impl std::error::Error for AttachUnclaimedError {}
 
 const X86_TIP_DLL_NAME: &str = "anyremote_windows_text_tip_x86.dll";
 const X86_HOOK_HELPER_NAME: &str = "anyremote-windows-text-service-x86.exe";
@@ -256,7 +408,8 @@ pub(crate) struct Bridge {
     marker_value: u64,
     stop: HANDLE,
     timeout: Duration,
-    request_atom: RefCell<Option<RequestAtom>>,
+    use_legacy_atom: Cell<bool>,
+    request_slot: RefCell<Option<RequestSlot>>,
 }
 
 /// Returns the currently focused child/root HWND, PID, and UI thread inside
@@ -490,6 +643,7 @@ impl Bridge {
             let marker_name = "AnyRemote.Text.Target.v1".to_owned();
             let marker = wide(&marker_name);
             let marker_value = target_marker_value(lease[0]);
+            let known_legacy = is_legacy_atom_pid(dispatch_pid);
             let this = Self {
                 target,
                 dispatch_hwnd,
@@ -501,7 +655,8 @@ impl Bridge {
                 marker_value,
                 stop: shared.revoke_event(),
                 timeout,
-                request_atom: RefCell::new(None),
+                use_legacy_atom: Cell::new(known_legacy),
+                request_slot: RefCell::new(None),
             };
             this.target.validate()?;
             shared.set_target_thread(target_thread);
@@ -511,15 +666,27 @@ impl Bridge {
                 Some(HANDLE(marker_value as usize as *mut _)),
             )?;
             this.target.validate()?;
-            let reply = this.command(
-                Command::Attach {
-                    notice: notice.into(),
-                    lease,
-                    marker: marker_name,
-                    value: marker_value,
-                },
-                Some(dispatched),
-            )?;
+            let make_attach = || Command::Attach {
+                notice: notice.into(),
+                lease,
+                marker: marker_name.clone(),
+                value: marker_value,
+            };
+            let reply = match this.command(make_attach(), Some(dispatched)) {
+                Ok(reply) => reply,
+                Err(error)
+                    if !known_legacy && error.downcast_ref::<AttachUnclaimedError>().is_some() =>
+                {
+                    // Target process may still hold a pre-upgrade TIP DLL that
+                    // only understands legacy Global Atom `LPARAM` values.
+                    // Retry once with the process-lifetime cached slot atom.
+                    this.use_legacy_atom.set(true);
+                    let reply = this.command(make_attach(), Some(dispatched))?;
+                    mark_legacy_atom_pid(dispatch_pid);
+                    reply
+                }
+                Err(error) => return Err(error),
+            };
             Ok((this, reply))
         }
     }
@@ -536,20 +703,22 @@ impl Bridge {
     pub(crate) fn detach(&self) -> Result<Reply> {
         self.command(Command::Detach { lease: self.lease }, None)
     }
-    fn ensure_request_atom(&self, force_fresh: bool) -> Result<(String, u16)> {
-        let mut slot = self.request_atom.borrow_mut();
+    fn ensure_request_slot(&self, force_fresh: bool) -> Result<(String, LPARAM)> {
+        let mut slot = self.request_slot.borrow_mut();
         if force_fresh && let Some(prev) = slot.as_mut() {
             prev.tainted = true;
         }
         if force_fresh || slot.is_none() {
-            *slot = Some(RequestAtom::allocate()?);
+            *slot = Some(RequestSlot::acquire());
         }
-        let active = slot.as_ref().expect("request atom populated");
-        Ok((active.name.clone(), active.atom))
+        let active = slot.as_mut().expect("request slot populated");
+        let name = active.name().to_owned();
+        let lparam = active.lparam(self.use_legacy_atom.get())?;
+        Ok((name, lparam))
     }
 
-    fn taint_request_atom(&self) {
-        let mut slot = self.request_atom.borrow_mut();
+    fn taint_request_slot(&self) {
+        let mut slot = self.request_slot.borrow_mut();
         if let Some(prev) = slot.as_mut() {
             prev.tainted = true;
         }
@@ -560,15 +729,16 @@ impl Bridge {
         let deadline = Instant::now() + self.timeout;
         self.target.validate()?;
 
-        // Reuse one short pre-allocated Global Atom per live Bridge so steady-state
-        // text observation and composition allocate zero additional session atoms.
-        // If a prior timed-out target still holds the mapping open, rotate to a fresh slot.
-        let (mapping, atom) = {
+        // Prefer zero-atom direct slot encoding (`DIRECT_SLOT_TAG | slot`) for
+        // updated TIP DLLs, or reuse one process-lifetime cached Global Atom
+        // for pre-upgrade already-running apps. If a prior timed-out target
+        // still holds the mapping open, rotate to a fresh slot.
+        let (mapping, lparam) = {
             let mut attempt = 0u8;
             loop {
-                let (name, atom) = self.ensure_request_atom(attempt > 0)?;
+                let (name, lparam) = self.ensure_request_slot(attempt > 0)?;
                 match Mapping::create(&name, self.pid, self.tid, &command) {
-                    Ok(mapping) => break (mapping, atom),
+                    Ok(mapping) => break (mapping, lparam),
                     Err(error)
                         if attempt < 4
                             && (error.to_string().contains("IME event collision")
@@ -581,8 +751,8 @@ impl Bridge {
             }
         };
 
-        // SAFETY: the atom identifies an owned mapping, never a cross-process
-        // pointer. The target opens its own mapping before returning dispatch.
+        // SAFETY: `lparam` encodes an owned numeric slot or legacy atom, never a
+        // cross-process pointer. The target opens its own mapping before returning.
         unsafe {
             if !matches!(command, Command::Detach { .. }) {
                 let status = WaitForSingleObject(self.stop, 0);
@@ -604,7 +774,7 @@ impl Bridge {
                 self.dispatch_hwnd,
                 message(),
                 WPARAM(std::process::id() as usize),
-                LPARAM(atom as isize),
+                lparam,
                 SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -622,7 +792,7 @@ impl Bridge {
                         dispatched.store(true, Ordering::Release);
                     }
                 }
-                self.taint_request_atom();
+                self.taint_request_slot();
                 if error != ERROR_SUCCESS {
                     return Err(windows::core::Error::from_hresult(error.to_hresult()).into());
                 }
@@ -633,9 +803,9 @@ impl Bridge {
             // previously loaded (v2) TIP DLLs execute `attach()` synchronously
             // and write a response before returning. If neither claimed nor
             // responded on `Attach` (for example Windows blocked unsigned hook
-            // injection into an elevated or protected process), seal the
-            // mapping as cancelled so the caller falls back cleanly instead of
-            // stalling 3 seconds and quarantining the host with `OutcomeUnknown`.
+            // injection into an elevated or protected process, or an older DLL
+            // ignored `DIRECT_SLOT_TAG`), seal the mapping as cancelled so the
+            // caller either retries via legacy atom or falls back cleanly.
             //
             // Do NOT apply this check to `Command::Invoke` or `Command::Detach`:
             // `Bridge::attach` has already proven the hook is injected, and
@@ -647,10 +817,7 @@ impl Bridge {
                 && !mapping.has_response()
                 && mapping.try_cancel_unclaimed()
             {
-                self.taint_request_atom();
-                anyhow::bail!(
-                    "text hook did not receive attach command (hook injection blocked or access denied)"
-                );
+                return Err(AttachUnclaimedError.into());
             }
             if let Some(dispatched) = dispatched {
                 dispatched.store(true, Ordering::Release);
@@ -662,15 +829,15 @@ impl Bridge {
             deadline.saturating_duration_since(Instant::now()),
         );
         if reply.is_err() {
-            self.taint_request_atom();
+            self.taint_request_slot();
         }
         reply
     }
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
-        // Drop the reusable request atom before releasing the hook and module.
-        self.request_atom.borrow_mut().take();
+        // Release the reusable request slot before releasing the hook and module.
+        self.request_slot.borrow_mut().take();
         // SAFETY: only this exact lease marker is removed; the hook owner
         // drops immediately after this body. No synchronous target callback occurs here.
         unsafe {
@@ -740,25 +907,70 @@ mod tests {
     }
 
     #[test]
-    fn request_atom_reuses_released_slot_and_retires_tainted_slot() {
-        let first = RequestAtom::allocate().expect("allocate first request atom");
-        let first_slot = first.slot;
+    fn direct_slot_lparam_roundtrips_without_global_atoms_and_stays_disjoint_from_win32_atoms() {
+        let sender_pid = 125_176u32;
+        for slot in [0u16, 1, 7, 42, 0xFFFF] {
+            let lp = encode_direct_slot_lparam(slot);
+            // Must fit as a positive 32-bit signed LPARAM for WoW64 x86 targets
+            // and never collide with Win32 Global Atoms (`0x0000..=0xFFFF`).
+            let raw32 = lp.0 as u32;
+            assert!(raw32 > u32::from(u16::MAX));
+            assert!((raw32 as i32) > 0);
+            assert_eq!(
+                decode_dispatch_mapping_name(sender_pid, lp).as_deref(),
+                Some(request_mapping_name(sender_pid, slot).as_str())
+            );
+        }
+        assert_eq!(decode_dispatch_mapping_name(sender_pid, LPARAM(0)), None);
+        assert_eq!(
+            decode_dispatch_mapping_name(sender_pid, LPARAM(0x1234_0001)),
+            None
+        );
+    }
+
+    #[test]
+    fn request_slot_caches_legacy_atom_across_clean_reuses_and_retires_tainted_slot() {
+        let mut first = RequestSlot::acquire();
+        let first_slot = first.slot();
         assert!(
             first
-                .name
+                .name()
                 .starts_with(&format!("Local\\AnyRemote.Text.{}.", std::process::id()))
+        );
+        // Zero-atom direct encoding never allocates a legacy atom.
+        let direct_lp = first.lparam(false).unwrap();
+        assert_eq!(direct_lp, encode_direct_slot_lparam(first_slot));
+        assert!(first.entry.as_ref().unwrap().legacy_atom.is_none());
+
+        // Legacy fallback allocates one Global Atom once and reuses the exact
+        // same cached atom across 100 clean release/acquire cycles with zero
+        // GlobalAddAtomW / GlobalDeleteAtom churn (preventing Win11 0x80070008).
+        let legacy_lp = first.lparam(true).unwrap();
+        assert!(legacy_lp.0 > 0 && legacy_lp.0 <= u16::MAX as isize);
+        assert_eq!(
+            decode_dispatch_mapping_name(std::process::id(), legacy_lp).as_deref(),
+            Some(first.name())
         );
         drop(first);
 
-        let reused = RequestAtom::allocate().expect("reuse clean request slot");
-        assert_eq!(reused.slot, first_slot);
-        let mut tainted = reused;
+        for _ in 0..100 {
+            let mut reused = RequestSlot::acquire();
+            assert_eq!(reused.slot(), first_slot);
+            assert_eq!(reused.lparam(true).unwrap(), legacy_lp);
+            drop(reused);
+        }
+
+        // Tainting retires the slot and rotates to a fresh slot on next acquire.
+        let mut tainted = RequestSlot::acquire();
+        assert_eq!(tainted.slot(), first_slot);
         tainted.tainted = true;
         drop(tainted);
 
-        let rotated = RequestAtom::allocate().expect("rotate away from tainted slot");
-        assert_ne!(rotated.slot, first_slot);
+        let rotated = RequestSlot::acquire();
+        assert_ne!(rotated.slot(), first_slot);
         drop(rotated);
+
+        release_cached_atoms();
     }
 
     #[test]

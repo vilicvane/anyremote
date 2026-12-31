@@ -1,7 +1,7 @@
 //! Apartment-thread TSF service. Network waits never run on an APP's UI thread.
 use crate::{
     CLSID, PROFILE,
-    bridge::message,
+    bridge::{decode_dispatch_mapping_name, message},
     fault::{classify, classify_any, error as domain, model as model_error},
     ipc::{Command, Mapping, wide},
 };
@@ -13,7 +13,6 @@ use std::{
     rc::{Rc, Weak},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
 use windows::{
     Win32::{
         Foundation::*,
@@ -2924,15 +2923,8 @@ pub unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         if code >= 0 && lp.0 != 0 {
             let c = &*(lp.0 as *const CWPSTRUCT);
-            let mut name = [0u16; 256];
-            let name_len = if c.message == message() {
-                GlobalGetAtomNameW(c.lParam.0 as u16, &mut name)
-            } else {
-                0
-            };
-            let name = String::from_utf16_lossy(&name[..name_len as usize]);
             if c.message == message()
-                && name.starts_with(&format!("Local\\AnyRemote.Text.{}.", c.wParam.0 as u32))
+                && let Some(name) = decode_dispatch_mapping_name(c.wParam.0 as u32, c.lParam)
                 && let Ok(mapping) = Mapping::open(&name)
             {
                 let command = mapping.command(c.wParam.0 as u32);
