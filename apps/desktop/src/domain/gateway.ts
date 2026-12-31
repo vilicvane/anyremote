@@ -106,6 +106,7 @@ export interface ClientGateway {
   setMicrophone?(token: string, enabled: boolean): Promise<void>;
   setSessionAudio?(backendId: string, enabled: boolean): Promise<void>;
   setSessionMicrophone?(backendId: string, enabled: boolean): Promise<void>;
+  setWindowAutoMapIgnored?(windowId: string, ignored: boolean): Promise<void>;
   setTrayIconMapped?(iconId: string, mapped: boolean): Promise<void>;
   activateTrayIcon?(
     iconId: string,

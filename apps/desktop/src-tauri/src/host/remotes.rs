@@ -273,6 +273,12 @@ impl Remotes {
         }
     }
 
+    pub fn set_ignored_auto_map_apps(&mut self, id: &str, apps: Vec<String>) {
+        if let Ok(entry) = self.entry_mut(id) {
+            entry.config.ignored_auto_map_apps = apps;
+        }
+    }
+
     pub fn set_allow_audio(
         &mut self,
         id: &str,

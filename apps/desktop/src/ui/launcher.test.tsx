@@ -2717,4 +2717,39 @@ describe('online pairing and unified local server panel', () => {
       }),
     );
   });
+
+  it('opens window actions via mouse ellipsis button and toggles auto-map blacklist', async () => {
+    const { user, gateway, replace } = await setup();
+    const toggleSpy = vi.spyOn(gateway, 'setWindowAutoMapIgnored');
+    const base = await gateway.snapshot();
+    replace({
+      ...base,
+      windows: base.windows.map((win, index) =>
+        index === 0 ? { ...win, autoMapIgnored: false } : win,
+      ),
+    });
+    const firstWindow = base.windows[0]!;
+    const menuBtn = screen.getByRole('button', {
+      name: `${firstWindow.title}的操作菜单`,
+    });
+    await user.click(menuBtn);
+    const ignoreBtn = await screen.findByRole('button', {
+      name: '不自动映射此应用',
+    });
+    await user.click(ignoreBtn);
+    expect(toggleSpy).toHaveBeenCalledWith(firstWindow.id, true);
+
+    replace({
+      ...base,
+      revision: base.revision + 2,
+      windows: base.windows.map((win, index) =>
+        index === 0 ? { ...win, autoMapIgnored: true } : win,
+      ),
+    });
+    const allowBtn = await screen.findByRole('button', {
+      name: '恢复自动映射',
+    });
+    await user.click(allowBtn);
+    expect(toggleSpy).toHaveBeenCalledWith(firstWindow.id, false);
+  });
 });

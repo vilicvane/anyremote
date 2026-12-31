@@ -61,6 +61,7 @@ pub(crate) struct RemoteConfig {
     pub(crate) temporary: bool,
     pub(crate) appearance: crate::profiles::RemoteAppearance,
     pub(crate) mapped_tray_icons: Vec<String>,
+    pub(crate) ignored_auto_map_apps: Vec<String>,
     pub(crate) allow_audio: bool,
     pub(crate) allow_microphone: bool,
 }
@@ -81,6 +82,7 @@ impl RemoteConfig {
             temporary: false,
             appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
+            ignored_auto_map_apps: Vec::new(),
             allow_audio: true,
             allow_microphone: true,
         }
@@ -93,6 +95,11 @@ impl RemoteConfig {
 
     pub(crate) fn with_mapped_tray_icons(mut self, mapped_tray_icons: Vec<String>) -> Self {
         self.mapped_tray_icons = mapped_tray_icons;
+        self
+    }
+
+    pub(crate) fn with_ignored_auto_map_apps(mut self, ignored_auto_map_apps: Vec<String>) -> Self {
+        self.ignored_auto_map_apps = ignored_auto_map_apps;
         self
     }
 
@@ -147,6 +154,7 @@ impl RemoteConfig {
             temporary: true,
             appearance: Default::default(),
             mapped_tray_icons: Vec::new(),
+            ignored_auto_map_apps: Vec::new(),
             allow_audio: true,
             allow_microphone: true,
         }))
@@ -180,10 +188,13 @@ impl RemoteConfig {
 
     #[cfg(test)]
     fn project(&self, attempt: Attempt, source: &EmbeddedDirectory) -> Directory {
+        let ignored: std::collections::BTreeSet<String> =
+            self.ignored_auto_map_apps.iter().cloned().collect();
         self.project_state(
             attempt,
             source,
             &std::collections::BTreeSet::new(),
+            &ignored,
             None,
             self.allow_audio,
             self.allow_microphone,
@@ -197,21 +208,26 @@ impl RemoteConfig {
         source: &EmbeddedDirectory,
         enabled_tray_icons: &std::collections::BTreeSet<String>,
     ) -> Directory {
+        let ignored: std::collections::BTreeSet<String> =
+            self.ignored_auto_map_apps.iter().cloned().collect();
         self.project_state(
             attempt,
             source,
             enabled_tray_icons,
+            &ignored,
             None,
             self.allow_audio,
             self.allow_microphone,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_state(
         &self,
         attempt: Attempt,
         source: &EmbeddedDirectory,
         enabled_tray_icons: &std::collections::BTreeSet<String>,
+        ignored_auto_map_apps: &std::collections::BTreeSet<String>,
         presented_attachments: Option<&std::collections::BTreeSet<u64>>,
         session_audio_allowed: bool,
         session_mic_allowed: bool,
@@ -290,6 +306,8 @@ impl RemoteConfig {
                 });
             }
             let aspect_size = window_aspect_size(info.minimized, info.mode, info.geometry.window);
+            let auto_map_ignored = anyremote_debug_client::auto_map_app_key(info)
+                .map(|key| ignored_auto_map_apps.contains(&key));
             directory.windows.push(RemoteWindow {
                 id,
                 application_id: app.id.clone(),
@@ -300,6 +318,7 @@ impl RemoteConfig {
                 },
                 subtitle: String::new(),
                 opening: is_opening,
+                auto_map_ignored,
                 thumbnail: None,
                 progress: None,
                 aspect_size,
@@ -508,6 +527,9 @@ struct Observation {
     /// User's persisted opt-in set of remote tray icon IDs; preserved across
     /// disconnects, reconnects, and temporary remote app restarts.
     desired_tray_icons: std::collections::BTreeSet<String>,
+    /// User's persisted auto-map blacklist of stable application keys; preserved
+    /// across disconnects and reconnects.
+    ignored_auto_map_apps: std::collections::BTreeSet<String>,
     /// Currently active subset (`desired_tray_icons ∩ live source.tray_icons`),
     /// cleared immediately when offline or restricted (Record 98).
     enabled_tray_icons: std::collections::BTreeSet<String>,
@@ -700,6 +722,7 @@ impl Observer {
                         self.attempt,
                         source,
                         &observed.enabled_tray_icons,
+                        &observed.ignored_auto_map_apps,
                         Some(&observed.presented_attachments),
                         observed.session_audio_allowed,
                         observed.session_mic_allowed,
@@ -986,6 +1009,7 @@ impl Observer {
                     self.attempt,
                     &source,
                     &observed.enabled_tray_icons,
+                    &observed.ignored_auto_map_apps,
                     Some(&observed.presented_attachments),
                     observed.session_audio_allowed,
                     observed.session_mic_allowed,
@@ -1717,6 +1741,8 @@ impl RemoteSession {
         let runtime = Arc::new(Mutex::default());
         let initial_desired: std::collections::BTreeSet<String> =
             config.mapped_tray_icons.iter().cloned().collect();
+        let initial_ignored: std::collections::BTreeSet<String> =
+            config.ignored_auto_map_apps.iter().cloned().collect();
         let initial_allow_audio = config.allow_audio;
         let initial_allow_microphone = config.allow_microphone;
         let observer = Arc::new(Observer {
@@ -1727,6 +1753,7 @@ impl RemoteSession {
             runtime: Arc::downgrade(&runtime),
             observed: Mutex::new(Observation {
                 desired_tray_icons: initial_desired,
+                ignored_auto_map_apps: initial_ignored,
                 session_audio_allowed: initial_allow_audio,
                 session_mic_allowed: initial_allow_microphone,
                 active_topology: crate::window_layout_store::current_topology_key(),
@@ -1784,6 +1811,7 @@ impl RemoteSession {
             let Observation {
                 last_source,
                 desired_tray_icons,
+                ignored_auto_map_apps,
                 enabled_tray_icons,
                 synced_tray_watch,
                 presented_attachments,
@@ -1821,6 +1849,7 @@ impl RemoteSession {
                 self.attempt(),
                 source,
                 enabled_tray_icons,
+                ignored_auto_map_apps,
                 Some(presented_attachments),
                 *session_audio_allowed,
                 *session_mic_allowed,
@@ -1866,6 +1895,7 @@ impl RemoteSession {
                         self.attempt(),
                         source,
                         &observed.enabled_tray_icons,
+                        &observed.ignored_auto_map_apps,
                         Some(&observed.presented_attachments),
                         observed.session_audio_allowed,
                         observed.session_mic_allowed,
@@ -2250,16 +2280,22 @@ impl RemoteSession {
             move |event| events.event(event),
         ) {
             Ok(embedded) => {
-                let (audio_allowed, mic_allowed, mic_device_id) = {
+                let (audio_allowed, mic_allowed, mic_device_id, ignored_apps) = {
                     let observed = self.observer.observed.lock().unwrap();
                     (
                         observed.session_audio_allowed,
                         observed.session_mic_allowed,
                         observed.session_mic_device_id.clone(),
+                        observed
+                            .ignored_auto_map_apps
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>(),
                     )
                 };
                 let _ = embedded.configure_session_audio(audio_allowed);
                 let _ = embedded.configure_session_microphone(mic_allowed, mic_device_id);
+                let _ = embedded.configure_auto_map_ignored_apps(ignored_apps);
                 let mut runtime = self.runtime.lock().unwrap();
                 let live = !runtime.shutdown;
                 if live {
@@ -2288,6 +2324,7 @@ impl RemoteSession {
                     self.attempt(),
                     source,
                     &observed.enabled_tray_icons,
+                    &observed.ignored_auto_map_apps,
                     Some(&observed.presented_attachments),
                     allowed,
                     observed.session_mic_allowed,
@@ -2312,6 +2349,7 @@ impl RemoteSession {
                     self.attempt(),
                     source,
                     &observed.enabled_tray_icons,
+                    &observed.ignored_auto_map_apps,
                     Some(&observed.presented_attachments),
                     observed.session_audio_allowed,
                     allowed,
@@ -2324,6 +2362,55 @@ impl RemoteSession {
         if let Some(dir) = projected {
             (self.observer.publish)(dir);
         }
+    }
+
+    pub(crate) fn set_window_auto_map_ignored(
+        &self,
+        local: &str,
+        ignored: bool,
+    ) -> Result<(String, Vec<String>), String> {
+        let (_, window_id) = self.mapping_target(local, "w")?;
+        let (desired, projected) = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            let Observation {
+                last_source,
+                ignored_auto_map_apps,
+                enabled_tray_icons,
+                presented_attachments,
+                session_audio_allowed,
+                session_mic_allowed,
+                ..
+            } = &mut *observed;
+            let Some(source) = last_source.as_ref() else {
+                return Err("远端窗口列表尚未就绪。".into());
+            };
+            let Some(info) = source.windows.iter().find(|w| w.window_id == window_id) else {
+                return Err("这个窗口已不可用，请刷新窗口列表。".into());
+            };
+            let app_key = anyremote_debug_client::auto_map_app_key(info)
+                .ok_or("该窗口缺少稳定的应用标识，暂无法配置自动映射黑名单。")?;
+            if ignored {
+                ignored_auto_map_apps.insert(app_key);
+            } else {
+                ignored_auto_map_apps.remove(&app_key);
+            }
+            let desired: Vec<String> = ignored_auto_map_apps.iter().cloned().collect();
+            let projected = self.observer.config.project_state(
+                self.attempt(),
+                source,
+                enabled_tray_icons,
+                ignored_auto_map_apps,
+                Some(presented_attachments),
+                *session_audio_allowed,
+                *session_mic_allowed,
+            );
+            (desired, projected)
+        };
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.configure_auto_map_ignored_apps(desired.clone());
+        }
+        (self.observer.publish)(projected);
+        Ok((self.backend_id().to_owned(), desired))
     }
 
     pub(crate) fn set_microphone_device(&self, device_id: Option<String>) {

@@ -133,6 +133,12 @@ export class DesktopGateway implements ClientGateway {
   ): Promise<void> {
     await invoke('set_remote_session_microphone', { backendId, enabled });
   }
+  async setWindowAutoMapIgnored(
+    windowId: string,
+    ignored: boolean,
+  ): Promise<void> {
+    await invoke('set_remote_window_auto_map_ignored', { windowId, ignored });
+  }
   async setTrayIconMapped(iconId: string, mapped: boolean): Promise<void> {
     await invoke('set_remote_tray_icon_mapped', { iconId, mapped });
   }

@@ -2367,6 +2367,11 @@ impl Client {
             Incoming::HintLocalTrayAnchor { local } => {
                 self.views.last_local_tray_anchor = Some((local, Instant::now()));
             }
+            Incoming::ConfigureAutoMapIgnoredApps { apps } => {
+                self.views
+                    .related
+                    .set_ignored_apps(&self.core, apps.into_iter().collect());
+            }
             Incoming::ApplyWindowPlacements {
                 connection_id,
                 placements,
@@ -2580,7 +2585,9 @@ impl Client {
                 self.views.occlusion = Default::default();
                 self.views.resume = Default::default();
                 self.views.suspended.clear();
+                let ignored = self.views.related.ignored_apps().clone();
                 self.views.related = Default::default();
+                self.views.related.set_ignored_apps(&self.core, ignored);
                 self.views.last_local_tray_anchor = None;
                 self.views.background_restores.clear();
                 self.ime = crate::ime::Ime::default();

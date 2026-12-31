@@ -563,6 +563,17 @@ impl EmbeddedClient {
         Ok(())
     }
 
+    /// Update the set of application keys excluded from automatic mapping
+    /// (persisted per remote profile). Explicit clicks and tray menus are unaffected.
+    pub fn configure_auto_map_ignored_apps(&self, apps: Vec<String>) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::ConfigureAutoMapIgnoredApps { apps })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
     /// Re-apply remembered per-topology placements to already-open mapped
     /// windows after a live display topology switch (e.g. unplugging VR).
     pub fn apply_window_placements(

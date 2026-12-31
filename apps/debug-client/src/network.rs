@@ -154,6 +154,9 @@ pub enum Incoming {
     HintLocalTrayAnchor {
         local: [i32; 2],
     },
+    ConfigureAutoMapIgnoredApps {
+        apps: Vec<String>,
+    },
     ApplyWindowPlacements {
         connection_id: u64,
         placements: Vec<(u64, crate::embedded::MappedWindowPlacement)>,

@@ -564,6 +564,21 @@ impl Host {
     }
 
     #[cfg(windows)]
+    pub(crate) fn set_remote_window_auto_map_ignored(
+        &self,
+        window_id: &str,
+        ignored: bool,
+    ) -> Result<(String, Vec<String>), String> {
+        let (remote, local) = self.route(window_id)?;
+        let (backend_id, desired) = remote.set_window_auto_map_ignored(local, ignored)?;
+        self.remotes
+            .lock()
+            .unwrap()
+            .set_ignored_auto_map_apps(&backend_id, desired.clone());
+        Ok((backend_id, desired))
+    }
+
+    #[cfg(windows)]
     pub(crate) async fn set_remote_tray_mapped(
         &self,
         token: &str,
@@ -687,6 +702,23 @@ pub fn set_remote_session_audio(
 ) -> Result<(), String> {
     authorize(&view, None)?;
     host.set_remote_session_audio(&app, &backend_id, enabled)
+}
+
+#[tauri::command]
+#[cfg(windows)]
+pub fn set_remote_window_auto_map_ignored(
+    view: WebviewWindow,
+    host: tauri::State<'_, Host>,
+    profiles: tauri::State<'_, crate::profile_commands::Profiles>,
+    window_id: String,
+    ignored: bool,
+) -> Result<(), String> {
+    authorize(&view, None)?;
+    let (backend_id, desired) = host.set_remote_window_auto_map_ignored(&window_id, ignored)?;
+    if let Err(error) = profiles.set_ignored_auto_map_apps(&backend_id, desired) {
+        diagnostic!("Cannot persist auto-map blacklist for {backend_id}: {error}");
+    }
+    Ok(())
 }
 
 #[tauri::command]

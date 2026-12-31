@@ -200,6 +200,8 @@ pub use anyremote_windows_exchange::Action as EmbeddedExchange;
 pub use client::run;
 #[cfg(windows)]
 pub use core::DesktopAction;
+#[cfg(any(windows, test))]
+pub use related_windows::auto_map_app_key;
 
 #[cfg(windows)]
 mod embedded;

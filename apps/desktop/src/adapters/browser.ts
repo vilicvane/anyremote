@@ -101,6 +101,19 @@ export class BrowserGateway implements ClientGateway {
     });
   }
 
+  async setWindowAutoMapIgnored(windowId: string, ignored: boolean) {
+    const target = this.state.windows.find((item) => item.id === windowId);
+    if (!target) throw new Error('这个窗口已不可用，请刷新窗口列表。');
+    this.commit({
+      ...this.state,
+      windows: this.state.windows.map((item) =>
+        item.applicationId === target.applicationId
+          ? { ...item, autoMapIgnored: ignored }
+          : item,
+      ),
+    });
+  }
+
   async setTrayIconMapped(iconId: string, mapped: boolean) {
     const trays = this.state.trayIcons ?? [];
     if (!trays.some((item) => item.id === iconId))

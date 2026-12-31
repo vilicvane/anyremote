@@ -54,6 +54,7 @@ fn config(profile: &Profile) -> RemoteConfig {
     )
     .with_appearance(profile.appearance.clone())
     .with_mapped_tray_icons(profile.mapped_tray_icons.clone())
+    .with_ignored_auto_map_apps(profile.ignored_auto_map_apps.clone())
     .with_allow_audio(profile.allow_audio)
     .with_allow_microphone(profile.allow_microphone)
 }
@@ -139,6 +140,16 @@ impl Profiles {
     ) -> Result<(), String> {
         let _change = self.changing()?;
         let _ = self.store.set_mapped_tray_icons(id, icon_ids)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_ignored_auto_map_apps(
+        &self,
+        id: &str,
+        app_keys: Vec<String>,
+    ) -> Result<(), String> {
+        let _change = self.changing()?;
+        let _ = self.store.set_ignored_auto_map_apps(id, app_keys)?;
         Ok(())
     }
 

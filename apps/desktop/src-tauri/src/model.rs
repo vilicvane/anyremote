@@ -218,6 +218,8 @@ pub struct RemoteWindow {
     pub subtitle: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_map_ignored: Option<bool>,
     pub progress: Option<Progress>,
     pub thumbnail: Option<WindowThumbnail>,
     #[serde(skip)]

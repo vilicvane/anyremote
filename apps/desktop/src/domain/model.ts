@@ -300,6 +300,7 @@ const windowSchema = z.object({
   title: z.string(),
   subtitle: z.string(),
   opening: z.boolean().optional(),
+  autoMapIgnored: z.boolean().optional(),
   progress: progressSchema.nullable(),
   thumbnail: thumbnailSchema.nullable(),
 });

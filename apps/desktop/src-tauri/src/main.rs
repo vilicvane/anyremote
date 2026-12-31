@@ -131,6 +131,8 @@ fn main() {
                 #[cfg(windows)]
                 host::set_remote_session_microphone,
                 #[cfg(windows)]
+                host::set_remote_window_auto_map_ignored,
+                #[cfg(windows)]
                 host::cancel_exchange,
                 #[cfg(windows)]
                 tray_bridge::set_remote_tray_icon_mapped,

@@ -15,6 +15,8 @@ import {
   ArrowLeft,
   ArrowDownToLine,
   ArrowUpFromLine,
+  Eye,
+  EyeOff,
   FileUp,
   FolderUp,
   AppWindow,
@@ -65,7 +67,13 @@ import {
 import './launcher.css';
 
 interface LauncherAction {
-  id: 'closeApp' | 'close' | ExchangeAction | 'cancelExchange' | 'microphone';
+  id:
+    | 'closeApp'
+    | 'close'
+    | 'toggleAutoMap'
+    | ExchangeAction
+    | 'cancelExchange'
+    | 'microphone';
   label: string;
   group: string;
   icon: LucideIcon;
@@ -116,8 +124,13 @@ function primaryLabel(
   return entry?.mapped ? text.primaryFocusWindow : text.primaryMapWindow;
 }
 
-function hasWindowActions(entry?: LauncherItem) {
-  return !!(entry?.mapped || entry?.window?.window.opening || entry?.closeApp);
+function hasWindowActions(entry?: LauncherItem, canToggleAutoMap = false) {
+  return !!(
+    entry?.mapped ||
+    entry?.window?.window.opening ||
+    entry?.closeApp ||
+    (canToggleAutoMap && entry?.window?.window.autoMapIgnored !== undefined)
+  );
 }
 
 function windowActions(
@@ -125,6 +138,7 @@ function windowActions(
   exchange: boolean,
   transferring: boolean,
   microphone: DirectorySnapshot['backends'][number]['microphone'],
+  canToggleAutoMap: boolean,
   text: Messages['launcher'],
 ): LauncherAction[] {
   const actions: LauncherAction[] = [];
@@ -135,6 +149,15 @@ function windowActions(
       group: text.actionGroupMapping,
       icon: X,
     });
+  if (canToggleAutoMap && entry.window?.window.autoMapIgnored !== undefined) {
+    const ignored = entry.window.window.autoMapIgnored;
+    actions.push({
+      id: 'toggleAutoMap',
+      label: ignored ? text.actionAllowAutoMap : text.actionIgnoreAutoMap,
+      group: text.actionGroupMapping,
+      icon: ignored ? Eye : EyeOff,
+    });
+  }
   if (exchange) {
     if (transferring)
       actions.push({
@@ -408,10 +431,18 @@ export function Launcher({
     gateway.setMicrophone
       ? (selectedBackend?.microphone ?? null)
       : null;
+  const canToggleAutoMap = !!gateway.setWindowAutoMapIgnored;
   const actions = target
-    ? windowActions(target, !!exchange, transferring, microphone, t.launcher)
+    ? windowActions(
+        target,
+        !!exchange,
+        transferring,
+        microphone,
+        canToggleAutoMap,
+        t.launcher,
+      )
     : [];
-  const hasActions = hasWindowActions(selected);
+  const hasActions = hasWindowActions(selected, canToggleAutoMap);
   const panelOpen = !!(target || menu);
   const firstActionId = actions[0]?.id;
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
@@ -739,7 +770,7 @@ export function Launcher({
   }
 
   function openActions(entry = selected) {
-    if (!entry || !hasWindowActions(entry)) return;
+    if (!entry || !hasWindowActions(entry, canToggleAutoMap)) return;
     interaction.current++;
     setNotice(null);
     setSelectedId(entry.id);
@@ -834,6 +865,19 @@ export function Launcher({
           await send(target.token);
           if (intent === interaction.current) setQuery('');
         });
+      }
+      return;
+    }
+    if (action?.id === 'toggleAutoMap') {
+      const ignored = entry.window?.window.autoMapIgnored;
+      if (
+        ignored !== undefined &&
+        gateway.setWindowAutoMapIgnored &&
+        !pending.has(`automap:${entry.id}`)
+      ) {
+        run(`automap:${entry.id}`, () =>
+          gateway.setWindowAutoMapIgnored!(entry.id, !ignored),
+        );
       }
       return;
     }
@@ -1115,103 +1159,138 @@ export function Launcher({
         ? taskbar.value
         : entry.window?.application.capabilities.progress &&
           entry.window.window.progress;
+    const rowHasActions = hasWindowActions(entry, canToggleAutoMap);
+    const isSelected = selected?.id === entry.id;
+    const isTarget = targetId === entry.id;
     return (
-      <button
-        type="button"
+      <div
         key={entry.id}
-        id={`${id}-window-${entry.id}`}
-        className="launcher-row"
-        role="option"
-        data-remote-window-id={real && entry.window ? entry.id : undefined}
-        data-launch-remote={entry.launch ? entry.backendId : undefined}
-        data-remote-icon-id={real ? entry.iconId : undefined}
-        data-remote-fallback-icon-id={real ? entry.fallbackIconId : undefined}
-        tabIndex={-1}
-        aria-selected={selected?.id === entry.id}
-        aria-label={t.launcher.rowAria(
-          entry.title,
-          entry.subtitle,
-          entry.mapped,
-          primaryLabel(entry, t.launcher),
-        )}
-        aria-disabled={pending.has(entry.id)}
-        onFocus={() => {
-          if (!panelOpen) selectResult(entry.id);
-        }}
-        onPointerMove={(event) => {
-          if (!panelOpen)
-            pointerSelect(event, () => selectResult(entry.id, false));
-        }}
-        onContextMenu={(event) => {
-          event.preventDefault();
-          if (hasWindowActions(entry)) {
-            returnToMenuButton.current = null;
-            setMenuId(null);
-            openActions(entry);
-          } else if (panelOpen) {
-            interaction.current++;
-            dismissPanel();
-            selectResult(entry.id);
-            queryRef.current?.focus({ preventScroll: true });
-          }
-        }}
-        onClick={() => {
-          if (panelOpen) {
-            interaction.current++;
-            dismissPanel();
-            selectResult(entry.id);
-            queryRef.current?.focus({ preventScroll: true });
-            return;
-          }
-          execute(entry);
-        }}
+        className="launcher-row-wrap"
+        data-selected={isSelected || undefined}
+        data-actions-target={isTarget || undefined}
       >
-        <ItemIcon item={entry} assets={assets} />
-        <span className="launcher-copy">
-          <span className="launcher-title" title={entry.title}>
-            {entry.title}
-          </span>
-          <span className="launcher-meta">
-            <span className="launcher-meta-text">
-              {entry.launch && pending.has(entry.id)
-                ? t.launcher.statusLaunching
-                : entry.subtitle}
-            </span>
-          </span>
-        </span>
-        <span className="launcher-accessory">
-          <span className="launcher-status">
-            {entry.mapped ? (
-              <span>{t.launcher.statusMapped}</span>
-            ) : entry.window?.window.opening ||
-              (entry.window && pending.has(entry.id)) ? (
-              <span>{t.launcher.statusMapping}</span>
-            ) : null}
-          </span>
-          {progress && (
-            <span
-              className="launcher-progress"
-              data-state={progress.state}
-              role="progressbar"
-              aria-label={t.launcher.progressAria}
-              aria-valuenow={
-                progress.state === 'indeterminate' ? undefined : progress.value
-              }
-              aria-valuemin={0}
-              aria-valuemax={100}
-            >
-              <span
-                style={{
-                  width:
-                    progress.state === 'indeterminate'
-                      ? '40%'
-                      : `${progress.value}%`,
-                }}
-              />
-            </span>
+        <button
+          type="button"
+          id={`${id}-window-${entry.id}`}
+          className="launcher-row"
+          role="option"
+          data-remote-window-id={real && entry.window ? entry.id : undefined}
+          data-launch-remote={entry.launch ? entry.backendId : undefined}
+          data-remote-icon-id={real ? entry.iconId : undefined}
+          data-remote-fallback-icon-id={real ? entry.fallbackIconId : undefined}
+          tabIndex={-1}
+          aria-selected={isSelected}
+          aria-label={t.launcher.rowAria(
+            entry.title,
+            entry.subtitle,
+            entry.mapped,
+            primaryLabel(entry, t.launcher),
           )}
-        </span>
-      </button>
+          aria-disabled={pending.has(entry.id)}
+          onFocus={() => {
+            if (!panelOpen) selectResult(entry.id);
+          }}
+          onPointerMove={(event) => {
+            if (!panelOpen)
+              pointerSelect(event, () => selectResult(entry.id, false));
+          }}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            if (rowHasActions) {
+              returnToMenuButton.current = null;
+              setMenuId(null);
+              openActions(entry);
+            } else if (panelOpen) {
+              interaction.current++;
+              dismissPanel();
+              selectResult(entry.id);
+              queryRef.current?.focus({ preventScroll: true });
+            }
+          }}
+          onClick={() => {
+            if (panelOpen) {
+              interaction.current++;
+              dismissPanel();
+              selectResult(entry.id);
+              queryRef.current?.focus({ preventScroll: true });
+              return;
+            }
+            execute(entry);
+          }}
+        >
+          <ItemIcon item={entry} assets={assets} />
+          <span className="launcher-copy">
+            <span className="launcher-title" title={entry.title}>
+              {entry.title}
+            </span>
+            <span className="launcher-meta">
+              <span className="launcher-meta-text">
+                {entry.launch && pending.has(entry.id)
+                  ? t.launcher.statusLaunching
+                  : entry.subtitle}
+              </span>
+            </span>
+          </span>
+          <span className="launcher-accessory">
+            <span className="launcher-status">
+              {entry.mapped ? (
+                <span>{t.launcher.statusMapped}</span>
+              ) : entry.window?.window.opening ||
+                (entry.window && pending.has(entry.id)) ? (
+                <span>{t.launcher.statusMapping}</span>
+              ) : null}
+            </span>
+            {progress && (
+              <span
+                className="launcher-progress"
+                data-state={progress.state}
+                role="progressbar"
+                aria-label={t.launcher.progressAria}
+                aria-valuenow={
+                  progress.state === 'indeterminate'
+                    ? undefined
+                    : progress.value
+                }
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <span
+                  style={{
+                    width:
+                      progress.state === 'indeterminate'
+                        ? '40%'
+                        : `${progress.value}%`,
+                  }}
+                />
+              </span>
+            )}
+          </span>
+        </button>
+        {rowHasActions && (
+          <button
+            type="button"
+            className="launcher-row-menu"
+            tabIndex={-1}
+            aria-label={t.launcher.windowActionsAria(entry.title)}
+            aria-haspopup="dialog"
+            aria-expanded={isTarget}
+            aria-controls={isTarget ? `${id}-panel` : undefined}
+            title={t.launcher.windowActionsTooltip(modifier)}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (isTarget) {
+                setTargetId(null);
+              } else {
+                returnToMenuButton.current = null;
+                setMenuId(null);
+                openActions(entry);
+              }
+            }}
+          >
+            <Ellipsis aria-hidden="true" />
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -1795,11 +1874,15 @@ export function Launcher({
                   action.id === 'microphone' &&
                   !!microphone &&
                   pending.has(microphone.token);
+                const autoMapBusy =
+                  action.id === 'toggleAutoMap' &&
+                  pending.has(`automap:${target.id}`);
                 const commandToken =
                   action.id === 'closeApp' ? target.closeApp : undefined;
                 const busy =
                   pending.has(target.id) ||
                   micBusy ||
+                  autoMapBusy ||
                   (!!commandToken && pending.has(commandToken));
                 return (
                   <Fragment key={action.id}>

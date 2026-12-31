@@ -19,6 +19,26 @@ use std::{
     time::Instant,
 };
 
+/// Stable per-application identity key used for the user's auto-map blacklist.
+/// Prefers `app_group_id` (matching Windows taskbar grouping / AUMID / canonical
+/// exe hash) and falls back to lowercased `app_name`.
+pub fn auto_map_app_key(window: &WindowInfo) -> Option<String> {
+    if let Some(group) = window
+        .app_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(group.to_owned());
+    }
+    window
+        .app_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|name| format!("name:{}", name.to_ascii_lowercase()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KnownWindow {
     visible: bool,
@@ -118,6 +138,9 @@ pub(super) struct RelatedWindows {
     /// minimizes, the next Win32 Z-order fallback window sees its predecessor
     /// is no longer visible/unminimized and is not falsely auto-mapped.
     last_foreground_ordinary: Option<u64>,
+    /// Application keys (from [`auto_map_app_key`]) muted by the user from
+    /// automatic mapping. Preserved across reconnects/generation changes.
+    ignored_apps: BTreeSet<String>,
     foreground_born: BTreeSet<u64>,
     retried: BTreeSet<u64>,
     last_anchor: Option<Anchor>,
@@ -271,11 +294,13 @@ impl RelatedWindows {
             Vec::new()
         };
         if self.scope != scope {
+            let ignored_apps = std::mem::take(&mut self.ignored_apps);
             *self = Self {
                 scope,
                 workspace_displays: core.workspace_displays,
                 workspace_origin: core.workspace_origin,
                 twin_bounds,
+                ignored_apps,
                 ..Self::default()
             };
         } else {
@@ -297,7 +322,38 @@ impl RelatedWindows {
         window_in_bounds(&self.twin_bounds, w)
     }
 
+    pub fn ignored_apps(&self) -> &BTreeSet<String> {
+        &self.ignored_apps
+    }
+
+    pub fn set_ignored_apps(&mut self, core: &ClientCore, ignored: BTreeSet<String>) {
+        self.ignored_apps = ignored;
+        if self.ignored_apps.is_empty() {
+            return;
+        }
+        let ignored_ref = &self.ignored_apps;
+        self.pending.retain(|&id| {
+            core.windows
+                .iter()
+                .find(|w| w.window_id == id)
+                .is_none_or(|w| {
+                    w.transient_popup
+                        || auto_map_app_key(w).is_none_or(|key| !ignored_ref.contains(&key))
+                })
+        });
+    }
+
+    fn is_ignored_for_auto_map(&self, w: &WindowInfo) -> bool {
+        if w.transient_popup || self.ignored_apps.is_empty() {
+            return false;
+        }
+        auto_map_app_key(w).is_some_and(|key| self.ignored_apps.contains(&key))
+    }
+
     fn allowed_by_session_scope(&self, core: &ClientCore, w: &WindowInfo) -> bool {
+        if self.is_ignored_for_auto_map(w) {
+            return false;
+        }
         if core.exclusive_session || w.transient_popup || w.floating_overlay {
             return true;
         }
@@ -637,6 +693,7 @@ impl RelatedWindows {
         }
         let watches = &self.watches;
         let twin_bounds = &self.twin_bounds;
+        let ignored_apps = &self.ignored_apps;
         let exclusive = core.exclusive_session;
         let workspace_displays = core.workspace_displays;
         let mut next = None;
@@ -644,14 +701,18 @@ impl RelatedWindows {
             let Some(w) = core.windows.iter().find(|w| w.window_id == id) else {
                 return false;
             };
+            let ignored = !w.transient_popup
+                && !ignored_apps.is_empty()
+                && auto_map_app_key(w).is_some_and(|key| ignored_apps.contains(&key));
             let watched = watches.iter().any(|watch| watch.instance.includes(w));
-            let in_scope = exclusive
-                || w.transient_popup
-                || w.floating_overlay
-                || watched
-                || (workspace_displays
-                    && !twin_bounds.is_empty()
-                    && window_in_bounds(twin_bounds, w));
+            let in_scope = !ignored
+                && (exclusive
+                    || w.transient_popup
+                    || w.floating_overlay
+                    || watched
+                    || (workspace_displays
+                        && !twin_bounds.is_empty()
+                        && window_in_bounds(twin_bounds, w)));
             if w.role != WindowRole::Independent
                 || !in_scope
                 || core
@@ -1253,6 +1314,42 @@ mod placement_tests {
         assert!(
             related.expects(30),
             "restoring minimized baseline window C must auto-map"
+        );
+
+        // 6. Auto-map blacklist suppresses new/overlay windows for ignored apps
+        //    while still allowing explicit user-triggered transient tray popups.
+        let mut ignored = std::collections::BTreeSet::new();
+        ignored.insert("grp-noisy".to_owned());
+        related.set_ignored_apps(&core, ignored);
+
+        let mut noisy_popup = crate::test_support::window(false, 6);
+        noisy_popup.window_id = 60;
+        noisy_popup.app_id = 6;
+        noisy_popup.app_group_id = Some("grp-noisy".into());
+        noisy_popup.floating_overlay = true;
+        let open_noisy = ServerEvent::WindowOpened {
+            window: noisy_popup,
+        };
+        related.observe(&core, &open_noisy);
+        core.server(open_noisy, now).unwrap();
+        assert!(
+            !related.expects(60),
+            "blacklisted app floating overlay must not auto-map"
+        );
+
+        let mut noisy_tray_menu = crate::test_support::window(false, 7);
+        noisy_tray_menu.window_id = 61;
+        noisy_tray_menu.app_id = 6;
+        noisy_tray_menu.app_group_id = Some("grp-noisy".into());
+        noisy_tray_menu.transient_popup = true;
+        let open_tray = ServerEvent::WindowOpened {
+            window: noisy_tray_menu,
+        };
+        related.observe(&core, &open_tray);
+        core.server(open_tray, now).unwrap();
+        assert!(
+            related.expects(61),
+            "explicit user-triggered tray menu must still open for blacklisted app"
         );
     }
 }

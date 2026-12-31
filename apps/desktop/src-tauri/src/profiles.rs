@@ -174,6 +174,8 @@ pub(crate) struct Profile {
     pub appearance: RemoteAppearance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mapped_tray_icons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_auto_map_apps: Vec<String>,
 }
 
 fn normalize_tray_icons(icons: Vec<String>) -> Vec<String> {
@@ -252,6 +254,7 @@ impl ProfileDraft {
             allow_microphone: self.allow_microphone,
             appearance,
             mapped_tray_icons: Vec::new(),
+            ignored_auto_map_apps: Vec::new(),
         })
     }
 }
@@ -308,6 +311,8 @@ impl ProfileStore {
                     .unwrap_or_else(|_| RemoteAppearance::for_slot(index));
             profile.mapped_tray_icons =
                 normalize_tray_icons(std::mem::take(&mut profile.mapped_tray_icons));
+            profile.ignored_auto_map_apps =
+                normalize_tray_icons(std::mem::take(&mut profile.ignored_auto_map_apps));
         }
         Ok(saved.profiles)
     }
@@ -404,6 +409,9 @@ impl ProfileStore {
             profile
                 .mapped_tray_icons
                 .clone_from(&profiles[i].mapped_tray_icons);
+            profile
+                .ignored_auto_map_apps
+                .clone_from(&profiles[i].ignored_auto_map_apps);
         }
         // An unavailable credential can still be renamed or have auto-connect
         // switched off. A newly selected credential must be a real file.
@@ -487,6 +495,28 @@ impl ProfileStore {
             return Ok(true);
         }
         profile.mapped_tray_icons = normalized;
+        self.write(profiles)?;
+        Ok(true)
+    }
+
+    pub(crate) fn set_ignored_auto_map_apps(
+        &self,
+        id: &str,
+        app_keys: Vec<String>,
+    ) -> Result<bool, String> {
+        let _guard = self
+            .transaction
+            .lock()
+            .map_err(|_| "连接配置暂时不可用。")?;
+        let mut profiles = self.read()?;
+        let Some(profile) = profiles.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        let normalized = normalize_tray_icons(app_keys);
+        if profile.ignored_auto_map_apps == normalized {
+            return Ok(true);
+        }
+        profile.ignored_auto_map_apps = normalized;
         self.write(profiles)?;
         Ok(true)
     }
