@@ -395,11 +395,12 @@ impl Client {
         let pres = presentation.map_or("n/a", |p| p.label());
         let active_summary = self.view.video.summary(self.view.attachment);
         let parked_summary = self.views.parked_summaries();
+        let audio_summary = self.audio.summary();
         let (kb_blk, kb_unobs) = self.core.input.keyboard_blocker_counts();
         let (ime_comp, ime_pe, ime_phys) =
             crate::native_ime::diagnostic_state(self.view.viewer.surface_hwnd());
         crate::log_diagnostic(&format!(
-            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} vp_fail={} restore={} pres={pres} kb={kb_blk}/{kb_unobs} ime={}/{}/{}) active=[{active_summary}] parked=[{parked_summary}]",
+            "client_pipeline_snapshot trigger={trigger} {} core(conn={} allow={} sw={} att={:?} arm={} foc={} sync={} fg={} geo={} vp_pend={} vp_fail={} restore={} pres={pres} kb={kb_blk}/{kb_unobs} ime={}/{}/{}) audio=[{audio_summary}] active=[{active_summary}] parked=[{parked_summary}]",
             self.telemetry.summary(),
             self.core.connected(),
             self.core.remote_allowed(),
@@ -3585,6 +3586,7 @@ impl ViewerPump {
         client.sync_ime()?;
         client.refresh_status();
         if client.observer.is_some() {
+            client.audio.maybe_log_stats(Instant::now());
             let max_dec = client
                 .view
                 .video

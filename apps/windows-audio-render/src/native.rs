@@ -59,6 +59,10 @@ pub struct PlaybackStats {
     pub target_ms: u32,
     /// Most recent observed total buffered depth (WASAPI padding + queue) in ms.
     pub buffered_ms: u32,
+    /// Cumulative non-silent WSOLA expansion splices performed.
+    pub wsola_expands: u64,
+    /// Cumulative non-silent WSOLA compression splices performed.
+    pub wsola_compresses: u64,
 }
 
 mod watch;
@@ -100,9 +104,12 @@ pub struct Playback {
     claimed: AtomicBool,
     rendered: AtomicU64,
     underruns: AtomicU64,
+    wsola_expands: AtomicU64,
+    wsola_compresses: AtomicU64,
     target_ms: AtomicU32,
     buffered_ms: AtomicU32,
     arrival_gap_ms: AtomicU32,
+    max_arrival_gap_ms: AtomicU32,
     last_push: Mutex<Option<Instant>>,
 }
 
@@ -117,9 +124,12 @@ impl Playback {
             claimed: AtomicBool::new(false),
             rendered: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            wsola_expands: AtomicU64::new(0),
+            wsola_compresses: AtomicU64::new(0),
             target_ms: AtomicU32::new(MIN_TARGET_MS),
             buffered_ms: AtomicU32::new(0),
             arrival_gap_ms: AtomicU32::new(0),
+            max_arrival_gap_ms: AtomicU32::new(0),
             last_push: Mutex::new(None),
         })
     }
@@ -131,7 +141,10 @@ impl Playback {
             let mut last = self.last_push.lock().unwrap();
             if let Some(prev) = *last {
                 let gap = now.saturating_duration_since(prev).as_millis() as u32;
-                if (35..=280).contains(&gap) {
+                if gap < 300 {
+                    self.max_arrival_gap_ms.fetch_max(gap, Ordering::Relaxed);
+                }
+                if (65..=280).contains(&gap) {
                     self.arrival_gap_ms.fetch_max(gap, Ordering::Relaxed);
                 }
             }
@@ -166,7 +179,15 @@ impl Playback {
             underruns: self.underruns.load(Ordering::Relaxed),
             target_ms: self.target_ms.load(Ordering::Relaxed),
             buffered_ms: self.buffered_ms.load(Ordering::Relaxed),
+            wsola_expands: self.wsola_expands.load(Ordering::Relaxed),
+            wsola_compresses: self.wsola_compresses.load(Ordering::Relaxed),
         }
+    }
+
+    /// Returns and resets the peak sub-300 ms packet arrival gap observed since
+    /// the last call, for periodic client audio telemetry windows.
+    pub fn take_max_arrival_gap_ms(&self) -> u32 {
+        self.max_arrival_gap_ms.swap(0, Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -212,6 +233,10 @@ impl Playback {
         };
         write(scratch)?;
         self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
+        self.wsola_expands
+            .store(pacer.wsola_expands(), Ordering::Relaxed);
+        self.wsola_compresses
+            .store(pacer.wsola_compresses(), Ordering::Relaxed);
         self.buffered_ms
             .store(buffered_after / FRAMES_PER_MS, Ordering::Relaxed);
         Ok(true)
@@ -233,6 +258,7 @@ impl Playback {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _boost = anyremote_windows_audio::AudioThreadBoost::enter();
         let _apt = Apartment::new()?;
         // SAFETY: this render worker owns the MTA and all endpoint interfaces.
         let enumerator: IMMDeviceEnumerator =
@@ -325,7 +351,7 @@ impl Playback {
                 self.target_ms.store(pacer.target_ms(), Ordering::Relaxed);
             }
             let mut prebuffer_wait: Option<Duration> = None;
-            let desired_fill = if started && !cold_starting && !pacer.is_rebuffering() {
+            let desired_fill = if started && !cold_starting && !pacer.needs_prebuffer() {
                 target_padding.saturating_sub(padding).min(free)
             } else {
                 match pacer.check_prebuffer(queued, CAPACITY_FRAMES, Instant::now()) {

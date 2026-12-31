@@ -11,6 +11,7 @@ struct NativeState {
     mapped: Option<u16>,
     external: Vec<u16>,
     calls: Vec<(KeyIdentity, bool, u16)>,
+    mask_events: Vec<usize>,
     results: VecDeque<Result<u16, &'static str>>,
     invalidate_after: Option<usize>,
     checked_ownership: Vec<Vec<KeyIdentity>>,
@@ -51,6 +52,13 @@ impl KeyboardBackend for Backend {
         }
         state.results.pop_front().unwrap_or(Ok(count))
     }
+
+    fn mask_modifier_release(&mut self) -> Result<(), Self::Error> {
+        let mut state = self.0.borrow_mut();
+        let pos = state.calls.len();
+        state.mask_events.push(pos);
+        Ok(())
+    }
 }
 
 fn receiver() -> (KeyboardReceiver<Backend>, Rc<RefCell<NativeState>>) {
@@ -60,6 +68,7 @@ fn receiver() -> (KeyboardReceiver<Backend>, Rc<RefCell<NativeState>>) {
         mapped: None,
         external: vec![],
         calls: vec![],
+        mask_events: vec![],
         results: VecDeque::new(),
         invalidate_after: None,
         checked_ownership: vec![],
@@ -649,4 +658,84 @@ fn sequence_exhaustion_never_wraps_into_replay_or_new_input() {
         ReceiveFailure::InvalidEvent(Error::InvalidTransition)
     );
     assert!(native.borrow().calls.is_empty());
+}
+
+#[test]
+fn interrupted_release_masks_alt_and_win_once_without_affecting_normal_taps_or_other_keys() {
+    let lalt = KeyIdentity {
+        virtual_key: 0xA4,
+        scan_code: 0x38,
+        extended: false,
+    };
+    let lwin = KeyIdentity {
+        virtual_key: 0x5B,
+        scan_code: 0x5B,
+        extended: true,
+    };
+    let lshift = KeyIdentity {
+        virtual_key: 0xA0,
+        scan_code: 0x2A,
+        extended: false,
+    };
+    let ev = |epoch: u64, key: KeyIdentity, down: bool| KeyboardEvent::KeyEvent {
+        epoch,
+        key,
+        down,
+        repeat: false,
+        repeat_count: 1,
+        system: key.virtual_key == 0xA4,
+    };
+
+    // 1. Normal intentional Alt press & release via `apply` must NOT mask.
+    let (mut receiver, native) = receiver();
+    reset(&mut receiver, 1, 1);
+    receiver.apply(2, &[ev(1, lalt, true)]).unwrap();
+    receiver.apply(3, &[ev(1, lalt, false)]).unwrap();
+    assert!(native.borrow().mask_events.is_empty());
+
+    // 2. Interrupted release (`release_all`, e.g. Alt+Tab focus loss) with LAlt held
+    //    must invoke `mask_modifier_release` ONCE immediately before the UP injection.
+    native.borrow_mut().calls.clear();
+    receiver.apply(4, &[ev(1, lalt, true)]).unwrap();
+    receiver.release_all().unwrap();
+    assert_eq!(native.borrow().calls, [(lalt, true, 1), (lalt, false, 1)]);
+    assert_eq!(native.borrow().mask_events, [1]);
+
+    // 3. Interrupted release with non-menu keys (Shift + A) must NOT mask.
+    reset(&mut receiver, 5, 2);
+    native.borrow_mut().calls.clear();
+    native.borrow_mut().mask_events.clear();
+    receiver
+        .apply(6, &[ev(2, lshift, true), event(2, 0x41, true)])
+        .unwrap();
+    receiver.release_all().unwrap();
+    assert!(native.borrow().mask_events.is_empty());
+
+    // 4. Failed `ensure_release` defers masking until the retry succeeds, and
+    //    holding both LAlt and LWin masks only once before both UPs.
+    reset(&mut receiver, 7, 3);
+    native.borrow_mut().calls.clear();
+    native.borrow_mut().mask_events.clear();
+    receiver
+        .apply(8, &[ev(3, lalt, true), ev(3, lwin, true)])
+        .unwrap();
+    native.borrow_mut().releases = false;
+    assert_eq!(
+        receiver.release_all(),
+        Err(ReceiveFailure::Backend("desktop unavailable"))
+    );
+    assert!(native.borrow().mask_events.is_empty());
+
+    native.borrow_mut().releases = true;
+    receiver.release_all().unwrap();
+    assert_eq!(native.borrow().mask_events, [2]);
+    assert_eq!(
+        native.borrow().calls,
+        [
+            (lalt, true, 1),
+            (lwin, true, 1),
+            (lwin, false, 1),
+            (lalt, false, 1),
+        ]
+    );
 }

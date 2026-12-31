@@ -263,6 +263,17 @@ enum AudioGroupKey {
     App(u64),
 }
 
+struct AudioTelemetryWindow {
+    last_log: Instant,
+    rendered_frames: u64,
+    underruns: u64,
+    plc_frames: u64,
+    gap_resets: u64,
+    reorder_skips: u64,
+    wsola_expands: u64,
+    wsola_compresses: u64,
+}
+
 pub(crate) struct Output {
     receiver: Receiver,
     workers: Vec<thread::JoinHandle<()>>,
@@ -271,6 +282,7 @@ pub(crate) struct Output {
     speaker_allowed: bool,
     routes: BTreeMap<u64, RouteEntry>,
     tray_routes: BTreeMap<(String, u32), RouteEntry>,
+    telemetry: HashMap<(u64, u64), AudioTelemetryWindow>,
 }
 
 impl Output {
@@ -283,6 +295,7 @@ impl Output {
             speaker_allowed: true,
             routes: BTreeMap::new(),
             tray_routes: BTreeMap::new(),
+            telemetry: HashMap::new(),
         }
     }
 
@@ -327,6 +340,8 @@ impl Output {
                 "underruns": stats.underruns,
                 "target_ms": stats.target_ms,
                 "buffered_ms": stats.buffered_ms,
+                "wsola_expands": stats.wsola_expands,
+                "wsola_compresses": stats.wsola_compresses,
                 "plc_frames": guard.1.plc_frames(),
                 "gap_resets": guard.1.gap_resets(),
                 "reorder_skips": guard.0.skipped_packets(),
@@ -338,6 +353,133 @@ impl Output {
         serde_json::json!({
             "streams": entries.into_iter().map(|s| stream_diag(s)).collect::<Vec<_>>()
         })
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let streams = self
+            .receiver
+            .0
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if streams.is_empty() {
+            return "none".to_owned();
+        }
+        let mut entries: Vec<_> = streams.values().collect();
+        entries.sort_by_key(|s| s.binding.attachment);
+        entries
+            .into_iter()
+            .map(|stream| {
+                let stats = stream.output.stats();
+                let guard = stream.decoder.lock().unwrap();
+                format!(
+                    "att={} buf={}ms tgt={}ms ur={} plc={} rst={} skip={} exp={} cmp={}",
+                    stream.binding.attachment,
+                    stats.buffered_ms,
+                    stats.target_ms,
+                    stats.underruns,
+                    guard.1.plc_frames(),
+                    guard.1.gap_resets(),
+                    guard.0.skipped_packets(),
+                    stats.wsola_expands,
+                    stats.wsola_compresses,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub(crate) fn maybe_log_stats(&mut self, now: Instant) {
+        const PERIODIC_INTERVAL: Duration = Duration::from_secs(10);
+        const ANOMALY_COOLDOWN: Duration = Duration::from_secs(1);
+
+        let streams: Vec<Arc<Stream>> = {
+            let guard = self
+                .receiver
+                .0
+                .streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+        let active_keys: BTreeSet<(u64, u64)> = streams
+            .iter()
+            .map(|s| (s.binding.attachment, s.binding.generation))
+            .collect();
+        self.telemetry.retain(|key, _| active_keys.contains(key));
+
+        for stream in streams {
+            let key = (stream.binding.attachment, stream.binding.generation);
+            let stats = stream.output.stats();
+            let (plc_frames, gap_resets, reorder_skips) = {
+                let guard = stream.decoder.lock().unwrap();
+                (
+                    guard.1.plc_frames(),
+                    guard.1.gap_resets(),
+                    guard.0.skipped_packets(),
+                )
+            };
+            let prev = self
+                .telemetry
+                .entry(key)
+                .or_insert_with(|| AudioTelemetryWindow {
+                    last_log: now,
+                    rendered_frames: stats.rendered_frames,
+                    underruns: stats.underruns,
+                    plc_frames,
+                    gap_resets,
+                    reorder_skips,
+                    wsola_expands: stats.wsola_expands,
+                    wsola_compresses: stats.wsola_compresses,
+                });
+            let elapsed = now.saturating_duration_since(prev.last_log);
+            let d_ren = stats.rendered_frames.saturating_sub(prev.rendered_frames);
+            let d_ur = stats.underruns.saturating_sub(prev.underruns);
+            let d_plc = plc_frames.saturating_sub(prev.plc_frames);
+            let d_rst = gap_resets.saturating_sub(prev.gap_resets);
+            let d_skip = reorder_skips.saturating_sub(prev.reorder_skips);
+            let d_exp = stats.wsola_expands.saturating_sub(prev.wsola_expands);
+            let d_cmp = stats.wsola_compresses.saturating_sub(prev.wsola_compresses);
+            let has_anomaly = d_ur > 0 || d_plc > 0 || d_rst > 0 || d_skip > 0;
+            let should_log = (has_anomaly && elapsed >= ANOMALY_COOLDOWN)
+                || (elapsed >= PERIODIC_INTERVAL && (d_ren > 0 || d_exp > 0 || d_cmp > 0));
+            if !should_log {
+                continue;
+            }
+            let gap_max = stream.output.take_max_arrival_gap_ms();
+            crate::log_diagnostic(&format!(
+                "client_audio_stats att={} gen={} win={:.1}s d_ren={} buf={}ms tgt={}ms ur={}(+{}) plc={}(+{}) rst={}(+{}) skip={}(+{}) exp={}(+{}) cmp={}(+{}) gap_max={}ms",
+                stream.binding.attachment,
+                stream.binding.generation,
+                elapsed.as_secs_f64(),
+                d_ren,
+                stats.buffered_ms,
+                stats.target_ms,
+                stats.underruns,
+                d_ur,
+                plc_frames,
+                d_plc,
+                gap_resets,
+                d_rst,
+                reorder_skips,
+                d_skip,
+                stats.wsola_expands,
+                d_exp,
+                stats.wsola_compresses,
+                d_cmp,
+                gap_max,
+            ));
+            *prev = AudioTelemetryWindow {
+                last_log: now,
+                rendered_frames: stats.rendered_frames,
+                underruns: stats.underruns,
+                plc_frames,
+                gap_resets,
+                reorder_skips,
+                wsola_expands: stats.wsola_expands,
+                wsola_compresses: stats.wsola_compresses,
+            };
+        }
     }
 
     fn reap_finished_workers(&mut self) {

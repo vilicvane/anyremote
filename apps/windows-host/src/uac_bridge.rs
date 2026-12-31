@@ -1371,6 +1371,14 @@ impl HeldInputLedger {
                 });
             }
         }
+        let needs_mask = self
+            .keys
+            .iter()
+            .any(|(vk, _, _)| matches!(*vk, 0x12 | 0x5B | 0x5C | 0xA4 | 0xA5));
+        if needs_mask {
+            inputs.push(make_key_input(0xE8, 0, false, true));
+            inputs.push(make_key_input(0xE8, 0, false, false));
+        }
         for (vk, sc, ext) in self.keys.drain(..) {
             inputs.push(make_key_input(vk, sc, ext, false));
         }

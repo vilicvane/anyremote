@@ -44,6 +44,10 @@ const MAX_TITLE_BYTES: usize = 256;
 const MAX_BODY_LINES: usize = 4;
 const MAX_BODY_LINE_BYTES: usize = 512;
 const MAX_ICON_CACHE: usize = 128;
+/// Bounded cache of recently removed notification metadata so clicking a
+/// mirrored toast that just auto-dismissed on the host still retains its AUMID
+/// and launch payload.
+const MAX_RECENT_META: usize = 64;
 /// Safety reconciliation interval while actively watching in case WinRT omits
 /// a `NotificationChanged` callback for an unpackaged Win32 process.
 const ACTIVE_RECONCILE_MS: u32 = 10_000;
@@ -292,6 +296,7 @@ struct WorkerState {
     active_baseline_ready: bool,
     baseline_ids: HashSet<u32>,
     live: HashMap<u32, ActivatedNotificationMeta>,
+    recent_meta: VecDeque<(u32, ActivatedNotificationMeta)>,
     icon_cache: HashMap<String, Option<Vec<u8>>>,
     activator_resolver: activator::ToastActivatorResolver,
     session: Option<ListenerSession>,
@@ -350,6 +355,23 @@ impl WorkerState {
         self.active_baseline_ready = false;
         self.baseline_ids.clear();
         self.live.clear();
+        self.recent_meta.clear();
+    }
+
+    fn remember_recent_meta(&mut self, id: u32, meta: ActivatedNotificationMeta) {
+        self.recent_meta.retain(|(existing, _)| *existing != id);
+        if self.recent_meta.len() >= MAX_RECENT_META {
+            self.recent_meta.pop_front();
+        }
+        self.recent_meta.push_back((id, meta));
+    }
+
+    fn take_recent_meta(&mut self, id: u32) -> Option<ActivatedNotificationMeta> {
+        let pos = self
+            .recent_meta
+            .iter()
+            .position(|(existing, _)| *existing == id)?;
+        self.recent_meta.remove(pos).map(|(_, meta)| meta)
     }
 
     fn reconcile(&mut self, outcomes: &mut Vec<NotificationOutcome>) {
@@ -416,7 +438,9 @@ impl WorkerState {
             .filter(|id| !current_ids.contains(id))
             .collect();
         for id in removed {
-            self.live.remove(&id);
+            if let Some(meta) = self.live.remove(&id) {
+                self.remember_recent_meta(id, meta);
+            }
             outcomes.push(NotificationOutcome::Removed {
                 connections: connections.clone(),
                 notification_id: id,
@@ -462,6 +486,7 @@ fn run_worker(
         active_baseline_ready: false,
         baseline_ids: HashSet::new(),
         live: HashMap::new(),
+        recent_meta: VecDeque::new(),
         icon_cache: HashMap::new(),
         activator_resolver: activator::ToastActivatorResolver::default(),
         session: None,
@@ -521,11 +546,37 @@ fn run_worker(
                     // notification from Action Center so browsers/Electron/
                     // modern Win32 apps receive their original launch args and
                     // navigate straight to the exact tab or item.
-                    let mut meta_preview = state.live.get(&notification_id).cloned();
+                    let mut meta_preview = state
+                        .live
+                        .get(&notification_id)
+                        .cloned()
+                        .or_else(|| state.take_recent_meta(notification_id));
                     if let Some(meta) = meta_preview.as_mut()
-                        && meta.launch.is_none()
+                        && (meta.aumid.is_none() || meta.launch.is_none())
+                        && let Some(record) = activator::read_wpn_toast_record(notification_id)
                     {
-                        meta.launch = activator::read_wpn_toast_payload(notification_id);
+                        if meta.aumid.is_none()
+                            && let Some(primary_id) = record.primary_id
+                        {
+                            if meta.app_group_id.is_none() {
+                                meta.app_group_id = group_id_for_aumid(&primary_id);
+                            }
+                            meta.aumid = Some(primary_id);
+                        }
+                        if meta.launch.is_none() {
+                            meta.launch = record.launch;
+                        }
+                    } else if meta_preview.is_none()
+                        && let Some(record) = activator::read_wpn_toast_record(notification_id)
+                    {
+                        let app_group_id =
+                            record.primary_id.as_deref().and_then(group_id_for_aumid);
+                        meta_preview = Some(ActivatedNotificationMeta {
+                            aumid: record.primary_id,
+                            app_name: None,
+                            app_group_id,
+                            launch: record.launch,
+                        });
                     }
                     let activation = meta_preview
                         .as_ref()
@@ -622,18 +673,26 @@ fn run_worker(
     state.session = None;
 }
 
+fn group_id_for_aumid(aumid: &str) -> Option<String> {
+    resolve_known_folder_aumid_path(aumid)
+        .and_then(|path| taskbar_group_id(None, None, Some(&path)))
+        .or_else(|| taskbar_group_id(Some(aumid), None, None))
+}
+
 fn extract_notification(
     id: u32,
     raw: &UserNotification,
     icon_cache: &mut HashMap<String, Option<Vec<u8>>>,
 ) -> Option<(SystemNotification, ActivatedNotificationMeta)> {
+    let wpn_record = activator::read_wpn_toast_record(id);
     let app_info = raw.AppInfo().ok();
     let aumid = app_info
         .as_ref()
         .and_then(|info| info.AppUserModelId().ok())
         .map(|s| s.to_string())
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| wpn_record.as_ref().and_then(|r| r.primary_id.clone()));
 
     // Never mirror AnyRemote's own notifications.
     if let Some(aumid_str) = aumid.as_deref()
@@ -648,11 +707,7 @@ fn extract_notification(
         .and_then(|disp| disp.DisplayName().ok())
         .and_then(|s| sanitize_app_name(&s.to_string()));
 
-    let app_group_id = aumid
-        .as_deref()
-        .and_then(resolve_known_folder_aumid_path)
-        .and_then(|path| taskbar_group_id(None, None, Some(&path)))
-        .or_else(|| taskbar_group_id(aumid.as_deref(), None, None));
+    let app_group_id = aumid.as_deref().and_then(group_id_for_aumid);
 
     let (title, body) = extract_toast_texts(raw)?;
 
@@ -674,7 +729,7 @@ fn extract_notification(
         fetched
     });
 
-    let launch = activator::read_wpn_toast_payload(id);
+    let launch = wpn_record.and_then(|r| r.launch);
     let wire = SystemNotification {
         notification_id: id,
         app_name: app_name.clone(),
@@ -860,5 +915,39 @@ mod tests {
             resolve_known_folder_aumid_path(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\..\cmd.exe"),
             None
         );
+    }
+
+    #[test]
+    fn worker_state_recent_meta_preserves_bounded_recently_removed_notifications() {
+        let mut state = WorkerState {
+            allowed: true,
+            watchers: BTreeSet::new(),
+            active_baseline_ready: true,
+            baseline_ids: HashSet::new(),
+            live: HashMap::new(),
+            recent_meta: VecDeque::new(),
+            icon_cache: HashMap::new(),
+            activator_resolver: activator::ToastActivatorResolver::default(),
+            session: None,
+            access_checked: false,
+        };
+        for id in 1..=(MAX_RECENT_META as u32 + 5) {
+            state.remember_recent_meta(
+                id,
+                ActivatedNotificationMeta {
+                    aumid: Some(format!("dev.example.app-{id}")),
+                    app_name: None,
+                    app_group_id: None,
+                    launch: None,
+                },
+            );
+        }
+        assert_eq!(state.recent_meta.len(), MAX_RECENT_META);
+        assert!(state.take_recent_meta(1).is_none());
+        let latest = state
+            .take_recent_meta(MAX_RECENT_META as u32 + 5)
+            .expect("latest removed notification metadata retained");
+        assert_eq!(latest.aumid.as_deref(), Some("dev.example.app-69"));
+        assert!(state.take_recent_meta(MAX_RECENT_META as u32 + 5).is_none());
     }
 }

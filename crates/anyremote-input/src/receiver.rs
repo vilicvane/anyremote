@@ -51,6 +51,20 @@ pub trait KeyboardBackend {
         down: bool,
         repeat_count: u16,
     ) -> Result<u16, Self::Error>;
+
+    /// Optionally injects a harmless unassigned key transition immediately
+    /// before releasing held `Alt` or `Win` modifiers during interrupted
+    /// cleanup (`release_all`), preventing target apps and the OS shell from
+    /// interpreting an aborted hold (e.g. `Alt+Tab` focus loss) as a solo
+    /// `Alt` menu/KeyTip tap or solo `Win` Start Menu tap.
+    fn mask_modifier_release(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn is_menu_or_shell_modifier(virtual_key: u16) -> bool {
+    // VK_MENU (0x12), VK_LWIN (0x5B), VK_RWIN (0x5C), VK_LMENU (0xA4), VK_RMENU (0xA5).
+    matches!(virtual_key, 0x12 | 0x5B | 0x5C | 0xA4 | 0xA5)
 }
 
 /// A rejected batch, unsafe transition, or incomplete native operation.
@@ -299,12 +313,21 @@ impl<B: KeyboardBackend> KeyboardReceiver<B> {
     pub fn release_all(&mut self) -> Result<(), ReceiveFailure<B::Error>> {
         self.synchronized = false;
         let mut first = None;
+        let mut masked = false;
+        let needs_mask = self
+            .owned
+            .iter()
+            .any(|owned| is_menu_or_shell_modifier(owned.key.virtual_key));
         for index in (0..self.owned.len()).rev() {
             let result = self
                 .backend
                 .ensure_release()
                 .map_err(ReceiveFailure::Backend)
                 .and_then(|()| {
+                    if needs_mask && !masked {
+                        masked = true;
+                        let _ = self.backend.mask_modifier_release();
+                    }
                     self.backend
                         .insert(self.owned[index].key, false, 1)
                         .map_err(ReceiveFailure::Backend)

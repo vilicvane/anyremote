@@ -79,6 +79,12 @@ pub(super) struct ToastLaunchInfo {
     pub launch_args: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WpnToastRecord {
+    pub primary_id: Option<String>,
+    pub launch: Option<ToastLaunchInfo>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ToastActivationResult {
     pub invoked: bool,
@@ -195,20 +201,28 @@ fn wpn_database_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Read the original `<toast launch="..." activationType="...">` attributes for
-/// a live WPN notification from `%LocalAppData%\Microsoft\Windows\Notifications\wpndatabase.db`
-/// in read-only WAL-aware mode so newly posted notifications are seen immediately.
-pub(super) fn read_wpn_toast_payload(notification_id: u32) -> Option<ToastLaunchInfo> {
+/// Read the original `<toast launch="..." activationType="...">` attributes and
+/// handler `PrimaryId` (AUMID) for a live WPN notification from
+/// `%LocalAppData%\Microsoft\Windows\Notifications\wpndatabase.db` in read-only
+/// WAL-aware mode. Joining `NotificationHandler` recovers the real AUMID for
+/// unpackaged `app:desktop` notifications whose WinRT `UserNotification::AppInfo()`
+/// returns an error.
+pub(super) fn read_wpn_toast_record(notification_id: u32) -> Option<WpnToastRecord> {
+    let db_path = wpn_database_path()?;
+    read_wpn_toast_record_from_path(&db_path, notification_id)
+}
+
+fn read_wpn_toast_record_from_path(db_path: &Path, notification_id: u32) -> Option<WpnToastRecord> {
     const SQLITE_OK: c_int = 0;
     const SQLITE_ROW: c_int = 100;
     const SQLITE_OPEN_READONLY: c_int = 1;
+    const MAX_PRIMARY_ID_BYTES: usize = 512;
 
     let api = winsqlite3()?;
-    let db_path = wpn_database_path()?;
     let path_c = CString::new(db_path.to_str()?).ok()?;
     let mut db: *mut c_void = std::ptr::null_mut();
 
-    // SAFETY: read-only SQLite open against the current user's WPN database.
+    // SAFETY: read-only SQLite open against the WPN database path.
     let rc = unsafe {
         (api.open_v2)(
             path_c.as_ptr(),
@@ -246,7 +260,7 @@ pub(super) fn read_wpn_toast_payload(notification_id: u32) -> Option<ToastLaunch
         let _ = (api.busy_timeout)(db, 100);
     }
 
-    let sql = c"SELECT Payload FROM Notification WHERE Id = ?1";
+    let sql = c"SELECT n.Payload, h.PrimaryId FROM Notification n LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE n.Id = ?1";
     let mut stmt: *mut c_void = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated SQL query on live connection `db`.
     let prep_rc =
@@ -269,24 +283,34 @@ pub(super) fn read_wpn_toast_payload(notification_id: u32) -> Option<ToastLaunch
     }
     let _stmt_guard = StmtGuard { api, stmt };
 
-    // SAFETY: binds parameter 1 and steps the prepared query.
-    let xml = unsafe {
+    // SAFETY: binds parameter 1, steps once, and reads UTF-8 column slices within
+    // SQLite's documented lifetime (valid until finalize/step). `column_blob` is
+    // invoked before `column_bytes` per SQLite 3 C API guidance.
+    let (xml, primary_id) = unsafe {
         if (api.bind_int64)(stmt, 1, i64::from(notification_id)) != SQLITE_OK {
             return None;
         }
         if (api.step)(stmt) != SQLITE_ROW {
             return None;
         }
-        let len = (api.column_bytes)(stmt, 0);
-        let ptr = (api.column_blob)(stmt, 0);
-        if ptr.is_null() || len <= 0 || len > 65_536 {
-            return None;
-        }
-        let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize);
-        std::str::from_utf8(slice).ok()?.to_owned()
+        let read_utf8 = |col: c_int, max_len: usize| -> Option<String> {
+            let ptr = (api.column_blob)(stmt, col);
+            let len = (api.column_bytes)(stmt, col);
+            if ptr.is_null() || len <= 0 || len as usize > max_len {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize);
+            let text = std::str::from_utf8(slice).ok()?.trim();
+            (!text.is_empty() && !text.contains('\0')).then(|| text.to_owned())
+        };
+        (read_utf8(0, 65_536), read_utf8(1, MAX_PRIMARY_ID_BYTES))
     };
 
-    parse_toast_xml_launch(&xml)
+    let launch = xml.as_deref().and_then(parse_toast_xml_launch);
+    if primary_id.is_none() && launch.is_none() {
+        return None;
+    }
+    Some(WpnToastRecord { primary_id, launch })
 }
 
 /// Parses `<toast ...>` root attributes (`launch` and `activationType`) from a
@@ -1353,5 +1377,83 @@ mod tests {
             "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
         ));
         assert!(!is_non_activatable_system_toast_aumid("Chrome"));
+    }
+
+    #[test]
+    fn reads_wpn_toast_primary_id_and_launch_payload_from_sqlite() {
+        type SqliteExecFn = unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_void,
+            *mut c_void,
+            *mut *mut c_char,
+        ) -> c_int;
+
+        let api = winsqlite3().expect("winsqlite3.dll available on Windows");
+        // SAFETY: resolves standard sqlite3_exec from loaded winsqlite3.dll.
+        let exec: SqliteExecFn = unsafe {
+            std::mem::transmute(
+                GetProcAddress(api._module, s!("sqlite3_exec")).expect("sqlite3_exec"),
+            )
+        };
+
+        let db_path = std::env::temp_dir().join(format!(
+            "anyremote_wpn_test_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path_c = CString::new(db_path.to_str().unwrap()).unwrap();
+        let mut db: *mut c_void = std::ptr::null_mut();
+        // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE = 2 | 4 = 6.
+        // SAFETY: creates a temporary SQLite database file owned by this test.
+        let rc = unsafe { (api.open_v2)(path_c.as_ptr(), &mut db, 6, std::ptr::null()) };
+        assert_eq!(rc, 0);
+        let setup_sql = c"
+            CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT);
+            CREATE TABLE Notification (Id INTEGER PRIMARY KEY, HandlerId INTEGER, Payload BLOB);
+            INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (10, 'dev.example.mail-app');
+            INSERT INTO Notification (Id, HandlerId, Payload) VALUES (
+                101, 10, CAST('<toast launch=\"open=inbox\"><visual/></toast>' AS BLOB)
+            );
+            INSERT INTO Notification (Id, HandlerId, Payload) VALUES (102, 10, NULL);
+        ";
+        // SAFETY: executes static DDL/DML against temporary test database.
+        let exec_rc = unsafe {
+            exec(
+                db,
+                setup_sql.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: closes the setup connection before read-only lookup.
+        unsafe {
+            let _ = (api.close)(db);
+        }
+        assert_eq!(exec_rc, 0);
+
+        let rec_full = read_wpn_toast_record_from_path(&db_path, 101).expect("record 101");
+        assert_eq!(rec_full.primary_id.as_deref(), Some("dev.example.mail-app"));
+        assert_eq!(
+            rec_full
+                .launch
+                .as_ref()
+                .and_then(|l| l.launch_args.as_deref()),
+            Some("open=inbox")
+        );
+
+        let rec_primary_only = read_wpn_toast_record_from_path(&db_path, 102).expect("record 102");
+        assert_eq!(
+            rec_primary_only.primary_id.as_deref(),
+            Some("dev.example.mail-app")
+        );
+        assert_eq!(rec_primary_only.launch, None);
+        assert_eq!(read_wpn_toast_record_from_path(&db_path, 999), None);
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

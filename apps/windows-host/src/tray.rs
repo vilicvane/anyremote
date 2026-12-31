@@ -451,6 +451,7 @@ impl TrayHost {
         &self,
         app_group_id: Option<&str>,
         app_name: Option<&str>,
+        fallback_token: Option<&str>,
     ) -> Option<String> {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(group) = app_group_id
@@ -467,6 +468,16 @@ impl TrayHost {
                     .as_deref()
                     .is_some_and(|n| n.eq_ignore_ascii_case(name))
                     || i.title.eq_ignore_ascii_case(name)
+            })
+        {
+            return Some(icon.icon_id.clone());
+        }
+        if let Some(token) = fallback_token.filter(|s| !s.is_empty())
+            && let Some(icon) = guard.last_icons.iter().find(|i| {
+                i.app_name
+                    .as_deref()
+                    .is_some_and(|n| crate::runtime::normalized_app_token_matches(token, n))
+                    || crate::runtime::normalized_app_token_matches(token, &i.title)
             })
         {
             return Some(icon.icon_id.clone());

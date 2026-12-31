@@ -656,6 +656,8 @@ fn capture(
     let mut packet_error = None;
     let mut silence_gate = SilenceGate::default();
     let mut direct_gap = false;
+    let mut discontinuity_count = 0u64;
+    let mut last_discontinuity_log: Option<Instant> = None;
     let reason = loop {
         let run_result = capture.run_reusing(cancellation, |packet| {
             let produced = Instant::now();
@@ -675,6 +677,22 @@ fn capture(
                 let Some(resumed) = silence_gate.admit(packet) else {
                     return Ok(());
                 };
+                if packet.discontinuity && !resumed {
+                    discontinuity_count = discontinuity_count.saturating_add(1);
+                    if last_discontinuity_log
+                        .is_none_or(|t| produced.saturating_duration_since(t) >= Duration::from_secs(5))
+                    {
+                        last_discontinuity_log = Some(produced);
+                        crate::diagnostic!(
+                            "host_audio_discontinuity attachment={} generation={} count={} frames={} pos={}",
+                            scope.attachment,
+                            scope.generation,
+                            discontinuity_count,
+                            packet.frames,
+                            packet.device_position,
+                        );
+                    }
+                }
                 let frames = if resumed && !packet.discontinuity {
                     let resumed_packet = anyremote_windows_audio::Packet {
                         pcm: packet.pcm.clone(),

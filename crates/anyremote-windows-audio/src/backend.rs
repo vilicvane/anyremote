@@ -1,24 +1,138 @@
 use anyhow::{Context, Result, ensure};
 use std::{
+    ffi::c_void,
     mem::{ManuallyDrop, size_of},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::Duration,
 };
 use windows::{
     Win32::{
         Foundation::{
             CloseHandle, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, ERROR_FILE_NOT_FOUND,
-            ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Media::Audio::*,
         System::{
             Com::{BLOB, StructuredStorage::*},
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
             Threading::*,
             Variant::VT_BLOB,
         },
     },
-    core::{Interface, PCWSTR, Ref, implement},
+    core::{Interface, PCWSTR, Ref, implement, s, w},
 };
+
+/// 100 ms shared-mode loopback ring buffer (in 100 ns units). Event-driven
+/// capture still wakes every native ~10 ms engine quantum (zero added latency),
+/// while providing ample safety headroom against host CPU preemption spikes.
+const LOOPBACK_BUFFER_100NS: i64 = 1_000_000;
+
+type AvSetMmThreadCharacteristicsWFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> *mut c_void;
+type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+struct AvrtApi {
+    _module: HMODULE,
+    set_characteristics: AvSetMmThreadCharacteristicsWFn,
+    revert_characteristics: AvRevertMmThreadCharacteristicsFn,
+}
+
+// SAFETY: `avrt.dll` stays loaded for process lifetime and its exported
+// function pointers are immutable and thread-safe.
+unsafe impl Send for AvrtApi {}
+// SAFETY: read-only function pointer table for a permanently loaded system DLL.
+unsafe impl Sync for AvrtApi {}
+
+static AVRT_API: OnceLock<Option<AvrtApi>> = OnceLock::new();
+
+fn avrt_api() -> Option<&'static AvrtApi> {
+    AVRT_API
+        .get_or_init(|| {
+            // SAFETY: loads standard system MMCSS `avrt.dll` when available.
+            let module = unsafe { LoadLibraryW(w!("avrt.dll")) }.ok()?;
+            // SAFETY: resolved symbols match the documented Win32 MMCSS ABI.
+            unsafe {
+                let set_characteristics: AvSetMmThreadCharacteristicsWFn = std::mem::transmute(
+                    GetProcAddress(module, s!("AvSetMmThreadCharacteristicsW"))?,
+                );
+                let revert_characteristics: AvRevertMmThreadCharacteristicsFn = std::mem::transmute(
+                    GetProcAddress(module, s!("AvRevertMmThreadCharacteristics"))?,
+                );
+                Some(AvrtApi {
+                    _module: module,
+                    set_characteristics,
+                    revert_characteristics,
+                })
+            }
+        })
+        .as_ref()
+}
+
+/// RAII priority boost for real-time WASAPI capture and render threads.
+///
+/// Registers the current thread with Windows MMCSS (`"Pro Audio"`) when
+/// available, or falls back to `THREAD_PRIORITY_HIGHEST`, and cleanly restores
+/// the thread's original scheduling class on drop.
+pub struct AudioThreadBoost {
+    mmcss_handle: *mut c_void,
+    previous_priority: Option<i32>,
+}
+
+impl AudioThreadBoost {
+    /// Registers the current thread with MMCSS (`"Pro Audio"`) or elevates its
+    /// priority to `THREAD_PRIORITY_HIGHEST` until the returned guard drops.
+    pub fn enter() -> Self {
+        if let Some(api) = avrt_api() {
+            let mut task_index = 0u32;
+            // SAFETY: `"Pro Audio"` is a NUL-terminated UTF-16 literal and `task_index` is valid.
+            let handle = unsafe { (api.set_characteristics)(w!("Pro Audio"), &mut task_index) };
+            if !handle.is_null() {
+                return Self {
+                    mmcss_handle: handle,
+                    previous_priority: None,
+                };
+            }
+        }
+        // Fallback when MMCSS is unavailable or disabled: elevate thread priority.
+        // Win32 defines `THREAD_PRIORITY_ERROR_RETURN` as `MAXLONG` (`i32::MAX`).
+        // SAFETY: queries and adjusts only the current thread's scheduling priority.
+        let previous_priority = unsafe {
+            let thread = GetCurrentThread();
+            let prev = GetThreadPriority(thread);
+            if SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok() && prev != i32::MAX {
+                Some(prev)
+            } else {
+                None
+            }
+        };
+        Self {
+            mmcss_handle: std::ptr::null_mut(),
+            previous_priority,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mmcss_active(&self) -> bool {
+        !self.mmcss_handle.is_null()
+    }
+}
+
+impl Drop for AudioThreadBoost {
+    fn drop(&mut self) {
+        if !self.mmcss_handle.is_null() {
+            if let Some(api) = avrt_api() {
+                // SAFETY: reverts the exact MMCSS registration handle acquired on this thread.
+                unsafe {
+                    let _ = (api.revert_characteristics)(self.mmcss_handle);
+                }
+            }
+        } else if let Some(prev) = self.previous_priority {
+            // SAFETY: restores the exact prior thread priority on this thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(prev));
+            }
+        }
+    }
+}
 
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
@@ -451,18 +565,13 @@ impl Capture {
                 "target process exited"
             );
             let client = activate(pid)?;
-            client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK
-                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                    0,
-                    0,
-                    &format(),
-                    None,
-                )
-                .context("initialize process capture")?;
+            Self::initialize_loopback_buffer(
+                &client,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            )
+            .context("initialize process capture")?;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
             let capture = client.GetService()?;
@@ -484,6 +593,35 @@ impl Capture {
         }
         result
     }
+    /// Initializes a shared-mode loopback `IAudioClient` preferring a 100 ms
+    /// ring buffer for CPU preemption headroom, falling back to `0` if a
+    /// platform build requires zero duration for virtual process loopback.
+    unsafe fn initialize_loopback_buffer(
+        client: &IAudioClient,
+        stream_flags: u32,
+    ) -> windows::core::Result<()> {
+        let fmt = format();
+        // SAFETY: caller supplies a freshly activated `IAudioClient` on this MTA thread.
+        unsafe {
+            match client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags,
+                LOOPBACK_BUFFER_100NS,
+                0,
+                &fmt,
+                None,
+            ) {
+                Err(error)
+                    if error.code() == E_INVALIDARG
+                        || error.code() == AUDCLNT_E_BUFFER_SIZE_ERROR =>
+                {
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 0, 0, &fmt, None)
+                }
+                other => other,
+            }
+        }
+    }
+
     /// Initializes an already-activated loopback `IAudioClient` for event-driven
     /// 48 kHz stereo PCM capture.
     unsafe fn init_loopback_client(
@@ -493,16 +631,12 @@ impl Capture {
     ) -> Result<Self> {
         // SAFETY: caller supplies a freshly activated `IAudioClient` on this MTA thread.
         unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
+            Self::initialize_loopback_buffer(
+                &client,
                 AUDCLNT_STREAMFLAGS_LOOPBACK
                     | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | extra_flags,
-                0,
-                0,
-                &format(),
-                None,
             )?;
             let ready = Event::new()?;
             client.SetEventHandle(ready.handle())?;
@@ -686,6 +820,7 @@ impl Capture {
         mut copy_buffer: impl FnMut(&mut S, *const u8, u32, u32, u64, u64) -> Result<()>,
         mut consume: impl FnMut(&mut S) -> Result<bool>,
     ) -> Result<crate::StopReason> {
+        let _boost = AudioThreadBoost::enter();
         // SAFETY: all waited handles are owned for this call; each WASAPI buffer is validated, copied and released before invoking user code.
         unsafe {
             loop {
@@ -945,6 +1080,22 @@ mod tests {
         assert!(!is_process_loopback_unsupported(&denied));
         let deadline = anyhow::anyhow!("audio activation deadline");
         assert!(!is_process_loopback_unsupported(&deadline));
+    }
+
+    #[test]
+    fn audio_thread_boost_acquires_and_restores_cleanly() {
+        // SAFETY: reads current thread priority before and after guard scope.
+        let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+        {
+            let boost = AudioThreadBoost::enter();
+            assert!(
+                boost.is_mmcss_active() || boost.previous_priority.is_some(),
+                "AudioThreadBoost should engage MMCSS Pro Audio or elevate thread priority"
+            );
+        }
+        // SAFETY: reads current thread priority after guard drop.
+        let after = unsafe { GetThreadPriority(GetCurrentThread()) };
+        assert_eq!(before, after);
     }
 
     #[test]

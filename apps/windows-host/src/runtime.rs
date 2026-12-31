@@ -2275,6 +2275,7 @@ impl Runtime {
             return None;
         }
         let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
+        let aumid_token = meta.aumid.as_deref().and_then(aumid_fallback_token);
         let target_group_id = target_aumid
             .and_then(|aumid| crate::app_identity::taskbar_group_id(Some(aumid), None, None));
         self.catalog
@@ -2300,14 +2301,27 @@ impl Runtime {
                                     .as_deref()
                                     .is_some_and(|n| n.eq_ignore_ascii_case(name))
                             });
+                        let exe_filename = (aumid_exe.is_some() || aumid_token.is_some())
+                            .then(|| process_exe_filename(m.snapshot.pid))
+                            .flatten();
                         let exe_match = aumid_exe.is_some_and(|exe| {
                             m.app_name
                                 .as_deref()
                                 .is_some_and(|n| n.eq_ignore_ascii_case(exe))
-                                || process_exe_filename(m.snapshot.pid)
+                                || exe_filename
+                                    .as_deref()
                                     .is_some_and(|file| file.eq_ignore_ascii_case(exe))
                         });
-                        group_match || target_group_match || name_match || exe_match
+                        let token_match = aumid_token.is_some_and(|token| {
+                            m.app_name
+                                .as_deref()
+                                .is_some_and(|n| normalized_app_token_matches(token, n))
+                                || exe_filename
+                                    .as_deref()
+                                    .and_then(strip_exe_suffix)
+                                    .is_some_and(|stem| normalized_app_token_matches(token, stem))
+                        });
+                        group_match || target_group_match || name_match || exe_match || token_match
                     }
             })
             .map(|m| m.target.id().value())
@@ -2319,6 +2333,7 @@ impl Runtime {
         target_aumid: Option<&str>,
     ) -> Option<(u64, TrackedWindow)> {
         let aumid_exe = meta.aumid.as_deref().and_then(known_folder_aumid_exe_name);
+        let aumid_token = meta.aumid.as_deref().and_then(aumid_fallback_token);
         let target_group_id = target_aumid
             .and_then(|aumid| crate::app_identity::taskbar_group_id(Some(aumid), None, None));
         self.catalog
@@ -2344,27 +2359,43 @@ impl Runtime {
                             .as_deref()
                             .is_some_and(|n| n.eq_ignore_ascii_case(name))
                     });
+                let exe_filename = (aumid_exe.is_some() || aumid_token.is_some())
+                    .then(|| process_exe_filename(m.snapshot.pid))
+                    .flatten();
                 let exe_match = aumid_exe.is_some_and(|exe| {
                     m.app_name
                         .as_deref()
                         .is_some_and(|n| n.eq_ignore_ascii_case(exe))
-                        || process_exe_filename(m.snapshot.pid)
+                        || exe_filename
+                            .as_deref()
                             .is_some_and(|file| file.eq_ignore_ascii_case(exe))
                 });
-                (group_match || target_group_match || name_match || exe_match).then_some((
-                    (
-                        group_match || target_group_match,
-                        name_match,
-                        !m.snapshot.minimized,
-                        m.snapshot.foreground,
-                        std::cmp::Reverse(m.z_order),
-                        m.target.id().value(),
-                    ),
-                    m.target.clone(),
-                ))
+                let token_match = aumid_token.is_some_and(|token| {
+                    m.app_name
+                        .as_deref()
+                        .is_some_and(|n| normalized_app_token_matches(token, n))
+                        || exe_filename
+                            .as_deref()
+                            .and_then(strip_exe_suffix)
+                            .is_some_and(|stem| normalized_app_token_matches(token, stem))
+                });
+                (group_match || target_group_match || name_match || exe_match || token_match)
+                    .then_some((
+                        (
+                            group_match || target_group_match,
+                            name_match,
+                            exe_match,
+                            token_match,
+                            !m.snapshot.minimized,
+                            m.snapshot.foreground,
+                            std::cmp::Reverse(m.z_order),
+                            m.target.id().value(),
+                        ),
+                        m.target.clone(),
+                    ))
             })
             .max_by_key(|(rank, _)| *rank)
-            .map(|(rank, target)| (rank.5, target))
+            .map(|(rank, target)| (rank.7, target))
     }
 
     fn raise_matching_notification_window(
@@ -2416,10 +2447,12 @@ impl Runtime {
             return None;
         }
 
-        if let Some(icon_id) = self
-            .tray
-            .find_matching_icon(meta.app_group_id.as_deref(), meta.app_name.as_deref())
-        {
+        let aumid_token = meta.aumid.as_deref().and_then(aumid_fallback_token);
+        if let Some(icon_id) = self.tray.find_matching_icon(
+            meta.app_group_id.as_deref(),
+            meta.app_name.as_deref(),
+            aumid_token,
+        ) {
             self.tray
                 .activate_internal(icon_id, anyremote_session::TrayIconAction::PrimaryClick);
             return None;
@@ -5370,6 +5403,76 @@ fn known_folder_aumid_exe_name(aumid: &str) -> Option<&str> {
     lower_exe.then_some(name)
 }
 
+fn strip_exe_suffix(filename: &str) -> Option<&str> {
+    let trimmed = filename.trim();
+    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+        Some(&trimmed[..trimmed.len() - 4])
+    } else if !trimmed.is_empty() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Extracts the meaningful application token from an unpackaged desktop AUMID
+/// (for example `dev.example.mail-app` -> `mail-app`, `electron.app.Editor` ->
+/// `Editor`, `com.vendor.MyApp.Desktop` -> `MyApp`) for lowest-priority matching
+/// against live executable stems and app display names when WinRT `AppInfo()`
+/// and `PKEY_AppUserModel_ID` are absent.
+fn aumid_fallback_token(aumid: &str) -> Option<&str> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('!')
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || crate::notifications::is_non_activatable_system_toast_aumid(trimmed)
+    {
+        return None;
+    }
+    const GENERIC_SUFFIXES: &[&str] = &[
+        "app",
+        "client",
+        "desktop",
+        "gui",
+        "main",
+        "notification",
+        "notifications",
+        "toast",
+        "tray",
+    ];
+    let candidate = trimmed
+        .rsplit('.')
+        .find(|segment| {
+            let s = segment.trim();
+            !s.is_empty() && !GENERIC_SUFFIXES.iter().any(|g| s.eq_ignore_ascii_case(g))
+        })?
+        .trim();
+    let alnum_len = candidate
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .count();
+    (alnum_len >= 2).then_some(candidate)
+}
+
+pub(crate) fn normalized_app_token_matches(token: &str, candidate: &str) -> bool {
+    let mut left = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase());
+    let mut right = candidate
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase());
+    let mut matched_any = false;
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) if a == b => matched_any = true,
+            (None, None) => return matched_any,
+            _ => return false,
+        }
+    }
+}
+
 fn process_exe_filename(pid: u32) -> Option<String> {
     use windows::Win32::{
         Foundation::CloseHandle,
@@ -5549,6 +5652,52 @@ mod target_tests {
             None
         );
         assert_eq!(known_folder_aumid_exe_name("AnyRemote.Desktop"), None);
+    }
+
+    #[test]
+    fn aumid_fallback_token_matches_unpackaged_desktop_apps_without_false_positives() {
+        assert_eq!(
+            aumid_fallback_token("dev.example.mail-app"),
+            Some("mail-app")
+        );
+        assert_eq!(
+            aumid_fallback_token("electron.app.CodeEditor"),
+            Some("CodeEditor")
+        );
+        assert_eq!(
+            aumid_fallback_token("com.vendor.ChatBox.Desktop"),
+            Some("ChatBox")
+        );
+        assert_eq!(aumid_fallback_token("com.vendor.Tool.Tray"), Some("Tool"));
+
+        // Packaged, KnownFolder-path, and Windows internal system toast AUMIDs are excluded.
+        assert_eq!(
+            aumid_fallback_token(
+                "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"
+            ),
+            None
+        );
+        assert_eq!(
+            aumid_fallback_token(
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+            ),
+            None
+        );
+        assert_eq!(
+            aumid_fallback_token("Windows.SystemToast.WindowsUpdate.MoNotification2"),
+            None
+        );
+        assert_eq!(aumid_fallback_token("a"), None);
+
+        assert!(normalized_app_token_matches(
+            "mail-app",
+            strip_exe_suffix("mail-app.exe").unwrap()
+        ));
+        assert!(normalized_app_token_matches("mail-app", "Mail App"));
+        assert!(normalized_app_token_matches("CodeEditor", "code_editor"));
+        // Strict normalized equality prevents unrelated substring matches.
+        assert!(!normalized_app_token_matches("mail", "mail-app"));
+        assert!(!normalized_app_token_matches("mail-app", "Other Mail App"));
     }
 
     #[test]

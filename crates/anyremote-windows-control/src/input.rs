@@ -2183,9 +2183,18 @@ impl InputController {
         };
         let gate = &mut recovery.gate;
         let mut keyboard = None;
+        let mut masked = false;
+        let needs_mask = gate
+            .keys
+            .iter()
+            .any(|key| matches!(key.virtual_key, 0x12 | 0x5B | 0x5C | 0xA4 | 0xA5));
         for index in (0..gate.keys.len()).rev() {
             let key = gate.keys[index];
             let result = desktop.ensure_active().and_then(|()| {
+                if needs_mask && !masked {
+                    masked = true;
+                    let _ = inject_menu_mask();
+                }
                 if inject_key(key, false, 1) == 1 {
                     Ok(())
                 } else {
@@ -3257,6 +3266,10 @@ impl KeyboardBackend for NativeKeyboard {
     fn insert(&mut self, key: KeyIdentity, down: bool, repeat_count: u16) -> Result<u16, Error> {
         Ok(inject_key(key, down, repeat_count))
     }
+    fn mask_modifier_release(&mut self) -> Result<(), Error> {
+        let _ = inject_menu_mask();
+        Ok(())
+    }
 }
 
 struct NativeButtons<'a> {
@@ -3309,6 +3322,40 @@ fn keyboard_input(key: KeyIdentity, down: bool) -> INPUT {
             },
         },
     }
+}
+
+/// Unassigned Win32 virtual key (standard Menu Mask Key) injected before
+/// interrupted `Alt`/`Win` releases so foreground apps receive a clean UP
+/// without triggering solo-Alt menu/Ribbon KeyTips or the remote Start Menu.
+const MENU_MASK_VK: u16 = 0xE8;
+
+fn inject_menu_mask() -> u16 {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(MENU_MASK_VK),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(MENU_MASK_VK),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    // SAFETY: two initialized contiguous INPUT values with exact ABI size.
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as u16 }
 }
 
 fn inject_key(key: KeyIdentity, down: bool, count: u16) -> u16 {

@@ -13,6 +13,7 @@
 #![doc = include_str!("../README.md")]
 
 mod backend;
+pub use backend::AudioThreadBoost;
 use std::{fmt, marker::PhantomData, num::NonZeroU32, ops::ControlFlow, rc::Rc, sync::Arc};
 use windows::Win32::System::{
     Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},

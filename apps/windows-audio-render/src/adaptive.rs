@@ -34,7 +34,7 @@ const LOW_WATER_MS: u32 = 30;
 
 /// Hysteresis band around `target_ms`: steady-state Wi-Fi arrival jitter stays
 /// bit-exact (`1.0x`) without triggering any time-scale modification.
-const EXPAND_BELOW_MS: u32 = 18;
+const EXPAND_BELOW_MS: u32 = 25;
 const COMPRESS_ABOVE_MS: u32 = 50;
 const COMPRESS_EXIT_ABOVE_MS: u32 = 15;
 const URGENT_COMPRESS_ABOVE_MS: u32 = 110;
@@ -49,10 +49,10 @@ const MAX_LAG_FRAMES: usize = 672;
 const HISTORY_CAPACITY_FRAMES: usize = MAX_LAG_FRAMES + OVERLAP_FRAMES;
 const SILENCE_SPLICE_FRAMES: usize = 384; // 8 ms
 const COARSE_STEP: usize = 4;
-const SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 25;
-const URGENT_SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 10;
-const TRANSIENT_NCC_FLOOR: f64 = 0.50;
-const MAX_TRANSIENT_DEFERS: u8 = 3;
+const SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 60;
+const URGENT_SPLICE_COOLDOWN_FRAMES: usize = FRAMES_PER_MS as usize * 20;
+const TRANSIENT_NCC_FLOOR: f64 = 0.62;
+const MAX_TRANSIENT_DEFERS: u8 = 6;
 const QUIET_SPLICE_PEAK: u16 = 24;
 
 /// 2 ms linear ramp on underrun resume to eliminate audible clicks.
@@ -86,9 +86,15 @@ pub(super) struct AdaptivePacer {
     target_ms: u32,
     mode: RegulationMode,
     rebuffering: bool,
+    /// True after a clean trailing-silence drain during warm WASAPI standby so
+    /// resuming playback (e.g. next track or unpause) rebuilds `INITIAL_PREBUFFER_MS`
+    /// cleanly instead of draining the first 10 ms packet directly into an empty ring.
+    warm_resuming: bool,
     prebuffer_since: Option<Instant>,
     prebuffer_last_growth: Option<(usize, Instant)>,
     underruns: u64,
+    wsola_expands: u64,
+    wsola_compresses: u64,
     clean_frames: u64,
     since_last_bump_frames: u64,
     silent_tail_frames: u32,
@@ -125,9 +131,12 @@ impl Default for AdaptivePacer {
             target_ms: MIN_TARGET_MS,
             mode: RegulationMode::Normal,
             rebuffering: false,
+            warm_resuming: false,
             prebuffer_since: None,
             prebuffer_last_growth: None,
             underruns: 0,
+            wsola_expands: 0,
+            wsola_compresses: 0,
             clean_frames: 0,
             since_last_bump_frames: PROACTIVE_BUMP_COOLDOWN_FRAMES,
             silent_tail_frames: SILENT_TAIL_FRAMES,
@@ -159,11 +168,14 @@ impl AdaptivePacer {
     /// Observe an explicit inter-arrival gap in milliseconds measured on the
     /// packet producer thread.
     pub fn observe_gap_ms(&mut self, gap_ms: u32) {
-        // Ignore genuine app silence pauses (>= 300 ms); react to network
-        // stall bursts (35..280 ms) by raising target above the burst peak.
-        if (35..=280).contains(&gap_ms) {
-            let desired = (gap_ms.saturating_add(35)).clamp(MIN_TARGET_MS, MAX_TARGET_MS);
-            if desired > self.target_ms {
+        // Ignore genuine app silence pauses (>= 300 ms) and routine Wi-Fi
+        // micro-jitter already well inside our current cushion; only raise
+        // target proactively when a stall burst genuinely threatens the
+        // current cushion (`gap_ms >= target_ms - 15`).
+        let threat_floor = self.target_ms.saturating_sub(15);
+        if (threat_floor..=280).contains(&gap_ms) {
+            let desired = (gap_ms.saturating_add(30)).clamp(MIN_TARGET_MS, MAX_TARGET_MS);
+            if desired >= self.target_ms.saturating_add(15) {
                 self.target_ms = desired;
                 self.clean_frames = 0;
                 self.since_last_bump_frames = 0;
@@ -179,6 +191,19 @@ impl AdaptivePacer {
         self.underruns
     }
 
+    pub fn wsola_expands(&self) -> u64 {
+        self.wsola_expands
+    }
+
+    pub fn wsola_compresses(&self) -> u64 {
+        self.wsola_compresses
+    }
+
+    pub fn needs_prebuffer(&self) -> bool {
+        self.rebuffering || self.warm_resuming
+    }
+
+    #[cfg(test)]
     pub fn is_rebuffering(&self) -> bool {
         self.rebuffering
     }
@@ -216,6 +241,7 @@ impl AdaptivePacer {
         let needed = self.prebuffer_frames(max_queue_frames);
         if queued_frames >= needed {
             self.rebuffering = false;
+            self.warm_resuming = false;
             self.prebuffer_since = None;
             self.prebuffer_last_growth = None;
             return Ok(());
@@ -238,6 +264,7 @@ impl AdaptivePacer {
         let total_elapsed = now.saturating_duration_since(since);
         if quiet_for >= quiet_limit || total_elapsed >= total_limit {
             self.rebuffering = false;
+            self.warm_resuming = false;
             self.prebuffer_since = None;
             self.prebuffer_last_growth = None;
             return Ok(());
@@ -256,6 +283,18 @@ impl AdaptivePacer {
             return false;
         }
         if self.silent_tail_frames >= SILENT_TAIL_FRAMES {
+            if !self.warm_resuming {
+                self.warm_resuming = true;
+                self.prebuffer_since = None;
+                self.prebuffer_last_growth = None;
+                self.mode = RegulationMode::Normal;
+                self.last_arrival = None;
+                self.history.clear();
+                self.pending_splice.clear();
+                self.splice_cooldown = 0;
+                self.transient_defers = 0;
+                self.tail_bridge_used = false;
+            }
             return false;
         }
         self.underruns = self.underruns.saturating_add(1);
@@ -263,6 +302,7 @@ impl AdaptivePacer {
         self.clean_frames = 0;
         self.since_last_bump_frames = 0;
         self.rebuffering = true;
+        self.warm_resuming = false;
         self.prebuffer_since = None;
         self.prebuffer_last_growth = None;
         self.fade_in_pos = 0;
@@ -280,6 +320,7 @@ impl AdaptivePacer {
         self.target_ms = MIN_TARGET_MS;
         self.clean_frames = 0;
         self.rebuffering = false;
+        self.warm_resuming = false;
         self.prebuffer_since = None;
         self.prebuffer_last_growth = None;
         self.mode = RegulationMode::Normal;
@@ -528,6 +569,7 @@ impl AdaptivePacer {
         for i in OVERLAP_FRAMES..best_lag {
             self.pending_splice.push_back(self.wsola_buf[src_start + i]);
         }
+        self.wsola_expands = self.wsola_expands.saturating_add(1);
         self.splice_cooldown = if urgent {
             URGENT_SPLICE_COOLDOWN_FRAMES
         } else {
@@ -580,6 +622,7 @@ impl AdaptivePacer {
             self.pending_splice.push_back(crossfade(a, b, w));
         }
         queue.discard_frames(best_lag + OVERLAP_FRAMES);
+        self.wsola_compresses = self.wsola_compresses.saturating_add(1);
         self.splice_cooldown = if urgent {
             URGENT_SPLICE_COOLDOWN_FRAMES
         } else {
@@ -857,7 +900,7 @@ impl SoftwareSink {
             let _ = self.pacer.on_empty_ring();
         }
 
-        let ready_to_pull = (self.started && !self.pacer.is_rebuffering())
+        let ready_to_pull = (self.started && !self.pacer.needs_prebuffer())
             || self
                 .pacer
                 .check_prebuffer(queued, crate::queue::CAPACITY_FRAMES, now)
@@ -1161,5 +1204,58 @@ mod tests {
             pacer.pull_into(&mut queue, 480, 48 * 105, &mut out);
         }
         assert_eq!(pacer.target_ms(), 105);
+    }
+
+    #[test]
+    fn warm_standby_silence_drain_rebuilds_prebuffer_without_underrun_or_target_bump() {
+        let mut pacer = AdaptivePacer::default();
+        let mut queue = Queue::default();
+        let mut out = Vec::new();
+
+        // Drain 120 ms of trailing silence, then hit empty hardware ring.
+        queue.push(&vec![0u8; 480 * 12 * FRAME_BYTES]).unwrap();
+        pacer.pull_into(&mut queue, 480 * 12, 48 * 40, &mut out);
+        assert!(!pacer.on_empty_ring());
+        assert_eq!(pacer.underruns(), 0);
+        assert_eq!(pacer.target_ms(), MIN_TARGET_MS);
+        assert!(
+            pacer.needs_prebuffer(),
+            "post-silence warm standby must re-enter prebuffer instead of draining bare 10 ms packets"
+        );
+
+        // First 10..30 ms of the resumed track accumulates before playback pulls.
+        let t0 = Instant::now();
+        assert!(pacer.check_prebuffer(48 * 10, 48 * 320, t0).is_err());
+        assert!(
+            pacer
+                .check_prebuffer(48 * 30, 48 * 320, t0 + Duration::from_millis(20))
+                .is_err()
+        );
+        assert!(
+            pacer
+                .check_prebuffer(48 * 40, 48 * 320, t0 + Duration::from_millis(30))
+                .is_ok()
+        );
+        assert!(!pacer.needs_prebuffer());
+        assert_eq!(pacer.underruns(), 0);
+        assert_eq!(pacer.target_ms(), MIN_TARGET_MS);
+    }
+
+    #[test]
+    fn routine_wifi_jitter_inside_cushion_does_not_bump_target_or_trigger_wsola() {
+        let mut pacer = AdaptivePacer::default();
+        // Routine 40..65 ms arrival jitter fits comfortably inside the 85 ms
+        // cushion and must not raise target_ms or induce WSOLA splices.
+        pacer.observe_gap_ms(40);
+        pacer.observe_gap_ms(55);
+        pacer.observe_gap_ms(65);
+        assert_eq!(pacer.target_ms(), MIN_TARGET_MS);
+
+        // A genuine cushion-threatening stall burst (> target - 15 ms) raises target.
+        pacer.observe_gap_ms(90);
+        assert_eq!(pacer.target_ms(), 120);
+        // Sustained app pause (>= 300 ms) is ignored.
+        pacer.observe_gap_ms(500);
+        assert_eq!(pacer.target_ms(), 120);
     }
 }
