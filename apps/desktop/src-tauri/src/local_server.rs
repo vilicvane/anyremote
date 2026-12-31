@@ -41,8 +41,8 @@ use windows::{
         System::{
             Registry::{
                 HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
-                REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-                RegSetValueExW,
+                KEY_WOW64_32KEY, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+                RegQueryValueExW, RegSetValueExW,
             },
             RemoteDesktop::{
                 WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOW, WTSQuerySessionInformationW,
@@ -83,6 +83,10 @@ const HOST_BUNDLE_BINARIES: [&str; 4] = [
     "anyremote-windows-input-broker.exe",
     "anyremote-windows-text-service.exe",
     "anyremote_windows_text_tip.dll",
+];
+const OPTIONAL_HOST_BUNDLE_BINARIES: [&str; 2] = [
+    "anyremote_windows_text_tip_x86.dll",
+    "anyremote-windows-text-service-x86.exe",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -950,8 +954,13 @@ fn find_host_binary() -> Option<PathBuf> {
     staged.is_file().then_some(staged)
 }
 
-fn query_registered_tip_dll() -> Option<PathBuf> {
+fn query_registered_tip_dll_view(wow64_32: bool) -> Option<PathBuf> {
     let subkey = wide(TIP_CLSID_INPROC_SUBKEY);
+    let access = if wow64_32 {
+        KEY_QUERY_VALUE | KEY_WOW64_32KEY
+    } else {
+        KEY_QUERY_VALUE
+    };
     let mut key = HKEY::default();
     // SAFETY: read-only open of HKLM COM registration key for the AnyRemote TIP DLL.
     if unsafe {
@@ -959,7 +968,7 @@ fn query_registered_tip_dll() -> Option<PathBuf> {
             HKEY_LOCAL_MACHINE,
             PCWSTR(subkey.as_ptr()),
             Some(0),
-            KEY_QUERY_VALUE,
+            access,
             &mut key,
         )
     }
@@ -1000,6 +1009,14 @@ fn query_registered_tip_dll() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+fn query_registered_tip_dll() -> Option<PathBuf> {
+    query_registered_tip_dll_view(false)
+}
+
+fn query_registered_wow64_tip_dll() -> Option<PathBuf> {
+    query_registered_tip_dll_view(true)
+}
+
 fn file_sha256(path: &Path) -> Option<[u8; 32]> {
     let mut file = fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
@@ -1014,12 +1031,15 @@ fn file_sha256(path: &Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_service_update(
     service_installed: bool,
     bundled_host: Option<&Path>,
     installed_bin_dir: &Path,
     service_base_dir: &Path,
     registered_tip: Option<&Path>,
+    registered_tip_x86: Option<&Path>,
+    manifest_tip_registered: Option<bool>,
     config_schema_version: u32,
     installed_protocol_version: Option<u32>,
 ) -> (bool, Vec<String>) {
@@ -1029,7 +1049,10 @@ fn evaluate_service_update(
     let mut reasons = Vec::new();
     if let Some(bundled_dir) = bundled_host.and_then(Path::parent) {
         let mut binary_diff = false;
-        for name in HOST_BUNDLE_BINARIES {
+        for name in HOST_BUNDLE_BINARIES
+            .iter()
+            .chain(OPTIONAL_HOST_BUNDLE_BINARIES.iter())
+        {
             let src = bundled_dir.join(name);
             if !src.is_file() {
                 continue;
@@ -1044,29 +1067,44 @@ fn evaluate_service_update(
                 break;
             }
         }
+        let bundled_tip = bundled_dir.join("anyremote_windows_text_tip.dll");
+        let bundled_tool = bundled_dir.join("anyremote-windows-text-service.exe");
+        let bundled_x86_tip = bundled_dir.join("anyremote_windows_text_tip_x86.dll");
+        let bundled_x86_helper = bundled_dir.join("anyremote-windows-text-service-x86.exe");
+        let has_bundled_x64_tip = bundled_tip.is_file() && bundled_tool.is_file();
+        let has_bundled_x86_tip = bundled_x86_tip.is_file() && bundled_x86_helper.is_file();
+
         if !binary_diff
             && let Some(tip) = registered_tip
             && tip.starts_with(service_base_dir)
+            && bundled_tip.is_file()
         {
-            let bundled_tip = bundled_dir.join("anyremote_windows_text_tip.dll");
-            if bundled_tip.is_file() {
-                let same = file_sha256(&bundled_tip)
-                    .zip(file_sha256(tip))
-                    .is_some_and(|(a, b)| a == b);
-                if !same {
-                    binary_diff = true;
-                }
+            let same = file_sha256(&bundled_tip)
+                .zip(file_sha256(tip))
+                .is_some_and(|(a, b)| a == b);
+            if !same {
+                binary_diff = true;
+            }
+        }
+        if !binary_diff
+            && has_bundled_x86_tip
+            && let Some(tip_x86) = registered_tip_x86
+            && tip_x86.starts_with(service_base_dir)
+        {
+            let same = file_sha256(&bundled_x86_tip)
+                .zip(file_sha256(tip_x86))
+                .is_some_and(|(a, b)| a == b);
+            if !same {
+                binary_diff = true;
             }
         }
         if binary_diff {
             reasons.push("binaries".to_owned());
         }
-        if registered_tip.is_none()
-            && bundled_dir.join("anyremote_windows_text_tip.dll").is_file()
-            && bundled_dir
-                .join("anyremote-windows-text-service.exe")
-                .is_file()
-        {
+        let tip_registration_incomplete = (has_bundled_x64_tip
+            && (registered_tip.is_none() || manifest_tip_registered == Some(false)))
+            || (has_bundled_x86_tip && registered_tip_x86.is_none());
+        if tip_registration_incomplete {
             reasons.push("textService".to_owned());
         }
     }
@@ -1399,6 +1437,7 @@ impl LocalServer {
                 .join("anyremote-windows-host.exe")
                 .is_file();
         let registered_tip = query_registered_tip_dll();
+        let registered_tip_x86 = query_registered_wow64_tip_dll();
         let installed_protocol_version = svc_status
             .and_then(|s| s.protocol_version)
             .or_else(|| host_status.and_then(|h| h.protocol_version))
@@ -1414,12 +1453,15 @@ impl LocalServer {
         let schema_version = config
             .config_schema_version
             .max(manifest.map_or(0, |m| m.config_schema_version));
+        let manifest_tip_registered = manifest.map(|m| m.tip_registered);
         let (service_update_available, service_update_reasons) = evaluate_service_update(
             service_installed,
             bundled_host.as_deref(),
             &service_root.join("protected").join("bin"),
             service_root.parent().unwrap_or(service_root),
             registered_tip.as_deref(),
+            registered_tip_x86.as_deref(),
+            manifest_tip_registered,
             schema_version,
             installed_protocol_version,
         );
@@ -1429,6 +1471,16 @@ impl LocalServer {
             && credential_configured
             && rds_service_available
             && rds_allowed;
+        let has_bundled_x86 = bundled_host
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| {
+                dir.join("anyremote_windows_text_tip_x86.dll").is_file()
+                    && dir.join("anyremote-windows-text-service-x86.exe").is_file()
+            });
+        let tip_registered = registered_tip.is_some()
+            && manifest_tip_registered != Some(false)
+            && (!has_bundled_x86 || registered_tip_x86.is_some());
 
         ExclusiveReadiness {
             service_installed,
@@ -1438,7 +1490,7 @@ impl LocalServer {
             rds_allowed,
             ready,
             host_binary_found,
-            tip_registered: registered_tip.is_some() || manifest.is_some_and(|m| m.tip_registered),
+            tip_registered,
             service_update_available,
             service_update_reasons,
             installed_host_version,
@@ -2110,7 +2162,7 @@ mod tests {
             fs::write(bundled.join(name), format!("v2-{name}")).expect("write bundled");
             fs::write(installed_bin.join(name), format!("v2-{name}")).expect("write installed");
         }
-        let registered_tip = tip_dir.join("anyremote_windows_text_tip.dll");
+        let registered_tip = tip_dir.join("anyremote_windows_text_tip_v4_12345678.dll");
         fs::write(&registered_tip, "v2-anyremote_windows_text_tip.dll").expect("write tip");
         let bundled_host = bundled.join("anyremote-windows-host.exe");
 
@@ -2121,6 +2173,8 @@ mod tests {
             &installed_bin,
             &base,
             Some(&registered_tip),
+            None,
+            Some(true),
             CURRENT_CONFIG_SCHEMA_VERSION,
             Some(anyremote_session::PROTOCOL_VERSION),
         );
@@ -2134,6 +2188,8 @@ mod tests {
             &installed_bin,
             &base,
             Some(&registered_tip),
+            None,
+            Some(true),
             CURRENT_CONFIG_SCHEMA_VERSION,
             Some(anyremote_session::PROTOCOL_VERSION),
         );
@@ -2152,6 +2208,8 @@ mod tests {
             &installed_bin,
             &base,
             None,
+            None,
+            Some(false),
             1,
             Some(anyremote_session::PROTOCOL_VERSION + 1),
         );
@@ -2159,6 +2217,41 @@ mod tests {
         assert!(reasons.contains(&"textService".to_owned()));
         assert!(reasons.contains(&"protocol".to_owned()));
         assert!(reasons.contains(&"config".to_owned()));
+
+        // Bundled x86 companion requires matching WoW64 registration too.
+        for name in OPTIONAL_HOST_BUNDLE_BINARIES {
+            fs::write(bundled.join(name), format!("v2-{name}")).expect("write bundled x86");
+            fs::write(installed_bin.join(name), format!("v2-{name}")).expect("write installed x86");
+        }
+        let (needed, reasons) = evaluate_service_update(
+            true,
+            Some(&bundled_host),
+            &installed_bin,
+            &base,
+            Some(&registered_tip),
+            None,
+            Some(true),
+            CURRENT_CONFIG_SCHEMA_VERSION,
+            Some(anyremote_session::PROTOCOL_VERSION),
+        );
+        assert!(needed);
+        assert_eq!(reasons, vec!["textService"]);
+
+        let registered_tip_x86 = tip_dir.join("anyremote_windows_text_tip_x86_v4_87654321.dll");
+        fs::write(&registered_tip_x86, "v2-anyremote_windows_text_tip_x86.dll")
+            .expect("write x86 tip");
+        let (needed, reasons) = evaluate_service_update(
+            true,
+            Some(&bundled_host),
+            &installed_bin,
+            &base,
+            Some(&registered_tip),
+            Some(&registered_tip_x86),
+            Some(true),
+            CURRENT_CONFIG_SCHEMA_VERSION,
+            Some(anyremote_session::PROTOCOL_VERSION),
+        );
+        assert!(!needed, "expected clean x64+x86 state: {reasons:?}");
     }
 
     #[test]

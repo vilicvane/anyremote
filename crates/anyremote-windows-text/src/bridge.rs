@@ -24,6 +24,11 @@ use windows::{
         System::{
             Com::CoCreateGuid,
             LibraryLoader::*,
+            ProcessStatus::{EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_ALL},
+            Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_32KEY, REG_SZ, RegCloseKey,
+                RegOpenKeyExW, RegQueryValueExW,
+            },
             SystemInformation::{IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN},
             Threading::*,
         },
@@ -175,21 +180,183 @@ impl Drop for HookOwner {
     }
 }
 
-pub(crate) fn resolve_x86_companion(native_dll: &Path) -> Option<(PathBuf, PathBuf)> {
+fn registered_wow64_tip_dll_from_registry() -> Option<PathBuf> {
+    let subkey = wide(&format!(
+        r"Software\Classes\CLSID\{{{:?}}}\InprocServer32",
+        crate::service_support::CLSID
+    ));
+    let mut key = HKEY::default();
+    // SAFETY: read-only open of HKLM 32-bit WoW64 COM registration key if present.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE | KEY_WOW64_32KEY,
+            &mut key,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let mut kind = Default::default();
+    let mut bytes = vec![0u8; 2048];
+    let mut len = bytes.len() as u32;
+    // SAFETY: query default REG_SZ value into bounded local buffer and close handle.
+    let status = unsafe {
+        let res = RegQueryValueExW(
+            key,
+            PCWSTR::null(),
+            None,
+            Some(&mut kind),
+            Some(bytes.as_mut_ptr()),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(key);
+        res
+    };
+    if status.is_err() || kind != REG_SZ || len < 2 {
+        return None;
+    }
+    let words = len as usize / 2;
+    let mut u16s = Vec::with_capacity(words);
+    for &chunk in bytes[..words * 2].as_chunks::<2>().0 {
+        u16s.push(u16::from_le_bytes(chunk));
+    }
+    if let Some(end) = u16s.iter().position(|&c| c == 0) {
+        u16s.truncate(end);
+    }
+    let text = String::from_utf16_lossy(&u16s);
+    let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text).trim();
+    (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
+}
+
+fn is_matching_tip_module_name(file_name: &str, want_x86: bool) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains(".old.") || lower.contains(".staging.") || !lower.ends_with(".dll") {
+        return false;
+    }
+    if want_x86 {
+        lower.starts_with("anyremote_windows_text_tip_x86")
+    } else {
+        lower.starts_with("anyremote_windows_text_tip")
+            && !lower.starts_with("anyremote_windows_text_tip_x86")
+    }
+}
+
+/// Checks whether the target dispatch process already has an immutable AnyRemote
+/// TIP DLL mapped on disk. `EnumProcessModulesEx` returns modules in load order
+/// so the first matching on-disk module is the earliest-loaded instance (the
+/// one COM bound in-process). Hooking that exact module preserves Invariant I2
+/// even after a routine same-ABI host update deploys a new content-addressed
+/// DLL for newly launched applications.
+fn find_loaded_tip_module(dispatch_pid: u32, want_x86: bool) -> Option<PathBuf> {
+    // SAFETY: read-only process module enumeration on an owned process handle.
+    unsafe {
+        let process = OwnedHandle::from_raw_handle(
+            OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                false,
+                dispatch_pid,
+            )
+            .ok()?
+            .0,
+        );
+        let handle = HANDLE(process.as_raw_handle());
+        let mut modules = vec![HMODULE::default(); 256];
+        let mut needed = 0u32;
+        loop {
+            let capacity = (modules.len() * size_of::<HMODULE>()) as u32;
+            if EnumProcessModulesEx(
+                handle,
+                modules.as_mut_ptr(),
+                capacity,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let count = (needed as usize) / size_of::<HMODULE>();
+            if count <= modules.len() {
+                modules.truncate(count);
+                break;
+            }
+            if count > 4096 {
+                return None;
+            }
+            modules.resize(count, HMODULE::default());
+        }
+        let mut buf = [0u16; 1024];
+        for module in modules {
+            let len = GetModuleFileNameExW(Some(handle), Some(module), &mut buf) as usize;
+            if len == 0 || len >= buf.len() {
+                continue;
+            }
+            let raw = String::from_utf16_lossy(&buf[..len]);
+            let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            let path = PathBuf::from(cleaned);
+            let matches = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| is_matching_tip_module_name(n, want_x86));
+            if matches && path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
+
+fn resolve_x86_companion_with(
+    native_dll: &Path,
+    registered_wow64: Option<&Path>,
+) -> Option<(PathBuf, PathBuf)> {
     let dir = native_dll.parent()?;
     let abi_version = crate::service_support::ABI_VERSION;
-    let versioned_native = format!("anyremote_windows_text_tip_v{abi_version}.dll");
-    let native_is_versioned = native_dll
+    let native_lower = native_dll
         .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case(&versioned_native));
-    let x86_dll = if native_is_versioned {
-        dir.join(format!("anyremote_windows_text_tip_x86_v{abi_version}.dll"))
-    } else {
-        dir.join(X86_TIP_DLL_NAME)
-    };
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+    let versioned_prefix = format!("anyremote_windows_text_tip_v{abi_version}");
+    let x86_versioned_prefix = format!("anyremote_windows_text_tip_x86_v{abi_version}");
+    let native_is_versioned = native_lower.starts_with(&versioned_prefix);
+
+    if native_is_versioned {
+        // Content-addressed x64 and x86 DLLs carry distinct SHA-256 prefixes,
+        // so consult the HKLM WoW64 registration first when it lives alongside
+        // the managed TIP directory and matches the current ABI prefix.
+        if let Some(reg) = registered_wow64
+            && reg.is_file()
+            && reg
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with(&x86_versioned_prefix))
+            && let Some(reg_dir) = reg.parent()
+            && reg_dir
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&dir.to_string_lossy())
+        {
+            let x86_helper = reg_dir.join(X86_HOOK_HELPER_NAME);
+            if x86_helper.is_file() {
+                return Some((reg.to_path_buf(), x86_helper));
+            }
+        }
+        let x86_dll = dir.join(format!("{x86_versioned_prefix}.dll"));
+        let x86_helper = dir.join(X86_HOOK_HELPER_NAME);
+        return (x86_dll.is_file() && x86_helper.is_file()).then_some((x86_dll, x86_helper));
+    }
+
+    let x86_dll = dir.join(X86_TIP_DLL_NAME);
     let x86_helper = dir.join(X86_HOOK_HELPER_NAME);
     (x86_dll.is_file() && x86_helper.is_file()).then_some((x86_dll, x86_helper))
+}
+
+pub(crate) fn resolve_x86_companion(native_dll: &Path) -> Option<(PathBuf, PathBuf)> {
+    let registered = registered_wow64_tip_dll_from_registry();
+    resolve_x86_companion_with(native_dll, registered.as_deref())
 }
 
 /// Computes a non-zero 32-bit-safe target marker value so 64-bit `SetPropW`
@@ -468,7 +635,9 @@ impl Bridge {
                 .ok()
                 .map(|h| OwnedHandle::from_raw_handle(h.0));
             let hook_owner = if target_arch == caller_arch {
-                let dll_path = normalize_dll_path(dll)?;
+                let effective_dll = find_loaded_tip_module(dispatch_pid, false)
+                    .unwrap_or_else(|| dll.to_path_buf());
+                let dll_path = normalize_dll_path(&effective_dll)?;
                 let module = LoadLibraryExW(
                     PCWSTR(wide(&dll_path).as_ptr()),
                     None,
@@ -477,13 +646,14 @@ impl Bridge {
                 let hook = (|| -> Result<HHOOK> {
                     let version = GetProcAddress(module, s!("AnyRemoteTextAbiVersion"))
                         .context("text service ABI export missing")?;
+                    let actual_abi = transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn() -> u32,
+                    >(version)();
                     ensure!(
-                        transmute::<
-                            unsafe extern "system" fn() -> isize,
-                            unsafe extern "system" fn() -> u32,
-                        >(version)()
-                            == crate::service_support::ABI_VERSION,
-                        "text service ABI version mismatch"
+                        actual_abi == crate::service_support::ABI_VERSION,
+                        "text service ABI version mismatch (loaded v{actual_abi}, host expects v{}; restart target application to restore native IME)",
+                        crate::service_support::ABI_VERSION
                     );
                     let entry = GetProcAddress(module, s!("AnyRemoteTextHook"))
                         .context("text service DLL export missing")?;
@@ -507,10 +677,18 @@ impl Bridge {
             } else if target_arch == IMAGE_FILE_MACHINE_I386
                 && caller_arch == IMAGE_FILE_MACHINE_UNKNOWN
             {
-                let (x86_dll, x86_helper) = resolve_x86_companion(dll).context(
+                let (registered_x86_dll, x86_helper) = resolve_x86_companion(dll).context(
                     "text service requires matching target architecture (x86 companion binaries unavailable)",
                 )?;
-                spawn_x86_hook_helper(&x86_helper, &x86_dll, dispatch_tid, lease, timeout)?
+                let effective_x86_dll =
+                    find_loaded_tip_module(dispatch_pid, true).unwrap_or(registered_x86_dll);
+                spawn_x86_hook_helper(
+                    &x86_helper,
+                    &effective_x86_dll,
+                    dispatch_tid,
+                    lease,
+                    timeout,
+                )?
             } else {
                 anyhow::bail!("text service requires matching target architecture");
             };
@@ -875,11 +1053,55 @@ mod tests {
         let native_v = dir.join(format!("anyremote_windows_text_tip_v{abi}.dll"));
         let x86_v = dir.join(format!("anyremote_windows_text_tip_x86_v{abi}.dll"));
         std::fs::write(&native_v, b"native-v").unwrap();
-        assert!(resolve_x86_companion(&native_v).is_none());
+        assert!(resolve_x86_companion_with(&native_v, None).is_none());
 
         std::fs::write(&x86_v, b"x86-v").unwrap();
-        assert_eq!(resolve_x86_companion(&native_v), Some((x86_v, x86_helper)));
+        assert_eq!(
+            resolve_x86_companion_with(&native_v, None),
+            Some((x86_v, x86_helper.clone()))
+        );
+
+        // Content-addressed x64 and x86 DLLs have distinct hashes; WoW64
+        // registration resolves the matching x86 DLL in the same directory.
+        let native_hashed = dir.join(format!("anyremote_windows_text_tip_v{abi}_11223344.dll"));
+        let x86_hashed = dir.join(format!(
+            "anyremote_windows_text_tip_x86_v{abi}_aabbccdd.dll"
+        ));
+        std::fs::write(&native_hashed, b"native-hashed").unwrap();
+        std::fs::write(&x86_hashed, b"x86-hashed").unwrap();
+        assert_eq!(
+            resolve_x86_companion_with(&native_hashed, Some(&x86_hashed)),
+            Some((x86_hashed, x86_helper))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_tip_module_name_separates_arches_and_ignores_retired_files() {
+        assert!(is_matching_tip_module_name(
+            "anyremote_windows_text_tip_v4_11223344.dll",
+            false
+        ));
+        assert!(!is_matching_tip_module_name(
+            "anyremote_windows_text_tip_x86_v4_11223344.dll",
+            false
+        ));
+        assert!(is_matching_tip_module_name(
+            "anyremote_windows_text_tip_x86_v4_11223344.dll",
+            true
+        ));
+        assert!(!is_matching_tip_module_name(
+            "anyremote_windows_text_tip_v4_11223344.dll",
+            true
+        ));
+        assert!(!is_matching_tip_module_name(
+            "anyremote_windows_text_tip.dll.old.56492",
+            false
+        ));
+        assert!(!is_matching_tip_module_name(
+            "anyremote_windows_text_tip_v4_11223344.dll.staging.1",
+            false
+        ));
     }
 }

@@ -37,10 +37,11 @@ impl Runtime {
         };
         let now = Instant::now();
         crate::diagnostic!(
-            "view_selection_deferred source={} target={} text_gen={}",
+            "view_selection_deferred source={} target={} text_gen={} stage={}",
             source,
             target,
-            generation
+            generation,
+            self.text.stage_name(source).unwrap_or("none")
         );
         self.parallel.pending_selection = Some(Pending {
             connection,

@@ -498,6 +498,17 @@ impl TextHost {
             .map(|lease| lease.generation)
     }
 
+    pub fn stage_name(&self, attachment: u64) -> Option<&'static str> {
+        self.lease
+            .as_ref()
+            .filter(|lease| lease.identity.id == attachment)
+            .map(|lease| lease.session.stage_name())
+    }
+
+    pub fn active_stage_name(&self) -> Option<&'static str> {
+        self.lease.as_ref().map(|lease| lease.session.stage_name())
+    }
+
     pub fn owner(&self) -> Option<&Attachment> {
         self.lease.as_ref().map(|lease| &lease.identity)
     }
@@ -587,9 +598,10 @@ impl TextHost {
         }
         if matches!(command, TextCommand::Close { .. }) {
             crate::diagnostic!(
-                "text lease close requested: attachment={} generation={}",
+                "text lease close requested: attachment={} generation={} stage={}",
                 attachment,
-                generation
+                generation,
+                lease.session.stage_name()
             );
             lease.lifecycle.begin_close(request)?;
             lease.session.close();
@@ -756,11 +768,12 @@ impl TextHost {
                         .map_or(0, |started| started.elapsed().as_millis());
                     if elapsed_ms >= 50 || *cleanup != Cleanup::Complete {
                         crate::diagnostic!(
-                            "text lease closed: attachment={} generation={} elapsed_ms={} cleanup={:?}",
+                            "text lease closed: attachment={} generation={} elapsed_ms={} cleanup={:?} stage={}",
                             lease.identity.id,
                             lease.generation,
                             elapsed_ms,
-                            cleanup
+                            cleanup,
+                            lease.session.stage_name()
                         );
                     }
                 }

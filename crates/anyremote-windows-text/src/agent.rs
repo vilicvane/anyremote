@@ -2502,10 +2502,23 @@ unsafe fn native_control(hwnd: HWND) -> NativeControl {
             return NativeControl::default();
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let mut edit_style = 0usize;
+        let use_ctf = rich
+            && SendMessageTimeoutW(
+                hwnd,
+                1229,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                100,
+                Some(&mut edit_style),
+            )
+            .0 != 0
+            && (edit_style & 0x10000) != 0;
         NativeControl {
             sensitive: style & ES_PASSWORD as u32 != 0,
             read_only: style & ES_READONLY as u32 != 0,
-            legacy: !rich || SendMessageW(hwnd, 1229, None, None).0 & 0x10000 == 0,
+            legacy: !use_ctf,
         }
     }
 }

@@ -442,12 +442,13 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
         }
     }
 
-    // Stage, register (on fresh installs), or atomically upgrade the remote
-    // TSF text service TIP DLL under `C:\ProgramData\AnyRemote\text-service\`.
+    // Stage, register, or retarget the immutable content-addressed remote TSF
+    // TIP DLL(s) under `C:\ProgramData\AnyRemote\text-service\` via the single
+    // idempotent `anyremote-windows-text-service.exe ensure` entry point.
     // Preserves SYSTEM/Admins ownership and grants read/execute to standard
     // users and AppContainers (UWP apps) so in-proc COM loading works across
     // all interactive applications.
-    let tip_registered = ensure_text_service_tip(root, &bin_dir);
+    let tip_registered = ensure_text_service_tip(root, &bin_dir, &state_dir);
 
     // Migrate or initialize server.json, launchers.json, authorized-clients.json, server-config.json.
     let server_identity_path = protected_dir.join("server.json");
@@ -536,7 +537,115 @@ pub fn setup_service(opts: SetupOptions) -> Result<()> {
     Ok(())
 }
 
-fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
+fn sha256_hex_prefix8(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+fn immutable_tip_dll_name(abi_version: u32, is_x86: bool, bytes: &[u8]) -> String {
+    let prefix8 = sha256_hex_prefix8(bytes);
+    if is_x86 {
+        format!("anyremote_windows_text_tip_x86_v{abi_version}_{prefix8}.dll")
+    } else {
+        format!("anyremote_windows_text_tip_v{abi_version}_{prefix8}.dll")
+    }
+}
+
+fn paths_eq_ignore_ascii_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn path_starts_with_ignore_ascii_case(path: &Path, prefix: &Path) -> bool {
+    let mut path_iter = path.components();
+    for prefix_comp in prefix.components() {
+        let Some(path_comp) = path_iter.next() else {
+            return false;
+        };
+        if !path_comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&prefix_comp.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Stages an immutable content-addressed TIP DLL into `dest` with `sddl` ACL.
+/// Never overwrites or renames an existing file at `dest` (Invariant I1).
+fn ensure_immutable_tip_file(dest: &Path, bytes: &[u8], sddl: &str) -> Result<()> {
+    if dest.is_file() {
+        let existing = fs::read(dest)
+            .with_context(|| format!("read existing immutable TIP {}", dest.display()))?;
+        ensure!(
+            existing == bytes,
+            "existing content-addressed TIP {} does not match expected bytes",
+            dest.display()
+        );
+        let _ = apply_sddl(dest, sddl);
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = dest
+        .file_name()
+        .context("immutable TIP path has no file name")?
+        .to_string_lossy();
+    let stamp = format!("{}.{}", std::process::id(), unix_now_ms());
+    let staging = dest.with_file_name(format!("{file_name}.staging.{stamp}"));
+    let write_res = (|| -> Result<()> {
+        fs::write(&staging, bytes)?;
+        apply_sddl(&staging, sddl)?;
+        fs::rename(&staging, dest).or_else(|err| {
+            if dest.is_file() {
+                let _ = fs::remove_file(&staging);
+                Ok(())
+            } else {
+                Err(err)
+            }
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    write_res
+}
+
+/// Delete-only garbage collection for `text-service\`. Removes unreferenced TIP
+/// DLLs and legacy `.old.` / `.staging.` artifacts using `fs::remove_file`
+/// ONLY. If a running process still maps an older DLL, `remove_file` fails
+/// cleanly and the file stays at its exact original path so loaded-module
+/// affinity continues working until that process exits.
+fn gc_unreferenced_tip_dlls(tip_dir: &Path, active_paths: &[PathBuf]) {
+    let Ok(entries) = fs::read_dir(tip_dir) else {
+        return;
+    };
+    let active_names: Vec<String> = active_paths
+        .iter()
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        let is_legacy_temp = lower.contains(".old.") || lower.contains(".staging.");
+        let is_tip_dll = lower.starts_with("anyremote_windows_text_tip") && lower.ends_with(".dll");
+        if is_legacy_temp || (is_tip_dll && !active_names.iter().any(|active| active == &lower)) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn ensure_text_service_tip(root: &Path, bin_dir: &Path, state_dir: &Path) -> bool {
     const TIP_DIR_SDDL: &str =
         "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;AC)";
     const TIP_FILE_SDDL: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;AC)";
@@ -545,229 +654,132 @@ fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
     let staged_tool = bin_dir.join("anyremote-windows-text-service.exe");
     let anyremote_base = root.parent().unwrap_or(root);
     let abi_version = anyremote_windows_text::service_support::ABI_VERSION;
-    let versioned_name = format!("anyremote_windows_text_tip_v{abi_version}.dll");
-    let versioned_x86_name = format!("anyremote_windows_text_tip_x86_v{abi_version}.dll");
+    let error_log = state_dir.join("tip-setup-error.txt");
 
-    if let Some(registered) = registered_tip_dll_from_registry() {
-        let managed = registered.starts_with(anyremote_base) && !registered.starts_with(bin_dir);
-        if !managed {
+    // Respect an external (non-managed) live COM registration (for example a
+    // developer testing a manually registered build outside ProgramData).
+    if let Some(registered) = registered_tip_dll_path_from_registry() {
+        let managed = path_starts_with_ignore_ascii_case(&registered, anyremote_base)
+            && !path_starts_with_ignore_ascii_case(&registered, bin_dir);
+        if !managed && registered.is_file() {
+            let _ = fs::remove_file(&error_log);
             return true;
-        }
-        let same_abi_path = registered
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(&versioned_name));
-        if same_abi_path {
-            if let Some(tip_dir) = registered.parent()
-                && tip_dir != anyremote_base
-            {
-                let _ = create_protected_dir(tip_dir, TIP_DIR_SDDL);
-                cleanup_stale_staged_binaries(tip_dir);
-            }
-            if staged_tip.is_file()
-                && staged_tip != registered
-                && let Ok(new_bytes) = fs::read(&staged_tip)
-            {
-                let needs_replace = fs::read(&registered)
-                    .map(|cur| cur != new_bytes)
-                    .unwrap_or(true);
-                if needs_replace {
-                    let _ = replace_protected_binary(&registered, &new_bytes, TIP_FILE_SDDL);
-                } else {
-                    let _ = apply_sddl(&registered, TIP_FILE_SDDL);
-                }
-            } else {
-                let _ = apply_sddl(&registered, TIP_FILE_SDDL);
-            }
-            if let Some(tip_dir) = registered.parent() {
-                ensure_wow64_text_service_tip(tip_dir, bin_dir, TIP_FILE_SDDL);
-            }
-            return true;
-        }
-        // ABI version changed: cleanly migrate COM registration to a distinct
-        // versioned filename so already-running apps that retain an older mapped
-        // DLL cannot mismatch hook export RVAs across `SetWindowsHookExW`.
-        if staged_tip.is_file()
-            && staged_tool.is_file()
-            && let Some(old_dir) = registered.parent()
-        {
-            let old_record = old_dir.join("record.json");
-            if old_record.is_file() {
-                let _ = Command::new(&staged_tool)
-                    .args(["uninstall", "--record"])
-                    .arg(&old_record)
-                    .output();
-                let _ = fs::remove_file(&old_record);
-            }
-            if let Ok(entries) = fs::read_dir(old_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    let lower = name.to_ascii_lowercase();
-                    if lower.starts_with("anyremote_windows_text_tip")
-                        && lower.ends_with(".dll")
-                        && !name.eq_ignore_ascii_case(&versioned_name)
-                        && !name.eq_ignore_ascii_case(&versioned_x86_name)
-                    {
-                        let path = entry.path();
-                        if fs::remove_file(&path).is_err() {
-                            let retired =
-                                path.with_file_name(format!("{name}.old.{}", std::process::id()));
-                            let _ = fs::rename(&path, retired);
-                        }
-                    }
-                }
-            }
         }
     }
 
     if !staged_tip.is_file() || !staged_tool.is_file() {
         return false;
     }
+
     let tip_dir = anyremote_base.join("text-service");
     if create_protected_dir(&tip_dir, TIP_DIR_SDDL).is_err() {
         return false;
     }
-    cleanup_stale_staged_binaries(&tip_dir);
-    let target_dll = tip_dir.join(&versioned_name);
-    let Ok(bytes) = fs::read(&staged_tip) else {
+
+    // Step 1: Write immutable content-addressed TIP DLL(s) before mutating any
+    // registry keys so COM never points at an absent or overwritten file.
+    let Ok(tip_bytes) = fs::read(&staged_tip) else {
         return false;
     };
-    if replace_protected_binary(&target_dll, &bytes, TIP_FILE_SDDL).is_err() {
+    let target_dll = tip_dir.join(immutable_tip_dll_name(abi_version, false, &tip_bytes));
+    if ensure_immutable_tip_file(&target_dll, &tip_bytes, TIP_FILE_SDDL).is_err() {
         return false;
     }
-    let record_path = tip_dir.join("record.json");
-    if record_path.is_file() {
-        // COM class is absent, so any stale record file from a partial cleanup can be removed.
-        let _ = fs::remove_file(&record_path);
-    }
-    let status = Command::new(&staged_tool)
-        .args(["install", "--dll"])
-        .arg(&target_dll)
-        .arg("--record")
-        .arg(&record_path)
-        .output();
-    if let Ok(output) = status
-        && output.status.success()
-    {
-        let _ = apply_sddl(&target_dll, TIP_FILE_SDDL);
-        ensure_wow64_text_service_tip(&tip_dir, bin_dir, TIP_FILE_SDDL);
-        return registered_tip_dll_from_registry().is_some();
-    }
-    false
-}
 
-/// Stages and registers the 32-bit x86 WoW64 companion TIP DLL and hook helper
-/// under `tip_dir` and `HKLM\SOFTWARE\WOW6432Node\Classes\CLSID\{CLSID}` so
-/// 32-bit applications (such as QQ Music) get full native TSF composition.
-/// `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}` is shared by Windows across 32/64-bit.
-fn ensure_wow64_text_service_tip(tip_dir: &Path, bin_dir: &Path, tip_file_sddl: &str) {
     let staged_x86_dll = bin_dir.join("anyremote_windows_text_tip_x86.dll");
     let staged_x86_helper = bin_dir.join("anyremote-windows-text-service-x86.exe");
-    if !staged_x86_dll.is_file() || !staged_x86_helper.is_file() {
-        return;
-    }
-    let abi_version = anyremote_windows_text::service_support::ABI_VERSION;
-    let target_x86_dll = tip_dir.join(format!("anyremote_windows_text_tip_x86_v{abi_version}.dll"));
-    let target_x86_helper = tip_dir.join("anyremote-windows-text-service-x86.exe");
-    for (src, dst) in [
-        (&staged_x86_dll, &target_x86_dll),
-        (&staged_x86_helper, &target_x86_helper),
-    ] {
-        if src != dst
-            && let Ok(new_bytes) = fs::read(src)
+    let target_x86_dll = if staged_x86_dll.is_file() && staged_x86_helper.is_file() {
+        let Ok(x86_bytes) = fs::read(&staged_x86_dll) else {
+            return false;
+        };
+        let x86_dest = tip_dir.join(immutable_tip_dll_name(abi_version, true, &x86_bytes));
+        if ensure_immutable_tip_file(&x86_dest, &x86_bytes, TIP_FILE_SDDL).is_err() {
+            return false;
+        }
+        let target_x86_helper = tip_dir.join("anyremote-windows-text-service-x86.exe");
+        if staged_x86_helper != target_x86_helper
+            && let Ok(helper_bytes) = fs::read(&staged_x86_helper)
         {
-            let needs_replace = fs::read(dst).map(|cur| cur != new_bytes).unwrap_or(true);
+            let needs_replace = fs::read(&target_x86_helper)
+                .map(|cur| cur != helper_bytes)
+                .unwrap_or(true);
             if needs_replace {
-                if replace_protected_binary(dst, &new_bytes, tip_file_sddl).is_err() {
-                    return;
+                if replace_protected_binary(&target_x86_helper, &helper_bytes, TIP_FILE_SDDL)
+                    .is_err()
+                {
+                    return false;
                 }
             } else {
-                let _ = apply_sddl(dst, tip_file_sddl);
+                let _ = apply_sddl(&target_x86_helper, TIP_FILE_SDDL);
             }
         }
+        Some(x86_dest)
+    } else {
+        None
+    };
+
+    // Step 2: Run the single idempotent `ensure` subcommand to register,
+    // retarget in place, or repair our owned HKLM COM / WoW64 / CTF entries
+    // and atomically write `record.json`.
+    let record_path = tip_dir.join("record.json");
+    let mut cmd = Command::new(&staged_tool);
+    cmd.arg("ensure").arg("--dll").arg(&target_dll);
+    if let Some(ref x86_dll) = target_x86_dll {
+        cmd.arg("--dll32").arg(x86_dll);
+    }
+    cmd.arg("--record").arg(&record_path);
+    match cmd.output() {
+        Ok(output) if output.status.success() => {
+            let _ = apply_sddl(&target_dll, TIP_FILE_SDDL);
+            if let Some(ref x86_dll) = target_x86_dll {
+                let _ = apply_sddl(x86_dll, TIP_FILE_SDDL);
+            }
+            let _ = fs::remove_file(&error_log);
+        }
+        Ok(output) => {
+            let detail = format!(
+                "anyremote-windows-text-service ensure exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            eprintln!("{detail}");
+            let _ = fs::write(&error_log, detail);
+            return false;
+        }
+        Err(error) => {
+            let detail = format!("failed to launch anyremote-windows-text-service ensure: {error}");
+            eprintln!("{detail}");
+            let _ = fs::write(&error_log, detail);
+            return false;
+        }
     }
 
-    let clsid_subkey = wide(format!(
-        r"Software\Classes\CLSID\{{{:?}}}",
-        anyremote_windows_text::service_support::CLSID
-    ));
-    let inproc_subkey = wide("InprocServer32");
-    let profile_val = format!("{:?}", anyremote_windows_text::service_support::PROFILE);
-    let dll_str = target_x86_dll.to_string_lossy().into_owned();
-    let dll_w = wide(&dll_str);
-    let model_w = wide("Apartment");
-    let profile_w = wide(&profile_val);
-    let profile_name = wide("AnyRemoteProfile");
-    let model_name = wide("ThreadingModel");
+    // Step 3: Verify both 64-bit and (when staged) 32-bit WoW64 raw registry
+    // views point to the staged immutable files and exist on disk.
+    let reg64 = registered_tip_dll_path_from_registry();
+    let reg32 = registered_wow64_tip_dll_path_from_registry();
+    let ok64 = reg64
+        .as_ref()
+        .is_some_and(|p| paths_eq_ignore_ascii_case(p, &target_dll) && p.is_file());
+    let ok32 = match &target_x86_dll {
+        Some(x86_dll) => reg32
+            .as_ref()
+            .is_some_and(|p| paths_eq_ignore_ascii_case(p, x86_dll) && p.is_file()),
+        None => true,
+    };
 
-    // SAFETY: Elevated setup writes the 32-bit WoW64 COM class view for our
-    // own TIP CLSID and closes every opened registry handle before returning.
-    unsafe {
-        let mut root_key = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(clsid_subkey.as_ptr()),
-            None,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY,
-            None,
-            &mut root_key,
-            None,
-        )
-        .is_err()
-        {
-            return;
-        }
-        let _ = RegSetValueExW(
-            root_key,
-            PCWSTR(profile_name.as_ptr()),
-            None,
-            REG_SZ,
-            Some(std::slice::from_raw_parts(
-                profile_w.as_ptr().cast(),
-                profile_w.len() * 2,
-            )),
-        );
-        let mut inproc_key = HKEY::default();
-        if RegCreateKeyExW(
-            root_key,
-            PCWSTR(inproc_subkey.as_ptr()),
-            None,
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY,
-            None,
-            &mut inproc_key,
-            None,
-        )
-        .is_ok()
-        {
-            let _ = RegSetValueExW(
-                inproc_key,
-                PCWSTR::null(),
-                None,
-                REG_SZ,
-                Some(std::slice::from_raw_parts(
-                    dll_w.as_ptr().cast(),
-                    dll_w.len() * 2,
-                )),
-            );
-            let _ = RegSetValueExW(
-                inproc_key,
-                PCWSTR(model_name.as_ptr()),
-                None,
-                REG_SZ,
-                Some(std::slice::from_raw_parts(
-                    model_w.as_ptr().cast(),
-                    model_w.len() * 2,
-                )),
-            );
-            let _ = RegCloseKey(inproc_key);
-        }
-        let _ = RegCloseKey(root_key);
+    // Step 4: Delete-only GC of unreferenced TIP DLLs (never renaming!).
+    let mut active_paths = Vec::with_capacity(2);
+    if let Some(p) = reg64 {
+        active_paths.push(p);
     }
+    if let Some(p) = reg32 {
+        active_paths.push(p);
+    }
+    gc_unreferenced_tip_dlls(&tip_dir, &active_paths);
+
+    ok64 && ok32
 }
 
 fn uninstall_wow64_text_service_tip() {
@@ -1011,9 +1023,14 @@ pub fn reset_service(config_root: &Path) -> Result<()> {
 
     let protected_dir = config_root.join("protected");
     let bin_dir = protected_dir.join("bin");
+    let anyremote_base = config_root.parent().unwrap_or(config_root);
+    let record_path = anyremote_base.join("text-service").join("record.json");
     let text_svc = bin_dir.join("anyremote-windows-text-service.exe");
     if text_svc.is_file() {
-        let _ = Command::new(&text_svc).arg("uninstall").output();
+        let _ = Command::new(&text_svc)
+            .args(["uninstall", "--record"])
+            .arg(&record_path)
+            .output();
     }
     uninstall_wow64_text_service_tip();
 
@@ -1275,11 +1292,16 @@ pub(crate) fn find_owner_user_session(owner_sid: Option<&str>) -> Result<Session
         .context("未找到当前登录的本地用户会话")
 }
 
-pub(crate) fn registered_tip_dll_from_registry() -> Option<PathBuf> {
+fn read_tip_clsid_inproc_path(wow64_32: bool) -> Option<PathBuf> {
     let subkey = wide(format!(
         r"Software\Classes\CLSID\{{{:?}}}\InprocServer32",
         anyremote_windows_text::service_support::CLSID
     ));
+    let access = if wow64_32 {
+        KEY_QUERY_VALUE | KEY_WOW64_32KEY
+    } else {
+        KEY_QUERY_VALUE
+    };
     let mut key = HKEY::default();
     // SAFETY: read-only open of the TIP COM registration key if present.
     if unsafe {
@@ -1287,7 +1309,7 @@ pub(crate) fn registered_tip_dll_from_registry() -> Option<PathBuf> {
             HKEY_LOCAL_MACHINE,
             PCWSTR(subkey.as_ptr()),
             Some(0),
-            KEY_QUERY_VALUE,
+            access,
             &mut key,
         )
     }
@@ -1320,23 +1342,45 @@ pub(crate) fn registered_tip_dll_from_registry() -> Option<PathBuf> {
             }
             let text = String::from_utf16_lossy(&u16s);
             let cleaned = text.strip_prefix(r"\\?\").unwrap_or(&text).trim();
-            let candidate = PathBuf::from(cleaned);
-            if candidate.is_file() {
-                return Some(candidate);
+            if !cleaned.is_empty() {
+                return Some(PathBuf::from(cleaned));
             }
         }
     }
     None
 }
 
-pub(crate) fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
-    if let Some(registered) = registered_tip_dll_from_registry() {
-        return Some(registered);
+/// Returns the raw 64-bit `InprocServer32` DLL path from HKLM without testing
+/// whether the file exists on disk.
+pub(crate) fn registered_tip_dll_path_from_registry() -> Option<PathBuf> {
+    read_tip_clsid_inproc_path(false)
+}
+
+/// Returns the raw 32-bit WoW64 `InprocServer32` DLL path from HKLM without
+/// testing whether the file exists on disk.
+pub(crate) fn registered_wow64_tip_dll_path_from_registry() -> Option<PathBuf> {
+    read_tip_clsid_inproc_path(true)
+}
+
+fn resolve_tip_dll_from(registered_raw: Option<PathBuf>, protected_dir: &Path) -> Option<PathBuf> {
+    if let Some(registered) = registered_raw {
+        if registered.is_file() {
+            return Some(registered);
+        }
+        crate::diagnostic!(
+            "text service COM registration points to missing DLL {}; refusing protected\\bin fallback to avoid module-instance mismatch",
+            registered.display()
+        );
+        return None;
     }
     let staged = protected_dir
         .join("bin")
         .join("anyremote_windows_text_tip.dll");
     staged.is_file().then_some(staged)
+}
+
+pub(crate) fn resolve_tip_dll(protected_dir: &Path) -> Option<PathBuf> {
+    resolve_tip_dll_from(registered_tip_dll_path_from_registry(), protected_dir)
 }
 
 pub(crate) fn prune_old_exclusive_runs(runs_dir: &Path) {
@@ -1790,6 +1834,108 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(remaining, vec!["anyremote-windows-host.exe"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immutable_tip_dll_name_is_content_addressed_per_abi_and_arch() {
+        let a = immutable_tip_dll_name(4, false, b"dll-a");
+        let b = immutable_tip_dll_name(4, false, b"dll-b");
+        let x86 = immutable_tip_dll_name(4, true, b"dll-a");
+        assert!(a.starts_with("anyremote_windows_text_tip_v4_"));
+        assert!(a.ends_with(".dll"));
+        assert_ne!(a, b);
+        assert!(x86.starts_with("anyremote_windows_text_tip_x86_v4_"));
+        assert_eq!(a, immutable_tip_dll_name(4, false, b"dll-a"));
+    }
+
+    #[test]
+    fn resolve_tip_dll_refuses_bin_fallback_when_registered_file_is_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-resolve-tip-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let protected_dir = dir.join("protected");
+        let bin_dir = protected_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let staged = bin_dir.join("anyremote_windows_text_tip.dll");
+        fs::write(&staged, b"staged-bin-dll").unwrap();
+
+        // Missing file under an existing COM registration must return None
+        // instead of falling back to protected\bin (which guarantees 0x8004A205).
+        let missing = dir.join("text-service").join("missing_v4.dll");
+        assert_eq!(resolve_tip_dll_from(Some(missing), &protected_dir), None);
+
+        // Live registered file wins over protected\bin.
+        let live = dir.join("text-service").join("live_v4.dll");
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::write(&live, b"live-registered-dll").unwrap();
+        assert_eq!(
+            resolve_tip_dll_from(Some(live.clone()), &protected_dir),
+            Some(live)
+        );
+
+        // Only when no COM class is registered at all (dev mode) do we use bin.
+        assert_eq!(resolve_tip_dll_from(None, &protected_dir), Some(staged));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_unreferenced_tip_dlls_is_delete_only_and_never_renames_locked_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anyremote-tip-gc-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let active64 = dir.join("anyremote_windows_text_tip_v4_11111111.dll");
+        let active32 = dir.join("anyremote_windows_text_tip_x86_v4_22222222.dll");
+        let stale_unlocked = dir.join("anyremote_windows_text_tip_v4_00000000.dll");
+        let stale_locked = dir.join("anyremote_windows_text_tip_v4_aaaaaaaa.dll");
+        let legacy_old = dir.join("anyremote_windows_text_tip.dll.old.12345");
+        let record = dir.join("record.json");
+        for path in [
+            &active64,
+            &active32,
+            &stale_unlocked,
+            &stale_locked,
+            &legacy_old,
+            &record,
+        ] {
+            fs::write(path, b"payload").unwrap();
+        }
+
+        // Hold `stale_locked` open without FILE_SHARE_DELETE to simulate a
+        // running process mapping an older immutable TIP DLL.
+        let locked_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only
+            .open(&stale_locked)
+            .unwrap();
+
+        gc_unreferenced_tip_dlls(&dir, &[active64.clone(), active32.clone()]);
+
+        assert!(active64.is_file());
+        assert!(active32.is_file());
+        assert!(record.is_file());
+        assert!(!stale_unlocked.exists());
+        assert!(!legacy_old.exists());
+        // Locked DLL MUST remain untouched at its original path — never renamed!
+        assert!(stale_locked.is_file());
+        let has_any_old = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".old."));
+        assert!(!has_any_old);
+
+        drop(locked_handle);
+        gc_unreferenced_tip_dlls(&dir, &[active64, active32]);
+        assert!(!stale_locked.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

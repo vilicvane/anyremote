@@ -12,8 +12,9 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -203,6 +204,74 @@ struct Queue {
     highest: u64,
     outstanding: usize,
 }
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionStage {
+    Opening = 0,
+    ProfileEnable = 1,
+    Attach = 2,
+    InitialSnapshot = 3,
+    RetryDetach = 4,
+    RetryAttach = 5,
+    Idle = 6,
+    Invoke = 7,
+    RebindDetach = 8,
+    RebindAttach = 9,
+    RefreshSnapshot = 10,
+    UnicodeProbe = 11,
+    UnicodeInsert = 12,
+    Detach = 13,
+    DropBridge = 14,
+    ObserveRelease = 15,
+    Finished = 16,
+}
+
+impl SessionStage {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Opening,
+            1 => Self::ProfileEnable,
+            2 => Self::Attach,
+            3 => Self::InitialSnapshot,
+            4 => Self::RetryDetach,
+            5 => Self::RetryAttach,
+            6 => Self::Idle,
+            7 => Self::Invoke,
+            8 => Self::RebindDetach,
+            9 => Self::RebindAttach,
+            10 => Self::RefreshSnapshot,
+            11 => Self::UnicodeProbe,
+            12 => Self::UnicodeInsert,
+            13 => Self::Detach,
+            14 => Self::DropBridge,
+            15 => Self::ObserveRelease,
+            _ => Self::Finished,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::ProfileEnable => "profile_enable",
+            Self::Attach => "attach",
+            Self::InitialSnapshot => "initial_snapshot",
+            Self::RetryDetach => "retry_detach",
+            Self::RetryAttach => "retry_attach",
+            Self::Idle => "idle",
+            Self::Invoke => "invoke",
+            Self::RebindDetach => "rebind_detach",
+            Self::RebindAttach => "rebind_attach",
+            Self::RefreshSnapshot => "refresh_snapshot",
+            Self::UnicodeProbe => "unicode_probe",
+            Self::UnicodeInsert => "unicode_insert",
+            Self::Detach => "detach",
+            Self::DropBridge => "drop_bridge",
+            Self::ObserveRelease => "observe_release",
+            Self::Finished => "finished",
+        }
+    }
+}
+
 pub(crate) struct Shared {
     queue: Mutex<Queue>,
     changed: Signal,
@@ -215,8 +284,15 @@ pub(crate) struct Shared {
     target_thread: Mutex<Option<Arc<OwnedHandle>>>,
     revoked: AtomicBool,
     closed: AtomicBool,
+    stage: AtomicU8,
 }
 impl Shared {
+    fn set_stage(&self, stage: SessionStage) {
+        self.stage.store(stage as u8, Ordering::Release);
+    }
+    pub(crate) fn stage_name(&self) -> &'static str {
+        SessionStage::from_u8(self.stage.load(Ordering::Acquire)).as_str()
+    }
     pub(crate) fn target_process(&self) -> HANDLE {
         HANDLE(self.target_process.as_raw_handle())
     }
@@ -273,6 +349,24 @@ impl Shared {
             queue.context = None;
             queue.events.push_back(event);
         }
+        drop(queue);
+        self.changed.set();
+    }
+    fn emit_probe_context(
+        &self,
+        expected_gen: u64,
+        active_gen: &AtomicU64,
+        context: Context,
+        geometry: Option<WindowSnapshot>,
+    ) {
+        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        if self.revoked.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
+            || active_gen.load(Ordering::Acquire) != expected_gen
+        {
+            return;
+        }
+        queue.context = Some(Event::Context { context, geometry });
         drop(queue);
         self.changed.set();
     }
@@ -411,6 +505,7 @@ impl Session {
             target_thread: Mutex::new(None),
             revoked: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            stage: AtomicU8::new(SessionStage::Opening as u8),
         });
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -483,6 +578,10 @@ impl Session {
     /// Borrowed auto-reset event, valid until this Session is dropped.
     pub fn event(&self) -> HANDLE {
         self.shared.changed.0
+    }
+    /// Latest atomic lifecycle stage of the background worker for diagnostics.
+    pub fn stage_name(&self) -> &'static str {
+        self.shared.stage_name()
     }
     /// Consume a result without waiting; pending events re-signal the handle.
     pub fn try_recv(&self) -> Result<Option<Event>, Error> {
@@ -580,6 +679,70 @@ fn win32_focus_and_caret(root: HWND) -> (Option<HWND>, Option<[i32; 4]>, bool) {
     }
 }
 
+fn apply_instant_win32_context(target: &TrackedWindow, context: &mut Context) {
+    let (_, win32_caret, win32_password) = win32_focus_and_caret(target.hwnd());
+    if win32_password {
+        context.sensitive = true;
+        context.can_insert = false;
+        context.supported = false;
+        context.caret = None;
+        context.clipped = true;
+        context.detail = "protected input".into();
+        return;
+    }
+    if !context.read_only
+        && !context.sensitive
+        && (context.supported || context.can_insert)
+        && context.caret.filter(|_| !context.clipped).is_none()
+        && let Some(rect) = win32_caret
+    {
+        context.caret = Some(rect);
+        context.clipped = false;
+    }
+}
+
+fn needs_async_accessibility_probe(context: &Context) -> bool {
+    if context.read_only || context.sensitive {
+        return false;
+    }
+    let has_valid_caret = context.caret.is_some() && !context.clipped;
+    !((context.supported || context.can_insert) && has_valid_caret)
+}
+
+fn instant_unicode_baseline(
+    target: &TrackedWindow,
+    epoch: u64,
+) -> (Context, Option<WindowSnapshot>) {
+    let before = target.snapshot().ok();
+    let (focus_hwnd, win32_caret, win32_password) = win32_focus_and_caret(target.hwnd());
+    let focus = crate::bridge::focused_dispatch_target(target.hwnd())
+        .map(|(hwnd, _, _)| hwnd)
+        .or(focus_hwnd);
+    let mut ctx = Context {
+        epoch,
+        hwnd: focus.map_or(target.hwnd().0 as u64, |h| h.0 as u64),
+        supported: false,
+        can_insert: false,
+        sensitive: false,
+        read_only: false,
+        clipped: true,
+        ..Context::default()
+    };
+    if win32_password {
+        ctx.sensitive = true;
+        ctx.detail = "protected input".into();
+    } else if let Some(caret) = win32_caret {
+        ctx.can_insert = true;
+        ctx.caret = Some(caret);
+        ctx.clipped = false;
+        ctx.detail = "Unicode input available; native composition unavailable".into();
+    } else {
+        ctx.detail = "accessibility probe pending".into();
+    }
+    let observed = geometry(target, before, &mut ctx);
+    (ctx, observed)
+}
+
 fn enrich_context(target: &TrackedWindow, target_pid: u32, uia: &UiaClient, context: &mut Context) {
     if target_pid == 0 {
         return;
@@ -598,6 +761,364 @@ fn enrich_context(target: &TrackedWindow, target_pid: u32, uia: &UiaClient, cont
         .map(|(hwnd, _, _)| hwnd)
         .or(focus_hwnd);
     uia.augment_context(target.hwnd(), target_pid, focus, win32_caret, context);
+}
+
+enum ProbeKind {
+    AugmentTip {
+        target: TrackedWindow,
+        target_pid: u32,
+        base_context: Box<Context>,
+    },
+    Unicode {
+        target: TrackedWindow,
+        epoch: u64,
+        fallback_suffix: Option<String>,
+        baseline: Option<Box<Context>>,
+        last_unicode_ctx: Option<Arc<Mutex<Context>>>,
+        refresh_epoch: Option<Arc<AtomicU64>>,
+    },
+}
+
+struct ProbeOutcome {
+    context: Context,
+    geometry: Option<WindowSnapshot>,
+    changed: bool,
+}
+
+// SAFETY: WindowSnapshot contains immutable measurements and borrowed HWND
+// values, not COM objects (matching `unsafe impl Send for Event`).
+unsafe impl Send for ProbeOutcome {}
+
+struct ProbeReply {
+    done: Signal,
+    result: Mutex<Option<ProbeOutcome>>,
+}
+
+struct ProbeJob {
+    generation: u64,
+    kind: ProbeKind,
+    reply: Option<Arc<ProbeReply>>,
+}
+
+struct UnicodeProbeRequest {
+    generation: u64,
+    target: TrackedWindow,
+    epoch: u64,
+    fallback_suffix: Option<String>,
+    baseline: Context,
+    last_unicode_ctx: Arc<Mutex<Context>>,
+    refresh_epoch: Option<Arc<AtomicU64>>,
+}
+
+struct ProbeMailbox {
+    pending: Option<ProbeJob>,
+    stop: bool,
+}
+
+type ProbeExecutor = Box<dyn FnMut(ProbeKind) -> ProbeOutcome + Send>;
+
+/// Per-session abandonable single-slot background accessibility prober.
+///
+/// Out-of-process MSAA (`ObjectFromLresult` / `IAccessible::get_accState` /
+/// `accLocation`) and UIA queries can block indefinitely if the target STA UI
+/// thread stops pumping COM calls. Running them off the main text worker lets
+/// `Event::Ready` / `Event::Completed` / `Event::Closed` and `Bridge::drop`
+/// stay strictly bounded and revocable: on revoke or session close, `Drop`
+/// signals stop and abandons a wedged probe thread without joining it.
+struct AsyncProber {
+    shared: Arc<Shared>,
+    generation: Arc<AtomicU64>,
+    mailbox: Arc<(Mutex<ProbeMailbox>, Condvar)>,
+    started: bool,
+    custom_executor: Option<ProbeExecutor>,
+}
+
+impl AsyncProber {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            generation: Arc::new(AtomicU64::new(0)),
+            mailbox: Arc::new((
+                Mutex::new(ProbeMailbox {
+                    pending: None,
+                    stop: false,
+                }),
+                Condvar::new(),
+            )),
+            started: false,
+            custom_executor: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_executor(shared: Arc<Shared>, executor: ProbeExecutor) -> Self {
+        let mut this = Self::new(shared);
+        this.custom_executor = Some(executor);
+        this
+    }
+
+    fn advance_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn ensure_started(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let shared = self.shared.clone();
+        let generation = self.generation.clone();
+        let mailbox = self.mailbox.clone();
+        let desktop = Desktop::current().ok();
+        let mut custom = self.custom_executor.take();
+        let _ = std::thread::Builder::new()
+            .name("anyremote-text-probe".into())
+            .spawn(move || {
+                let _dpi = PhysicalDpiScope::enter();
+                // SAFETY: fresh probe thread with no windows or hooks; restores
+                // its initial borrowed desktop before closing the owned handle.
+                let initial_desktop = desktop.as_ref().and_then(|d| unsafe {
+                    let prev = GetThreadDesktop(GetCurrentThreadId()).ok()?;
+                    SetThreadDesktop(d.0).ok()?;
+                    Some(prev)
+                });
+                let mut uia = if custom.is_none() {
+                    Some(UiaClient::new())
+                } else {
+                    None
+                };
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*mailbox;
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !state.stop && state.pending.is_none() {
+                            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if state.stop {
+                            if let Some(pending) = state.pending.take()
+                                && let Some(reply) = pending.reply
+                            {
+                                reply.done.set();
+                            }
+                            break;
+                        }
+                        state.pending.take().expect("checked pending")
+                    };
+                    if shared.revoked.load(Ordering::Acquire)
+                        || generation.load(Ordering::Acquire) != job.generation
+                    {
+                        if let Some(reply) = job.reply {
+                            reply.done.set();
+                        }
+                        continue;
+                    }
+                    let outcome = if let Some(exec) = custom.as_mut() {
+                        exec(job.kind)
+                    } else {
+                        let uia = uia.as_ref().expect("production prober owns UiaClient");
+                        execute_probe_job(uia, job.kind)
+                    };
+                    if let Some(reply) = job.reply {
+                        *reply.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                        reply.done.set();
+                    } else if outcome.changed {
+                        shared.emit_probe_context(
+                            job.generation,
+                            &generation,
+                            outcome.context,
+                            outcome.geometry,
+                        );
+                    }
+                }
+                drop(uia.take());
+                drop(custom);
+                if let Some(prev) = initial_desktop {
+                    // SAFETY: restores this thread's initial borrowed desktop.
+                    unsafe {
+                        let _ = SetThreadDesktop(prev);
+                    }
+                }
+                if let Some(mut d) = desktop {
+                    let _ = d.close();
+                }
+            });
+    }
+
+    fn enqueue(&mut self, job: ProbeJob) {
+        self.ensure_started();
+        let (lock, cvar) = &*self.mailbox;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop {
+            if let Some(reply) = job.reply {
+                reply.done.set();
+            }
+            return;
+        }
+        if let Some(replaced) = state.pending.replace(job)
+            && let Some(reply) = replaced.reply
+        {
+            reply.done.set();
+        }
+        cvar.notify_one();
+    }
+
+    fn submit_augment_tip(
+        &mut self,
+        generation: u64,
+        target: TrackedWindow,
+        target_pid: u32,
+        base_context: Context,
+    ) {
+        if target_pid == 0
+            || !needs_async_accessibility_probe(&base_context)
+            || self.shared.revoked.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.enqueue(ProbeJob {
+            generation,
+            kind: ProbeKind::AugmentTip {
+                target,
+                target_pid,
+                base_context: Box::new(base_context),
+            },
+            reply: None,
+        });
+    }
+
+    fn submit_unicode_async(&mut self, req: UnicodeProbeRequest) {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        self.enqueue(ProbeJob {
+            generation: req.generation,
+            kind: ProbeKind::Unicode {
+                target: req.target,
+                epoch: req.epoch,
+                fallback_suffix: req.fallback_suffix,
+                baseline: Some(Box::new(req.baseline)),
+                last_unicode_ctx: Some(req.last_unicode_ctx),
+                refresh_epoch: req.refresh_epoch,
+            },
+            reply: None,
+        });
+    }
+
+    /// Runs a Unicode accessibility probe on the background probe thread and
+    /// waits purely on `{shared.revoke, reply.done}` with no magic timeout so
+    /// slow UIA trees never drop user input while revoke wakes immediately.
+    fn probe_unicode_revocable(
+        &mut self,
+        generation: u64,
+        target: TrackedWindow,
+        epoch: u64,
+    ) -> Option<ProbeOutcome> {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let done = Signal::new(None, true).ok()?;
+        let reply = Arc::new(ProbeReply {
+            done,
+            result: Mutex::new(None),
+        });
+        self.enqueue(ProbeJob {
+            generation,
+            kind: ProbeKind::Unicode {
+                target,
+                epoch,
+                fallback_suffix: None,
+                baseline: None,
+                last_unicode_ctx: None,
+                refresh_epoch: None,
+            },
+            reply: Some(reply.clone()),
+        });
+        let handles = [self.shared.revoke.0, reply.done.0];
+        // SAFETY: both event handles remain live and owned throughout the wait.
+        let status = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if status == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            return reply
+                .result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
+        None
+    }
+}
+
+impl Drop for AsyncProber {
+    fn drop(&mut self) {
+        // Invalidate any in-flight probe and signal exit without joining: if
+        // the probe thread is wedged inside an out-of-proc MSAA/UIA call, the
+        // text worker must abandon it immediately so Bridge::drop and Closed
+        // never stall.
+        self.advance_generation();
+        let (lock, cvar) = &*self.mailbox;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop = true;
+        if let Some(pending) = state.pending.take()
+            && let Some(reply) = pending.reply
+        {
+            reply.done.set();
+        }
+        cvar.notify_one();
+    }
+}
+
+fn execute_probe_job(uia: &UiaClient, kind: ProbeKind) -> ProbeOutcome {
+    match kind {
+        ProbeKind::AugmentTip {
+            target,
+            target_pid,
+            base_context,
+        } => {
+            let mut base_context = *base_context;
+            let original = base_context.clone();
+            let before = target.snapshot().ok();
+            enrich_context(&target, target_pid, uia, &mut base_context);
+            let observed = geometry(&target, before, &mut base_context);
+            let changed = base_context != original;
+            ProbeOutcome {
+                context: base_context,
+                geometry: observed,
+                changed,
+            }
+        }
+        ProbeKind::Unicode {
+            target,
+            epoch,
+            fallback_suffix,
+            baseline,
+            last_unicode_ctx,
+            refresh_epoch,
+        } => {
+            let (mut context, geo) = probe_unicode_context(&target, uia, epoch);
+            if let Some(suffix) = fallback_suffix
+                && context.can_insert
+            {
+                context.detail = format!("{} ({suffix})", context.detail);
+            }
+            if let (Some(epoch_counter), Some(prev)) = (&refresh_epoch, &baseline) {
+                let identity_changed = context.hwnd != prev.hwnd
+                    || context.can_insert != prev.can_insert
+                    || context.sensitive != prev.sensitive
+                    || context.read_only != prev.read_only;
+                if identity_changed {
+                    context.epoch = epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                }
+            }
+            if let Some(shared_last) = last_unicode_ctx {
+                *shared_last.lock().unwrap_or_else(|e| e.into_inner()) = context.clone();
+            }
+            let changed = baseline.is_none_or(|prev| *prev != context);
+            ProbeOutcome {
+                context,
+                geometry: geo,
+                changed,
+            }
+        }
+    }
 }
 
 fn probe_unicode_context(
@@ -705,7 +1226,7 @@ fn send_unicode_units(units: &[u16]) -> Result<(), Error> {
 struct UnicodeInsertTarget<'a> {
     shared: &'a Shared,
     target: &'a TrackedWindow,
-    uia: &'a UiaClient,
+    prober: &'a mut AsyncProber,
     bridge: Option<&'a Bridge>,
 }
 
@@ -719,7 +1240,7 @@ fn execute_unicode_insert(
     let UnicodeInsertTarget {
         shared,
         target,
-        uia,
+        prober,
         bridge,
     } = dst;
     let live = target.snapshot().ok();
@@ -740,7 +1261,19 @@ fn execute_unicode_insert(
         });
         return None;
     }
-    let (ctx, _) = probe_unicode_context(target, uia, epoch);
+    let probe_gen = prober.advance_generation();
+    let Some(probed) = prober.probe_unicode_revocable(probe_gen, target.clone(), epoch) else {
+        shared.emit(Event::Completed {
+            request,
+            reply: Reply::rejected(
+                Failure::new(FailureKind::Cancelled, "lease revoked during text probe"),
+                fallback_ctx.clone(),
+            ),
+            geometry: None,
+        });
+        return None;
+    };
+    let ctx = probed.context;
     if ctx.sensitive || ctx.read_only || !ctx.can_insert {
         let (kind, msg) = if ctx.sensitive {
             (FailureKind::Sensitive, "protected input")
@@ -773,24 +1306,34 @@ fn execute_unicode_insert(
         if let Ok(mut snap_reply) = active_bridge.invoke(Operation::Snapshot)
             && snap_reply.accepted
         {
-            enrich_context(target, pid, uia, &mut snap_reply.context);
+            apply_instant_win32_context(target, &mut snap_reply.context);
             let observed = geometry(target, before, &mut snap_reply.context);
             let after_ctx = snap_reply.context.clone();
+            let probe_gen = prober.advance_generation();
             shared.emit(Event::Completed {
                 request,
                 reply: snap_reply,
                 geometry: observed,
             });
+            prober.submit_augment_tip(probe_gen, target.clone(), pid, after_ctx.clone());
             return Some(after_ctx);
         }
     }
-    let (after_ctx, after_geo) = probe_unicode_context(target, uia, epoch);
+    let after_gen = prober.advance_generation();
+    let Some(after) = prober.probe_unicode_revocable(after_gen, target.clone(), epoch) else {
+        shared.emit(Event::Completed {
+            request,
+            reply: Reply::accepted(ctx.clone()),
+            geometry: None,
+        });
+        return Some(ctx);
+    };
     shared.emit(Event::Completed {
         request,
-        reply: Reply::accepted(after_ctx.clone()),
-        geometry: after_geo,
+        reply: Reply::accepted(after.context.clone()),
+        geometry: after.geometry,
     });
-    Some(after_ctx)
+    Some(after.context)
 }
 
 struct PhysicalDpiScope(DPI_AWARENESS_CONTEXT);
@@ -1028,147 +1571,172 @@ fn pump_focus_events() -> bool {
     FOCUS_EVENT_PENDING.replace(false)
 }
 
-static ACTIVE_PROFILE_LEASES: AtomicUsize = AtomicUsize::new(0);
-static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+static ACTIVE_PROFILE_REFS: AtomicUsize = AtomicUsize::new(0);
 
-/// Session-scoped lease that keeps the hidden TSF TIP profile transiently
-/// enabled for a single registered language across individual window text
-/// sessions, avoiding per-window `EnableLanguageProfile` registry/broadcast
-/// churn while keeping the workstation's local input switcher clean whenever
-/// no remote session is active.
-pub struct TransientProfileLease {
-    guard: Option<TransientProfileGuard>,
+enum ProfileOp {
+    Enable {
+        thread_lang: u16,
+        user_langs: Vec<u16>,
+        done: Option<Arc<Signal>>,
+    },
+    DisableAll {
+        langs: Vec<u16>,
+    },
 }
 
-impl TransientProfileLease {
-    /// Enable registered user languages of our hidden TIP for window-mode
-    /// remote text sessions. Dropping the last lease disables all enabled
-    /// languages of our hidden TIP and switches away if it was active.
-    pub fn acquire_for_thread(tid: u32) -> Self {
-        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let guard = if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) == 0 {
-            TransientProfileGuard::acquire_inner(tid)
+fn query_user_keyboard_languages(tid: u32) -> (u16, Vec<u16>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, GetKeyboardLayoutList, HKL,
+    };
+    // SAFETY: read-only keyboard layout queries for the target thread and user session.
+    unsafe {
+        let layout = GetKeyboardLayout(tid);
+        let layout = if layout.0.is_null() {
+            GetKeyboardLayout(0)
         } else {
-            TransientProfileGuard {
-                disable_langs: Vec::new(),
-            }
+            layout
         };
-        ACTIVE_PROFILE_LEASES.fetch_add(1, Ordering::AcqRel);
-        Self { guard: Some(guard) }
-    }
-
-    /// Cleanly disable every enabled language profile of our hidden TIP for
-    /// the current user when no active lease is held (for example on host
-    /// startup after a prior ungraceful exit, or on entering Full Desktop mode
-    /// where the remote desktop uses its own native IMEs).
-    pub fn disable_all_for_current_user() {
-        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) == 0 {
-            let _ = TransientProfileGuard::run_sta(|| {
-                TransientProfileGuard::try_disable_all(Vec::new())
-            });
+        let thread_lang = (layout.0 as usize & 0xffff) as u16;
+        let mut list = [HKL::default(); 32];
+        let count = GetKeyboardLayoutList(Some(&mut list));
+        let mut langs = Vec::with_capacity(8);
+        if thread_lang != 0 {
+            langs.push(thread_lang);
         }
-    }
-}
-
-impl Drop for TransientProfileLease {
-    fn drop(&mut self) {
-        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let remaining = ACTIVE_PROFILE_LEASES.fetch_sub(1, Ordering::AcqRel) - 1;
-        drop(self.guard.take());
-        if remaining == 0 {
-            // Ensure no stale enabled language profile (e.g. from an earlier
-            // ungraceful restart) lingers in the user's Win+Space switcher.
-            let _ = TransientProfileGuard::run_sta(|| {
-                TransientProfileGuard::try_disable_all(Vec::new())
-            });
-        }
-    }
-}
-
-/// Transiently enables our hidden TSF TIP profile for the user's already-loaded
-/// keyboard languages during an active remote text session, and disables only
-/// the exact languages it enabled on drop so the workstation's local `Win+Space`
-/// input switcher stays uncluttered while idle or after control returns.
-///
-/// Never adds languages the user does not already have installed. If a
-/// process-level `TransientProfileLease` is already active, this guard is a no-op.
-struct TransientProfileGuard {
-    disable_langs: Vec<u16>,
-}
-
-impl TransientProfileGuard {
-    fn acquire_for_thread(tid: u32) -> Self {
-        if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) > 0 {
-            return Self {
-                disable_langs: Vec::new(),
-            };
-        }
-        let _lock = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if ACTIVE_PROFILE_LEASES.load(Ordering::Acquire) > 0 {
-            return Self {
-                disable_langs: Vec::new(),
-            };
-        }
-        Self::acquire_inner(tid)
-    }
-
-    fn acquire_inner(tid: u32) -> Self {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetKeyboardLayout, GetKeyboardLayoutList, HKL,
-        };
-        // SAFETY: read-only keyboard layout queries for the target thread and user session.
-        let (thread_lang, user_langs) = unsafe {
-            let layout = GetKeyboardLayout(tid);
-            let layout = if layout.0.is_null() {
-                GetKeyboardLayout(0)
-            } else {
-                layout
-            };
-            let thread_lang = (layout.0 as usize & 0xffff) as u16;
-            let mut list = [HKL::default(); 32];
-            let count = GetKeyboardLayoutList(Some(&mut list));
-            let mut langs = Vec::with_capacity(8);
-            if thread_lang != 0 {
-                langs.push(thread_lang);
-            }
-            if count > 0 {
-                for hkl in &list[..(count as usize).min(list.len())] {
-                    let lang = (hkl.0 as usize & 0xffff) as u16;
-                    if lang != 0 && !langs.contains(&lang) {
-                        langs.push(lang);
-                    }
+        if count > 0 {
+            for hkl in &list[..(count as usize).min(list.len())] {
+                let lang = (hkl.0 as usize & 0xffff) as u16;
+                if lang != 0 && !langs.contains(&lang) {
+                    langs.push(lang);
                 }
             }
-            (thread_lang, langs)
-        };
-        let disable_langs =
-            Self::run_sta(move || Self::try_enable_user_languages(thread_lang, user_langs))
-                .unwrap_or_default();
-        Self { disable_langs }
+        }
+        (thread_lang, langs)
     }
+}
 
-    fn run_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        std::thread::Builder::new()
+fn profile_worker() -> &'static mpsc::Sender<ProfileOp> {
+    static TX: OnceLock<mpsc::Sender<ProfileOp>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ProfileOp>();
+        let _ = std::thread::Builder::new()
             .name("anyremote-tsf-profile".into())
             .spawn(move || {
                 use windows::Win32::System::Com::{
                     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
                 };
-                // SAFETY: fresh short-lived STA thread balanced with CoUninitialize.
+                // SAFETY: dedicated serialized STA thread balanced on exit.
                 let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-                let out = f();
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        ProfileOp::Enable {
+                            thread_lang,
+                            user_langs,
+                            done,
+                        } => {
+                            if ACTIVE_PROFILE_REFS.load(Ordering::Acquire) > 0 {
+                                let _ = TransientProfileGuard::try_enable_user_languages(
+                                    thread_lang,
+                                    user_langs,
+                                );
+                            }
+                            if let Some(done) = done {
+                                done.set();
+                            }
+                        }
+                        ProfileOp::DisableAll { langs } => {
+                            if ACTIVE_PROFILE_REFS.load(Ordering::Acquire) == 0 {
+                                TransientProfileGuard::try_disable_all(langs);
+                            }
+                        }
+                    }
+                }
                 if init.is_ok() {
                     // SAFETY: balances the successful CoInitializeEx above.
                     unsafe {
                         CoUninitialize();
                     }
                 }
-                out
-            })
-            .ok()?
-            .join()
-            .ok()
+            });
+        tx
+    })
+}
+
+/// Session-scoped lease that keeps the hidden TSF TIP profile transiently
+/// enabled across individual window text sessions while executing all TSF COM
+/// STA mutations off the host coordinator thread on a single serialized worker.
+pub struct TransientProfileLease {
+    _private: (),
+}
+
+impl TransientProfileLease {
+    /// Asynchronously enable registered user languages of our hidden TIP for
+    /// window-mode remote text sessions without blocking the caller.
+    pub fn acquire_for_thread(tid: u32) -> Self {
+        let (thread_lang, user_langs) = query_user_keyboard_languages(tid);
+        let prev = ACTIVE_PROFILE_REFS.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let _ = profile_worker().send(ProfileOp::Enable {
+                thread_lang,
+                user_langs,
+                done: None,
+            });
+        }
+        Self { _private: () }
+    }
+
+    /// Asynchronously disable every enabled language profile of our hidden TIP
+    /// for the current user when no active lease or guard is held.
+    pub fn disable_all_for_current_user() {
+        if ACTIVE_PROFILE_REFS.load(Ordering::Acquire) == 0 {
+            let _ = profile_worker().send(ProfileOp::DisableAll { langs: Vec::new() });
+        }
+    }
+}
+
+impl Drop for TransientProfileLease {
+    fn drop(&mut self) {
+        let prev = ACTIVE_PROFILE_REFS.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let _ = profile_worker().send(ProfileOp::DisableAll { langs: Vec::new() });
+        }
+    }
+}
+
+/// Per-session guard held on the `anyremote-text` worker thread. Shares the
+/// serialized STA `profile_worker()` with `TransientProfileLease` so profile
+/// enablement completes (bounded and revocable) before `Bridge::attach` while
+/// drop never blocks worker teardown.
+struct TransientProfileGuard {
+    _private: (),
+}
+
+impl TransientProfileGuard {
+    fn acquire_for_thread(tid: u32, revoke_event: HANDLE, budget: Duration) -> Self {
+        let prev = ACTIVE_PROFILE_REFS.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let (thread_lang, user_langs) = query_user_keyboard_languages(tid);
+            let done = Signal::new(None, true).ok().map(Arc::new);
+            let sent = profile_worker()
+                .send(ProfileOp::Enable {
+                    thread_lang,
+                    user_langs,
+                    done: done.clone(),
+                })
+                .is_ok();
+            if sent && let Some(done) = done {
+                let wait_ms = budget
+                    .min(Duration::from_secs(2))
+                    .as_millis()
+                    .clamp(1, u128::from(u32::MAX - 1)) as u32;
+                let handles = [revoke_event, done.0];
+                // SAFETY: both event handles remain owned and live for the wait.
+                unsafe {
+                    let _ = WaitForMultipleObjects(&handles, false, wait_ms);
+                }
+            }
+        }
+        Self { _private: () }
     }
 
     fn try_enable_user_languages(thread_lang: u16, mut candidates: Vec<u16>) -> Vec<u16> {
@@ -1359,16 +1927,16 @@ impl TransientProfileGuard {
 
 impl Drop for TransientProfileGuard {
     fn drop(&mut self) {
-        let langs = std::mem::take(&mut self.disable_langs);
-        if !langs.is_empty() {
-            let _ = Self::run_sta(move || Self::try_disable_all(langs));
+        let prev = ACTIVE_PROFILE_REFS.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let _ = profile_worker().send(ProfileOp::DisableAll { langs: Vec::new() });
         }
     }
 }
 
 enum Backend {
     Tip {
-        bridge: Option<Bridge>,
+        bridge: Option<Box<Bridge>>,
         options: Options,
         profile_guard: TransientProfileGuard,
         last_tsf_supported: bool,
@@ -1376,8 +1944,8 @@ enum Backend {
         last_epoch: u64,
     },
     Unicode {
-        epoch: u64,
-        last_ctx: Context,
+        epoch: Arc<AtomicU64>,
+        last_ctx: Arc<Mutex<Context>>,
     },
 }
 
@@ -1412,7 +1980,19 @@ fn run_session(
     lease: [u64; 2],
     notice: String,
 ) -> Cleanup {
-    let uia = UiaClient::new();
+    let prober = AsyncProber::new(shared.clone());
+    run_session_with_prober(shared, target, options, lease, notice, prober)
+}
+
+fn run_session_with_prober(
+    shared: Arc<Shared>,
+    target: TrackedWindow,
+    options: Option<Options>,
+    lease: [u64; 2],
+    notice: String,
+    mut prober: AsyncProber,
+) -> Cleanup {
+    shared.set_stage(SessionStage::Opening);
     let before = target.snapshot().ok();
     let target_pid = before.as_ref().map_or(0, |snap| snap.pid);
     let mut focus_hooks = FocusHooks::install(target.hwnd(), target_pid);
@@ -1422,7 +2002,17 @@ fn run_session(
             let initial_dispatch_tid = before.as_ref().map_or(0, |snap| {
                 crate::bridge::resolve_dispatch_target(target.hwnd(), snap.pid, snap.thread_id).2
             });
-            let profile_guard = TransientProfileGuard::acquire_for_thread(initial_dispatch_tid);
+            shared.set_stage(SessionStage::ProfileEnable);
+            let profile_guard = TransientProfileGuard::acquire_for_thread(
+                initial_dispatch_tid,
+                shared.revoke.0,
+                options.deadline,
+            );
+            if shared.revoked.load(Ordering::Acquire) {
+                drop(profile_guard);
+                return Cleanup::Complete;
+            }
+            shared.set_stage(SessionStage::Attach);
             let dispatched = AtomicBool::new(false);
             match Bridge::attach(
                 target.clone(),
@@ -1440,6 +2030,7 @@ fn run_session(
                         && !shared.revoked.load(Ordering::Acquire)
                         && wait_revocable(&shared, 60)
                     {
+                        shared.set_stage(SessionStage::InitialSnapshot);
                         let snap_before = target.snapshot().ok();
                         if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
                             && snap_reply.accepted
@@ -1457,6 +2048,7 @@ fn run_session(
                             // Snapshot does not retry TSF activation in-place.
                             // Cleanly detach and re-attach once while keeping
                             // the transient profile guard live.
+                            shared.set_stage(SessionStage::RetryDetach);
                             let deadline = Instant::now() + options.deadline;
                             let detach = bridge.detach();
                             drop(bridge);
@@ -1482,6 +2074,7 @@ fn run_session(
                                 return Cleanup::Complete;
                             }
                             shared.released.reset();
+                            shared.set_stage(SessionStage::RetryAttach);
                             let retry_dispatched = AtomicBool::new(false);
                             match Bridge::attach(
                                 target.clone(),
@@ -1495,6 +2088,7 @@ fn run_session(
                                 Ok((next_bridge, next_reply)) if next_reply.accepted => {
                                     bridge = next_bridge;
                                     reply = next_reply;
+                                    shared.set_stage(SessionStage::InitialSnapshot);
                                     let snap_before = target.snapshot().ok();
                                     if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
                                         && snap_reply.accepted
@@ -1556,6 +2150,7 @@ fn run_session(
                             }
                         }
                     } else if !shared.revoked.load(Ordering::Acquire) {
+                        shared.set_stage(SessionStage::InitialSnapshot);
                         let snap_before = target.snapshot().ok();
                         if let Ok(snap_reply) = bridge.invoke(Operation::Snapshot)
                             && snap_reply.accepted
@@ -1570,15 +2165,18 @@ fn run_session(
                     let last_tsf_can_insert = reply.context.can_insert;
                     let last_epoch = reply.context.epoch.max(1);
                     if !shared.revoked.load(Ordering::Acquire) {
-                        enrich_context(&target, target_pid, &uia, &mut reply.context);
+                        apply_instant_win32_context(&target, &mut reply.context);
                         let observed = geometry(&target, ready_before, &mut reply.context);
+                        let ready_ctx = reply.context.clone();
+                        let probe_gen = prober.advance_generation();
                         shared.emit(Event::Ready {
                             context: reply.context,
                             geometry: observed,
                         });
+                        prober.submit_augment_tip(probe_gen, target.clone(), target_pid, ready_ctx);
                     }
                     Backend::Tip {
-                        bridge: Some(bridge),
+                        bridge: Some(Box::new(bridge)),
                         options,
                         profile_guard,
                         last_tsf_supported,
@@ -1591,18 +2189,36 @@ fn run_session(
                         let reason = reply.detail;
                         drop(bridge);
                         drop(profile_guard);
-                        let (mut last_ctx, initial_geo) = probe_unicode_context(&target, &uia, 1);
-                        if !reason.is_empty() && last_ctx.can_insert {
-                            last_ctx.detail =
-                                format!("{} (TIP fallback: {reason})", last_ctx.detail);
+                        shared.set_stage(SessionStage::UnicodeProbe);
+                        let (mut baseline, initial_geo) = instant_unicode_baseline(&target, 1);
+                        let suffix =
+                            (!reason.is_empty()).then(|| format!("TIP fallback: {reason}"));
+                        if let Some(ref s) = suffix
+                            && baseline.can_insert
+                        {
+                            baseline.detail = format!("{} ({s})", baseline.detail);
                         }
+                        let last_ctx = Arc::new(Mutex::new(baseline.clone()));
+                        let probe_gen = prober.advance_generation();
                         if !shared.revoked.load(Ordering::Acquire) {
                             shared.emit(Event::Ready {
-                                context: last_ctx.clone(),
+                                context: baseline.clone(),
                                 geometry: initial_geo,
                             });
+                            prober.submit_unicode_async(UnicodeProbeRequest {
+                                generation: probe_gen,
+                                target: target.clone(),
+                                epoch: 1,
+                                fallback_suffix: suffix,
+                                baseline,
+                                last_unicode_ctx: last_ctx.clone(),
+                                refresh_epoch: None,
+                            });
                         }
-                        Backend::Unicode { epoch: 1, last_ctx }
+                        Backend::Unicode {
+                            epoch: Arc::new(AtomicU64::new(1)),
+                            last_ctx,
+                        }
                     } else {
                         shared.emit(Event::Failed {
                             failure: reply.failure.clone().unwrap_or_else(|| {
@@ -1630,18 +2246,35 @@ fn run_session(
                     let uncertain = dispatched.load(Ordering::Acquire);
                     drop(profile_guard);
                     if !uncertain {
-                        let (mut last_ctx, initial_geo) = probe_unicode_context(&target, &uia, 1);
-                        if last_ctx.can_insert {
-                            last_ctx.detail =
-                                format!("{} (TIP attach skipped: {error:#})", last_ctx.detail);
+                        shared.set_stage(SessionStage::UnicodeProbe);
+                        let (mut baseline, initial_geo) = instant_unicode_baseline(&target, 1);
+                        let suffix = Some(format!("TIP attach skipped: {error:#}"));
+                        if let Some(ref s) = suffix
+                            && baseline.can_insert
+                        {
+                            baseline.detail = format!("{} ({s})", baseline.detail);
                         }
+                        let last_ctx = Arc::new(Mutex::new(baseline.clone()));
+                        let probe_gen = prober.advance_generation();
                         if !shared.revoked.load(Ordering::Acquire) {
                             shared.emit(Event::Ready {
-                                context: last_ctx.clone(),
+                                context: baseline.clone(),
                                 geometry: initial_geo,
                             });
+                            prober.submit_unicode_async(UnicodeProbeRequest {
+                                generation: probe_gen,
+                                target: target.clone(),
+                                epoch: 1,
+                                fallback_suffix: suffix,
+                                baseline,
+                                last_unicode_ctx: last_ctx.clone(),
+                                refresh_epoch: None,
+                            });
                         }
-                        Backend::Unicode { epoch: 1, last_ctx }
+                        Backend::Unicode {
+                            epoch: Arc::new(AtomicU64::new(1)),
+                            last_ctx,
+                        }
                     } else {
                         let detail = format!("text attach: {error:#}");
                         shared.emit(Event::Failed {
@@ -1654,14 +2287,29 @@ fn run_session(
             }
         }
         None => {
-            let (last_ctx, initial_geo) = probe_unicode_context(&target, &uia, 1);
+            shared.set_stage(SessionStage::UnicodeProbe);
+            let (baseline, initial_geo) = instant_unicode_baseline(&target, 1);
+            let last_ctx = Arc::new(Mutex::new(baseline.clone()));
+            let probe_gen = prober.advance_generation();
             if !shared.revoked.load(Ordering::Acquire) {
                 shared.emit(Event::Ready {
-                    context: last_ctx.clone(),
+                    context: baseline.clone(),
                     geometry: initial_geo,
                 });
+                prober.submit_unicode_async(UnicodeProbeRequest {
+                    generation: probe_gen,
+                    target: target.clone(),
+                    epoch: 1,
+                    fallback_suffix: None,
+                    baseline,
+                    last_unicode_ctx: last_ctx.clone(),
+                    refresh_epoch: None,
+                });
             }
-            Backend::Unicode { epoch: 1, last_ctx }
+            Backend::Unicode {
+                epoch: Arc::new(AtomicU64::new(1)),
+                last_ctx,
+            }
         }
     };
 
@@ -1685,28 +2333,50 @@ fn run_session(
             match &mut backend {
                 Backend::Unicode { epoch, last_ctx } => match operation {
                     Operation::Snapshot => {
-                        let (ctx, geo) = probe_unicode_context(&target, &uia, *epoch);
-                        *last_ctx = ctx.clone();
-                        shared.emit(Event::Completed {
-                            request,
-                            reply: Reply::accepted(ctx),
-                            geometry: geo,
-                        });
+                        shared.set_stage(SessionStage::UnicodeProbe);
+                        let probe_gen = prober.advance_generation();
+                        let cur_epoch = epoch.load(Ordering::Acquire);
+                        if let Some(outcome) =
+                            prober.probe_unicode_revocable(probe_gen, target.clone(), cur_epoch)
+                        {
+                            *last_ctx.lock().unwrap_or_else(|e| e.into_inner()) =
+                                outcome.context.clone();
+                            shared.emit(Event::Completed {
+                                request,
+                                reply: Reply::accepted(outcome.context),
+                                geometry: outcome.geometry,
+                            });
+                        } else {
+                            shared.emit(Event::Completed {
+                                request,
+                                reply: Reply::rejected(
+                                    Failure::new(
+                                        FailureKind::Cancelled,
+                                        "lease revoked during text snapshot",
+                                    ),
+                                    last_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                                ),
+                                geometry: None,
+                            });
+                        }
                     }
                     Operation::Insert { ref text, .. } => {
+                        shared.set_stage(SessionStage::UnicodeInsert);
+                        let fallback = last_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let cur_epoch = epoch.load(Ordering::Acquire);
                         if let Some(next_ctx) = execute_unicode_insert(
                             UnicodeInsertTarget {
                                 shared: &shared,
                                 target: &target,
-                                uia: &uia,
+                                prober: &mut prober,
                                 bridge: None,
                             },
                             request,
                             text,
-                            *epoch,
-                            last_ctx,
+                            cur_epoch,
+                            &fallback,
                         ) {
-                            *last_ctx = next_ctx;
+                            *last_ctx.lock().unwrap_or_else(|e| e.into_inner()) = next_ctx;
                         }
                     }
                     _ => {
@@ -1717,7 +2387,7 @@ fn run_session(
                                     FailureKind::Unavailable,
                                     "native composition requires installed text service",
                                 ),
-                                last_ctx.clone(),
+                                last_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                             ),
                             geometry: None,
                         });
@@ -1736,12 +2406,13 @@ fn run_session(
                         && !*last_tsf_supported
                         && !*last_tsf_can_insert
                     {
+                        shared.set_stage(SessionStage::UnicodeInsert);
                         let _ = execute_unicode_insert(
                             UnicodeInsertTarget {
                                 shared: &shared,
                                 target: &target,
-                                uia: &uia,
-                                bridge: bridge.as_ref(),
+                                prober: &mut prober,
+                                bridge: bridge.as_deref(),
                             },
                             request,
                             text,
@@ -1749,6 +2420,7 @@ fn run_session(
                             &Context::default(),
                         );
                     } else if let Some(active_bridge) = bridge.as_ref() {
+                        shared.set_stage(SessionStage::Invoke);
                         match active_bridge.invoke(operation) {
                             Ok(mut reply) => {
                                 *last_tsf_supported = reply.context.supported;
@@ -1756,7 +2428,7 @@ fn run_session(
                                 if reply.context.epoch != 0 {
                                     *last_epoch = reply.context.epoch;
                                 }
-                                enrich_context(&target, current_pid, &uia, &mut reply.context);
+                                apply_instant_win32_context(&target, &mut reply.context);
                                 let observed = geometry(&target, before, &mut reply.context);
                                 let unknown = reply.failure.as_ref().is_some_and(|failure| {
                                     matches!(
@@ -1764,6 +2436,8 @@ fn run_session(
                                         FailureKind::OutcomeUnknown | FailureKind::CleanupPending
                                     )
                                 });
+                                let follow_ctx = reply.context.clone();
+                                let probe_gen = prober.advance_generation();
                                 shared.emit(Event::Completed {
                                     request,
                                     reply,
@@ -1773,6 +2447,12 @@ fn run_session(
                                     shared.revoke();
                                     break;
                                 }
+                                prober.submit_augment_tip(
+                                    probe_gen,
+                                    target.clone(),
+                                    current_pid,
+                                    follow_ctx,
+                                );
                             }
                             Err(error) => {
                                 fail_request(&shared, request, &error);
@@ -1797,25 +2477,19 @@ fn run_session(
             let mut early_cleanup: Option<Cleanup> = None;
             match &mut backend {
                 Backend::Unicode { epoch, last_ctx } => {
-                    let (mut ctx, geo) = probe_unicode_context(&target, &uia, *epoch);
-                    let identity_changed = ctx.hwnd != last_ctx.hwnd
-                        || ctx.can_insert != last_ctx.can_insert
-                        || ctx.sensitive != last_ctx.sensitive
-                        || ctx.read_only != last_ctx.read_only;
-                    if identity_changed {
-                        *epoch = epoch.saturating_add(1);
-                        ctx.epoch = *epoch;
-                    }
-                    if identity_changed
-                        || ctx.caret != last_ctx.caret
-                        || ctx.clipped != last_ctx.clipped
-                    {
-                        *last_ctx = ctx.clone();
-                        shared.emit(Event::Context {
-                            context: ctx,
-                            geometry: geo,
-                        });
-                    }
+                    shared.set_stage(SessionStage::UnicodeProbe);
+                    let prev = last_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let cur_epoch = epoch.load(Ordering::Acquire);
+                    let probe_gen = prober.advance_generation();
+                    prober.submit_unicode_async(UnicodeProbeRequest {
+                        generation: probe_gen,
+                        target: target.clone(),
+                        epoch: cur_epoch,
+                        fallback_suffix: None,
+                        baseline: prev,
+                        last_unicode_ctx: last_ctx.clone(),
+                        refresh_epoch: Some(epoch.clone()),
+                    });
                 }
                 Backend::Tip {
                     bridge,
@@ -1840,6 +2514,8 @@ fn run_session(
                             .as_ref()
                             .is_some_and(|active| next_tid != active.dispatch_thread())
                     {
+                        prober.advance_generation();
+                        shared.set_stage(SessionStage::RebindDetach);
                         let old_bridge = bridge.take().expect("checked active bridge");
                         let deadline = Instant::now() + options.deadline;
                         let detach = old_bridge.detach();
@@ -1863,6 +2539,7 @@ fn run_session(
                             early_cleanup = Some(Cleanup::Complete);
                         } else {
                             shared.released.reset();
+                            shared.set_stage(SessionStage::RebindAttach);
                             let switch_dispatched = AtomicBool::new(false);
                             match Bridge::attach(
                                 target.clone(),
@@ -1874,7 +2551,7 @@ fn run_session(
                                 &switch_dispatched,
                             ) {
                                 Ok((next_bridge, next_reply)) if next_reply.accepted => {
-                                    *bridge = Some(next_bridge);
+                                    *bridge = Some(Box::new(next_bridge));
                                     if next_reply.context.epoch != 0 {
                                         *last_epoch = next_reply.context.epoch;
                                     }
@@ -1923,6 +2600,7 @@ fn run_session(
                         && transition_to_unicode.is_none()
                         && let Some(active_bridge) = bridge.as_ref()
                     {
+                        shared.set_stage(SessionStage::RefreshSnapshot);
                         let before = target.snapshot().ok();
                         let current_pid = before.as_ref().map_or(target_pid, |snap| snap.pid);
                         match active_bridge.invoke(Operation::Snapshot) {
@@ -1932,11 +2610,19 @@ fn run_session(
                                 if reply.context.epoch != 0 {
                                     *last_epoch = reply.context.epoch;
                                 }
-                                enrich_context(&target, current_pid, &uia, &mut reply.context);
+                                apply_instant_win32_context(&target, &mut reply.context);
                                 let observed = geometry(&target, before, &mut reply.context);
+                                let follow_ctx = reply.context.clone();
+                                let probe_gen = prober.advance_generation();
                                 if !emit_observation(&shared, reply, observed) {
                                     break;
                                 }
+                                prober.submit_augment_tip(
+                                    probe_gen,
+                                    target.clone(),
+                                    current_pid,
+                                    follow_ctx,
+                                );
                             }
                             Err(error) => {
                                 fail_observation(&shared, &error);
@@ -1947,18 +2633,33 @@ fn run_session(
                 }
             }
             if let Some(cleanup) = early_cleanup {
+                drop(prober);
                 drop(backend);
                 return cleanup;
             }
             if let Some(next_epoch) = transition_to_unicode {
                 drop(backend);
-                let (last_ctx, geo) = probe_unicode_context(&target, &uia, next_epoch);
-                shared.emit(Event::Context {
-                    context: last_ctx.clone(),
-                    geometry: geo,
-                });
+                shared.set_stage(SessionStage::UnicodeProbe);
+                let (baseline, geo) = instant_unicode_baseline(&target, next_epoch);
+                let last_ctx = Arc::new(Mutex::new(baseline.clone()));
+                let probe_gen = prober.advance_generation();
+                if !shared.revoked.load(Ordering::Acquire) {
+                    shared.emit(Event::Context {
+                        context: baseline.clone(),
+                        geometry: geo,
+                    });
+                    prober.submit_unicode_async(UnicodeProbeRequest {
+                        generation: probe_gen,
+                        target: target.clone(),
+                        epoch: next_epoch,
+                        fallback_suffix: None,
+                        baseline,
+                        last_unicode_ctx: last_ctx.clone(),
+                        refresh_epoch: None,
+                    });
+                }
                 backend = Backend::Unicode {
-                    epoch: next_epoch,
+                    epoch: Arc::new(AtomicU64::new(next_epoch)),
                     last_ctx,
                 };
             }
@@ -1973,6 +2674,7 @@ fn run_session(
             continue;
         }
 
+        shared.set_stage(SessionStage::Idle);
         let has_notice = matches!(backend, Backend::Tip { .. });
         let handles_tip = [shared.revoke.0, shared.request.0, shared.notice.0];
         let handles_uni = [shared.revoke.0, shared.request.0];
@@ -2009,6 +2711,8 @@ fn run_session(
         }
     }
 
+    // Abandon any wedged accessibility probe thread immediately before detaching.
+    drop(prober);
     shared.revoke();
     let pending = {
         let mut queue = shared
@@ -2035,9 +2739,12 @@ fn run_session(
             profile_guard,
             ..
         } => {
+            shared.set_stage(SessionStage::Detach);
             let deadline = Instant::now() + options.deadline;
             let result = bridge.detach();
+            shared.set_stage(SessionStage::DropBridge);
             drop(bridge);
+            shared.set_stage(SessionStage::ObserveRelease);
             let wait = if result.as_ref().is_err() {
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -2184,6 +2891,7 @@ fn finish(shared: &Shared, cleanup: Cleanup) {
             geometry: None,
         });
     }
+    shared.set_stage(SessionStage::Finished);
     shared.closed.store(true, Ordering::Release);
     shared.emit(Event::Closed { cleanup });
 }
@@ -2401,6 +3109,7 @@ mod tests {
                 target_thread: Mutex::new(None),
                 revoked: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                stage: AtomicU8::new(SessionStage::Opening as u8),
             }),
         }
     }
@@ -2549,5 +3258,227 @@ mod tests {
             "in-process IMM32/caret observation active (TSF unavailable: target process retains another cached TIP DLL instance)"
         ));
         assert!(!is_still_observer_detail("TSF native composition"));
+    }
+
+    #[test]
+    fn blocking_accessibility_prober_never_stalls_ready_or_revoke_cleanup() {
+        use anyremote_windows_control::WindowTracker;
+        use windows::core::w;
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                // SAFETY: destroys the private test window owned by this guard.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        // SAFETY: private hidden window for testing session probe decoupling.
+        let window = HiddenWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(window.0).unwrap();
+
+        // 1. Verify AsyncProber abandons a permanently-blocking TIP probe
+        //    without hanging drop and never emits stale Context after unblock.
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let tip_session = session();
+        {
+            let entered_probe = entered.clone();
+            let gate_probe = gate.clone();
+            let mut prober = AsyncProber::with_executor(
+                tip_session.shared.clone(),
+                Box::new(move |_| {
+                    {
+                        let (lock, cv) = &*entered_probe;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*gate_probe;
+                    let mut release = lock.lock().unwrap();
+                    while !*release {
+                        release = cv.wait(release).unwrap();
+                    }
+                    ProbeOutcome {
+                        context: Context {
+                            can_insert: true,
+                            caret: Some([10, 20, 12, 40]),
+                            clipped: false,
+                            ..Context::default()
+                        },
+                        geometry: None,
+                        changed: true,
+                    }
+                }),
+            );
+            let probe_gen = prober.advance_generation();
+            let start = Instant::now();
+            prober.submit_augment_tip(
+                probe_gen,
+                target.clone(),
+                std::process::id(),
+                Context::default(),
+            );
+            assert!(start.elapsed() < Duration::from_millis(100));
+
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            let (guard, timeout) = cv
+                .wait_timeout_while(started, Duration::from_secs(2), |s| !*s)
+                .unwrap();
+            started = guard;
+            assert!(!timeout.timed_out() && *started);
+
+            // Drop prober while the background probe is wedged; must return immediately.
+            let drop_start = Instant::now();
+            drop(prober);
+            assert!(drop_start.elapsed() < Duration::from_millis(100));
+        }
+        // Even after unblocking the abandoned probe thread, stale Context must not publish.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(tip_session.try_recv().unwrap().is_none());
+
+        // 2. Verify full `run_session_with_prober` emits Ready promptly, revokes
+        //    cleanly into `Closed(Complete)` while the accessibility probe stays
+        //    permanently blocked, and records `finished` stage.
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let uni_session = session();
+        let worker_shared = uni_session.shared.clone();
+        let worker_target = target.clone();
+        let gate2_probe = gate2.clone();
+        let worker = std::thread::spawn(move || {
+            let prober = AsyncProber::with_executor(
+                worker_shared.clone(),
+                Box::new(move |_| {
+                    let (lock, cv) = &*gate2_probe;
+                    let mut release = lock.lock().unwrap();
+                    while !*release {
+                        release = cv.wait(release).unwrap();
+                    }
+                    ProbeOutcome {
+                        context: Context::default(),
+                        geometry: None,
+                        changed: true,
+                    }
+                }),
+            );
+            let cleanup = run_session_with_prober(
+                worker_shared.clone(),
+                worker_target,
+                None,
+                [1, 2],
+                "test".into(),
+                prober,
+            );
+            finish(&worker_shared, cleanup);
+        });
+
+        // Ready must arrive immediately from instant Win32 baseline while the
+        // async accessibility probe stays wedged (zero magic timers).
+        let open_start = Instant::now();
+        // SAFETY: uni_session retains its event handle for this wait.
+        let ready_wait = unsafe { WaitForSingleObject(uni_session.event(), 1_000) };
+        assert_eq!(ready_wait, WAIT_OBJECT_0);
+        assert!(open_start.elapsed() < Duration::from_millis(200));
+        assert!(matches!(
+            uni_session.try_recv().unwrap(),
+            Some(Event::Ready { .. })
+        ));
+
+        // Submit a synchronous Operation::Snapshot while the probe thread is
+        // wedged: revoking must interrupt the pure event-driven wait immediately
+        // and emit Completed(Cancelled) followed by Closed(Complete).
+        uni_session.submit(1, Operation::Snapshot).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let revoke_start = Instant::now();
+        uni_session.revoke();
+        let mut saw_completed = false;
+        let mut saw_closed = false;
+        while !(saw_completed && saw_closed) {
+            // SAFETY: uni_session retains its event handle for this wait.
+            let wait = unsafe { WaitForSingleObject(uni_session.event(), 1_000) };
+            assert_eq!(wait, WAIT_OBJECT_0);
+            while let Some(ev) = uni_session.try_recv().unwrap() {
+                match ev {
+                    Event::Completed {
+                        request: 1, reply, ..
+                    } => {
+                        assert_eq!(reply.failure.unwrap().kind, FailureKind::Cancelled);
+                        saw_completed = true;
+                    }
+                    Event::Closed {
+                        cleanup: Cleanup::Complete,
+                    } => {
+                        saw_closed = true;
+                    }
+                    other => panic!("unexpected event during revoke: {other:?}"),
+                }
+            }
+        }
+        assert!(revoke_start.elapsed() < Duration::from_millis(250));
+        assert_eq!(uni_session.stage_name(), "finished");
+        worker.join().unwrap();
+
+        // Release the test probe thread cleanly.
+        {
+            let (lock, cv) = &*gate2;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn needs_async_accessibility_probe_skips_sensitive_readonly_and_valid_caret() {
+        let valid_tsf = Context {
+            supported: true,
+            caret: Some([10, 20, 12, 40]),
+            clipped: false,
+            ..Context::default()
+        };
+        assert!(!needs_async_accessibility_probe(&valid_tsf));
+
+        let missing_caret_tsf = Context {
+            supported: true,
+            caret: None,
+            clipped: true,
+            ..Context::default()
+        };
+        assert!(needs_async_accessibility_probe(&missing_caret_tsf));
+
+        let readonly = Context {
+            read_only: true,
+            ..Context::default()
+        };
+        assert!(!needs_async_accessibility_probe(&readonly));
+
+        let sensitive = Context {
+            sensitive: true,
+            ..Context::default()
+        };
+        assert!(!needs_async_accessibility_probe(&sensitive));
     }
 }

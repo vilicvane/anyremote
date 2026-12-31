@@ -254,7 +254,8 @@ impl Runtime {
             if self.authority.stopping() {
                 ensure!(
                     complete,
-                    "coordinator stopped before terminal cleanup: {cleanup:?}"
+                    "coordinator stopped before terminal cleanup (text_stage={}): {cleanup:?}",
+                    self.text.active_stage_name().unwrap_or("none")
                 );
                 return Ok(());
             }
@@ -262,12 +263,14 @@ impl Runtime {
             if now >= deadline && !budget_reported {
                 ensure!(
                     stop.is_some(),
-                    "native input/text/helper cleanup unconfirmed at host shutdown: {cleanup:?}"
+                    "native input/text/helper cleanup unconfirmed at host shutdown (text_stage={}): {cleanup:?}",
+                    self.text.active_stage_name().unwrap_or("none")
                 );
                 budget_reported = true;
                 if !complete {
                     crate::diagnostic!(
-                        "coordinated shutdown retains pending cleanup after its observation budget: {cleanup:?}"
+                        "coordinated shutdown retains pending cleanup after its observation budget (text_stage={}): {cleanup:?}",
+                        self.text.active_stage_name().unwrap_or("none")
                     );
                 }
             }
