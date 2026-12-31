@@ -623,6 +623,26 @@ fn deferred_maximize_and_passive_restore() {
             .iter()
             .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
     );
+
+    // Reflecting Normal on a still-hidden pre-maximized mapping must clear
+    // WS_MAXIMIZE in-place without prematurely revealing the window, so
+    // initial viewport negotiation can never deadlock waiting for visibility.
+    let hidden_unmax = Viewer::new(false, true).unwrap();
+    hidden_unmax.configure_mapping(45, &max_source).unwrap();
+    drain_routed();
+    // SAFETY: queries only our own private-desktop test HWND.
+    unsafe {
+        assert!(!IsWindowVisible(hidden_unmax.hwnd).as_bool());
+        assert!(IsZoomed(hidden_unmax.hwnd).as_bool());
+        assert!(hidden_unmax.reflect_mode(WindowMode::Normal));
+        assert!(!IsWindowVisible(hidden_unmax.hwnd).as_bool());
+        assert!(!IsZoomed(hidden_unmax.hwnd).as_bool());
+    }
+    assert!(
+        !drain_routed()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::WindowMode { .. }))
+    );
 }
 
 fn exercise() {

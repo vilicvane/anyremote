@@ -31,6 +31,64 @@ pub(super) struct AppFullscreen {
 
 const DECORATIONS: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_OVERLAPPEDWINDOW.0);
 
+/// Best-effort hint to Windows Explorer's taskbar manager (`ITaskbarList2`) so
+/// the local taskbar reliably lowers behind borderless fullscreen windows even
+/// when fullscreen was entered before foreground activation or after a style
+/// transition. Failures (e.g. headless/private test desktops without Explorer)
+/// are silently ignored.
+pub(super) fn mark_taskbar_fullscreen(hwnd: HWND, fullscreen: bool) {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::Shell::{ITaskbarList2, TaskbarList},
+    };
+    // SAFETY: called on the viewer STA GUI thread for our own live top-level
+    // HWND; COM errors on non-interactive/test desktops are ignored.
+    unsafe {
+        if let Ok(list) =
+            CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+            && list.HrInit().is_ok()
+        {
+            let _ = list.MarkFullscreenWindow(hwnd, fullscreen);
+        }
+    }
+}
+
+/// Re-asserts full-monitor geometry, `HWND_TOP` z-order, and Shell's fullscreen
+/// taskbar mark whenever a fullscreen viewer becomes active.
+pub(super) fn assert_active_fullscreen(hwnd: HWND) {
+    let state = current();
+    let is_desktop = state.desktop.get().is_fullscreen();
+    let is_app = state.is_app_fullscreen();
+    if !is_desktop && !is_app {
+        return;
+    }
+    // SAFETY: queries only this thread's own live top-level HWND.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+    }
+    if is_desktop {
+        let _ = refit(hwnd, false);
+    } else {
+        let _ = refit_app_fullscreen(hwnd, false);
+    }
+    // SAFETY: raises our active fullscreen window to top of non-topmost z-order
+    // so Explorer immediately lowers the taskbar behind it.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    mark_taskbar_fullscreen(hwnd, true);
+}
+
 fn style(hwnd: HWND) -> WINDOW_STYLE {
     // SAFETY: the caller owns this top-level HWND on its GUI thread.
     WINDOW_STYLE(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32)
@@ -230,9 +288,20 @@ impl Viewer {
             let prev_mode = self.state.applying_mode.replace(true);
             let prev_resize = self.state.exact_video_resize.replace(true);
             if was_maximized {
-                // Clear WS_MAXIMIZE without stealing activation or emitting a
-                // spurious WindowMode::Normal intent back to the host.
-                self.show_without_mode_intent(SW_SHOWNOACTIVATE);
+                // Clear WS_MAXIMIZE without stealing activation, prematurely
+                // revealing a hidden window, or emitting a spurious
+                // WindowMode::Normal intent back to the host.
+                // SAFETY: read-only visibility query on this thread's own HWND.
+                if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                    self.show_without_mode_intent(SW_SHOWNOACTIVATE);
+                } else {
+                    // SAFETY: clears WS_MAXIMIZE in-place on this hidden HWND.
+                    unsafe {
+                        let s = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                        SetWindowLongW(self.hwnd, GWL_STYLE, (s & !WS_MAXIMIZE.0) as i32);
+                    }
+                    self.state.window_mode.set(Some(WindowMode::Normal));
+                }
             }
             let set_res = set_decorations(self.hwnd, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
             self.state.exact_video_resize.set(prev_resize);
@@ -249,6 +318,7 @@ impl Viewer {
                 let _ = set_decorations(self.hwnd, decorations);
                 return Err(error);
             }
+            mark_taskbar_fullscreen(self.hwnd, true);
             layout_picture(self.hwnd);
             if let Some(mut view) = self.state.mapped_view.get()
                 && let Ok(size) = client_extent(self.hwnd)
@@ -309,6 +379,7 @@ impl Viewer {
         })();
         self.state.exact_video_resize.set(prev_resize);
         self.state.applying_mode.set(prev_mode);
+        mark_taskbar_fullscreen(self.hwnd, false);
         result?;
         layout_picture(self.hwnd);
         viewport_changed(self.hwnd);
@@ -402,6 +473,7 @@ impl Viewer {
             }
             return Err(error);
         }
+        mark_taskbar_fullscreen(self.hwnd, true);
         let info = monitor_details(monitor)?;
         Ok([
             info.rcMonitor.left,
@@ -436,6 +508,7 @@ impl Viewer {
             let _ = set_decorations(self.hwnd, WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
             return Err(error.into());
         }
+        mark_taskbar_fullscreen(self.hwnd, false);
         Ok(())
     }
 }
@@ -584,4 +657,22 @@ pub(super) fn check_on_private_desktop() {
     assert!(!app.is_app_fullscreen());
     assert!(!style(app.hwnd).contains(WS_POPUP));
     assert_eq!(bounds(app.hwnd), app_rect);
+
+    // Entering app fullscreen on a still-hidden pre-maximized viewer clears
+    // WS_MAXIMIZE in-place without prematurely revealing the window.
+    let hidden_max = Viewer::new(false, true).unwrap();
+    let mut hidden_win = test_support::window(false, 3);
+    hidden_win.mode = Some(WindowMode::Maximized);
+    hidden_max.configure_mapping(14, &hidden_win).unwrap();
+    hidden_win.fullscreen = true;
+    // SAFETY: queries only our own private-desktop test HWND.
+    unsafe {
+        assert!(!IsWindowVisible(hidden_max.hwnd).as_bool());
+        assert!(IsZoomed(hidden_max.hwnd).as_bool());
+        assert!(hidden_max.sync_app_fullscreen(&hidden_win).unwrap());
+        assert!(hidden_max.is_app_fullscreen());
+        assert!(!IsWindowVisible(hidden_max.hwnd).as_bool());
+        assert!(!IsZoomed(hidden_max.hwnd).as_bool());
+        assert_eq!(bounds(hidden_max.hwnd), screen);
+    }
 }

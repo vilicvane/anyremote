@@ -691,5 +691,82 @@ fn root_content_rect_includes_classic_menu_bars_wrapped_menus_and_scrollbars_whi
     );
 }
 
+#[test]
+fn maximized_content_clips_untrimmed_custom_chrome_overhang_to_work_area() {
+    let work = Rect {
+        left: 0,
+        top: 0,
+        right: 2880,
+        bottom: 1824,
+    };
+
+    // Standard maximized window already matches rcWork -> unchanged.
+    assert_eq!(clip_maximized_content_to_work(work, work), work);
+
+    // Classic-menu maximized window sits strictly inside rcWork -> unchanged.
+    let classic_menu = Rect {
+        left: 0,
+        top: 46,
+        right: 2880,
+        bottom: 1824,
+    };
+    assert_eq!(
+        clip_maximized_content_to_work(classic_menu, work),
+        classic_menu
+    );
+
+    // Custom-chrome maximized window that forgets to inset its 13px WS_MAXIMIZE
+    // border on all four sides -> clipped cleanly to rcWork.
+    assert_eq!(
+        clip_maximized_content_to_work(
+            Rect {
+                left: -13,
+                top: -13,
+                right: 2893,
+                bottom: 1836,
+            },
+            work,
+        ),
+        work
+    );
+
+    // Custom-chrome maximized window anchored at (0, 0) with 26px bottom/right
+    // border overhang extending into the taskbar band -> clipped cleanly to rcWork.
+    assert_eq!(
+        clip_maximized_content_to_work(
+            Rect {
+                left: 0,
+                top: 0,
+                right: 2906,
+                bottom: 1849,
+            },
+            work,
+        ),
+        work
+    );
+
+    // Degenerate or disjoint work area safely preserves original content.
+    let empty = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    assert_eq!(
+        clip_maximized_content_to_work(classic_menu, empty),
+        classic_menu
+    );
+    let disjoint = Rect {
+        left: 3000,
+        top: 0,
+        right: 4920,
+        bottom: 1040,
+    };
+    assert_eq!(
+        clip_maximized_content_to_work(classic_menu, disjoint),
+        classic_menu
+    );
+}
+
 #[path = "win10_e2e_tests.rs"]
 mod win10_e2e;

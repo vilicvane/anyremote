@@ -485,10 +485,19 @@ impl Client {
                         if let Some(desired_max) = self.view.restored_hint_maximized.take() {
                             match (desired_max, window.mode) {
                                 (true, Some(anyremote_session::WindowMode::Normal)) => {
-                                    self.view.modes.local(
-                                        anyremote_session::WindowMode::Normal,
-                                        anyremote_session::WindowMode::Maximized,
-                                    );
+                                    // Never enqueue an immediate local Maximize while the
+                                    // viewer HWND is still unfocused/hidden awaiting its
+                                    // first frame (`defer_window_focus`): `sync_window_modes`
+                                    // would discard it into `reflect = Normal` with
+                                    // `needs_viewport = true`, deadlocking `flush_viewport`.
+                                    if self.view.viewer.has_input_focus() {
+                                        self.view.modes.local(
+                                            anyremote_session::WindowMode::Normal,
+                                            anyremote_session::WindowMode::Maximized,
+                                        );
+                                    } else {
+                                        self.view.modes.defer_local_maximize();
+                                    }
                                 }
                                 (false, Some(anyremote_session::WindowMode::Maximized)) => {
                                     self.view.modes.local(

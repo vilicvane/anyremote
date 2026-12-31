@@ -1130,6 +1130,10 @@
 
 312. [user] 明确今后完成改动后可默认自动打包本地相关版本更新（如本地 `target\release` 相关宿主/桌面产物）并将最新 ARM64 安装包经 Taildrop 推送至 `wsh-surface`，无需逐次询问。
 
+--- f691082 ---
+
+313. [user] 实机试用 `08a10e1` 反馈四点：1) 启动初期前几个窗口映射失败卡死、稍后恢复正常；2) 点击 QQ 音乐托盘图标第一次一闪消失（最小化）、第二次打开，且明确不可劫持托盘原生左键语义（例如 `vr-companion` 左键托盘可能用于扫码）；3) QQ 音乐最大化/全屏后被任务栏挡住；4) QQ 音乐无声（附音频设备截图 `DS: Primary Sound Driver` + 无缝播放）。[agent] 对照实机日志（`run-1798709672791`）与宿主机活体 Win32/WASAPI 探针定位全部根因，确认第 4 项系 QQ 音乐早于 RDP 重连打开并复用失效 `IDirectSound8` 句柄（切换/重开设备后已恢复在 `Remote Audio` 正常出声），并对前 3 项做全一般化（零白名单、零劫持原生托盘行为）修复与回归覆盖：1) **消除首个预最大化窗口 12 秒映射死锁**：[client.rs](../../apps/debug-client/src/client.rs) 在首个隐藏未获焦窗口命中最大化布局记忆且远端仍为 `Normal` 时统一走 `defer_local_maximize()`（与停泊窗口一致，避免 `sync_window_modes` 立即 `discard_local` 留置 `reflect=Normal` + `needs_viewport=true` 阻塞 `flush_viewport`），并在 [viewer_mode.rs](../../apps/debug-client/src/viewer_mode.rs) 支持隐藏预最大化 HWND 就地清除 `WS_MAXIMIZE`（不调用 `ShowWindow` 提前显窗）；2) **消除托盘左键竞态误映射（保留原生托盘点击语义）**：[remote.rs](../../apps/desktop/src-tauri/src/remote.rs) 在宿主机确认托盘/通知动作后再重置 `intent.created` 与 `intent.expires`（避免 150–400ms 托盘交互耗时导致 Pass 2 在 t=0ms 命中陈旧点击前目录），[activation.rs](../../apps/desktop/src-tauri/src/remote/activation.rs) 将 `EXISTING_FALLBACK_DELAY` 设为 `250ms` 并在 `PriorWindowState` 携带应用标识，当原点击应用的可见窗口在点击后被隐藏或最小化时抑制 Pass 2 回退；3) **修复非标准边框全屏误判、任务栏不退让与最大化越界裁剪**：[native.rs](../../apps/windows-host/src/native.rs) 将 `classify_monitor_fullscreen` 提升为 `pub(crate)` 并允许已铺满 `rcMonitor` 的全屏窗口在客户区存在 `<= 2px` 内缩（覆盖保留 `WS_CAPTION` 且 `cli.bottom` 差 1px 的自绘全屏框架），[window_frame.rs](../../apps/windows-host/src/window_frame.rs) 对最大化且非全屏的根窗口以 `clip_maximized_content_to_work` 将内容区裁至 `rcWork`（消除未在 `WM_NCCALCSIZE` 内缩最大化边框导致的 26px 右/下越界与任务栏遮挡）；[viewer_fullscreen.rs](../../apps/debug-client/src/viewer_fullscreen.rs) 与 [viewer.rs](../../apps/debug-client/src/viewer.rs) 引入 `ITaskbarList2::MarkFullscreenWindow`、隐藏态全屏就地清 `WS_MAXIMIZE` 以及 `WM_ACTIVATE`/`show_mapping` 激活重申 `HWND_TOP` + 全屏标记，确保 Win11 任务栏稳定退让。
+
 
 
 

@@ -2077,9 +2077,14 @@ impl RemoteSession {
             return Ok(None);
         }
 
-        // Start the discovery budget AFTER the host confirms the tray click
-        // (temporary promotion onto Shell_TrayWnd can take up to 400 ms).
-        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+        // Start both the existing-window fallback grace and the overall
+        // discovery budget AFTER the host confirms the tray click (temporary
+        // promotion onto Shell_TrayWnd can take up to 400 ms; leaving `created`
+        // pre-click would fire Pass 2 immediately on the stale pre-click
+        // catalog before a toggle-hide/minimize update arrives).
+        let post_click = std::time::Instant::now();
+        intent.created = post_click;
+        intent.expires = post_click + std::time::Duration::from_millis(1_500);
 
         let target = self.await_activation_intent(intent).await;
         if let Some((wid, is_popup)) = target {
@@ -2210,10 +2215,12 @@ impl RemoteSession {
             )));
         }
 
-        // Start the cold-launch budget AFTER the host confirms activation so
-        // slower UWP targets (such as Windows Settings from a Windows Update
-        // toast) have the full window to launch and uncloak.
-        intent.expires = std::time::Instant::now() + std::time::Duration::from_millis(4_500);
+        // Start both the fallback grace and cold-launch budget AFTER the host
+        // confirms activation so slower UWP targets (such as Windows Settings
+        // from a Windows Update toast) have the full window to launch and uncloak.
+        let post_activate = std::time::Instant::now();
+        intent.created = post_activate;
+        intent.expires = post_activate + std::time::Duration::from_millis(4_500);
 
         if let Some((wid, is_popup)) = self.await_activation_intent(intent).await {
             return Ok(Some((

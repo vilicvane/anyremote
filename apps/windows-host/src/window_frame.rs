@@ -278,6 +278,29 @@ pub(crate) fn compute_root_content_rect(
     }
 }
 
+/// Intersect a maximized, non-fullscreen root window's content rectangle with
+/// its monitor work area (`rcWork`). Standard windows inset their invisible
+/// maximized resize border inside `WM_NCCALCSIZE` so `client` already equals
+/// `rcWork`; custom-chrome frameworks that omit that inset leave `client`
+/// overflowing `rcWork` on the sides and behind the taskbar, which Windows DWM
+/// itself clips to `rcWork`.
+pub(crate) fn clip_maximized_content_to_work(content: Rect, work: Rect) -> Rect {
+    if work.width() == 0 || work.height() == 0 {
+        return content;
+    }
+    let clipped = Rect {
+        left: content.left.max(work.left),
+        top: content.top.max(work.top),
+        right: content.right.min(work.right),
+        bottom: content.bottom.min(work.bottom),
+    };
+    if clipped.right > clipped.left && clipped.bottom > clipped.top {
+        clipped
+    } else {
+        content
+    }
+}
+
 /// Read live native attributes for `snapshot` and return its presented/interactive
 /// root content rectangle, falling back cleanly to `snapshot.client` if the
 /// window has no OS non-client menu/scrollbars or is synthetic/minimized/DPI-mismatched.
@@ -290,25 +313,56 @@ pub(crate) fn root_content_rect(snapshot: &WindowSnapshot) -> Rect {
     };
     // SAFETY: GetMenu is read-only and never creates or mutates a menu.
     let has_menu = !unsafe { GetMenu(snapshot.hwnd) }.0.is_null();
-    if !has_menu && style & (WS_VSCROLL.0 | WS_HSCROLL.0) == 0 {
-        return snapshot.client;
+    let content = if !has_menu && style & (WS_VSCROLL.0 | WS_HSCROLL.0) == 0 {
+        snapshot.client
+    } else if let (Some(ex_style), Ok(monitor_dpi)) = (
+        self::style(snapshot.hwnd, GWL_EXSTYLE),
+        native::monitor_dpi_for_hwnd(snapshot.hwnd),
+    ) {
+        compute_root_content_rect(
+            snapshot.window,
+            snapshot.client,
+            style,
+            ex_style,
+            has_menu,
+            snapshot.dpi,
+            monitor_dpi,
+            snapshot.minimized,
+        )
+    } else {
+        snapshot.client
+    };
+
+    if snapshot.maximized
+        && let Ok(_pixels) = native::PhysicalPixels::new()
+    {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: read-only monitor bounds query in physical pixels for a live HWND.
+        let ok = unsafe {
+            let monitor = MonitorFromWindow(snapshot.hwnd, MONITOR_DEFAULTTONEAREST);
+            !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool()
+        };
+        if ok
+            && !native::classify_monitor_fullscreen(
+                snapshot.window,
+                snapshot.client,
+                true,
+                style,
+                info.rcMonitor,
+                info.rcWork,
+            )
+        {
+            return clip_maximized_content_to_work(content, Rect::from(info.rcWork));
+        }
     }
-    let Some(ex_style) = self::style(snapshot.hwnd, GWL_EXSTYLE) else {
-        return snapshot.client;
-    };
-    let Ok(monitor_dpi) = native::monitor_dpi_for_hwnd(snapshot.hwnd) else {
-        return snapshot.client;
-    };
-    compute_root_content_rect(
-        snapshot.window,
-        snapshot.client,
-        style,
-        ex_style,
-        has_menu,
-        snapshot.dpi,
-        monitor_dpi,
-        snapshot.minimized,
-    )
+
+    content
 }
 
 /// Pure calculation of the interactive content rectangle for an owned non-root

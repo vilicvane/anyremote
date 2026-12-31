@@ -1318,6 +1318,9 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
+            if current().is_app_fullscreen() || current().desktop.get().is_fullscreen() {
+                fullscreen::mark_taskbar_fullscreen(hwnd, false);
+            }
             transient_dismiss::disarm(hwnd);
             frame::clear_click();
             current().remote_resize.set(None);
@@ -1327,6 +1330,9 @@ unsafe extern "system" fn window_proc(
                 // first delivering the matching exit message.
                 MODAL_WINDOW.set(HWND::default());
             }
+        }
+        WM_ACTIVATE if (wparam.0 & 0xffff) != WA_INACTIVE as usize => {
+            fullscreen::assert_active_fullscreen(hwnd);
         }
         WM_SETFOCUS if current().mapped_only.get() => {
             // SAFETY: the video child is the mapped window's sole content.
@@ -3280,6 +3286,10 @@ impl Viewer {
             if GetForegroundWindow() == self.hwnd {
                 let _ = SetFocus(Some(self.surface));
             }
+        }
+        {
+            let _scope = self.state.enter();
+            fullscreen::assert_active_fullscreen(self.hwnd);
         }
         if self.state.transient_popup.get() {
             self.arm_transient_dismiss();

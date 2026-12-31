@@ -280,7 +280,7 @@ pub(crate) fn rect_monitor_rect(rect: [i32; 4]) -> Option<[i32; 4]> {
     (ok && r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
 }
 
-fn classify_monitor_fullscreen(
+pub(crate) fn classify_monitor_fullscreen(
     window: anyremote_windows_control::Rect,
     client: anyremote_windows_control::Rect,
     maximized: bool,
@@ -288,6 +288,11 @@ fn classify_monitor_fullscreen(
     monitor: RECT,
     work: RECT,
 ) -> bool {
+    // Allow up to 2px client inset when the outer window already spans the full
+    // monitor `rcMonitor` (some custom-chrome frameworks leave a 1px bottom
+    // client inset even in true monitor fullscreen while retaining WS_CAPTION).
+    const FULLSCREEN_CLIENT_TOLERANCE: i32 = 2;
+
     if monitor.right <= monitor.left || monitor.bottom <= monitor.top {
         return false;
     }
@@ -298,10 +303,10 @@ fn classify_monitor_fullscreen(
     if !covers_monitor {
         return false;
     }
-    let client_covers_monitor = client.left <= monitor.left
-        && client.top <= monitor.top
-        && client.right >= monitor.right
-        && client.bottom >= monitor.bottom;
+    let client_covers_monitor = client.left <= monitor.left + FULLSCREEN_CLIENT_TOLERANCE
+        && client.top <= monitor.top + FULLSCREEN_CLIENT_TOLERANCE
+        && client.right >= monitor.right - FULLSCREEN_CLIENT_TOLERANCE
+        && client.bottom >= monitor.bottom - FULLSCREEN_CLIENT_TOLERANCE;
     let borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
     let monitor_has_taskbar = monitor != work;
     (monitor_has_taskbar && client_covers_monitor)
@@ -318,6 +323,9 @@ pub(crate) fn is_monitor_fullscreen(target: &TrackedWindow, snapshot: &WindowSna
     if !snapshot.visible || snapshot.minimized || target.validate().is_err() {
         return false;
     }
+    let Ok(_pixels) = PhysicalPixels::new() else {
+        return false;
+    };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -794,6 +802,42 @@ mod tests {
             full,
             false,
             WS_OVERLAPPEDWINDOW.0,
+            mon,
+            work_with_taskbar,
+        ));
+        // Custom-chrome app in true monitor fullscreen whose WM_NCCALCSIZE
+        // leaves a 1px bottom client inset while retaining WS_CAPTION (even if
+        // WS_MAXIMIZE remains set) -> fullscreen.
+        assert!(classify_monitor_fullscreen(
+            full,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1079,
+            },
+            true,
+            WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0,
+            mon,
+            work_with_taskbar,
+        ));
+        // Maximized custom-chrome app overhanging rcWork without covering rcMonitor
+        // (e.g. 26px border overhang into taskbar band) -> NOT fullscreen.
+        assert!(!classify_monitor_fullscreen(
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1946,
+                bottom: 1058,
+            },
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1946,
+                bottom: 1057,
+            },
+            true,
+            WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0,
             mon,
             work_with_taskbar,
         ));

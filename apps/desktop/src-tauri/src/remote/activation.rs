@@ -20,7 +20,9 @@ use std::{
 /// remote click produced no new/restored/newly-foreground window transition
 /// (for example double-clicking WeChat's tray icon when WeChat is already open
 /// and foreground on the host, just covered by a local window on the client).
-const EXISTING_FALLBACK_DELAY: Duration = Duration::from_millis(180);
+/// Measured strictly AFTER the host confirms the click so toggle-to-hide/minimize
+/// catalog updates can arrive before fallback is considered.
+const EXISTING_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PriorWindowState {
@@ -28,6 +30,8 @@ pub(super) struct PriorWindowState {
     pub minimized: bool,
     pub foreground: bool,
     pub title: String,
+    pub app_group_id: Option<String>,
+    pub app_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,15 +71,21 @@ pub(super) fn snapshot_prior_windows(
                     minimized: w.minimized,
                     foreground: w.foreground,
                     title: w.title.clone(),
+                    app_group_id: w.app_group_id.clone(),
+                    app_name: w.app_name.clone(),
                 },
             )
         })
         .collect()
 }
 
-fn app_matches(intent: &ActivationIntent, win: &WindowInfo) -> bool {
+fn app_fields_match(
+    intent: &ActivationIntent,
+    app_group_id: Option<&str>,
+    app_name: Option<&str>,
+) -> bool {
     if let Some(group) = intent.preferred_app_group_id.as_deref()
-        && win.app_group_id.as_deref() == Some(group)
+        && app_group_id == Some(group)
     {
         return true;
     }
@@ -83,14 +93,15 @@ fn app_matches(intent: &ActivationIntent, win: &WindowInfo) -> bool {
         .preferred_app_name
         .as_deref()
         .filter(|s| !s.is_empty())
-        && win
-            .app_name
-            .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        && app_name.is_some_and(|n| n.eq_ignore_ascii_case(name))
     {
         return true;
     }
     false
+}
+
+fn app_matches(intent: &ActivationIntent, win: &WindowInfo) -> bool {
+    app_fields_match(intent, win.app_group_id.as_deref(), win.app_name.as_deref())
 }
 
 /// Evaluates an active user-initiated activation intent against the latest
@@ -162,6 +173,29 @@ pub(super) fn select_activation_target(
         && !intent.want_context
         && now.saturating_duration_since(intent.created) >= EXISTING_FALLBACK_DELAY
     {
+        // If the remote click toggled an already-visible window of the same app
+        // to hidden or minimized, honor that native toggle rather than flashing
+        // or re-attaching a retiring window via existing-window fallback.
+        let prior_app_window_hidden = intent.prior.iter().any(|(wid, prior)| {
+            prior.visible
+                && !prior.minimized
+                && app_fields_match(
+                    intent,
+                    prior.app_group_id.as_deref(),
+                    prior.app_name.as_deref(),
+                )
+                && !source.windows.iter().any(|w| {
+                    w.window_id == *wid
+                        && w.role == WindowRole::Independent
+                        && !w.transient_popup
+                        && w.visible
+                        && !w.minimized
+                })
+        });
+        if prior_app_window_hidden {
+            return None;
+        }
+
         if (intent.preferred_app_group_id.is_some() || intent.preferred_app_name.is_some())
             && let Some(matched) = source
                 .windows
@@ -367,7 +401,7 @@ mod tests {
             Some((100, false))
         );
 
-        // 3. Already mapped & already foreground on host (covered locally) -> fallback after 180ms.
+        // 3. Already mapped & already foreground on host (covered locally) -> fallback after 250ms.
         let already_fg = dir(
             vec![win(
                 100,
@@ -393,6 +427,14 @@ mod tests {
                 &intent_existing,
                 &already_fg,
                 now + Duration::from_millis(200),
+            ),
+            None
+        );
+        assert_eq!(
+            select_activation_target(
+                &intent_existing,
+                &already_fg,
+                now + Duration::from_millis(260),
             ),
             Some((100, false))
         );
@@ -453,7 +495,7 @@ mod tests {
             select_activation_target(
                 &cross_app_intent,
                 &browser_before,
-                now + Duration::from_millis(200),
+                now + Duration::from_millis(260),
             ),
             None
         );
@@ -463,7 +505,7 @@ mod tests {
             select_activation_target(
                 &cross_app_intent,
                 &browser_after,
-                now + Duration::from_millis(200),
+                now + Duration::from_millis(260),
             ),
             Some((400, false))
         );
@@ -476,5 +518,140 @@ mod tests {
         let mut desktop = after_restore.clone();
         desktop.mapped_display = Some(1);
         assert_eq!(select_activation_target(&intent, &desktop, now), None);
+    }
+
+    #[test]
+    fn tray_toggle_hide_or_minimize_suppresses_existing_window_fallback() {
+        let now = Instant::now();
+        let before = dir(
+            vec![
+                win(
+                    500,
+                    Some("grp-player"),
+                    Some("MusicPlayer"),
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
+                win(
+                    501,
+                    Some("grp-player"),
+                    Some("MusicPlayer"),
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
+            ],
+            &[],
+        );
+        let intent = ActivationIntent {
+            session: (1, 10),
+            preferred_app_group_id: Some("grp-player".into()),
+            preferred_app_name: Some("MusicPlayer".into()),
+            want_context: false,
+            allow_existing_fallback: true,
+            prior: snapshot_prior_windows(&before),
+            created: now,
+            expires: now + Duration::from_secs(2),
+        };
+
+        // Main window minimized by the native tray toggle -> do not flash-map
+        // either the minimized window or a secondary window of the same app.
+        let after_minimize = dir(
+            vec![
+                win(
+                    500,
+                    Some("grp-player"),
+                    Some("MusicPlayer"),
+                    true,
+                    true,
+                    false,
+                    false,
+                ),
+                win(
+                    501,
+                    Some("grp-player"),
+                    Some("MusicPlayer"),
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            select_activation_target(&intent, &after_minimize, now + Duration::from_millis(300)),
+            None
+        );
+
+        // Main window hidden/retired to tray by the native tray toggle -> suppressed.
+        let after_hide = dir(
+            vec![win(
+                501,
+                Some("grp-player"),
+                Some("MusicPlayer"),
+                true,
+                false,
+                false,
+                false,
+            )],
+            &[],
+        );
+        assert_eq!(
+            select_activation_target(&intent, &after_hide, now + Duration::from_millis(300)),
+            None
+        );
+
+        // Closing an unrelated app's window must NOT suppress fallback for the clicked app.
+        let before_with_other = dir(
+            vec![
+                win(
+                    500,
+                    Some("grp-player"),
+                    Some("MusicPlayer"),
+                    true,
+                    false,
+                    true,
+                    false,
+                ),
+                win(
+                    600,
+                    Some("grp-other"),
+                    Some("OtherApp"),
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
+            ],
+            &[500],
+        );
+        let intent_with_other = ActivationIntent {
+            prior: snapshot_prior_windows(&before_with_other),
+            ..intent
+        };
+        let after_other_closed = dir(
+            vec![win(
+                500,
+                Some("grp-player"),
+                Some("MusicPlayer"),
+                true,
+                false,
+                true,
+                false,
+            )],
+            &[500],
+        );
+        assert_eq!(
+            select_activation_target(
+                &intent_with_other,
+                &after_other_closed,
+                now + Duration::from_millis(300),
+            ),
+            Some((500, false))
+        );
     }
 }

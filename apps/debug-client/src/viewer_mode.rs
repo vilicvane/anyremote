@@ -166,8 +166,37 @@ impl Viewer {
         if read(self.hwnd) == mode {
             return true;
         }
+        if self.state.modal_depth.get() != 0 {
+            return false;
+        }
         // SAFETY: only read visibility and foreground identity of our own top level.
-        if self.state.modal_depth.get() != 0 || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+        if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            // A still-hidden pre-maximized HWND asked to reflect `Normal` must
+            // clear `WS_MAXIMIZE` in place without calling `ShowWindow` (which
+            // would prematurely show the HWND) so initial viewport negotiation
+            // can never deadlock waiting for visibility.
+            if mode == WindowMode::Normal && read(self.hwnd) == WindowMode::Maximized {
+                let prev_mode = self.state.applying_mode.replace(true);
+                let prev_resize = self.state.exact_video_resize.replace(true);
+                // SAFETY: updates style of this GUI thread's hidden top-level HWND.
+                unsafe {
+                    let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                    SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_MAXIMIZE.0) as i32);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                self.state.window_mode.set(Some(read(self.hwnd)));
+                self.state.exact_video_resize.set(prev_resize);
+                self.state.applying_mode.set(prev_mode);
+                return read(self.hwnd) == WindowMode::Normal;
+            }
             return false;
         }
         let command = match mode {
