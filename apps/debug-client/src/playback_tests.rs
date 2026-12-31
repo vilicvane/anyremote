@@ -598,6 +598,7 @@ fn mapped_tray_icon_streams_audio_deduplicates_with_mapped_windows_and_restarts_
         title: "QQMusic".into(),
         icon_png: None,
         icon_png_unchanged: false,
+        flashing: false,
         process_id: pid,
     };
 

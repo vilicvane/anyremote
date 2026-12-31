@@ -348,6 +348,8 @@ impl Runtime {
             self.state.detach(connection, identity.id)?;
             return Err(error);
         }
+        #[cfg(not(test))]
+        self.media_routes.warm_standby();
         let view = Passive {
             identity: identity.clone(),
             target,

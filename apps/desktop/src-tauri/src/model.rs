@@ -41,6 +41,8 @@ pub struct RemoteTrayIcon {
     #[serde(default)]
     pub icon_url: Option<String>,
     pub mapped: bool,
+    #[serde(default)]
+    pub flashing: bool,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]

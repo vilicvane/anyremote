@@ -165,6 +165,39 @@ impl Routes {
         anyhow::bail!("capture process capacity reached; failed slots require host restart");
     }
 
+    /// Pre-warm one standby media worker in the background when the first real
+    /// view occupies the only slot so the first tray popup or second window
+    /// never pays cold child-process + D3D11 + WGC startup latency on click.
+    #[cfg(not(test))]
+    pub(super) fn warm_standby(&mut self) {
+        if self.slots.len() >= MAX_VIEWS
+            || self
+                .slots
+                .iter()
+                .any(|slot| slot.attachment.is_none() && !slot.failed)
+        {
+            return;
+        }
+        let Ok(worker) = MediaProcess::new(self.software, self.diagnostics, self.thread_id, WAKE)
+        else {
+            return;
+        };
+        let worker = Rc::new(RefCell::new(worker));
+        if self.rate_scale_pct != 100 {
+            let _ = worker.borrow_mut().set_bitrate_scale(self.rate_scale_pct);
+        }
+        if self.video_codec != anyremote_session::media::VideoCodec::H264 {
+            let _ = worker.borrow_mut().set_video_codec(self.video_codec);
+        }
+        self.slots.push(Slot {
+            worker,
+            attachment: None,
+            failed: false,
+            pending: None,
+            last_control_mapping: None,
+        });
+    }
+
     pub(super) fn bind(
         &mut self,
         attachment: u64,

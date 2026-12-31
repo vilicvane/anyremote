@@ -409,6 +409,11 @@ pub struct TrayIconInfo {
     /// published snapshot for this `icon_id`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub icon_png_unchanged: bool,
+    /// True when the host detected the tray icon actively flashing (alternating
+    /// between its artwork and a blank transparent frame, e.g. WeChat/QQ unread
+    /// alerts). Clients mirror the blink natively using the non-blank artwork.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flashing: bool,
 }
 
 /// Explicit user activation forwarded from an opted-in local tray mirror.

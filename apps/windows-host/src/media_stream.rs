@@ -27,10 +27,10 @@ use std::{
 use windows::Win32::Foundation::HWND;
 
 /// Bounded wait before reopening WGC when no initial frame has arrived yet.
-/// Avoids tearing down a slow-starting WGC session every 160 ms before DWM
-/// delivers its first frame.
-const INITIAL_NO_FRAME_RETRY_AFTER: Duration = Duration::from_millis(1_000);
-const MAX_NO_FRAME_RESTARTS: u8 = 3;
+/// Normal WGC frame 1 arrives in 10-40 ms; 400 ms avoids tearing down a
+/// slow-starting capture while recovering a missed popup first frame promptly.
+const INITIAL_NO_FRAME_RETRY_AFTER: Duration = Duration::from_millis(400);
+const MAX_NO_FRAME_RESTARTS: u8 = 4;
 /// Bounded wait before reopening WGC on a static surface whose initial snapshot
 /// arrived before DWM's extended-frame geometry settled.
 const INITIAL_BIND_RETRY_AFTER: Duration = Duration::from_millis(250);
