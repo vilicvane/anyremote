@@ -1576,24 +1576,33 @@ async fn dispatch_tray_activation(
     click_pos: Option<[i32; 2]>,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let window_to_open = {
+    let outcome = {
         let host = app.state::<Host>();
         host.activate_remote_tray(&token, action, click_pos).await?
     };
     let activate_ms = started.elapsed().as_millis();
-    let has_window = window_to_open.is_some();
+    let has_window = matches!(outcome, crate::remote::TrayActivationOutcome::Window { .. });
     let open_started = Instant::now();
-    if let Some((window_id, is_popup)) = window_to_open {
-        let open_res = if action == TrayIconAction::Hover {
-            crate::host::open_tray_hover_popup(app, window_id).await
-        } else {
-            crate::host::open_tray_window(app, window_id, is_popup).await
-        };
-        if let Err(error) = open_res {
-            diagnostic!(
-                "Opening tray-activated window failed (action={action:?} is_popup={is_popup}): {error}"
-            );
+    match outcome {
+        crate::remote::TrayActivationOutcome::Window {
+            window_id,
+            is_popup,
+        } => {
+            let open_res = if action == TrayIconAction::Hover {
+                crate::host::open_tray_hover_popup(app, window_id).await
+            } else {
+                crate::host::open_tray_window(app, window_id, is_popup).await
+            };
+            if let Err(error) = open_res {
+                diagnostic!(
+                    "Opening tray-activated window failed (action={action:?} is_popup={is_popup}): {error}"
+                );
+            }
         }
+        crate::remote::TrayActivationOutcome::HidUnmapped { backend_id } => {
+            crate::shell::pulse_remote_anchor(&app, backend_id);
+        }
+        crate::remote::TrayActivationOutcome::None => {}
     }
     let total_ms = started.elapsed().as_millis();
     if action == TrayIconAction::ContextClick && total_ms >= 400 {

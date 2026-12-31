@@ -1289,6 +1289,9 @@ unsafe extern "system" fn window_proc(
             if depth != 0 {
                 return LRESULT(0);
             }
+            if message == WM_EXITSIZEMOVE && current().is_resizable_layout_window() {
+                current().skip_layout_persist.set(false);
+            }
             MODAL_WINDOW.set(HWND::default());
             if let Ok(live) = client_extent(hwnd)
                 && current()
@@ -1675,9 +1678,13 @@ fn should_recenter_hint_rejection(
     if !restored_from_hint || visible {
         return false;
     }
+    // Fixed-size dialogs always reject saved main-window hints; for resizable
+    // windows require BOTH axes to shrink substantially so an intermediate
+    // half-width / full-height restored frame during unmaximize never poisons
+    // layout persistence.
     fixed_source
-        || actual[0].saturating_mul(4) < requested[0].saturating_mul(3)
-        || actual[1].saturating_mul(4) < requested[1].saturating_mul(3)
+        || (actual[0].saturating_mul(4) < requested[0].saturating_mul(3)
+            && actual[1].saturating_mul(4) < requested[1].saturating_mul(3))
 }
 
 fn outer_for_client(hwnd: HWND, work: RECT, dpi: u32, extent: [u32; 2]) -> Result<[i32; 2]> {
@@ -2664,6 +2671,27 @@ impl Viewer {
         requested: LocalViewport,
         actual: [u32; 2],
     ) -> Result<()> {
+        self.accept_native_size_inner(attachment, requested, actual, true)
+    }
+
+    /// Adopt the actual physical size reported at the end of a `SetWindowMode`
+    /// transition without triggering initial-hint rejection recentering.
+    pub fn accept_native_size_for_mode(
+        &self,
+        attachment: u64,
+        requested: LocalViewport,
+        actual: [u32; 2],
+    ) -> Result<()> {
+        self.accept_native_size_inner(attachment, requested, actual, false)
+    }
+
+    fn accept_native_size_inner(
+        &self,
+        attachment: u64,
+        requested: LocalViewport,
+        actual: [u32; 2],
+        allow_hint_recenter: bool,
+    ) -> Result<()> {
         let _scope = self.state.enter();
         let Some(view) = self
             .state
@@ -2673,7 +2701,7 @@ impl Viewer {
         else {
             return Ok(());
         };
-        self.resize_native_client(view, requested.size, actual)
+        self.resize_native_client(view, requested.size, actual, allow_hint_recenter)
     }
 
     fn resize_native_client(
@@ -2681,6 +2709,7 @@ impl Viewer {
         mut view: MappedView,
         current: [u32; 2],
         actual: [u32; 2],
+        allow_hint_recenter: bool,
     ) -> Result<()> {
         let _scope = self.state.enter();
         if actual == current
@@ -2709,13 +2738,14 @@ impl Viewer {
             let work = work_area(self.hwnd)?;
             let [w, h] = outer_for_client(self.hwnd, work, view.dpi, actual)?;
             let visible = IsWindowVisible(self.hwnd).as_bool();
-            let recenter = should_recenter_hint_rejection(
-                self.state.restored_from_hint.get(),
-                visible,
-                self.fixed_source_size(),
-                current,
-                actual,
-            );
+            let recenter = allow_hint_recenter
+                && should_recenter_hint_rejection(
+                    self.state.restored_from_hint.get(),
+                    visible,
+                    self.fixed_source_size(),
+                    current,
+                    actual,
+                );
             let previous = self.state.exact_video_resize.replace(true);
             let result = if recenter {
                 self.state.restored_from_hint.set(false);
@@ -4025,6 +4055,16 @@ mod tests {
             [951, 1024],
             [944, 1018]
         ));
+        // Single-axis width shrink on a resizable full-height window (e.g. an
+        // Electron/Chromium app transiently unmaximizing to half-screen width)
+        // must NOT trigger hint-rejection recentering or disable layout saving.
+        assert!(!should_recenter_hint_rejection(
+            true,
+            false,
+            false,
+            [2852, 1826],
+            [1444, 1826]
+        ));
         // Already-visible windows never auto-recenter.
         assert!(!should_recenter_hint_rejection(
             true,
@@ -4075,7 +4115,33 @@ mod tests {
         let expected_y = (work.top + (work.bottom - work.top - h) / 2).max(work.top);
         assert_eq!((rect.left, rect.top), (expected_x, expected_y));
         assert_ne!((rect.left, rect.top), (0, 0));
+
+        // Once the user moves/resizes a resizable window, layout persistence
+        // must recover so subsequent changes (including maximize) are saved.
+        // SAFETY: synthetic modal resize end on this test thread's owned HWND.
+        unsafe {
+            SendMessageW(viewer.hwnd(), WM_ENTERSIZEMOVE, None, None);
+            SendMessageW(viewer.hwnd(), WM_EXITSIZEMOVE, None, None);
+        }
+        assert!(
+            !viewer.skips_layout_persist(),
+            "user move/resize on a resizable window must re-enable layout persistence"
+        );
         viewer.hide_mapping();
+
+        // Mode-transition native size adoption must never trigger hint-rejection
+        // recentering or suppress layout persistence.
+        let (mode_viewer, mode_configured) = Viewer::for_mapping(Some(saved), Some(79)).unwrap();
+        assert!(mode_configured);
+        mode_viewer.mark_restored_from_hint();
+        let mode_initial = mode_viewer.local_viewport(79).unwrap();
+        mode_viewer.retry_viewport(79);
+        drain_routed();
+        mode_viewer
+            .accept_native_size_for_mode(79, mode_initial, [280, 380])
+            .unwrap();
+        assert!(!mode_viewer.skips_layout_persist());
+        mode_viewer.hide_mapping();
 
         // Pre-maximized hidden hint window whose real WindowFrame arrives as
         // fixed-size (!can_resize) must unmaximize while staying hidden, resize,

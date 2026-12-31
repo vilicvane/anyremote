@@ -119,6 +119,11 @@ pub(crate) fn request_unmapped_remote_attention(app: &tauri::AppHandle, key: Str
 }
 
 #[cfg(windows)]
+pub(crate) fn pulse_remote_anchor(app: &tauri::AppHandle, backend_id: String) {
+    launcher::pulse_anchor(app, backend_id);
+}
+
+#[cfg(windows)]
 pub(crate) fn apply_remote_viewer_asset(key: &str, asset: &anyremote_session::WindowAsset) {
     if let Err(error) = mapped_assets::apply(key, asset) {
         diagnostic!("Cannot update mapped taskbar artwork: {error}");

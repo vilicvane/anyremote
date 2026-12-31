@@ -70,6 +70,12 @@ impl NativeState {
     pub(super) fn is_app_fullscreen(&self) -> bool {
         self.app_fullscreen.get().is_some()
     }
+
+    pub(super) fn is_resizable_layout_window(&self) -> bool {
+        self.frame
+            .get()
+            .is_none_or(|f| f.can_resize && f.can_maximize)
+    }
 }
 
 thread_local! {

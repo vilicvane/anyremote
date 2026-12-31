@@ -1110,3 +1110,81 @@ fn production_source_route_retained_gesture_works_without_mapped_pointer_gesture
     assert!(core.retained_gesture().is_none());
     assert!(core.active_input_attachment().is_none());
 }
+
+#[test]
+fn auxiliary_side_channel_timeouts_do_not_disconnect_and_accept_late_replies() {
+    let mut core = tests::active();
+    core.tray_icons_supported = true;
+    core.notifications_supported = true;
+    core.media_controls_supported = true;
+    core.cursor_shape = true;
+    core.take_effects();
+
+    let t0 = Instant::now();
+    let list_wire = core.control(0, Command::ListTrayIcons, t0).unwrap();
+    let watch_wire = core
+        .control(
+            0,
+            Command::SetTrayIconWatch {
+                icon_ids: vec!["icon-a".into()],
+            },
+            t0,
+        )
+        .unwrap();
+    core.notifications_watching = true;
+    let notif_wire = core
+        .control(0, Command::SetNotificationWatch { enabled: true }, t0)
+        .unwrap();
+    core.media_controls_watching = true;
+    let media_wire = core
+        .control(0, Command::SetMediaControlsWatch { enabled: true }, t0)
+        .unwrap();
+    core.cursor_watching = true;
+    let cursor_wire = core
+        .control(0, Command::SetCursorWatch { enabled: true }, t0)
+        .unwrap();
+    core.take_effects();
+
+    // Advance past the 10s request timeout: all auxiliary commands expire
+    // non-fatally without closing the session.
+    core.timeout(t0 + Duration::from_secs(11)).unwrap();
+    let effects = core.take_effects();
+    assert!(core.connected(), "auxiliary timeout must not disconnect");
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::Disconnect { .. })),
+        "no disconnect effect should be emitted for auxiliary timeouts"
+    );
+    assert!(!core.notifications_watching);
+    assert!(!core.media_controls_watching);
+    assert!(!core.cursor_watching);
+    assert_eq!(core.pending_count(), 0);
+
+    // Late replies for expired auxiliary requests still apply cleanly.
+    let _ = (watch_wire, notif_wire, media_wire, cursor_wire);
+    core.server(
+        ServerEvent::TrayIcons {
+            request_id: RequestId::new(list_wire).unwrap(),
+            icons: Vec::new(),
+        },
+        t0 + Duration::from_secs(12),
+    )
+    .unwrap();
+    assert!(core.connected());
+    assert!(core.tray_icons.is_some());
+
+    // Core control commands (e.g. ListWindows) remain fatal on timeout so a
+    // genuinely wedged control plane still triggers reconnect recovery.
+    let t1 = t0 + Duration::from_secs(13);
+    core.control(0, Command::ListWindows, t1).unwrap();
+    core.take_effects();
+    core.timeout(t1 + Duration::from_secs(11)).unwrap();
+    let effects = core.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Disconnect { .. })),
+        "core control request timeout must still disconnect for recovery"
+    );
+}

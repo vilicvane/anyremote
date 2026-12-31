@@ -349,9 +349,11 @@ impl Client {
             {
                 modes.needs_viewport = false;
                 if let Some(size) = change.native_size {
-                    self.view
-                        .viewer
-                        .accept_native_size(target.attachment, actual, size)?;
+                    self.view.viewer.accept_native_size_for_mode(
+                        target.attachment,
+                        actual,
+                        size,
+                    )?;
                 }
                 return self.resume_viewport();
             }

@@ -29,6 +29,7 @@ pub(super) struct PriorWindowState {
     pub visible: bool,
     pub minimized: bool,
     pub foreground: bool,
+    pub was_mapped: bool,
     pub title: String,
     pub app_group_id: Option<String>,
     pub app_name: Option<String>,
@@ -59,6 +60,12 @@ pub(super) struct TrackedTrayPopup {
 pub(super) fn snapshot_prior_windows(
     source: &EmbeddedDirectory,
 ) -> BTreeMap<u64, PriorWindowState> {
+    let mapped_ids: BTreeSet<u64> = source
+        .attachments
+        .iter()
+        .filter(|a| Some(a.connection_id) == source.connection_id)
+        .filter_map(|a| a.target.window_id())
+        .collect();
     source
         .windows
         .iter()
@@ -70,6 +77,7 @@ pub(super) fn snapshot_prior_windows(
                     visible: w.visible,
                     minimized: w.minimized,
                     foreground: w.foreground,
+                    was_mapped: mapped_ids.contains(&w.window_id),
                     title: w.title.clone(),
                     app_group_id: w.app_group_id.clone(),
                     app_name: w.app_name.clone(),
@@ -231,6 +239,40 @@ pub(super) fn select_activation_target(
     }
 
     None
+}
+
+/// Returns `true` once `EXISTING_FALLBACK_DELAY` has elapsed and a non-context
+/// user activation toggled a previously visible, unmapped matching window into
+/// hidden or minimized state (covering both hide-to-tray and minimize-to-taskbar
+/// apps so the client can briefly pulse the Remote taskbar anchor).
+pub(super) fn hid_unmapped_prior_window(
+    intent: &ActivationIntent,
+    source: &EmbeddedDirectory,
+    now: Instant,
+) -> bool {
+    if intent.want_context
+        || source.mapped_display.is_some()
+        || now.saturating_duration_since(intent.created) < EXISTING_FALLBACK_DELAY
+    {
+        return false;
+    }
+    intent.prior.iter().any(|(wid, prior)| {
+        prior.visible
+            && !prior.minimized
+            && !prior.was_mapped
+            && app_fields_match(
+                intent,
+                prior.app_group_id.as_deref(),
+                prior.app_name.as_deref(),
+            )
+            && !source.windows.iter().any(|w| {
+                w.window_id == *wid
+                    && w.role == WindowRole::Independent
+                    && !w.transient_popup
+                    && w.visible
+                    && !w.minimized
+            })
+    })
 }
 
 #[cfg(test)]
@@ -586,6 +628,15 @@ mod tests {
             select_activation_target(&intent, &after_minimize, now + Duration::from_millis(300)),
             None
         );
+        assert!(
+            !hid_unmapped_prior_window(&intent, &after_minimize, now + Duration::from_millis(100)),
+            "must wait out the fallback grace before reporting toggle-hide"
+        );
+        assert!(hid_unmapped_prior_window(
+            &intent,
+            &after_minimize,
+            now + Duration::from_millis(300)
+        ));
 
         // Main window hidden/retired to tray by the native tray toggle -> suppressed.
         let after_hide = dir(
@@ -604,6 +655,35 @@ mod tests {
             select_activation_target(&intent, &after_hide, now + Duration::from_millis(300)),
             None
         );
+        assert!(hid_unmapped_prior_window(
+            &intent,
+            &after_hide,
+            now + Duration::from_millis(300)
+        ));
+
+        // Already-mapped window minimized via tray toggle should NOT trigger
+        // the unmapped-preview anchor pulse.
+        let before_mapped = dir(
+            vec![win(
+                500,
+                Some("grp-player"),
+                Some("MusicPlayer"),
+                true,
+                false,
+                true,
+                false,
+            )],
+            &[500],
+        );
+        let intent_mapped = ActivationIntent {
+            prior: snapshot_prior_windows(&before_mapped),
+            ..intent.clone()
+        };
+        assert!(!hid_unmapped_prior_window(
+            &intent_mapped,
+            &after_minimize,
+            now + Duration::from_millis(300)
+        ));
 
         // Closing an unrelated app's window must NOT suppress fallback for the clicked app.
         let before_with_other = dir(

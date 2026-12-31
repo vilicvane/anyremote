@@ -120,6 +120,10 @@ const FULL_RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 /// window open/close events.
 const ACTIVITY_COALESCE: Duration = Duration::from_millis(750);
 const ACTIVITY_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Maximum time the event-driven WGC taskbar watcher may remain unresponsive to
+/// a watched-rect change before it is detached and tray observation falls back
+/// to borderless `PrintWindow` polling.
+const WGC_WATCHER_UNRESPONSIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) struct TrayActivation {
     pub icon_id: String,
@@ -661,6 +665,10 @@ struct WorkerState {
     /// Event-driven WGC taskbar watcher (Windows 11+, alive only while watched
     /// tray icons are active).
     wgc_watcher: Option<TaskbarWatcher>,
+    /// Set once a WGC worker wedges inside WinRT/DWM ALPC so the observer stays
+    /// on the borderless `PrintWindow` fallback instead of spawning more stuck
+    /// threads.
+    wgc_wedged: bool,
     /// Live icons discovered by the most recent scan, reused by periodic
     /// liveness/tooltip polls to avoid full registry + window enumeration.
     known_live: Vec<LiveIcon>,
@@ -749,12 +757,33 @@ impl WorkerState {
     }
 
     fn sync_wgc_watcher(&mut self, observer_wake: &Arc<OwnedHandle>) {
+        if self
+            .wgc_watcher
+            .as_ref()
+            .is_some_and(|w| w.is_wedged(Instant::now(), WGC_WATCHER_UNRESPONSIVE_TIMEOUT))
+        {
+            eprintln!(
+                "[anyremote-tray] WGC taskbar watcher unresponsive; detaching and falling back to PrintWindow polling"
+            );
+            self.wgc_watcher = None;
+            self.wgc_wedged = true;
+            return;
+        }
+        if self.wgc_wedged {
+            self.wgc_watcher = None;
+            return;
+        }
         let watched = self.active_watch_union();
         let want = !self.connected.is_empty()
             && !watched.is_empty()
             && tray_wgc::supports_borderless_wgc();
         if !want {
-            self.wgc_watcher = None;
+            // Keep the idle worker thread alive with an empty watch list rather
+            // than tearing down and respawning threads on every reconnect;
+            // clearing `watched_rects` still releases the active WGC capture.
+            if let Some(watcher) = self.wgc_watcher.as_ref() {
+                watcher.set_watched_rects(Vec::new());
+            }
             return;
         }
         if self.wgc_watcher.is_none() {
@@ -1411,6 +1440,7 @@ fn run_worker(
         live_icon_frames: HashMap::new(),
         sent_frame_keys: HashMap::new(),
         wgc_watcher: None,
+        wgc_wedged: false,
         known_live: Vec::new(),
         last_published: None,
         uia,

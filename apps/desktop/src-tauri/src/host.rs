@@ -599,7 +599,7 @@ impl Host {
         token: &str,
         action: anyremote_session::TrayIconAction,
         local_anchor: Option<[i32; 2]>,
-    ) -> Result<Option<(String, bool)>, String> {
+    ) -> Result<crate::remote::TrayActivationOutcome, String> {
         let (remote, local) = self.route(token)?;
         remote.activate_tray_icon(local, action, local_anchor).await
     }

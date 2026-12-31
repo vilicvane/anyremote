@@ -1063,6 +1063,7 @@ fn unmapped_status_aggregation_and_pruning_clear_mapped_or_closed_windows() {
         appearance: RefCell::new(RemoteAppearance::default()),
         taskbar: RefCell::new(None),
         flashing: Cell::new(false),
+        pulse_active: Cell::new(false),
         attention_windows: RefCell::new(HashSet::new()),
         unmapped_progress: RefCell::new(HashMap::new()),
     });
@@ -1142,4 +1143,51 @@ fn proxy_window_size_preserves_window_aspect_ratio_within_bounds() {
     assert_eq!(fit_proxy_window_size(Some((1920, 1080))), (640, 360));
     assert_eq!(fit_proxy_window_size(Some((1000, 1000))), (480, 480));
     assert_eq!(fit_proxy_window_size(Some((900, 1600))), (270, 480));
+}
+
+#[test]
+fn preview_removal_pulses_anchor_only_when_unmapped_window_leaves_online_windowed_list() {
+    let mapped = HashSet::from(["mapped-win".to_owned()]);
+    let hidden_unmapped = RemovedPreview {
+        window_id: "music-win".into(),
+        closed_by_preview_card: false,
+        activated_by_preview_card: false,
+    };
+    let became_mapped = RemovedPreview {
+        window_id: "mapped-win".into(),
+        closed_by_preview_card: false,
+        activated_by_preview_card: false,
+    };
+    let closed_from_card = RemovedPreview {
+        window_id: "closed-win".into(),
+        closed_by_preview_card: true,
+        activated_by_preview_card: false,
+    };
+    let activated_from_card = RemovedPreview {
+        window_id: "clicked-win".into(),
+        closed_by_preview_card: false,
+        activated_by_preview_card: true,
+    };
+
+    // Unmapped window minimized/hid to tray while online & windowed -> pulse once.
+    assert!(should_pulse_on_preview_removal(
+        true,
+        std::slice::from_ref(&hidden_unmapped),
+        &mapped,
+    ));
+    // Entering Full Desktop mode or going offline/restricted -> do NOT pulse.
+    assert!(!should_pulse_on_preview_removal(
+        false,
+        std::slice::from_ref(&hidden_unmapped),
+        &mapped,
+    ));
+    // Window left preview list because it was mapped locally, closed via `×`,
+    // or activated directly from the preview card -> do NOT pulse.
+    assert!(!should_pulse_on_preview_removal(
+        true,
+        &[became_mapped, closed_from_card, activated_from_card],
+        &mapped,
+    ));
+    // No removals -> do NOT pulse.
+    assert!(!should_pulse_on_preview_removal(true, &[], &mapped));
 }

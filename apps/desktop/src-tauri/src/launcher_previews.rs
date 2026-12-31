@@ -47,15 +47,15 @@ use windows::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_NOCLOSE, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 FLASHW_STOP, FLASHW_TRAY, FLASHWINFO, FindWindowW, FlashWindowEx, GWLP_USERDATA,
-                GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, LWA_ALPHA,
+                GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LWA_ALPHA,
                 RegisterClassW, RegisterWindowMessageW, SC_CLOSE, SC_MINIMIZE, SC_RESTORE,
                 SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-                SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-                WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL,
-                WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_QUERYOPEN, WM_SETTINGCHANGE,
-                WM_SYSCOMMAND, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
-                WS_POPUP, WS_SYSMENU,
+                SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes, SetTimer,
+                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE,
+                WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+                WM_DWMSENDICONICTHUMBNAIL, WM_GETICON, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
+                WM_QUERYOPEN, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -64,6 +64,8 @@ use windows::{
 
 const SUBCLASS_ID: usize = 0x4154;
 const SHELL_WATCH_ID: usize = 0x4155;
+const PULSE_STOP_TIMER_ID: usize = 0x4156;
+const PULSE_DURATION_MS: u32 = 600;
 const CLASS_NAME: PCWSTR = w!("AnyRemote.LauncherPreview");
 const ANCHOR_CLASS_NAME: PCWSTR = w!("AnyRemote.TaskbarAnchor");
 const ANCHOR_TITLE: PCWSTR = w!("AnyRemote");
@@ -89,6 +91,7 @@ struct RemoteAnchor {
     appearance: RefCell<RemoteAppearance>,
     taskbar: RefCell<Option<ITaskbarList3>>,
     flashing: Cell<bool>,
+    pulse_active: Cell<bool>,
     attention_windows: RefCell<HashSet<String>>,
     unmapped_progress: RefCell<HashMap<String, TaskbarProgress>>,
 }
@@ -163,10 +166,46 @@ impl RemoteAnchor {
     }
 
     fn clear_status_state(&self) {
+        self.stop_pulse_timer();
         self.taskbar.take();
         self.attention_windows.borrow_mut().clear();
         self.unmapped_progress.borrow_mut().clear();
         self.flashing.set(false);
+    }
+
+    fn stop_pulse_timer(&self) {
+        if self.pulse_active.replace(false) && self.is_live() {
+            // SAFETY: cancels our private pulse-stop timer on this UI-thread HWND.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), PULSE_STOP_TIMER_ID);
+            }
+        }
+    }
+
+    /// Flashes the Remote taskbar anchor briefly once (non-sticky: auto-clears
+    /// after `PULSE_DURATION_MS` via `WM_TIMER` without disturbing persistent
+    /// window-attention alerts).
+    fn pulse_once(&self) {
+        if !self.is_live() || self.flashing.get() || self.pulse_active.get() {
+            return;
+        }
+        self.pulse_active.set(true);
+        // SAFETY: self.hwnd is owned by this UI thread and confirmed live above.
+        unsafe {
+            let _ = FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd: self.hwnd,
+                dwFlags: FLASHW_TRAY,
+                uCount: 1,
+                dwTimeout: 0,
+            });
+            let _ = SetTimer(
+                Some(self.hwnd),
+                PULSE_STOP_TIMER_ID,
+                PULSE_DURATION_MS,
+                None,
+            );
+        }
     }
 
     fn apply_native_progress(&self, hwnd: HWND, progress: Option<TaskbarProgress>) {
@@ -208,6 +247,7 @@ impl RemoteAnchor {
         let any_active = !self.attention_windows.borrow().is_empty();
         if any_active {
             if pulse {
+                self.stop_pulse_timer();
                 self.flashing.set(true);
                 // SAFETY: self.hwnd is owned by this UI thread and confirmed live above.
                 unsafe {
@@ -434,6 +474,14 @@ fn anchor_progress_value(progress: Option<TaskbarProgress>) -> (TBPFLAG, Option<
     }
 }
 
+pub(in crate::shell) fn pulse_anchor(app: &AppHandle, backend_id: String) {
+    let _ = app.run_on_main_thread(move || {
+        if let Some(anchor) = anchor_for_backend(&backend_id) {
+            anchor.pulse_once();
+        }
+    });
+}
+
 pub(in crate::shell) fn attention(app: &AppHandle, key: String) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -627,6 +675,7 @@ fn create_remote_anchor(
         appearance: RefCell::new(appearance),
         taskbar: RefCell::new(None),
         flashing: Cell::new(false),
+        pulse_active: Cell::new(false),
         attention_windows: RefCell::new(HashSet::new()),
         unmapped_progress: RefCell::new(HashMap::new()),
     });
@@ -651,7 +700,8 @@ fn create_remote_anchor(
             project: Box::new(move |parent, replay| {
                 let directory = app.state::<Host>().snapshot()?;
                 let reader = (directory.mode == "remote").then(|| reader.clone());
-                install_group(
+                let pulse_ctx = RemovalPulseContext::from_directory(&directory, &target_backend);
+                install_group_with_pulse(
                     parent,
                     &target_backend,
                     &target_aumid,
@@ -659,6 +709,7 @@ fn create_remote_anchor(
                     callbacks.clone(),
                     replay,
                     reader,
+                    Some(&pulse_ctx),
                 )
                 .map_err(|e| e.to_string())
             }),
@@ -790,6 +841,22 @@ unsafe extern "system" fn anchor_proc(
             // Keep taskbar thumbnail previews only; suppress desktop Aero Peek
             // floating live-preview frames.
             WM_DWMSENDICONICLIVEPREVIEWBITMAP => return LRESULT(0),
+            WM_TIMER if word.0 == PULSE_STOP_TIMER_ID => {
+                let _ = KillTimer(Some(hwnd), PULSE_STOP_TIMER_ID);
+                if let Some(anchor) = anchor_for_hwnd(hwnd) {
+                    anchor.pulse_active.set(false);
+                    if !anchor.flashing.get() && anchor.attention_windows.borrow().is_empty() {
+                        let _ = FlashWindowEx(&FLASHWINFO {
+                            cbSize: size_of::<FLASHWINFO>() as u32,
+                            hwnd,
+                            dwFlags: FLASHW_STOP,
+                            uCount: 0,
+                            dwTimeout: 0,
+                        });
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_NCDESTROY => {
                 if let Some(anchor) = anchor_for_hwnd(hwnd) {
                     anchor.clear_status_state();
@@ -814,6 +881,57 @@ struct Entry {
     title: String,
     application_id: String,
     aspect_size: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemovedPreview {
+    window_id: String,
+    closed_by_preview_card: bool,
+    activated_by_preview_card: bool,
+}
+
+struct RemovalPulseContext {
+    online_and_windowed: bool,
+    mapped_ids: HashSet<String>,
+}
+
+impl RemovalPulseContext {
+    fn from_directory(directory: &Directory, backend_id: &str) -> Self {
+        let online = directory
+            .backends
+            .iter()
+            .any(|backend| backend.id == backend_id && backend.status == "online");
+        let in_desktop = directory
+            .displays
+            .iter()
+            .any(|display| display.backend_id == backend_id && display.mapped);
+        let mapped_ids = directory
+            .mappings
+            .iter()
+            .map(|mapping| mapping.window_id.clone())
+            .collect();
+        Self {
+            online_and_windowed: online && !in_desktop,
+            mapped_ids,
+        }
+    }
+}
+
+/// Returns `true` when at least one unmapped preview card vanished from an
+/// online windowed Remote's preview list without being mapped onto the local
+/// desktop or closed/activated directly from the preview card (e.g. a remote
+/// window minimized/hid to tray).
+fn should_pulse_on_preview_removal(
+    online_and_windowed: bool,
+    removed: &[RemovedPreview],
+    mapped_ids: &HashSet<String>,
+) -> bool {
+    online_and_windowed
+        && removed.iter().any(|entry| {
+            !entry.closed_by_preview_card
+                && !entry.activated_by_preview_card
+                && !mapped_ids.contains(&entry.window_id)
+        })
 }
 
 /// Computes hidden proxy HWND bounds matching the remote window's aspect ratio
@@ -1098,7 +1216,11 @@ impl Group {
         Ok(())
     }
 
-    fn reconcile_entries(&self, entries: &[Entry]) -> Result<()> {
+    fn reconcile_entries(
+        &self,
+        entries: &[Entry],
+        pulse_ctx: Option<&RemovalPulseContext>,
+    ) -> Result<()> {
         if !self.can_register() {
             return Ok(());
         }
@@ -1112,7 +1234,13 @@ impl Group {
             return Ok(());
         }
         let tabs = self.ensure_tabs()?;
-        self.reconcile_with(|| self.can_register(), tabs, entries);
+        let removed = self.reconcile_with(|| self.can_register(), tabs, entries);
+        if let Some(ctx) = pulse_ctx
+            && should_pulse_on_preview_removal(ctx.online_and_windowed, &removed, &ctx.mapped_ids)
+            && let Some(anchor) = anchor_for_backend(&self.backend_id)
+        {
+            anchor.pulse_once();
+        }
         Ok(())
     }
 
@@ -1121,7 +1249,7 @@ impl Group {
     #[cfg(test)]
     fn populate(&self, available: impl Fn() -> bool, tabs: Rc<dyn Tabs>) {
         let entries = self.entries.borrow().clone();
-        self.reconcile_with(available, tabs, &entries);
+        let _ = self.reconcile_with(available, tabs, &entries);
     }
 
     /// Incrementally reconciles the live grouped taskbar preview proxies
@@ -1133,10 +1261,10 @@ impl Group {
         available: impl Fn() -> bool,
         tabs: Rc<dyn Tabs>,
         next_entries: &[Entry],
-    ) {
+    ) -> Vec<RemovedPreview> {
         let current = || self.alive.load(Ordering::Acquire) && available();
         if !current() {
-            return;
+            return Vec::new();
         }
         let was_empty = self.proxies.borrow().is_empty();
         self.tabs.replace(Some(tabs.clone()));
@@ -1174,6 +1302,18 @@ impl Group {
             *proxies = kept;
         }
         let removed_count = removed.len();
+        let removed_meta: Vec<RemovedPreview> = if was_empty {
+            Vec::new()
+        } else {
+            removed
+                .iter()
+                .map(|proxy| RemovedPreview {
+                    window_id: proxy.target.window_id.clone(),
+                    closed_by_preview_card: proxy.target.last_close.get().is_some(),
+                    activated_by_preview_card: proxy.target.last_activate.get().is_some(),
+                })
+                .collect()
+        };
         if removed_count > 0 {
             for proxy in &removed {
                 proxy.unregister();
@@ -1184,7 +1324,7 @@ impl Group {
             }
         }
         if !current() {
-            return;
+            return removed_meta;
         }
 
         // 2. Update title and aspect ratio in-place on surviving proxies.
@@ -1201,7 +1341,7 @@ impl Group {
                 proxy.target.application_id.clone(),
             ));
             if !current() {
-                return;
+                return removed_meta;
             }
             let key = (
                 proxy.target.window_id.as_str(),
@@ -1218,7 +1358,7 @@ impl Group {
                 let _ = unsafe { SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr())) };
             }
             if !current() {
-                return;
+                return removed_meta;
             }
             if let Some(aspect) = entry.aspect_size {
                 artwork::remember_aspect(&entry.window_id, aspect);
@@ -1230,7 +1370,7 @@ impl Group {
             }
         }
         if !current() {
-            return;
+            return removed_meta;
         }
 
         // 3. Create and mount newly added unmapped entries into the Remote's
@@ -1243,7 +1383,7 @@ impl Group {
                 continue;
             }
             if !current() {
-                return;
+                return removed_meta;
             }
             let proxy = match self.create_proxy((*entry).clone(), tabs.clone()) {
                 Ok(proxy) => Rc::new(proxy),
@@ -1259,7 +1399,7 @@ impl Group {
                 }
             };
             if !current() {
-                return;
+                return removed_meta;
             }
             let proxy_hwnd = proxy.hwnd.get();
             if let Err(error) = tabs.add(proxy_hwnd) {
@@ -1274,7 +1414,7 @@ impl Group {
             }
             proxy.registered.set(true);
             if !current() {
-                return;
+                return removed_meta;
             }
             let target = proxy.target.clone();
             self.proxies.borrow_mut().push(proxy);
@@ -1291,7 +1431,7 @@ impl Group {
             }
         }
         if !current() {
-            return;
+            return removed_meta;
         }
         if !cached_added_hwnds.is_empty() || !cached_icon_proxies.is_empty() {
             tabs.flush_shell();
@@ -1319,6 +1459,7 @@ impl Group {
                 self.proxies.borrow().len()
             );
         }
+        removed_meta
     }
 
     fn stop(&self) {
@@ -1662,6 +1803,7 @@ unsafe extern "system" fn shell_proc(
     }
 }
 
+#[cfg(test)]
 fn install_group(
     parent: HWND,
     backend_id: &str,
@@ -1670,6 +1812,22 @@ fn install_group(
     callbacks: PreviewCallbacks,
     replay: bool,
     reader: Option<Reader>,
+) -> Result<()> {
+    install_group_with_pulse(
+        parent, backend_id, aumid, entries, callbacks, replay, reader, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_group_with_pulse(
+    parent: HWND,
+    backend_id: &str,
+    aumid: &str,
+    entries: Vec<Entry>,
+    callbacks: PreviewCallbacks,
+    replay: bool,
+    reader: Option<Reader>,
+    pulse_ctx: Option<&RemovalPulseContext>,
 ) -> Result<()> {
     if let Some(anchor) = anchor_for_backend(backend_id) {
         anchor.prune_window_statuses(&entries);
@@ -1686,7 +1844,7 @@ fn install_group(
             // A hidden parent's late Shell message has no new button to bind.
             if same_reader {
                 if !replay && old.can_register() {
-                    old.reconcile_entries(&entries)?;
+                    old.reconcile_entries(&entries, pulse_ctx)?;
                     return Ok(());
                 }
                 if (!replay || !old.can_register()) && old.refresh_titles(&entries)? {

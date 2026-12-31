@@ -935,3 +935,59 @@ fn fixed_size_or_non_maximizable_dialogs_never_inherit_or_overwrite_app_layout_s
     assert_eq!(live.bounds, main_saved.bounds);
     assert!(live.minimized);
 }
+
+#[test]
+fn host_session_restart_clears_ephemeral_live_positions_while_same_session_keeps_them() {
+    use anyremote_debug_client::MappedWindowPlacement;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::window_layout_store::WindowLayoutStore::new(
+        dir.path().to_path_buf(),
+    ));
+    let config = RemoteConfig::profile(
+        "r1".into(),
+        "Host".into(),
+        "127.0.0.1:12345".parse().unwrap(),
+        PathBuf::from("client.json"),
+    );
+    let session = RemoteSession::new(config, Attempt(7), Some(store), |_| {}, |_, _| {}, |_| {});
+    let observer = session.observer.clone();
+
+    let mut dir1 = source();
+    dir1.session_id = Some(100);
+    dir1.connection_id = Some(1);
+    observer.event(EmbeddedEvent::Directory(Box::new(dir1.clone())));
+
+    let saved = MappedWindowPlacement {
+        bounds: [10, 20, 1210, 920],
+        maximized: true,
+        minimized: false,
+    };
+    {
+        let mut obs = observer.observed.lock().unwrap();
+        obs.live_positions.insert(42, saved);
+        obs.window_slots.insert(42, ("app-a".into(), 0));
+    }
+
+    // Disconnect and reconnect to the SAME host session: live cache stays intact.
+    observer.disconnected("network hiccup");
+    let mut dir1_reconnect = dir1.clone();
+    dir1_reconnect.connection_id = Some(2);
+    observer.event(EmbeddedEvent::Directory(Box::new(dir1_reconnect)));
+    {
+        let obs = observer.observed.lock().unwrap();
+        assert_eq!(obs.live_positions.get(&42).copied(), Some(saved));
+        assert!(obs.window_slots.contains_key(&42));
+    }
+
+    // Host restarts with a brand-new session_id: ephemeral window_id caches clear.
+    let mut dir2 = dir1;
+    dir2.session_id = Some(101);
+    dir2.connection_id = Some(3);
+    observer.event(EmbeddedEvent::Directory(Box::new(dir2)));
+    {
+        let obs = observer.observed.lock().unwrap();
+        assert!(obs.live_positions.is_empty());
+        assert!(obs.window_slots.is_empty());
+    }
+}

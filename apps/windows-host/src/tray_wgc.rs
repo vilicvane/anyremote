@@ -17,6 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -130,9 +131,20 @@ fn windows_build_number() -> Option<u32> {
 struct WatcherShared {
     watched_rects: Vec<RECT>,
     rects_revision: u64,
+    acked_revision: u64,
+    last_change_at: Option<Instant>,
     latest: Option<TaskbarFrameStrip>,
     dirty: bool,
     shutdown: bool,
+}
+
+impl WatcherShared {
+    fn is_wedged(&self, now: Instant, timeout: Duration) -> bool {
+        self.rects_revision != self.acked_revision
+            && self
+                .last_change_at
+                .is_some_and(|changed| now.saturating_duration_since(changed) >= timeout)
+    }
 }
 
 pub(crate) struct TaskbarWatcher {
@@ -147,6 +159,8 @@ impl TaskbarWatcher {
         let shared = Arc::new(Mutex::new(WatcherShared {
             watched_rects: Vec::new(),
             rects_revision: 0,
+            acked_revision: 0,
+            last_change_at: None,
             latest: None,
             dirty: false,
             shutdown: false,
@@ -170,14 +184,29 @@ impl TaskbarWatcher {
             if guard.watched_rects == rects {
                 false
             } else {
+                if rects.is_empty() {
+                    guard.latest = None;
+                    guard.dirty = false;
+                }
                 guard.watched_rects = rects;
                 guard.rects_revision = guard.rects_revision.wrapping_add(1);
+                if guard.last_change_at.is_none() {
+                    guard.last_change_at = Some(Instant::now());
+                }
                 true
             }
         };
         if changed {
             signal_event(&self.ctrl_wake);
         }
+    }
+
+    /// Returns `true` when the WGC worker thread has failed to acknowledge a
+    /// control update within `timeout` (for example, blocked inside a WinRT/DWM
+    /// ALPC call during `GraphicsCaptureSession` setup or teardown).
+    pub(crate) fn is_wedged(&self, now: Instant, timeout: Duration) -> bool {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_wedged(now, timeout)
     }
 
     pub(crate) fn has_dirty(&self) -> bool {
@@ -208,9 +237,12 @@ impl Drop for TaskbarWatcher {
             guard.shutdown = true;
         }
         signal_event(&self.ctrl_wake);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Never join the WGC worker synchronously: WinRT/DWM ALPC calls during
+        // `Shell_TrayWnd` capture creation or `Close()` can wedge indefinitely,
+        // which would deadlock `anyremote-tray-observer` and stall tray RPCs
+        // for every subsequent client connection. Detaching lets healthy
+        // workers exit cleanly on their own while isolating wedged ones.
+        let _ = self.thread.take();
     }
 }
 
@@ -433,6 +465,22 @@ fn run_wgc_watcher(
             }
         }
 
+        // Acknowledge `rects_rev` only after potentially blocking WGC capture
+        // creation/teardown and frame reads have returned cleanly.
+        let has_newer_revision = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.acked_revision = rects_rev;
+            if guard.rects_revision == rects_rev {
+                guard.last_change_at = None;
+                false
+            } else {
+                true
+            }
+        };
+        if has_newer_revision {
+            continue;
+        }
+
         let timeout_ms = if capture.is_some() || watched_rects.is_empty() {
             INFINITE
         } else {
@@ -587,5 +635,70 @@ mod tests {
         };
         assert!(compute_crop_box(tb, 3840, 96, &[outside]).is_none());
         assert!(compute_crop_box(tb, 3840, 96, &[]).is_none());
+    }
+
+    #[test]
+    fn wedged_detection_tracks_unacked_revision_without_resetting_oldest_change() {
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(3);
+        let mut state = WatcherShared {
+            watched_rects: Vec::new(),
+            rects_revision: 0,
+            acked_revision: 0,
+            last_change_at: None,
+            latest: None,
+            dirty: false,
+            shutdown: false,
+        };
+        assert!(!state.is_wedged(t0 + Duration::from_secs(10), timeout));
+
+        // Revision bumped at t0; not wedged before timeout, wedged at/after timeout.
+        state.rects_revision = 1;
+        state.last_change_at = Some(t0);
+        assert!(!state.is_wedged(t0 + Duration::from_secs(2), timeout));
+        assert!(state.is_wedged(t0 + Duration::from_secs(3), timeout));
+
+        // Once the worker acknowledges the latest revision, wedge state clears.
+        state.acked_revision = 1;
+        state.last_change_at = None;
+        assert!(!state.is_wedged(t0 + Duration::from_secs(10), timeout));
+    }
+
+    #[test]
+    fn dropping_wedged_watcher_does_not_block_caller() {
+        let ctrl_wake = Arc::new(create_auto_event().expect("ctrl event"));
+        let unblock = Arc::new(create_auto_event().expect("unblock event"));
+        let shared = Arc::new(Mutex::new(WatcherShared {
+            watched_rects: Vec::new(),
+            rects_revision: 1,
+            acked_revision: 0,
+            last_change_at: Some(Instant::now() - Duration::from_secs(5)),
+            latest: None,
+            dirty: false,
+            shutdown: false,
+        }));
+        let unblock_worker = Arc::clone(&unblock);
+        let handle = thread::spawn(move || {
+            // Simulate a WGC worker thread blocked in WinRT ALPC until released.
+            let h = [HANDLE(unblock_worker.as_raw_handle())];
+            // SAFETY: waits on live owned Win32 event handle in test thread.
+            unsafe {
+                let _ = windows::Win32::System::Threading::WaitForMultipleObjects(&h, false, 5_000);
+            }
+        });
+        let watcher = TaskbarWatcher {
+            shared,
+            ctrl_wake,
+            thread: Some(handle),
+        };
+        assert!(watcher.is_wedged(Instant::now(), Duration::from_secs(3)));
+
+        let started = Instant::now();
+        drop(watcher);
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "TaskbarWatcher::drop must never block on a wedged worker thread"
+        );
+        signal_event(&unblock);
     }
 }

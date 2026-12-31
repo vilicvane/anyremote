@@ -86,6 +86,9 @@ pub(super) fn observe(hwnd: HWND) {
         && !state.applying_mode.get()
         && let Some(view) = state.mapped_view.get()
     {
+        if mode != WindowMode::Minimized && state.is_resizable_layout_window() {
+            state.skip_layout_persist.set(false);
+        }
         frame::clear_click();
         enqueue(Event::WindowMode {
             attachment: view.attachment,
@@ -164,6 +167,9 @@ impl Viewer {
             return true;
         }
         if read(self.hwnd) == mode {
+            if mode == WindowMode::Maximized && self.state.is_resizable_layout_window() {
+                self.state.skip_layout_persist.set(false);
+            }
             return true;
         }
         if self.state.modal_depth.get() != 0 {
@@ -217,7 +223,11 @@ impl Viewer {
             self.show_without_mode_intent(SW_SHOWNOACTIVATE);
         }
         self.state.exact_video_resize.set(previous);
-        read(self.hwnd) == mode
+        let matched = read(self.hwnd) == mode;
+        if matched && mode == WindowMode::Maximized && self.state.is_resizable_layout_window() {
+            self.state.skip_layout_persist.set(false);
+        }
+        matched
     }
 
     pub(crate) fn viewport_after_mode(&self, attachment: u64) -> Option<LocalViewport> {

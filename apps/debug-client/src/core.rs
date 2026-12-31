@@ -116,6 +116,8 @@ struct Pending {
     search: bool,
     action: Option<DesktopAction>,
     local_audio: bool,
+    auxiliary: Option<AuxiliaryRequest>,
+    label: &'static str,
     view: Option<parallel::ViewRequest>,
     asset: Option<AssetRead>,
     ids: Vec<u64>,
@@ -123,6 +125,18 @@ struct Pending {
     input_kind: PendingInput,
     started: Instant,
     timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuxiliaryRequest {
+    ListTrayIcons,
+    TrayIcon,
+    CursorWatch,
+    NotificationWatch(bool),
+    Notification,
+    MediaControlsWatch,
+    MediaControl,
+    Telemetry,
 }
 
 enum InputBinding {
@@ -477,9 +491,14 @@ impl ClientCore {
             })
     }
     fn refresh_tray_icons(&mut self, now: Instant) -> Result<()> {
+        let tray_list_pending = self
+            .pending
+            .values()
+            .any(|p| p.auxiliary == Some(AuxiliaryRequest::ListTrayIcons));
         if self.tray_icons_supported
             && self.remote_allowed()
             && self.tray_icons.is_none()
+            && !tray_list_pending
             && self.ensure_request_slot().is_ok()
         {
             self.control(0, Command::ListTrayIcons, now)?;
@@ -672,6 +691,8 @@ impl ClientCore {
             Pending {
                 search: false,
                 local_audio: false,
+                auxiliary: None,
+                label: "request",
                 view: None,
                 asset: None,
                 action: None,
@@ -876,6 +897,8 @@ impl ClientCore {
         }
         let wire = self.next_id(vec![id], None, now)?;
         let pending = self.pending.get_mut(&wire.get()).expect("inserted request");
+        pending.label = command_label(&command);
+        pending.auxiliary = auxiliary_request(&command);
         pending.asset = asset;
         pending.action = match &command {
             Command::LaunchApp { launcher_id, .. } => {
@@ -1015,6 +1038,7 @@ impl ClientCore {
             .pending
             .get_mut(&wire.get())
             .expect("request registered");
+        pending.label = "hover";
         pending.input_kind = PendingInput::UnfocusedHover;
         let command = InputCommand::Hover { mapping_id, point };
         self.effects.push(Effect::Input(InputRequest {
@@ -1052,6 +1076,7 @@ impl ClientCore {
             .pending
             .get_mut(&wire.get())
             .expect("request registered");
+        pending.label = "hover";
         pending.input_kind = PendingInput::UnfocusedHover;
         let command = InputCommand::HoverWheel {
             mapping_id,
@@ -1156,6 +1181,7 @@ impl ClientCore {
             .pending
             .get_mut(&wire.get())
             .expect("request registered");
+        pending.label = "input";
         pending.input_kind = match &command {
             InputCommand::Release => PendingInput::Release,
             InputCommand::Keyboard { events, .. }
@@ -1932,22 +1958,55 @@ impl ClientCore {
             }
             self.resume_after_cleanup = None;
         }
-        // An expired catalog image has no input or lease side effects.
-        // Its absence must not disconnect an otherwise healthy mapped APP.
+        // Auxiliary desktop-integration requests (tray icons, cursor shape,
+        // notifications, media controls, telemetry, catalog assets, search,
+        // local audio, and app launches) carry no active input or display-lease
+        // ownership. Their timeout must never disconnect an otherwise healthy
+        // session.
         let expired: Vec<_> = self
             .pending
             .extract_if(|_, p| {
                 (p.asset.is_some()
                     || p.search
                     || p.local_audio
+                    || p.auxiliary.is_some()
                     || p.action.as_ref().is_some_and(DesktopAction::is_launch))
                     && now >= p.started + p.timeout
             })
             .collect();
-        for (_, pending) in expired {
+        for (wire_id, pending) in expired {
             // Audio consent and native teardown have their own state machines.
             // Device deadlines must not close an active video/input connection.
             if pending.local_audio {
+                continue;
+            }
+            if let Some(aux) = pending.auxiliary {
+                match aux {
+                    AuxiliaryRequest::CursorWatch => self.cursor_watching = false,
+                    AuxiliaryRequest::NotificationWatch(enabled) => {
+                        self.notifications_watching = !enabled;
+                    }
+                    AuxiliaryRequest::MediaControlsWatch => self.media_controls_watching = false,
+                    AuxiliaryRequest::ListTrayIcons
+                    | AuxiliaryRequest::TrayIcon
+                    | AuxiliaryRequest::Notification
+                    | AuxiliaryRequest::MediaControl
+                    | AuxiliaryRequest::Telemetry => {}
+                }
+                self.log(json!({
+                    "event": "auxiliary_timeout",
+                    "wire_id": wire_id,
+                    "command": pending.label,
+                }));
+                for id in pending.ids {
+                    if id != 0 {
+                        self.error(
+                            id,
+                            "auxiliary_timeout",
+                            format!("auxiliary request `{}` timed out", pending.label),
+                        );
+                    }
+                }
                 continue;
             }
             for id in pending.ids {
@@ -1969,6 +2028,16 @@ impl ClientCore {
             }
         }
         if self.deadline().is_some_and(|deadline| now >= deadline) {
+            let overdue: Vec<_> = self
+                .pending
+                .iter()
+                .filter(|(_, p)| now >= p.started + p.timeout)
+                .map(|(wire_id, p)| json!({"wire_id": wire_id, "command": p.label}))
+                .collect();
+            self.log(json!({
+                "event": "request_timeout_detail",
+                "overdue": overdue,
+            }));
             self.error(
                 0,
                 "request_timeout",
@@ -2979,6 +3048,80 @@ impl ClientCore {
         self.client_device_name = name
             .map(|raw| anyremote_session::sanitize_device_name(&raw))
             .filter(|s| !s.is_empty());
+    }
+}
+
+fn auxiliary_request(command: &Command) -> Option<AuxiliaryRequest> {
+    match command {
+        Command::ListTrayIcons => Some(AuxiliaryRequest::ListTrayIcons),
+        Command::SetTrayIconWatch { .. } | Command::ActivateTrayIcon { .. } => {
+            Some(AuxiliaryRequest::TrayIcon)
+        }
+        Command::SetCursorWatch { .. } => Some(AuxiliaryRequest::CursorWatch),
+        Command::SetNotificationWatch { enabled } => {
+            Some(AuxiliaryRequest::NotificationWatch(*enabled))
+        }
+        Command::ActivateNotification { .. } | Command::DismissNotification { .. } => {
+            Some(AuxiliaryRequest::Notification)
+        }
+        Command::SetMediaControlsWatch { .. } => Some(AuxiliaryRequest::MediaControlsWatch),
+        Command::InvokeMediaControl { .. } => Some(AuxiliaryRequest::MediaControl),
+        Command::SetWindowOcclusion { .. }
+        | Command::ReportClientDiagnostics { .. }
+        | Command::IdentifyClient { .. }
+        | Command::RequestKeyframe { .. } => Some(AuxiliaryRequest::Telemetry),
+        _ => None,
+    }
+}
+
+fn command_label(command: &Command) -> &'static str {
+    match command {
+        Command::ListLaunchers => "list_launchers",
+        Command::ReadLauncherIcon { .. } => "read_launcher_icon",
+        Command::SearchApplications { .. } => "search_applications",
+        Command::LaunchExecutable { .. } => "launch_executable",
+        Command::ListApps => "list_apps",
+        Command::LaunchApp { .. } => "launch_app",
+        Command::RequestWindowClose { .. } => "request_window_close",
+        Command::CloseWindow { .. } => "close_window",
+        Command::CloseApp { .. } => "close_app",
+        Command::WindowsSessionStatus => "windows_session_status",
+        Command::ReturnLocal { .. } => "return_local",
+        Command::ListWindows => "list_windows",
+        Command::ReadWindowAsset { .. } => "read_window_asset",
+        Command::StartAppAudio { .. } => "start_app_audio",
+        Command::StartTrayAudio { .. } => "start_tray_audio",
+        Command::StopAppAudio { .. } => "stop_app_audio",
+        Command::RequestMicrophone { .. } => "request_microphone",
+        Command::StopMicrophone { .. } => "stop_microphone",
+        Command::StartSessionMicrophone { .. } => "start_session_microphone",
+        Command::StopSessionMicrophone { .. } => "stop_session_microphone",
+        Command::ListDisplays => "list_displays",
+        Command::Attach { .. } => "attach",
+        Command::AttachDesktop { .. } => "attach_desktop",
+        Command::SelectView { .. } => "select_view",
+        Command::Detach { .. } => "detach",
+        Command::Activate { .. } => "activate",
+        Command::Resize { .. } => "resize",
+        Command::SetWindowViewport { .. } => "set_window_viewport",
+        Command::SetMappedWindowLayout { .. } => "set_mapped_window_layout",
+        Command::SetWindowMode { .. } => "set_window_mode",
+        Command::WindowHitTest { .. } => "window_hit_test",
+        Command::RequestKeyframe { .. } => "request_keyframe",
+        Command::ListTrayIcons => "list_tray_icons",
+        Command::SetTrayIconWatch { .. } => "set_tray_icon_watch",
+        Command::ActivateTrayIcon { .. } => "activate_tray_icon",
+        Command::SetNotificationWatch { .. } => "set_notification_watch",
+        Command::ActivateNotification { .. } => "activate_notification",
+        Command::DismissNotification { .. } => "dismiss_notification",
+        Command::SetMediaControlsWatch { .. } => "set_media_controls_watch",
+        Command::InvokeMediaControl { .. } => "invoke_media_control",
+        Command::SetCursorWatch { .. } => "set_cursor_watch",
+        Command::SetWindowOcclusion { .. } => "set_window_occlusion",
+        Command::ConfigureVideo { .. } => "configure_video",
+        Command::ReportClientDiagnostics { .. } => "report_client_diagnostics",
+        Command::IdentifyClient { .. } => "identify_client",
+        Command::Status => "status",
     }
 }
 

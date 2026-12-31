@@ -89,7 +89,7 @@ impl Viewer {
                 }
                 self.state.exact_video_resize.set(prev_exact);
             }
-            self.resize_native_client(view, local.size, natural)?;
+            self.resize_native_client(view, local.size, natural, true)?;
         } else if previous.is_some_and(|(old, _)| old == frame) {
             // A running viewport request may already be settling. Only a
             // change of decoration reasserts the user's resizable viewport.

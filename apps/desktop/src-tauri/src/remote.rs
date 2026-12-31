@@ -537,6 +537,7 @@ struct Observation {
     synced_tray_watch: Option<Vec<String>>,
     desktop_saved_windows: Vec<SavedDesktopWindow>,
     active_topology: String,
+    last_session_id: Option<u64>,
     live_positions: std::collections::HashMap<u64, anyremote_debug_client::MappedWindowPlacement>,
     window_slots: std::collections::HashMap<u64, (String, usize)>,
     last_mapped_snapshots: Vec<ReconnectWindowSnapshot>,
@@ -899,6 +900,19 @@ impl Observer {
                         observed.next_id = observed.next_id.wrapping_add(1).max(1);
                         tray_watch_sync = Some((observed.next_id, conn, watch_list));
                     }
+                }
+                if let Some(session_id) = source.session_id {
+                    if observed
+                        .last_session_id
+                        .is_some_and(|prev| prev != session_id)
+                    {
+                        // Host restarted with a new session and ephemeral
+                        // window IDs; drop cached per-window placements so
+                        // unrelated windows do not inherit stale positions.
+                        observed.live_positions.clear();
+                        observed.window_slots.clear();
+                    }
+                    observed.last_session_id = Some(session_id);
                 }
                 observed.connection = connection;
                 observed.allowed = source.remote_allowed;
@@ -1763,6 +1777,19 @@ struct Runtime {
     shutdown: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrayActivationOutcome {
+    Window { window_id: String, is_popup: bool },
+    HidUnmapped { backend_id: String },
+    None,
+}
+
+enum ActivationWait {
+    Target(u64, bool),
+    HidUnmapped,
+    None,
+}
+
 impl RemoteSession {
     pub(crate) fn new(
         config: RemoteConfig,
@@ -1949,7 +1976,7 @@ impl RemoteSession {
         local: &str,
         action: anyremote_session::TrayIconAction,
         local_anchor: Option<[i32; 2]>,
-    ) -> Result<Option<(String, bool)>, String> {
+    ) -> Result<TrayActivationOutcome, String> {
         let (session, raw_icon_id, in_desktop, mut intent) = {
             let observed = self.observer.observed.lock().unwrap();
             let (session, connection) = observed.connection.ok_or("Windows Remote 未连接。")?;
@@ -2033,7 +2060,7 @@ impl RemoteSession {
             .await?;
 
         if in_desktop || action == anyremote_session::TrayIconAction::HoverLeave {
-            return Ok(None);
+            return Ok(TrayActivationOutcome::None);
         }
 
         if intent.want_context {
@@ -2074,7 +2101,7 @@ impl RemoteSession {
             // Context menus and hover flyouts auto-map directly in `RelatedWindows`
             // on `WindowOpened` using `popup_anchor_remote` + `last_local_tray_anchor`,
             // avoiding any round-trip wait or `mapping_operation` lock contention.
-            return Ok(None);
+            return Ok(TrayActivationOutcome::None);
         }
 
         // Start both the existing-window fallback grace and the overall
@@ -2086,14 +2113,16 @@ impl RemoteSession {
         intent.created = post_click;
         intent.expires = post_click + std::time::Duration::from_millis(1_500);
 
-        let target = self.await_activation_intent(intent).await;
-        if let Some((wid, is_popup)) = target {
-            return Ok(Some((
-                self.attempt().window(session.0, session.1, wid),
+        match self.await_activation_intent(intent).await {
+            ActivationWait::Target(wid, is_popup) => Ok(TrayActivationOutcome::Window {
+                window_id: self.attempt().window(session.0, session.1, wid),
                 is_popup,
-            )));
+            }),
+            ActivationWait::HidUnmapped => Ok(TrayActivationOutcome::HidUnmapped {
+                backend_id: self.observer.config.backend_id.clone(),
+            }),
+            ActivationWait::None => Ok(TrayActivationOutcome::None),
         }
-        Ok(None)
     }
 
     async fn send_tray_action(
@@ -2222,7 +2251,7 @@ impl RemoteSession {
         intent.created = post_activate;
         intent.expires = post_activate + std::time::Duration::from_millis(4_500);
 
-        if let Some((wid, is_popup)) = self.await_activation_intent(intent).await {
+        if let ActivationWait::Target(wid, is_popup) = self.await_activation_intent(intent).await {
             return Ok(Some((
                 self.attempt().window(session.0, session.1, wid),
                 is_popup,
@@ -2282,21 +2311,26 @@ impl RemoteSession {
     async fn await_activation_intent(
         &self,
         intent: activation::ActivationIntent,
-    ) -> Option<(u64, bool)> {
+    ) -> ActivationWait {
         loop {
             let now = std::time::Instant::now();
             if now >= intent.expires {
-                return None;
+                return ActivationWait::None;
             }
             {
                 let observed = self.observer.observed.lock().unwrap();
                 if observed.connection != Some(intent.session) || !observed.allowed {
-                    return None;
+                    return ActivationWait::None;
                 }
-                if let Some(src) = &observed.last_source
-                    && let Some(target) = activation::select_activation_target(&intent, src, now)
-                {
-                    return Some(target);
+                if let Some(src) = &observed.last_source {
+                    if let Some((wid, is_popup)) =
+                        activation::select_activation_target(&intent, src, now)
+                    {
+                        return ActivationWait::Target(wid, is_popup);
+                    }
+                    if activation::hid_unmapped_prior_window(&intent, src, now) {
+                        return ActivationWait::HidUnmapped;
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
