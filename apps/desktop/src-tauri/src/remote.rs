@@ -1483,19 +1483,20 @@ impl Observer {
                             .map(|(g, _)| g.clone())
                             .or_else(|| source_window.and_then(|w| w.app_group_id.clone()));
                         app_group_id.map(|group| {
-                            let idx =
-                                if let Some((_, existing)) = observed.window_slots.get(&window_id) {
-                                    *existing
-                                } else {
-                                    let occupied =
-                                        observed.occupied_slots_for_group(&group, Some(window_id));
-                                    let next_slot =
-                                        (0..8usize).find(|i| !occupied.contains(i)).unwrap_or(0);
-                                    observed
-                                        .window_slots
-                                        .insert(window_id, (group.clone(), next_slot));
-                                    next_slot
-                                };
+                            let idx = if let Some((_, existing)) =
+                                observed.window_slots.get(&window_id)
+                            {
+                                *existing
+                            } else {
+                                let occupied =
+                                    observed.occupied_slots_for_group(&group, Some(window_id));
+                                let next_slot =
+                                    (0..8usize).find(|i| !occupied.contains(i)).unwrap_or(0);
+                                observed
+                                    .window_slots
+                                    .insert(window_id, (group.clone(), next_slot));
+                                next_slot
+                            };
                             (group, idx)
                         })
                     } else {
