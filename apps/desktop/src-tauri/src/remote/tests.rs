@@ -166,7 +166,8 @@ fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
             process_id: None,
             icon_png: None,
             icon_png_unchanged: false,
-            flashing: false,
+            icon_frame_key: Some(11),
+            icon_blank: false,
         },
         anyremote_session::TrayIconInfo {
             icon_id: "1002".into(),
@@ -176,14 +177,17 @@ fn tray_projection_distinguishes_loading_empty_and_explicit_opt_in_mapping() {
             process_id: None,
             icon_png: None,
             icon_png_unchanged: false,
-            flashing: true,
+            icon_frame_key: Some(22),
+            icon_blank: true,
         },
     ]);
     let default_off = config.project(attempt, &src);
     assert_eq!(default_off.tray_icons.len(), 2);
     assert!(default_off.tray_icons.iter().all(|i| !i.mapped));
-    assert!(!default_off.tray_icons[0].flashing);
-    assert!(default_off.tray_icons[1].flashing);
+    assert_eq!(default_off.tray_icons[0].icon_frame_key, Some(11));
+    assert!(!default_off.tray_icons[0].icon_blank);
+    assert_eq!(default_off.tray_icons[1].icon_frame_key, Some(22));
+    assert!(default_off.tray_icons[1].icon_blank);
 
     let opted_in = std::collections::BTreeSet::from(["1002".to_owned()]);
     let selective = config.project_with_tray(attempt, &src, &opted_in);
@@ -223,7 +227,8 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
             process_id: None,
             icon_png: None,
             icon_png_unchanged: false,
-            flashing: false,
+            icon_frame_key: None,
+            icon_blank: false,
         },
         anyremote_session::TrayIconInfo {
             icon_id: "1002".into(),
@@ -233,7 +238,8 @@ fn persisted_tray_icons_restore_across_disconnect_reconnect_and_app_restart() {
             process_id: None,
             icon_png: None,
             icon_png_unchanged: false,
-            flashing: false,
+            icon_frame_key: None,
+            icon_blank: false,
         },
     ]);
     session

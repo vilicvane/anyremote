@@ -41,8 +41,12 @@ pub struct RemoteTrayIcon {
     #[serde(default)]
     pub icon_url: Option<String>,
     pub mapped: bool,
+    /// Stable host content key for cached native `HICON` reuse across dynamic
+    /// tray animations (not serialized to the React UI).
+    #[serde(skip)]
+    pub icon_frame_key: Option<u64>,
     #[serde(default)]
-    pub flashing: bool,
+    pub icon_blank: bool,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]

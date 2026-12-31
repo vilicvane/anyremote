@@ -405,15 +405,21 @@ pub struct TrayIconInfo {
     )]
     pub icon_png: Option<Vec<u8>>,
     /// When `true` on an incremental `TrayIconsChanged` broadcast, `icon_png`
-    /// is omitted because the artwork bytes are unchanged from the previously
-    /// published snapshot for this `icon_id`.
+    /// is omitted because the client already has the artwork bytes cached
+    /// (either unchanged from the prior frame or keyed by `icon_frame_key`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub icon_png_unchanged: bool,
-    /// True when the host detected the tray icon actively flashing (alternating
-    /// between its artwork and a blank transparent frame, e.g. WeChat/QQ unread
-    /// alerts). Clients mirror the blink natively using the non-blank artwork.
+    /// Stable content key for the current non-blank artwork frame. When a
+    /// dynamic tray icon cycles back to a recently transmitted frame (e.g.
+    /// two-frame alternation, blank-blink recovery, or multi-frame spinner),
+    /// the host sends `icon_frame_key` without resending `icon_png`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_frame_key: Option<u64>,
+    /// True when the remote tray icon is currently displaying an explicit
+    /// transparent/blank frame (e.g. blink off-cycle). Clients mirror this in
+    /// the native taskbar while retaining the last visible artwork in UI lists.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub flashing: bool,
+    pub icon_blank: bool,
 }
 
 /// Explicit user activation forwarded from an opted-in local tray mirror.

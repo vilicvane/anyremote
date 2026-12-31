@@ -27,13 +27,13 @@ use anyremote_session::TrayIconAction;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     io::Cursor,
     mem::size_of,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        atomic::{AtomicIsize, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -66,8 +66,7 @@ use windows::{
 
 const WM_MIRRORED_TRAY: u32 = WM_APP + 77;
 const PRIMARY_CLICK_TIMER_ID: usize = 1;
-const FLASH_TIMER_ID: usize = 2;
-const FLASH_INTERVAL_MS: u32 = 500;
+const ICON_CACHE_PER_TRAY: usize = 8;
 const SUPPRESS_DBLCLICK_UP_WINDOW: Duration = Duration::from_millis(600);
 const MIRRORED_UID_BASE: u32 = 0x4000_0000;
 const MIRRORED_UID_MASK: u32 = 0x3FFF_FFFF;
@@ -168,7 +167,8 @@ struct DesiredTray {
     token: String,
     tooltip: String,
     icon_url: Option<String>,
-    flashing: bool,
+    icon_frame_key: Option<u64>,
+    icon_blank: bool,
 }
 
 struct OwnedIcon(isize);
@@ -276,8 +276,45 @@ impl Drop for OwnedIcon {
 
 struct ActiveTray {
     uid: u32,
+    /// Fallback/unkeyed `HICON` used when the host omits `icon_frame_key`.
     icon: OwnedIcon,
+    /// Bounded LRU of decoded `HICON`s keyed by `icon_frame_key` so dynamic
+    /// animations (blank-blink, two-frame swaps, spinners) switch handles with
+    /// zero PNG decoding or GDI reallocation.
+    icon_cache: VecDeque<(u64, OwnedIcon)>,
     desired: DesiredTray,
+}
+
+impl ActiveTray {
+    fn touch_cached_raw(&mut self, key: u64) -> Option<isize> {
+        let pos = self.icon_cache.iter().position(|(k, _)| *k == key)?;
+        let entry = self.icon_cache.remove(pos)?;
+        let raw = entry.1.0;
+        self.icon_cache.push_back(entry);
+        Some(raw)
+    }
+
+    fn insert_cached(&mut self, key: u64, owned: OwnedIcon) -> (isize, Option<OwnedIcon>) {
+        let raw = owned.0;
+        let evicted = if let Some(pos) = self.icon_cache.iter().position(|(k, _)| *k == key) {
+            self.icon_cache.remove(pos).map(|(_, old)| old)
+        } else if self.icon_cache.len() >= ICON_CACHE_PER_TRAY {
+            self.icon_cache.pop_front().map(|(_, old)| old)
+        } else {
+            None
+        };
+        self.icon_cache.push_back((key, owned));
+        (raw, evicted)
+    }
+
+    fn visible_raw(&self) -> isize {
+        if let Some(key) = self.desired.icon_frame_key
+            && let Some((_, owned)) = self.icon_cache.iter().find(|(k, _)| *k == key)
+        {
+            return owned.0;
+        }
+        self.icon.0
+    }
 }
 
 #[derive(Default)]
@@ -291,8 +328,6 @@ static BLANK_ICON: Mutex<Option<OwnedIcon>> = Mutex::new(None);
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-static FLASH_PHASE_BLANK: AtomicBool = AtomicBool::new(false);
-static FLASH_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_blank_icon_raw() -> Option<HICON> {
     let mut guard = BLANK_ICON.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,24 +336,6 @@ fn ensure_blank_icon_raw() -> Option<HICON> {
         *guard = OwnedIcon::from_image(&blank);
     }
     guard.as_ref().map(OwnedIcon::raw)
-}
-
-fn sync_flash_timer(hwnd: HWND, any_flashing: bool) {
-    if any_flashing {
-        if !FLASH_TIMER_ARMED.swap(true, Ordering::AcqRel) {
-            FLASH_PHASE_BLANK.store(false, Ordering::Release);
-            // SAFETY: arms a bounded 500 ms blink timer on this private tray host HWND.
-            unsafe {
-                let _ = SetTimer(Some(hwnd), FLASH_TIMER_ID, FLASH_INTERVAL_MS, None);
-            }
-        }
-    } else if FLASH_TIMER_ARMED.swap(false, Ordering::AcqRel) {
-        FLASH_PHASE_BLANK.store(false, Ordering::Release);
-        // SAFETY: cancels the blink timer on this private tray host HWND.
-        unsafe {
-            let _ = KillTimer(Some(hwnd), FLASH_TIMER_ID);
-        }
-    }
 }
 
 /// Deterministic Win32 `NOTIFYICONDATAW.uID` in `0x4000_0000..=0x7FFF_FFFF`
@@ -545,54 +562,20 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
         return LRESULT(0);
     }
 
-    if msg == WM_TIMER && wparam.0 == FLASH_TIMER_ID {
-        let show_blank = !FLASH_PHASE_BLANK.load(Ordering::Acquire);
-        FLASH_PHASE_BLANK.store(show_blank, Ordering::Release);
-        let targets: Vec<(u32, isize)> = {
-            let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .map(|reg| {
-                    reg.by_key
-                        .values()
-                        .filter(|a| a.desired.flashing)
-                        .map(|a| (a.uid, a.icon.0))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        if targets.is_empty() {
-            sync_flash_timer(hwnd, false);
-        } else {
-            let blank = show_blank.then(ensure_blank_icon_raw).flatten();
-            for (uid, raw_icon) in targets {
-                let hicon = if show_blank {
-                    blank.unwrap_or(HICON(raw_icon as *mut c_void))
-                } else {
-                    HICON(raw_icon as *mut c_void)
-                };
-                shell_modify_icon(hwnd, uid, Some(hicon), None);
-            }
-        }
-        return LRESULT(0);
-    }
-
     if msg == WM_MIRRORED_TRAY {
         let uid = wparam.0 as u32;
         let mouse_msg = (lparam.0 & 0xFFFF) as u32;
         if matches!(mouse_msg, WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONUP) {
-            if FLASH_PHASE_BLANK.load(Ordering::Acquire) {
-                let restore_icon = {
-                    let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.as_ref().and_then(|reg| {
-                        let key = reg.by_uid.get(&uid)?;
-                        let entry = reg.by_key.get(key)?;
-                        entry.desired.flashing.then_some(entry.icon.0)
-                    })
-                };
-                if let Some(raw_icon) = restore_icon {
-                    shell_modify_icon(hwnd, uid, Some(HICON(raw_icon as *mut c_void)), None);
-                }
+            let restore_icon = {
+                let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|reg| {
+                    let key = reg.by_uid.get(&uid)?;
+                    let entry = reg.by_key.get(key)?;
+                    entry.desired.icon_blank.then(|| entry.visible_raw())
+                })
+            };
+            if let Some(raw_icon) = restore_icon {
+                shell_modify_icon(hwnd, uid, Some(HICON(raw_icon as *mut c_void)), None);
             }
             let click_pos = mirrored_icon_anchor(hwnd, uid);
             let decision = {
@@ -651,20 +634,37 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
         // Snapshot active icons before invoking Shell_NotifyIconW so the mutex is
         // never held across a Win32 Shell call. All mutations happen on this same
         // main thread, so every `HICON` handle remains live across this loop.
-        let snapshot: Vec<(u32, isize, String)> = {
+        let snapshot: Vec<(u32, isize, bool, String)> = {
             let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .as_ref()
                 .map(|reg| {
                     reg.by_key
                         .values()
-                        .map(|a| (a.uid, a.icon.0, a.desired.tooltip.clone()))
+                        .map(|a| {
+                            (
+                                a.uid,
+                                a.visible_raw(),
+                                a.desired.icon_blank,
+                                a.desired.tooltip.clone(),
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
         };
-        for (uid, raw_icon, tooltip) in snapshot {
-            let _ = shell_add_icon(hwnd, uid, HICON(raw_icon as *mut c_void), &tooltip);
+        let blank = snapshot
+            .iter()
+            .any(|(_, _, is_blank, _)| *is_blank)
+            .then(ensure_blank_icon_raw)
+            .flatten();
+        for (uid, raw_icon, is_blank, tooltip) in snapshot {
+            let hicon = if is_blank {
+                blank.unwrap_or(HICON(raw_icon as *mut c_void))
+            } else {
+                HICON(raw_icon as *mut c_void)
+            };
+            let _ = shell_add_icon(hwnd, uid, hicon, &tooltip);
         }
         return LRESULT(0);
     }
@@ -796,7 +796,8 @@ fn reconcile_directory(snapshot: &Directory) {
             token: icon.id.clone(),
             tooltip: format_tooltip(icon, remote_name),
             icon_url: icon.icon_url.clone(),
-            flashing: icon.flashing,
+            icon_frame_key: icon.icon_frame_key,
+            icon_blank: icon.icon_blank,
         });
     }
     // Sort deterministically so any theoretical hash-collision probe stays stable.
@@ -844,11 +845,14 @@ fn reconcile_directory(snapshot: &Directory) {
     for meta in desired_list {
         enum Plan {
             Skip,
-            Modify {
+            ModifyCached {
                 uid: u32,
-                icon_changed: bool,
+                hicon: Option<HICON>,
                 tip_changed: bool,
-                restore_icon: Option<isize>,
+            },
+            ModifyDecode {
+                uid: u32,
+                tip_changed: bool,
             },
             Add {
                 uid: u32,
@@ -859,23 +863,52 @@ fn reconcile_directory(snapshot: &Directory) {
             let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
             let reg = guard.get_or_insert_with(TrayRegistry::default);
             if let Some(prev) = reg.by_key.get_mut(&meta.stable_key) {
-                let icon_changed = prev.desired.icon_url != meta.icon_url;
+                let blank_changed = prev.desired.icon_blank != meta.icon_blank;
                 let tip_changed = prev.desired.tooltip != meta.tooltip;
-                let flashing_changed = prev.desired.flashing != meta.flashing;
+                let frame_changed = match (prev.desired.icon_frame_key, meta.icon_frame_key) {
+                    (Some(a), Some(b)) => a != b,
+                    (None, None) => prev.desired.icon_url != meta.icon_url,
+                    _ => true,
+                };
                 prev.desired.token = meta.token.clone();
-                if !icon_changed && !tip_changed && !flashing_changed {
+                if !blank_changed && !frame_changed && !tip_changed {
                     Plan::Skip
-                } else {
-                    let restore_icon = (!icon_changed
-                        && prev.desired.flashing
-                        && !meta.flashing
-                        && FLASH_PHASE_BLANK.load(Ordering::Acquire))
-                    .then_some(prev.icon.0);
-                    Plan::Modify {
+                } else if meta.icon_blank {
+                    let hicon = blank_changed.then(ensure_blank_icon_raw).flatten();
+                    prev.desired = meta.clone();
+                    Plan::ModifyCached {
                         uid: prev.uid,
-                        icon_changed,
+                        hicon,
                         tip_changed,
-                        restore_icon,
+                    }
+                } else if !frame_changed && !blank_changed {
+                    prev.desired = meta.clone();
+                    Plan::ModifyCached {
+                        uid: prev.uid,
+                        hicon: None,
+                        tip_changed,
+                    }
+                } else if let Some(key) = meta.icon_frame_key
+                    && let Some(raw) = prev.touch_cached_raw(key)
+                {
+                    prev.desired = meta.clone();
+                    Plan::ModifyCached {
+                        uid: prev.uid,
+                        hicon: Some(HICON(raw as *mut c_void)),
+                        tip_changed,
+                    }
+                } else if !frame_changed && blank_changed {
+                    let raw = prev.visible_raw();
+                    prev.desired = meta.clone();
+                    Plan::ModifyCached {
+                        uid: prev.uid,
+                        hicon: Some(HICON(raw as *mut c_void)),
+                        tip_changed,
+                    }
+                } else {
+                    Plan::ModifyDecode {
+                        uid: prev.uid,
+                        tip_changed,
                     }
                 }
             } else {
@@ -887,22 +920,22 @@ fn reconcile_directory(snapshot: &Directory) {
 
         match plan {
             Plan::Skip => {}
-            Plan::Modify {
+            Plan::ModifyCached {
                 uid,
-                icon_changed,
+                hicon,
                 tip_changed,
-                restore_icon,
             } => {
-                let new_icon = if icon_changed {
-                    let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
-                    OwnedIcon::from_image(&img)
-                } else {
-                    None
-                };
-                let hicon = new_icon
-                    .as_ref()
-                    .map(OwnedIcon::raw)
-                    .or_else(|| restore_icon.map(|raw| HICON(raw as *mut c_void)));
+                shell_modify_icon(
+                    hwnd,
+                    uid,
+                    hicon,
+                    tip_changed.then_some(meta.tooltip.as_str()),
+                );
+            }
+            Plan::ModifyDecode { uid, tip_changed } => {
+                let img = decode_png_to_tray_icon(meta.icon_url.as_deref());
+                let new_icon = OwnedIcon::from_image(&img);
+                let hicon = new_icon.as_ref().map(OwnedIcon::raw);
                 shell_modify_icon(
                     hwnd,
                     uid,
@@ -916,7 +949,12 @@ fn reconcile_directory(snapshot: &Directory) {
                         && let Some(prev) = reg.by_key.get_mut(&meta.stable_key)
                     {
                         if let Some(replacement) = new_icon {
-                            old_icon = Some(std::mem::replace(&mut prev.icon, replacement));
+                            if let Some(key) = meta.icon_frame_key {
+                                let (_, evicted) = prev.insert_cached(key, replacement);
+                                old_icon = evicted;
+                            } else {
+                                old_icon = Some(std::mem::replace(&mut prev.icon, replacement));
+                            }
                         }
                         prev.desired = meta;
                     }
@@ -932,13 +970,29 @@ fn reconcile_directory(snapshot: &Directory) {
                     );
                     continue;
                 };
-                if !shell_add_icon(hwnd, uid, owned_icon.raw(), &meta.tooltip) {
+                let initial_hicon = if meta.icon_blank {
+                    ensure_blank_icon_raw().unwrap_or_else(|| owned_icon.raw())
+                } else {
+                    owned_icon.raw()
+                };
+                if !shell_add_icon(hwnd, uid, initial_hicon, &meta.tooltip) {
                     // Explorer may be restarting; retain state so `TaskbarCreated` registers it.
                     diagnostic!(
                         "Shell_NotifyIconW(NIM_ADD) deferred for mirrored tray icon {} (uid=0x{uid:08x})",
                         meta.stable_key
                     );
                 }
+                let mut icon_cache = VecDeque::new();
+                let fallback_icon = if let Some(key) = meta.icon_frame_key {
+                    let fallback = OwnedIcon::from_image(&crate::icons::fallback());
+                    icon_cache.push_back((key, owned_icon));
+                    fallback
+                } else {
+                    Some(owned_icon)
+                };
+                let Some(fallback_icon) = fallback_icon else {
+                    continue;
+                };
                 let mut guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
                 let reg = guard.get_or_insert_with(TrayRegistry::default);
                 reg.by_uid.insert(uid, meta.stable_key.clone());
@@ -946,21 +1000,14 @@ fn reconcile_directory(snapshot: &Directory) {
                     meta.stable_key.clone(),
                     ActiveTray {
                         uid,
-                        icon: owned_icon,
+                        icon: fallback_icon,
+                        icon_cache,
                         desired: meta,
                     },
                 );
             }
         }
     }
-
-    let any_flashing = {
-        let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .is_some_and(|reg| reg.by_key.values().any(|a| a.desired.flashing))
-    };
-    sync_flash_timer(hwnd, any_flashing);
 }
 
 pub(crate) fn remove_all(_app: &AppHandle) {
@@ -974,16 +1021,12 @@ pub(crate) fn remove_all(_app: &AppHandle) {
     };
     if raw_hwnd != 0 {
         let hwnd = HWND(raw_hwnd as *mut c_void);
-        sync_flash_timer(hwnd, false);
         for old in removed {
             shell_delete_icon(hwnd, old.uid);
             drop(old);
         }
         // SAFETY: destroys the private hidden tray window on shutdown.
         let _ = unsafe { DestroyWindow(hwnd) };
-    } else {
-        FLASH_TIMER_ARMED.store(false, Ordering::Release);
-        FLASH_PHASE_BLANK.store(false, Ordering::Release);
     }
     *BLANK_ICON.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -1097,7 +1140,8 @@ mod tests {
             app_name: Some("WeChat".into()),
             icon_url: None,
             mapped: true,
-            flashing: false,
+            icon_frame_key: None,
+            icon_blank: false,
         };
         assert_eq!(
             format_tooltip_for_locale(&titled, "A9457", anyremote_debug_client::UiLocale::ZhCn),
@@ -1140,10 +1184,39 @@ mod tests {
         assert_ne!(probed, wechat_a);
         assert!((MIRRORED_UID_BASE..=0x7FFF_FFFF).contains(&probed));
 
-        // Verify HICON construction succeeds cleanly for a 32x32 RGBA image.
-        let img = Image::new_owned([20u8, 140, 240, 255].repeat(32 * 32), 32, 32);
-        let owned = OwnedIcon::from_image(&img).expect("build Win32 HICON from RGBA");
-        drop(owned);
+        // Verify HICON construction and bounded per-icon LRU cache hit/eviction.
+        let make_icon = |rgb: [u8; 3]| {
+            let img = Image::new_owned([rgb[0], rgb[1], rgb[2], 255].repeat(16 * 16), 16, 16);
+            OwnedIcon::from_image(&img).expect("build Win32 HICON from RGBA")
+        };
+        let mut active = ActiveTray {
+            uid: wechat_a,
+            icon: make_icon([20, 140, 240]),
+            icon_cache: VecDeque::new(),
+            desired: DesiredTray {
+                stable_key: "b:k".into(),
+                uid_seed: wechat_a,
+                token: "t".into(),
+                tooltip: "WeChat".into(),
+                icon_url: None,
+                icon_frame_key: Some(1),
+                icon_blank: false,
+            },
+        };
+        let (raw1, ev) = active.insert_cached(1, make_icon([7, 193, 96]));
+        assert!(ev.is_none());
+        assert_eq!(active.touch_cached_raw(1), Some(raw1));
+        for k in 2..=(ICON_CACHE_PER_TRAY as u64 + 1) {
+            let _ = active.insert_cached(k, make_icon([k as u8 * 20, 80, 160]));
+        }
+        assert_eq!(active.icon_cache.len(), ICON_CACHE_PER_TRAY);
+        assert!(active.touch_cached_raw(1).is_none());
+        assert!(
+            active
+                .touch_cached_raw(ICON_CACHE_PER_TRAY as u64 + 1)
+                .is_some()
+        );
+        drop(active);
     }
 
     #[test]

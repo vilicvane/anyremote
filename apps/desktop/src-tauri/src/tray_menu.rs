@@ -138,6 +138,7 @@ enum PopupEntry {
         command: TrayCommand,
         label: String,
         font_face: &'static str,
+        checked: Option<bool>,
     },
     Separator,
 }
@@ -165,6 +166,7 @@ struct ThemeColors {
     press_bg: Rgba,
     sep: Rgba,
     fg: COLORREF,
+    fg_rgba: Rgba,
 }
 
 impl ThemeColors {
@@ -178,6 +180,7 @@ impl ThemeColors {
                 press_bg: Rgba::new(230, 230, 230, 255), // #E6E6E6 pressed
                 sep: Rgba::new(229, 229, 229, 255), // #E5E5E5 separator
                 fg: rgb(26, 26, 26),               // #1A1A1A
+                fg_rgba: Rgba::new(26, 26, 26, 255),
             }
         } else {
             Self {
@@ -188,6 +191,7 @@ impl ThemeColors {
                 press_bg: Rgba::new(51, 51, 51, 255), // #333333 pressed
                 sep: Rgba::new(66, 66, 66, 255), // #424242 separator
                 fg: rgb(255, 255, 255),         // #FFFFFF
+                fg_rgba: Rgba::new(255, 255, 255, 255),
             }
         }
     }
@@ -289,6 +293,50 @@ impl Surface {
             }
         }
     }
+
+    /// Draws an anti-aliased Fluent vector checkmark centered at `(cx, cy)` in
+    /// the dedicated menu check gutter (matching Win11 `ToggleMenuFlyoutItem`).
+    fn draw_checkmark(&mut self, cx: f32, cy: f32, scale: f32, c: Rgba) {
+        let a = (cx - 4.3 * scale, cy + 0.2 * scale);
+        let b = (cx - 1.3 * scale, cy + 3.2 * scale);
+        let d_pt = (cx + 4.5 * scale, cy - 3.1 * scale);
+        let half_stroke = (0.65 * scale).max(0.55);
+
+        let pad = (half_stroke + 2.0).ceil();
+        let min_x = ((a.0.min(b.0).min(d_pt.0) - pad).floor() as i32).max(0);
+        let max_x = ((a.0.max(b.0).max(d_pt.0) + pad).ceil() as i32).min(self.width as i32);
+        let min_y = ((a.1.min(b.1).min(d_pt.1) - pad).floor() as i32).max(0);
+        let max_y = ((a.1.max(b.1).max(d_pt.1) + pad).ceil() as i32).min(self.height as i32);
+
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..max_x {
+                let px = x as f32 + 0.5;
+                let dist =
+                    sd_segment((px, py), a, b).min(sd_segment((px, py), b, d_pt)) - half_stroke;
+                if dist < 0.75 {
+                    let cov = (0.75 - dist) / 1.5;
+                    self.blend_pixel(x, y, c, cov);
+                }
+            }
+        }
+    }
+}
+
+fn sd_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let pax = p.0 - a.0;
+    let pay = p.1 - a.1;
+    let bax = b.0 - a.0;
+    let bay = b.1 - a.1;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -312,6 +360,7 @@ struct PopupState {
     scale: f32,
     pad_px: i32,
     text_pad_x: i32,
+    check_gutter_px: i32,
     colors: ThemeColors,
     base_logfont: LOGFONTW,
     hovered: Option<usize>,
@@ -805,9 +854,19 @@ fn show_popup_at_cursor(snapshot: &TrayMenuSnapshot) -> Option<TrayCommand> {
 
     // Uniform 4 DIP outer padding -> concentric 4 DIP hover pills inside 8 DIP DWM corners.
     let pad_px = s(4.0).max(2);
-    let row_h = s(28.0);
+    let row_h = s(30.0);
     let sep_h = s(9.0);
     let text_pad_x = s(12.0);
+    let has_check_column = items.iter().any(|e| {
+        matches!(
+            e,
+            PopupEntry::Item {
+                checked: Some(_),
+                ..
+            }
+        )
+    });
+    let check_gutter_px = if has_check_column { s(24.0) } else { 0 };
     let min_w = s(128.0);
 
     let mut max_item_w = 0i32;
@@ -817,7 +876,7 @@ fn show_popup_at_cursor(snapshot: &TrayMenuSnapshot) -> Option<TrayCommand> {
         } = entry
         {
             let tw = measure_text_width(owner, label, &base_logfont, font_face) as i32;
-            max_item_w = max_item_w.max(text_pad_x * 2 + tw);
+            max_item_w = max_item_w.max(text_pad_x * 2 + check_gutter_px + tw);
         }
     }
     let menu_w = (pad_px * 2 + max_item_w).max(min_w);
@@ -858,6 +917,7 @@ fn show_popup_at_cursor(snapshot: &TrayMenuSnapshot) -> Option<TrayCommand> {
         scale,
         pad_px,
         text_pad_x,
+        check_gutter_px,
         colors,
         base_logfont,
         hovered: None,
@@ -1129,7 +1189,7 @@ fn paint_popup_menu(hwnd: HWND, state: &PopupState) {
                     let sep_y = (row.top + row.bottom) / 2;
                     surface.fill_rect_opaque(0, sep_y, w as i32, sep_y + 1, state.colors.sep);
                 }
-                PopupEntry::Item { .. } => {
+                PopupEntry::Item { checked, .. } => {
                     let is_pressed =
                         state.pressed == Some(row_idx) && state.hovered == Some(row_idx);
                     let is_hovered = state.hovered == Some(row_idx);
@@ -1147,6 +1207,11 @@ fn paint_popup_menu(hwnd: HWND, state: &PopupState) {
                             pill_r,
                             fill,
                         );
+                    }
+                    if *checked == Some(true) && state.check_gutter_px > 0 {
+                        let cx = (pad + state.text_pad_x) as f32 + 6.0 * state.scale;
+                        let cy = (row.top + row.bottom) as f32 * 0.5;
+                        surface.draw_checkmark(cx, cy, state.scale, state.colors.fg_rgba);
                     }
                 }
             }
@@ -1186,7 +1251,7 @@ fn paint_popup_menu(hwnd: HWND, state: &PopupState) {
         let _ = SetBkMode(mem_dc, TRANSPARENT);
         let _ = SetTextColor(mem_dc, state.colors.fg);
 
-        let text_left = pad + state.text_pad_x;
+        let text_left = pad + state.text_pad_x + state.check_gutter_px;
         let text_right = (w as i32 - pad - state.text_pad_x).max(text_left);
 
         for row in &state.rows {
@@ -1379,21 +1444,21 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
             command,
             label,
             font_face,
+            checked: None,
         });
         if remote.active
             && let Some(audio_allowed) = remote.audio_allowed
         {
             let name = truncate_remote_label(&remote.label);
-            let check = if audio_allowed { "✓ " } else { "" };
             let audio_label = if multi_remote {
                 match locale {
-                    UiLocale::En => format!("{check}Remote audio · {name}"),
-                    UiLocale::ZhCn => format!("{check}远端音频 · {name}"),
+                    UiLocale::En => format!("Remote audio · {name}"),
+                    UiLocale::ZhCn => format!("远端音频 · {name}"),
                 }
             } else {
                 match locale {
-                    UiLocale::En => format!("{check}Remote audio"),
-                    UiLocale::ZhCn => format!("{check}远端音频"),
+                    UiLocale::En => "Remote audio".to_owned(),
+                    UiLocale::ZhCn => "远端音频".to_owned(),
                 }
             };
             entries.push(PopupEntry::Item {
@@ -1403,26 +1468,26 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
                 },
                 label: audio_label,
                 font_face,
+                checked: Some(audio_allowed),
             });
         }
         if remote.active
             && let Some(mic) = remote.mic
         {
             let name = truncate_remote_label(&remote.label);
-            let check = if mic.allowed { "✓ " } else { "" };
             let mic_label = if multi_remote {
                 match (locale, mic.allowed && mic.capturing) {
-                    (UiLocale::En, true) => format!("{check}Forward microphone · {name} (Live)"),
-                    (UiLocale::En, false) => format!("{check}Forward microphone · {name}"),
-                    (UiLocale::ZhCn, true) => format!("{check}转发麦克风 · {name}（录音中）"),
-                    (UiLocale::ZhCn, false) => format!("{check}转发麦克风 · {name}"),
+                    (UiLocale::En, true) => format!("Forward microphone · {name} (Live)"),
+                    (UiLocale::En, false) => format!("Forward microphone · {name}"),
+                    (UiLocale::ZhCn, true) => format!("转发麦克风 · {name}（录音中）"),
+                    (UiLocale::ZhCn, false) => format!("转发麦克风 · {name}"),
                 }
             } else {
                 match (locale, mic.allowed && mic.capturing) {
-                    (UiLocale::En, true) => format!("{check}Forward microphone (Live)"),
-                    (UiLocale::En, false) => format!("{check}Forward microphone"),
-                    (UiLocale::ZhCn, true) => format!("{check}转发麦克风（录音中）"),
-                    (UiLocale::ZhCn, false) => format!("{check}转发麦克风"),
+                    (UiLocale::En, true) => "Forward microphone (Live)".to_owned(),
+                    (UiLocale::En, false) => "Forward microphone".to_owned(),
+                    (UiLocale::ZhCn, true) => "转发麦克风（录音中）".to_owned(),
+                    (UiLocale::ZhCn, false) => "转发麦克风".to_owned(),
                 }
             };
             entries.push(PopupEntry::Item {
@@ -1432,6 +1497,7 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
                 },
                 label: mic_label,
                 font_face,
+                checked: Some(mic.allowed),
             });
         }
     }
@@ -1445,6 +1511,7 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
                 UiLocale::ZhCn => "全部断开".to_owned(),
             },
             font_face,
+            checked: None,
         });
     }
 
@@ -1456,6 +1523,7 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
                 UiLocale::ZhCn => "断开本机被控".to_owned(),
             },
             font_face,
+            checked: None,
         });
     }
 
@@ -1471,11 +1539,13 @@ fn menu_entries(locale: UiLocale, snapshot: &TrayMenuSnapshot) -> Vec<PopupEntry
         command: TrayCommand::OpenSettings,
         label: settings.to_owned(),
         font_face,
+        checked: None,
     });
     entries.push(PopupEntry::Item {
         command: TrayCommand::Quit,
         label: quit.to_owned(),
         font_face,
+        checked: None,
     });
     entries
 }
@@ -1515,11 +1585,13 @@ mod tests {
                     command: TrayCommand::OpenSettings,
                     label: "设置...".into(),
                     font_face: "Microsoft YaHei UI",
+                    checked: None,
                 },
                 PopupEntry::Item {
                     command: TrayCommand::Quit,
                     label: "退出".into(),
                     font_face: "Microsoft YaHei UI",
+                    checked: None,
                 },
             ]
         );
@@ -1538,6 +1610,7 @@ mod tests {
                 command: TrayCommand::ConnectRemote("r1".into()),
                 label: "连接".into(),
                 font_face: "Microsoft YaHei UI",
+                checked: None,
             }
         );
         assert_eq!(zh_off[1], PopupEntry::Separator);
@@ -1549,6 +1622,7 @@ mod tests {
                 command: TrayCommand::ConnectRemote("r1".into()),
                 label: "Connect".into(),
                 font_face: "Segoe UI",
+                checked: None,
             }
         );
 
@@ -1563,6 +1637,7 @@ mod tests {
                 command: TrayCommand::DisconnectRemote("r1".into()),
                 label: "Disconnect".into(),
                 font_face: "Segoe UI",
+                checked: None,
             }
         );
     }
@@ -1581,6 +1656,7 @@ mod tests {
                 command: TrayCommand::DisconnectRemote("r1".into()),
                 label: "Disconnect Work PC".into(),
                 font_face: "Segoe UI",
+                checked: None,
             }
         );
         assert_eq!(
@@ -1589,6 +1665,7 @@ mod tests {
                 command: TrayCommand::ConnectRemote("r2".into()),
                 label: "Connect Studio".into(),
                 font_face: "Segoe UI",
+                checked: None,
             }
         );
         assert_eq!(en_mixed[2], PopupEntry::Separator);
@@ -1663,6 +1740,7 @@ mod tests {
             scale: 1.0,
             pad_px: 4,
             text_pad_x: 12,
+            check_gutter_px: 0,
             colors: ThemeColors::fluent(false),
             base_logfont: LOGFONTW::default(),
             hovered: None,
@@ -1692,5 +1770,67 @@ mod tests {
         state.activate_row(3);
         assert_eq!(state.chosen, Some(TrayCommand::Quit));
         assert!(state.done);
+    }
+
+    #[test]
+    fn toggle_items_use_native_check_column_without_unicode_glyph_prefix() {
+        let snap = TrayMenuSnapshot {
+            remotes: vec![TrayRemoteItem {
+                id: "r1".into(),
+                label: "Station".into(),
+                active: true,
+                audio_allowed: Some(true),
+                mic: Some(TrayRemoteMic {
+                    allowed: false,
+                    capturing: false,
+                }),
+            }],
+            local_server_connected: false,
+        };
+        let entries = menu_entries(UiLocale::En, &snap);
+        assert_eq!(
+            entries[1],
+            PopupEntry::Item {
+                command: TrayCommand::ToggleRemoteAudio {
+                    id: "r1".into(),
+                    enabled: false,
+                },
+                label: "Remote audio".into(),
+                font_face: "Segoe UI",
+                checked: Some(true),
+            }
+        );
+        assert_eq!(
+            entries[2],
+            PopupEntry::Item {
+                command: TrayCommand::ToggleRemoteMicrophone {
+                    id: "r1".into(),
+                    enabled: true,
+                },
+                label: "Forward microphone".into(),
+                font_face: "Segoe UI",
+                checked: Some(false),
+            }
+        );
+        assert!(entries.iter().all(|entry| match entry {
+            PopupEntry::Item { label, .. } => !label.contains('✓'),
+            PopupEntry::Separator => true,
+        }));
+
+        // Verify vector checkmark paints anti-aliased foreground strokes cleanly.
+        let mut surface = Surface::new(32, 32);
+        let bg = Rgba::new(44, 44, 44, 255);
+        surface.clear(bg);
+        surface.draw_checkmark(16.0, 16.0, 1.5, Rgba::new(255, 255, 255, 255));
+        let lit = surface
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[2] > 180)
+            .count();
+        assert!(lit >= 12, "expected crisp checkmark pixels, got {lit}");
+        // Outer corner remains untouched background.
+        assert_eq!(&surface.bgra[0..4], &[44, 44, 44, 255]);
     }
 }

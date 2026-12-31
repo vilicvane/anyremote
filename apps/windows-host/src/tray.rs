@@ -13,11 +13,13 @@
 //!   `Shell_TrayWnd`, and their original `IsPromoted` state is restored
 //!   immediately upon unwatch, authority loss, disconnect, or host shutdown.
 
-use crate::app_identity::{
-    executable_friendly_name, process_aumid, sanitize_app_name, taskbar_group_id,
+use crate::{
+    app_identity::{executable_friendly_name, process_aumid, sanitize_app_name, taskbar_group_id},
+    tray_wgc::{self, TaskbarFrameStrip, TaskbarWatcher},
 };
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_session::{RequestId, TrayIconAction, TrayIconInfo};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ffi::OsStr,
@@ -96,16 +98,14 @@ const NOTIFY_ICON_SETTINGS_SUBKEY: &str = r"Control Panel\NotifyIconSettings";
 const EXPLORER_CHEVRON_GUID: &str = "{7820AE78-23E3-4229-82C1-E41CB67D5B9C}";
 const MAX_TRAY_ICONS: usize = 64;
 const MAX_PNG_BYTES: usize = 65_536;
-/// Bounded liveness and promoted-tooltip refresh interval while at least one
-/// tray icon is actively watched/mapped by a remote client (`NIM_DELETE` and
-/// in-place `NIM_MODIFY` text updates do not always touch
-/// `HKCU\Control Panel\NotifyIconSettings`). Chosen coprime to typical 500 ms /
-/// 1 000 ms notification-blink periods (e.g. WeChat/QQ) so live taskbar samples
-/// sweep across blink phases instead of phase-locking on one half-cycle.
-const WATCHED_POLL_INTERVAL_MS: u32 = 4_300;
-/// Delay before confirming that a previously flashing tray icon has returned to
-/// a steady visible state (one half-cycle of a standard ~500 ms taskbar blink).
-const FLASH_CONFIRM_DELAY: Duration = Duration::from_millis(500);
+/// Fallback liveness/artwork refresh interval when watched tray icons cannot
+/// use event-driven borderless WGC (e.g. Windows 10 builds < 20348). On Windows
+/// 11+, promoted tray icon visuals and `NIM_DELETE` are event-driven via WGC.
+const WATCHED_FALLBACK_POLL_INTERVAL_MS: u32 = 5_000;
+/// Maximum cached distinct live artwork frames kept per tray icon for
+/// content-addressed frame deduplication (covers blank-blink, two-frame swaps,
+/// and multi-frame animated spinners without re-encoding or re-sending PNGs).
+const TRAY_FRAME_CACHE_PER_ICON: usize = 8;
 /// Coarse background safety check when a client is connected but has zero
 /// tray icons mapped (explicit `ListTrayIcons`, `RegNotifyChangeKeyValue`, and
 /// debounced window open/close activity still refresh promptly); disconnected
@@ -573,68 +573,34 @@ struct LiveIcon {
     initial_tip: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FlashState {
-    /// When set, a flashing icon sampled visible once and is scheduled for one
-    /// opposite-half-cycle verification before clearing `flashing`.
-    confirm_stop_at: Option<Instant>,
+struct CachedVisualFrame {
+    key: u64,
+    icon_px: usize,
+    rgba: Vec<u8>,
+    png: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlashSampleKind {
-    Blank,
-    Unchanged,
-    Updated,
-    Skip,
+fn frame_key_for_png(png: &[u8]) -> u64 {
+    let digest = Sha256::digest(png);
+    let raw = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    raw | 1
 }
 
-fn update_flash_state(
-    prev: Option<FlashState>,
-    sample: FlashSampleKind,
-    now: Instant,
-) -> (Option<FlashState>, bool) {
-    match sample {
-        FlashSampleKind::Blank => (
-            Some(FlashState {
-                confirm_stop_at: None,
-            }),
-            true,
-        ),
-        FlashSampleKind::Unchanged => match prev {
-            None => (None, false),
-            Some(FlashState {
-                confirm_stop_at: None,
-            }) => (
-                Some(FlashState {
-                    confirm_stop_at: Some(now + FLASH_CONFIRM_DELAY),
-                }),
-                true,
-            ),
-            Some(FlashState {
-                confirm_stop_at: Some(deadline),
-            }) if now < deadline => (
-                Some(FlashState {
-                    confirm_stop_at: Some(deadline),
-                }),
-                true,
-            ),
-            Some(FlashState {
-                confirm_stop_at: Some(_),
-            }) => (None, false),
-        },
-        FlashSampleKind::Updated => (None, false),
-        FlashSampleKind::Skip => match prev {
-            Some(FlashState {
-                confirm_stop_at: Some(deadline),
-            }) if now >= deadline => (
-                Some(FlashState {
-                    confirm_stop_at: None,
-                }),
-                true,
-            ),
-            other => (other, other.is_some()),
-        },
+/// Touches `key` in a bounded MRU queue (`back` = newest). Returns `true` if
+/// `key` was already present in the cache.
+fn lru_touch_key(cache: &mut VecDeque<u64>, key: u64, cap: usize) -> bool {
+    if let Some(pos) = cache.iter().position(|&k| k == key) {
+        cache.remove(pos);
+        cache.push_back(key);
+        return true;
     }
+    if cache.len() >= cap {
+        cache.pop_front();
+    }
+    cache.push_back(key);
+    false
 }
 
 struct WorkerState {
@@ -647,13 +613,16 @@ struct WorkerState {
     /// Last verified `(hwnd, uid)` per non-GUID `icon_id` so full rescans probe
     /// the live HWND first instead of fanning out across every `HWND_MESSAGE`.
     known_hwnds: HashMap<String, (isize, u32)>,
-    /// Last live-matted `(icon_px, rgba, png_bytes)` per promoted `icon_id` so
-    /// minor taskbar acrylic drift or transient hover pills do not churn PNGs.
-    live_icon_cache: HashMap<String, (usize, Vec<u8>, Vec<u8>)>,
-    /// Promoted icons currently flashing (alternating with a blank `HICON` on
-    /// the host taskbar), tracked so clients mirror the blink natively without
-    /// ever receiving an all-blank PNG.
-    flashing_icons: HashMap<String, FlashState>,
+    /// Bounded per-icon cache of recently matted live frames so cycling
+    /// animations and taskbar acrylic micro-drift avoid re-encoding PNGs.
+    live_icon_frames: HashMap<String, VecDeque<CachedVisualFrame>>,
+    /// Frame keys already transmitted to currently connected clients (per icon,
+    /// LRU-bounded to `TRAY_FRAME_CACHE_PER_ICON`) so repeating frames omit PNG
+    /// bytes on the wire.
+    sent_frame_keys: HashMap<String, VecDeque<u64>>,
+    /// Event-driven WGC taskbar watcher (Windows 11+, alive only while watched
+    /// tray icons are active).
+    wgc_watcher: Option<TaskbarWatcher>,
     /// Live icons discovered by the most recent scan, reused by periodic
     /// liveness/tooltip polls to avoid full registry + window enumeration.
     known_live: Vec<LiveIcon>,
@@ -741,11 +710,80 @@ impl WorkerState {
             .min()
     }
 
-    fn next_flash_confirm(&self) -> Option<Instant> {
-        self.flashing_icons
-            .values()
-            .filter_map(|state| state.confirm_stop_at)
-            .min()
+    fn sync_wgc_watcher(&mut self, observer_wake: &Arc<OwnedHandle>) {
+        let watched = self.active_watch_union();
+        let want = !self.connected.is_empty()
+            && !watched.is_empty()
+            && tray_wgc::supports_borderless_wgc();
+        if !want {
+            self.wgc_watcher = None;
+            return;
+        }
+        if self.wgc_watcher.is_none() {
+            self.wgc_watcher = TaskbarWatcher::start(Arc::clone(observer_wake)).ok();
+        }
+        if let Some(watcher) = self.wgc_watcher.as_ref() {
+            let chevron = explorer_chevron_rect();
+            let rects: Vec<RECT> = self
+                .known_live
+                .iter()
+                .filter(|icon| {
+                    watched.contains(&icon.info.icon_id)
+                        && icon.is_promoted == Some(1)
+                        && is_distinct_tray_rect(icon.rect, chevron)
+                })
+                .map(|icon| icon.tile_rect.unwrap_or(icon.rect))
+                .collect();
+            watcher.set_watched_rects(rects);
+        }
+    }
+
+    fn has_dirty_wgc_strip(&self) -> bool {
+        self.wgc_watcher
+            .as_ref()
+            .is_some_and(TaskbarWatcher::has_dirty)
+    }
+
+    fn take_dirty_wgc_strip(&self) -> Option<TaskbarFrameStrip> {
+        self.wgc_watcher
+            .as_ref()
+            .and_then(TaskbarWatcher::take_dirty)
+    }
+
+    /// Applies an event-driven WGC taskbar frame strip directly to `known_live`
+    /// without full registry/window enumeration or `PrintWindow`.
+    fn apply_wgc_strip(&mut self, strip: &TaskbarFrameStrip) -> (Vec<LiveIcon>, bool) {
+        if self.known_live.is_empty() {
+            return (Vec::new(), false);
+        }
+        let watched = self.active_watch_union();
+        let mut geometry_changed = false;
+        let mut next = Vec::with_capacity(self.known_live.len());
+        for mut icon in self.known_live.iter().cloned() {
+            if watched.contains(&icon.info.icon_id) && icon.is_promoted == Some(1) {
+                let Some(rect) = probe_live_icon_rect(icon.probe) else {
+                    self.known_hwnds.remove(&icon.info.icon_id);
+                    geometry_changed = true;
+                    continue;
+                };
+                if rect != icon.rect {
+                    let dx = rect.left - icon.rect.left;
+                    let dy = rect.top - icon.rect.top;
+                    icon.rect = rect;
+                    if let Some(tile) = icon.tile_rect.as_mut() {
+                        tile.left += dx;
+                        tile.right += dx;
+                        tile.top += dy;
+                        tile.bottom += dy;
+                    }
+                    geometry_changed = true;
+                }
+            }
+            next.push(icon);
+        }
+        self.apply_live_taskbar_strip(&mut next, strip, true);
+        self.known_live = next.clone();
+        (next, geometry_changed)
     }
 
     fn restore_all_promotions(&mut self) {
@@ -824,9 +862,8 @@ impl WorkerState {
         if include_uia_tooltips {
             self.apply_live_taskbar_icons(&mut next);
         } else {
-            self.flashing_icons.clear();
             for icon in &mut next {
-                icon.info.flashing = false;
+                icon.info.icon_blank = false;
             }
         }
         self.known_live = next.clone();
@@ -834,132 +871,145 @@ impl WorkerState {
     }
 
     fn apply_live_taskbar_icons(&mut self, icons: &mut [LiveIcon]) {
-        let now = Instant::now();
-        let live_ids: BTreeSet<&str> = icons.iter().map(|i| i.info.icon_id.as_str()).collect();
-        self.live_icon_cache
-            .retain(|id, _| live_ids.contains(id.as_str()));
-        self.flashing_icons
-            .retain(|id, _| live_ids.contains(id.as_str()));
-
+        if let Some(watcher) = self.wgc_watcher.as_ref() {
+            if let Some(strip) = watcher.peek_latest() {
+                self.apply_live_taskbar_strip(icons, &strip, true);
+            } else {
+                // Watcher just started and has not received WGC frame #1 yet;
+                // retain cached artwork until the first event-driven frame arrives.
+                self.retain_live_caches(icons);
+            }
+            return;
+        }
         let chevron = explorer_chevron_rect();
         if !icons
             .iter()
             .any(|i| i.is_promoted == Some(1) && is_distinct_tray_rect(i.rect, chevron))
         {
-            self.flashing_icons.clear();
+            self.retain_live_caches(icons);
             for icon in icons.iter_mut() {
-                icon.info.flashing = false;
+                icon.info.icon_blank = false;
             }
             return;
         }
         let Some(capture) = TaskbarCapture::capture() else {
-            for icon in icons.iter_mut() {
-                let prev = self.flashing_icons.get(&icon.info.icon_id).copied();
-                let (next_state, flashing) = update_flash_state(prev, FlashSampleKind::Skip, now);
-                if let Some(st) = next_state {
-                    self.flashing_icons.insert(icon.info.icon_id.clone(), st);
-                } else {
-                    self.flashing_icons.remove(&icon.info.icon_id);
-                }
-                icon.info.flashing = flashing;
-                if let Some((_, _, cached_png)) = self.live_icon_cache.get(&icon.info.icon_id) {
-                    icon.info.icon_png = Some(cached_png.clone());
-                }
-            }
+            self.retain_live_caches(icons);
             return;
         };
-        let icon_px = ((16 * capture.dpi) / 96).clamp(16, 64) as usize;
+        let strip = TaskbarFrameStrip {
+            rect: capture.rect,
+            dpi: capture.dpi,
+            width: capture.width,
+            height: capture.height,
+            bgra: capture.bgra,
+        };
+        // Non-WGC PrintWindow fallback (e.g. Win10) does not observe real-time
+        // blink edges, so never publish blank frames that could linger between polls.
+        self.apply_live_taskbar_strip(icons, &strip, false);
+    }
+
+    fn retain_live_caches(&mut self, icons: &[LiveIcon]) {
+        let live_ids: BTreeSet<&str> = icons.iter().map(|i| i.info.icon_id.as_str()).collect();
+        self.live_icon_frames
+            .retain(|id, _| live_ids.contains(id.as_str()));
+        self.sent_frame_keys
+            .retain(|id, _| live_ids.contains(id.as_str()));
+    }
+
+    fn apply_live_taskbar_strip(
+        &mut self,
+        icons: &mut [LiveIcon],
+        strip: &TaskbarFrameStrip,
+        allow_blank_frame: bool,
+    ) {
+        self.retain_live_caches(icons);
+        let chevron = explorer_chevron_rect();
+        let icon_px = ((16 * strip.dpi) / 96).clamp(16, 64) as usize;
 
         for icon in icons.iter_mut() {
             if icon.is_promoted != Some(1) || !is_distinct_tray_rect(icon.rect, chevron) {
-                self.flashing_icons.remove(&icon.info.icon_id);
-                icon.info.flashing = false;
+                icon.info.icon_blank = false;
                 continue;
             }
-            let prev_flash = self.flashing_icons.get(&icon.info.icon_id).copied();
             let tile = icon.tile_rect.unwrap_or(icon.rect);
-            let tx = tile.left - capture.rect.left;
-            let ty = tile.top - capture.rect.top;
+            let tx = tile.left - strip.rect.left;
+            let ty = tile.top - strip.rect.top;
             let tw = tile.right - tile.left;
             let th = tile.bottom - tile.top;
             if tx < 0
                 || ty < 0
                 || tw <= 0
                 || th <= 0
-                || (tx + tw) as u32 > capture.width
-                || (ty + th) as u32 > capture.height
+                || (tx + tw) as u32 > strip.width
+                || (ty + th) as u32 > strip.height
             {
-                let (next_state, flashing) =
-                    update_flash_state(prev_flash, FlashSampleKind::Skip, now);
-                if let Some(st) = next_state {
-                    self.flashing_icons.insert(icon.info.icon_id.clone(), st);
-                } else {
-                    self.flashing_icons.remove(&icon.info.icon_id);
-                }
-                icon.info.flashing = flashing;
-                if let Some((_, _, cached_png)) = self.live_icon_cache.get(&icon.info.icon_id) {
-                    icon.info.icon_png = Some(cached_png.clone());
+                if let Some(latest) = self
+                    .live_icon_frames
+                    .get(&icon.info.icon_id)
+                    .and_then(VecDeque::back)
+                {
+                    icon.info.icon_png = Some(latest.png.clone());
+                    icon.info.icon_frame_key = Some(latest.key);
                 }
                 continue;
             }
             let snapshot = icon.snapshot_png.as_deref().and_then(decode_rgba_png);
             let sample = extract_live_icon_rgba(
-                &capture.bgra,
-                capture.width as usize,
-                capture.height as usize,
+                &strip.bgra,
+                strip.width as usize,
+                strip.height as usize,
                 [tx as usize, ty as usize, tw as usize, th as usize],
                 icon_px,
                 snapshot.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())),
             );
-            let flash_kind = match sample {
+            match sample {
                 LiveIconSample::Skip => {
-                    if let Some((_, _, cached_png)) = self.live_icon_cache.get(&icon.info.icon_id) {
-                        icon.info.icon_png = Some(cached_png.clone());
-                    }
-                    FlashSampleKind::Skip
+                    // Hover pill or transient taskbar animation: keep current artwork.
                 }
                 LiveIconSample::Blank => {
-                    // Never publish an all-transparent PNG during an app's blank
-                    // blink half-cycle; preserve visible artwork and flag flashing.
-                    if let Some((_, _, cached_png)) = self.live_icon_cache.get(&icon.info.icon_id) {
-                        icon.info.icon_png = Some(cached_png.clone());
-                    } else {
+                    // Preserve non-blank visible artwork for UI lists; mirror
+                    // blank state natively only on the event-driven WGC path.
+                    if icon.info.icon_png.is_none() {
                         icon.info.icon_png = icon.snapshot_png.clone();
+                        icon.info.icon_frame_key =
+                            icon.snapshot_png.as_deref().map(frame_key_for_png);
                     }
-                    FlashSampleKind::Blank
+                    icon.info.icon_blank = allow_blank_frame;
                 }
                 LiveIconSample::Unchanged => {
-                    self.live_icon_cache.remove(&icon.info.icon_id);
+                    icon.info.icon_blank = false;
                     icon.info.icon_png = icon.snapshot_png.clone();
-                    FlashSampleKind::Unchanged
+                    icon.info.icon_frame_key = icon.snapshot_png.as_deref().map(frame_key_for_png);
                 }
                 LiveIconSample::Updated(rgba) => {
-                    if let Some((cached_px, cached_rgba, cached_png)) =
-                        self.live_icon_cache.get(&icon.info.icon_id)
-                        && *cached_px == icon_px
-                        && rgba_materially_same(cached_rgba, &rgba)
-                    {
-                        icon.info.icon_png = Some(cached_png.clone());
-                        FlashSampleKind::Unchanged
-                    } else {
-                        if let Some(png_bytes) = encode_rgba_png(icon_px as u32, &rgba) {
-                            self.live_icon_cache.insert(
-                                icon.info.icon_id.clone(),
-                                (icon_px, rgba, png_bytes.clone()),
-                            );
-                            icon.info.icon_png = Some(png_bytes);
+                    icon.info.icon_blank = false;
+                    let cache = self
+                        .live_icon_frames
+                        .entry(icon.info.icon_id.clone())
+                        .or_default();
+                    if let Some(pos) = cache.iter().position(|entry| {
+                        entry.icon_px == icon_px && rgba_materially_same(&entry.rgba, &rgba)
+                    }) {
+                        let entry = cache.remove(pos).expect("matched cache index");
+                        icon.info.icon_png = Some(entry.png.clone());
+                        icon.info.icon_frame_key = Some(entry.key);
+                        cache.push_back(entry);
+                    } else if let Some(png_bytes) = encode_rgba_png(icon_px as u32, &rgba) {
+                        let key = frame_key_for_png(&png_bytes);
+                        if cache.len() >= TRAY_FRAME_CACHE_PER_ICON {
+                            cache.pop_front();
                         }
-                        FlashSampleKind::Updated
+                        cache.push_back(CachedVisualFrame {
+                            key,
+                            icon_px,
+                            rgba,
+                            png: png_bytes.clone(),
+                        });
+                        icon.info.icon_png = Some(png_bytes);
+                        icon.info.icon_frame_key = Some(key);
                     }
                 }
-            };
-            let (next_state, flashing) = update_flash_state(prev_flash, flash_kind, now);
-            if let Some(st) = next_state {
-                self.flashing_icons.insert(icon.info.icon_id.clone(), st);
-            } else {
-                self.flashing_icons.remove(&icon.info.icon_id);
             }
-            icon.info.flashing = flashing;
         }
     }
 }
@@ -1263,8 +1313,9 @@ fn run_worker(
         promotions,
         friendly_name_cache: HashMap::new(),
         known_hwnds: HashMap::new(),
-        live_icon_cache: HashMap::new(),
-        flashing_icons: HashMap::new(),
+        live_icon_frames: HashMap::new(),
+        sent_frame_keys: HashMap::new(),
+        wgc_watcher: None,
         known_live: Vec::new(),
         last_published: None,
         uia,
@@ -1336,6 +1387,7 @@ fn run_worker(
                 }
                 WorkerCommand::Connect(conn) => {
                     state.connected.insert(conn);
+                    state.sent_frame_keys.clear();
                     need_scan = true;
                 }
                 WorkerCommand::Disconnect(conn) => {
@@ -1345,6 +1397,7 @@ fn run_worker(
                     }
                     if state.connected.is_empty() {
                         pending_activity_at = None;
+                        state.sent_frame_keys.clear();
                     }
                 }
                 WorkerCommand::NotifyActivity => {
@@ -1366,6 +1419,7 @@ fn run_worker(
                     last_scan_at = Some(now);
                     last_full_scan_at = Some(now);
                     pending_activity_at = None;
+                    record_listed_frame_keys(&mut state.sent_frame_keys, &icons);
                     state.last_published = Some(icons.clone());
                     outcomes.push(TrayOutcome::Listed {
                         connection,
@@ -1391,8 +1445,12 @@ fn run_worker(
                     last_scan_at = Some(now);
                     last_full_scan_at = Some(now);
                     pending_activity_at = None;
-                    let delta =
-                        diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons);
+                    let delta = diff_tray_icons_for_broadcast(
+                        state.last_published.as_deref(),
+                        &icons,
+                        &mut state.sent_frame_keys,
+                    );
+                    record_listed_frame_keys(&mut state.sent_frame_keys, &icons);
                     state.last_published = Some(icons.clone());
                     outcomes.push(TrayOutcome::Listed {
                         connection,
@@ -1423,25 +1481,43 @@ fn run_worker(
             last_scan_at = Some(now);
             last_full_scan_at = Some(now);
             pending_activity_at = None;
-            if let Some(delta_icons) =
-                diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
-            {
+            if let Some(delta_icons) = diff_tray_icons_for_broadcast(
+                state.last_published.as_deref(),
+                &icons,
+                &mut state.sent_frame_keys,
+            ) {
+                state.last_published = Some(icons);
+                outcomes.push(TrayOutcome::Changed { icons: delta_icons });
+            }
+        } else if !state.connected.is_empty()
+            && let Some(strip) = state.take_dirty_wgc_strip()
+        {
+            let (live, geometry_changed) = state.apply_wgc_strip(&strip);
+            let icons: Vec<TrayIconInfo> = live.into_iter().map(|i| i.info).collect();
+            if geometry_changed {
+                state.sync_wgc_watcher(&wake_event);
+            }
+            if let Some(delta_icons) = diff_tray_icons_for_broadcast(
+                state.last_published.as_deref(),
+                &icons,
+                &mut state.sent_frame_keys,
+            ) {
                 state.last_published = Some(icons);
                 outcomes.push(TrayOutcome::Changed { icons: delta_icons });
             }
         }
+        state.sync_wgc_watcher(&wake_event);
         push_outcomes(outcomes, state.last_published.as_deref(), &state.known_live);
 
         {
             let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.inbox.is_empty() {
+            if !guard.inbox.is_empty() || state.has_dirty_wgc_strip() {
                 continue;
             }
         }
 
         let now = Instant::now();
         let next_deferred = state.next_deferred_unpromote();
-        let next_flash_confirm = state.next_flash_confirm();
         let timeout = if state.connected.is_empty() {
             next_deferred.map_or(INFINITE, |due| {
                 due.saturating_duration_since(now)
@@ -1450,12 +1526,12 @@ fn run_worker(
                     .max(1) as u32
             })
         } else {
-            let poll_ms = if has_watched {
-                WATCHED_POLL_INTERVAL_MS
+            let poll_ms = if has_watched && state.wgc_watcher.is_none() {
+                WATCHED_FALLBACK_POLL_INTERVAL_MS
             } else {
                 IDLE_CONNECTED_POLL_INTERVAL_MS
             };
-            let earliest = [pending_activity_at, next_deferred, next_flash_confirm]
+            let earliest = [pending_activity_at, next_deferred]
                 .into_iter()
                 .flatten()
                 .min();
@@ -1495,9 +1571,12 @@ fn run_worker(
                 last_scan_at = Some(now);
                 last_full_scan_at = Some(now);
                 pending_activity_at = None;
-                if let Some(delta_icons) =
-                    diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
-                {
+                state.sync_wgc_watcher(&wake_event);
+                if let Some(delta_icons) = diff_tray_icons_for_broadcast(
+                    state.last_published.as_deref(),
+                    &icons,
+                    &mut state.sent_frame_keys,
+                ) {
                     state.last_published = Some(icons);
                     push_outcomes(
                         vec![TrayOutcome::Changed { icons: delta_icons }],
@@ -1522,9 +1601,12 @@ fn run_worker(
             .map(|i| i.info)
             .collect();
             last_scan_at = Some(now);
-            if let Some(delta_icons) =
-                diff_tray_icons_for_broadcast(state.last_published.as_deref(), &icons)
-            {
+            state.sync_wgc_watcher(&wake_event);
+            if let Some(delta_icons) = diff_tray_icons_for_broadcast(
+                state.last_published.as_deref(),
+                &icons,
+                &mut state.sent_frame_keys,
+            ) {
                 state.last_published = Some(icons);
                 push_outcomes(
                     vec![TrayOutcome::Changed { icons: delta_icons }],
@@ -1573,14 +1655,33 @@ fn select_root_process_id(owner_pids: &[u32]) -> Option<u32> {
     Some(best.1)
 }
 
+fn record_listed_frame_keys(
+    sent_frame_keys: &mut HashMap<String, VecDeque<u64>>,
+    icons: &[TrayIconInfo],
+) {
+    for icon in icons {
+        if let Some(key) = icon.icon_frame_key
+            && icon.icon_png.is_some()
+        {
+            lru_touch_key(
+                sent_frame_keys.entry(icon.icon_id.clone()).or_default(),
+                key,
+                TRAY_FRAME_CACHE_PER_ICON,
+            );
+        }
+    }
+}
+
 fn diff_tray_icons_for_broadcast(
     previous: Option<&[TrayIconInfo]>,
     current: &[TrayIconInfo],
+    sent_frame_keys: &mut HashMap<String, VecDeque<u64>>,
 ) -> Option<Vec<TrayIconInfo>> {
     if previous == Some(current) {
         return None;
     }
     let Some(prev) = previous else {
+        record_listed_frame_keys(sent_frame_keys, current);
         return Some(current.to_vec());
     };
     let prev_png: HashMap<&str, &[u8]> = prev
@@ -1595,7 +1696,21 @@ fn diff_tray_icons_for_broadcast(
         .iter()
         .map(|icon| {
             let mut item = icon.clone();
-            if let Some(cur_png) = icon.icon_png.as_deref()
+            if icon.icon_blank {
+                item.icon_png = None;
+                item.icon_png_unchanged = true;
+            } else if let Some(key) = icon.icon_frame_key {
+                if icon.icon_png.is_some()
+                    && lru_touch_key(
+                        sent_frame_keys.entry(icon.icon_id.clone()).or_default(),
+                        key,
+                        TRAY_FRAME_CACHE_PER_ICON,
+                    )
+                {
+                    item.icon_png = None;
+                    item.icon_png_unchanged = true;
+                }
+            } else if let Some(cur_png) = icon.icon_png.as_deref()
                 && prev_png.get(icon.icon_id.as_str()).copied() == Some(cur_png)
             {
                 item.icon_png = None;
@@ -1945,6 +2060,7 @@ fn scan_live_icons(
 
         let process_id = select_root_process_id(&owner_pids);
 
+        let snapshot_key = icon_png.as_deref().map(frame_key_for_png);
         let candidate = LiveIcon {
             snapshot_png: icon_png.clone(),
             info: TrayIconInfo {
@@ -1955,7 +2071,8 @@ fn scan_live_icons(
                 process_id,
                 icon_png,
                 icon_png_unchanged: false,
-                flashing: false,
+                icon_frame_key: snapshot_key,
+                icon_blank: false,
             },
             rect,
             tile_rect,
@@ -3292,71 +3409,63 @@ mod tests {
     }
 
     #[test]
-    fn flash_state_machine_requires_two_phase_confirmation_before_stopping() {
-        let t0 = Instant::now();
-        // 1. Blank frame starts flashing immediately.
-        let (st, flashing) = update_flash_state(None, FlashSampleKind::Blank, t0);
-        assert!(flashing);
-        assert_eq!(
-            st,
-            Some(FlashState {
-                confirm_stop_at: None
-            })
-        );
+    fn content_addressed_tray_diff_omits_png_on_cached_frame_revisits_and_blank_frames() {
+        let png_a = vec![1u8, 2, 3, 4];
+        let png_b = vec![5u8, 6, 7, 8];
+        let key_a = frame_key_for_png(&png_a);
+        let key_b = frame_key_for_png(&png_b);
+        assert_ne!(key_a, key_b);
 
-        // 2. First visible Unchanged sample arms a 500ms opposite-half-cycle check while staying flashing.
-        let t1 = t0 + Duration::from_millis(4300);
-        let (st, flashing) = update_flash_state(st, FlashSampleKind::Unchanged, t1);
-        assert!(flashing);
-        assert_eq!(
-            st,
-            Some(FlashState {
-                confirm_stop_at: Some(t1 + FLASH_CONFIRM_DELAY)
-            })
-        );
+        let make = |png: &[u8], key: u64, blank: bool| TrayIconInfo {
+            icon_id: "wechat".into(),
+            title: "WeChat".into(),
+            app_name: Some("WeChat".into()),
+            app_group_id: None,
+            process_id: Some(100),
+            icon_png: Some(png.to_vec()),
+            icon_png_unchanged: false,
+            icon_frame_key: Some(key),
+            icon_blank: blank,
+        };
 
-        // 3. Another Blank during/at confirmation cancels stop confirmation and keeps flashing.
-        let t2 = t1 + FLASH_CONFIRM_DELAY;
-        let (st, flashing) = update_flash_state(st, FlashSampleKind::Blank, t2);
-        assert!(flashing);
-        assert_eq!(
-            st,
-            Some(FlashState {
-                confirm_stop_at: None
-            })
-        );
+        let mut sent = HashMap::new();
+        // 1. Initial publish sends full PNG for frame A and records key_a.
+        let s0 = vec![make(&png_a, key_a, false)];
+        let d0 = diff_tray_icons_for_broadcast(None, &s0, &mut sent).unwrap();
+        assert_eq!(d0[0].icon_png.as_deref(), Some(png_a.as_slice()));
+        assert!(!d0[0].icon_blank);
 
-        // 4. Two consecutive visible Unchanged samples >= 500ms apart confirm flashing stopped.
-        let t3 = t2 + Duration::from_millis(4300);
-        let (st, flashing) = update_flash_state(st, FlashSampleKind::Unchanged, t3);
-        assert!(flashing);
-        let (st, flashing) = update_flash_state(
-            st,
-            FlashSampleKind::Unchanged,
-            t3 + Duration::from_millis(200),
-        );
-        assert!(flashing);
-        let (st, flashing) =
-            update_flash_state(st, FlashSampleKind::Unchanged, t3 + FLASH_CONFIRM_DELAY);
-        assert!(!flashing);
-        assert_eq!(st, None);
+        // 2. Blank half-cycle sends icon_blank=true with ZERO PNG bytes.
+        let s1 = vec![make(&png_a, key_a, true)];
+        let d1 = diff_tray_icons_for_broadcast(Some(&s0), &s1, &mut sent).unwrap();
+        assert!(d1[0].icon_blank);
+        assert!(d1[0].icon_png.is_none());
+        assert!(d1[0].icon_png_unchanged);
 
-        // 5. Skip at an expired confirmation deadline clears confirm_stop_at (never busy-spins).
-        let (st, _) = update_flash_state(None, FlashSampleKind::Blank, t0);
-        let (st, _) = update_flash_state(st, FlashSampleKind::Unchanged, t1);
-        let (st, flashing) =
-            update_flash_state(st, FlashSampleKind::Skip, t1 + FLASH_CONFIRM_DELAY);
-        assert!(flashing);
-        assert_eq!(
-            st,
-            Some(FlashState {
-                confirm_stop_at: None
-            })
-        );
+        // 3. Return to visible frame A hits cache -> ZERO PNG bytes on wire!
+        let s2 = vec![make(&png_a, key_a, false)];
+        let d2 = diff_tray_icons_for_broadcast(Some(&s1), &s2, &mut sent).unwrap();
+        assert!(!d2[0].icon_blank);
+        assert_eq!(d2[0].icon_frame_key, Some(key_a));
+        assert!(d2[0].icon_png.is_none());
+        assert!(d2[0].icon_png_unchanged);
 
-        // 6. Genuine Updated artwork stops flashing immediately.
-        let (st, flashing) = update_flash_state(st, FlashSampleKind::Updated, t2);
-        assert!(!flashing);
-        assert_eq!(st, None);
+        // 4. First appearance of alternate frame B sends PNG once.
+        let s3 = vec![make(&png_b, key_b, false)];
+        let d3 = diff_tray_icons_for_broadcast(Some(&s2), &s3, &mut sent).unwrap();
+        assert_eq!(d3[0].icon_frame_key, Some(key_b));
+        assert_eq!(d3[0].icon_png.as_deref(), Some(png_b.as_slice()));
+        assert!(!d3[0].icon_png_unchanged);
+
+        // 5. Alternating back to A and then back to B both send ZERO PNG bytes!
+        let d4 = diff_tray_icons_for_broadcast(Some(&s3), &s2, &mut sent).unwrap();
+        assert_eq!(d4[0].icon_frame_key, Some(key_a));
+        assert!(d4[0].icon_png.is_none());
+        let d5 = diff_tray_icons_for_broadcast(Some(&s2), &s3, &mut sent).unwrap();
+        assert_eq!(d5[0].icon_frame_key, Some(key_b));
+        assert!(d5[0].icon_png.is_none());
+
+        // 6. Identical consecutive state emits no broadcast at all.
+        assert!(diff_tray_icons_for_broadcast(Some(&s3), &s3, &mut sent).is_none());
     }
 }

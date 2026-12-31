@@ -203,6 +203,7 @@ pub(crate) struct ClientCore {
     pub host_build: Option<String>,
     pub tray_icons_supported: bool,
     pub tray_icons: Option<Vec<anyremote_session::TrayIconInfo>>,
+    tray_icon_frames: HashMap<String, std::collections::VecDeque<(u64, Vec<u8>)>>,
     pub watched_tray_icons: std::collections::BTreeSet<String>,
     pub hover_pointer: bool,
     pub cursor_shape: bool,
@@ -254,6 +255,63 @@ pub(crate) struct ClientCore {
 }
 
 impl ClientCore {
+    fn merge_tray_icons(
+        &mut self,
+        icons: &[anyremote_session::TrayIconInfo],
+        full_list: bool,
+    ) -> Vec<anyremote_session::TrayIconInfo> {
+        const TRAY_FRAME_CACHE_PER_ICON: usize = 8;
+        let live_ids: std::collections::HashSet<&str> =
+            icons.iter().map(|i| i.icon_id.as_str()).collect();
+        self.tray_icon_frames
+            .retain(|id, _| live_ids.contains(id.as_str()));
+
+        let mut prev_png: HashMap<String, Vec<u8>> = self
+            .tray_icons
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|icon| icon.icon_png.map(|png| (icon.icon_id, png)))
+            .collect();
+
+        icons
+            .iter()
+            .map(|icon| {
+                let mut item = icon.clone();
+                if let Some(bytes) = item.icon_png.as_ref() {
+                    if let Some(key) = item.icon_frame_key {
+                        let cache = self
+                            .tray_icon_frames
+                            .entry(item.icon_id.clone())
+                            .or_default();
+                        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                            cache.remove(pos);
+                        } else if cache.len() >= TRAY_FRAME_CACHE_PER_ICON {
+                            cache.pop_front();
+                        }
+                        cache.push_back((key, bytes.clone()));
+                    }
+                } else if !full_list {
+                    let cached = item.icon_frame_key.and_then(|key| {
+                        let cache = self.tray_icon_frames.get_mut(&item.icon_id)?;
+                        let pos = cache.iter().position(|(k, _)| *k == key)?;
+                        let (k, png) = cache.remove(pos)?;
+                        let out = png.clone();
+                        cache.push_back((k, png));
+                        Some(out)
+                    });
+                    if let Some(png) = cached {
+                        item.icon_png = Some(png);
+                    } else if item.icon_png_unchanged || item.icon_blank {
+                        item.icon_png = prev_png.remove(&item.icon_id);
+                    }
+                }
+                item.icon_png_unchanged = false;
+                item
+            })
+            .collect()
+    }
+
     fn has_asset_window(windows: &[WindowInfo], window_id: u64) -> bool {
         windows.iter().any(|w| {
             w.window_id == window_id
@@ -307,6 +365,7 @@ impl ClientCore {
             host_build: None,
             tray_icons_supported: false,
             tray_icons: None,
+            tray_icon_frames: HashMap::new(),
             watched_tray_icons: std::collections::BTreeSet::new(),
             hover_pointer: false,
             cursor_shape: false,
@@ -2402,29 +2461,11 @@ impl ClientCore {
                 }
             }
             ServerEvent::TrayIcons { icons, .. } => {
-                self.tray_icons = Some(icons.clone());
+                self.tray_icons = Some(self.merge_tray_icons(icons, true));
                 self.effects.push(Effect::WindowsChanged);
             }
             ServerEvent::TrayIconsChanged { icons } => {
-                let mut prev_png: HashMap<String, Vec<u8>> = self
-                    .tray_icons
-                    .take()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|icon| icon.icon_png.map(|png| (icon.icon_id, png)))
-                    .collect();
-                let merged = icons
-                    .iter()
-                    .map(|icon| {
-                        let mut item = icon.clone();
-                        if item.icon_png.is_none() && item.icon_png_unchanged {
-                            item.icon_png = prev_png.remove(&item.icon_id);
-                        }
-                        item.icon_png_unchanged = false;
-                        item
-                    })
-                    .collect();
-                self.tray_icons = Some(merged);
+                self.tray_icons = Some(self.merge_tray_icons(icons, false));
                 self.effects.push(Effect::WindowsChanged);
             }
             ServerEvent::MediaControlsWatchSet {

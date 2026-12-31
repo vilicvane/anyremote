@@ -401,7 +401,8 @@ impl RemoteConfig {
                                 .as_ref()
                                 .map(|b| format!("data:image/png;base64,{}", BASE64.encode(b))),
                             mapped: enabled_tray_icons.contains(&icon.icon_id),
-                            flashing: icon.flashing,
+                            icon_frame_key: icon.icon_frame_key,
+                            icon_blank: icon.icon_blank,
                         })
                         .collect();
                 }
