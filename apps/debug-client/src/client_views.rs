@@ -34,6 +34,43 @@ pub(super) struct ViewSlot {
     pub modes: window_mode::Modes,
 }
 
+impl ViewSlot {
+    /// Binds any pending or updated popup anchor for a transient popup window.
+    /// Returns `true` when the viewer's anchor changed (or was bound for an
+    /// unconfigured slot) and the mapping should be configured.
+    pub(super) fn sync_popup_anchor(
+        &mut self,
+        window: &anyremote_session::WindowInfo,
+        popup_anchors: &mut std::collections::HashMap<u64, crate::embedded::PopupAnchor>,
+        last_local_tray_anchor: Option<([i32; 2], Instant)>,
+    ) -> bool {
+        if !window.transient_popup {
+            return false;
+        }
+        let remote_anchor_updated = window.popup_anchor_remote.is_some()
+            && self
+                .viewer
+                .transient_popup_anchor()
+                .is_none_or(|a| a.remote != window.popup_anchor_remote);
+        if self.configured
+            && !remote_anchor_updated
+            && !popup_anchors.contains_key(&window.window_id)
+        {
+            return false;
+        }
+        let Some(anchor) =
+            Views::resolve_popup_anchor_from(popup_anchors, last_local_tray_anchor, window)
+        else {
+            return false;
+        };
+        if self.configured && self.viewer.transient_popup_anchor() == Some(anchor) {
+            return false;
+        }
+        self.viewer.set_transient_popup_anchor(anchor);
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DeferredViewRequest {
     pub id: u64,
@@ -166,23 +203,15 @@ impl Views {
         }
     }
 
-    pub(super) fn resolve_popup_anchor(
-        &mut self,
-        window: &anyremote_session::WindowInfo,
-    ) -> Option<crate::embedded::PopupAnchor> {
-        Self::resolve_popup_anchor_from(
-            &mut self.popup_anchors,
-            self.last_local_tray_anchor,
-            window,
-        )
-    }
-
     fn resolve_popup_anchor_from(
         popup_anchors: &mut std::collections::HashMap<u64, crate::embedded::PopupAnchor>,
         last_local_tray_anchor: Option<([i32; 2], Instant)>,
         window: &anyremote_session::WindowInfo,
     ) -> Option<crate::embedded::PopupAnchor> {
-        if let Some(anchor) = popup_anchors.remove(&window.window_id) {
+        if let Some(mut anchor) = popup_anchors.remove(&window.window_id) {
+            if anchor.remote.is_none() {
+                anchor.remote = window.popup_anchor_remote;
+            }
             return Some(anchor);
         }
         if let Some((local, recorded_at)) = last_local_tray_anchor
@@ -1057,25 +1086,13 @@ impl Client {
                     .iter()
                     .find(|window| Some(window.window_id) == attachment.target.window_id())
                 {
-                    if window.transient_popup {
-                        let remote_anchor_updated = window.popup_anchor_remote.is_some()
-                            && view
-                                .viewer
-                                .transient_popup_anchor()
-                                .is_none_or(|a| a.remote != window.popup_anchor_remote);
-                        if (!view.configured
-                            || remote_anchor_updated
-                            || self.views.popup_anchors.contains_key(&window.window_id))
-                            && let Some(anchor) = Views::resolve_popup_anchor_from(
-                                &mut self.views.popup_anchors,
-                                self.views.last_local_tray_anchor,
-                                window,
-                            )
-                        {
-                            view.viewer.set_transient_popup_anchor(anchor);
-                            view.viewer.configure_mapping(attachment.id, window)?;
-                            view.configured = true;
-                        }
+                    if view.sync_popup_anchor(
+                        window,
+                        &mut self.views.popup_anchors,
+                        self.views.last_local_tray_anchor,
+                    ) {
+                        view.viewer.configure_mapping(attachment.id, window)?;
+                        view.configured = true;
                     }
                     view.viewer.sync_source_frame(window)?;
                     if view.related_dragging
@@ -1178,9 +1195,11 @@ impl Client {
             {
                 if !view.configured {
                     if window.transient_popup {
-                        if let Some(anchor) = self.views.resolve_popup_anchor(window) {
-                            view.viewer.set_transient_popup_anchor(anchor);
-                        }
+                        view.sync_popup_anchor(
+                            window,
+                            &mut self.views.popup_anchors,
+                            self.views.last_local_tray_anchor,
+                        );
                         view.viewer.configure_mapping(attachment.id, window)?;
                         view.configured = true;
                     } else if window.floating_overlay {
@@ -1226,11 +1245,6 @@ impl Client {
                     .find(|w| Some(w.window_id) == attachment.target.window_id())
             {
                 if !view.configured {
-                    if window.transient_popup
-                        && let Some(anchor) = self.views.resolve_popup_anchor(window)
-                    {
-                        view.viewer.set_transient_popup_anchor(anchor);
-                    }
                     view.viewer.configure_mapping(attachment.id, window)?;
                     view.configured = true;
                 } else if window.fullscreen {

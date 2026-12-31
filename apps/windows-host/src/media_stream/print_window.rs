@@ -70,7 +70,7 @@ impl Drop for SelectedObj {
     }
 }
 
-pub(super) struct PrintWindowCapture {
+pub(crate) struct PrintWindowCapture {
     hwnd: HWND,
     device: Arc<Device>,
     last_sample_at: Option<Instant>,
@@ -80,7 +80,7 @@ pub(super) struct PrintWindowCapture {
 }
 
 impl PrintWindowCapture {
-    pub(super) fn new(hwnd: HWND, device: Arc<Device>) -> Self {
+    pub(crate) fn new(hwnd: HWND, device: Arc<Device>) -> Self {
         Self {
             hwnd,
             device,
@@ -99,7 +99,7 @@ impl PrintWindowCapture {
         Some(rem.as_millis().clamp(1, u128::from(u32::MAX)) as u32)
     }
 
-    pub(super) fn capture_now(
+    pub(crate) fn capture_now(
         &mut self,
         snapshot: &WindowSnapshot,
         force: bool,

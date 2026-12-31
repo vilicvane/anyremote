@@ -544,9 +544,20 @@ fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
     let staged_tip = bin_dir.join("anyremote_windows_text_tip.dll");
     let staged_tool = bin_dir.join("anyremote-windows-text-service.exe");
     let anyremote_base = root.parent().unwrap_or(root);
+    let abi_version = anyremote_windows_text::service_support::ABI_VERSION;
+    let versioned_name = format!("anyremote_windows_text_tip_v{abi_version}.dll");
+    let versioned_x86_name = format!("anyremote_windows_text_tip_x86_v{abi_version}.dll");
 
     if let Some(registered) = registered_tip_dll_from_registry() {
-        if registered.starts_with(anyremote_base) && !registered.starts_with(bin_dir) {
+        let managed = registered.starts_with(anyremote_base) && !registered.starts_with(bin_dir);
+        if !managed {
+            return true;
+        }
+        let same_abi_path = registered
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&versioned_name));
+        if same_abi_path {
             if let Some(tip_dir) = registered.parent()
                 && tip_dir != anyremote_base
             {
@@ -571,8 +582,43 @@ fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
             if let Some(tip_dir) = registered.parent() {
                 ensure_wow64_text_service_tip(tip_dir, bin_dir, TIP_FILE_SDDL);
             }
+            return true;
         }
-        return true;
+        // ABI version changed: cleanly migrate COM registration to a distinct
+        // versioned filename so already-running apps that retain an older mapped
+        // DLL cannot mismatch hook export RVAs across `SetWindowsHookExW`.
+        if staged_tip.is_file()
+            && staged_tool.is_file()
+            && let Some(old_dir) = registered.parent()
+        {
+            let old_record = old_dir.join("record.json");
+            if old_record.is_file() {
+                let _ = Command::new(&staged_tool)
+                    .args(["uninstall", "--record"])
+                    .arg(&old_record)
+                    .output();
+                let _ = fs::remove_file(&old_record);
+            }
+            if let Ok(entries) = fs::read_dir(old_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with("anyremote_windows_text_tip")
+                        && lower.ends_with(".dll")
+                        && !name.eq_ignore_ascii_case(&versioned_name)
+                        && !name.eq_ignore_ascii_case(&versioned_x86_name)
+                    {
+                        let path = entry.path();
+                        if fs::remove_file(&path).is_err() {
+                            let retired =
+                                path.with_file_name(format!("{name}.old.{}", std::process::id()));
+                            let _ = fs::rename(&path, retired);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if !staged_tip.is_file() || !staged_tool.is_file() {
@@ -583,7 +629,7 @@ fn ensure_text_service_tip(root: &Path, bin_dir: &Path) -> bool {
         return false;
     }
     cleanup_stale_staged_binaries(&tip_dir);
-    let target_dll = tip_dir.join("anyremote_windows_text_tip.dll");
+    let target_dll = tip_dir.join(&versioned_name);
     let Ok(bytes) = fs::read(&staged_tip) else {
         return false;
     };
@@ -621,7 +667,8 @@ fn ensure_wow64_text_service_tip(tip_dir: &Path, bin_dir: &Path, tip_file_sddl: 
     if !staged_x86_dll.is_file() || !staged_x86_helper.is_file() {
         return;
     }
-    let target_x86_dll = tip_dir.join("anyremote_windows_text_tip_x86.dll");
+    let abi_version = anyremote_windows_text::service_support::ABI_VERSION;
+    let target_x86_dll = tip_dir.join(format!("anyremote_windows_text_tip_x86_v{abi_version}.dll"));
     let target_x86_helper = tip_dir.join("anyremote-windows-text-service-x86.exe");
     for (src, dst) in [
         (&staged_x86_dll, &target_x86_dll),

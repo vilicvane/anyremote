@@ -42,12 +42,17 @@ pub use desktop_input::DesktopInputController;
 use gesture::DesktopGesture;
 pub use system_drag::DragVisual;
 
-/// Position in physical client pixels, relative to the observed client origin.
+/// Position in physical pixels, relative to the target window's native client origin.
+///
+/// Negative offsets (or offsets past the native client right/bottom edge) are
+/// valid when addressing nonclient pixels inside the authorized window's bounds
+/// (such as classic Win32 `HMENU` menu bars, `WS_VSCROLL`/`WS_HSCROLL`
+/// scrollbars, or dialog captions) or during owned capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientPoint {
-    /// Horizontal offset; negative offsets are permitted only during owned capture.
+    /// Horizontal offset from native `client.left` in physical pixels.
     pub x: i32,
-    /// Vertical offset; negative offsets are permitted only during owned capture.
+    /// Vertical offset from native `client.top` in physical pixels.
     pub y: i32,
 }
 
@@ -181,12 +186,17 @@ impl CapturedFrame<'_> {
 
 /// Coordinate policy for a held movement after validating its native receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HeldPointerBounds {
-    /// Submit the original point. Positions outside the client require owned capture.
+    /// Submit the original point. Positions outside the window require owned capture.
     Exact,
-    /// Clamp ordinary movement to the client. System drag/drop uses the original
-    /// point and requires it to be inside the authorized window.
+    /// Clamp ordinary movement to the native client rectangle. System drag/drop
+    /// uses the original point and requires it to be inside the authorized client.
     OrdinaryClient,
+    /// Clamp ordinary movement to the authorized window rectangle (preserving
+    /// nonclient controls such as classic scrollbars and menu bars). System
+    /// drag/drop still uses the original point inside the native client.
+    OrdinaryWindow,
 }
 
 #[derive(Clone, Copy)]
@@ -461,7 +471,7 @@ fn validate_hover_window(
         return Err(Error::StaleGeometry);
     }
     let screen = screen_point(&current, point)?;
-    if !current.client.contains(screen.x, screen.y) {
+    if !current.window.contains(screen.x, screen.y) {
         return Err(Error::OutsideTarget);
     }
     let _dpi = DpiScope::new()?;
@@ -1445,7 +1455,7 @@ impl InputController {
             self.foreign_click_input(&before)?;
             check_geometry(geometry, &before)?;
             let screen = screen_point(&before, point)?;
-            if !before.client.contains(screen.x, screen.y) {
+            if !before.window.contains(screen.x, screen.y) {
                 return Err(Error::OutsideTarget);
             }
             let _dpi = DpiScope::new()?;
@@ -1699,13 +1709,15 @@ impl InputController {
 
     /// Updates a press mapped to one window, using the original signed point.
     ///
-    /// Ordinary capture follows [`HeldPointerBounds::OrdinaryClient`]. During
-    /// a witnessed system drag a move outside the source suspends motion without
-    /// injecting a fitted pixel. Pass subsequent movements in order, including
-    /// the actual return to the source. [`SourcePointerMove::OutsideSource`]
-    /// supplies no screen position for a release. This operation never cancels
-    /// or completes a native data transfer. Observation waits, epoch checks and
-    /// failure cleanup follow [`Self::try_move_held_pointer`].
+    /// Ordinary capture follows [`HeldPointerBounds::OrdinaryWindow`] so
+    /// nonclient controls (classic scrollbars and menu bars) remain reachable
+    /// during drags. During a witnessed system drag a move outside the source
+    /// client suspends motion without injecting a fitted pixel. Pass subsequent
+    /// movements in order, including the actual return to the source.
+    /// [`SourcePointerMove::OutsideSource`] supplies no screen position for a
+    /// release. This operation never cancels or completes a native data
+    /// transfer. Observation waits, epoch checks and failure cleanup follow
+    /// [`Self::try_move_held_pointer`].
     pub fn try_move_held_pointer_in_source(
         &mut self,
         epoch: u64,
@@ -1731,7 +1743,7 @@ impl InputController {
             epoch,
             geometry,
             point,
-            HeldPointerBounds::OrdinaryClient,
+            HeldPointerBounds::OrdinaryWindow,
         )
         .map(|receipt| match receipt {
             Some(point) => SourcePointerMove::Submitted(point),
@@ -2424,7 +2436,7 @@ impl InputController {
         {
             return Ok(());
         }
-        if !idle || !target.client.contains(point.x, point.y) || target.id != self.target().id() {
+        if !idle || !target.window.contains(point.x, point.y) || target.id != self.target().id() {
             return Err(Error::OutsideTarget);
         }
         self.foreign_click_input(target)?;
@@ -2525,7 +2537,14 @@ impl InputController {
                 HeldPointerBounds::Exact
             }
         };
-        let point = routed_motion_point(route, handed_off, current.client, point, ordinary)?;
+        let point = routed_motion_point(
+            route,
+            handed_off,
+            current.client,
+            current.window,
+            point,
+            ordinary,
+        )?;
         let destination = MotionDestination {
             point,
             translation_revision: None,
@@ -2559,7 +2578,7 @@ impl InputController {
         if !self.buttons.is_empty() && route == system_drag::CaptureRoute::Scoped {
             return Ok(Some(destination));
         }
-        if !current.client.contains(point.x, point.y) {
+        if !current.window.contains(point.x, point.y) {
             return Err(Error::OutsideTarget);
         }
         // SAFETY: Hit test of a value coordinate, without sending window messages.
@@ -2626,7 +2645,7 @@ impl InputController {
             };
             if cursor.x != expected.x
                 || cursor.y != expected.y
-                || !current.client.contains(cursor.x, cursor.y)
+                || !current.window.contains(cursor.x, cursor.y)
                 || foreground != current.hwnd
                 || !belongs(current.hwnd, hit)
                 || !held
@@ -2742,6 +2761,7 @@ fn routed_motion_point(
     route: system_drag::CaptureRoute,
     handed_off: bool,
     client: crate::Rect,
+    window: crate::Rect,
     requested: POINT,
     bounds: HeldPointerBounds,
 ) -> Result<POINT, Error> {
@@ -2767,6 +2787,15 @@ fn routed_motion_point(
             Ok(POINT {
                 x: requested.x.clamp(client.left, client.right - 1),
                 y: requested.y.clamp(client.top, client.bottom - 1),
+            })
+        }
+        HeldPointerBounds::OrdinaryWindow => {
+            if window.right <= window.left || window.bottom <= window.top {
+                return Err(Error::OutsideTarget);
+            }
+            Ok(POINT {
+                x: requested.x.clamp(window.left, window.right - 1),
+                y: requested.y.clamp(window.top, window.bottom - 1),
             })
         }
     }
@@ -4239,5 +4268,87 @@ mod tests {
                 "hidden origin with same-thread sibling capture must classify as sibling drag, got {owner:?}"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_window_bounds_preserve_nonclient_controls_while_system_drag_checks_client() {
+        let window = crate::Rect {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 400,
+        };
+        let client = crate::Rect {
+            left: 108,
+            top: 151,
+            right: 475,
+            bottom: 392,
+        };
+        // Nonclient menu bar pixel above client.top and scrollbar pixel past client.right.
+        let menu_px = POINT { x: 140, y: 140 };
+        let scroll_px = POINT { x: 485, y: 250 };
+        let outside_px = POINT { x: 520, y: 90 };
+
+        assert_eq!(
+            routed_motion_point(
+                system_drag::CaptureRoute::Scoped,
+                false,
+                client,
+                window,
+                menu_px,
+                HeldPointerBounds::OrdinaryWindow,
+            )
+            .unwrap(),
+            menu_px
+        );
+        assert_eq!(
+            routed_motion_point(
+                system_drag::CaptureRoute::Scoped,
+                false,
+                client,
+                window,
+                scroll_px,
+                HeldPointerBounds::OrdinaryWindow,
+            )
+            .unwrap(),
+            scroll_px
+        );
+        assert_eq!(
+            routed_motion_point(
+                system_drag::CaptureRoute::Scoped,
+                false,
+                client,
+                window,
+                outside_px,
+                HeldPointerBounds::OrdinaryWindow,
+            )
+            .unwrap(),
+            POINT { x: 499, y: 100 }
+        );
+        // OrdinaryClient still clamps strictly to native client.
+        assert_eq!(
+            routed_motion_point(
+                system_drag::CaptureRoute::Scoped,
+                false,
+                client,
+                window,
+                menu_px,
+                HeldPointerBounds::OrdinaryClient,
+            )
+            .unwrap(),
+            POINT { x: 140, y: 151 }
+        );
+        // System OLE drag still requires points inside native client.
+        assert!(matches!(
+            routed_motion_point(
+                system_drag::CaptureRoute::System(HWND(std::ptr::dangling_mut())),
+                false,
+                client,
+                window,
+                menu_px,
+                HeldPointerBounds::OrdinaryWindow,
+            ),
+            Err(Error::OutsideTarget)
+        ));
     }
 }

@@ -907,9 +907,10 @@ impl Runtime {
                     && let Ok(dest_area) = native::WorkArea::for_rect(dest_bounds)
                     && dest_area.bounds == dest_bounds
                 {
+                    let content = crate::window_frame::root_content_rect(&snapshot);
                     let client_offset = [
-                        i64::from(snapshot.window.left) - i64::from(snapshot.client.left),
-                        i64::from(snapshot.window.top) - i64::from(snapshot.client.top),
+                        i64::from(snapshot.window.left) - i64::from(content.left),
+                        i64::from(snapshot.window.top) - i64::from(content.top),
                     ];
                     let anchor = [
                         i64::from(workspace.anchor_origin[0]) + client_offset[0],
@@ -923,8 +924,8 @@ impl Runtime {
                         && let Ok(plan) = native::ResizePlan::fit_to(
                             &snapshot,
                             [
-                                snapshot.client.width().clamp(64, 8192),
-                                snapshot.client.height().clamp(64, 8192),
+                                content.width().clamp(64, 8192),
+                                content.height().clamp(64, 8192),
                             ],
                             area,
                             dest_work,
@@ -1098,7 +1099,8 @@ impl Runtime {
                         || window_layout_ready(&source.target, &snapshot, actual)?),
                 "source viewport changed during capture"
             );
-            let size = [snapshot.client.width(), snapshot.client.height()];
+            let content = crate::window_frame::root_content_rect(&snapshot);
+            let size = [content.width(), content.height()];
             let Some(id) = request.id else {
                 return Ok(None);
             };

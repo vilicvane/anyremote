@@ -221,7 +221,6 @@ impl Ime {
             || g.position_revision != observed.position_revision
             || g.layout_revision != observed.layout_revision
             || g.window != observed.window
-            || g.client != observed.client
             || caret[0] < bounds_envelope[0].saturating_sub(4)
             || caret[1] < bounds_envelope[1].saturating_sub(4)
             || caret[2] > bounds_envelope[2].saturating_add(4)

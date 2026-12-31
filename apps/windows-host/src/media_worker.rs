@@ -369,6 +369,64 @@ struct Worker {
     rate_scale_pct: u8,
     thread: u32,
 }
+/// Verify that a freshly created hardware D3D11 device can run the real
+/// host media pipeline (compositor draw, BGRA->NV12 color conversion, and
+/// staging Map readback) before committing to it. Virtual/legacy GPUs that
+/// succeed `D3D11CreateDevice` yet lack required shader/NV12/readback support
+/// fall back to WARP cleanly on the first attempt.
+///
+/// Verification boundary: the concrete VMware SVGA 3D (4 MB) post-SM4 driver
+/// failure could not be reproduced locally (no VMware hypervisor installed);
+/// regression tests verify the full real probe on WARP plus injected probe and
+/// hardware-creation fallback paths.
+fn probe_media_pipeline(device: &Arc<Device>) -> Result<()> {
+    let mut compositor = crate::compositor::Compositor::new(device.clone())?;
+    let converter = anyremote_windows_graphics::ColorConverter::new(device.clone())?;
+    let bgra = vec![128_u8; 16 * 16 * 4];
+    let src = device.upload(
+        anyremote_windows_graphics::PixelFormat::Bgra8,
+        [16, 16],
+        &bgra,
+        16 * 4,
+    )?;
+    // Two layers exercise real RT creation, SRV binding, shaders, draw, and copy.
+    let (composed, _) = compositor.compose(&[(src.clone(), [0, 0]), (src, [0, 0])])?;
+    let nv12 = converter.to_nv12(&composed, [16, 16])?;
+    let _ = nv12.readback()?;
+    Ok(())
+}
+
+fn select_media_device(
+    software: bool,
+    create_hardware: impl FnOnce() -> Result<Arc<Device>>,
+    create_warp: impl FnOnce() -> Result<Arc<Device>>,
+    probe: impl FnOnce(&Arc<Device>) -> Result<()>,
+) -> Result<(Arc<Device>, bool)> {
+    if software {
+        return Ok((create_warp()?, true));
+    }
+    match create_hardware() {
+        Ok(device) => match probe(&device) {
+            Ok(()) => Ok((device, false)),
+            Err(probe_err) => {
+                // SAFETY: read-only feature-level query on the live owned D3D11 device.
+                let feature_level = unsafe { device.raw().GetFeatureLevel() };
+                crate::diagnostic!(
+                    "hardware D3D11 media pipeline probe failed (feature_level=0x{:x}, {probe_err:#}); falling back to WARP",
+                    feature_level.0
+                );
+                Ok((create_warp()?, true))
+            }
+        },
+        Err(hw_err) => {
+            crate::diagnostic!(
+                "hardware D3D11 device unavailable ({hw_err:#}); falling back to WARP"
+            );
+            Ok((create_warp()?, true))
+        }
+    }
+}
+
 impl Worker {
     fn pending_wait_ms(&self) -> u32 {
         self.configured
@@ -380,19 +438,13 @@ impl Worker {
 
     fn initialize_media(&mut self) -> Result<()> {
         if self.device.is_none() {
-            let device = if self.software {
-                Device::new(DevicePolicy::Warp)?
-            } else {
-                match Device::new(DevicePolicy::Hardware) {
-                    Ok(device) => device,
-                    Err(hw_err) => {
-                        crate::diagnostic!(
-                            "hardware D3D11 device unavailable ({hw_err}); falling back to WARP"
-                        );
-                        Device::new(DevicePolicy::Warp)?
-                    }
-                }
-            };
+            let (device, software) = select_media_device(
+                self.software,
+                || Ok(Device::new(DevicePolicy::Hardware)?),
+                || Ok(Device::new(DevicePolicy::Warp)?),
+                probe_media_pipeline,
+            )?;
+            self.software = software;
             let output = self.output.clone();
             let encode_started = std::sync::atomic::AtomicU64::new(0);
             self.encoder = Some(EncoderWorker::new_supervised(
@@ -1431,5 +1483,53 @@ mod tests {
             max_gap <= 80,
             "expected max inter-frame gap <= 80 ms, got {max_gap} ms"
         );
+    }
+
+    #[test]
+    fn media_pipeline_probe_passes_on_warp_and_falls_back_on_hardware_or_probe_failure() {
+        let warp = Device::new(DevicePolicy::Warp).unwrap();
+        probe_media_pipeline(&warp).expect("real compositor + NV12 + readback probe must pass");
+
+        // Probe failure on an accepted hardware device falls back to WARP and flips software=true.
+        let (dev, sw) = select_media_device(
+            false,
+            || Ok(warp.clone()),
+            || Ok(Device::new(DevicePolicy::Warp)?),
+            |_| anyhow::bail!("simulated NV12/shader failure"),
+        )
+        .unwrap();
+        assert!(sw, "WARP fallback must switch worker into software mode");
+        assert_eq!(dev.kind(), anyremote_windows_graphics::DeviceKind::Warp);
+
+        // Hardware device creation failure also flips software=true.
+        let (dev, sw) = select_media_device(
+            false,
+            || anyhow::bail!("no hardware adapter"),
+            || Ok(Device::new(DevicePolicy::Warp)?),
+            |_| panic!("probe must not run when hardware creation fails"),
+        )
+        .unwrap();
+        assert!(sw);
+        assert_eq!(dev.kind(), anyremote_windows_graphics::DeviceKind::Warp);
+
+        // Explicit software mode skips hardware creation and probing altogether.
+        let (_, sw) = select_media_device(
+            true,
+            || panic!("hardware must not be created in software mode"),
+            || Ok(warp.clone()),
+            |_| panic!("probe must not run in software mode"),
+        )
+        .unwrap();
+        assert!(sw);
+
+        // Passing probe preserves hardware mode (software=false).
+        let (_, sw) = select_media_device(
+            false,
+            || Ok(warp.clone()),
+            || panic!("WARP must not be created when hardware probe passes"),
+            probe_media_pipeline,
+        )
+        .unwrap();
+        assert!(!sw);
     }
 }

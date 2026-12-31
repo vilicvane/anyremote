@@ -29,10 +29,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -85,11 +82,11 @@ use windows::{
             },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, EnumWindows, FindWindowExW, FindWindowW,
-                GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetSystemMetrics,
-                GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow,
-                IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN, SetCursorPos, SetForegroundWindow, WS_EX_TOOLWINDOW, WS_POPUP,
-                WindowFromPoint,
+                GA_ROOT, GWL_STYLE, GetAncestor, GetCursorPos, GetDesktopWindow, GetShellWindow,
+                GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+                HWND_MESSAGE, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetForegroundWindow,
+                WS_CAPTION, WindowFromPoint,
             },
         },
     },
@@ -169,23 +166,19 @@ enum WorkerCommand {
 }
 
 #[derive(Default)]
-pub(crate) struct TrayClickSignal {
-    started: AtomicBool,
-    anchor: Mutex<Option<[i32; 2]>>,
-}
+pub(crate) struct TrayClickSignal(OnceLock<Option<[i32; 2]>>);
 
 impl TrayClickSignal {
     pub(crate) fn mark_started(&self, anchor: Option<[i32; 2]>) {
-        *self.anchor.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
-        self.started.store(true, Ordering::Release);
+        let _ = self.0.set(anchor);
     }
 
     pub(crate) fn is_started(&self) -> bool {
-        self.started.load(Ordering::Acquire)
+        self.0.get().is_some()
     }
 
     pub(crate) fn anchor(&self) -> Option<[i32; 2]> {
-        *self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.get().copied().flatten()
     }
 }
 
@@ -196,8 +189,13 @@ enum ActivateCommand {
         icon_id: String,
         action: TrayIconAction,
         dismissing_hwnds: Vec<isize>,
-        avoid_rects: Vec<[i32; 4]>,
         click_signal: Option<Arc<TrayClickSignal>>,
+    },
+    HoverLeave {
+        connection: u64,
+        request_id: RequestId,
+        icon_id: String,
+        avoid_rects: Vec<[i32; 4]>,
     },
     ActivateInternal {
         icon_id: String,
@@ -407,7 +405,6 @@ impl TrayHost {
         guard.live_pids.get(icon_id).copied().into_iter().collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn activate(
         &self,
         connection: u64,
@@ -415,7 +412,6 @@ impl TrayHost {
         icon_id: String,
         action: TrayIconAction,
         dismissing_hwnds: Vec<isize>,
-        avoid_rects: Vec<[i32; 4]>,
         click_signal: Option<Arc<TrayClickSignal>>,
     ) {
         self.send_activate(ActivateCommand::Activate {
@@ -424,8 +420,22 @@ impl TrayHost {
             icon_id,
             action,
             dismissing_hwnds,
-            avoid_rects,
             click_signal,
+        });
+    }
+
+    pub(crate) fn hover_leave(
+        &self,
+        connection: u64,
+        request_id: RequestId,
+        icon_id: String,
+        avoid_rects: Vec<[i32; 4]>,
+    ) {
+        self.send_activate(ActivateCommand::HoverLeave {
+            connection,
+            request_id,
+            icon_id,
+            avoid_rects,
         });
     }
 
@@ -1063,14 +1073,7 @@ impl ActivatorState {
         self.uia.as_ref()
     }
 
-    fn activate_icon(
-        &mut self,
-        icon_id: &str,
-        action: TrayIconAction,
-        dismissing_hwnds: &[isize],
-        avoid_rects: &[[i32; 4]],
-        click_signal: Option<&Arc<TrayClickSignal>>,
-    ) -> Result<TrayActivation> {
+    fn hover_leave(&self, icon_id: &str, avoid_rects: &[[i32; 4]]) -> Result<TrayActivation> {
         let started = Instant::now();
         let (allowed, cached_live) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1080,24 +1083,42 @@ impl ActivatorState {
             allowed,
             "remote session does not currently allow tray interaction"
         );
+        let owner_pids = cached_live
+            .as_ref()
+            .map(|c| c.owner_pids.as_slice())
+            .unwrap_or(&[]);
+        leave_tray_rect(avoid_rects, owner_pids);
+        Ok(TrayActivation {
+            icon_id: icon_id.to_owned(),
+            action: TrayIconAction::HoverLeave,
+            click_anchor: None,
+            owner_pids: cached_live.map(|c| c.owner_pids).unwrap_or_default(),
+            pre_existing_hwnds: Vec::new(),
+            click_ms: started.elapsed().as_millis() as u64,
+            dismiss_wait_ms: 0,
+            fast_path: true,
+        })
+    }
 
+    fn activate_icon(
+        &mut self,
+        icon_id: &str,
+        action: TrayIconAction,
+        dismissing_hwnds: &[isize],
+        click_signal: Option<&Arc<TrayClickSignal>>,
+    ) -> Result<TrayActivation> {
         if action == TrayIconAction::HoverLeave {
-            let owner_pids = cached_live
-                .as_ref()
-                .map(|c| c.owner_pids.as_slice())
-                .unwrap_or(&[]);
-            leave_tray_rect(avoid_rects, owner_pids);
-            return Ok(TrayActivation {
-                icon_id: icon_id.to_owned(),
-                action,
-                click_anchor: None,
-                owner_pids: cached_live.map(|c| c.owner_pids).unwrap_or_default(),
-                pre_existing_hwnds: Vec::new(),
-                click_ms: started.elapsed().as_millis() as u64,
-                dismiss_wait_ms: 0,
-                fast_path: true,
-            });
+            return self.hover_leave(icon_id, &[]);
         }
+        let started = Instant::now();
+        let (allowed, cached_live) = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.allowed, guard.known_live_by_id.get(icon_id).cloned())
+        };
+        ensure!(
+            allowed,
+            "remote session does not currently allow tray interaction"
+        );
 
         let temp_promoted = {
             let mut promos = self.promotions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1212,9 +1233,7 @@ impl ActivatorState {
                 TrayIconAction::Hover => {
                     hover_tray_rect(click_rect)?;
                 }
-                TrayIconAction::HoverLeave => {
-                    leave_tray_rect(avoid_rects, &owner_pids);
-                }
+                TrayIconAction::HoverLeave => unreachable!("handled above"),
             }
             Ok(TrayActivation {
                 icon_id: icon_id.to_owned(),
@@ -1294,14 +1313,12 @@ fn run_activator(
                     icon_id,
                     action,
                     dismissing_hwnds,
-                    avoid_rects,
                     click_signal,
                 } => {
                     let res = state.activate_icon(
                         &icon_id,
                         action,
                         &dismissing_hwnds,
-                        &avoid_rects,
                         click_signal.as_ref(),
                     );
                     {
@@ -1317,8 +1334,28 @@ fn run_activator(
                         let _ = SetEvent(HANDLE(reply_event.0.as_raw_handle()));
                     }
                 }
+                ActivateCommand::HoverLeave {
+                    connection,
+                    request_id,
+                    icon_id,
+                    avoid_rects,
+                } => {
+                    let res = state.hover_leave(&icon_id, &avoid_rects);
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.outbox.push_back(TrayOutcome::Activated {
+                            connection,
+                            request_id,
+                            result: res,
+                        });
+                    }
+                    // SAFETY: signal live host runtime event handle immediately.
+                    unsafe {
+                        let _ = SetEvent(HANDLE(reply_event.0.as_raw_handle()));
+                    }
+                }
                 ActivateCommand::ActivateInternal { icon_id, action } => {
-                    let _ = state.activate_icon(&icon_id, action, &[], &[], None);
+                    let _ = state.activate_icon(&icon_id, action, &[], None);
                 }
             }
         }
@@ -2598,12 +2635,12 @@ fn point_in_padded_bounds(pt: [i32; 2], rect: [i32; 4], pad: i32) -> bool {
 }
 
 /// Computes a safe neutral pointer destination inside `work_rect` strictly
-/// outside both `tray_rect` and every live hover popup/overlay in `avoid_rects`.
-/// Returns `None` if `cursor` is already outside all of them (preventing any
-/// unwanted cursor yank when the user moved directly into another remote window).
+/// outside all visible tray surfaces (`tray_rects`) and active hover popups
+/// (`avoid_rects`). Returns `None` if `cursor` is already outside all of them
+/// (preventing any cursor yank when the user moved directly into another remote window).
 fn choose_hover_leave_point(
     cursor: [i32; 2],
-    tray_rect: [i32; 4],
+    tray_rects: &[[i32; 4]],
     avoid_rects: &[[i32; 4]],
     work_rect: [i32; 4],
 ) -> Option<[i32; 2]> {
@@ -2611,7 +2648,9 @@ fn choose_hover_leave_point(
     const SAFE_PAD: i32 = 12;
     const STEP: i32 = 48;
 
-    let on_tray = point_in_padded_bounds(cursor, tray_rect, ACTIVE_PAD);
+    let on_tray = tray_rects
+        .iter()
+        .any(|r| point_in_padded_bounds(cursor, *r, ACTIVE_PAD));
     let on_popup = avoid_rects
         .iter()
         .any(|r| point_in_padded_bounds(cursor, *r, ACTIVE_PAD));
@@ -2661,7 +2700,9 @@ fn choose_hover_leave_point(
             && pt[0] < wr
             && pt[1] >= wt
             && pt[1] < wb
-            && !point_in_padded_bounds(pt, tray_rect, pad)
+            && !tray_rects
+                .iter()
+                .any(|r| point_in_padded_bounds(pt, *r, pad))
             && !avoid_rects
                 .iter()
                 .any(|r| point_in_padded_bounds(pt, *r, pad))
@@ -2673,55 +2714,26 @@ fn choose_hover_leave_point(
         .or_else(|| candidates.into_iter().find(|&pt| is_safe(pt, 1)))
 }
 
-/// Moves the host pointer to a neutral safe point strictly outside both
-/// `Shell_TrayWnd` and any active hover popup / overlay ONLY when it is still
-/// resting on the taskbar or inside one of those popups. This triggers native
-/// `WM_MOUSELEAVE` and out-of-bounds `GetCursorPos()` dismissal generically
-/// across Qt, Electron, Win32, WPF, and WinUI flyouts without yanking the
-/// cursor if the user already moved onto another remote window.
+/// Moves the host pointer to a neutral safe point strictly outside all visible
+/// taskbar/overflow tray surfaces and active hover popups ONLY when it is still
+/// resting on one of them. This triggers native `WM_MOUSELEAVE` and out-of-bounds
+/// `GetCursorPos()` dismissal generically across Qt, Electron, Win32, WPF, and
+/// WinUI flyouts without yanking the cursor if the user already moved elsewhere.
 fn leave_tray_rect(avoid_rects: &[[i32; 4]], owner_pids: &[u32]) {
     let _dpi = crate::native::PhysicalPixels::new().ok();
-    // SAFETY: read-only taskbar, monitor, window, and cursor bounds queries plus
-    // a single absolute pointer move only when the cursor still rests inside the
-    // taskbar or an active hover popup.
+    // SAFETY: read-only taskbar, overflow, monitor, window, and cursor queries
+    // plus a single absolute pointer move only when still on a tray/hover surface.
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
             return;
         }
-        let tray_rect = FindWindowW(w!("Shell_TrayWnd"), None)
-            .ok()
-            .filter(|h| !h.0.is_null())
-            .and_then(|hwnd| {
-                let mut r = RECT::default();
-                GetWindowRect(hwnd, &mut r)
-                    .ok()
-                    .map(|()| [r.left, r.top, r.right, r.bottom])
-            })
-            .unwrap_or([0, 0, 0, 0]);
-
-        let mut all_avoid = avoid_rects.to_vec();
-        // If a freshly opened hover flyout from this tray icon's owning process
-        // sits directly under the cursor before catalog observation saw it,
-        // include its window bounds so the cursor always exits the flyout too.
-        if !owner_pids.is_empty() {
-            let hit = WindowFromPoint(pt);
-            if !hit.0.is_null() {
-                let root = GetAncestor(hit, GA_ROOT);
-                let check = if root.0.is_null() { hit } else { root };
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(check, Some(&mut pid));
-                if pid != 0 && owner_pids.contains(&pid) {
-                    let style = GetWindowLongW(check, GWL_STYLE) as u32;
-                    let ex_style = GetWindowLongW(check, GWL_EXSTYLE) as u32;
-                    if (style & WS_POPUP.0) != 0 || (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-                        let mut r = RECT::default();
-                        if GetWindowRect(check, &mut r).is_ok() {
-                            all_avoid.push([r.left, r.top, r.right, r.bottom]);
-                        }
-                    }
-                }
-            }
+        let shell_tray = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+        let mut shell_pid = 0u32;
+        if let Some(tray_hwnd) = shell_tray
+            && !tray_hwnd.0.is_null()
+        {
+            GetWindowThreadProcessId(tray_hwnd, Some(&mut shell_pid));
         }
 
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -2733,22 +2745,100 @@ fn leave_tray_rect(avoid_rects: &[[i32; 4]], owner_pids: &[u32]) {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let work_rect = if GetMonitorInfoW(monitor, &mut info).as_bool()
+        let (work_rect, monitor_rect) = if GetMonitorInfoW(monitor, &mut info).as_bool()
             && info.rcWork.right > info.rcWork.left
             && info.rcWork.bottom > info.rcWork.top
         {
-            [
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            ]
+            (
+                [
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right,
+                    info.rcWork.bottom,
+                ],
+                [
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right,
+                    info.rcMonitor.bottom,
+                ],
+            )
         } else {
-            [vx, vy, vx + vw, vy + vh]
+            let v = [vx, vy, vx + vw, vy + vh];
+            (v, v)
         };
 
+        let mut tray_rects = Vec::with_capacity(2);
+        if let Some(tray_hwnd) = shell_tray
+            && !tray_hwnd.0.is_null()
+            && IsWindowVisible(tray_hwnd).as_bool()
+        {
+            let mut r = RECT::default();
+            if GetWindowRect(tray_hwnd, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+                tray_rects.push([r.left, r.top, r.right, r.bottom]);
+            }
+        }
+
+        // Generalize across primary/secondary taskbars and Win10/Win11+ tray
+        // overflow surfaces without class-name whitelists: any captionless
+        // non-desktop top-level window owned by the Shell process directly
+        // under the cursor is treated as a tray surface to exit.
+        let hit = WindowFromPoint(pt);
+        let under_cursor = (!hit.0.is_null()).then(|| {
+            let root = GetAncestor(hit, GA_ROOT);
+            if root.0.is_null() { hit } else { root }
+        });
+        if let Some(check) = under_cursor
+            && shell_pid != 0
+            && check != GetShellWindow()
+            && check != GetDesktopWindow()
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(check, Some(&mut pid));
+            let style = GetWindowLongW(check, GWL_STYLE) as u32;
+            let mut r = RECT::default();
+            if pid == shell_pid
+                && (style & WS_CAPTION.0) != WS_CAPTION.0
+                && GetWindowRect(check, &mut r).is_ok()
+                && r.right > r.left
+                && r.bottom > r.top
+            {
+                let mon_w = monitor_rect[2] - monitor_rect[0];
+                let mon_h = monitor_rect[3] - monitor_rect[1];
+                if r.right - r.left < mon_w || r.bottom - r.top < mon_h {
+                    let rect = [r.left, r.top, r.right, r.bottom];
+                    if !tray_rects.contains(&rect) {
+                        tray_rects.push(rect);
+                    }
+                }
+            }
+        }
+
+        let mut all_avoid = avoid_rects.to_vec();
+        // If no hover popup entered the catalog yet, fall back to a freshly
+        // opened window directly under the pointer owned by this tray icon's
+        // PID (bounded strictly smaller than work area so full/maximized main
+        // windows are never treated as hover flyouts).
+        if all_avoid.is_empty()
+            && !owner_pids.is_empty()
+            && let Some(check) = under_cursor
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(check, Some(&mut pid));
+            if pid != 0 && owner_pids.contains(&pid) {
+                let mut r = RECT::default();
+                if GetWindowRect(check, &mut r).is_ok() {
+                    let work_w = work_rect[2] - work_rect[0];
+                    let work_h = work_rect[3] - work_rect[1];
+                    if r.right - r.left < work_w && r.bottom - r.top < work_h {
+                        all_avoid.push([r.left, r.top, r.right, r.bottom]);
+                    }
+                }
+            }
+        }
+
         let Some([target_x, target_y]) =
-            choose_hover_leave_point([pt.x, pt.y], tray_rect, &all_avoid, work_rect)
+            choose_hover_leave_point([pt.x, pt.y], &tray_rects, &all_avoid, work_rect)
         else {
             return;
         };
@@ -3766,14 +3856,15 @@ mod tests {
     }
 
     #[test]
-    fn choose_hover_leave_point_clears_both_taskbar_and_active_hover_popup() {
+    fn choose_hover_leave_point_clears_both_taskbar_overflow_and_active_hover_popup() {
         let work = [0, 0, 2880, 1824];
         let tray = [0, 1824, 2880, 1920];
+        let overflow = [1900, 1680, 2120, 1810];
         let wechat_popup = [1800, 1400, 2380, 1816];
 
         // 1. Cursor resting on taskbar with popup open directly above it must
         // NOT move upward into the popup; it must clear both tray and popup.
-        let from_tray = choose_hover_leave_point([2076, 1872], tray, &[wechat_popup], work)
+        let from_tray = choose_hover_leave_point([2076, 1872], &[tray], &[wechat_popup], work)
             .expect("must exit tray");
         assert!(!point_in_padded_bounds(from_tray, tray, 0));
         assert!(!point_in_padded_bounds(from_tray, wechat_popup, 0));
@@ -3781,22 +3872,29 @@ mod tests {
 
         // 2. Cursor inside the hover popup itself must move strictly outside
         // both the popup and the taskbar so native WM_MOUSELEAVE fires.
-        let from_popup = choose_hover_leave_point([2050, 1600], tray, &[wechat_popup], work)
+        let from_popup = choose_hover_leave_point([2050, 1600], &[tray], &[wechat_popup], work)
             .expect("must exit popup");
         assert!(!point_in_padded_bounds(from_popup, tray, 0));
         assert!(!point_in_padded_bounds(from_popup, wechat_popup, 0));
         assert!(point_in_padded_bounds(from_popup, work, 0));
 
-        // 3. Cursor already on another remote window far outside both tray and
+        // 3. Cursor inside an overflow tray window also exits cleanly.
+        let from_overflow = choose_hover_leave_point([2000, 1740], &[tray, overflow], &[], work)
+            .expect("must exit overflow flyout");
+        assert!(!point_in_padded_bounds(from_overflow, tray, 0));
+        assert!(!point_in_padded_bounds(from_overflow, overflow, 0));
+        assert!(point_in_padded_bounds(from_overflow, work, 0));
+
+        // 4. Cursor already on another remote window far outside both tray and
         // popup returns None so the user's cursor is never yanked.
         assert_eq!(
-            choose_hover_leave_point([500, 500], tray, &[wechat_popup], work),
+            choose_hover_leave_point([500, 500], &[tray], &[wechat_popup], work),
             None
         );
 
-        // 4. Cursor on taskbar with no popup open exits cleanly into work area.
+        // 5. Cursor on taskbar with no popup open exits cleanly into work area.
         let no_popup =
-            choose_hover_leave_point([1948, 1872], tray, &[], work).expect("must exit tray");
+            choose_hover_leave_point([1948, 1872], &[tray], &[], work).expect("must exit tray");
         assert!(!point_in_padded_bounds(no_popup, tray, 0));
         assert!(point_in_padded_bounds(no_popup, work, 0));
     }

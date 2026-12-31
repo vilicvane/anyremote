@@ -203,10 +203,10 @@ fn has_extent_or_minimized(snapshot: &anyremote_windows_control::WindowSnapshot)
 }
 
 /// True when `window` has a Win32 `GW_OWNER` chain consisting solely of hidden
-/// non-retained top-level stub/helper windows (for example `StubWindow32` or a
-/// hidden notification-area message HWND), meaning there is no visible parent
-/// window to composite `window` into.
-pub(crate) fn has_hidden_owner_chain(
+/// or zero-extent non-retained top-level stub/helper windows (for example
+/// `StubWindow32`, Delphi `TApplication`, or a hidden notification-area message
+/// HWND), meaning there is no visible parent window to composite `window` into.
+fn has_hidden_owner_chain(
     window: &DiscoveredWindow,
     desktop: &DesktopSnapshot,
     by_hwnd: &HashMap<usize, &DiscoveredWindow>,
@@ -258,17 +258,23 @@ pub(crate) fn has_hidden_owner_chain(
         };
         cursor = next;
     }
-    window.root_owner == cursor
+    // Every hop along `GW_OWNER` was verified to be a live hidden/zero-extent
+    // non-retained top-level window up to the chain root; `unchanged()`
+    // re-validates `owner`/`root_owner` against concurrent races.
+    true
 }
 
-pub(crate) fn has_hidden_stub_owner_chain(
+/// True when `window` has no visible or retained native owner — either directly
+/// unowned (`owner.is_none() && root_owner == hwnd`) or owned only through a
+/// chain of hidden / zero-extent non-retained stub windows.
+pub(crate) fn is_effectively_unowned(
     window: &DiscoveredWindow,
     desktop: &DesktopSnapshot,
     by_hwnd: &HashMap<usize, &DiscoveredWindow>,
     is_retained_root: impl FnMut(u64) -> bool,
 ) -> bool {
-    window.extended_style.0 & WS_EX_APPWINDOW.0 != 0
-        && has_hidden_owner_chain(window, desktop, by_hwnd, is_retained_root)
+    (window.snapshot.owner.is_none() && window.root_owner == window.snapshot.hwnd)
+        || has_hidden_owner_chain(window, desktop, by_hwnd, is_retained_root)
 }
 
 /// Windows Shell chrome classes that must never be admitted as standalone
@@ -331,12 +337,13 @@ pub(crate) fn is_shell_experience_process(image_stem: &str) -> bool {
 
 #[cfg(test)]
 fn ordinary(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: HWND) -> bool {
-    ordinary_with_owner_mode(window, false, shell_pid, shell, desktop)
+    let unowned = window.snapshot.owner.is_none() && window.root_owner == window.snapshot.hwnd;
+    ordinary_with_unowned(window, unowned, shell_pid, shell, desktop)
 }
 
-fn ordinary_with_owner_mode(
+fn ordinary_with_unowned(
     window: &DiscoveredWindow,
-    stub_owned_app: bool,
+    effectively_unowned: bool,
     shell_pid: u32,
     shell: HWND,
     desktop: HWND,
@@ -344,7 +351,7 @@ fn ordinary_with_owner_mode(
     let snapshot = &window.snapshot;
     snapshot.visible
         && has_extent_or_minimized(snapshot)
-        && ((snapshot.owner.is_none() && window.root_owner == snapshot.hwnd) || stub_owned_app)
+        && effectively_unowned
         && window.root == snapshot.hwnd
         && window.style.0 & WS_CHILD.0 == 0
         && window.extended_style.0 & WS_EX_NOACTIVATE.0 == 0
@@ -503,11 +510,11 @@ pub(crate) fn is_same_thread_tool_popup(
     !is_no_activate || (snapshot.window.width() >= 16 && snapshot.window.height() >= 16)
 }
 
-/// True for a visible unowned frameless `WS_POPUP` (no frame/caption/resize
-/// chrome and no `WS_EX_APPWINDOW` or `WS_EX_TRANSPARENT`). When an ordinary
+/// True for a visible effectively-unowned frameless `WS_POPUP` (no frame/caption/
+/// resize chrome and no `WS_EX_APPWINDOW` or `WS_EX_TRANSPARENT`). When an ordinary
 /// independent root already exists on the exact same `(pid, thread_id)`, this
 /// surface is a popover belonging to that root rather than a standalone app.
-pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
+pub(crate) fn is_frameless_popup(window: &DiscoveredWindow, effectively_unowned: bool) -> bool {
     const FRAME_STYLES: u32 =
         WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
     let snapshot = &window.snapshot;
@@ -515,7 +522,7 @@ pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
         && !snapshot.minimized
         && snapshot.window.width() > 0
         && snapshot.window.height() > 0
-        && snapshot.owner.is_none()
+        && effectively_unowned
         && window.root == snapshot.hwnd
         && (window.style.0 & WS_CHILD.0) == 0
         && (window.style.0 & WS_POPUP.0) != 0
@@ -537,7 +544,7 @@ pub(crate) fn is_unowned_frameless_popup(window: &DiscoveredWindow) -> bool {
 /// helpers (`WS_EX_TRANSPARENT`), tiny `< 16x16` shims, and remote IME UI.
 pub(crate) fn is_standalone_overlay(
     window: &DiscoveredWindow,
-    hidden_owner_chain: bool,
+    effectively_unowned: bool,
     shell_pid: u32,
     shell: HWND,
     desktop: HWND,
@@ -547,7 +554,7 @@ pub(crate) fn is_standalone_overlay(
         || snapshot.minimized
         || snapshot.window.width() < 16
         || snapshot.window.height() < 16
-        || !((snapshot.owner.is_none() && window.root_owner == snapshot.hwnd) || hidden_owner_chain)
+        || !effectively_unowned
         || window.root != snapshot.hwnd
         || (window.style.0 & WS_CHILD.0) != 0
         || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
@@ -850,15 +857,21 @@ fn eligible_for_login(
         .iter()
         .map(|window| (window.target.hwnd().0 as usize, window))
         .collect();
+    // Compute topological ownership once per window so ordinary-root, frameless
+    // popover, and standalone-overlay decisions never diverge.
+    let effectively_unowned: Vec<bool> = desktop
+        .windows
+        .iter()
+        .map(|window| is_effectively_unowned(window, desktop, &by_hwnd, &was_published))
+        .collect();
     // Threads that already own a non-frameless-popup independent root: any
-    // unowned frameless WS_POPUP on the same (pid, tid) is a popover belonging
-    // to that root rather than a separate launcher window.
+    // effectively-unowned frameless WS_POPUP on the same (pid, tid) is a popover
+    // belonging to that root rather than a separate launcher window.
     let mut threads_with_ordinary_root: HashSet<(u32, u32)> = HashSet::new();
     let mut threads_with_visible_ordinary_root: HashSet<(u32, u32)> = HashSet::new();
-    for window in &desktop.windows {
-        let stub_owned_app = has_hidden_stub_owner_chain(window, desktop, &by_hwnd, &was_published);
-        if ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd)
-            && !is_unowned_frameless_popup(window)
+    for (window, &unowned) in desktop.windows.iter().zip(&effectively_unowned) {
+        if !is_frameless_popup(window, unowned)
+            && ordinary_with_unowned(window, unowned, shell_pid, shell, desktop_hwnd)
         {
             threads_with_ordinary_root.insert((window.snapshot.pid, window.snapshot.thread_id));
             if !window.snapshot.minimized {
@@ -868,20 +881,24 @@ fn eligible_for_login(
         }
     }
     let mut result = DesktopEligible::default();
-    for window in &desktop.windows {
-        let hidden_owner_chain = has_hidden_owner_chain(window, desktop, &by_hwnd, &was_published);
-        let stub_owned_app = window.extended_style.0 & WS_EX_APPWINDOW.0 != 0 && hidden_owner_chain;
-        let frameless_same_thread_popup = is_unowned_frameless_popup(window)
+    for (window, &unowned) in desktop.windows.iter().zip(&effectively_unowned) {
+        let frameless_popup = is_frameless_popup(window, unowned);
+        let frameless_same_thread_popup = frameless_popup
             && threads_with_ordinary_root
                 .contains(&(window.snapshot.pid, window.snapshot.thread_id));
+        // Follow Windows taskbar rules: a truly unowned frameless WS_POPUP
+        // (e.g. Qt FramelessWindowHint / borderless login app) is an ordinary
+        // root when no other ordinary root shares its thread, whereas a
+        // hidden-stub-owned frameless WS_POPUP without WS_EX_APPWINDOW stays a
+        // same-thread popup or standalone floating overlay.
         let is_ordinary_root = !frameless_same_thread_popup
-            && !is_unowned_frameless_popup(window)
-            && ordinary_with_owner_mode(window, stub_owned_app, shell_pid, shell, desktop_hwnd);
+            && !(frameless_popup && window.snapshot.owner.is_some())
+            && ordinary_with_unowned(window, unowned, shell_pid, shell, desktop_hwnd);
         let is_overlay = !is_ordinary_root
             && !frameless_same_thread_popup
             && !threads_with_visible_ordinary_root
                 .contains(&(window.snapshot.pid, window.snapshot.thread_id))
-            && is_standalone_overlay(window, hidden_owner_chain, shell_pid, shell, desktop_hwnd);
+            && is_standalone_overlay(window, unowned, shell_pid, shell, desktop_hwnd);
         let is_root = is_ordinary_root || is_overlay;
         let is_owned = !is_root
             && (frameless_same_thread_popup || owned_popup(window, shell_pid, shell, desktop_hwnd));

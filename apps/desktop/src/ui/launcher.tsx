@@ -1162,12 +1162,19 @@ export function Launcher({
     const rowHasActions = hasWindowActions(entry, canToggleAutoMap);
     const isSelected = selected?.id === entry.id;
     const isTarget = targetId === entry.id;
+    const isPending = pending.has(entry.id);
+    const statusLabel = entry.mapped
+      ? t.launcher.statusMapped
+      : entry.window?.window.opening || (entry.window && isPending)
+        ? t.launcher.statusMapping
+        : null;
     return (
       <div
         key={entry.id}
         className="launcher-row-wrap"
         data-selected={isSelected || undefined}
         data-actions-target={isTarget || undefined}
+        data-pending={isPending || undefined}
       >
         <button
           type="button"
@@ -1186,7 +1193,7 @@ export function Launcher({
             entry.mapped,
             primaryLabel(entry, t.launcher),
           )}
-          aria-disabled={pending.has(entry.id)}
+          aria-disabled={isPending}
           onFocus={() => {
             if (!panelOpen) selectResult(entry.id);
           }}
@@ -1231,40 +1238,39 @@ export function Launcher({
               </span>
             </span>
           </span>
-          <span className="launcher-accessory">
-            <span className="launcher-status">
-              {entry.mapped ? (
-                <span>{t.launcher.statusMapped}</span>
-              ) : entry.window?.window.opening ||
-                (entry.window && pending.has(entry.id)) ? (
-                <span>{t.launcher.statusMapping}</span>
-              ) : null}
-            </span>
-            {progress && (
-              <span
-                className="launcher-progress"
-                data-state={progress.state}
-                role="progressbar"
-                aria-label={t.launcher.progressAria}
-                aria-valuenow={
-                  progress.state === 'indeterminate'
-                    ? undefined
-                    : progress.value
-                }
-                aria-valuemin={0}
-                aria-valuemax={100}
-              >
+          {(statusLabel || progress) && (
+            <span className="launcher-accessory">
+              {statusLabel && (
+                <span className="launcher-status">
+                  <span>{statusLabel}</span>
+                </span>
+              )}
+              {progress && (
                 <span
-                  style={{
-                    width:
-                      progress.state === 'indeterminate'
-                        ? '40%'
-                        : `${progress.value}%`,
-                  }}
-                />
-              </span>
-            )}
-          </span>
+                  className="launcher-progress"
+                  data-state={progress.state}
+                  role="progressbar"
+                  aria-label={t.launcher.progressAria}
+                  aria-valuenow={
+                    progress.state === 'indeterminate'
+                      ? undefined
+                      : progress.value
+                  }
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <span
+                    style={{
+                      width:
+                        progress.state === 'indeterminate'
+                          ? '40%'
+                          : `${progress.value}%`,
+                    }}
+                  />
+                </span>
+              )}
+            </span>
+          )}
         </button>
         {rowHasActions && (
           <button

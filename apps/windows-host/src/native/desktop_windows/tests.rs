@@ -478,6 +478,13 @@ fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popu
             anyremote_session::WindowRole::Owned
         );
         assert_eq!(catalog.members[&child_id].parent, Some(props_id));
+        // Hidden-stub-owned frameless WS_POPUP joins the same-thread visible
+        // ordinary root as a same-thread owned popup rather than being dropped.
+        assert_eq!(
+            catalog.members[&non_app_id].role,
+            anyremote_session::WindowRole::Owned
+        );
+        assert_eq!(catalog.members[&non_app_id].parent, Some(props_id));
         assert!(!catalog.members.contains_key(&stub_id));
         assert!(!catalog.members.contains_key(&ct_id));
 
@@ -504,6 +511,197 @@ fn stub_owned_app_window_is_admitted_as_independent_root_with_its_own_owned_popu
             anyremote_session::WindowRole::Independent
         );
         assert!(catalog.members[&non_app_id].floating_overlay);
+    });
+}
+
+#[test]
+fn hidden_owner_captioned_dialogs_admit_as_ordinary_roots_and_bind_managed_launch() {
+    run(|| {
+        // 1. Delphi / HeidiSQL / MFC startup pattern: hidden owner + captioned
+        // dialog WITHOUT WS_EX_APPWINDOW must admit as an ordinary independent
+        // root (not floating_overlay) and bind to the managed launch app_id.
+        let hidden_owner = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let startup_dialog = Fixture::new(
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(hidden_owner.0),
+        );
+        // 2. Classic Delphi visible 0x0 TApplication owning both main form and
+        // sibling modal dialog (neither with WS_EX_APPWINDOW).
+        // SAFETY: isolated private non-input test desktop fixture owned by Fixture.
+        let zero_extent_app = Fixture(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("TApplication"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let delphi_main = Fixture::new(
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(zero_extent_app.0),
+        );
+        let delphi_modal = Fixture::new(
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(zero_extent_app.0),
+        );
+        // 3. Framed WS_EX_NOACTIVATE window on the same thread must NOT be
+        // stolen by granted_roots as an ordinary independent root; when a
+        // visible ordinary root shares its thread, it joins as Owned.
+        let noactivate_card =
+            Fixture::new(WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_EX_NOACTIVATE, None);
+
+        let tracker = WindowTracker::new().unwrap();
+        let (snapshot, _) = observed(&tracker);
+        let grant = eligible(&tracker, &snapshot, |_| false).unwrap();
+
+        let owner_id = selected(&snapshot, hidden_owner.0).target.id().value();
+        let dialog_id = selected(&snapshot, startup_dialog.0).target.id().value();
+        let main_id = selected(&snapshot, delphi_main.0).target.id().value();
+        let modal_id = selected(&snapshot, delphi_modal.0).target.id().value();
+        let card_id = selected(&snapshot, noactivate_card.0).target.id().value();
+
+        for (name, id, hwnd) in [
+            ("startup_dialog", dialog_id, startup_dialog.0),
+            ("delphi_main", main_id, delphi_main.0),
+            ("delphi_modal", modal_id, delphi_modal.0),
+        ] {
+            let w = selected(&snapshot, hwnd);
+            assert!(
+                grant.roots.contains(&id),
+                "{name} (id={id}) must be ordinary root: vis={} rect={:?} owner={:?} root_owner={:?} style=0x{:x} ex=0x{:x}",
+                w.snapshot.visible,
+                w.snapshot.window,
+                w.snapshot.owner,
+                w.root_owner,
+                w.style.0,
+                w.extended_style.0
+            );
+            assert!(
+                !grant.overlays.contains(&id),
+                "{name} (id={id}) must not be floating overlay"
+            );
+        }
+        assert!(!grant.roots.contains(&owner_id));
+        assert!(!grant.roots.contains(&card_id));
+        assert!(grant.owned.contains(&card_id));
+
+        let mut catalog = crate::family::Catalog::default();
+        let launch_app = catalog.reserve_managed().unwrap();
+        catalog
+            .update_managed(
+                launch_app,
+                vec![crate::native::ProcessLease::open(std::process::id()).unwrap()],
+            )
+            .unwrap();
+        let obs = catalog
+            .observe(snapshot, Some(&grant), &HashSet::new())
+            .unwrap();
+        catalog.apply(obs);
+
+        for id in [dialog_id, main_id, modal_id] {
+            let member = &catalog.members[&id];
+            assert_eq!(member.app_id, launch_app);
+            assert_eq!(member.role, anyremote_session::WindowRole::Independent);
+            assert_eq!(member.parent, None);
+            assert!(!member.floating_overlay);
+        }
+        assert_eq!(
+            catalog.members[&card_id].role,
+            anyremote_session::WindowRole::Owned
+        );
+        assert!(!catalog.members[&card_id].floating_overlay);
+
+        // 4. Once hidden_owner becomes visible, it becomes an Independent root
+        // and startup_dialog flips cleanly to Owned under hidden_owner.
+        // SAFETY: shows only our private desktop test fixture.
+        unsafe {
+            let _ = ShowWindow(hidden_owner.0, SW_SHOWNOACTIVATE);
+        }
+        let (after_show, _) = observed(&tracker);
+        let grant_shown = eligible(&tracker, &after_show, |id| {
+            catalog.members.contains_key(&id)
+        })
+        .unwrap();
+        assert!(grant_shown.roots.contains(&owner_id));
+        assert!(!grant_shown.roots.contains(&dialog_id));
+        assert!(grant_shown.owned.contains(&dialog_id));
+        let obs_shown = catalog
+            .observe(after_show, Some(&grant_shown), &HashSet::new())
+            .unwrap();
+        catalog.apply(obs_shown);
+        assert_eq!(
+            catalog.members[&owner_id].role,
+            anyremote_session::WindowRole::Independent
+        );
+        assert_eq!(catalog.members[&owner_id].app_id, launch_app);
+        assert_eq!(
+            catalog.members[&dialog_id].role,
+            anyremote_session::WindowRole::Owned
+        );
+        assert_eq!(catalog.members[&dialog_id].parent, Some(owner_id));
+        assert_eq!(catalog.members[&dialog_id].app_id, launch_app);
+    });
+}
+
+#[test]
+fn unowned_frameless_app_window_alone_on_thread_is_ordinary_root_while_stub_owned_stays_overlay() {
+    run(|| {
+        // Truly unowned frameless WS_POPUP (e.g. Qt FramelessWindowHint /
+        // borderless login app) alone on its thread follows Windows taskbar
+        // semantics and admits as an ordinary root binding managed launches.
+        let frameless_app = Fixture::new(WS_POPUP | WS_VISIBLE, WINDOW_EX_STYLE(0), None);
+        // Hidden-stub-owned frameless WS_POPUP without WS_EX_APPWINDOW has no
+        // taskbar button and stays a floating overlay (never hijacking a
+        // desktop=None managed launch).
+        let hidden_stub = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None);
+        let stub_frameless = Fixture::new(
+            WS_POPUP | WS_VISIBLE,
+            WINDOW_EX_STYLE(0),
+            Some(hidden_stub.0),
+        );
+
+        let tracker = WindowTracker::new().unwrap();
+        let (snapshot, _) = observed(&tracker);
+        let grant = eligible(&tracker, &snapshot, |_| false).unwrap();
+
+        let app_win_id = selected(&snapshot, frameless_app.0).target.id().value();
+        let stub_popup_id = selected(&snapshot, stub_frameless.0).target.id().value();
+
+        assert!(grant.roots.contains(&app_win_id));
+        assert!(!grant.overlays.contains(&app_win_id));
+        assert!(grant.roots.contains(&stub_popup_id));
+        assert!(grant.overlays.contains(&stub_popup_id));
+
+        // In desktop=None managed-only mode, frameless_app binds launch_app
+        // while stub_frameless does NOT.
+        let mut catalog = crate::family::Catalog::default();
+        let launch_app = catalog.reserve_managed().unwrap();
+        catalog
+            .update_managed(
+                launch_app,
+                vec![crate::native::ProcessLease::open(std::process::id()).unwrap()],
+            )
+            .unwrap();
+        let obs = catalog.observe(snapshot, None, &HashSet::new()).unwrap();
+        catalog.apply(obs);
+        assert_eq!(catalog.members[&app_win_id].app_id, launch_app);
+        assert_eq!(
+            catalog.members[&app_win_id].role,
+            anyremote_session::WindowRole::Independent
+        );
+        assert!(!catalog.members.contains_key(&stub_popup_id));
     });
 }
 

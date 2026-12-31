@@ -541,17 +541,8 @@ fn is_legacy_owner_gone(pid: u32, current_pid: u32, cache: &mut HashMap<u32, boo
     gone
 }
 
-fn legacy_text_request_pid(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("Local\\AnyRemote.Text.")?;
-    let (pid_str, tail) = rest.split_once('.')?;
-    let pid = pid_str.parse::<u32>().ok()?;
-    tail.starts_with('s').then_some(pid)
-}
-
 fn is_stale_legacy_marker(name: &str, current_pid: u32, cache: &mut HashMap<u32, bool>) -> bool {
     if let Some(pid) = legacy_windows_control_pid(name) {
-        is_legacy_owner_gone(pid, current_pid, cache)
-    } else if let Some(pid) = legacy_text_request_pid(name) {
         is_legacy_owner_gone(pid, current_pid, cache)
     } else if let Some(suffix) = name.strip_prefix("AnyRemote.CatalogThumbnail.") {
         is_legacy_hex_suffix(suffix)
@@ -689,19 +680,6 @@ mod tests {
             current,
             &mut cache
         ));
-        assert!(!is_stale_legacy_marker(
-            &format!("Local\\AnyRemote.Text.{current}.s0"),
-            current,
-            &mut cache
-        ));
-        assert_eq!(
-            legacy_text_request_pid("Local\\AnyRemote.Text.125176.s0"),
-            Some(125_176)
-        );
-        assert_eq!(
-            legacy_text_request_pid("Local\\AnyRemote.Text.Target.v1"),
-            None
-        );
         assert!(is_anyremote_image_path(
             r"C:\ProgramData\AnyRemote\Server\protected\bin\anyremote-windows-host.exe"
         ));

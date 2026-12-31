@@ -131,7 +131,11 @@ impl Compositor {
         layers: &[(Image, [i32; 2])],
         feedback: Option<(&Image, [i32; 2])>,
     ) -> Result<(Image, [i32; 2])> {
-        let (size, origin) = bounds(layers.iter().map(|(image, origin)| (image.size(), *origin)))?;
+        let max_dimension = self.device.max_texture_dimension().min(MAX_DIMENSION);
+        let (size, origin) = bounds(
+            layers.iter().map(|(image, origin)| (image.size(), *origin)),
+            max_dimension,
+        )?;
         let clipped = match feedback {
             Some((image, position)) => clip_layer(image, position, size, origin)?,
             None => None,
@@ -294,7 +298,10 @@ pub(crate) fn clip_layer(
     Ok(Some((image.crop(offset, size)?, origin)))
 }
 
-fn bounds(layers: impl Iterator<Item = ([u32; 2], [i32; 2])>) -> Result<([u32; 2], [i32; 2])> {
+fn bounds(
+    layers: impl Iterator<Item = ([u32; 2], [i32; 2])>,
+    max_dimension: u32,
+) -> Result<([u32; 2], [i32; 2])> {
     let mut minimum = [i64::MAX; 2];
     let mut maximum = [i64::MIN; 2];
     for (size, origin) in layers {
@@ -309,8 +316,8 @@ fn bounds(layers: impl Iterator<Item = ([u32; 2], [i32; 2])>) -> Result<([u32; 2
     for axis in 0..2 {
         let length = maximum[axis] - minimum[axis];
         ensure!(
-            (1..=i64::from(MAX_DIMENSION)).contains(&length),
-            "family canvas exceeds {MAX_DIMENSION} pixels on an axis"
+            (1..=i64::from(max_dimension)).contains(&length),
+            "family canvas exceeds {max_dimension} pixels on an axis"
         );
         ensure!(
             maximum[axis] <= i64::from(i32::MAX),
@@ -412,13 +419,29 @@ mod tests {
 
     #[test]
     fn union_rejects_unbounded_sparse_or_overflowing_canvases() {
-        assert!(bounds([].into_iter()).is_err());
-        assert!(bounds([([0, 1], [0, 0])].into_iter()).is_err());
-        assert!(bounds([([1, 1], [0, 0]), ([1, 1], [16_384, 0])].into_iter()).is_err());
-        assert!(bounds([([16_384, 16_384], [0, 0])].into_iter()).is_err());
-        assert!(bounds([([2, 1], [i32::MAX, 0])].into_iter()).is_err());
+        assert!(bounds([].into_iter(), MAX_DIMENSION).is_err());
+        assert!(bounds([([0, 1], [0, 0])].into_iter(), MAX_DIMENSION).is_err());
+        assert!(
+            bounds(
+                [([1, 1], [0, 0]), ([1, 1], [16_384, 0])].into_iter(),
+                MAX_DIMENSION
+            )
+            .is_err()
+        );
+        assert!(bounds([([16_384, 16_384], [0, 0])].into_iter(), MAX_DIMENSION).is_err());
+        assert!(bounds([([2, 1], [i32::MAX, 0])].into_iter(), MAX_DIMENSION).is_err());
+        // FL 10_x devices cap 2D textures at 8192px per axis.
+        assert!(bounds([([1, 1], [0, 0]), ([1, 1], [8_192, 0])].into_iter(), 8_192).is_err());
         assert_eq!(
-            bounds([([2, 3], [-7, -4]), ([1, 2], [2, 1])].into_iter()).unwrap(),
+            bounds([([1, 1], [0, 0]), ([1, 1], [8_191, 0])].into_iter(), 8_192).unwrap(),
+            ([8_192, 1], [0, 0])
+        );
+        assert_eq!(
+            bounds(
+                [([2, 3], [-7, -4]), ([1, 2], [2, 1])].into_iter(),
+                MAX_DIMENSION
+            )
+            .unwrap(),
             ([10, 7], [-7, -4])
         );
     }

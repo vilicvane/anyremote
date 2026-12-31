@@ -84,9 +84,15 @@ impl Drop for CornerSquareGuard {
 
 const MAP_HISTORY: usize = 64;
 
+struct PresentedSurface {
+    snapshot: WindowSnapshot,
+    /// Wire `Geometry.client` content rectangle presented for this surface.
+    content: anyremote_windows_control::Rect,
+}
+
 struct Mapping {
     id: u64,
-    snapshots: Vec<WindowSnapshot>,
+    surfaces: Vec<PresentedSurface>,
     origin: [i32; 2],
 }
 
@@ -458,17 +464,17 @@ impl WindowStream {
             .collect()
     }
 
-    fn mapping_state(&self, snapshots: &[WindowSnapshot]) -> Result<MappingState> {
+    fn mapping_state(&self, surfaces: &[PresentedSurface]) -> Result<MappingState> {
         let members = self.visible();
-        if snapshots.len() != members.len() {
+        if surfaces.len() != members.len() {
             return Ok(MappingState::ChangedTarget);
         }
         let mut state = MappingState::Current;
-        for (snapshot, member) in snapshots.iter().zip(members) {
-            if snapshot.id != member.target.id() {
+        for (surface, member) in surfaces.iter().zip(members) {
+            if surface.snapshot.id != member.target.id() {
                 return Ok(MappingState::ChangedTarget);
             }
-            match MappingState::member(snapshot, &member.target.snapshot()?) {
+            match MappingState::member(&surface.snapshot, &member.target.snapshot()?) {
                 MappingState::Current => {}
                 MappingState::ChangedFrame => state = MappingState::ChangedFrame,
                 MappingState::ChangedTarget => return Ok(MappingState::ChangedTarget),
@@ -656,18 +662,35 @@ impl WindowStream {
             .checked_add(1)
             .context("mapping identity exhausted")?;
         frame.header.mapping_id = mapping_id;
-        *wire_geometry = geometry(&root, origin);
-        for surface in wire_surfaces.iter_mut() {
-            if let Some(snapshot) = snapshots.iter().find(|s| s.id.value() == surface.window_id) {
-                surface.geometry = geometry(snapshot, origin);
+        let root_content = crate::window_frame::root_content_rect(&root);
+        *wire_geometry = geometry_with_content(&root, root_content, origin);
+        let mut presented_surfaces = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let content = if snapshot.id == self.root.id() {
+                root_content
             } else {
+                crate::window_frame::owned_content_rect(&snapshot)
+            };
+            if let Some(surface) = wire_surfaces
+                .iter_mut()
+                .find(|s| s.window_id == snapshot.id.value())
+            {
+                surface.geometry = geometry_with_content(&snapshot, content, origin);
+            }
+            presented_surfaces.push(PresentedSurface { snapshot, content });
+        }
+        for surface in wire_surfaces.iter_mut() {
+            if !presented_surfaces
+                .iter()
+                .any(|s| s.snapshot.id.value() == surface.window_id)
+            {
                 surface.geometry.capture_origin = origin;
             }
         }
         frame.validate()?;
         self.mappings.push_back(Mapping {
             id: mapping_id,
-            snapshots,
+            surfaces: presented_surfaces,
             origin,
         });
         while self.mappings.len() > MAP_HISTORY {
@@ -690,7 +713,8 @@ impl WindowStream {
             .mappings
             .iter()
             .find(|m| m.id == mapping_id)
-            .and_then(|m| m.snapshots.iter().find(|s| s.id == self.root.id()))
+            .and_then(|m| m.surfaces.iter().find(|s| s.snapshot.id == self.root.id()))
+            .map(|s| &s.snapshot)
             .context("layout root is absent from the retained mapping")?;
         let live = self.root.snapshot()?;
         ensure!(
@@ -765,23 +789,23 @@ impl WindowStream {
             i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
         ];
         let mut presented = None;
-        for snapshot in &mapping.snapshots {
-            if !snapshot.window.contains(screen[0], screen[1]) {
+        for surface in &mapping.surfaces {
+            if !surface.snapshot.window.contains(screen[0], screen[1]) {
                 continue;
             }
-            if snapshot.id == self.root.id() {
-                presented = Some(snapshot);
+            if surface.snapshot.id == self.root.id() {
+                presented = Some(surface);
                 break;
             }
             ensure!(
-                !self.owned_receives_pointer(snapshot.id, screen),
+                !self.owned_receives_pointer(surface.snapshot.id, screen),
                 "an owned surface covers the root"
             );
         }
         let presented = presented.context("pointer lies outside the captured window family")?;
         ensure!(
-            presented.enabled && presented.client.contains(screen[0], screen[1]),
-            "topmost surface is disabled or pointer is in its nonclient area"
+            presented.snapshot.enabled && presented.content.contains(screen[0], screen[1]),
+            "topmost surface is disabled or pointer is outside its content area"
         );
         let live = self.root.snapshot()?;
         for member in self.visible() {
@@ -802,13 +826,13 @@ impl WindowStream {
                 Err(error) => return Err(error.into()),
             }
         }
-        if !same_landing(presented, &live) {
-            if live.id == presented.id
-                && live.owner == presented.owner
+        if !same_landing(&presented.snapshot, &live) {
+            if live.id == presented.snapshot.id
+                && live.owner == presented.snapshot.owner
                 && live.visible
                 && live.enabled
                 && !live.minimized
-                && live.maximized == presented.maximized
+                && live.maximized == presented.snapshot.maximized
             {
                 return Err(anyremote_windows_control::Error::StaleGeometry)
                     .context("window frame changed before hit testing the presented point");
@@ -816,12 +840,20 @@ impl WindowStream {
             bail!("window family changed since the presented mapping");
         }
         let local = translate_point(point, mapping.origin, [live.client.left, live.client.top])?;
+        let live_content = crate::window_frame::root_content_rect(&live);
+        let live_x = live
+            .client
+            .left
+            .checked_add(local.x)
+            .context("hit x overflow")?;
+        let live_y = live
+            .client
+            .top
+            .checked_add(local.y)
+            .context("hit y overflow")?;
         ensure!(
-            local.x >= 0
-                && local.y >= 0
-                && (local.x as u32) < live.client.width()
-                && (local.y as u32) < live.client.height(),
-            "hit point outside root client"
+            live_content.contains(live_x, live_y),
+            "hit point outside root content"
         );
         Ok((live, local))
     }
@@ -853,16 +885,18 @@ impl WindowStream {
         let base_y = i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?;
         if require_in_family {
             let in_family = mapping
-                .snapshots
+                .surfaces
                 .iter()
-                .any(|s| s.enabled && s.window.contains(base_x, base_y));
+                .any(|s| s.snapshot.enabled && s.snapshot.window.contains(base_x, base_y));
             ensure!(
                 in_family,
                 "pointer contact lies outside the captured window family"
             );
         }
-        let (dx, dy) = if let Some(presented_root) =
-            mapping.snapshots.iter().find(|s| s.id == self.root.id())
+        let (dx, dy) = if let Some(presented_root) = mapping
+            .surfaces
+            .iter()
+            .find(|s| s.snapshot.id == self.root.id())
             && let Ok(live) = self.root.snapshot()
         {
             if require_in_family {
@@ -872,8 +906,12 @@ impl WindowStream {
                 );
             }
             (
-                live.window.left.saturating_sub(presented_root.window.left),
-                live.window.top.saturating_sub(presented_root.window.top),
+                live.window
+                    .left
+                    .saturating_sub(presented_root.snapshot.window.left),
+                live.window
+                    .top
+                    .saturating_sub(presented_root.snapshot.window.top),
             )
         } else {
             (0, 0)
@@ -895,27 +933,27 @@ impl WindowStream {
             i32::try_from(i64::from(m.origin[1]) + i64::from(point[1]))?,
         ];
         let mut presented = None;
-        for snapshot in &m.snapshots {
-            if !snapshot.window.contains(screen[0], screen[1]) {
+        for surface in &m.surfaces {
+            if !surface.snapshot.window.contains(screen[0], screen[1]) {
                 continue;
             }
-            if snapshot.id == self.root.id() {
-                presented = Some(snapshot);
+            if surface.snapshot.id == self.root.id() {
+                presented = Some(surface);
                 break;
             }
             ensure!(
-                !self.owned_receives_pointer(snapshot.id, screen),
+                !self.owned_receives_pointer(surface.snapshot.id, screen),
                 "an owned surface covers the root"
             );
         }
         let presented = presented.context("pointer lies outside the captured window family")?;
         ensure!(
-            presented.enabled && presented.client.contains(screen[0], screen[1]),
+            presented.snapshot.enabled && presented.snapshot.client.contains(screen[0], screen[1]),
             "topmost surface is disabled or pointer is in its nonclient area"
         );
         let live = self.root.snapshot()?;
         ensure!(
-            live.foreground && same_landing(presented, &live),
+            live.foreground && same_landing(&presented.snapshot, &live),
             anyremote_windows_control::Error::StaleGeometry
         );
         for member in self.visible() {
@@ -962,25 +1000,27 @@ impl WindowStream {
             i32::try_from(i64::from(mapping.origin[0]) + i64::from(point[0]))?,
             i32::try_from(i64::from(mapping.origin[1]) + i64::from(point[1]))?,
         ];
-        let snapshot = mapping
-            .snapshots
+        let surface = mapping
+            .surfaces
             .iter()
             .find(|s| {
-                s.window.contains(screen[0], screen[1])
-                    && (s.id == self.root.id() || self.owned_receives_pointer(s.id, screen))
+                s.snapshot.window.contains(screen[0], screen[1])
+                    && (s.snapshot.id == self.root.id()
+                        || self.owned_receives_pointer(s.snapshot.id, screen))
             })
             .or_else(|| {
                 mapping
-                    .snapshots
+                    .surfaces
                     .iter()
-                    .find(|s| s.window.contains(screen[0], screen[1]))
+                    .find(|s| s.snapshot.window.contains(screen[0], screen[1]))
             })
             .context("pointer lies outside the captured window family")?;
+        let snapshot = &surface.snapshot;
         ensure!(
-            snapshot.enabled && snapshot.client.contains(screen[0], screen[1]),
-            "topmost surface is disabled or pointer is in its nonclient area"
+            snapshot.enabled && surface.content.contains(screen[0], screen[1]),
+            "topmost surface is disabled or pointer is outside its content area"
         );
-        match self.mapping_state(&mapping.snapshots)? {
+        match self.mapping_state(&mapping.surfaces)? {
             MappingState::Current => {}
             _ if snapshot.id == self.root.id() => {
                 // Click-through non-activating owned popups (such as tab hover
@@ -1081,16 +1121,17 @@ impl WindowStream {
             .iter()
             .find(|m| m.id == frame.id)
             .context("held motion mapping is no longer retained")?;
-        let old = m
-            .snapshots
+        let old_surface = m
+            .surfaces
             .iter()
-            .find(|s| s.id == self.root.id())
+            .find(|s| s.snapshot.id == self.root.id())
             .context("held motion root is missing from the presented scene")?;
+        let old = &old_surface.snapshot;
         ensure!(
             visible.iter().any(|s| s.target.id() == self.root.id()) && now.id == old.id,
             "held motion root or visible surfaces changed"
         );
-        if visible.len() != 1 || m.snapshots.len() != 1 {
+        if visible.len() != 1 || m.surfaces.len() != 1 {
             let project = |s: &WindowSnapshot| -> Result<[i32; 2]> {
                 Ok([
                     s.client
@@ -1104,7 +1145,11 @@ impl WindowStream {
                 ])
             };
             let [x, y] = project(old)?;
-            let presented = m.snapshots.iter().find(|s| s.window.contains(x, y));
+            let presented = m
+                .surfaces
+                .iter()
+                .find(|s| s.snapshot.window.contains(x, y))
+                .map(|s| &s.snapshot);
             let blocking_visible = visible
                 .iter()
                 .any(|member| member.target.id() != self.root.id() && !member.no_activate);
@@ -1117,7 +1162,7 @@ impl WindowStream {
                         .is_some_and(|member| !member.no_activate)
             });
             if blocking_visible || crosses_blocking_presented {
-                let client_hit = old.client.contains(x, y);
+                let client_hit = old_surface.content.contains(x, y);
                 // Diagnose both sides of this comparison from this admission. The
                 // receiver and the surface painted at the destination can differ.
                 let native = check_root(project(now)?);
@@ -1245,7 +1290,38 @@ fn member_is_current(
     }
 }
 
+/// Raw native `WindowSnapshot` geometry used strictly for internal IPC
+/// lockstep checks (`SurfaceSpec` / `--media-worker`) before `bind_frame`
+/// projects outbound wire content rectangles.
+pub(crate) fn raw_geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
+    geometry_with_content(snapshot, snapshot.client, origin)
+}
+
+/// Outbound wire `Geometry` for an independent root window: `Geometry.client`
+/// carries the presented/interactive root content rectangle (`⊇ native client`).
 pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
+    geometry_with_content(
+        snapshot,
+        crate::window_frame::root_content_rect(snapshot),
+        origin,
+    )
+}
+
+/// Outbound wire `Geometry` for an owned non-root surface: `Geometry.client`
+/// carries its visible DWM frame intersected with `window` (`⊇ native client`).
+pub(crate) fn owned_geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
+    geometry_with_content(
+        snapshot,
+        crate::window_frame::owned_content_rect(snapshot),
+        origin,
+    )
+}
+
+fn geometry_with_content(
+    snapshot: &WindowSnapshot,
+    content: anyremote_windows_control::Rect,
+    origin: [i32; 2],
+) -> Geometry {
     Geometry {
         position_revision: snapshot.position_revision,
         layout_revision: snapshot.layout_revision,
@@ -1256,12 +1332,7 @@ pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry 
             snapshot.window.right,
             snapshot.window.bottom,
         ],
-        client: [
-            snapshot.client.left,
-            snapshot.client.top,
-            snapshot.client.right,
-            snapshot.client.bottom,
-        ],
+        client: [content.left, content.top, content.right, content.bottom],
         capture_origin: origin,
     }
 }

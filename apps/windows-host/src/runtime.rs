@@ -1472,21 +1472,25 @@ impl Runtime {
                     }
                     self.control_event(
                         connection,
-                        build_activation_event(request.id, attachment, window, false),
+                        build_activation_event(request.id, attachment, window),
                     );
                     return Ok(());
                 }
                 if self.catalog.is_transient_popup(active_window_id)
                     && let Ok(snapshot) = target.snapshot()
-                    && transient_popup_is_foreground(&snapshot)
+                    && crate::family::transient_popup_is_foreground(&snapshot)
                 {
                     let window = self.info(&target, &snapshot)?;
                     if let Some(member) = self.catalog.members.get_mut(&target.id().value()) {
                         member.snapshot = snapshot;
                     }
+                    self.broadcast(ServerEvent::WindowChanged {
+                        root_translation: None,
+                        window: window.clone(),
+                    });
                     self.control_event(
                         connection,
-                        build_activation_event(request.id, attachment, window, true),
+                        build_activation_event(request.id, attachment, window),
                     );
                     return Ok(());
                 }
@@ -1646,24 +1650,11 @@ impl Runtime {
                     {
                         self.last_tray_interaction = None;
                     }
-                    let avoid_rects: Vec<[i32; 4]> = self
-                        .catalog
-                        .members
-                        .values()
-                        .filter(|member| member.transient_popup || member.floating_overlay)
-                        .map(|member| {
-                            let r = member.snapshot.window;
-                            [r.left, r.top, r.right, r.bottom]
-                        })
-                        .collect();
-                    self.tray.activate(
+                    self.tray.hover_leave(
                         connection,
                         request.id,
                         icon_id,
-                        action,
-                        Vec::new(),
-                        avoid_rects,
-                        None,
+                        self.catalog.hover_popup_rects(),
                     );
                     return Ok(());
                 }
@@ -1703,7 +1694,6 @@ impl Runtime {
                         action,
                         click_signal: std::sync::Arc::clone(&signal),
                         click_completed: false,
-                        click_anchor: None,
                         owner_pids,
                         pre_existing,
                         matched_window_id: None,
@@ -1719,7 +1709,6 @@ impl Runtime {
                     icon_id,
                     action,
                     dismissing_hwnds,
-                    Vec::new(),
                     click_signal,
                 );
             }
@@ -1946,7 +1935,7 @@ impl Runtime {
                                 && hint.request_id == request_id
                             {
                                 hint.click_completed = true;
-                                hint.click_anchor = activation.click_anchor;
+                                hint.click_signal.mark_started(activation.click_anchor);
                                 hint.owner_pids.extend(activation.owner_pids);
                                 if !activation.pre_existing_hwnds.is_empty() {
                                     let mut pre_existing: std::collections::HashSet<isize> =
@@ -4701,12 +4690,9 @@ impl Runtime {
         };
         let previous = root.snapshot.clone();
         let members = self.catalog.family(window_id)?;
-        let foreground = members.iter().any(|m| {
-            m.snapshot.visible
-                && !m.snapshot.minimized
-                && (m.snapshot.foreground
-                    || (m.transient_popup && transient_popup_is_foreground(&m.snapshot)))
-        });
+        let foreground = members
+            .iter()
+            .any(|m| m.snapshot.visible && !m.snapshot.minimized && m.effective_foreground());
         let drag_original = self.active_drag_original().cloned();
         let was_thread_drag = self.active_thread_drag();
         let (was_family_foreground, retain_foreground) = {
@@ -4855,26 +4841,21 @@ impl Runtime {
                 "activation target left the attached window family"
             );
             let snapshot = pending.target.snapshot()?;
-            let popup_fg = self.catalog.is_transient_popup(pending.target.id().value())
-                && transient_popup_is_foreground(&snapshot);
             let window = self.info(&pending.target, &snapshot)?;
             if let Some(member) = self.catalog.members.get_mut(&pending.target.id().value()) {
                 member.snapshot = snapshot;
             }
-            Ok((window, popup_fg))
+            Ok(window)
         })();
         match result {
-            Ok((mut window, popup_fg)) => {
+            Ok(window) => {
                 if should_wait_for_activation_settle(
-                    window.foreground || popup_fg,
+                    window.foreground,
                     pending.settle_deadline,
                     Instant::now(),
                 ) {
                     self.activation = Some(pending);
                     return;
-                }
-                if popup_fg && window.visible && !window.minimized {
-                    window.foreground = true;
                 }
                 self.broadcast(ServerEvent::WindowChanged {
                     root_translation: None,
@@ -4887,7 +4868,7 @@ impl Runtime {
                 }
                 self.control_event(
                     pending.connection,
-                    build_activation_event(pending.request, pending.attachment, window, false),
+                    build_activation_event(pending.request, pending.attachment, window),
                 );
             }
             Err(error)
@@ -4992,9 +4973,8 @@ impl Runtime {
             grant.owned.remove(&candidate);
             grant.roots.insert(candidate);
             let is_hover = hint.action == anyremote_session::TrayIconAction::Hover;
-            let anchor = hint.click_anchor.or_else(|| hint.click_signal.anchor());
             self.catalog
-                .admit_transient_popup(candidate, anchor, is_hover);
+                .admit_transient_popup(candidate, hint.click_signal.anchor(), is_hover);
             if hint.click_completed {
                 self.last_tray_interaction = None;
             } else {
@@ -5012,26 +4992,19 @@ struct TrayInteractionHint {
     action: anyremote_session::TrayIconAction,
     click_signal: std::sync::Arc<crate::tray::TrayClickSignal>,
     click_completed: bool,
-    click_anchor: Option<[i32; 2]>,
     owner_pids: std::collections::HashSet<u32>,
     pre_existing: std::collections::HashSet<isize>,
     matched_window_id: Option<u64>,
     expires_at: Instant,
 }
 
-/// Builds a `ServerEvent::Activation` whose `outcome` is guaranteed to match
-/// `window.foreground`, preserving the protocol validation invariant even for
-/// hover popups that lack native `WS_EX_NOACTIVATE` or Win32 `#32768` menus
-/// whose hidden owner thread holds Win32 foreground.
+/// Builds a `ServerEvent::Activation` deriving `outcome` strictly from
+/// `window.foreground` so the protocol validation invariant holds by construction.
 fn build_activation_event(
     request_id: RequestId,
     attachment: u64,
-    mut window: WindowInfo,
-    treat_popup_foreground: bool,
+    window: WindowInfo,
 ) -> ServerEvent {
-    if treat_popup_foreground && window.visible && !window.minimized {
-        window.foreground = true;
-    }
     let outcome = if window.foreground {
         ActivationOutcome::Foreground
     } else {
@@ -5182,42 +5155,6 @@ fn menu_owner_pid(thread_id: u32) -> Option<u32> {
         GetWindowThreadProcessId(info.hwndMenuOwner, Some(&mut pid));
     }
     (pid != 0).then_some(pid)
-}
-
-fn transient_popup_is_foreground(snapshot: &anyremote_windows_control::WindowSnapshot) -> bool {
-    if snapshot.foreground {
-        return true;
-    }
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GUI_INMENUMODE, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
-        GetWindowThreadProcessId, IsWindowVisible,
-    };
-    // SAFETY: read-only foreground & GUI thread queries on the active desktop.
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            return false;
-        }
-        if fg == snapshot.hwnd {
-            return true;
-        }
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(snapshot.thread_id, &mut info).is_err() {
-            return false;
-        }
-        let is_menu_owner = info.flags.contains(GUI_INMENUMODE)
-            && !info.hwndMenuOwner.0.is_null()
-            && info.hwndMenuOwner == fg;
-        let is_popup_owner =
-            snapshot.owner == Some(fg) && (info.hwndActive == fg || info.hwndCapture == fg);
-        let same_thread_hidden_owner = GetWindowThreadProcessId(fg, None) == snapshot.thread_id
-            && !IsWindowVisible(fg).as_bool()
-            && (info.hwndActive == fg || info.hwndCapture == fg);
-        is_menu_owner || is_popup_owner || same_thread_hidden_owner
-    }
 }
 
 fn dismiss_transient_popup(hwnd: HWND, thread_id: u32) {
@@ -6048,7 +5985,7 @@ mod target_tests {
 
         // Hover popup tagged `no_activate` that actually holds Win32 foreground
         // on the host MUST report `Foreground` so `ServerEvent::validate()` succeeds.
-        let fg_hover = build_activation_event(req, 5, make(true, true, true), false);
+        let fg_hover = build_activation_event(req, 5, make(true, true, true));
         fg_hover.validate().unwrap();
         assert!(matches!(
             fg_hover,
@@ -6059,28 +5996,12 @@ mod target_tests {
         ));
 
         // Non-foreground hover popup reports `NotForeground`.
-        let bg_hover = build_activation_event(req, 5, make(false, true, true), false);
+        let bg_hover = build_activation_event(req, 5, make(false, true, true));
         bg_hover.validate().unwrap();
         assert!(matches!(
             bg_hover,
             ServerEvent::Activation {
                 outcome: ActivationOutcome::NotForeground,
-                ..
-            }
-        ));
-
-        // Transient menu whose hidden owner thread holds foreground updates
-        // `window.foreground` alongside `ActivationOutcome::Foreground`.
-        let owner_fg_menu = build_activation_event(req, 6, make(false, true, false), true);
-        owner_fg_menu.validate().unwrap();
-        assert!(matches!(
-            owner_fg_menu,
-            ServerEvent::Activation {
-                outcome: ActivationOutcome::Foreground,
-                window: WindowInfo {
-                    foreground: true,
-                    ..
-                },
                 ..
             }
         ));

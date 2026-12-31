@@ -153,9 +153,10 @@ pub(crate) fn fit_for_invisible_frame(before: &WindowSnapshot, fit: Rect) -> Rec
     }
     .ok()
     .map(move |()| Rect::from(bounds));
+    let content = crate::window_frame::root_content_rect(before);
     expand_fit_for_frame(
         before.window,
-        before.client,
+        content,
         extended,
         resize_frame_border_limit(before.dpi),
         fit,
@@ -313,7 +314,8 @@ impl ResizePlan {
         area: WorkArea,
         outer: Rect,
     ) -> Result<Self> {
-        let size = [before.client.width(), before.client.height()];
+        let content = crate::window_frame::root_content_rect(before);
+        let size = [content.width(), content.height()];
         ensure!(
             before.window.width() == outer.width()
                 && before.window.height() == outer.height()
@@ -355,7 +357,7 @@ impl ResizePlan {
             "client size must be 64..=8192 physical pixels"
         );
         let outer = before.window;
-        let client = before.client;
+        let client = crate::window_frame::root_content_rect(before);
         ensure!(
             outer.width() > 0
                 && outer.height() > 0

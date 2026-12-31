@@ -180,19 +180,28 @@ pub(crate) fn title(target: &TrackedWindow) -> Result<String> {
 }
 
 pub(crate) fn monitor_dpi(target: &TrackedWindow) -> Result<u32> {
+    target.validate()?;
+    let dpi = monitor_dpi_for_hwnd(target.hwnd())?;
+    target.validate()?;
+    Ok(dpi)
+}
+
+pub(crate) fn monitor_dpi_for_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<u32> {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     // This code runs on the host's per-monitor-aware physical geometry thread,
     // using the same effective-DPI query as the display catalog. A minimized
     // window is assigned to the monitor of its restored position by User32.
-    target.validate()?;
-    let (mut x, mut y) = (0, 0);
-    // SAFETY: the monitor is borrowed, and the DPI outputs are local storage.
-    unsafe {
-        let monitor = MonitorFromWindow(target.hwnd(), MONITOR_DEFAULTTONEAREST);
+    // SAFETY: read-only validity and monitor DPI queries on local storage.
+    let (valid, x, y) = unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err(anyremote_windows_control::Error::StaleTarget.into());
+        }
+        let (mut x, mut y) = (0, 0);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)?;
-    }
-    target.validate()?;
-    ensure!(x != 0 && x == y, "invalid effective monitor DPI");
+        (true, x, y)
+    };
+    ensure!(valid && x != 0 && x == y, "invalid effective monitor DPI");
     Ok(x)
 }
 
@@ -414,9 +423,9 @@ pub(crate) fn resize(target: &TrackedWindow, size: [u32; 2]) -> Result<[u32; 2]>
     let actual = match target.snapshot() {
         Err(anyremote_windows_control::Error::StateChanged) => target.snapshot(),
         snapshot => snapshot,
-    }?
-    .client;
-    Ok([actual.width(), actual.height()])
+    }?;
+    let content = crate::window_frame::root_content_rect(&actual);
+    Ok([content.width(), content.height()])
 }
 
 pub(crate) fn set_client_extent(target: &TrackedWindow, size: [u32; 2]) -> Result<()> {
@@ -429,16 +438,17 @@ pub(crate) fn set_client_extent(target: &TrackedWindow, size: [u32; 2]) -> Resul
 }
 
 pub(crate) fn client_outer_extent(snapshot: &WindowSnapshot, size: [u32; 2]) -> Result<[i32; 2]> {
-    let extent = |requested: u32, outer: u32, client: u32| {
-        i32::try_from(i64::from(requested) + i64::from(outer) - i64::from(client))
+    let content = crate::window_frame::root_content_rect(snapshot);
+    let extent = |requested: u32, outer: u32, inner: u32| {
+        i32::try_from(i64::from(requested) + i64::from(outer) - i64::from(inner))
             .ok()
             .filter(|n| *n > 0)
             .context("invalid observed window frame extent")
     };
     // Custom WM_NCCALCSIZE chrome can have the same style as a standard
-    // caption. Measure the active HWND at its current DPI before resizing.
-    let width = extent(size[0], snapshot.window.width(), snapshot.client.width())?;
-    let height = extent(size[1], snapshot.window.height(), snapshot.client.height())?;
+    // caption. Measure the active HWND's presented content rect at its current DPI.
+    let width = extent(size[0], snapshot.window.width(), content.width())?;
+    let height = extent(size[1], snapshot.window.height(), content.height())?;
     Ok([width, height])
 }
 

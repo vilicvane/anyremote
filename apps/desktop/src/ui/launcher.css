@@ -253,7 +253,7 @@
   gap: 6px;
   min-height: 42px;
   margin-inline: -8px;
-  padding: 6px 8px 6px 20px;
+  padding: 6px 12px 6px 20px;
   background: var(--launcher-surface);
 }
 
@@ -405,11 +405,18 @@
 .launcher-group-menu,
 .remote-menu-more {
   display: grid;
-  flex: 0 0 30px;
+  flex: 0 0 28px;
   place-items: center;
+  width: 28px;
   height: 28px;
   border-radius: var(--radius-sm);
   color: var(--launcher-muted);
+}
+
+.launcher-group-menu > svg,
+.remote-menu-more > svg {
+  width: 15px;
+  height: 15px;
 }
 
 .launcher-group-menu:hover,
@@ -479,6 +486,10 @@
   scroll-margin-top: 46px;
 }
 
+.launcher-row-wrap[data-pending='true'] {
+  opacity: 0.72;
+}
+
 .launcher-row-wrap:not([data-selected='true']):hover {
   background: var(--launcher-hover);
 }
@@ -493,6 +504,10 @@
   background: transparent;
 }
 
+.launcher-row-wrap:has(.launcher-row-menu) > .launcher-row {
+  padding-right: 4px;
+}
+
 .launcher-row-wrap > .launcher-row:hover,
 .launcher-row-wrap > .launcher-row[aria-selected='true'] {
   background: transparent;
@@ -504,7 +519,7 @@
   place-items: center;
   width: 28px;
   height: 28px;
-  margin-right: 6px;
+  margin-right: 4px;
   border-radius: var(--radius-sm);
   color: var(--launcher-muted);
   opacity: 0;
@@ -554,8 +569,11 @@
 }
 
 .launcher-row[aria-disabled='true'] {
-  opacity: 0.5;
   cursor: progress;
+}
+
+.launcher-action[aria-disabled='true'] {
+  opacity: 0.5;
 }
 
 .launcher .app-icon {
@@ -595,7 +613,6 @@
 }
 
 .launcher-progress {
-  grid-row: 2;
   width: 52px;
   height: 3px;
   overflow: hidden;
@@ -622,18 +639,19 @@
 }
 
 .launcher-accessory {
-  display: grid;
-  flex: 0 0 64px;
-  grid-template-rows: 20px 18px;
-  align-items: center;
-  justify-items: end;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
   color: var(--launcher-muted);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1;
 }
 
 .launcher-status {
-  display: flex;
-  grid-row: 1;
+  display: inline-flex;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;

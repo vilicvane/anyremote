@@ -1077,9 +1077,6 @@ impl Drop for TransientProfileLease {
         let remaining = ACTIVE_PROFILE_LEASES.fetch_sub(1, Ordering::AcqRel) - 1;
         drop(self.guard.take());
         if remaining == 0 {
-            // Release any idle cached legacy Global Atoms held for pre-upgrade
-            // TIP DLL compatibility when the last remote session ends.
-            crate::bridge::release_cached_atoms();
             // Ensure no stale enabled language profile (e.g. from an earlier
             // ungraceful restart) lingers in the user's Win+Space switcher.
             let _ = TransientProfileGuard::run_sta(|| {

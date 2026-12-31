@@ -896,7 +896,7 @@ impl PlacementLease {
         );
         ensure!(
             current.geometry.window == before.window
-                && current.geometry.client == before.client
+                && current.geometry.client == crate::window_frame::root_content_rect(&before)
                 && current.geometry.dpi == before.dpi
                 && current.display.device == plan.area.device
                 && current.bounds == plan.area.bounds
@@ -1222,7 +1222,7 @@ fn from_snapshot(
     Observation {
         geometry: PlacementGeometry {
             window: value.window,
-            client: value.client,
+            client: crate::window_frame::root_content_rect(value),
             dpi: value.dpi,
         },
         display,

@@ -51,7 +51,7 @@ impl Sample {
         Ok(Self {
             geometry: PlacementGeometry {
                 window: snapshot.window,
-                client: snapshot.client,
+                client: crate::window_frame::root_content_rect(snapshot),
                 dpi: snapshot.dpi,
             },
             device: monitor.szDevice,

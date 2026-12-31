@@ -70,10 +70,9 @@ const WM_MIRRORED_TRAY: u32 = WM_APP + 77;
 const PRIMARY_CLICK_TIMER_ID: usize = 1;
 const HOVER_DWELL_TIMER_ID: usize = 2;
 const HOVER_LEAVE_TIMER_ID: usize = 3;
-const HOVER_LEAVE_POLL_MS: u32 = 100;
-const HOVER_BRIDGE_GRACE: Duration = Duration::from_millis(450);
-const HOVER_OUTSIDE_POPUP_GRACE: Duration = Duration::from_millis(220);
-const HOVER_FLYOUT_PROBE_TIMEOUT: Duration = Duration::from_millis(650);
+const HOVER_LEAVE_POLL_MS: u32 = 150;
+const HOVER_LEAVE_GRACE: Duration = Duration::from_millis(300);
+const HOVER_ARRIVAL_WINDOW: Duration = Duration::from_millis(500);
 const ICON_CACHE_PER_TRAY: usize = 8;
 const SUPPRESS_DBLCLICK_UP_WINDOW: Duration = Duration::from_millis(600);
 const MIRRORED_UID_BASE: u32 = 0x4000_0000;
@@ -86,24 +85,10 @@ struct HoverCandidate {
     cursor: Option<[i32; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HoverPointerZone {
-    Icon,
-    Popup,
-    Bridge,
-    Outside,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TooltipPollEffect {
-    None,
-    Suppress(u32),
-    RestoreProbeExpired(u32),
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ActiveHover {
     uid: u32,
+    dispatched_anchor: Option<[i32; 2]>,
     cursor: Option<[i32; 2]>,
     dispatched_at: Instant,
     saw_popup: bool,
@@ -179,6 +164,7 @@ impl TrayHoverStateMachine {
         if still_over_icon {
             self.active = Some(ActiveHover {
                 uid: cand.uid,
+                dispatched_anchor: cand.anchor,
                 cursor: cand.cursor,
                 dispatched_at: now,
                 saw_popup: false,
@@ -193,63 +179,42 @@ impl TrayHoverStateMachine {
         }
     }
 
+    /// Evaluates one hover-leave poll step. Returns `(decision, suppress_uid)`,
+    /// where `suppress_uid` is `Some(uid)` strictly while a remote hover flyout
+    /// is visible for that icon so Explorer's tooltip cannot paint over it.
     fn on_leave_poll(
         &mut self,
-        zone: HoverPointerZone,
+        inside: bool,
         popup_visible: bool,
         now: Instant,
-    ) -> (HoverDecision, TooltipPollEffect) {
+    ) -> (HoverDecision, Option<u32>) {
         let Some(active) = &mut self.active else {
-            return (HoverDecision::CancelTimers, TooltipPollEffect::None);
+            return (HoverDecision::CancelTimers, None);
         };
 
-        let tip_effect = if popup_visible {
+        if popup_visible {
             active.saw_popup = true;
-            TooltipPollEffect::Suppress(active.uid)
-        } else if !active.saw_popup
-            && now.saturating_duration_since(active.dispatched_at) >= HOVER_FLYOUT_PROBE_TIMEOUT
-        {
-            TooltipPollEffect::RestoreProbeExpired(active.uid)
-        } else {
-            TooltipPollEffect::None
-        };
+        }
+        let suppress_uid = popup_visible.then_some(active.uid);
 
-        match zone {
-            HoverPointerZone::Icon | HoverPointerZone::Popup => {
-                active.away_since = None;
-                (HoverDecision::Ignore, tip_effect)
-            }
-            HoverPointerZone::Bridge => {
-                let since = *active.away_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= HOVER_BRIDGE_GRACE {
-                    let uid = self.active.take().expect("active hover").uid;
-                    (
-                        HoverDecision::DispatchLeave { uid },
-                        TooltipPollEffect::None,
-                    )
-                } else {
-                    (HoverDecision::Ignore, tip_effect)
-                }
-            }
-            HoverPointerZone::Outside => {
-                if !popup_visible {
-                    let uid = self.active.take().expect("active hover").uid;
-                    return (
-                        HoverDecision::DispatchLeave { uid },
-                        TooltipPollEffect::None,
-                    );
-                }
-                let since = *active.away_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= HOVER_OUTSIDE_POPUP_GRACE {
-                    let uid = self.active.take().expect("active hover").uid;
-                    (
-                        HoverDecision::DispatchLeave { uid },
-                        TooltipPollEffect::None,
-                    )
-                } else {
-                    (HoverDecision::Ignore, tip_effect)
-                }
-            }
+        if inside {
+            active.away_since = None;
+            return (HoverDecision::Ignore, suppress_uid);
+        }
+
+        let awaiting_popup = !active.saw_popup
+            && now.saturating_duration_since(active.dispatched_at) < HOVER_ARRIVAL_WINDOW;
+        if !popup_visible && !awaiting_popup {
+            let uid = self.active.take().expect("active hover").uid;
+            return (HoverDecision::DispatchLeave { uid }, None);
+        }
+
+        let since = *active.away_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= HOVER_LEAVE_GRACE {
+            let uid = self.active.take().expect("active hover").uid;
+            (HoverDecision::DispatchLeave { uid }, None)
+        } else {
+            (HoverDecision::Ignore, suppress_uid)
         }
     }
 
@@ -263,15 +228,10 @@ static HOVER_MACHINE: Mutex<TrayHoverStateMachine> = Mutex::new(TrayHoverStateMa
     active: None,
 });
 
-#[derive(Default)]
-struct TooltipSuppression {
-    /// Stable keys of mirrored tray icons observed opening a remote hover flyout.
-    flyout_keys: HashSet<String>,
-    /// Currently suppressed mirrored tray icon `uID` whose `NIF_TIP` is cleared to `""`.
-    suppressed_uid: Option<u32>,
-}
-
-static TOOLTIP_SUPPRESSION: Mutex<Option<TooltipSuppression>> = Mutex::new(None);
+/// `uID` of the single mirrored tray icon whose `NIF_TIP` is currently blanked
+/// while its remote hover flyout is open, or `0` when none is suppressed.
+/// Mirrored `uID`s live in `0x4000_0000..=0x7FFF_FFFF`, so `0` is unambiguous.
+static SUPPRESSED_TOOLTIP_UID: AtomicU32 = AtomicU32::new(0);
 
 fn system_hover_dwell_ms() -> u32 {
     let mut ms = 400u32;
@@ -284,10 +244,10 @@ fn system_hover_dwell_ms() -> u32 {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
-    // Trigger slightly earlier than Explorer's native tooltip threshold (~400 ms)
-    // so remote hover flyouts can arrive and suppress `NIF_TIP` before Explorer
-    // renders a competing tooltip bubble, while still ignoring casual pass-throughs.
-    ms.clamp(180, 280)
+    // Lead proportionally ahead of the local hover threshold so remote RTT +
+    // remote app hover dwell + first frame do not stack a full double wait,
+    // while still scaling monotonically with the user's accessibility setting.
+    (ms.saturating_mul(3) / 4).clamp(150, 750)
 }
 
 fn point_within_hover_fallback(
@@ -326,32 +286,6 @@ fn cursor_is_over_shell_tray(pt: POINT) -> bool {
                 | "NotifyIconOverflowWindow"
         )
     }
-}
-
-fn mirrored_icon_rect(hwnd: HWND, uid: u32, last_move: Option<[i32; 2]>) -> Option<[i32; 4]> {
-    let ident = NOTIFYICONIDENTIFIER {
-        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-        hWnd: hwnd,
-        uID: uid,
-        guidItem: Default::default(),
-    };
-    const TOL: i32 = 12;
-    // SAFETY: read-only Shell query for our own mirrored tray icon rect.
-    if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&ident) }
-        && rect.right > rect.left
-        && rect.bottom > rect.top
-    {
-        let last_near_rect = last_move.is_none_or(|[lx, ly]| {
-            lx >= rect.left - TOL
-                && lx <= rect.right + TOL
-                && ly >= rect.top - TOL
-                && ly <= rect.bottom + TOL
-        });
-        if last_near_rect {
-            return Some([rect.left, rect.top, rect.right, rect.bottom]);
-        }
-    }
-    last_move.map(|[lx, ly]| [lx - 20, ly - 20, lx + 20, ly + 20])
 }
 
 fn cursor_is_over_icon(hwnd: HWND, uid: u32, last_move: Option<[i32; 2]>) -> bool {
@@ -400,111 +334,66 @@ fn cursor_is_over_icon(hwnd: HWND, uid: u32, last_move: Option<[i32; 2]>) -> boo
     point_within_hover_fallback([pt.x, pt.y], last_move, cursor_is_over_shell_tray(pt))
 }
 
-/// Checks whether physical point `pt` lies inside the convex trapezoid corridor
-/// bridging the gap between a taskbar tray icon and its hover flyout on any of
-/// the four taskbar edges (bottom, top, left, right). Horizontal sweeps onto
-/// adjacent taskbar icons stay strictly outside this bridge.
-fn point_in_icon_popup_bridge(pt: [i32; 2], icon_rect: [i32; 4], popup_rect: [i32; 4]) -> bool {
-    let [px, py] = pt;
-    let [il, it, ir, ib] = icon_rect;
+fn cross_2d(o: [i32; 2], a: [i32; 2], b: [i32; 2]) -> i64 {
+    i64::from(a[0] - o[0]) * i64::from(b[1] - o[1])
+        - i64::from(a[1] - o[1]) * i64::from(b[0] - o[0])
+}
+
+/// Checks whether physical point `pt` lies inside the 2D convex hull of
+/// `{anchor}` and the four corners of `popup_rect`. Works identically for any
+/// taskbar edge, overflow flyout, or screen-edge-clamped popup while keeping
+/// horizontal sweeps onto adjacent taskbar icons outside.
+fn point_in_popup_corridor(pt: [i32; 2], anchor: [i32; 2], popup_rect: [i32; 4]) -> bool {
     let [pl, pt_y, pr, pb] = popup_rect;
-    if ir <= il || ib <= it || pr <= pl || pb <= pt_y {
+    if pr <= pl || pb <= pt_y {
         return false;
     }
-    const ICON_PAD: i32 = 8;
-    const EDGE_PAD: i32 = 4;
 
-    // Popup above icon (standard bottom taskbar or overflow flyout)
-    if pt_y < it && pb <= ib {
-        let gap_top = pb.min(it) - EDGE_PAD;
-        let gap_bottom = it + EDGE_PAD;
-        if py >= gap_top && py <= gap_bottom {
-            let span = i64::from((gap_bottom - gap_top).max(1));
-            let t = i64::from(gap_bottom - py);
-            let i_lo = i64::from(il - ICON_PAD);
-            let i_hi = i64::from(ir + ICON_PAD);
-            let left = i_lo + (i64::from(pl) - i_lo) * t / span;
-            let right = i_hi + (i64::from(pr) - i_hi) * t / span;
-            return i64::from(px) >= left.min(right) && i64::from(px) <= left.max(right);
+    let mut pts = vec![anchor, [pl, pt_y], [pr, pt_y], [pr, pb], [pl, pb]];
+    pts.sort_unstable();
+    pts.dedup();
+
+    let mut hull: Vec<[i32; 2]> = Vec::with_capacity(pts.len() + 1);
+    for &p in &pts {
+        while hull.len() >= 2 && cross_2d(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0 {
+            hull.pop();
         }
+        hull.push(p);
     }
-
-    // Popup below icon (top taskbar)
-    if pb > ib && pt_y >= it {
-        let gap_top = ib - EDGE_PAD;
-        let gap_bottom = pt_y.max(ib) + EDGE_PAD;
-        if py >= gap_top && py <= gap_bottom {
-            let span = i64::from((gap_bottom - gap_top).max(1));
-            let t = i64::from(py - gap_top);
-            let i_lo = i64::from(il - ICON_PAD);
-            let i_hi = i64::from(ir + ICON_PAD);
-            let left = i_lo + (i64::from(pl) - i_lo) * t / span;
-            let right = i_hi + (i64::from(pr) - i_hi) * t / span;
-            return i64::from(px) >= left.min(right) && i64::from(px) <= left.max(right);
+    let lower_len = hull.len();
+    for &p in pts.iter().rev().skip(1) {
+        while hull.len() > lower_len && cross_2d(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0
+        {
+            hull.pop();
         }
+        hull.push(p);
     }
+    hull.pop();
 
-    // Popup left of icon (right-edge vertical taskbar on Win10)
-    if pl < il && pr <= ir {
-        let gap_left = pr.min(il) - EDGE_PAD;
-        let gap_right = il + EDGE_PAD;
-        if px >= gap_left && px <= gap_right {
-            let span = i64::from((gap_right - gap_left).max(1));
-            let t = i64::from(gap_right - px);
-            let i_lo = i64::from(it - ICON_PAD);
-            let i_hi = i64::from(ib + ICON_PAD);
-            let top = i_lo + (i64::from(pt_y) - i_lo) * t / span;
-            let bottom = i_hi + (i64::from(pb) - i_hi) * t / span;
-            return i64::from(py) >= top.min(bottom) && i64::from(py) <= top.max(bottom);
-        }
-    }
-
-    // Popup right of icon (left-edge vertical taskbar on Win10)
-    if pr > ir && pl >= il {
-        let gap_left = ir - EDGE_PAD;
-        let gap_right = pl.max(ir) + EDGE_PAD;
-        if px >= gap_left && px <= gap_right {
-            let span = i64::from((gap_right - gap_left).max(1));
-            let t = i64::from(px - gap_left);
-            let i_lo = i64::from(it - ICON_PAD);
-            let i_hi = i64::from(ib + ICON_PAD);
-            let top = i_lo + (i64::from(pt_y) - i_lo) * t / span;
-            let bottom = i_hi + (i64::from(pb) - i_hi) * t / span;
-            return i64::from(py) >= top.min(bottom) && i64::from(py) <= top.max(bottom);
-        }
-    }
-
-    false
+    hull.len() >= 3
+        && (0..hull.len()).all(|i| cross_2d(hull[i], hull[(i + 1) % hull.len()], pt) >= 0)
 }
 
-fn classify_hover_pointer(
+fn is_inside_hover_region(
     cursor: Option<[i32; 2]>,
     over_icon: bool,
-    icon_rect: Option<[i32; 4]>,
+    corridor_anchor: Option<[i32; 2]>,
+    dispatched_anchor: Option<[i32; 2]>,
     popups: &[anyremote_debug_client::ActiveTransientPopup],
-) -> (HoverPointerZone, bool) {
-    let hover_popups: Vec<&anyremote_debug_client::ActiveTransientPopup> =
-        popups.iter().filter(|p| p.no_activate).collect();
+) -> (bool, bool) {
+    let hover_popups: Vec<&anyremote_debug_client::ActiveTransientPopup> = popups
+        .iter()
+        .filter(|p| p.no_activate && p.anchor_local.is_none_or(|a| Some(a) == dispatched_anchor))
+        .collect();
     let popup_visible = !hover_popups.is_empty();
-    if over_icon {
-        return (HoverPointerZone::Icon, popup_visible);
-    }
-    if hover_popups.iter().any(|p| p.contains_point) {
-        return (HoverPointerZone::Popup, true);
-    }
-    if let (Some(pt), Some(ir)) = (cursor, icon_rect)
-        && hover_popups
-            .iter()
-            .any(|p| point_in_icon_popup_bridge(pt, ir, p.rect))
-    {
-        return (HoverPointerZone::Bridge, true);
-    }
-    (HoverPointerZone::Outside, popup_visible)
-}
-
-fn uid_stable_key(uid: u32) -> Option<String> {
-    let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref()?.by_uid.get(&uid).cloned()
+    let inside = over_icon
+        || hover_popups.iter().any(|p| p.contains_point)
+        || cursor.zip(corridor_anchor).is_some_and(|(pt, anchor)| {
+            hover_popups
+                .iter()
+                .any(|p| point_in_popup_corridor(pt, anchor, p.rect))
+        });
+    (inside, popup_visible)
 }
 
 fn uid_tooltip(uid: u32) -> Option<String> {
@@ -516,71 +405,29 @@ fn uid_tooltip(uid: u32) -> Option<String> {
         .map(|entry| entry.desired.tooltip.clone())
 }
 
-fn is_known_flyout_uid(uid: u32) -> bool {
-    let Some(key) = uid_stable_key(uid) else {
-        return false;
-    };
-    let guard = TOOLTIP_SUPPRESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|s| s.flyout_keys.contains(&key))
-}
-
 fn is_tooltip_suppressed(uid: u32) -> bool {
-    let guard = TOOLTIP_SUPPRESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard
-        .as_ref()
-        .is_some_and(|s| s.suppressed_uid == Some(uid))
+    SUPPRESSED_TOOLTIP_UID.load(Ordering::Acquire) == uid
 }
 
-fn suppress_tooltip_for_uid(hwnd: HWND, uid: u32, mark_flyout_key: bool) {
-    let key = mark_flyout_key.then(|| uid_stable_key(uid)).flatten();
-    let (prev_to_restore, should_clear) = {
-        let mut guard = TOOLTIP_SUPPRESSION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let state = guard.get_or_insert_with(TooltipSuppression::default);
-        if let Some(k) = key {
-            state.flyout_keys.insert(k);
-        }
-        if state.suppressed_uid == Some(uid) {
-            (None, false)
-        } else {
-            let prev = state.suppressed_uid.replace(uid);
-            (prev, true)
-        }
-    };
-    if let Some(prev_uid) = prev_to_restore
-        && let Some(tip) = uid_tooltip(prev_uid)
+fn suppress_tooltip_for_uid(hwnd: HWND, uid: u32) {
+    let prev = SUPPRESSED_TOOLTIP_UID.swap(uid, Ordering::AcqRel);
+    if prev == uid {
+        return;
+    }
+    if prev != 0
+        && let Some(tip) = uid_tooltip(prev)
     {
-        shell_modify_icon(hwnd, prev_uid, None, Some(&tip));
+        shell_modify_icon(hwnd, prev, None, Some(&tip));
     }
-    if should_clear {
-        shell_modify_icon(hwnd, uid, None, Some(""));
-    }
+    shell_modify_icon(hwnd, uid, None, Some(""));
 }
 
-fn restore_suppressed_tooltip(hwnd: HWND, forget_flyout_uid: Option<u32>) {
-    let forget_key = forget_flyout_uid.and_then(uid_stable_key);
-    let uid_to_restore = {
-        let mut guard = TOOLTIP_SUPPRESSION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_mut() {
-            if let Some(k) = forget_key {
-                state.flyout_keys.remove(&k);
-            }
-            state.suppressed_uid.take()
-        } else {
-            None
-        }
-    };
-    if let Some(uid) = uid_to_restore
-        && let Some(tip) = uid_tooltip(uid)
+fn restore_suppressed_tooltip(hwnd: HWND) {
+    let prev = SUPPRESSED_TOOLTIP_UID.swap(0, Ordering::AcqRel);
+    if prev != 0
+        && let Some(tip) = uid_tooltip(prev)
     {
-        shell_modify_icon(hwnd, uid, None, Some(&tip));
+        shell_modify_icon(hwnd, prev, None, Some(&tip));
     }
 }
 
@@ -1120,9 +967,6 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
         };
         match decision {
             HoverDecision::DispatchHover { uid, anchor } => {
-                if is_known_flyout_uid(uid) {
-                    suppress_tooltip_for_uid(hwnd, uid, false);
-                }
                 anyremote_debug_client::log_diagnostic(&format!(
                     "tray_hover_dispatch uid=0x{uid:08x} anchor={anchor:?}"
                 ));
@@ -1133,7 +977,7 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
                 }
             }
             HoverDecision::CancelTimers => {
-                restore_suppressed_tooltip(hwnd, None);
+                restore_suppressed_tooltip(hwnd);
                 if let Some((uid, last_move)) = candidate {
                     anyremote_debug_client::log_diagnostic(&format!(
                         "tray_hover_dwell_cancelled uid=0x{uid:08x} last_move={last_move:?}"
@@ -1152,31 +996,36 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
     if msg == WM_TIMER && wparam.0 == HOVER_LEAVE_TIMER_ID {
         let active = {
             let machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
-            machine.active.map(|a| (a.uid, a.cursor))
+            machine
+                .active
+                .map(|a| (a.uid, a.dispatched_anchor, a.cursor))
         };
-        let (zone, popup_visible) = if let Some((uid, last_move)) = active {
+        let (inside, popup_visible) = if let Some((uid, dispatched_anchor, last_move)) = active {
             let mut pt = POINT::default();
             // SAFETY: reads current physical pointer coordinates for hover-leave classification.
             let cursor = unsafe { GetCursorPos(&mut pt) }.ok().map(|()| [pt.x, pt.y]);
             let over_icon = cursor_is_over_icon(hwnd, uid, last_move);
-            let icon_rect = mirrored_icon_rect(hwnd, uid, last_move);
             let popups = cursor
                 .map(anyremote_debug_client::inspect_visible_transient_popups)
                 .unwrap_or_default();
-            classify_hover_pointer(cursor, over_icon, icon_rect, &popups)
+            is_inside_hover_region(
+                cursor,
+                over_icon,
+                last_move.or(dispatched_anchor),
+                dispatched_anchor,
+                &popups,
+            )
         } else {
-            (HoverPointerZone::Outside, false)
+            (false, false)
         };
-        let (decision, tip_effect) = {
+        let (decision, suppress_uid) = {
             let mut machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
-            machine.on_leave_poll(zone, popup_visible, Instant::now())
+            machine.on_leave_poll(inside, popup_visible, Instant::now())
         };
-        match tip_effect {
-            TooltipPollEffect::None => {}
-            TooltipPollEffect::Suppress(uid) => suppress_tooltip_for_uid(hwnd, uid, true),
-            TooltipPollEffect::RestoreProbeExpired(uid) => {
-                restore_suppressed_tooltip(hwnd, Some(uid));
-            }
+        if let Some(uid) = suppress_uid {
+            suppress_tooltip_for_uid(hwnd, uid);
+        } else {
+            restore_suppressed_tooltip(hwnd);
         }
         match decision {
             HoverDecision::DispatchLeave { uid } => {
@@ -1184,7 +1033,6 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
                 unsafe {
                     let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
                 }
-                restore_suppressed_tooltip(hwnd, None);
                 spawn_uid_activation(uid, TrayIconAction::HoverLeave, None);
             }
             HoverDecision::CancelTimers => {
@@ -1192,7 +1040,6 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
                 unsafe {
                     let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
                 }
-                restore_suppressed_tooltip(hwnd, None);
             }
             _ => {}
         }
@@ -1211,17 +1058,10 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
                 let mut machine = HOVER_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
                 machine.on_move(uid, anchor, cursor)
             };
-            if let HoverDecision::ArmDwell {
-                uid: next_uid,
-                leave_uid,
-            } = decision
-            {
+            if let HoverDecision::ArmDwell { leave_uid, .. } = decision {
                 if let Some(old_uid) = leave_uid {
-                    restore_suppressed_tooltip(hwnd, None);
+                    restore_suppressed_tooltip(hwnd);
                     spawn_uid_activation(old_uid, TrayIconAction::HoverLeave, None);
-                }
-                if is_known_flyout_uid(next_uid) {
-                    suppress_tooltip_for_uid(hwnd, next_uid, false);
                 }
                 // SAFETY: arms OS-configured hover dwell timer on this private tray host HWND.
                 unsafe {
@@ -1248,7 +1088,7 @@ unsafe extern "system" fn mirrored_tray_wnd_proc(
                     let _ = KillTimer(Some(hwnd), HOVER_LEAVE_TIMER_ID);
                 }
             }
-            restore_suppressed_tooltip(hwnd, None);
+            restore_suppressed_tooltip(hwnd);
             let restore_icon = {
                 let guard = MIRRORED_TRAYS.lock().unwrap_or_else(|e| e.into_inner());
                 guard.as_ref().and_then(|reg| {
@@ -1525,6 +1365,12 @@ fn reconcile_directory(snapshot: &Directory) {
         out
     };
     for old in removed {
+        let _ = SUPPRESSED_TOOLTIP_UID.compare_exchange(
+            old.uid,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         shell_delete_icon(hwnd, old.uid);
         drop(old);
     }
@@ -1719,9 +1565,7 @@ pub(crate) fn remove_all(_app: &AppHandle) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .on_click();
-    *TOOLTIP_SUPPRESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    SUPPRESSED_TOOLTIP_UID.store(0, Ordering::Release);
     *BLANK_ICON.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -2051,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_hover_state_machine_handles_bridge_grace_tooltip_suppression_and_icon_switching() {
+    fn tray_hover_state_machine_handles_arrival_grace_corridor_and_icon_switching() {
         let mut hm = TrayHoverStateMachine::default();
         let uid_a = 0x4000_0010;
         let uid_b = 0x4000_0020;
@@ -2078,77 +1922,41 @@ mod tests {
                 anchor: Some([101, 201]),
             }
         );
-        // Additional moves on the active icon are ignored (never re-dispatch Hover).
         assert_eq!(
             hm.on_move(uid_a, Some([102, 201]), Some([102, 201])),
             HoverDecision::Ignore
         );
 
-        // 3. When hover flyout appears, leave poll emits Suppress(uid_a) and stays open.
+        // 3. Moving off the icon before the remote flyout arrives gets the unified
+        //    leave grace during HOVER_ARRIVAL_WINDOW instead of aborting in flight.
         assert_eq!(
-            hm.on_leave_poll(HoverPointerZone::Icon, true, t0 + Duration::from_millis(80)),
-            (HoverDecision::Ignore, TooltipPollEffect::Suppress(uid_a))
+            hm.on_leave_poll(false, false, t0 + Duration::from_millis(120)),
+            (HoverDecision::Ignore, None)
+        );
+        // Once the flyout arrives and pointer enters the corridor/popup, away_since
+        // resets and tooltip suppression activates strictly while popup is visible.
+        assert_eq!(
+            hm.on_leave_poll(true, true, t0 + Duration::from_millis(240)),
+            (HoverDecision::Ignore, Some(uid_a))
         );
 
-        // 4. Crossing the icon-to-popup gap (Bridge) survives short transit (< 450 ms)
-        //    and resets once pointer reaches the Popup.
+        // 4. Moving outside the icon/corridor/popup dispatches HoverLeave after the
+        //    single unified HOVER_LEAVE_GRACE (300 ms).
         assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Bridge,
-                true,
-                t0 + Duration::from_millis(160)
-            ),
-            (HoverDecision::Ignore, TooltipPollEffect::Suppress(uid_a))
+            hm.on_leave_poll(false, true, t0 + Duration::from_millis(400)),
+            (HoverDecision::Ignore, Some(uid_a))
         );
         assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Bridge,
-                true,
-                t0 + Duration::from_millis(360)
-            ),
-            (HoverDecision::Ignore, TooltipPollEffect::Suppress(uid_a))
+            hm.on_leave_poll(false, true, t0 + Duration::from_millis(710)),
+            (HoverDecision::DispatchLeave { uid: uid_a }, None)
         );
         assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Popup,
-                true,
-                t0 + Duration::from_millis(400)
-            ),
-            (HoverDecision::Ignore, TooltipPollEffect::Suppress(uid_a))
+            hm.on_leave_poll(false, false, t0 + Duration::from_millis(800)),
+            (HoverDecision::CancelTimers, None)
         );
 
-        // 5. Moving off the popup onto another mapped window or desktop (Outside)
-        //    dispatches HoverLeave after the brief outside grace (~220 ms).
-        assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Outside,
-                true,
-                t0 + Duration::from_millis(500)
-            ),
-            (HoverDecision::Ignore, TooltipPollEffect::Suppress(uid_a))
-        );
-        assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Outside,
-                true,
-                t0 + Duration::from_millis(730)
-            ),
-            (
-                HoverDecision::DispatchLeave { uid: uid_a },
-                TooltipPollEffect::None
-            )
-        );
-        assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Outside,
-                false,
-                t0 + Duration::from_millis(800)
-            ),
-            (HoverDecision::CancelTimers, TooltipPollEffect::None)
-        );
-
-        // 6. Icon without hover flyout restores suppressed tooltip after probe timeout
-        //    and exits immediately when cursor leaves the icon.
+        // 5. Icon without a hover flyout does not suppress tooltip and leaves
+        //    immediately once outside after HOVER_ARRIVAL_WINDOW has elapsed.
         assert_eq!(
             hm.on_move(uid_b, Some([150, 200]), Some([150, 200])),
             HoverDecision::ArmDwell {
@@ -2165,15 +1973,8 @@ mod tests {
             }
         );
         assert_eq!(
-            hm.on_leave_poll(
-                HoverPointerZone::Icon,
-                false,
-                t1 + HOVER_FLYOUT_PROBE_TIMEOUT + Duration::from_millis(10)
-            ),
-            (
-                HoverDecision::Ignore,
-                TooltipPollEffect::RestoreProbeExpired(uid_b)
-            )
+            hm.on_leave_poll(true, false, t1 + Duration::from_millis(600)),
+            (HoverDecision::Ignore, None)
         );
         // Switching directly to another icon returns `leave_uid: Some(uid_b)`.
         assert_eq!(
@@ -2188,7 +1989,7 @@ mod tests {
             HoverDecision::CancelTimers
         );
 
-        // 7. Clicking clears pending hover immediately.
+        // 6. Clicking clears pending hover immediately.
         assert_eq!(
             hm.on_move(uid_a, Some([100, 200]), Some([100, 200])),
             HoverDecision::ArmDwell {
@@ -2199,41 +2000,110 @@ mod tests {
         assert!(hm.on_click());
         assert!(!hm.on_click());
 
-        // 8. Geometric bridge connects icon to popup above it while excluding
-        //    horizontal moves to adjacent taskbar icons.
-        let icon = [2060, 1856, 2092, 1888];
+        // 7. 2D convex hull corridor works across bottom/top/right-clamped/overflow
+        //    geometries while excluding horizontal moves to adjacent taskbar icons.
+        let icon_anchor = [2076, 1872];
         let popup = [1786, 1400, 2366, 1816];
-        // Directly in the gap between icon top (1856) and popup bottom (1816) -> Bridge.
-        assert!(point_in_icon_popup_bridge([2076, 1836], icon, popup));
-        // Diagonally gliding upward toward popup left side -> Bridge.
-        assert!(point_in_icon_popup_bridge([1950, 1824], icon, popup));
-        // Moving horizontally onto neighbor icon on taskbar (y=1872) -> NOT Bridge.
-        assert!(!point_in_icon_popup_bridge([1964, 1872], icon, popup));
-        assert!(!point_in_icon_popup_bridge([2140, 1872], icon, popup));
-        // Moving onto another window far above/left -> NOT Bridge.
-        assert!(!point_in_icon_popup_bridge([1000, 1000], icon, popup));
+        assert!(point_in_popup_corridor([2076, 1836], icon_anchor, popup));
+        assert!(point_in_popup_corridor([1950, 1824], icon_anchor, popup));
+        assert!(!point_in_popup_corridor([1964, 1872], icon_anchor, popup));
+        assert!(!point_in_popup_corridor([2140, 1872], icon_anchor, popup));
+        assert!(!point_in_popup_corridor([1000, 1000], icon_anchor, popup));
 
-        // 9. Classifier ignores ordinary non-hover popups and matches registered hover popups.
+        // Screen right-edge clamped popup (popup upper-left of icon): gliding up-left
+        // stays inside, while sweeping left onto the taskbar strip stays outside.
+        let right_anchor = [2496, 1872];
+        let clamped_popup = [1960, 1400, 2550, 1816];
+        assert!(point_in_popup_corridor(
+            [2250, 1836],
+            right_anchor,
+            clamped_popup
+        ));
+        assert!(!point_in_popup_corridor(
+            [2200, 1872],
+            right_anchor,
+            clamped_popup
+        ));
+        assert!(!point_in_popup_corridor(
+            [2450, 1872],
+            right_anchor,
+            clamped_popup
+        ));
+
+        // Top taskbar: popup below icon.
+        let top_anchor = [2076, 16];
+        let top_popup = [1786, 44, 2366, 460];
+        assert!(point_in_popup_corridor([2076, 30], top_anchor, top_popup));
+        assert!(!point_in_popup_corridor([2020, 16], top_anchor, top_popup));
+
+        // 8. Region classifier scopes hover popups strictly to the active icon's
+        //    dispatched anchor so a lingering flyout from another icon is ignored.
         let hover_popup = anyremote_debug_client::ActiveTransientPopup {
             rect: popup,
             no_activate: true,
+            anchor_local: Some(icon_anchor),
             contains_point: false,
         };
         assert_eq!(
-            classify_hover_pointer(Some([2076, 1836]), false, Some(icon), &[hover_popup]),
-            (HoverPointerZone::Bridge, true)
+            is_inside_hover_region(
+                Some([2076, 1836]),
+                false,
+                Some(icon_anchor),
+                Some(icon_anchor),
+                &[hover_popup]
+            ),
+            (true, true)
         );
         assert_eq!(
-            classify_hover_pointer(Some([1000, 1000]), false, Some(icon), &[hover_popup]),
-            (HoverPointerZone::Outside, true)
+            is_inside_hover_region(
+                Some([1000, 1000]),
+                false,
+                Some(icon_anchor),
+                Some(icon_anchor),
+                &[hover_popup]
+            ),
+            (false, true)
+        );
+        // Lingering popup from another icon (different anchor) never counts as visible here.
+        assert_eq!(
+            is_inside_hover_region(
+                Some([2076, 1836]),
+                false,
+                Some([1980, 1872]),
+                Some([1980, 1872]),
+                &[hover_popup]
+            ),
+            (false, false)
+        );
+        // Popup with unknown anchor (None) is kept rather than falsely dismissed.
+        let unanchored_popup = anyremote_debug_client::ActiveTransientPopup {
+            anchor_local: None,
+            contains_point: true,
+            ..hover_popup
+        };
+        assert_eq!(
+            is_inside_hover_region(
+                Some([2000, 1600]),
+                false,
+                Some([1980, 1872]),
+                Some([1980, 1872]),
+                &[unanchored_popup]
+            ),
+            (true, true)
         );
         let inside_popup = anyremote_debug_client::ActiveTransientPopup {
             contains_point: true,
             ..hover_popup
         };
         assert_eq!(
-            classify_hover_pointer(Some([2000, 1600]), false, Some(icon), &[inside_popup]),
-            (HoverPointerZone::Popup, true)
+            is_inside_hover_region(
+                Some([2000, 1600]),
+                false,
+                Some(icon_anchor),
+                Some(icon_anchor),
+                &[inside_popup]
+            ),
+            (true, true)
         );
 
         // Overflow flyout proximity fallback requires pointer on a shell tray window.

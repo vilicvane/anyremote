@@ -2387,6 +2387,16 @@ impl Viewer {
 
     pub(crate) fn set_transient_popup_anchor(&self, anchor: crate::embedded::PopupAnchor) {
         self.state.transient_popup_anchor.set(Some(anchor));
+        transient_dismiss::sync_anchor(self.hwnd, Some(anchor.local));
+    }
+
+    fn arm_transient_dismiss(&self) {
+        transient_dismiss::arm(
+            self.hwnd,
+            self.state.popup.hwnd(),
+            self.state.no_activate_overlay.get(),
+            self.state.transient_popup_anchor.get().map(|a| a.local),
+        );
     }
 
     pub(crate) fn transient_popup_anchor(&self) -> Option<crate::embedded::PopupAnchor> {
@@ -3062,11 +3072,7 @@ impl Viewer {
             );
         }
         if self.state.transient_popup.get() {
-            transient_dismiss::arm(
-                self.hwnd,
-                self.state.popup.hwnd(),
-                self.state.no_activate_overlay.get(),
-            );
+            self.arm_transient_dismiss();
         }
     }
 
@@ -3078,11 +3084,7 @@ impl Viewer {
         };
         self.show_without_mode_intent(command);
         if self.state.transient_popup.get() && command != SW_SHOWMINNOACTIVE {
-            transient_dismiss::arm(
-                self.hwnd,
-                self.state.popup.hwnd(),
-                self.state.no_activate_overlay.get(),
-            );
+            self.arm_transient_dismiss();
         }
     }
 
@@ -3224,11 +3226,7 @@ impl Viewer {
             }
         }
         if self.state.transient_popup.get() {
-            transient_dismiss::arm(
-                self.hwnd,
-                self.state.popup.hwnd(),
-                self.state.no_activate_overlay.get(),
-            );
+            self.arm_transient_dismiss();
         }
     }
 

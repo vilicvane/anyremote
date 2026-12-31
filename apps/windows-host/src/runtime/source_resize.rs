@@ -67,6 +67,8 @@ pub(super) fn same_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> 
 }
 
 pub(super) fn same_content_frame(original: &WindowSnapshot, sample: &WindowSnapshot) -> bool {
+    let original_content = crate::window_frame::root_content_rect(original);
+    let sample_content = crate::window_frame::root_content_rect(sample);
     original.maximized == sample.maximized
         && original.id == sample.id
         && original.owner == sample.owner
@@ -75,9 +77,9 @@ pub(super) fn same_content_frame(original: &WindowSnapshot, sample: &WindowSnaps
         && sample.visible
         && sample.enabled
         && !sample.minimized
-        && sample.client.width() > 0
-        && sample.client.height() > 0
-        && insets(original.window, original.client) == insets(sample.window, sample.client)
+        && sample_content.width() > 0
+        && sample_content.height() > 0
+        && insets(original.window, original_content) == insets(sample.window, sample_content)
 }
 
 /// Geometry evidence for a press which entered its root's native loop before

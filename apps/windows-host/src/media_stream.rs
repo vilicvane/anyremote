@@ -1,6 +1,9 @@
 //! Child-owned capture binding, composition and encoding delivery.
 mod drag_visual;
+#[cfg(not(test))]
 mod print_window;
+#[cfg(test)]
+pub(crate) mod print_window;
 pub(crate) use drag_visual::{VisualWorker, feedback_worker};
 use print_window::PrintWindowCapture;
 
@@ -14,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use anyremote_session::{
-    Attachment, Geometry,
+    Attachment,
     media::{SurfaceMapping, VideoFrame, ViewMapping},
 };
 use anyremote_windows_capture::{Capture, Frame, Options, Target};
@@ -351,7 +354,7 @@ impl Scene {
             .iter()
             .map(|surface| SurfaceMapping {
                 window_id: surface.snapshot.id.value(),
-                geometry: geometry(&surface.snapshot, self.origin),
+                geometry: crate::window_stream::raw_geometry(&surface.snapshot, self.origin),
                 enabled: surface.snapshot.enabled,
                 foreground: surface.snapshot.foreground,
                 capture_timestamp_100ns: surface.captured,
@@ -873,6 +876,10 @@ impl MediaStream {
             }
             surfaces = clipped;
         }
+        let max_dimension = self
+            .device
+            .max_texture_dimension()
+            .min(crate::compositor::MAX_DIMENSION);
         let keep = composable_surface_indices(
             root_id,
             &surfaces
@@ -887,6 +894,7 @@ impl MediaStream {
                 })
                 .collect::<Vec<_>>(),
             self.video_codec,
+            max_dimension,
         );
         if keep.is_empty() {
             return Ok(());
@@ -950,7 +958,7 @@ impl MediaStream {
         };
         let mapping = ViewMapping::Window {
             window_id: self.root.id().value(),
-            geometry: geometry(&scene.root, scene.origin),
+            geometry: crate::window_stream::raw_geometry(&scene.root, scene.origin),
             surfaces: scene.wire(),
         };
         let high_quality_background =
@@ -1193,6 +1201,7 @@ fn composable_surface_indices(
     root_id: u64,
     items: &[SurfaceBoundsItem],
     video_codec: anyremote_session::media::VideoCodec,
+    max_dimension: u32,
 ) -> Vec<usize> {
     let Some(root_index) = items.iter().position(|item| item.id == root_id) else {
         return Vec::new();
@@ -1213,8 +1222,8 @@ fn composable_surface_indices(
     ];
     if max[0] > i64::from(i32::MAX)
         || max[1] > i64::from(i32::MAX)
-        || root.size[0] > crate::compositor::MAX_DIMENSION
-        || root.size[1] > crate::compositor::MAX_DIMENSION
+        || root.size[0] > max_dimension
+        || root.size[1] > max_dimension
         || u64::from(root.size[0]) * u64::from(root.size[1]) * 4 > crate::compositor::MAX_BYTES
     {
         return Vec::new();
@@ -1224,12 +1233,8 @@ fn composable_surface_indices(
         anyremote_session::media::VideoCodec::Hevc => 8_192,
     };
     let max_dim = [
-        root.size[0]
-            .max(codec_cap)
-            .min(crate::compositor::MAX_DIMENSION),
-        root.size[1]
-            .max(codec_cap)
-            .min(crate::compositor::MAX_DIMENSION),
+        root.size[0].max(codec_cap).min(max_dimension),
+        root.size[1].max(codec_cap).min(max_dimension),
     ];
     let mut kept = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -1274,27 +1279,6 @@ fn composable_surface_indices(
         kept.push(index);
     }
     kept
-}
-
-pub(crate) fn geometry(snapshot: &WindowSnapshot, origin: [i32; 2]) -> Geometry {
-    Geometry {
-        position_revision: snapshot.position_revision,
-        layout_revision: snapshot.layout_revision,
-        input_revision: snapshot.input_revision,
-        window: [
-            snapshot.window.left,
-            snapshot.window.top,
-            snapshot.window.right,
-            snapshot.window.bottom,
-        ],
-        client: [
-            snapshot.client.left,
-            snapshot.client.top,
-            snapshot.client.right,
-            snapshot.client.bottom,
-        ],
-        capture_origin: origin,
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -1392,12 +1376,22 @@ mod tests {
             root,
         ];
         assert_eq!(
-            composable_surface_indices(1, &items, VideoCodec::H264),
+            composable_surface_indices(
+                1,
+                &items,
+                VideoCodec::H264,
+                crate::compositor::MAX_DIMENSION
+            ),
             vec![0, 4],
             "H264 keeps nearby popup and root, drops -32000 parked, empty client, and >4096 popup"
         );
         assert_eq!(
-            composable_surface_indices(1, &items, VideoCodec::Hevc),
+            composable_surface_indices(
+                1,
+                &items,
+                VideoCodec::Hevc,
+                crate::compositor::MAX_DIMENSION
+            ),
             vec![0, 3, 4],
             "HEVC allows 4700px span within 8192 ceiling while still dropping -32000 and empty popups"
         );
@@ -1405,7 +1399,13 @@ mod tests {
         let mut empty_root = root;
         empty_root.valid_geometry = false;
         assert!(
-            composable_surface_indices(1, &[nearby_popup, empty_root], VideoCodec::H264).is_empty(),
+            composable_surface_indices(
+                1,
+                &[nearby_popup, empty_root],
+                VideoCodec::H264,
+                crate::compositor::MAX_DIMENSION
+            )
+            .is_empty(),
             "root with transiently empty client/window geometry defers frame instead of failing validation"
         );
     }

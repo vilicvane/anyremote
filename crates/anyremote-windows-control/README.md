@@ -229,11 +229,19 @@ checks the intervening notifications, the held press and native capture at
 submission. A change of receiver ends this path. A caller should preserve the
 original deadline and MOVE/UP order on an unsubmitted observation wait.
 
-Coordinates use physical client pixels. Button DOWN and wheel operations submit
-their position in the same native record, without waiting for an earlier cursor
-move. Button UP uses the current position resulting from preceding ordered moves
-and ignores stale geometry, so it can release accepted ownership. Outside-client
-moves require an owned button and native capture belonging to an authorized member.
+Coordinates are physical pixel offsets from the target window's native client
+origin. Nonclient pixels inside the authorized window bounds (such as classic
+`HMENU` menu bars, `WS_VSCROLL`/`WS_HSCROLL` scrollbars, or dialog captions)
+are admitted when `WindowFromPoint` still resolves to the target window;
+application callers decide which nonclient areas are exposed. Button DOWN and
+wheel operations submit their position in the same native record, without
+waiting for an earlier cursor move. Button UP uses the current position
+resulting from preceding ordered moves and ignores stale geometry, so it can
+release accepted ownership. Moves outside the window bounds require an owned
+button and native capture belonging to an authorized member. Use
+`HeldPointerBounds::OrdinaryWindow` (the default for
+`try_move_held_pointer_in_source`) to clamp ordinary moves to the window bounds
+while keeping nonclient controls reachable.
 For a same-window drag handed off to the Windows system drag receiver, ordinary
 MOVE and user-requested UP also check the original press and live capture.
 A provider can report drag start directly. A source without that event can

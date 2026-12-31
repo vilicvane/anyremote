@@ -227,7 +227,7 @@ fn check_point_on_root(
     };
     let (source, root_loop) = capture(current.thread_id)?;
     let (foreground, _) = capture(0)?;
-    let inside = current.client.contains(x, y);
+    let inside = crate::window_frame::root_content_rect(current).contains(x, y);
     ensure!(
         inside
             && matches!(hit, Relation::Root | Relation::Child)

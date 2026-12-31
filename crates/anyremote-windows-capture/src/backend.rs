@@ -3,7 +3,7 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -37,10 +37,13 @@ use windows::{
             },
             Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
         },
-        System::WinRT::{
-            Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-            Graphics::Capture::IGraphicsCaptureItemInterop,
-            RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+        System::{
+            Com::CoIncrementMTAUsage,
+            WinRT::{
+                Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+                RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+            },
         },
         UI::WindowsAndMessaging::{IsWindow, IsWindowVisible},
     },
@@ -161,9 +164,23 @@ impl Drop for Apartment {
     }
 }
 
+static PROCESS_MTA_PIN: OnceLock<usize> = OnceLock::new();
+
+fn pin_process_mta() {
+    let _ = PROCESS_MTA_PIN.get_or_init(|| {
+        // SAFETY: `CoIncrementMTAUsage` keeps the process-wide COM/WinRT MTA
+        // alive across per-thread `RoUninitialize()` cycles so `windows-rs`'s
+        // process-static `FactoryCache` pointers (such as
+        // `GraphicsCaptureSession::IsSupported` and `Direct3D11CaptureFramePool`)
+        // never dangle after the last capture drops (0xC0000005 on Win10 19044).
+        unsafe { CoIncrementMTAUsage().map_or(0, |cookie| cookie.0 as usize) }
+    });
+}
+
 fn initialize() -> Result<Apartment> {
     // SAFETY: the returned Apartment owns the reference; an existing STA fails unchanged.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("initialize capture MTA")?;
+    pin_process_mta();
     Ok(Apartment)
 }
 
@@ -854,5 +871,21 @@ mod tests {
         };
         assert_eq!(mon_hr, E_INVALIDARG);
         assert!(out.is_null());
+    }
+
+    #[test]
+    fn repeated_apartment_cycles_keep_static_winrt_factories_valid() {
+        // Reproduces Win10 19044 0xC0000005 crash in GraphicsCaptureSession::IsSupported
+        // when the last Apartment drops (RoUninitialize) and a subsequent capture
+        // re-enters initialize() on a fresh or reused thread.
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let apartment = initialize().expect("RoInitialize MTA");
+                let _ = GraphicsCaptureSession::IsSupported().expect("IsSupported");
+                drop(apartment);
+            })
+            .join()
+            .unwrap();
+        }
     }
 }

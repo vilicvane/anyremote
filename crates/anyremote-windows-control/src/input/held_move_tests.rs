@@ -202,8 +202,13 @@ fn system_route_rejects_original_outside_intent_without_submission() {
     let client = client_area();
     let route = system_drag::CaptureRoute::System(HWND::default());
     for (x, y) in [(-201, 50), (100, 50), (0, -101), (0, 200), (130, 240)] {
-        for bounds in [HeldPointerBounds::Exact, HeldPointerBounds::OrdinaryClient] {
-            let prepared = routed_motion_point(route, false, client, POINT { x, y }, bounds);
+        for bounds in [
+            HeldPointerBounds::Exact,
+            HeldPointerBounds::OrdinaryClient,
+            HeldPointerBounds::OrdinaryWindow,
+        ] {
+            let prepared =
+                routed_motion_point(route, false, client, client, POINT { x, y }, bounds);
             let calls = Cell::new(0);
             let result = submit_held_move(prepared.map(Some), |_| {
                 calls.set(calls.get() + 1);
@@ -222,6 +227,7 @@ fn system_route_rejects_original_outside_intent_without_submission() {
         let prepared = routed_motion_point(
             route,
             false,
+            client,
             client,
             POINT { x, y },
             HeldPointerBounds::OrdinaryClient,
@@ -256,9 +262,15 @@ fn ordinary_clamping_and_exact_native_resize_remain_distinct() {
                 x: requested.0,
                 y: requested.1,
             };
-            let clamped =
-                routed_motion_point(route, false, client, raw, HeldPointerBounds::OrdinaryClient)
-                    .unwrap();
+            let clamped = routed_motion_point(
+                route,
+                false,
+                client,
+                client,
+                raw,
+                HeldPointerBounds::OrdinaryClient,
+            )
+            .unwrap();
             assert_eq!((clamped.x, clamped.y), expected);
             let receipt = submit_held_move(Ok(Some(clamped)), |point| {
                 Ok(ScreenPoint {
@@ -279,7 +291,8 @@ fn ordinary_clamping_and_exact_native_resize_remain_distinct() {
                 HeldPointerMove::Applied
             );
             let exact =
-                routed_motion_point(route, false, client, raw, HeldPointerBounds::Exact).unwrap();
+                routed_motion_point(route, false, client, client, raw, HeldPointerBounds::Exact)
+                    .unwrap();
             assert_eq!((exact.x, exact.y), requested);
         }
     }
@@ -295,6 +308,7 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
         system_drag::CaptureRoute::Scoped,
         false,
         client,
+        client,
         requested,
         HeldPointerBounds::OrdinaryClient,
     )
@@ -307,6 +321,7 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
             system_drag::CaptureRoute::System(HWND::default()),
             false,
             client,
+            client,
             requested,
             HeldPointerBounds::OrdinaryClient,
         ),
@@ -316,9 +331,13 @@ fn current_system_capture_cannot_use_an_ordinary_fallback_or_downgrade_after_han
         system_drag::CaptureRoute::None,
         system_drag::CaptureRoute::Scoped,
     ] {
-        for bounds in [HeldPointerBounds::Exact, HeldPointerBounds::OrdinaryClient] {
+        for bounds in [
+            HeldPointerBounds::Exact,
+            HeldPointerBounds::OrdinaryClient,
+            HeldPointerBounds::OrdinaryWindow,
+        ] {
             assert!(matches!(
-                routed_motion_point(route, true, client, POINT { x: 0, y: 0 }, bounds),
+                routed_motion_point(route, true, client, client, POINT { x: 0, y: 0 }, bounds),
                 Err(Error::OutsideTarget)
             ));
         }

@@ -11,8 +11,8 @@ use windows::{
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-                D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
-                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
             },
             Direct3D10::ID3D10Multithread,
             Direct3D11::*,
@@ -226,6 +226,23 @@ impl Device {
         self.kind
     }
 
+    /// Maximum 2D texture width and height guaranteed by this device's D3D11
+    /// feature level (`16384` for FL 11_0+, `8192` for FL 10_x, `4096` for
+    /// FL 9_3, `2048` below FL 9_3).
+    pub fn max_texture_dimension(&self) -> u32 {
+        // SAFETY: read-only feature-level query on the live owned D3D11 device.
+        let level = unsafe { self.raw.GetFeatureLevel() };
+        if level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+            16_384
+        } else if level.0 >= D3D_FEATURE_LEVEL_10_0.0 {
+            8_192
+        } else if level.0 >= D3D_FEATURE_LEVEL_9_3.0 {
+            4_096
+        } else {
+            2_048
+        }
+    }
+
     /// Native device for codecs and other GPU consumers on this same device.
     /// Serialize immediate-context access with [`Self::with_context`].
     pub fn raw(&self) -> &ID3D11Device {
@@ -413,12 +430,14 @@ mod tests {
     #[test]
     fn color_converter_runs_on_feature_level_10_0_device() {
         let device = warp_at_level(D3D_FEATURE_LEVEL_10_0);
+        assert_eq!(device.max_texture_dimension(), 8_192);
         let converter = ColorConverter::new(device.clone()).unwrap();
         let bgra = [40_u8, 120, 200, 128].repeat(16);
         let image = device
             .upload(PixelFormat::Bgra8, [4, 4], &bgra, 16)
             .unwrap();
         let nv12 = converter.to_nv12(&image, [4, 4]).unwrap();
+        assert_eq!(nv12.readback().unwrap().len(), 24);
         let restored = converter.to_bgra(&nv12).unwrap();
         assert_eq!(restored.readback().unwrap().len(), 64);
 
@@ -440,8 +459,17 @@ mod tests {
             actual.0 >= D3D_FEATURE_LEVEL_10_0.0,
             "expected >= FL 10_0, got {actual:?}"
         );
+        assert_eq!(
+            warp.max_texture_dimension(),
+            if actual.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+                16_384
+            } else {
+                8_192
+            }
+        );
 
         let fl93 = warp_at_level(D3D_FEATURE_LEVEL_9_3);
+        assert_eq!(fl93.max_texture_dimension(), 4_096);
         assert!(
             ColorConverter::new(fl93).is_err(),
             "SM 4.0 shaders require FL 10_0+; FL 9_3 hardware must fall back to WARP"

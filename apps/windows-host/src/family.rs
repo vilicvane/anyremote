@@ -29,6 +29,8 @@ struct Application {
     process: Option<native::ProcessLease>,
     managed: Option<Vec<native::ProcessLease>>,
     prior_windows: HashSet<u64>,
+    unadmitted_diagnosed_ids: Vec<u64>,
+    unadmitted_diagnostic_count: u8,
 }
 
 struct Facts {
@@ -277,6 +279,14 @@ impl Member {
                 || (self.role != WindowRole::Menu && !self.no_activate))
     }
 
+    pub(crate) fn effective_foreground(&self) -> bool {
+        self.snapshot.foreground
+            || (self.transient_popup
+                && self.snapshot.visible
+                && !self.snapshot.minimized
+                && transient_popup_is_foreground(&self.snapshot))
+    }
+
     pub fn info(&self) -> Result<WindowInfo> {
         let monitor_dpi = native::monitor_dpi(&self.target)?;
         let raw_title = native::title(&self.target)?;
@@ -325,21 +335,69 @@ impl Member {
             process_start_time: self.target.process_start_time(),
             dpi: self.snapshot.dpi,
             monitor_dpi,
-            geometry: crate::window_stream::geometry(
-                &self.snapshot,
-                [self.snapshot.window.left, self.snapshot.window.top],
-            ),
+            geometry: if self.role == WindowRole::Independent {
+                crate::window_stream::geometry(
+                    &self.snapshot,
+                    [self.snapshot.window.left, self.snapshot.window.top],
+                )
+            } else {
+                crate::window_stream::owned_geometry(
+                    &self.snapshot,
+                    [self.snapshot.window.left, self.snapshot.window.top],
+                )
+            },
             visible: self.snapshot.visible,
             enabled: self.snapshot.enabled,
             minimized: self.snapshot.minimized,
             mode,
-            foreground: self.snapshot.foreground,
+            foreground: self.effective_foreground(),
             transient_popup: self.transient_popup,
             popup_anchor_remote: self.popup_anchor_remote,
             floating_overlay: self.floating_overlay,
             no_activate: self.no_activate,
             fullscreen,
         })
+    }
+}
+
+pub(crate) fn transient_popup_is_foreground(
+    snapshot: &anyremote_windows_control::WindowSnapshot,
+) -> bool {
+    if snapshot.foreground {
+        return true;
+    }
+    if snapshot.thread_id == 0 {
+        return false;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUI_INMENUMODE, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowThreadProcessId, IsWindowVisible,
+    };
+    // SAFETY: read-only foreground & GUI thread queries on the active desktop.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == snapshot.hwnd {
+            return true;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(snapshot.thread_id, &mut info).is_err() {
+            return false;
+        }
+        let is_menu_owner = info.flags.contains(GUI_INMENUMODE)
+            && !info.hwndMenuOwner.0.is_null()
+            && info.hwndMenuOwner == fg;
+        let is_popup_owner =
+            snapshot.owner == Some(fg) && (info.hwndActive == fg || info.hwndCapture == fg);
+        let same_thread_hidden_owner = GetWindowThreadProcessId(fg, None) == snapshot.thread_id
+            && !IsWindowVisible(fg).as_bool()
+            && (info.hwndActive == fg || info.hwndCapture == fg);
+        is_menu_owner || is_popup_owner || same_thread_hidden_owner
     }
 }
 
@@ -372,6 +430,7 @@ pub(crate) struct Observation {
     members: HashMap<u64, Member>,
     desktop_apps: HashMap<u64, u64>,
     still_visible_dismissed: HashSet<u64>,
+    unadmitted_diagnosed: Vec<(u64, Vec<u64>)>,
     changes: Changes,
 }
 
@@ -417,7 +476,7 @@ impl MemberInfoKey {
             enabled: member.snapshot.enabled,
             minimized: member.snapshot.minimized,
             maximized: member.snapshot.maximized,
-            foreground: member.snapshot.foreground,
+            foreground: member.effective_foreground(),
             app_name: member.app_name.clone(),
             app_group_id: member.app_group_id.clone(),
         }
@@ -525,6 +584,19 @@ impl Catalog {
             .collect()
     }
 
+    /// Screen bounds of currently live hover-admitted transient popups ONLY
+    /// (excluding unrelated floating overlays or right-click context menus).
+    pub(crate) fn hover_popup_rects(&self) -> Vec<[i32; 4]> {
+        self.transient_popups
+            .iter()
+            .filter(|(_, meta)| meta.hover)
+            .filter_map(|(id, _)| {
+                let r = self.members.get(id)?.snapshot.window;
+                Some([r.left, r.top, r.right, r.bottom])
+            })
+            .collect()
+    }
+
     pub(crate) fn is_floating_overlay(&self, window_id: u64) -> bool {
         self.members
             .get(&window_id)
@@ -577,6 +649,8 @@ impl Catalog {
                 process: None,
                 managed: Some(Vec::new()),
                 prior_windows,
+                unadmitted_diagnosed_ids: Vec::new(),
+                unadmitted_diagnostic_count: 0,
             },
         );
         Ok(self.next_app)
@@ -676,6 +750,8 @@ impl Catalog {
                     process,
                     managed: None,
                     prior_windows: HashSet::new(),
+                    unadmitted_diagnosed_ids: Vec::new(),
+                    unadmitted_diagnostic_count: 0,
                 },
             );
             self.next_app
@@ -803,8 +879,31 @@ impl Catalog {
         let mut shell_pid = 0u32;
         // SAFETY: read-only optional shell PID lookup; absent shell retains PID 0.
         unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid)) };
+        // Compute topological ownership once per window with one consistent
+        // retained-root predicate across both passes.
+        let is_retained_root = |owner_id: u64| {
+            old.contains(&owner_id)
+                || self.desktop_apps.contains_key(&owner_id)
+                || self
+                    .applications
+                    .values()
+                    .any(|app| app.seeds.contains(&owner_id))
+        };
+        let effectively_unowned: Vec<bool> = desktop
+            .windows
+            .iter()
+            .map(|window| {
+                window.class_name != "#32768"
+                    && native::desktop_windows::is_effectively_unowned(
+                        window,
+                        &desktop,
+                        &by_window_hwnd,
+                        is_retained_root,
+                    )
+            })
+            .collect();
         let mut threads_with_root: HashSet<(u32, u32)> = HashSet::new();
-        for window in &desktop.windows {
+        for (window, &unowned) in desktop.windows.iter().zip(&effectively_unowned) {
             let id = window.target.id().value();
             if self.dismissed_transient_popups.contains(&id) {
                 continue;
@@ -830,17 +929,15 @@ impl Catalog {
                 && (window.style.0 & WS_CHILD.0) == 0
                 && (window.extended_style.0 & WS_EX_TOOLWINDOW.0) == 0
                 && (window.extended_style.0 & WS_EX_NOACTIVATE.0) == 0
-                && !native::desktop_windows::is_unowned_frameless_popup(window);
+                && !native::desktop_windows::is_frameless_popup(window, unowned);
             if !window.snapshot.minimized
-                && (explicit
-                    || is_desktop_ordinary_root
-                    || (ordinary_candidate && window.snapshot.owner.is_none()))
+                && (explicit || is_desktop_ordinary_root || (ordinary_candidate && unowned))
             {
                 threads_with_root.insert((window.snapshot.pid, window.snapshot.thread_id));
             }
         }
         let mut facts = Vec::new();
-        for window in &desktop.windows {
+        for (window, &unowned) in desktop.windows.iter().zip(&effectively_unowned) {
             let id = window.target.id().value();
             if self.dismissed_transient_popups.contains(&id) {
                 continue;
@@ -887,21 +984,11 @@ impl Catalog {
                 && window.class_name == "ApplicationFrameWindow"
                 && !desktop_roots.is_some_and(|roots| roots.contains(&id))
                 && is_window_cloaked(window.target.hwnd());
-            let stub_owned_app = !menu
-                && native::desktop_windows::has_hidden_stub_owner_chain(
-                    window,
-                    &desktop,
-                    &by_window_hwnd,
-                    |owner_id| {
-                        old.contains(&owner_id)
-                            || self.desktop_apps.contains_key(&owner_id)
-                            || self
-                                .applications
-                                .values()
-                                .any(|app| app.seeds.contains(&owner_id))
-                    },
-                );
             let is_transient = self.transient_popups.contains_key(&id);
+            let is_desktop_overlay =
+                desktop_overlays.is_some_and(|overlays| overlays.contains(&id));
+            let has_thread_root =
+                threads_with_root.contains(&(window.snapshot.pid, window.snapshot.thread_id));
             let tool_popup = !menu
                 && !explicit
                 && !is_transient
@@ -911,11 +998,11 @@ impl Catalog {
                     shell_hwnd,
                     desktop_hwnd,
                 );
-            let frameless_popup = !menu
+            let is_frameless = !menu
                 && !explicit
                 && !is_transient
-                && native::desktop_windows::is_unowned_frameless_popup(window)
-                && threads_with_root.contains(&(window.snapshot.pid, window.snapshot.thread_id));
+                && native::desktop_windows::is_frameless_popup(window, unowned);
+            let frameless_popup = is_frameless && has_thread_root;
             let same_thread_popup = (tool_popup || frameless_popup)
                 && (desktop_owned.is_some_and(|owned| owned.contains(&id))
                     || !is_window_cloaked(window.target.hwnd()));
@@ -928,7 +1015,7 @@ impl Catalog {
                 pid: window.snapshot.pid,
                 hosted_pid,
                 thread_id: window.snapshot.thread_id,
-                parent: if stub_owned_app {
+                parent: if unowned {
                     None
                 } else {
                     owner.and_then(|owner| by_handle.get(&(owner.0 as usize)).copied())
@@ -937,8 +1024,11 @@ impl Catalog {
                 independent: !menu
                     && !hosted_core_surface
                     && !cloaked_uwp_frame
+                    && !is_desktop_overlay
                     && !frameless_popup
-                    && (owner.is_none() || stub_owned_app)
+                    && !(is_frameless && owner.is_some())
+                    && !(tool_popup && has_thread_root)
+                    && unowned
                     && window.style.0 & WS_CHILD.0 == 0
                     && window.extended_style.0 & WS_EX_TOOLWINDOW.0 == 0,
                 same_thread_popup,
@@ -989,6 +1079,64 @@ impl Catalog {
         desktop_apps.retain(|window, _| {
             admitted.contains_key(window) || self.desktop_apps.contains_key(window)
         });
+        // Bounded diagnostic when a managed launch has non-empty visible
+        // top-level windows on its process not bound to the launch app_id.
+        // Re-logs (up to 4 times) when the unadmitted window ID set changes so
+        // an initial splash or 0x0 helper cannot mask a later stuck dialog.
+        const MAX_UNADMITTED_DIAGNOSTICS: u8 = 4;
+        let mut unadmitted_diagnosed = Vec::new();
+        for grant in &grants {
+            let Some(app) = self.applications.get(&grant.app_id) else {
+                continue;
+            };
+            if app.managed.is_none()
+                || app.unadmitted_diagnostic_count >= MAX_UNADMITTED_DIAGNOSTICS
+                || admitted
+                    .values()
+                    .any(|rel| rel.app_id == grant.app_id && rel.role == WindowRole::Independent)
+            {
+                continue;
+            }
+            let matching: Vec<_> = desktop
+                .windows
+                .iter()
+                .filter(|w| {
+                    w.snapshot.visible
+                        && w.snapshot.window.width() > 0
+                        && w.snapshot.window.height() > 0
+                        && (grant.process == Some(w.snapshot.pid)
+                            || grant.managed.contains(&w.snapshot.pid))
+                        && admitted
+                            .get(&w.target.id().value())
+                            .is_none_or(|rel| rel.app_id != grant.app_id)
+                })
+                .collect();
+            let mut ids: Vec<u64> = matching.iter().map(|w| w.target.id().value()).collect();
+            ids.sort_unstable();
+            if !ids.is_empty() && ids != app.unadmitted_diagnosed_ids {
+                let summary: Vec<String> = matching
+                    .into_iter()
+                    .take(8)
+                    .map(|w| {
+                        format!(
+                            "class={} style=0x{:08x} ex=0x{:08x} size={}x{} owners=[{}]",
+                            w.class_name,
+                            w.style.0,
+                            w.extended_style.0,
+                            w.snapshot.window.width(),
+                            w.snapshot.window.height(),
+                            describe_owner_chain(w.snapshot.owner),
+                        )
+                    })
+                    .collect();
+                crate::diagnostic!(
+                    "managed launch app={} has visible window(s) not bound as ordinary root: {}",
+                    grant.app_id,
+                    summary.join("; ")
+                );
+                unadmitted_diagnosed.push((grant.app_id, ids));
+            }
+        }
         let mut members = HashMap::new();
         let mut app_names = self.app_names.borrow_mut();
         for window in desktop.windows {
@@ -1048,6 +1196,7 @@ impl Catalog {
             members,
             desktop_apps,
             still_visible_dismissed,
+            unadmitted_diagnosed,
             changes: Changes {
                 closed,
                 applications_closed,
@@ -1058,6 +1207,12 @@ impl Catalog {
     pub fn apply(&mut self, observation: Observation) -> Changes {
         for id in &observation.changes.applications_closed {
             self.applications.remove(id);
+        }
+        for (id, ids) in observation.unadmitted_diagnosed {
+            if let Some(app) = self.applications.get_mut(&id) {
+                app.unadmitted_diagnosed_ids = ids;
+                app.unadmitted_diagnostic_count = app.unadmitted_diagnostic_count.saturating_add(1);
+            }
         }
         if let Some(latest) = observation.desktop_apps.values().max() {
             self.next_app = self.next_app.max(*latest);
@@ -1141,6 +1296,41 @@ fn is_hosted_core_window_class(class_name: &str) -> bool {
         class_name,
         "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
     )
+}
+
+fn describe_owner_chain(mut owner: Option<HWND>) -> String {
+    let mut hops = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(hwnd) = owner.filter(|h| !h.0.is_null() && hops.len() < 6) {
+        if !seen.insert(hwnd.0 as usize) {
+            hops.push("cycle".into());
+            break;
+        }
+        let mut class = [0u16; 64];
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: read-only metadata queries on observed native owner handles.
+        let (len, vis, has_rect, next) = unsafe {
+            (
+                GetClassNameW(hwnd, &mut class),
+                IsWindowVisible(hwnd).as_bool(),
+                GetWindowRect(hwnd, &mut rect).is_ok(),
+                GetWindow(hwnd, GW_OWNER).ok().filter(|h| !h.0.is_null()),
+            )
+        };
+        let name = if len > 0 {
+            String::from_utf16_lossy(&class[..len as usize])
+        } else {
+            "?".into()
+        };
+        let (w, h) = if has_rect {
+            (rect.right - rect.left, rect.bottom - rect.top)
+        } else {
+            (0, 0)
+        };
+        hops.push(format!("{name}(vis={vis},{w}x{h})"));
+        owner = next;
+    }
+    hops.join("->")
 }
 
 fn is_window_cloaked(hwnd: HWND) -> bool {

@@ -389,7 +389,7 @@ fn measure(target: &TrackedWindow) -> Result<PlacementGeometry> {
     let snapshot = postwrite_snapshot(target)?;
     Ok(PlacementGeometry {
         window: snapshot.window,
-        client: snapshot.client,
+        client: crate::window_frame::root_content_rect(&snapshot),
         dpi: snapshot.dpi,
     })
 }

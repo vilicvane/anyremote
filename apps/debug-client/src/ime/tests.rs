@@ -658,3 +658,41 @@ fn text_result_reply_on_same_epoch_preserves_verified_caret_placement() {
     ime.observe(&next_epoch, None);
     assert_eq!(ime.placement_in_image(&frame, &[]), None);
 }
+
+#[test]
+fn expanded_wire_content_rect_keeps_ime_placement_matching_native_text_geometry() {
+    let (mut ime, _) = open(true);
+    let mut frame = crate::test_support::header(21, 2);
+    frame.size = [800, 600];
+    let ViewMapping::Window { surfaces, .. } = &mut frame.mapping else {
+        panic!()
+    };
+    let source = &mut surfaces[0].geometry;
+    // Wire `geometry.client` includes a 20px classic HMENU bar above native client.top,
+    // while `TextGeometry.client` carries native client bounds at the exact same
+    // position_revision, layout_revision, and outer window rectangle.
+    source.capture_origin = [100, 100];
+    source.window = [100, 100, 900, 700];
+    source.client = [108, 131, 892, 692];
+    let g = TextGeometry {
+        position_revision: source.position_revision,
+        layout_revision: source.layout_revision,
+        input_revision: source.input_revision,
+        window: source.window,
+        client: [108, 151, 892, 692],
+        dpi: 96,
+    };
+    let mut ctx = snapshot(true);
+    ctx.caret = Some([128, 171, 130, 195]);
+    ime.server(&ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: g,
+        context: ctx,
+    });
+    assert!(
+        ime.placement_in_image(&frame, &[]).is_some(),
+        "IME caret placement must succeed when wire geometry.client expands to include HMENU"
+    );
+}

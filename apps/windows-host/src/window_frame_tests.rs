@@ -281,7 +281,7 @@ fn partial_caption_menu_and_mixed_dpi_geometry_stay_unknown() {
     wrapped_menu.client.top += attrs.caption_height;
     assert_eq!(
         classify(&wrapped_menu, Attributes { menu: 1, ..attrs }),
-        None
+        Some(all(true))
     );
     let mut eaten_menu = expected.clone();
     eaten_menu.client.top = eaten_menu.window.top;
@@ -460,3 +460,236 @@ fn activation_selection_skips_hidden_and_no_activate_popups() {
         Some(root.target.id())
     );
 }
+
+fn settled_read(
+    tracker: &WindowTracker,
+    target: &TrackedWindow,
+) -> (WindowSnapshot, Option<WindowFrame>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let before = snapshot(target);
+        let revision = tracker.revision();
+        let actual = read(target, &before);
+        if actual.is_some() {
+            return (before, actual);
+        }
+        let after = target.snapshot();
+        let last_revision = tracker.revision();
+        let changed = match &after {
+            Ok(after) => !same_sample(&before, after) || revision != last_revision,
+            Err(anyremote_windows_control::Error::StateChanged) => true,
+            Err(error) => panic!("frame fixture observation failed: {error:?}"),
+        };
+        if !changed {
+            return (before, None);
+        }
+        assert!(Instant::now() < deadline, "frame fixture kept changing");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn root_content_rect_includes_classic_menu_bars_wrapped_menus_and_scrollbars_while_preserving_custom_chrome()
+ {
+    let tracker = WindowTracker::new().unwrap();
+
+    // 1. Standard window with classic HMENU (Win10 Notepad / Regedit / HeidiSQL).
+    let with_menu = Fixture::new(WS_OVERLAPPEDWINDOW, WS_EX_CLIENTEDGE, Mode::System);
+    // SAFETY: local owned menu attached to our hidden fixture; DestroyWindow destroys it.
+    let menu = unsafe {
+        let menu = CreateMenu().unwrap();
+        for label in [w!("File"), w!("Edit"), w!("Format"), w!("View"), w!("Help")] {
+            AppendMenuW(menu, MF_STRING, 1, label).unwrap();
+        }
+        SetMenu(with_menu.hwnd, Some(menu)).unwrap();
+        // Force synchronous WM_NCCALCSIZE recalculation after SetMenu.
+        SetWindowPos(
+            with_menu.hwnd,
+            None,
+            0,
+            0,
+            640,
+            480,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        .unwrap();
+        menu
+    };
+    let _ = menu;
+    let menu_target = tracker.track(with_menu.hwnd).unwrap();
+    let (snap, frame) = settled_read(&tracker, &menu_target);
+    let mut pure_frame = RECT::default();
+    // SAFETY: read-only DPI-aware non-menu frame metric without WS_EX_CLIENTEDGE.
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut pure_frame,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE(0),
+            snap.dpi,
+        )
+        .unwrap();
+    }
+    let expected_top_inset = -pure_frame.top;
+
+    let content = root_content_rect(&snap);
+    assert!(
+        content.top < snap.client.top,
+        "menu bar band must be included above native client.top: content={content:?} client={:?}",
+        snap.client
+    );
+    assert_eq!(
+        content.top - snap.window.top,
+        expected_top_inset,
+        "WS_EX_CLIENTEDGE must not clip 2px off the menu bar top"
+    );
+    assert_eq!(frame, Some(all(true)));
+    // client_outer_extent round-trips content size back to the exact outer window size.
+    assert_eq!(
+        native::client_outer_extent(&snap, [content.width(), content.height()]).unwrap(),
+        [snap.window.width() as i32, snap.window.height() as i32]
+    );
+    // Outbound wire geometry carries content while raw IPC geometry keeps native client.
+    let wire = crate::window_stream::geometry(&snap, [0, 0]);
+    let raw = crate::window_stream::raw_geometry(&snap, [0, 0]);
+    assert_eq!(
+        wire.client,
+        [content.left, content.top, content.right, content.bottom]
+    );
+    assert_eq!(
+        raw.client,
+        [
+            snap.client.left,
+            snap.client.top,
+            snap.client.right,
+            snap.client.bottom
+        ]
+    );
+
+    // Narrow the window so the menu bar wraps to 2+ rows: native client.top
+    // moves down, yet `window_frame::read` stays `system_caption: true` and
+    // `content.top - window.top` stays constant (preventing viewport resize oscillation).
+    // SAFETY: resizes only our hidden private fixture.
+    unsafe {
+        SetWindowPos(
+            with_menu.hwnd,
+            None,
+            0,
+            0,
+            160,
+            480,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        .unwrap();
+    }
+    let (narrow_snap, narrow_frame) = settled_read(&tracker, &menu_target);
+    assert!(
+        narrow_snap.client.top - narrow_snap.window.top > snap.client.top - snap.window.top,
+        "narrowing must wrap the classic menu bar onto multiple rows"
+    );
+    let narrow_content = root_content_rect(&narrow_snap);
+    assert_eq!(
+        narrow_content.top - narrow_snap.window.top,
+        expected_top_inset,
+        "wrapped menu bar must keep content top inset invariant"
+    );
+    assert_eq!(narrow_frame, Some(all(true)));
+
+    // 2. Top-level WS_VSCROLL | WS_HSCROLL window (PuTTY / classic conhost).
+    let with_scroll = Fixture::new(
+        WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_HSCROLL,
+        WINDOW_EX_STYLE(0),
+        Mode::System,
+    );
+    let scroll_target = tracker.track(with_scroll.hwnd).unwrap();
+    let scroll_snap = snapshot(&scroll_target);
+    let scroll_content = root_content_rect(&scroll_snap);
+    assert!(
+        scroll_content.right > scroll_snap.client.right
+            && scroll_content.bottom > scroll_snap.client.bottom,
+        "nonclient top-level scrollbars must be included in content: content={scroll_content:?} client={:?}",
+        scroll_snap.client
+    );
+
+    // 3. Custom WM_NCCALCSIZE title bar (Chrome / VS Code / Win11 Notepad)
+    // must remain strictly equal to native client.
+    let custom = Fixture::new(WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), Mode::ClientCaption);
+    let custom_target = tracker.track(custom.hwnd).unwrap();
+    let custom_snap = snapshot(&custom_target);
+    assert_eq!(root_content_rect(&custom_snap), custom_snap.client);
+
+    // 4. Custom taller WM_NCCALCSIZE borders without HMENU/scrollbars, DPI
+    // mismatch, and minimized windows all safely preserve native client.
+    assert_eq!(
+        compute_root_content_rect(
+            snap.window,
+            snap.client,
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            snap.dpi,
+            snap.dpi,
+            false
+        ),
+        snap.client
+    );
+    assert_eq!(
+        compute_root_content_rect(
+            snap.window,
+            snap.client,
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            true,
+            snap.dpi,
+            snap.dpi + 48,
+            false
+        ),
+        snap.client
+    );
+    assert_eq!(
+        compute_root_content_rect(
+            snap.window,
+            snap.client,
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            true,
+            snap.dpi,
+            snap.dpi,
+            true
+        ),
+        snap.client
+    );
+
+    // 5. Owned surface visible DWM bounds trim ~7px invisible shadow borders
+    // while keeping dialog title bars / close buttons clickable, and fall back
+    // to client when unavailable.
+    let owned_window = Rect {
+        left: 100,
+        top: 100,
+        right: 420,
+        bottom: 300,
+    };
+    let owned_client = Rect {
+        left: 108,
+        top: 131,
+        right: 412,
+        bottom: 292,
+    };
+    let dwm_visible = Rect {
+        left: 107,
+        top: 100,
+        right: 413,
+        bottom: 293,
+    };
+    assert_eq!(
+        compute_owned_content_rect(owned_window, owned_client, Some(dwm_visible)),
+        dwm_visible
+    );
+    assert_eq!(
+        compute_owned_content_rect(owned_window, owned_client, None),
+        owned_client
+    );
+}
+
+#[path = "win10_e2e_tests.rs"]
+mod win10_e2e;

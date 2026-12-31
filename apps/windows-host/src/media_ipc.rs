@@ -37,7 +37,7 @@ impl SurfaceSpec {
             hwnd: snapshot.hwnd.0 as u64,
             pid: snapshot.pid,
             thread_id: snapshot.thread_id,
-            geometry: crate::window_stream::geometry(snapshot, [0, 0]),
+            geometry: crate::window_stream::raw_geometry(snapshot, [0, 0]),
             dpi: snapshot.dpi,
             visible: snapshot.visible,
             enabled: snapshot.enabled,

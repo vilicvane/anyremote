@@ -503,28 +503,14 @@ impl Client {
                 }
                 if let Some(target) = self.viewport_target() {
                     let catalog_remote_driven = window.transient_popup || window.floating_overlay;
-                    let remote_anchor_updated = window.transient_popup
-                        && window.popup_anchor_remote.is_some()
-                        && self
-                            .view
-                            .viewer
-                            .transient_popup_anchor()
-                            .is_some_and(|a| a.remote != window.popup_anchor_remote);
-                    let new_popup_anchor = if window.transient_popup
-                        && (!self.view.configured
-                            || remote_anchor_updated
-                            || self.views.popup_anchors.contains_key(&window.window_id))
-                    {
-                        self.views.resolve_popup_anchor(&window)
-                    } else {
-                        None
-                    };
-                    if let Some(anchor) = new_popup_anchor {
-                        self.view.viewer.set_transient_popup_anchor(anchor);
-                    }
+                    let anchor_updated = self.view.sync_popup_anchor(
+                        &window,
+                        &mut self.views.popup_anchors,
+                        self.views.last_local_tray_anchor,
+                    );
                     let needs_remote_driven_configure = catalog_remote_driven
                         && (!self.view.configured
-                            || new_popup_anchor.is_some()
+                            || anchor_updated
                             || (window.transient_popup && !self.view.viewer.is_transient_popup())
                             || (window.floating_overlay
                                 && !window.transient_popup
@@ -2353,32 +2339,34 @@ impl Client {
             }
             Incoming::HintPopupAnchor { window_id, anchor } => {
                 self.views.popup_anchors.insert(window_id, anchor);
-                let window = self
+                if let Some(window) = self
                     .core
                     .windows
                     .iter()
                     .find(|w| w.window_id == window_id)
-                    .cloned();
-                if self.view.window_id == Some(window_id) {
-                    self.view.viewer.set_transient_popup_anchor(anchor);
-                    if self.view.configured
-                        && let (Some(att), Some(win)) = (self.view.attachment, window.as_ref())
-                        && win.transient_popup
-                    {
-                        let _ = self.view.viewer.configure_mapping(att, win);
-                    }
-                } else if let Some(slot) = self
-                    .views
-                    .parked
-                    .values()
-                    .find(|slot| slot.window_id == Some(window_id))
+                    .cloned()
                 {
-                    slot.viewer.set_transient_popup_anchor(anchor);
-                    if slot.configured
-                        && let (Some(att), Some(win)) = (slot.attachment, window.as_ref())
-                        && win.transient_popup
+                    let slot = if self.view.window_id == Some(window_id) {
+                        Some(&mut self.view)
+                    } else {
+                        self.views
+                            .parked
+                            .values_mut()
+                            .find(|slot| slot.window_id == Some(window_id))
+                    };
+                    if let Some(slot) = slot
+                        && slot.configured
+                        && let Some(att) = slot.attachment
+                        && slot.sync_popup_anchor(
+                            &window,
+                            &mut self.views.popup_anchors,
+                            self.views.last_local_tray_anchor,
+                        )
+                        && let Err(error) = slot.viewer.configure_mapping(att, &window)
                     {
-                        let _ = slot.viewer.configure_mapping(att, win);
+                        crate::log_diagnostic(&format!(
+                            "Failed to apply popup anchor hint for window {window_id}: {error}"
+                        ));
                     }
                 }
             }

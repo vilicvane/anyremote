@@ -29,6 +29,9 @@ pub struct ActiveTransientPopup {
     pub rect: [i32; 4],
     /// Whether the popup is non-activating (e.g. a tray hover flyout).
     pub no_activate: bool,
+    /// Local physical screen anchor of the tray icon that spawned this popup,
+    /// so hover bridges scope flyouts strictly to their owning icon.
+    pub anchor_local: Option<[i32; 2]>,
     /// Whether the queried physical point hits this popup (or its owned sub-popup)
     /// without being occluded by another top-level window.
     pub contains_point: bool,
@@ -39,6 +42,7 @@ struct ActivePopupRecord {
     root: isize,
     owned_popup: isize,
     no_activate: bool,
+    anchor_local: Option<[i32; 2]>,
 }
 
 static ACTIVE_POPUPS: Mutex<Vec<ActivePopupRecord>> = Mutex::new(Vec::new());
@@ -49,7 +53,12 @@ thread_local! {
     static TARGET_POPUP: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
-pub(super) fn arm(root: HWND, owned_popup: HWND, no_activate: bool) {
+pub(super) fn arm(
+    root: HWND,
+    owned_popup: HWND,
+    no_activate: bool,
+    anchor_local: Option<[i32; 2]>,
+) {
     if root.0.is_null() {
         return;
     }
@@ -60,6 +69,7 @@ pub(super) fn arm(root: HWND, owned_popup: HWND, no_activate: bool) {
             root: root.0 as isize,
             owned_popup: owned_popup.0 as isize,
             no_activate,
+            anchor_local,
         };
         if let Some(existing) = active.iter_mut().find(|r| r.root == record.root) {
             *existing = record;
@@ -97,6 +107,13 @@ pub(super) fn sync_owned_popup(root: HWND, owned_popup: HWND) {
     }
     if TARGET_ROOT.get() == root {
         TARGET_POPUP.set(owned_popup);
+    }
+}
+
+pub(super) fn sync_anchor(root: HWND, anchor_local: Option<[i32; 2]>) {
+    let mut active = ACTIVE_POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = active.iter_mut().find(|r| r.root == root.0 as isize) {
+        existing.anchor_local = anchor_local;
     }
 }
 
@@ -161,7 +178,7 @@ pub fn inspect_visible_transient_popups(pt: [i32; 2]) -> Vec<ActiveTransientPopu
             if GetWindowRect(root, &mut rect).is_err() {
                 continue;
             }
-            let in_root = point_in_rect(point, rect);
+            let in_root = point_in_window_region(root, rect, point);
             let in_owned = !owned.0.is_null()
                 && IsWindow(Some(owned)).as_bool()
                 && IsWindowVisible(owned).as_bool()
@@ -172,6 +189,7 @@ pub fn inspect_visible_transient_popups(pt: [i32; 2]) -> Vec<ActiveTransientPopu
             out.push(ActiveTransientPopup {
                 rect: [rect.left, rect.top, rect.right, rect.bottom],
                 no_activate: entry.no_activate,
+                anchor_local: entry.anchor_local,
                 contains_point: (in_root || in_owned) && not_occluded,
             });
         }
@@ -190,16 +208,8 @@ fn point_in_rect(pt: POINT, rect: RECT) -> bool {
     pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
 }
 
-unsafe fn point_in_window_rect(hwnd: HWND, pt: POINT) -> bool {
-    let mut rect = RECT::default();
-    // SAFETY: caller validated `hwnd` is a live window handle.
-    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() && point_in_rect(pt, rect)
-}
-
-unsafe fn point_in_popup_window(hwnd: HWND, pt: POINT) -> bool {
-    let mut rect = RECT::default();
-    // SAFETY: caller validated `hwnd` is a live window handle.
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() || !point_in_rect(pt, rect) {
+unsafe fn point_in_window_region(hwnd: HWND, rect: RECT, pt: POINT) -> bool {
+    if !point_in_rect(pt, rect) {
         return false;
     }
 
@@ -226,6 +236,13 @@ unsafe fn point_in_popup_window(hwnd: HWND, pt: POINT) -> bool {
     inside
 }
 
+unsafe fn point_in_popup_window(hwnd: HWND, pt: POINT) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: caller validated `hwnd` is a live window handle.
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && unsafe { point_in_window_region(hwnd, rect, pt) }
+}
+
 fn should_dismiss_for_click(root: HWND, popup: HWND, pt: POINT) -> bool {
     // SAFETY: read-only window visibility, rect, and region checks on HWNDs
     // owned by this GUI thread.
@@ -234,7 +251,7 @@ fn should_dismiss_for_click(root: HWND, popup: HWND, pt: POINT) -> bool {
             return false;
         }
 
-        if point_in_window_rect(root, pt) {
+        if point_in_popup_window(root, pt) {
             return false;
         }
 
@@ -411,7 +428,7 @@ mod tests {
         // cross-thread visible transient popup registry.
         assert!(inspect_visible_transient_popups([-9_950, -9_900]).is_empty());
 
-        arm(root.0, sub.0, true);
+        arm(root.0, sub.0, true, Some([100, 200]));
         assert_eq!(TARGET_ROOT.get(), root.0);
         assert_eq!(TARGET_POPUP.get(), sub.0);
         assert!(!HOOK.get().0.is_null());
@@ -419,6 +436,7 @@ mod tests {
         let inside = inspect_visible_transient_popups([-9_950, -9_900]);
         assert_eq!(inside.len(), 1);
         assert!(inside[0].no_activate);
+        assert_eq!(inside[0].anchor_local, Some([100, 200]));
         assert!(inside[0].contains_point);
 
         let inside_sub = inspect_visible_transient_popups([-9_850, -9_970]);

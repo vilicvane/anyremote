@@ -126,11 +126,12 @@ impl Observation {
             self.icon_results.clear();
         }
         self.roots.clear();
-        for w in source
-            .windows
-            .iter()
-            .filter(|w| w.role == WindowRole::Independent && (w.visible || w.minimized))
-        {
+        for w in source.windows.iter().filter(|w| {
+            w.role == WindowRole::Independent
+                && !w.floating_overlay
+                && !w.transient_popup
+                && (w.visible || w.minimized)
+        }) {
             let rank = Root {
                 minimized: w.minimized,
                 background: !w.foreground,
@@ -612,6 +613,42 @@ mod tests {
         assert_eq!(approved.try_recv(), Ok(Ok(42)));
         assert_eq!(state.grant.desktop_revision, 8);
         assert_eq!(state.roots[&42].window, 99);
+    }
+
+    #[test]
+    fn floating_overlay_and_transient_popup_do_not_resolve_launch_root() {
+        use anyremote_session::{AppState, InputDesktopState};
+
+        let mut state = Observation::default();
+        let mut directory = source();
+        let template = directory.windows.remove(0);
+        directory.input_desktop = Some((1, InputDesktopState::DefaultActive));
+        state.observe(&directory);
+
+        let mut reply = wait_for_launch(&mut state, 1);
+        state.launched(1, 55, AppState::Running);
+
+        let mut overlay = template.clone();
+        overlay.app_id = 55;
+        overlay.window_id = 101;
+        overlay.floating_overlay = true;
+        let mut popup = template.clone();
+        popup.app_id = 55;
+        popup.window_id = 102;
+        popup.transient_popup = true;
+        directory.windows.push(overlay);
+        directory.windows.push(popup);
+        state.observe(&directory);
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+        assert!(!state.roots.contains_key(&55));
+
+        let mut normal = template;
+        normal.app_id = 55;
+        normal.window_id = 103;
+        directory.windows.push(normal);
+        state.observe(&directory);
+        assert_eq!(reply.try_recv(), Ok(Ok(55)));
+        assert_eq!(state.roots[&55].window, 103);
     }
 
     #[test]
