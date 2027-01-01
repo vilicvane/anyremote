@@ -114,6 +114,7 @@ impl HostNetTelemetry {
     }
 
     fn on_video_finish(&self, delivered: bool) {
+        #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
         let _ = self
             .video_in_flight
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
@@ -140,6 +141,7 @@ impl HostNetTelemetry {
     }
 
     fn on_audio_finish(&self) {
+        #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
         let _ = self
             .audio_in_flight
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {

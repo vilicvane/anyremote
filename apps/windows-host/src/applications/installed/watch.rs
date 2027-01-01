@@ -19,6 +19,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -443,6 +444,7 @@ struct WatchLoopConfig {
     latest: Arc<Mutex<Option<Installed>>>,
     ready: Arc<AtomicBool>,
     degraded: Arc<AtomicBool>,
+    armed_tx: Option<mpsc::SyncSender<()>>,
     #[cfg(test)]
     refresh_count: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -470,9 +472,9 @@ fn drain_and_rearm_signaled(
     });
 }
 
-fn run_watch_loop(cfg: WatchLoopConfig) {
+fn run_watch_loop(mut cfg: WatchLoopConfig) {
     let mut slots = Vec::with_capacity(cfg.specs.len());
-    for spec in cfg.specs {
+    for spec in std::mem::take(&mut cfg.specs) {
         match WatchSlot::open(spec) {
             Ok(Some(slot)) => slots.push(slot),
             Ok(None) => {}
@@ -481,6 +483,9 @@ fn run_watch_loop(cfg: WatchLoopConfig) {
     }
     if slots.is_empty() {
         cfg.degraded.store(true, Ordering::Release);
+    }
+    if let Some(tx) = cfg.armed_tx.take() {
+        let _ = tx.send(());
     }
 
     let mut handles = Vec::with_capacity(slots.len() + 2);
@@ -621,6 +626,7 @@ impl InstalledInventory {
         let cancel = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(EventHandle::new(true)?);
         let manual_refresh = Arc::new(EventHandle::new(false)?);
+        let (armed_tx, armed_rx) = mpsc::sync_channel(1);
         #[cfg(test)]
         let refresh_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
@@ -636,12 +642,16 @@ impl InstalledInventory {
             latest: Arc::clone(&latest),
             ready: Arc::clone(&ready),
             degraded: Arc::clone(&degraded),
+            armed_tx: Some(armed_tx),
             #[cfg(test)]
             refresh_count: Arc::clone(&refresh_count),
         };
         let watcher = std::thread::Builder::new()
             .name("installed-applications-watch".into())
             .spawn(move || run_watch_loop(config))?;
+        // Wait until all kernel change-notification handles are opened and armed
+        // on the watcher thread so immediate post-start writes are never missed.
+        let _ = armed_rx.recv();
 
         Ok(Self {
             snapshot: initial,

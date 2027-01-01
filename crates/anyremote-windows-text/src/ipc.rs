@@ -278,6 +278,7 @@ impl Mapping {
     }
 
     pub fn cancel(&self) {
+        #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
         let _ = self
             .header()
             .state

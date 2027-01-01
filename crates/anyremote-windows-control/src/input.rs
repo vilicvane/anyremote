@@ -443,10 +443,7 @@ fn can_unmask_hover_occluder(target: HWND, hit: HWND) -> bool {
         }
         let mut class_buf = [0u16; 32];
         let len = GetClassNameW(hit_root, &mut class_buf);
-        if len > 0 && String::from_utf16_lossy(&class_buf[..len as usize]) == "#32768" {
-            return false;
-        }
-        true
+        !(len > 0 && String::from_utf16_lossy(&class_buf[..len as usize]) == "#32768")
     }
 }
 

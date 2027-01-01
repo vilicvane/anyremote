@@ -119,6 +119,7 @@ pub(crate) fn consume_hook_posted_key_up(vk: u16) {
     if vk >= 256 {
         return;
     }
+    #[allow(deprecated, reason = "Atomic::try_update is unstable on Rust 1.88")]
     let _ = HOOK_PENDING_UPS[usize::from(vk)].fetch_update(
         std::sync::atomic::Ordering::AcqRel,
         std::sync::atomic::Ordering::Acquire,
