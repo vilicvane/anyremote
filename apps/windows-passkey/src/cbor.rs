@@ -174,9 +174,27 @@ impl Value {
     pub(crate) fn required_number(&self, number: i128) -> Result<&Value> {
         self.number(number).ok_or(Reject::Invalid)
     }
+    pub(crate) fn is_inactive_default(&self) -> bool {
+        match self {
+            Self::Null | Self::Bool(false) | Self::Integer(0) => true,
+            Self::Bytes(b) => b.is_empty() || b.iter().all(|&byte| byte == 0),
+            Self::Text(s) => s.is_empty(),
+            Self::Array(a) => a.is_empty(),
+            Self::Map(m) => m.is_empty(),
+            _ => false,
+        }
+    }
     pub(crate) fn fields(&self, allowed: &[&str]) -> Result<()> {
         for (key, _) in self.map()? {
             if !allowed.contains(&key.text()?) {
+                return Err(Reject::Unsupported);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn fields_or_inactive(&self, allowed: &[&str]) -> Result<()> {
+        for (key, value) in self.map()? {
+            if !allowed.contains(&key.text()?) && !value.is_inactive_default() {
                 return Err(Reject::Unsupported);
             }
         }

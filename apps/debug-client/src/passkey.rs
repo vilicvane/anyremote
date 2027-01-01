@@ -252,6 +252,7 @@ fn run(
     // user verification / hardware presence for every ceremony, so we invoke
     // `webauthn.dll` directly on an invisible owner HWND without a redundant
     // intermediate AnyRemote confirmation popup.
+    let kind = request.summary().kind;
     let authorized = request.authorize(
         policy,
         Consent::AllowOnce {
@@ -262,22 +263,41 @@ fn run(
         NativeRequest::Create(create) => create.prepare(),
         NativeRequest::Get(get) => get.prepare(),
     }
-    .map_err(|_| Reject::Unsupported)?;
+    .map_err(|err| {
+        crate::log_diagnostic(&format!(
+            "passkey prepare failed kind={kind:?} err_kind={:?}",
+            err.kind(),
+        ));
+        Reject::Unsupported
+    })?;
     job.install(operation.cancellation())?;
     let owner = owner::Window::new()?;
     execute_with_owner(&owner, job, deadline, move |hwnd| {
-        operation.execute(hwnd).map_err(|err| {
-            if err.kind() == anyremote_windows_webauthn::ErrorKind::Cancelled
-                || matches!(
-                    err.hresult().map(|v| v as u32),
-                    Some(0x8009_0036 | 0x8007_04c7)
-                )
-            {
-                Reject::Cancelled
-            } else {
-                Reject::Unsupported
+        match operation.execute(hwnd) {
+            Ok(cred) => {
+                let transport = match &cred {
+                    Credential::Created(c) => c.used_transport,
+                    Credential::Assertion(a) => a.used_transport,
+                };
+                crate::log_diagnostic(&format!("passkey ok kind={kind:?} transport={transport}"));
+                Ok(cred)
             }
-        })
+            Err(err) => {
+                let hr = err.hresult().map(|v| v as u32);
+                crate::log_diagnostic(&format!(
+                    "passkey native failed kind={kind:?} err_kind={:?} hresult={:#010x}",
+                    err.kind(),
+                    hr.unwrap_or(0),
+                ));
+                if err.kind() == anyremote_windows_webauthn::ErrorKind::Cancelled
+                    || matches!(hr, Some(0x8009_0036 | 0x8007_04c7))
+                {
+                    Err(Reject::Cancelled)
+                } else {
+                    Err(Reject::Unsupported)
+                }
+            }
+        }
     })
 }
 

@@ -7,7 +7,7 @@ mod request;
 mod response;
 
 pub use policy::{Consent, OriginRule, Policy};
-pub use request::{OperationKind, Prepared, Request, Summary};
+pub use request::{OperationKind, Prepared, Request, Summary, diagnostic_command};
 #[cfg(windows)]
 pub use response::credential_response;
 pub use response::{cancel_response, capability_response, failure_response};

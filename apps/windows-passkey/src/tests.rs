@@ -295,7 +295,7 @@ fn unsupported_fields_options_flags_and_extensions_are_not_silently_dropped() {
 }
 
 #[test]
-fn valid_resident_preference_is_preserved_and_transport_constraints_reject() {
+fn valid_resident_preference_and_transport_constraints_are_preserved() {
     let mut value = packet(&data(true), true);
     let mut options = value.required("webAuthNPara").unwrap().clone();
     set(&mut options, "requireResident", V::Bool(true));
@@ -327,12 +327,31 @@ fn valid_resident_preference_is_preserved_and_transport_constraints_reject() {
             V::Integer(3),
             V::Array(vec![map(vec![
                 ("type", V::Text("public-key".into())),
-                ("id", V::Bytes(vec![1])),
-                ("transports", V::Integer(1)),
+                ("id", V::Bytes(vec![1, 2, 3])),
+                ("transports", V::Integer(48)),
             ])]),
         ));
     });
-    rejected(&value, Reject::Unsupported);
+    let get_prepared = parsed(&value);
+    let get_hash = get_prepared.summary().request_sha256;
+    #[cfg(windows)]
+    match get_prepared
+        .authorize(
+            &policy(),
+            Consent::AllowOnce {
+                request_sha256: get_hash,
+            },
+        )
+        .unwrap()
+        .into_native()
+    {
+        NativeRequest::Get(native) => {
+            assert_eq!(native.allow_credentials.len(), 1);
+            assert_eq!(native.allow_credentials[0].id, vec![1, 2, 3]);
+            assert_eq!(native.allow_credentials[0].transports, 48);
+        }
+        _ => panic!("get"),
+    }
 }
 
 #[test]
@@ -473,6 +492,7 @@ fn credential_response_encodes_ms_rdpewa_create_and_assertion_envelopes() {
         attestation_object: attestation,
         authenticator_data: create_auth.clone(),
         resident_key: Some(true),
+        hmac_secret: Some(true),
         used_transport: 16,
     });
 
@@ -491,6 +511,7 @@ fn credential_response_encodes_ms_rdpewa_create_and_assertion_envelopes() {
         [0xAB; 16]
     );
     assert!(device.required("residentKey").unwrap().boolean().unwrap());
+    assert!(device.required("hmacSecret").unwrap().boolean().unwrap());
     let ctap_create = outer.required("response").unwrap().bytes().unwrap();
     assert_eq!(ctap_create[0], 0);
     let inner_create = decode(&ctap_create[1..]).unwrap();
@@ -654,4 +675,138 @@ fn real_windows11_rdpewa_envelopes_and_cred_protect_parse_cleanly() {
         ),
         _ => panic!("expected create"),
     }
+}
+
+#[test]
+fn real_world_webauthn_authenticate_and_register_flags_transports_and_extensions_parse_cleanly() {
+    // 1. Non-discoverable Authenticate with allowCredentials + transports (INTERNAL|HYBRID=48)
+    //    and CTAPCLT_DUAL | UV_PREFERRED flags + advisory Win11 metadata.
+    let mut auth = packet(&data(false), false);
+    let mut auth_para = auth.required("webAuthNPara").unwrap().clone();
+    set(&mut auth_para, "userVerification", V::Integer(2));
+    set(&mut auth_para, "linkedData", V::Bytes(vec![1, 2, 3]));
+    set(&mut auth_para, "futureInactiveBool", V::Bool(false));
+    set(&mut auth_para, "futureInactiveInt", V::Integer(0));
+    set(&mut auth, "webAuthNPara", auth_para);
+    set(
+        &mut auth,
+        "flags",
+        V::Integer(0x0080_0000 | 0x0004_0000 | 0x0000_8000),
+    );
+    set(&mut auth, "pluginAutofillScenarioSupported", V::Bool(true));
+    set(&mut auth, "hybridQrCodeState", V::Integer(1));
+    ctap_change(&mut auth, |ctap| {
+        let V::Map(m) = ctap else { unreachable!() };
+        m.push((
+            V::Integer(3),
+            V::Array(vec![map(vec![
+                ("id", V::Bytes(vec![0xAA; 32])),
+                ("type", V::Text("public-key".into())),
+                ("transports", V::Integer(48)),
+            ])]),
+        ));
+        m.push((
+            V::Integer(5),
+            map(vec![("up", V::Bool(true)), ("uv", V::Bool(true))]),
+        ));
+    });
+    let auth_prepared = parsed(&auth);
+    let auth_digest = auth_prepared.summary().request_sha256;
+    #[cfg(windows)]
+    match auth_prepared
+        .authorize(
+            &policy(),
+            Consent::AllowOnce {
+                request_sha256: auth_digest,
+            },
+        )
+        .unwrap()
+        .into_native()
+    {
+        NativeRequest::Get(native) => {
+            assert_eq!(native.allow_credentials.len(), 1);
+            assert_eq!(native.allow_credentials[0].transports, 48);
+        }
+        _ => panic!("expected get"),
+    }
+
+    // 2. Real Chrome/Edge Register with excludeCredentials + transports,
+    //    CTAPCLT_HMAC_SECRET_EXTENSION | CLIENT_PIN_REQUIRED | DUAL | UV_PREFERRED,
+    //    extensions {credProtect, hmac-secret, credProps, minPinLength, credBlob},
+    //    options {rk: true, uv: true} while requireResident: false, icon, and empty displayName.
+    let mut reg = packet(&data(true), true);
+    let mut reg_para = reg.required("webAuthNPara").unwrap().clone();
+    set(&mut reg_para, "userVerification", V::Integer(2));
+    set(&mut reg_para, "requireResident", V::Bool(false));
+    set(&mut reg, "webAuthNPara", reg_para);
+    set(
+        &mut reg,
+        "flags",
+        V::Integer(0x0080_0000 | 0x0400_0000 | 0x0010_0000 | 0x0004_0000),
+    );
+    ctap_change(&mut reg, |ctap| {
+        let V::Map(m) = ctap else { unreachable!() };
+        // Update user (key 3) to have empty displayName + optional icon.
+        if let Some((_, user)) = m.iter_mut().find(|(k, _)| k == &V::Integer(3)) {
+            set(user, "displayName", V::Text(String::new()));
+            set(user, "icon", V::Text("https://localhost/avatar.png".into()));
+        }
+        m.push((
+            V::Integer(5),
+            V::Array(vec![map(vec![
+                ("id", V::Bytes(vec![0xBB; 32])),
+                ("type", V::Text("public-key".into())),
+                ("transports", V::Integer(16)),
+            ])]),
+        ));
+        m.push((
+            V::Integer(6),
+            map(vec![
+                ("credProtect", V::Integer(2)),
+                ("hmac-secret", V::Bool(true)),
+                ("credProps", V::Bool(true)),
+                ("minPinLength", V::Bool(true)),
+                ("credBlob", V::Bytes(vec![1, 2, 3, 4])),
+            ]),
+        ));
+        m.push((
+            V::Integer(7),
+            map(vec![("rk", V::Bool(true)), ("uv", V::Bool(true))]),
+        ));
+    });
+    let reg_prepared = parsed(&reg);
+    let reg_digest = reg_prepared.summary().request_sha256;
+    #[cfg(windows)]
+    match reg_prepared
+        .authorize(
+            &policy(),
+            Consent::AllowOnce {
+                request_sha256: reg_digest,
+            },
+        )
+        .unwrap()
+        .into_native()
+    {
+        NativeRequest::Create(native) => {
+            assert!(matches!(
+                native.options.resident_key,
+                anyremote_windows_webauthn::ResidentKey::Required
+            ));
+            assert!(native.options.hmac_secret);
+            assert!(native.options.min_pin_length);
+            assert_eq!(native.options.cred_blob.as_deref(), Some(&[1, 2, 3, 4][..]));
+            assert_eq!(native.options.exclude_credentials.len(), 1);
+            assert_eq!(native.options.exclude_credentials[0].transports, 16);
+            assert_eq!(native.user.display_name, "fixture");
+        }
+        _ => panic!("expected create"),
+    }
+
+    // 3. Detailed parse rejection reports a metadata-only reason tag without leaking secrets.
+    let mut bad = packet(&data(false), false);
+    set(&mut bad, "flags", V::Integer(0x1000_0000));
+    let (rej, reason) = Request::parse_detailed(&encode(&bad)).err().unwrap();
+    assert_eq!(rej, Reject::Unsupported);
+    assert_eq!(reason, "unsupported_flags");
+    assert_eq!(diagnostic_command(&encode(&bad)), Some(5));
 }

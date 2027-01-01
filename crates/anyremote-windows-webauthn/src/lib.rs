@@ -134,6 +134,15 @@ pub struct User {
     /// Human-readable display name.
     pub display_name: String,
 }
+/// Public-key credential descriptor with CTAP transport bitmask (`0` = unrestricted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialDescriptor {
+    /// Raw credential ID (`1..=4096` bytes).
+    pub id: Vec<u8>,
+    /// `WEBAUTHN_CTAP_TRANSPORT_*` bitmask (`0` means any transport).
+    pub transports: u32,
+}
+
 /// Optional creation policy. Unsupported extensions are deliberately absent.
 #[derive(Debug, Clone)]
 pub struct CreationOptions {
@@ -147,8 +156,14 @@ pub struct CreationOptions {
     pub attestation: Attestation,
     /// Optional CTAP `credProtect` policy requested for the new credential.
     pub credential_protection: Option<CredentialProtection>,
-    /// Existing credential IDs to exclude, at most 128, each 1..=4096 bytes.
-    pub exclude_credentials: Vec<Vec<u8>>,
+    /// Whether to request the CTAP `hmac-secret` creation extension.
+    pub hmac_secret: bool,
+    /// Whether to request the CTAP `minPinLength` creation extension.
+    pub min_pin_length: bool,
+    /// Optional CTAP `credBlob` payload (at most 256 bytes).
+    pub cred_blob: Option<Vec<u8>>,
+    /// Existing credentials to exclude, at most 128, each ID 1..=4096 bytes.
+    pub exclude_credentials: Vec<CredentialDescriptor>,
     /// Windows operation timeout, from 1 ms through u32::MAX ms.
     pub timeout: Duration,
 }
@@ -160,6 +175,9 @@ impl Default for CreationOptions {
             resident_key: ResidentKey::Preferred,
             attestation: Attestation::None,
             credential_protection: None,
+            hmac_secret: false,
+            min_pin_length: false,
+            cred_blob: None,
             exclude_credentials: Vec::new(),
             timeout: Duration::from_secs(60),
         }
@@ -186,8 +204,8 @@ pub struct GetRequest {
     pub rp_id: String,
     /// Exact serialized client data for `webauthn.get`.
     pub client_data_json: Vec<u8>,
-    /// Credential IDs; empty enables discoverable credential selection.
-    pub allow_credentials: Vec<Vec<u8>>,
+    /// Credential descriptors; empty enables discoverable credential selection.
+    pub allow_credentials: Vec<CredentialDescriptor>,
     /// Verification requirement.
     pub user_verification: UserVerification,
     /// Authenticator attachment policy.
@@ -251,6 +269,9 @@ impl std::error::Error for Error {
 fn valid_text(s: &str) -> bool {
     !s.is_empty() && !s.contains('\0') && s.len() <= 4096
 }
+fn valid_optional_text(s: &str) -> bool {
+    !s.contains('\0') && s.len() <= 4096
+}
 fn timeout(d: Duration) -> Result<u32, Error> {
     if !d.subsec_nanos().is_multiple_of(1_000_000) {
         return Err(Error::invalid("timeout must use whole milliseconds"));
@@ -260,8 +281,8 @@ fn timeout(d: Duration) -> Result<u32, Error> {
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::invalid("timeout out of range"))
 }
-fn credentials(ids: &[Vec<u8>]) -> Result<(), Error> {
-    if ids.len() > 128 || ids.iter().any(|v| v.is_empty() || v.len() > 4096) {
+fn credentials(ids: &[CredentialDescriptor]) -> Result<(), Error> {
+    if ids.len() > 128 || ids.iter().any(|c| c.id.is_empty() || c.id.len() > 4096) {
         return Err(Error::invalid("invalid credential list"));
     }
     Ok(())
@@ -333,14 +354,21 @@ impl CreateRequest {
     pub fn prepare(self) -> Result<Operation, Error> {
         validate_client_data(&self.client_data_json, &self.rp.id, true)?;
         if !valid_text(&self.rp.name)
-            || !valid_text(&self.user.name)
-            || !valid_text(&self.user.display_name)
+            || !valid_optional_text(&self.user.name)
+            || !valid_optional_text(&self.user.display_name)
             || self.user.id.is_empty()
             || self.user.id.len() > 64
             || self.algorithms.is_empty()
             || self.algorithms.len() > 64
+            || self
+                .options
+                .cred_blob
+                .as_ref()
+                .is_some_and(|blob| blob.is_empty() || blob.len() > 256)
         {
-            return Err(Error::invalid("invalid RP, user or algorithm list"));
+            return Err(Error::invalid(
+                "invalid RP, user, extension, or algorithm list",
+            ));
         }
         credentials(&self.options.exclude_credentials)?;
         timeout(self.options.timeout)?;
@@ -450,6 +478,8 @@ pub struct CreatedCredential {
     pub authenticator_data: Vec<u8>,
     /// Whether Windows reports a discoverable credential; None if unreported.
     pub resident_key: Option<bool>,
+    /// Whether the authenticator enabled CTAP `hmac-secret`; None if unreported.
+    pub hmac_secret: Option<bool>,
     /// Native transport bitmask reported by Windows for the authenticator used.
     pub used_transport: u32,
 }
@@ -527,6 +557,32 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::Cancelled
+        );
+    }
+
+    #[test]
+    fn transport_normalization_and_credential_descriptor_bounds() {
+        // Win11 (API v5+) preserves HYBRID | INTERNAL (0x30).
+        assert_eq!(native::normalize_transports(0x30, 5), 0x30);
+        // Win10 (API v3/v4) drops unsupported HYBRID while preserving INTERNAL (0x10).
+        assert_eq!(native::normalize_transports(0x30, 4), 0x10);
+        // Non-overlapping transport bits are preserved rather than widened to 0.
+        assert_eq!(native::normalize_transports(0x20, 4), 0x20);
+        assert_eq!(native::normalize_transports(0, 5), 0);
+
+        assert!(
+            credentials(&[CredentialDescriptor {
+                id: vec![1, 2, 3],
+                transports: 0x30,
+            }])
+            .is_ok()
+        );
+        assert!(
+            credentials(&[CredentialDescriptor {
+                id: Vec::new(),
+                transports: 0,
+            }])
+            .is_err()
         );
     }
 }

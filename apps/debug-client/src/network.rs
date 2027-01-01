@@ -742,13 +742,19 @@ async fn handle_passkey_stream(
     next_op: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     use anyremote_windows_passkey::{
-        Reject, Request, cancel_response, credential_response, failure_response, local_capability,
+        Reject, Request, cancel_response, credential_response, diagnostic_command,
+        failure_response, local_capability,
     };
 
     while let Some(packet) = stream.read_packet().await? {
-        let parsed = match Request::parse(&packet) {
+        let parsed = match Request::parse_detailed(&packet) {
             Ok(req) => req,
-            Err(reject) => {
+            Err((reject, reason)) => {
+                crate::log_diagnostic(&format!(
+                    "passkey parse rejected bytes={} cmd={:?} reject={reject:?} reason={reason}",
+                    packet.len(),
+                    diagnostic_command(&packet),
+                ));
                 stream.write_packet(&failure_response(reject)).await?;
                 continue;
             }
@@ -783,6 +789,7 @@ async fn handle_passkey_stream(
                 }
             }
             Request::Authenticate(prepared) => {
+                let kind = prepared.summary().kind;
                 let pending = {
                     let mut guard = grant_slot.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(grant) = guard.as_mut() {
@@ -802,7 +809,13 @@ async fn handle_passkey_stream(
                 };
 
                 match pending {
-                    Err(reject) => failure_response(reject),
+                    Err(reject) => {
+                        crate::log_diagnostic(&format!(
+                            "passkey begin rejected kind={kind:?} bytes={} reject={reject:?}",
+                            packet.len(),
+                        ));
+                        failure_response(reject)
+                    }
                     Ok(pending) => {
                         let mut unexpected = [0u8; 1];
                         let outcome = tokio::select! {
@@ -814,7 +827,12 @@ async fn handle_passkey_stream(
                             return Ok(());
                         };
                         match outcome {
-                            Ok(cred) => credential_response(&cred).unwrap_or_else(failure_response),
+                            Ok(cred) => credential_response(&cred).unwrap_or_else(|reject| {
+                                crate::log_diagnostic(&format!(
+                                    "passkey response encode rejected kind={kind:?} reject={reject:?}"
+                                ));
+                                failure_response(reject)
+                            }),
                             Err(reject) => failure_response(reject),
                         }
                     }

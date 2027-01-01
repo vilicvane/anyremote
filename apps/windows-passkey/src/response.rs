@@ -35,6 +35,8 @@ fn transport_provider(transports: u32) -> &'static str {
         "Nfc"
     } else if transports & 4 != 0 {
         "Ble"
+    } else if transports & 32 != 0 {
+        "Hybrid"
     } else {
         "Platform"
     }
@@ -63,7 +65,7 @@ pub fn credential_response(credential: &anyremote_windows_webauthn::Credential) 
             (
                 created.authenticator_data.as_slice(),
                 created.used_transport,
-                Some((aaguid, resident)),
+                Some((aaguid, resident, created.hmac_secret)),
                 map,
             )
         }
@@ -121,9 +123,12 @@ pub fn credential_response(credential: &anyremote_windows_webauthn::Credential) 
         ),
         ("transports", Value::Integer(i128::from(transports))),
     ];
-    if let Some((aaguid, resident_key)) = create_meta {
+    if let Some((aaguid, resident_key, hmac_secret)) = create_meta {
         device.push(("aaGuid", Value::Bytes(aaguid)));
         device.push(("residentKey", Value::Bool(resident_key)));
+        if let Some(enabled) = hmac_secret {
+            device.push(("hmacSecret", Value::Bool(enabled)));
+        }
     }
 
     let cbor = encode(&text_map(vec![
