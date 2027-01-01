@@ -1035,6 +1035,7 @@ fn eligible_cached_handles_discover_visible_stub_owned_apps_and_untracked_gaps()
 
         // Cloaking the window emits EVENT_OBJECT_CLOAKED, advances its
         // event_revision, invalidates the uncloaked cache entry, and excludes it.
+        let rev_before_cloak = selected(&snapshot, props_sheet.0).target.event_revision();
         let cloak = BOOL(1);
         // SAFETY: cloak only this owned private desktop test fixture.
         unsafe {
@@ -1046,7 +1047,6 @@ fn eligible_cached_handles_discover_visible_stub_owned_apps_and_untracked_gaps()
             )
             .unwrap();
         }
-        let rev_before_cloak = selected(&snapshot, props_sheet.0).target.event_revision();
         let deadline = Instant::now() + Duration::from_secs(2);
         while selected(&snapshot, props_sheet.0).target.event_revision() == rev_before_cloak {
             assert!(Instant::now() < deadline, "cloak WinEvent did not arrive");
