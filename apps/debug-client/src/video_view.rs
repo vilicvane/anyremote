@@ -118,8 +118,19 @@ impl VideoView {
     pub fn decode_trigger(&self) -> Arc<dyn Fn() + Send + Sync> {
         self.decoder.trigger()
     }
-    pub fn bind_route(&self, attachment: u64, target: anyremote_session::ViewTarget) {
+    pub fn bind_route(&mut self, attachment: u64, target: anyremote_session::ViewTarget) {
         self.decoder.set_route(attachment, target);
+        // Seed the initial attach keyframe grace window (1.5 s) matching the
+        // queue's fresh attach revision so we do not send a redundant Tick-1
+        // `RequestKeyframe` while the Host's automatic initial IDR is already
+        // in flight. Any missing-IDR delta arrival advances `recovery_revision`
+        // and immediately triggers recovery; total loss recovers after 1.5 s.
+        let revision = self
+            .frames
+            .lock()
+            .expect("frame queue poisoned")
+            .recovery_revision();
+        self.recovery_requested = Some((revision, Instant::now(), 1));
     }
     pub fn header(&self) -> Option<&VideoHeader> {
         self.header.as_ref()
@@ -166,6 +177,17 @@ impl VideoView {
         }
     }
     pub fn reset_recovery_backoff(&mut self) {
+        if let Some((_, requested_at, attempts)) = self.recovery_requested
+            && attempts == 1
+            && requested_at.elapsed() < keyframe_retry_delay(1)
+            && self
+                .frames
+                .lock()
+                .expect("frame queue poisoned")
+                .is_initial_attach_wait()
+        {
+            return;
+        }
         self.recovery_requested = None;
     }
     pub fn deadline(&self) -> Option<Instant> {
@@ -853,5 +875,58 @@ mod tests {
         // Stale frame is discarded even when present budget is skipped.
         floor_stale.discard_stale(&mut view.latest, |f| &f.header);
         assert!(view.latest.is_none());
+    }
+
+    #[test]
+    fn initial_route_bind_seeds_stage_one_grace_and_avoids_tick_one_duplicate_idr() {
+        let device = Device::new(DevicePolicy::Warp).unwrap();
+        let frames = Arc::new(Mutex::new(FrameQueue::new()));
+        let target = anyremote_session::ViewTarget::Window {
+            app_id: 1,
+            window_id: 42,
+        };
+        let mut view = VideoView::new(
+            device,
+            DecoderOptions::default(),
+            frames.clone(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let routes = crate::frame_queue::FrameRoutes::default();
+        routes.bind_with_trigger(7, target, frames.clone(), Some(view.decode_trigger()));
+        view.bind_route(7, target);
+
+        let rev = frames.lock().unwrap().recovery_revision();
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev, 1))
+        );
+        // Immediate Tick-1 recovery check must stay silent while host's initial IDR is in flight.
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, None);
+
+        // Promoting a brand-new or UAC-resumed view (even with prior pre-UAC `rendered > 0`)
+        // preserves the stage-1 initial-attach grace window while `is_initial_attach_wait()` is true.
+        view.rendered = 42;
+        view.reset_recovery_backoff();
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev, 1))
+        );
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, None);
+
+        // Once stage 2 is reached or initial attach wait ends (e.g. real delta drop),
+        // promotion clears backoff immediately.
+        view.mark_keyframe_requested(rev);
+        assert_eq!(
+            view.recovery_requested.map(|(r, _, a)| (r, a)),
+            Some((rev, 2))
+        );
+        view.reset_recovery_backoff();
+        assert!(view.recovery_requested.is_none());
+        view.request_recovery(rev);
+        assert_eq!(view.take_update().keyframe, Some(rev));
     }
 }

@@ -396,3 +396,80 @@ fn cloud_reparse_tag_filter_permits_only_microsoft_cloud_tags_and_rejects_surrog
         );
     }
 }
+
+#[test]
+#[ignore = "requires an administrator token to create an isolated, noninteractive window station"]
+fn virtual_file_remote_offer_yields_to_external_local_copy_and_never_clobbers_it() -> Result<()> {
+    use crate::{
+        sync_native::{LocalClipboardEvent, NativeClipboardSync},
+        virtual_files::{RemoteByteStream, RemoteFetcher},
+    };
+    use anyremote_session::clipboard_sync::{ClipboardFormat, ClipboardOffer, VirtualFileEntry};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct UnusedFetcher;
+    impl RemoteFetcher for UnusedFetcher {
+        fn fetch_format(&self, _generation: u64, _format: ClipboardFormat) -> Result<Vec<u8>> {
+            anyhow::bail!("unused")
+        }
+
+        fn open_file_stream(
+            &self,
+            _generation: u64,
+            _index: u32,
+            _offset: u64,
+        ) -> Result<Box<dyn RemoteByteStream>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    isolate().context("creating isolated clipboard station")?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (ev_tx, mut ev_rx) = mpsc::channel::<LocalClipboardEvent>(8);
+    let sync = NativeClipboardSync::start(Arc::new(UnusedFetcher), ev_tx)?;
+
+    // 1. Apply a remote virtual-file offer (uses OleSetClipboard + current_ole).
+    sync.apply_remote_offer(ClipboardOffer {
+        generation: 18,
+        formats: Vec::new(),
+        files: vec![VirtualFileEntry {
+            rel_path: "installer.msi".into(),
+            is_dir: false,
+            size: 4096,
+            modified_filetime: 0,
+            attributes: 0,
+        }],
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    ensure!(
+        ev_rx.try_recv().is_err(),
+        "applying our own virtual-file offer must not echo as a local offer"
+    );
+
+    // 2. External local app copies text onto the private clipboard.
+    text("local copy after remote virtual file")?;
+    let event = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await })
+        .context("timed out waiting for local offer after virtual-file offer")?
+        .context("clipboard event channel closed")?;
+    match event {
+        LocalClipboardEvent::Offer { offer, .. } => {
+            ensure!(
+                offer.formats.contains(&ClipboardFormat::Text),
+                "expected Text format in local offer, got {:?}",
+                offer.formats
+            );
+        }
+        other => anyhow::bail!("expected LocalClipboardEvent::Offer, got {other:?}"),
+    }
+
+    // 3. Clearing remote state after external overwrite must NOT wipe local text.
+    sync.clear_remote();
+    std::thread::sleep(Duration::from_millis(100));
+    check_text("local copy after remote virtual file")?;
+    sync.shutdown();
+    Ok(())
+}

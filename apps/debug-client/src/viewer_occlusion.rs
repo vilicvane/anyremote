@@ -173,20 +173,25 @@ pub(crate) fn measure_occluded_attachments<'a>(
     let mut occluders = Vec::new();
 
     for (attachment, viewer) in viewers {
-        if viewer.state.drag_passthrough.get()
-            || viewer.hwnd == foreground
-            || viewer.state.presented.borrow().is_none()
-        {
+        if viewer.state.drag_passthrough.get() || viewer.hwnd == foreground {
             continue;
         }
+        let has_presented = viewer.state.presented.borrow().is_some();
         // SAFETY: read-only visibility/minimized checks on our owned viewer HWNDs.
-        let hidden = unsafe {
-            IsIconic(viewer.hwnd).as_bool()
-                || !IsWindowVisible(viewer.hwnd).as_bool()
-                || !IsWindowVisible(viewer.surface).as_bool()
-                || is_cloaked(viewer.hwnd)
+        let (iconic, hwnd_visible, surface_visible, cloaked) = unsafe {
+            (
+                IsIconic(viewer.hwnd).as_bool(),
+                IsWindowVisible(viewer.hwnd).as_bool(),
+                IsWindowVisible(viewer.surface).as_bool(),
+                is_cloaked(viewer.hwnd),
+            )
         };
-        if hidden {
+        if !has_presented && !iconic && !hwnd_visible {
+            // Newly attaching parked window deferring ShowWindow until Frame #1:
+            // never prematurely mark it occluded before it is actually shown.
+            continue;
+        }
+        if iconic || !hwnd_visible || !surface_visible || cloaked {
             occluded.push(attachment);
             continue;
         }

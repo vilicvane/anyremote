@@ -650,6 +650,7 @@ impl Runtime {
                             );
                         }
                         self.observed = 0;
+                        self.force_catalog_observe = true;
                         native::wake_thread(self.thread_id, WAKE);
                         Ok(None)
                     }
@@ -693,6 +694,7 @@ impl Runtime {
                 {
                     self.retire_view_unsolicited(attachment, RetirementReason::SourceClosed);
                     self.observed = 0;
+                    self.force_catalog_observe = true;
                 }
                 Err(error) => self.retire_view_unsolicited(
                     attachment,

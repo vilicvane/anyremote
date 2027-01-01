@@ -48,7 +48,10 @@ impl FrameRoutes {
         frames: std::sync::Arc<std::sync::Mutex<FrameQueue>>,
         decoder_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) {
-        frames.lock().expect("frame queue poisoned").recover();
+        frames
+            .lock()
+            .expect("frame queue poisoned")
+            .reset_for_attach();
         self.0.lock().expect("frame routes poisoned").insert(
             id,
             Route {
@@ -110,6 +113,7 @@ pub struct FrameQueue {
     post_idr_stash: BTreeMap<(u64, u64), VideoFrame>,
     expected: Option<(u64, u64)>,
     waiting_keyframe: bool,
+    initial_attach_wait: bool,
     dropped: u64,
     notice: bool,
     recovery_revision: u64,
@@ -123,6 +127,7 @@ impl FrameQueue {
             post_idr_stash: BTreeMap::new(),
             expected: None,
             waiting_keyframe: true,
+            initial_attach_wait: false,
             dropped: 0,
             notice: false,
             recovery_revision: 1,
@@ -151,11 +156,16 @@ impl FrameQueue {
                 while self.post_idr_stash.len() > MAX_REORDER_LAG {
                     self.post_idr_stash.pop_first();
                 }
+                if self.initial_attach_wait {
+                    self.initial_attach_wait = false;
+                    self.recovery_revision = self.recovery_revision.saturating_add(1);
+                }
                 self.dropped += 1;
                 self.notice = true;
                 return;
             }
             self.waiting_keyframe = false;
+            self.initial_attach_wait = false;
             self.frames.push_back(QueuedFrame {
                 frame,
                 reset_decoder: true,
@@ -330,7 +340,22 @@ impl FrameQueue {
         self.post_idr_stash.clear();
         self.expected = None;
         self.waiting_keyframe = true;
+        self.initial_attach_wait = false;
         self.notice = true;
+    }
+
+    /// Reset queue state for a freshly bound/rebound attachment without
+    /// emitting a spurious Tick-1 `"dropped=0"` keyframe recovery notice; the
+    /// Host always encodes the initial frame of a new attachment as an IDR.
+    pub fn reset_for_attach(&mut self) {
+        self.frames.clear();
+        self.reorder.clear();
+        self.post_idr_stash.clear();
+        self.expected = None;
+        self.waiting_keyframe = true;
+        self.initial_attach_wait = true;
+        self.notice = false;
+        self.recovery_revision = self.recovery_revision.saturating_add(1);
     }
 
     /// Reconcile queue state after an asynchronous decode failure.
@@ -356,11 +381,16 @@ impl FrameQueue {
         self.post_idr_stash.clear();
         self.expected = None;
         self.waiting_keyframe = true;
+        self.initial_attach_wait = false;
         self.notice = false;
     }
 
     pub fn waiting_keyframe(&self) -> bool {
         self.waiting_keyframe
+    }
+
+    pub fn is_initial_attach_wait(&self) -> bool {
+        self.initial_attach_wait
     }
 
     pub fn notice(&mut self) -> Option<(u64, bool, u64)> {
@@ -692,5 +722,41 @@ mod tests {
             (idr.frame.header.sequence, idr.reset_decoder),
             (idr_seq, true)
         );
+    }
+
+    #[test]
+    fn initial_attach_waits_quietly_for_first_idr_without_tick_one_recovery_notice() {
+        use std::sync::{Arc, Mutex};
+
+        let routes = FrameRoutes::default();
+        let queue = Arc::new(Mutex::new(FrameQueue::new()));
+        let target = anyremote_session::ViewTarget::Window {
+            app_id: 9,
+            window_id: 1,
+        };
+        routes.bind(1, target, queue.clone());
+        {
+            let mut q = queue.lock().unwrap();
+            assert!(q.waiting_keyframe());
+            assert_eq!(
+                q.notice(),
+                None,
+                "initial attach must not emit an immediate recovery notice before Frame #1"
+            );
+            let rev0 = q.recovery_revision();
+
+            // A delta overtaking the initial IDR immediately escalates to an active recovery notice.
+            q.push(frame(2, false));
+            assert_eq!(q.notice(), Some((1, true, rev0 + 1)));
+
+            // Once the initial IDR arrives, normal decoding resumes cleanly.
+            q.push(frame(1, true));
+            let first = q.pop().unwrap();
+            assert_eq!(
+                (first.frame.header.sequence, first.reset_decoder),
+                (1, true)
+            );
+            assert!(!q.waiting_keyframe());
+        }
     }
 }

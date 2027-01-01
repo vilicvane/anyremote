@@ -56,6 +56,13 @@ pub(super) fn discover(scan: &mut Scan) {
     }
 }
 
+pub(super) fn known_start_menu_dirs() -> [Option<PathBuf>; 2] {
+    [
+        known_folder(&FOLDERID_Programs),
+        known_folder(&FOLDERID_CommonPrograms),
+    ]
+}
+
 fn known_folder(id: &GUID) -> Option<PathBuf> {
     // SAFETY: fixed known-folder identifiers, no creation or target resolution.
     let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None) }.ok()?;

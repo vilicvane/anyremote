@@ -528,5 +528,304 @@ fn actual_host_installed_directory_metadata() {
     }
 }
 
+#[test]
+fn hot_refresh_detects_new_and_removed_shortcuts_and_coalesces_bursts() {
+    use super::watch::{InstalledInventory, WatchSpec};
+    use std::sync::{Condvar, Mutex};
+
+    let files = Files::new();
+    let dir = files.0.clone();
+    let scan_dir = dir.clone();
+
+    let scan_once = move |cancel: &Arc<AtomicBool>| -> Result<Option<Installed>> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let path = scan_dir.clone();
+        let installed = std::thread::spawn(move || {
+            let mut scan = Scan::new(HashSet::new());
+            shortcuts::discover_test_directory(&mut scan, &path);
+            scan.finish()
+        })
+        .join()
+        .unwrap();
+        Ok(Some(installed))
+    };
+
+    let wakes = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let wake_signal = Arc::clone(&wakes);
+    let initial = scan_once(&Arc::new(AtomicBool::new(false)))
+        .unwrap()
+        .unwrap();
+    let mut inventory = InstalledInventory::new_for_test(
+        initial,
+        vec![WatchSpec::Directory {
+            target: dir.clone(),
+        }],
+        Duration::from_millis(120),
+        Duration::from_millis(600),
+        Box::new(scan_once),
+        Box::new(move || {
+            let (lock, cv) = &*wake_signal;
+            *lock.lock().unwrap() += 1;
+            cv.notify_all();
+        }),
+    )
+    .unwrap();
+
+    let wait_for_wake = |expected: u64| {
+        let (lock, cv) = &*wakes;
+        let mut count = lock.lock().unwrap();
+        let (guard, timeout) = cv
+            .wait_timeout_while(count, Duration::from_secs(5), |c| *c < expected)
+            .unwrap();
+        count = guard;
+        assert!(
+            !timeout.timed_out() && *count >= expected,
+            "timed out waiting for hot-refresh wake #{expected}, got {}",
+            *count
+        );
+    };
+
+    assert!(inventory.search("tightvnc").0.is_empty());
+
+    // 1. Install a burst of shortcuts quickly; verify they coalesce into a single scan
+    //    and make newly installed apps searchable without restarting the host.
+    let target = files.executable("tvnviewer.exe");
+    let burst_targets: Vec<PathBuf> = (0..5)
+        .map(|i| files.executable(&format!("burst_tool_{i}.exe")))
+        .collect();
+    let dir_for_com = dir.clone();
+    let target_for_com = target.clone();
+    std::thread::spawn(move || {
+        // SAFETY: dedicated test thread STA balanced below.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        shortcut(
+            &dir_for_com.join("TightVNC Viewer.lnk"),
+            &target_for_com,
+            "",
+            &dir_for_com,
+        );
+        for (i, burst_exe) in burst_targets.iter().enumerate() {
+            shortcut(
+                &dir_for_com.join(format!("Burst Tool {i}.lnk")),
+                burst_exe,
+                "",
+                &dir_for_com,
+            );
+        }
+        // SAFETY: all COM interfaces dropped before CoUninitialize.
+        unsafe {
+            CoUninitialize();
+        }
+    })
+    .join()
+    .unwrap();
+
+    wait_for_wake(1);
+    assert!(inventory.sync());
+    assert_eq!(
+        inventory.refresh_count(),
+        1,
+        "bursty installer writes must coalesce into one discovery pass"
+    );
+    let matches = inventory.search("tightvnc").0;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].label, "TightVNC Viewer");
+    assert_eq!(inventory.search("burst tool").0.len(), 5);
+    assert_eq!(
+        inventory.get(&matches[0].id).unwrap().target,
+        LauncherTarget::Executable {
+            executable: local::canonical(&target, false).unwrap(),
+            arguments: Vec::new(),
+            directory: local::canonical(&dir, true),
+        }
+    );
+
+    // 2. Removing the shortcut hot-refreshes it out of the search index.
+    let before_remove = inventory.refresh_count();
+    std::fs::remove_file(dir.join("TightVNC Viewer.lnk")).unwrap();
+    wait_for_wake(before_remove + 1);
+    assert!(inventory.sync());
+    assert!(inventory.search("tightvnc").0.is_empty());
+
+    // 3. Triggering a write and dropping immediately must cancel and close handles
+    //    promptly (< 250 ms) so `Files::drop` can delete the directory cleanly.
+    std::fs::write(dir.join("trigger.tmp"), b"x").unwrap();
+    let drop_start = Instant::now();
+    drop(inventory);
+    assert!(
+        drop_start.elapsed() < Duration::from_millis(250),
+        "InstalledInventory::drop stalled for {:?}",
+        drop_start.elapsed()
+    );
+}
+
+#[test]
+fn hot_refresh_upgrades_absent_app_paths_parent_watch_to_subtree_watch() {
+    use super::watch::{InstalledInventory, WatchSpec};
+    use std::sync::{Condvar, Mutex};
+
+    let files = Files::new();
+    let exe1 = files.executable("newtool.exe");
+    let exe2 = files.executable("secondtool.exe");
+
+    let parent_subkey = format!("Software\\AnyRemoteTests\\HotRefresh-{:032x}", fixture_id());
+    let app_paths_subkey = format!("{parent_subkey}\\App Paths");
+    let parent_wide = wide(parent_subkey.as_ref());
+    let mut parent_key = HKEY::default();
+    // SAFETY: creates a unique isolated test parent key without creating `App Paths` yet.
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(parent_wide.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS,
+            None,
+            &mut parent_key,
+            None,
+        )
+        .ok()
+        .unwrap();
+    }
+    struct KeyGuard {
+        key: HKEY,
+        path: Vec<u16>,
+    }
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: removes only our unique isolated test subtree.
+            unsafe {
+                let _ = RegCloseKey(self.key);
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(self.path.as_ptr()));
+            }
+        }
+    }
+    let _guard = KeyGuard {
+        key: parent_key,
+        path: parent_wide,
+    };
+
+    let scan_subkey = app_paths_subkey.clone();
+    let scan_once = move |cancel: &Arc<AtomicBool>| -> Result<Option<Installed>> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut scan = Scan::new(HashSet::new());
+        let w = wide(scan_subkey.as_ref());
+        let mut key = HKEY::default();
+        // SAFETY: read-only open of our isolated test subkey if it exists.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(w.as_ptr()),
+                None,
+                KEY_READ,
+                &mut key,
+            )
+        } == windows::Win32::Foundation::ERROR_SUCCESS
+        {
+            registry::discover_test_key(&mut scan, key);
+            // SAFETY: closes handle opened immediately above.
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+        Ok(Some(scan.finish()))
+    };
+
+    let wakes = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let wake_signal = Arc::clone(&wakes);
+    let initial = scan_once(&Arc::new(AtomicBool::new(false)))
+        .unwrap()
+        .unwrap();
+    let mut inventory = InstalledInventory::new_for_test(
+        initial,
+        vec![WatchSpec::Registry {
+            root: HKEY_CURRENT_USER.0 as isize,
+            subkey: app_paths_subkey.clone(),
+            parent_subkey: Some(parent_subkey),
+            view: 0,
+            subtree: true,
+            filter: (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET).0,
+        }],
+        Duration::from_millis(80),
+        Duration::from_millis(400),
+        Box::new(scan_once),
+        Box::new(move || {
+            let (lock, cv) = &*wake_signal;
+            *lock.lock().unwrap() += 1;
+            cv.notify_all();
+        }),
+    )
+    .unwrap();
+
+    let wait_for_wake = |expected: u64| {
+        let (lock, cv) = &*wakes;
+        let mut count = lock.lock().unwrap();
+        let (guard, timeout) = cv
+            .wait_timeout_while(count, Duration::from_secs(5), |c| *c < expected)
+            .unwrap();
+        count = guard;
+        assert!(
+            !timeout.timed_out() && *count >= expected,
+            "timed out waiting for registry wake #{expected}, got {}",
+            *count
+        );
+    };
+
+    let write_app_path = |name: &str, target: &Path| {
+        let full = wide(format!("{app_paths_subkey}\\{name}").as_ref());
+        let data: Vec<u8> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut key = HKEY::default();
+        // SAFETY: creates a value strictly inside our unique isolated test subtree.
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(full.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            .unwrap();
+            RegSetValueExW(key, PCWSTR::null(), None, REG_SZ, Some(&data))
+                .ok()
+                .unwrap();
+            RegCloseKey(key).ok().unwrap();
+        }
+    };
+
+    // 1. Creating `App Paths` + first tool triggers the parent watch, auto-upgrades
+    //    to the `App Paths` subtree watch, and discovers `newtool`.
+    write_app_path("NewTool.exe", &exe1);
+    wait_for_wake(1);
+    assert!(inventory.sync());
+    assert_eq!(inventory.search("newtool").0.len(), 1);
+
+    // 2. Adding a second subkey proves the upgraded `App Paths` subtree watch is live
+    //    (the non-subtree parent watch alone would NOT fire on grandchild creation!).
+    let before_second = inventory.refresh_count();
+    write_app_path("SecondTool.exe", &exe2);
+    wait_for_wake(before_second + 1);
+    assert!(inventory.sync());
+    assert_eq!(inventory.search("secondtool").0.len(), 1);
+
+    drop(inventory);
+}
+
 #[path = "environment_tests.rs"]
 mod environment_links;

@@ -435,15 +435,26 @@ impl VideoStreamSender {
         high_priority: bool,
         deadline: Instant,
     ) -> Result<Self> {
+        Self::open_with_order(connection, high_priority, 0, deadline).await
+    }
+
+    pub async fn open_with_order(
+        connection: &Connection,
+        high_priority: bool,
+        background_order: u64,
+        deadline: Instant,
+    ) -> Result<Self> {
         tokio::time::timeout_at(deadline.into(), async {
             let (mut send, recv) = connection.open_bi().await?;
-            let priority = persistent_video_priority(high_priority);
+            let background_priority = persistent_background_priority(background_order);
+            let priority = persistent_video_priority(high_priority, background_priority);
             send.set_priority(priority)?;
             send.write_all(&media::STREAM_MAGIC).await?;
             Ok(Self {
                 writer: VideoStreamWriter {
                     send,
                     priority,
+                    background_priority,
                     complete: false,
                 },
                 acks: VideoStreamAckReader {
@@ -461,11 +472,25 @@ impl VideoStreamSender {
     }
 }
 
-fn persistent_video_priority(high_priority: bool) -> i32 {
+fn persistent_background_priority(order: u64) -> i32 {
+    // Strictly increasing priorities across newly opened background streams
+    // (all strictly below `ACTIVE_VIDEO_PRIORITY_FLOOR` and capped at
+    // `BACKGROUND_VIDEO_PRIORITY_TOP`):
+    // - Eliminates N-way equal-priority round-robin deadline storms when
+    //   multiple parked windows resume together.
+    // - Ensures newly opened foreground-bound windows (which attach as
+    //   Background before Frame #1) preempt older parked streams.
+    let span = (i64::from(BACKGROUND_VIDEO_PRIORITY_TOP)
+        - i64::from(BACKGROUND_VIDEO_PRIORITY_FLOOR)) as u64;
+    let offset = (order % span.max(1)) as i64;
+    (i64::from(BACKGROUND_VIDEO_PRIORITY_FLOOR) + offset) as i32
+}
+
+fn persistent_video_priority(high_priority: bool, background_priority: i32) -> i32 {
     if high_priority {
         ACTIVE_VIDEO_PRIORITY_TOP
     } else {
-        BACKGROUND_VIDEO_PRIORITY_TOP
+        background_priority
     }
 }
 
@@ -474,12 +499,13 @@ fn persistent_video_priority(high_priority: bool) -> i32 {
 pub struct VideoStreamWriter {
     send: SendStream,
     priority: i32,
+    background_priority: i32,
     complete: bool,
 }
 
 impl VideoStreamWriter {
     pub fn set_priority(&mut self, high_priority: bool) {
-        let next = persistent_video_priority(high_priority);
+        let next = persistent_video_priority(high_priority, self.background_priority);
         if self.priority != next && self.send.set_priority(next).is_ok() {
             self.priority = next;
         }
@@ -782,5 +808,28 @@ mod tests {
         let decoded_gap = audio::decode_opus_datagram_batch(&after_gap).unwrap();
         assert_eq!(decoded_gap.len(), 1);
         assert_eq!(decoded_gap[0].header().sequence, 6);
+    }
+
+    #[test]
+    fn persistent_background_priorities_are_distinct_ordered_and_below_active_tier() {
+        let mut prev: Option<i32> = None;
+        for attachment in [1u64, 2, 3, 41, 42, 43, 1000] {
+            let prio = persistent_background_priority(attachment);
+            assert!(
+                prio < ACTIVE_VIDEO_PRIORITY_FLOOR,
+                "background stream {attachment} priority {prio} must stay strictly below active tier"
+            );
+            assert!(
+                prio >= BACKGROUND_VIDEO_PRIORITY_FLOOR,
+                "background stream {attachment} priority {prio} must stay above i32::MIN"
+            );
+            if let Some(p) = prev {
+                assert!(
+                    prio > p,
+                    "newer parked attachments must get strictly higher background priorities ({prio} > {p})"
+                );
+            }
+            prev = Some(prio);
+        }
     }
 }

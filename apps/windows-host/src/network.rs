@@ -1241,9 +1241,10 @@ async fn run_persistent_video_stream(
                             );
                         }
                         if stream.is_none() {
-                            match anyremote_session::VideoStreamSender::open(
+                            match anyremote_session::VideoStreamSender::open_with_order(
                                 &conn,
                                 high_priority,
+                                attachment,
                                 deadline,
                             )
                             .await

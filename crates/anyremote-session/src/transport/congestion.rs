@@ -43,7 +43,7 @@ const MIN_BW_SAMPLE_SPAN: Duration = Duration::from_millis(12);
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(60);
 const MIN_RTT_REFRESH_QUIET_AFTER_CONGESTION: Duration = Duration::from_secs(5);
 const POST_DRAIN_CAUTIOUS_GROWTH_WINDOW: Duration = Duration::from_millis(800);
-const POLICER_RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+const POLICER_HOLD_WINDOW: Duration = Duration::from_secs(2);
 const MAX_PLAUSIBLE_BW_BYTES_PER_SEC: u64 = 250_000_000; // 2 Gbps ceiling
 const BW_HISTORY_LEN: usize = 8;
 
@@ -129,9 +129,11 @@ struct RealtimeMediaController {
     curr_win_lost: u64,
     loss_epoch_streak: u8,
     last_policer_loss_at: Option<Instant>,
-    /// Linear congestion-avoidance threshold latched after a shallow-buffer
-    /// policer cut so expiring `POLICER_RECOVERY_WINDOW` mid-bulk-transfer
-    /// probes linearly instead of slow-starting exponentially back to 192 KiB.
+    /// Enforced shallow-buffer policer ceiling latched on policer loss.
+    /// During `POLICER_HOLD_WINDOW`, `cwnd` holds at `<= policer_ssthresh`
+    /// (zero overshoot / zero drops); afterwards it probes gently (`+1 MTU /
+    /// 4 RTTs`) until headroom above the policer is proven, and any near-ceiling
+    /// probe drop re-arms the quiet hold window instead of oscillating.
     policer_ssthresh: Option<u64>,
 }
 
@@ -203,6 +205,21 @@ impl RealtimeMediaController {
     fn clear_stale_bw_history(&mut self) {
         self.bw_history = [0; BW_HISTORY_LEN];
         self.bw_cursor = 0;
+    }
+
+    fn clamp_bw_history_to_cwnd(&mut self, cwnd_bytes: u64) {
+        let min_rtt_us = self
+            .min_rtt
+            .unwrap_or(self.last_srtt)
+            .as_micros()
+            .max(1_000);
+        let max_bw = ((u128::from(cwnd_bytes) * 1_000_000) / min_rtt_us)
+            .min(u128::from(MAX_PLAUSIBLE_BW_BYTES_PER_SEC)) as u64;
+        for slot in &mut self.bw_history {
+            if *slot > max_bw {
+                *slot = max_bw;
+            }
+        }
     }
 
     /// RTT-proportional drain floor: 44 KiB on <=15 ms LAN/Wi-Fi (bounding
@@ -390,9 +407,9 @@ impl Controller for RealtimeMediaController {
         let max_cwnd = self.max_cwnd();
         let bdp = self.estimated_bdp();
 
-        let policer_cautious = self
+        let policer_holding = self
             .last_policer_loss_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) < POLICER_RECOVERY_WINDOW);
+            .is_some_and(|prev| now.saturating_duration_since(prev) < POLICER_HOLD_WINDOW);
 
         // RFC 7661 style idle validation: after a quiet gap (>200 ms), trim any
         // stale oversized window back toward BDP while preserving
@@ -401,11 +418,11 @@ impl Controller for RealtimeMediaController {
             .last_ack_at
             .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_CWND_VALIDATION_GAP)
         {
-            let idle_cap = if policer_cautious || self.policer_ssthresh.is_some() {
-                if bdp > 0 {
-                    (bdp.saturating_mul(115) / 100 + self.mtu * 2).clamp(min_cwnd, max_cwnd)
+            let idle_cap = if let Some(ssthresh) = self.policer_ssthresh {
+                if policer_holding {
+                    ssthresh.clamp(min_cwnd, max_cwnd)
                 } else {
-                    self.cwnd.clamp(min_cwnd, max_cwnd)
+                    self.cwnd.max(ssthresh).clamp(min_cwnd, max_cwnd)
                 }
             } else if bdp > 0 {
                 (bdp.saturating_mul(15) / 10 + self.mtu * 16)
@@ -444,17 +461,15 @@ impl Controller for RealtimeMediaController {
 
             // Healthy low-queue link: keep at least HEALTHY_FLOOR_BYTES (192 KiB
             // for crisp 2880x1824 IDRs and 60 FPS scroll bursts, capped at 384 KiB
-            // on LAN/Wi-Fi). After a shallow-buffer policer cut, cap growth near
-            // true BDP during the 5 s recovery window (+1 MTU/RTT), and once the
-            // window clears probe linearly (+2 MTU/RTT congestion avoidance)
-            // instead of exponential slow-start until HEALTHY_FLOOR_BYTES is
-            // reached cleanly.
-            let target = if policer_cautious {
-                if bdp > 0 {
-                    (bdp.saturating_mul(115) / 100 + self.mtu * 2).clamp(min_cwnd, max_cwnd)
-                } else {
-                    self.cwnd.saturating_add(self.mtu).clamp(min_cwnd, max_cwnd)
-                }
+            // on LAN/Wi-Fi). After a shallow-buffer policer cut, hold quietly at
+            // `policer_ssthresh` for `POLICER_HOLD_WINDOW` (matching Quinn's
+            // hardcoded 1.25x pacer without overshooting the policer burst
+            // bucket), then probe gently (`+1 MTU / 4 RTTs`) near the ceiling
+            // and ramp linearly (`+2 MTU / RTT`) once headroom is proven.
+            let target = if policer_holding {
+                self.policer_ssthresh
+                    .unwrap_or(self.cwnd)
+                    .clamp(min_cwnd, max_cwnd)
             } else {
                 let bdp_target = if bdp > 0 {
                     bdp.saturating_mul(18) / 10 + self.mtu * 16
@@ -464,16 +479,25 @@ impl Controller for RealtimeMediaController {
                 bdp_target.max(HEALTHY_FLOOR_BYTES).min(max_cwnd)
             };
 
-            let in_policer_ca = !policer_cautious && self.policer_ssthresh.is_some();
             if self.cwnd < target {
-                let recently_drained = policer_cautious
-                    || self.last_drain_at.is_some_and(|prev| {
-                        now.saturating_duration_since(prev) < POST_DRAIN_CAUTIOUS_GROWTH_WINDOW
-                    });
-                let step = if recently_drained {
+                let recently_drained = self.last_drain_at.is_some_and(|prev| {
+                    now.saturating_duration_since(prev) < POST_DRAIN_CAUTIOUS_GROWTH_WINDOW
+                });
+                let step = if let Some(ssthresh) = self.policer_ssthresh {
+                    let probe_headroom_threshold =
+                        ssthresh.saturating_mul(3) / 2 + self.mtu.saturating_mul(4);
+                    if self.cwnd < probe_headroom_threshold {
+                        // Gentle probe above a previously observed policer ceiling:
+                        // +1 MTU every 4 RTTs keeps probe drops rare (~0.4/s).
+                        (acked.saturating_mul(self.mtu) / self.cwnd.max(self.mtu).saturating_mul(4))
+                            .max(1)
+                    } else {
+                        // Headroom well above the old policer ceiling is proven;
+                        // recover linearly (+2 MTU/RTT) back to HEALTHY_FLOOR_BYTES.
+                        (acked.saturating_mul(self.mtu * 2) / self.cwnd.max(self.mtu)).max(1)
+                    }
+                } else if recently_drained {
                     (acked.saturating_mul(self.mtu) / self.cwnd.max(self.mtu)).max(1)
-                } else if in_policer_ca {
-                    (acked.saturating_mul(self.mtu * 2) / self.cwnd.max(self.mtu)).max(1)
                 } else if app_limited {
                     (acked / 2).max(self.mtu)
                 } else {
@@ -483,7 +507,7 @@ impl Controller for RealtimeMediaController {
             } else if self.cwnd > max_cwnd {
                 self.cwnd = max_cwnd;
             }
-            if !policer_cautious && self.cwnd >= HEALTHY_FLOOR_BYTES {
+            if !policer_holding && self.cwnd >= HEALTHY_FLOOR_BYTES {
                 self.policer_ssthresh = None;
             }
         } else if can_eval_queue {
@@ -589,7 +613,7 @@ impl Controller for RealtimeMediaController {
 
         let already_policed = self
             .last_policer_loss_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) < POLICER_RECOVERY_WINDOW);
+            .is_some_and(|prev| now.saturating_duration_since(prev) < POLICER_HOLD_WINDOW);
         let policer_active = already_policed || self.policer_ssthresh.is_some();
         let recent_acked = self.prev_win_acked.saturating_add(self.curr_win_acked);
         let recent_lost = self.prev_win_lost.saturating_add(self.curr_win_lost);
@@ -602,19 +626,32 @@ impl Controller for RealtimeMediaController {
                 && recent_lost >= self.mtu * 2
                 && recent_lost.saturating_mul(100) >= recent_total.saturating_mul(8));
         let sustained_loss = self.loss_epoch_streak >= 4 && recent_lost >= self.mtu * 16;
+        // Re-confirm the policer ceiling even on a single-packet probe drop
+        // near `policer_ssthresh` (or >= 4% low-qd loss while policed), so
+        // bulk uploads re-enter the quiet hold window instead of oscillating
+        // into the policer wall every 2 RTTs.
+        let policer_probe_loss = self.policer_ssthresh.is_some_and(|ssthresh| {
+            self.last_qd_ms <= ELEVATED_QD_MS
+                && (self.cwnd <= ssthresh.saturating_add(self.mtu * 6)
+                    || recent_lost.saturating_mul(100) >= recent_total.saturating_mul(4))
+        });
 
         let min_cwnd = self.min_cwnd();
         let max_cwnd = self.max_cwnd();
-        if heavy_policer_loss || sustained_loss {
+        if heavy_policer_loss || sustained_loss || policer_probe_loss {
             // Shallow-buffer / ISP / 5G cellular policer loss (high sustained
-            // packet drop without building >36 ms of standing queue). Evict any
-            // stale pre-handover LAN/Wi-Fi bandwidth ceiling and back cwnd down
-            // toward true policed BDP without ever raising cwnd on loss.
-            if !already_policed {
-                self.clear_stale_bw_history();
-            }
-            let reduced = (self.cwnd.saturating_mul(75) / 100).max(min_cwnd);
+            // packet drop or near-ceiling probe drop without building deep
+            // standing queues). Cut `cwnd` to 78% (compensating for Quinn's
+            // hardcoded 1.25x pacer so `0.78 * 1.25 = 0.975x` stays quietly
+            // below the policer ceiling), clamp stale pre-cut bandwidth
+            // history, and re-arm the quiet hold window.
+            let reduced = (self.cwnd.saturating_mul(78) / 100).max(min_cwnd);
             self.cwnd = reduced.min(self.cwnd).clamp(min_cwnd, max_cwnd);
+            if !already_policed && !policer_probe_loss {
+                self.clear_stale_bw_history();
+            } else {
+                self.clamp_bw_history_to_cwnd(self.cwnd);
+            }
             self.last_drain_at = Some(now);
             self.last_policer_loss_at = Some(now);
             self.policer_ssthresh = Some(self.cwnd);
@@ -1084,10 +1121,10 @@ mod tests {
             cc.window()
         );
 
-        // During the 5 s POLICER_RECOVERY_WINDOW at ~2.8 Mbps (120 ms already
-        // elapsed since last policer loss; 190 * 25 ms = 4,870 ms < 5,000 ms),
-        // cwnd must stay bounded near BDP (never snapping to 192 KiB).
-        for _ in 0..190 {
+        // During `POLICER_HOLD_WINDOW` (2 s), cwnd holds quietly at
+        // `policer_ssthresh` without overshooting the policer ceiling.
+        let hold_steps = (POLICER_HOLD_WINDOW.as_millis() / 25).saturating_sub(4);
+        for _ in 0..hold_steps {
             now += Duration::from_millis(25);
             cc.on_ack_sample(
                 now,
@@ -1099,17 +1136,17 @@ mod tests {
             );
             cc.on_end_acks(now, cc.window(), false, None);
         }
-        let during_5s = cc.window();
+        let during_hold = cc.window();
         assert!(
-            during_5s < 10 * 1024,
-            "during 5 s policer window cwnd must remain near BDP (got {} B)",
-            during_5s
+            during_hold <= pre_rollover,
+            "during policer hold window cwnd must stay <= ssthresh (got {} B vs {} B)",
+            during_hold,
+            pre_rollover
         );
 
-        // Cross the 5 s boundary (8 * 25 ms -> 5,070 ms, ~3 clean RTTs past
-        // expiry): cwnd must probe linearly (+2 MTU/RTT) rather than
-        // slow-starting exponentially to 192 KiB.
-        for _ in 0..8 {
+        // Cross the hold boundary: cwnd probes gently (+1 MTU / 4 RTTs) rather
+        // than exploding to 192 KiB.
+        for _ in 0..16 {
             now += Duration::from_millis(25);
             cc.on_ack_sample(
                 now,
@@ -1123,27 +1160,27 @@ mod tests {
         }
         let after_expiry_probe = cc.window();
         assert!(
-            after_expiry_probe > during_5s && after_expiry_probe < 20 * 1024,
-            "expiring policer recovery window mid-copy must probe linearly, not explode to 192 KiB (during={} B, after={} B)",
-            during_5s,
+            after_expiry_probe > during_hold && after_expiry_probe < 16 * 1024,
+            "expiring policer hold window mid-copy must probe gently, not explode to 192 KiB (during={} B, after={} B)",
+            during_hold,
             after_expiry_probe
         );
 
-        // A small 2-packet probe overshoot right after the 5 s window expires
-        // must immediately cut cwnd (not become a 0% no-op in the 112 KiB
-        // wireless branch) and re-arm the quiet policer hold.
-        cc.on_congestion_event(now, now, false, 2_464);
+        // Even a single-packet probe overshoot after the hold window expires
+        // must immediately cut cwnd and re-arm the quiet policer hold.
+        cc.on_congestion_event(now, now, false, 1_232);
         assert!(
             cc.window() < after_expiry_probe,
-            "post-5s 2-packet probe loss must reduce cwnd immediately (before={} B, after={} B)",
+            "post-hold 1-packet probe loss must reduce cwnd immediately (before={} B, after={} B)",
             after_expiry_probe,
             cc.window()
         );
+        assert_eq!(cc.last_policer_loss_at, Some(now));
 
-        // Advance past the newly re-armed 5 s policer window, then hand over
-        // to fast Wi-Fi (~100 Mbps, 0 loss): cwnd recovers cleanly to
-        // HEALTHY_FLOOR_BYTES and clears `policer_ssthresh`.
-        now += POLICER_RECOVERY_WINDOW + Duration::from_millis(50);
+        // Advance past the newly re-armed hold window, then hand over to fast
+        // Wi-Fi (~100 Mbps, 0 loss): cwnd recovers cleanly to
+        // HEALTHY_FLOOR_BYTES within ~1.6 s and clears `policer_ssthresh`.
+        now += POLICER_HOLD_WINDOW + Duration::from_millis(50);
         for _ in 0..120 {
             now += Duration::from_millis(15);
             cc.on_ack_sample(
@@ -1159,6 +1196,75 @@ mod tests {
         assert!(
             cc.window() >= HEALTHY_FLOOR_BYTES,
             "fast clean link must recover to HEALTHY_FLOOR_BYTES (got {} KiB)",
+            cc.window() / 1024
+        );
+        assert!(cc.policer_ssthresh.is_none());
+    }
+
+    #[test]
+    fn sustained_shallow_policer_bulk_upload_stays_low_loss_and_recovers_on_handover() {
+        let t0 = Instant::now();
+        let mtu = 1232u64;
+        let rtt = Duration::from_millis(17);
+        let policer_ceiling = 12_320u64; // 10 packets @ 17 ms (~4 Mbps with Quinn's 1.25x pacer)
+        let mut cc = RealtimeMediaController::new(t0, mtu as u16, INITIAL_WINDOW_BYTES);
+        let mut now = t0;
+
+        // First settle from 192 KiB down to the policer ceiling (initial ramp-down).
+        for _ in 0..20 {
+            now += rtt;
+            let effective_send = cc.window().saturating_mul(125) / 100;
+            let delivered = effective_send.min(policer_ceiling);
+            let lost = effective_send.saturating_sub(policer_ceiling);
+            cc.on_ack_sample(now, delivered, false, rtt, rtt, Duration::from_millis(14));
+            cc.on_end_acks(now, cc.window(), false, None);
+            if lost > 0 {
+                cc.on_congestion_event(now, now, false, lost);
+            }
+        }
+
+        // Now simulate 36 seconds of sustained bulk upload through the 12 KiB
+        // shallow tail-drop policer with Quinn's hardcoded 1.25x pacer.
+        let mut cong_events = 0u64;
+        let mut total_sent = 0u64;
+        let mut total_lost = 0u64;
+        let steps = 36_000 / 17;
+        for _ in 0..steps {
+            now += rtt;
+            let effective_send = cc.window().saturating_mul(125) / 100;
+            let delivered = effective_send.min(policer_ceiling);
+            let lost = effective_send.saturating_sub(policer_ceiling);
+            total_sent += delivered + lost;
+            total_lost += lost;
+            cc.on_ack_sample(now, delivered, false, rtt, rtt, Duration::from_millis(14));
+            cc.on_end_acks(now, cc.window(), false, None);
+            if lost > 0 {
+                cong_events += 1;
+                cc.on_congestion_event(now, now, false, lost);
+            }
+        }
+        let cong_per_sec = cong_events as f64 / 36.0;
+        let loss_pct = (total_lost as f64 * 100.0) / total_sent.max(1) as f64;
+        assert!(
+            cong_per_sec < 1.0,
+            "steady-state policer congestion events must be < 1.0/s (got {cong_per_sec:.2}/s, {cong_events} events)"
+        );
+        assert!(
+            loss_pct < 1.5,
+            "steady-state policer packet loss must be < 1.5% (got {loss_pct:.2}%)"
+        );
+
+        // Remove the policer (handover back to fast Wi-Fi): cwnd must recover
+        // cleanly back to >= HEALTHY_FLOOR_BYTES within < 4 s.
+        let handover_start = now;
+        while now.saturating_duration_since(handover_start) < Duration::from_secs(4) {
+            now += rtt;
+            cc.on_ack_sample(now, cc.window(), false, rtt, rtt, Duration::from_millis(14));
+            cc.on_end_acks(now, cc.window(), false, None);
+        }
+        assert!(
+            cc.window() >= HEALTHY_FLOOR_BYTES,
+            "handover from policer to clean Wi-Fi must reach HEALTHY_FLOOR_BYTES within 4 s (got {} KiB)",
             cc.window() / 1024
         );
         assert!(cc.policer_ssthresh.is_none());

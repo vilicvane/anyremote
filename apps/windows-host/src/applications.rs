@@ -49,7 +49,7 @@ const MAX_APPS: usize = 32;
 const MAX_PROCESSES: usize = 64;
 
 mod installed;
-use installed::Installed;
+use installed::InstalledInventory;
 
 #[derive(Default)]
 pub(crate) struct LaunchGrants {
@@ -503,7 +503,7 @@ impl Application {
 
 pub(crate) struct Applications {
     launchers: BTreeMap<String, Launcher>,
-    installed: Option<Installed>,
+    installed: Option<InstalledInventory>,
     launch_by_path: bool,
     apps: BTreeMap<u64, Application>,
     notifications: Notifications,
@@ -540,7 +540,10 @@ impl Applications {
         }
         let installed = grants
             .app_search
-            .then(|| Installed::discover(launchers.keys().map(String::as_str)))
+            .then(|| {
+                let reserved: HashSet<String> = launchers.keys().cloned().collect();
+                InstalledInventory::new(reserved, thread, message)
+            })
             .transpose()?;
         Ok(Self {
             launchers,
@@ -559,13 +562,20 @@ impl Applications {
     pub fn launch_by_path_enabled(&self) -> bool {
         self.launch_by_path
     }
-    pub fn search(&self, query: &str) -> Result<(Vec<LauncherInfo>, bool)> {
+    pub fn sync_installed(&mut self) -> bool {
+        self.installed
+            .as_mut()
+            .is_some_and(InstalledInventory::sync)
+    }
+    pub fn search(&mut self, query: &str) -> Result<(Vec<LauncherInfo>, bool)> {
         anyremote_session::validate_application_query(query)?;
-        Ok(self
+        let installed = self
             .installed
-            .as_ref()
-            .context("application search is disabled")?
-            .search(query))
+            .as_mut()
+            .context("application search is disabled")?;
+        installed.sync();
+        installed.maybe_request_degraded_refresh();
+        Ok(installed.search(query))
     }
     pub fn has_launcher(&self, id: &str) -> bool {
         self.launcher(id).is_some()
@@ -1064,6 +1074,7 @@ impl Applications {
         Ok(app.info.clone())
     }
     pub fn observe(&mut self, force: bool) -> Result<Observation> {
+        self.sync_installed();
         ensure!(
             !self.notifications.failed.load(Ordering::Acquire),
             "APP lifecycle notification worker failed"

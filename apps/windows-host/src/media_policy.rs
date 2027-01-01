@@ -752,7 +752,8 @@ impl AdaptiveRateController {
             || self.high_delay_streak >= Self::DELAY_STREAK_LIMIT
             || self.cwnd_cap_streak >= Self::CWND_CAP_STREAK_LIMIT;
         let holdoff_elapsed = self.recovery_holdoff_until.is_none_or(|until| now >= until);
-        let can_recover_bandwidth = !active_load || cwnd_bps >= active_target_bps;
+        let can_recover_bandwidth =
+            cwnd_bps >= active_target_bps || (!active_load && cwnd_bytes >= 64 * 1024);
 
         let next = if congested {
             if loss_congested {
@@ -1079,5 +1080,36 @@ mod tests {
             ),
             Some((backed_off + 10).min(100))
         );
+    }
+
+    #[test]
+    fn idle_rate_recovery_stays_bounded_while_cwnd_is_still_pinched() {
+        let t0 = Instant::now();
+        let mut rate = AdaptiveRateController::new(t0);
+        rate.seed_min_rtt(15, t0);
+        assert_eq!(rate.sample(t0, 15, 192 * 1024, 100, 0, 0), None);
+
+        let backed_off = rate
+            .on_delivery_failure(t0 + Duration::from_millis(250))
+            .expect("delivery failure must reduce scale");
+        assert_eq!(backed_off, 75);
+
+        // Even after holdoff expires with low idle traffic (~4 pkt/s) and clean RTT,
+        // a pinched 16 KiB cwnd (< 64 KiB) must NOT prematurely ramp back to 100%.
+        let mut sent = 100u64;
+        for step in 1..=16u64 {
+            let now = t0 + Duration::from_secs(4) + Duration::from_millis(step * 500);
+            sent += 2;
+            assert_eq!(
+                rate.sample(now, 16, 16 * 1024, sent, 0, 0),
+                None,
+                "pinched cwnd during idle must hold backed-off rate at step {step}"
+            );
+        }
+        assert_eq!(rate.scale_pct, 75);
+
+        // Once cwnd recovers to >= 64 KiB on a clean link, idle recovery resumes cleanly.
+        let recovered = rate.sample(t0 + Duration::from_secs(14), 16, 64 * 1024, sent + 2, 0, 0);
+        assert_eq!(recovered, Some(85));
     }
 }

@@ -1934,6 +1934,63 @@ impl Drop for TransientProfileGuard {
     }
 }
 
+const CLEAN_DETACH_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Tracks whether the in-proc TIP lease is provably free of any live TSF
+/// composition or in-flight/uncertain document mutation.
+///
+/// Only when [`Self::is_clean`] holds can an unresponsive `Bridge::detach()`
+/// be discharged as [`Cleanup::Complete`] after `.gone` is signaled and the
+/// hook bridge is dropped, letting the target thread self-restore its TSF
+/// profile on its next message pump without quarantining unrelated windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeCleanState {
+    had_uncertain_mutation: bool,
+    in_flight_mutation: bool,
+    composition_active: bool,
+}
+
+impl NativeCleanState {
+    fn from_context(context: &Context) -> Self {
+        Self {
+            had_uncertain_mutation: false,
+            in_flight_mutation: false,
+            composition_active: context.composition.is_some(),
+        }
+    }
+
+    fn is_clean(self) -> bool {
+        !self.had_uncertain_mutation && !self.in_flight_mutation && !self.composition_active
+    }
+
+    fn observe_context(&mut self, context: &Context) {
+        self.composition_active = context.composition.is_some();
+    }
+
+    fn begin_operation(&mut self, operation: &Operation) {
+        if !matches!(operation, Operation::Snapshot) {
+            self.in_flight_mutation = true;
+        }
+    }
+
+    fn finish_operation(&mut self, operation: &Operation, reply: &Reply) {
+        let mutating = !matches!(operation, Operation::Snapshot);
+        let uncertain = reply.failure.as_ref().is_some_and(|failure| {
+            matches!(
+                failure.kind,
+                FailureKind::OutcomeUnknown | FailureKind::CleanupPending | FailureKind::Cancelled
+            )
+        });
+        if mutating {
+            self.in_flight_mutation = false;
+            if uncertain {
+                self.had_uncertain_mutation = true;
+            }
+        }
+        self.composition_active = reply.context.composition.is_some();
+    }
+}
+
 enum Backend {
     Tip {
         bridge: Option<Box<Bridge>>,
@@ -1942,6 +1999,7 @@ enum Backend {
         last_tsf_supported: bool,
         last_tsf_can_insert: bool,
         last_epoch: u64,
+        native_clean: NativeCleanState,
     },
     Unicode {
         epoch: Arc<AtomicU64>,
@@ -2049,10 +2107,16 @@ fn run_session_with_prober(
                             // Cleanly detach and re-attach once while keeping
                             // the transient profile guard live.
                             shared.set_stage(SessionStage::RetryDetach);
-                            let deadline = Instant::now() + options.deadline;
-                            let detach = bridge.detach();
+                            let retry_clean = reply.context.composition.is_none();
+                            let retry_timeout = if retry_clean {
+                                options.deadline.min(CLEAN_DETACH_TIMEOUT)
+                            } else {
+                                options.deadline
+                            };
+                            let deadline = Instant::now() + retry_timeout;
+                            let detach = bridge.detach_with_timeout(retry_timeout);
                             drop(bridge);
-                            let wait = if detach.is_err() {
+                            let wait = if detach.is_err() && !retry_clean {
                                 deadline
                                     .saturating_duration_since(Instant::now())
                                     .as_millis() as u32
@@ -2064,8 +2128,11 @@ fn run_session_with_prober(
                                 .is_ok_and(|r| r.accepted && r.context.composition.is_none())
                                 || shared.observe_release(wait);
                             if !released {
+                                if retry_clean && detach.is_err() {
+                                    shared.revoke();
+                                }
                                 drop(profile_guard);
-                                return cleanup_result(&shared, detach, false);
+                                return cleanup_result(&shared, detach, false, retry_clean);
                             }
                             if shared.revoked.load(Ordering::Acquire)
                                 || !wait_revocable(&shared, 100)
@@ -2164,6 +2231,7 @@ fn run_session_with_prober(
                     let last_tsf_supported = reply.context.supported;
                     let last_tsf_can_insert = reply.context.can_insert;
                     let last_epoch = reply.context.epoch.max(1);
+                    let native_clean = NativeCleanState::from_context(&reply.context);
                     if !shared.revoked.load(Ordering::Acquire) {
                         apply_instant_win32_context(&target, &mut reply.context);
                         let observed = geometry(&target, ready_before, &mut reply.context);
@@ -2182,6 +2250,7 @@ fn run_session_with_prober(
                         last_tsf_supported,
                         last_tsf_can_insert,
                         last_epoch,
+                        native_clean,
                     }
                 }
                 Ok((bridge, reply)) => {
@@ -2398,6 +2467,7 @@ fn run_session_with_prober(
                     last_tsf_supported,
                     last_tsf_can_insert,
                     last_epoch,
+                    native_clean,
                     ..
                 } => {
                     let before = target.snapshot().ok();
@@ -2421,8 +2491,10 @@ fn run_session_with_prober(
                         );
                     } else if let Some(active_bridge) = bridge.as_ref() {
                         shared.set_stage(SessionStage::Invoke);
-                        match active_bridge.invoke(operation) {
+                        native_clean.begin_operation(&operation);
+                        match active_bridge.invoke(operation.clone()) {
                             Ok(mut reply) => {
+                                native_clean.finish_operation(&operation, &reply);
                                 *last_tsf_supported = reply.context.supported;
                                 *last_tsf_can_insert = reply.context.can_insert;
                                 if reply.context.epoch != 0 {
@@ -2497,6 +2569,7 @@ fn run_session_with_prober(
                     last_tsf_supported,
                     last_tsf_can_insert,
                     last_epoch,
+                    native_clean,
                     ..
                 } => {
                     // In multi-threaded or multi-process apps (Win11 Notepad's
@@ -2517,12 +2590,18 @@ fn run_session_with_prober(
                         prober.advance_generation();
                         shared.set_stage(SessionStage::RebindDetach);
                         let old_bridge = bridge.take().expect("checked active bridge");
-                        let deadline = Instant::now() + options.deadline;
-                        let detach = old_bridge.detach();
+                        let rebind_clean = native_clean.is_clean();
+                        let rebind_timeout = if rebind_clean {
+                            options.deadline.min(CLEAN_DETACH_TIMEOUT)
+                        } else {
+                            options.deadline
+                        };
+                        let deadline = Instant::now() + rebind_timeout;
+                        let detach = old_bridge.detach_with_timeout(rebind_timeout);
                         // Drop old_bridge BEFORE reattaching so its Drop unhooks
                         // and removes the previous target marker cleanly first.
                         drop(old_bridge);
-                        let wait = if detach.is_err() {
+                        let wait = if detach.is_err() && !rebind_clean {
                             deadline
                                 .saturating_duration_since(Instant::now())
                                 .as_millis() as u32
@@ -2534,7 +2613,11 @@ fn run_session_with_prober(
                             .is_ok_and(|r| r.accepted && r.context.composition.is_none())
                             || shared.observe_release(wait);
                         if !released {
-                            early_cleanup = Some(cleanup_result(&shared, detach, false));
+                            if rebind_clean && detach.is_err() {
+                                shared.revoke();
+                            }
+                            early_cleanup =
+                                Some(cleanup_result(&shared, detach, false, rebind_clean));
                         } else if shared.revoked.load(Ordering::Acquire) {
                             early_cleanup = Some(Cleanup::Complete);
                         } else {
@@ -2552,6 +2635,8 @@ fn run_session_with_prober(
                             ) {
                                 Ok((next_bridge, next_reply)) if next_reply.accepted => {
                                     *bridge = Some(Box::new(next_bridge));
+                                    *native_clean =
+                                        NativeCleanState::from_context(&next_reply.context);
                                     if next_reply.context.epoch != 0 {
                                         *last_epoch = next_reply.context.epoch;
                                     }
@@ -2605,6 +2690,7 @@ fn run_session_with_prober(
                         let current_pid = before.as_ref().map_or(target_pid, |snap| snap.pid);
                         match active_bridge.invoke(Operation::Snapshot) {
                             Ok(mut reply) => {
+                                native_clean.observe_context(&reply.context);
                                 *last_tsf_supported = reply.context.supported;
                                 *last_tsf_can_insert = reply.context.can_insert;
                                 if reply.context.epoch != 0 {
@@ -2737,15 +2823,22 @@ fn run_session_with_prober(
             bridge: Some(bridge),
             options,
             profile_guard,
+            native_clean,
             ..
         } => {
             shared.set_stage(SessionStage::Detach);
-            let deadline = Instant::now() + options.deadline;
-            let result = bridge.detach();
+            let clean = native_clean.is_clean();
+            let timeout = if clean {
+                options.deadline.min(CLEAN_DETACH_TIMEOUT)
+            } else {
+                options.deadline
+            };
+            let deadline = Instant::now() + timeout;
+            let result = bridge.detach_with_timeout(timeout);
             shared.set_stage(SessionStage::DropBridge);
             drop(bridge);
             shared.set_stage(SessionStage::ObserveRelease);
-            let wait = if result.as_ref().is_err() {
+            let wait = if result.as_ref().is_err() && !clean {
                 deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u32
@@ -2754,7 +2847,7 @@ fn run_session_with_prober(
             };
             let released = shared.observe_release(wait);
             drop(profile_guard);
-            cleanup_result(&shared, result, released)
+            cleanup_result(&shared, result, released, clean)
         }
         Backend::Tip {
             bridge: None,
@@ -2835,11 +2928,13 @@ fn cleanup_result(
     shared: &Shared,
     result: anyhow::Result<Reply>,
     release_confirmed: bool,
+    native_clean: bool,
 ) -> Cleanup {
     if result
         .as_ref()
         .is_ok_and(|reply| reply.accepted && reply.context.composition.is_none())
         || release_confirmed
+        || (native_clean && result.is_err())
     {
         return Cleanup::Complete;
     }
@@ -2927,6 +3022,7 @@ mod tests {
         let cleanup = cleanup_result(
             &session.shared,
             Ok(Reply::accepted(Context::default())),
+            false,
             false,
         );
         finish(&session.shared, cleanup);
@@ -3018,7 +3114,7 @@ mod tests {
         let denied =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0005_u32 as i32));
         assert_eq!(
-            cleanup_result(&session.shared, Err(denied.into()), false),
+            cleanup_result(&session.shared, Err(denied.into()), false, false),
             Cleanup::Pending
         );
         finish(&session.shared, Cleanup::Pending);
@@ -3045,7 +3141,8 @@ mod tests {
             cleanup_result(
                 &session.shared,
                 Ok(Reply::rejected(failure.clone(), Context::default())),
-                false
+                false,
+                false,
             ),
             Cleanup::Pending
         );
@@ -3057,7 +3154,12 @@ mod tests {
         };
         assert_eq!(actual, failure);
         assert_eq!(
-            cleanup_result(&session.shared, Err(anyhow::anyhow!("target exited")), true),
+            cleanup_result(
+                &session.shared,
+                Err(anyhow::anyhow!("target exited")),
+                true,
+                false,
+            ),
             Cleanup::Complete
         );
         assert!(session.try_recv().unwrap().is_none());
@@ -3480,5 +3582,110 @@ mod tests {
             ..Context::default()
         };
         assert!(!needs_async_accessibility_probe(&sensitive));
+    }
+
+    #[test]
+    fn native_clean_state_tracks_mutations_and_composition_conservatively() {
+        let mut clean = NativeCleanState::from_context(&Context::default());
+        assert!(clean.is_clean());
+
+        // Read-only snapshots never taint native cleanliness.
+        clean.begin_operation(&Operation::Snapshot);
+        assert!(clean.is_clean());
+        clean.finish_operation(&Operation::Snapshot, &Reply::accepted(Context::default()));
+        assert!(clean.is_clean());
+
+        // In-flight mutating operations mark state dirty until confirmed.
+        let begin = Operation::Begin {
+            context: 1,
+            composition: 1,
+        };
+        clean.begin_operation(&begin);
+        assert!(!clean.is_clean());
+        let composing_ctx = Context {
+            composition: Some(1),
+            ..Context::default()
+        };
+        clean.finish_operation(&begin, &Reply::accepted(composing_ctx));
+        assert!(
+            !clean.is_clean(),
+            "active composition must keep native state dirty"
+        );
+
+        // Committing and clearing composition restores clean state if no uncertain failure occurred.
+        let commit = Operation::Commit {
+            composition: 1,
+            serial: 1,
+            text: vec![b'a' as u16],
+        };
+        clean.begin_operation(&commit);
+        assert!(!clean.is_clean());
+        clean.finish_operation(&commit, &Reply::accepted(Context::default()));
+        assert!(clean.is_clean());
+
+        // OutcomeUnknown / CleanupPending permanently taints the lease until clean detach.
+        let insert = Operation::Insert {
+            context: 1,
+            transaction: 2,
+            text: vec![b'x' as u16],
+        };
+        clean.begin_operation(&insert);
+        clean.finish_operation(
+            &insert,
+            &Reply::rejected(
+                Failure::new(FailureKind::OutcomeUnknown, "timed out"),
+                Context::default(),
+            ),
+        );
+        assert!(!clean.is_clean());
+    }
+
+    #[test]
+    fn clean_detach_timeout_completes_without_quarantine_while_dirty_or_rejected_quarantines() {
+        // 1. Clean idle lease timing out during detach completes immediately without OutcomeUnknown.
+        let clean_session = session();
+        let timeout = crate::ipc::WaitError::Deadline;
+        assert_eq!(
+            cleanup_result(&clean_session.shared, Err(timeout.into()), false, true),
+            Cleanup::Complete
+        );
+        assert!(clean_session.try_recv().unwrap().is_none());
+
+        // 2. Dirty lease (in-flight/uncertain mutation or composition) timing out still quarantines.
+        let dirty_session = session();
+        assert_eq!(
+            cleanup_result(
+                &dirty_session.shared,
+                Err(crate::ipc::WaitError::Deadline.into()),
+                false,
+                false,
+            ),
+            Cleanup::Pending
+        );
+        assert!(matches!(
+            dirty_session.try_recv().unwrap(),
+            Some(Event::Failed { failure, .. }) if failure.kind == FailureKind::OutcomeUnknown
+        ));
+
+        // 3. Even if host thought native_clean == true, an explicit TIP rejection or surviving
+        //    composition strictly quarantines the lease.
+        let active_comp_session = session();
+        let active_comp_ctx = Context {
+            composition: Some(7),
+            ..Context::default()
+        };
+        assert_eq!(
+            cleanup_result(
+                &active_comp_session.shared,
+                Ok(Reply::accepted(active_comp_ctx)),
+                false,
+                true,
+            ),
+            Cleanup::Pending
+        );
+        assert!(matches!(
+            active_comp_session.try_recv().unwrap(),
+            Some(Event::Failed { failure, .. }) if failure.kind == FailureKind::CleanupPending
+        ));
     }
 }

@@ -2553,6 +2553,28 @@ fn attach(
     let _attaching = Transition::enter(ATTACHING.with(Clone::clone))?;
     // SAFETY: This hook runs on the explicitly selected target UI thread; handles are transferred only to the matching lease.
     unsafe {
+        // Because `Command::Attach` arrives synchronously via `SendMessageTimeoutW`
+        // + `WH_CALLWNDPROC`, it can execute before the target thread dequeues a
+        // posted `owner_message()` for an already-revoked clean lease (for
+        // example right after a busy UI thread unblocks). Synchronously retire
+        // that stale clean owner in-place so immediate re-attach succeeds.
+        let stale_clean_owner = OWNER.with(|o| {
+            let borrow = o.borrow();
+            let Some(existing) = borrow.as_ref() else {
+                return false;
+            };
+            let revoked_or_exited = WaitForSingleObject(existing.gone, 0) == WAIT_OBJECT_0
+                || WaitForSingleObject(existing.process, 0) == WAIT_OBJECT_0;
+            let active_state = existing.state.as_ref().is_some_and(|s| {
+                s.edit_depth.get() != 0
+                    || s.composition.borrow().is_some()
+                    || s.unicode_up.get().is_some()
+            });
+            revoked_or_exited && !active_state && !existing.transition.get()
+        });
+        if stale_clean_owner {
+            let _ = restore();
+        }
         anyhow::ensure!(
             OWNER.with(|o| o.borrow().is_none()),
             domain(FailureKind::Busy, "another text controller is attached")

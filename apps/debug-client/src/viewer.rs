@@ -211,6 +211,9 @@ pub enum Event {
     Wheel(SurfacePoint, i16, bool),
     Pointer(PointerSample),
     Focus(bool),
+    /// Synchronous Win32 Z-order fallback `WM_SETFOCUS` delivered to a parked
+    /// viewer while a retiring viewer HWND is being destroyed in `Viewer::drop`.
+    PassiveFocus,
     CaptureLost,
     FrameGesture(u64, GestureOutcome),
     Overflow,
@@ -241,6 +244,20 @@ thread_local! {
     static MODAL_SERVICE: RefCell<Option<Service>> = const { RefCell::new(None) };
     static SERVICING_MODAL: Cell<bool> = const { Cell::new(false) };
     static MODAL_WINDOW: Cell<HWND> = Cell::new(HWND::default());
+    static RETIRING_VIEWER_DESTROY_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct RetiringDestroyGuard;
+impl RetiringDestroyGuard {
+    fn enter() -> Self {
+        RETIRING_VIEWER_DESTROY_DEPTH.set(RETIRING_VIEWER_DESTROY_DEPTH.get().saturating_add(1));
+        Self
+    }
+}
+impl Drop for RetiringDestroyGuard {
+    fn drop(&mut self) {
+        RETIRING_VIEWER_DESTROY_DEPTH.set(RETIRING_VIEWER_DESTROY_DEPTH.get().saturating_sub(1));
+    }
 }
 
 /// During SC_MOVE / SC_SIZE User32 runs its own event loop. Network and
@@ -489,6 +506,14 @@ pub fn drain_routed() -> Vec<(u64, Event)> {
 
 pub fn has_pending_events() -> bool {
     EVENTS.with_borrow(|events| !events.is_empty())
+}
+
+pub fn has_pending_viewport_events() -> bool {
+    EVENTS.with_borrow(|events| {
+        events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Viewport { .. }))
+    })
 }
 
 fn point(value: LPARAM) -> [i32; 2] {
@@ -951,7 +976,13 @@ unsafe extern "system" fn surface_proc(
                 ));
             }
         }
-        WM_SETFOCUS => enqueue(Event::Focus(true)),
+        WM_SETFOCUS => {
+            if RETIRING_VIEWER_DESTROY_DEPTH.get() > 0 {
+                enqueue(Event::PassiveFocus);
+            } else {
+                enqueue(Event::Focus(true));
+            }
+        }
         WM_KILLFOCUS => {
             frame::clear_click();
             current().swallow_sys_space_up.set(false);
@@ -3699,6 +3730,7 @@ impl Drop for Viewer {
         popup::destroy();
         // SAFETY: the owner thread destroys only its window and restores its prior DPI context.
         unsafe {
+            let _retiring = RetiringDestroyGuard::enter();
             let _ = DestroyWindow(self.hwnd);
             if !self.state.mapped_only.get() {
                 ui::destroy();

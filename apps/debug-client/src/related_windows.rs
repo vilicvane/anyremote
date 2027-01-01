@@ -271,6 +271,22 @@ impl RelatedWindows {
         self.opening == Some(id) || self.pending.contains(&id)
     }
 
+    pub fn has_foreground_transition(&self, core: &ClientCore) -> bool {
+        self.opening.is_some_and(|wid| {
+            self.foreground_born.contains(&wid)
+                || core
+                    .windows
+                    .iter()
+                    .any(|w| w.window_id == wid && w.foreground)
+        }) || self.pending.iter().any(|&wid| {
+            self.foreground_born.contains(&wid)
+                || core
+                    .windows
+                    .iter()
+                    .any(|w| w.window_id == wid && w.foreground)
+        })
+    }
+
     fn sync(&mut self, core: &ClientCore) -> bool {
         let scope = core
             .connection_id
@@ -347,6 +363,8 @@ impl RelatedWindows {
                         || auto_map_app_key(w).is_none_or(|key| !ignored_ref.contains(&key))
                 })
         });
+        self.foreground_born
+            .retain(|&id| self.opening == Some(id) || self.pending.contains(&id));
     }
 
     fn is_ignored_for_auto_map(&self, w: &WindowInfo) -> bool {
@@ -742,6 +760,8 @@ impl RelatedWindows {
             core.request_native_view(ViewAction::OpenWindow(id), now)?;
             self.opening = Some(id);
         }
+        self.foreground_born
+            .retain(|&id| self.opening == Some(id) || self.pending.contains(&id));
         Ok(())
     }
 }
@@ -1385,5 +1405,147 @@ mod placement_tests {
         assert_eq!(related.project_origin(&tray_menu), None);
 
         related.opening = None;
+    }
+
+    #[test]
+    fn has_foreground_transition_detects_queued_or_opening_wizard_successor() {
+        let now = Instant::now();
+        let mut core = ClientCore::new(None);
+        core.connect(1).unwrap();
+        core.on_connected();
+        core.server(
+            ServerEvent::Welcome {
+                version: anyremote_session::PROTOCOL_VERSION,
+                session_id: 1,
+                connection_id: 1,
+                window_close: true,
+                window_mode_control: true,
+                desktop_text: false,
+                mapped_pointer_gestures: false,
+                mapped_window_layout: true,
+                workspace_displays: false,
+                workspace_launch: false,
+                exclusive_session: true,
+                tray_icons: true,
+                hover_pointer: true,
+                cursor_shape: true,
+                clipboard_exchange: false,
+                clipboard_sync: false,
+                transfer_compression: false,
+                notifications: false,
+                media_controls: false,
+                window_occlusion: false,
+                video_config: false,
+                tray_audio: false,
+                pointer_input: false,
+                client_telemetry: false,
+                client_identity: false,
+                video_codecs: Vec::new(),
+                host_version: None,
+                host_build: None,
+                app_audio: false,
+                app_audio_opus10: false,
+                session_audio: false,
+                microphone: false,
+                microphone_session: false,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::WindowsSessionChanged {
+                status: WindowsSessionInfo {
+                    windows_session_id: 1,
+                    session_identity: "0".repeat(64),
+                    state: WindowsSessionState::RemoteAllowed,
+                    revision: 1,
+                    generation: 1,
+                    reason: None,
+                    cleanup: anyremote_session::CleanupResult::Complete,
+                },
+            },
+            now,
+        )
+        .unwrap();
+        core.server(
+            ServerEvent::InputDesktopChanged {
+                revision: 1,
+                state: InputDesktopState::DefaultActive,
+            },
+            now,
+        )
+        .unwrap();
+        core.server(ServerEvent::InputDesktopReady { revision: 1 }, now)
+            .unwrap();
+
+        let mut page1 = crate::test_support::window(true, 10);
+        page1.window_id = 100;
+        page1.app_id = 10;
+        let mut related = RelatedWindows::default();
+        let initial = ServerEvent::Windows {
+            request_id: RequestId::new(1).unwrap(),
+            windows: vec![page1.clone()],
+        };
+        related.observe(&core, &initial);
+        core.server(initial, now).unwrap();
+        related.attached(&core, &page1);
+        assert!(!related.has_foreground_transition(&core));
+
+        // Installer wizard replaces Page 1 with foreground Page 2.
+        let mut page2 = crate::test_support::window(true, 10);
+        page2.window_id = 101;
+        page2.app_id = 10;
+        let opened = ServerEvent::WindowOpened {
+            window: page2.clone(),
+        };
+        related.observe(&core, &opened);
+        core.server(opened, now).unwrap();
+        assert!(
+            related.has_foreground_transition(&core),
+            "queued foreground successor window must signal active foreground transition"
+        );
+
+        // Once Page 2 is opened & its foreground-born flag consumed, transition ends.
+        related.advance(&mut core, now).unwrap();
+        assert!(related.is_opening(Some(101)));
+        assert!(related.has_foreground_transition(&core));
+        assert!(related.take_opening_foreground(Some(101)));
+        let open_req_id = core
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                crate::core::Effect::Control(req) => Some(req.id),
+                _ => None,
+            })
+            .expect("OpenWindow request emitted");
+        core.server(
+            ServerEvent::Attached {
+                request_id: open_req_id,
+                attachment: anyremote_session::Attachment {
+                    id: 2,
+                    connection_id: 1,
+                    target: anyremote_session::ViewTarget::Window {
+                        app_id: 10,
+                        window_id: 101,
+                    },
+                },
+                selected: false,
+                view: anyremote_session::ViewInfo::Window(page2.clone()),
+            },
+            now,
+        )
+        .unwrap();
+        related.opening = None;
+        let mut page2_bg = page2;
+        page2_bg.foreground = false;
+        core.windows = vec![page2_bg];
+        assert!(!related.has_foreground_transition(&core));
+
+        // Stale foreground_born IDs not in `opening` or `pending` (e.g. ignored or dropped
+        // out of scope) must never latch `has_foreground_transition` true and get pruned.
+        related.foreground_born.insert(999);
+        assert!(!related.has_foreground_transition(&core));
+        related.advance(&mut core, now).unwrap();
+        assert!(!related.foreground_born.contains(&999));
     }
 }

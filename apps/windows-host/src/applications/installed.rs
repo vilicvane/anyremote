@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -16,6 +20,9 @@ mod environment;
 mod local;
 mod registry;
 mod shortcuts;
+mod watch;
+
+pub(in crate::applications) use watch::InstalledInventory;
 
 const MAX_ENTRIES: usize = 512;
 const MAX_WORK: usize = 8192;
@@ -93,20 +100,37 @@ impl Installed {
             incomplete,
         }
     }
-    /// Call once only when the host explicitly enables application search.
-    /// A dedicated apartment performs local metadata work before serving peers.
-    /// Enumeration/count/time bounds stop admitting further work; they cannot
-    /// preempt a Windows filesystem or registry call already in progress.
+    /// Call when the host explicitly enables application search (initial scan
+    /// and event-driven hot-refreshes). A dedicated apartment performs local
+    /// metadata work; enumeration/count/time bounds and cancellation stop
+    /// admitting further work cleanly.
     pub(super) fn discover<'a>(configured_ids: impl IntoIterator<Item = &'a str>) -> Result<Self> {
         let reserved: HashSet<String> = configured_ids.into_iter().map(str::to_owned).collect();
+        Self::discover_cancellable(reserved, Arc::new(AtomicBool::new(false)))?
+            .context("initial installed application discovery unexpectedly cancelled")
+    }
+
+    pub(super) fn discover_cancellable(
+        reserved: HashSet<String>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Option<Self>> {
+        let scan_cancel = Arc::clone(&cancel);
         std::thread::Builder::new()
             .name("installed-applications".into())
             .spawn(move || {
-                let mut scan = Scan::new(reserved);
+                let mut scan = Scan::new_with_cancel(reserved, Some(scan_cancel));
                 shortcuts::discover(&mut scan);
-                registry::discover(&mut scan);
-                apps_folder::discover(&mut scan);
-                scan.finish()
+                if !scan.cancelled() {
+                    registry::discover(&mut scan);
+                }
+                if !scan.cancelled() {
+                    apps_folder::discover(&mut scan);
+                }
+                if scan.cancelled() {
+                    None
+                } else {
+                    Some(scan.finish())
+                }
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("installed application discovery panicked"))
@@ -259,9 +283,15 @@ struct Scan {
     remaining: usize,
     deadline: Instant,
     incomplete: bool,
+    cancel: Option<Arc<AtomicBool>>,
 }
 impl Scan {
+    #[cfg(test)]
     fn new(reserved: HashSet<String>) -> Self {
+        Self::new_with_cancel(reserved, None)
+    }
+
+    fn new_with_cancel(reserved: HashSet<String>, cancel: Option<Arc<AtomicBool>>) -> Self {
         Self {
             entries: BTreeMap::new(),
             reserved,
@@ -273,9 +303,20 @@ impl Scan {
             remaining: MAX_WORK,
             deadline: Instant::now() + SCAN_BUDGET,
             incomplete: false,
+            cancel,
         }
     }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     fn step(&mut self) -> bool {
+        if self.cancelled() {
+            return false;
+        }
         if self.remaining == 0
             || self.entries.len() >= MAX_ENTRIES
             || Instant::now() >= self.deadline

@@ -246,6 +246,7 @@ impl Runtime {
                 launcher_id,
                 workspace,
             } => {
+                self.applications.sync_installed();
                 if !self.applications.has_launcher(launcher_id) {
                     self.control_event(
                         connection,

@@ -211,7 +211,7 @@ impl SelectionPress {
             return false;
         }
         let recorded = match *event {
-            Event::Focus(true) => return true,
+            Event::Focus(true) | Event::PassiveFocus => return true,
             Event::Move(_) if self.held.is_empty() => return true,
             Event::Move(p) if self.same_contact(p, frame) => Event::Move(p),
             Event::Wheel(p, delta, horizontal) if self.mapped && self.same_contact(p, frame) => {

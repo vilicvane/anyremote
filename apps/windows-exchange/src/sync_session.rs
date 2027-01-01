@@ -38,7 +38,7 @@ use tokio::{
 };
 
 const FORMAT_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
-const FORMAT_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
+const FORMAT_CHUNK_TIMEOUT: Duration = Duration::from_secs(25);
 const FILE_OPEN_TIMEOUT: Duration = Duration::from_secs(12);
 const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const OFFERS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);

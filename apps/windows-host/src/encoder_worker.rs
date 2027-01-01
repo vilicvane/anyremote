@@ -197,10 +197,8 @@ impl EncoderWorker {
                                 VideoCodec::H264
                             };
                             let effective_tier = if job.high_quality_background
-                                && matches!(
-                                    job.video_tier,
-                                    VideoTier::Background | VideoTier::Occluded
-                                )
+                                && !job.keyframe
+                                && job.video_tier == VideoTier::Background
                             {
                                 VideoTier::Active
                             } else {
@@ -426,10 +424,8 @@ impl EncoderWorker {
                             let desired_max_qp = if job.idle_settle {
                                 Some(16)
                             } else if job.high_quality_background
-                                && matches!(
-                                    job.video_tier,
-                                    VideoTier::Background | VideoTier::Occluded
-                                )
+                                && !job.keyframe
+                                && job.video_tier == VideoTier::Background
                             {
                                 Some(22)
                             } else {

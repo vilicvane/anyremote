@@ -274,6 +274,7 @@ struct Runtime {
     directory_cache: crate::family::DirectoryInfoCache,
     display_generation: u64,
     observed: u64,
+    force_catalog_observe: bool,
     last_observe_at: Option<Instant>,
     deferred_observe_at: Option<Instant>,
     observation_generation: u64,
@@ -490,6 +491,7 @@ pub(crate) fn run(
             directory_cache: Default::default(),
             display_generation: 0,
             observed: 0,
+            force_catalog_observe: false,
             last_observe_at: None,
             deferred_observe_at: None,
             observation_generation: 0,
@@ -3906,6 +3908,7 @@ impl Runtime {
         if let Some(last) = self.last_observe_at {
             let next_due = last + BACKGROUND_OBSERVE_COALESCE;
             if now < next_due
+                && !self.force_catalog_observe
                 && self.observation_recovery.is_none()
                 && self.observed_desktop_revision == desktop_revision
                 && !self.viewport.busy()
@@ -4044,6 +4047,7 @@ impl Runtime {
         }
         let mut published = false;
         let t0 = Instant::now();
+        self.force_catalog_observe = false;
         self.last_observe_at = Some(t0);
         let mut t_discover = 0u128;
         let mut t_eligible = 0u128;

@@ -2830,6 +2830,7 @@ impl Client {
                 }
             }
             viewer::Event::Key(raw) => self.native_key(raw)?,
+            viewer::Event::PassiveFocus => return self.native(viewer::Event::Focus(true)),
             viewer::Event::Focus(focused) => {
                 self.core.input.focus(focused);
                 if focused {
@@ -3643,7 +3644,7 @@ impl ViewerPump {
             // after this pump drained native input. The host cannot accept
             // another Attach while negotiating that viewport.
             let viewport_pending =
-                viewer::has_pending_events() || client.viewport.has_pending_work();
+                viewer::has_pending_viewport_events() || client.viewport.has_pending_work();
             client
                 .views
                 .resume
@@ -3689,6 +3690,7 @@ impl ViewerPump {
             client.pointer_route.deadline(),
             client.stream_input_deadline(),
             client.views.occlusion.deadline(),
+            client.passive_focus_deadline(),
             client.diag_flush_at,
             client.pending_topology_notify_at,
             client.stale_owned_deadline(),

@@ -968,10 +968,10 @@ impl MediaStream {
             geometry: crate::window_stream::raw_geometry(&scene.root, scene.origin),
             surfaces: scene.wire(),
         };
-        let high_quality_background =
-            matches!(self.video_tier, VideoTier::Background | VideoTier::Occluded)
-                && !idle_settle
-                && self.bg_budget.hd_allowed(now, self.rate_scale_pct);
+        let high_quality_background = self.video_tier == VideoTier::Background
+            && !idle_settle
+            && !self.delivery.forcing_keyframe()
+            && self.bg_budget.hd_allowed(now, self.rate_scale_pct);
         let has_non_root = scene
             .surfaces
             .iter()

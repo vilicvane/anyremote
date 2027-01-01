@@ -108,6 +108,16 @@ impl WindowOcclusion {
     }
 }
 
+const PASSIVE_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+const PASSIVE_FOCUS_EXPIRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub(super) struct PassiveFocus {
+    pub id: u64,
+    pub settle_at: Instant,
+    pub expires_at: Instant,
+}
+
 pub(super) struct Views {
     pub(super) layout: window_layout::WindowLayout,
     pub(super) occlusion: WindowOcclusion,
@@ -129,6 +139,7 @@ pub(super) struct Views {
     pub(super) last_local_tray_anchor: Option<([i32; 2], Instant)>,
     pub(super) deferred_api_view: Option<DeferredViewRequest>,
     pub(super) focus_request: Option<u64>,
+    pub(super) passive_focus: Option<PassiveFocus>,
     pub(super) native_selection: Option<u64>,
     pub(super) native_selection_retries: u8,
     pub(super) carrier_origin_app_id: Option<u64>,
@@ -192,6 +203,7 @@ impl Views {
             last_local_tray_anchor: None,
             deferred_api_view: None,
             focus_request: None,
+            passive_focus: None,
             native_selection: None,
             native_selection_retries: 0,
             carrier_origin_app_id: None,
@@ -408,19 +420,19 @@ impl Views {
         } else {
             self.device.clone()
         };
-        let video = VideoView::new(
+        let mut video = VideoView::new(
             view_device,
             self.decoder.clone(),
             frames.clone(),
             self.wake.clone(),
         )?;
-        video.bind_route(attachment.id, attachment.target);
         self.routes.bind_with_trigger(
             attachment.id,
             attachment.target,
             frames.clone(),
             Some(video.decode_trigger()),
         );
+        video.bind_route(attachment.id, attachment.target);
         Ok(ViewSlot {
             video,
             frames,
@@ -1051,13 +1063,13 @@ impl Client {
                     .expect("frame queue poisoned")
                     .clear();
                 if let Some(a) = selected {
-                    self.view.video.bind_route(a.id, a.target);
                     self.views.routes.bind_with_trigger(
                         a.id,
                         a.target,
                         self.view.frames.clone(),
                         Some(self.view.video.decode_trigger()),
                     );
+                    self.view.video.bind_route(a.id, a.target);
                 }
                 self.view.attachment = next;
             }
@@ -1202,13 +1214,13 @@ impl Client {
                 if let Some(shape) = &self.views.remote_cursor {
                     suspended.viewer.set_remote_cursor(shape);
                 }
-                suspended.video.bind_route(attachment.id, attachment.target);
                 self.views.routes.bind_with_trigger(
                     attachment.id,
                     attachment.target,
                     suspended.frames.clone(),
                     Some(suspended.video.decode_trigger()),
                 );
+                suspended.video.bind_route(attachment.id, attachment.target);
                 suspended.configured = true;
                 suspended
             } else {
@@ -1669,13 +1681,20 @@ impl Client {
                 self.views.focus_request = Some(id);
             }
             viewer::Event::Focus(true) if view.viewer.has_input_focus() => {
+                self.views.passive_focus = None;
                 self.views.focus_request = Some(id);
                 self.views.native_selection_retries = 0;
                 for slot in self.views.parked.values_mut() {
                     slot.focus_after_drag = false;
                 }
             }
+            viewer::Event::PassiveFocus if view.viewer.has_input_focus() => {
+                self.handle_passive_focus(id, Instant::now());
+            }
             viewer::Event::Focus(false) => {
+                if self.views.passive_focus.is_some_and(|pf| pf.id == id) {
+                    self.views.passive_focus = None;
+                }
                 view.modes.lost_focus();
                 if view.viewer.is_transient_popup() && !view.viewer.is_no_activate_overlay() {
                     self.views.close_requests.insert(id);
@@ -1863,16 +1882,118 @@ impl Client {
         }
     }
 
+    pub(super) fn has_incoming_foreground_successor(&self) -> bool {
+        self.views.related.has_foreground_transition(&self.core)
+            || (self.defer_window_focus
+                && self.views.parked.values().any(|slot| {
+                    slot.related_foreground_once
+                        && slot.related_born_foreground
+                        && slot.window_id.is_some_and(|wid| {
+                            self.core.windows.iter().any(|w| {
+                                w.window_id == wid
+                                    && w.visible
+                                    && !w.minimized
+                                    && (w.foreground || w.transient_popup)
+                            })
+                        })
+                }))
+    }
+
+    pub(super) fn passive_focus_deadline(&self) -> Option<Instant> {
+        let pf = self.views.passive_focus?;
+        if self.has_incoming_foreground_successor() {
+            Some(pf.expires_at)
+        } else {
+            Some(pf.settle_at.min(pf.expires_at))
+        }
+    }
+
+    pub(super) fn handle_passive_focus(&mut self, id: u64, now: Instant) {
+        let remote_fg = self
+            .views
+            .parked
+            .get(&id)
+            .and_then(|view| view.window_id)
+            .is_some_and(|wid| {
+                self.core
+                    .windows
+                    .iter()
+                    .any(|w| w.window_id == wid && w.foreground)
+            });
+        if !self.has_incoming_foreground_successor() && remote_fg {
+            self.views.passive_focus = None;
+            self.views.focus_request = Some(id);
+            self.views.native_selection_retries = 0;
+            for slot in self.views.parked.values_mut() {
+                slot.focus_after_drag = false;
+            }
+        } else {
+            // Strictly one-shot per `Event::PassiveFocus` edge: stays dormant
+            // while an incoming foreground successor opens (promoting once if
+            // the successor aborts before `expires_at`), and never bypasses
+            // `native_selection_retries` after repeated selection rejections.
+            self.views.passive_focus = Some(PassiveFocus {
+                id,
+                settle_at: now + PASSIVE_FOCUS_SETTLE,
+                expires_at: now + PASSIVE_FOCUS_EXPIRY,
+            });
+        }
+    }
+
+    pub(super) fn reconcile_passive_focus(&mut self, now: Instant) {
+        if self.views.focus_request.is_some()
+            || self.views.native_selection.is_some()
+            || self.view.attachment.is_some()
+        {
+            self.views.passive_focus = None;
+            return;
+        }
+        let Some(pf) = self.views.passive_focus else {
+            return;
+        };
+        if now >= pf.expires_at {
+            self.views.passive_focus = None;
+            return;
+        }
+        if self.has_incoming_foreground_successor() {
+            return;
+        }
+        let Some(view) = self.views.parked.get(&pf.id) else {
+            self.views.passive_focus = None;
+            return;
+        };
+        if !view.viewer.has_input_focus() {
+            self.views.passive_focus = None;
+            return;
+        }
+        let remote_fg = view.window_id.is_some_and(|wid| {
+            self.core
+                .windows
+                .iter()
+                .any(|w| w.window_id == wid && w.foreground)
+        });
+        if remote_fg || now >= pf.settle_at {
+            self.views.passive_focus = None;
+            self.views.focus_request = Some(pf.id);
+            self.views.native_selection_retries = 0;
+            for slot in self.views.parked.values_mut() {
+                slot.focus_after_drag = false;
+            }
+        }
+    }
+
     pub(super) fn flush_view_requests(&mut self) -> Result<()> {
         self.finish_drop_focus()?;
         self.finish_related_drags();
         self.follow_foreground();
+        self.reconcile_passive_focus(Instant::now());
         if !self.core.remote_allowed() {
             self.forget_selection_presses();
             self.reject_deferred_api_view("remote control is not active");
             self.views.close_requests.clear();
             self.views.background_restores.clear();
             self.views.focus_request = None;
+            self.views.passive_focus = None;
             self.views.native_selection = None;
             return Ok(());
         }

@@ -237,10 +237,18 @@ impl Runtime {
             // own native revisions changed; unrelated desktop WinEvents never
             // re-probe the target APP.
             let _ = self.text.refresh_if_observed_changed(&snapshot);
-        } else if is_desktop_owner || self.thread_drag_retained() {
-            // In Full Desktop mode (or during a retained same-thread drag),
-            // switching foreground to another window retires only the previous
-            // window's text lease without revoking the desktop keyboard lease.
+        } else if is_desktop_owner
+            || self.thread_drag_retained()
+            || self.active.as_ref().is_some_and(|active| {
+                active.identity.id == owner.id
+                    && active.view.window().is_ok_and(|w| w.family_foreground)
+            })
+        {
+            // In Full Desktop mode, during a retained same-thread drag, or when
+            // focus moved within the same authorized window family (e.g. an
+            // owned progress/modal dialog or menu while the family stays
+            // foreground), retire only the previous text lease without tearing
+            // down the window family's keyboard/pointer ownership.
             self.text.revoke(owner.id);
         } else if self
             .active

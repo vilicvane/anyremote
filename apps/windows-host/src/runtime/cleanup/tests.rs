@@ -331,6 +331,7 @@ fn broker_runtime_with_supervisor(
         observed: 0,
         last_observe_at: None,
         deferred_observe_at: None,
+        force_catalog_observe: false,
         observation_generation: 0,
         observed_desktop_revision: None,
         announced: HashMap::new(),

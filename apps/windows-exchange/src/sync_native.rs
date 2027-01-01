@@ -27,7 +27,7 @@ use windows::{
             Com::IDataObject,
             DataExchange::*,
             Memory::*,
-            Ole::{OleInitialize, OleIsCurrentClipboard, OleSetClipboard, OleUninitialize},
+            Ole::{OleInitialize, OleSetClipboard, OleUninitialize},
         },
         UI::{
             Shell::{DragQueryFileW, HDROP},
@@ -749,6 +749,37 @@ unsafe fn read_global_bytes(format: u32, max_bytes: usize) -> Result<Vec<u8>> {
     }
 }
 
+fn ole_is_current_clipboard(obj: &IDataObject) -> bool {
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn OleIsCurrentClipboard(pdataobj: *mut std::ffi::c_void) -> windows::core::HRESULT;
+    }
+    // SAFETY: `obj` is a valid COM `IDataObject` queried on this STA thread.
+    // `ole32!OleIsCurrentClipboard` returns `S_OK` (0) iff `obj` is currently
+    // on the clipboard and `S_FALSE` (1) otherwise; `windows-rs` wraps it with
+    // `.ok()`, which erroneously maps `S_FALSE` to `Ok(())`.
+    unsafe { OleIsCurrentClipboard(windows::core::Interface::as_raw(obj)) == S_OK }
+}
+
+fn retire_orphaned_ole(old_ole: Option<IDataObject>) {
+    if let Some(prev) = old_ole.as_ref()
+        && ole_is_current_clipboard(prev)
+    {
+        // SAFETY: `prev` is still our live OLE clipboard object on this STA thread.
+        let seq = unsafe {
+            let _ = OleSetClipboard(None);
+            GetClipboardSequenceNumber()
+        };
+        STA_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.our_seq = Some(seq);
+                state.last_local_seq = None;
+            }
+        });
+    }
+    drop(old_ole);
+}
+
 fn owns_clipboard(hwnd: HWND, current_ole: Option<&IDataObject>) -> bool {
     // SAFETY: read-only clipboard ownership queries on this STA thread.
     unsafe {
@@ -756,7 +787,7 @@ fn owns_clipboard(hwnd: HWND, current_ole: Option<&IDataObject>) -> bool {
             return true;
         }
         if let Some(obj) = current_ole
-            && OleIsCurrentClipboard(obj).is_ok()
+            && ole_is_current_clipboard(obj)
         {
             return true;
         }
@@ -777,7 +808,6 @@ fn apply_remote_offer(offer: ClipboardOffer) {
         state.publishing = true;
         state.active_remote_offer = None;
         state.cached_image = None;
-        state.last_local_seq = None;
         let old_ole = state.current_ole.take();
         Some((state.hwnd, state.atoms, Arc::clone(&state.fetcher), old_ole))
     });
@@ -785,7 +815,6 @@ fn apply_remote_offer(offer: ClipboardOffer) {
         return;
     };
     let _publishing = PublishingGuard;
-    drop(old_ole);
 
     if !offer.files.is_empty() {
         let obj = match virtual_files::create_virtual_files_data_object(
@@ -799,6 +828,7 @@ fn apply_remote_offer(offer: ClipboardOffer) {
                     "clipboard_sync apply_remote_offer virtual_files failed gen={}: {err:#}",
                     offer.generation
                 );
+                retire_orphaned_ole(old_ole);
                 return;
             }
         };
@@ -806,11 +836,13 @@ fn apply_remote_offer(offer: ClipboardOffer) {
         // holding any `STA_STATE` borrow (Win32/OLE may synchronously re-enter WndProc).
         match unsafe { OleSetClipboard(&obj) } {
             Ok(()) => {
+                drop(old_ole);
                 // SAFETY: read-only sequence counter query.
                 let seq = unsafe { GetClipboardSequenceNumber() };
                 STA_STATE.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
                         state.our_seq = Some(seq);
+                        state.last_local_seq = None;
                         state.current_ole = Some(obj);
                         state.active_remote_offer = Some(offer);
                     }
@@ -821,6 +853,7 @@ fn apply_remote_offer(offer: ClipboardOffer) {
                     "clipboard_sync OleSetClipboard failed gen={}: {err}",
                     offer.generation
                 );
+                retire_orphaned_ole(old_ole);
             }
         }
         return;
@@ -837,6 +870,7 @@ fn apply_remote_offer(offer: ClipboardOffer) {
                 "clipboard_sync apply_remote_offer skipped gen={}: {err:#}",
                 offer.generation
             );
+            retire_orphaned_ole(old_ole);
             return;
         }
     };
@@ -844,10 +878,12 @@ fn apply_remote_offer(offer: ClipboardOffer) {
     // delayed-rendering placeholders resolved on demand in `WM_RENDERFORMAT`.
     unsafe {
         if let Err(err) = EmptyClipboard() {
+            drop(_open);
             crate::diag!(
                 "clipboard_sync EmptyClipboard failed gen={}: {err}",
                 offer.generation
             );
+            retire_orphaned_ole(old_ole);
             return;
         }
         for format in &offer.formats {
@@ -875,11 +911,13 @@ fn apply_remote_offer(offer: ClipboardOffer) {
         }
     }
     drop(_open);
+    drop(old_ole);
     // SAFETY: read-only sequence counter query immediately after publication.
     let seq = unsafe { GetClipboardSequenceNumber() };
     STA_STATE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             state.our_seq = Some(seq);
+            state.last_local_seq = None;
             state.active_remote_offer = Some(offer);
         }
     });
@@ -892,7 +930,6 @@ fn clear_remote_if_owned() {
         state.publishing = true;
         state.active_remote_offer = None;
         state.cached_image = None;
-        state.last_local_seq = None;
         let old_ole = state.current_ole.take();
         Some((state.hwnd, old_ole))
     });
@@ -902,21 +939,22 @@ fn clear_remote_if_owned() {
     let _publishing = PublishingGuard;
 
     if let Some(obj) = old_ole {
-        // SAFETY: clears OLE clipboard only if our virtual-files object is still active,
-        // without holding any `STA_STATE` borrow across reentrant OLE/Win32 calls.
-        let new_seq = unsafe {
-            if OleIsCurrentClipboard(&obj).is_ok() {
+        let new_seq = if ole_is_current_clipboard(&obj) {
+            // SAFETY: clears OLE clipboard only while our virtual-files object is
+            // confirmed current (`S_OK`), without holding any `STA_STATE` borrow.
+            unsafe {
                 let _ = OleSetClipboard(None);
                 Some(GetClipboardSequenceNumber())
-            } else {
-                None
             }
+        } else {
+            None
         };
         drop(obj);
         if let Some(seq) = new_seq {
             STA_STATE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.our_seq = Some(seq);
+                    state.last_local_seq = None;
                 }
             });
         }
@@ -940,6 +978,7 @@ fn clear_remote_if_owned() {
         STA_STATE.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 state.our_seq = Some(seq);
+                state.last_local_seq = None;
             }
         });
     }
@@ -1416,5 +1455,143 @@ mod tests {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("sync_native test thread panicked"))?
+    }
+
+    #[test]
+    fn ole_is_current_clipboard_distinguishes_s_false_and_preserves_local_clipboard() -> Result<()>
+    {
+        use anyremote_session::clipboard_sync::VirtualFileEntry;
+
+        // Runs on an isolated STA thread WITHOUT calling `OleSetClipboard` so
+        // the developer's live desktop clipboard is never modified.
+        let handle = thread::spawn(|| -> Result<()> {
+            // SAFETY: initializes STA OLE exclusively for this test thread; balanced below.
+            unsafe { OleInitialize(None)? };
+            struct OleGuard;
+            impl Drop for OleGuard {
+                fn drop(&mut self) {
+                    // SAFETY: balances successful `OleInitialize` on this thread.
+                    unsafe { OleUninitialize() };
+                }
+            }
+            let _ole = OleGuard;
+
+            let atoms = FormatAtoms::register()?;
+            let class_name = w!("AnyRemoteClipboardSyncWindow");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(sync_wnd_proc),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            // SAFETY: registers process-local message-only class for test HWND.
+            unsafe {
+                let _ = RegisterClassW(&class);
+            }
+            // SAFETY: creates message-only test HWND owned by this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )?
+            };
+
+            let obj = virtual_files::create_virtual_files_data_object(
+                18,
+                vec![VirtualFileEntry {
+                    rel_path: "sample.msi".into(),
+                    is_dir: false,
+                    size: 1024,
+                    modified_filetime: 0,
+                    attributes: 0,
+                }],
+                Arc::new(DummyFetcher),
+            )?;
+
+            // Because `obj` was never published with `OleSetClipboard` (identical to
+            // a previously published object superseded by another local app),
+            // `ole32!OleIsCurrentClipboard` returns `S_FALSE` (1). The raw helper
+            // must return `false`, never conflating `S_FALSE` with `S_OK`.
+            ensure!(
+                !ole_is_current_clipboard(&obj),
+                "OleIsCurrentClipboard S_FALSE must not be treated as current ownership"
+            );
+            ensure!(
+                !owns_clipboard(hwnd, Some(&obj)),
+                "stale current_ole must not make owns_clipboard return true"
+            );
+
+            // Seed STA_STATE as if `obj` had been placed earlier and a local app
+            // subsequently took clipboard ownership at seq 77.
+            let (tx, _rx) = tokio_mpsc::channel(4);
+            STA_STATE.with(|slot| {
+                *slot.borrow_mut() = Some(StaState {
+                    hwnd,
+                    atoms,
+                    queue: Arc::new(SharedQueue {
+                        commands: Mutex::new(VecDeque::new()),
+                    }),
+                    fetcher: Arc::new(DummyFetcher),
+                    events: tx,
+                    local_generation: 0,
+                    our_seq: None,
+                    last_local_seq: Some(77),
+                    active_remote_offer: None,
+                    current_ole: Some(obj),
+                    cached_image: None,
+                    publishing: false,
+                    shutting_down: false,
+                });
+            });
+
+            // SAFETY: read-only sequence query before `clear_remote_if_owned`.
+            let seq_before = unsafe { GetClipboardSequenceNumber() };
+            clear_remote_if_owned();
+            // SAFETY: read-only sequence query after `clear_remote_if_owned`.
+            let seq_after = unsafe { GetClipboardSequenceNumber() };
+
+            let (ole_cleared, our_seq, last_local_seq) = STA_STATE.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("sta state present");
+                (s.current_ole.is_none(), s.our_seq, s.last_local_seq)
+            });
+            ensure!(
+                ole_cleared,
+                "clear_remote_if_owned must drop stale current_ole"
+            );
+            ensure!(
+                our_seq.is_none(),
+                "our_seq must stay None when we did not own the clipboard"
+            );
+            ensure!(
+                last_local_seq == Some(77),
+                "clear_remote_if_owned must preserve last_local_seq when clipboard is locally owned"
+            );
+            ensure!(
+                seq_before == seq_after,
+                "clear_remote_if_owned must not touch the OS clipboard when OleIsCurrentClipboard returned S_FALSE"
+            );
+
+            let retired = STA_STATE.with(|slot| slot.borrow_mut().take());
+            drop(retired);
+            // SAFETY: destroys owned test message-only window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            Ok(())
+        });
+
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("sync_native OLE S_FALSE test thread panicked"))?
     }
 }

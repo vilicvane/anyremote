@@ -388,6 +388,7 @@ impl Runtime {
             self.ordinary_desktop_ready(),
             "ordinary Windows desktop is unavailable"
         );
+        self.applications.sync_installed();
         let Some(launcher) = self.applications.launcher(launcher_id).cloned() else {
             self.control_event(
                 connection,

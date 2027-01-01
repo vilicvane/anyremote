@@ -728,6 +728,7 @@ impl Bridge {
                     value: marker_value,
                 },
                 Some(dispatched),
+                timeout,
             )?;
             Ok((this, reply))
         }
@@ -740,10 +741,11 @@ impl Bridge {
                 operation,
             },
             None,
+            self.timeout,
         )
     }
-    pub(crate) fn detach(&self) -> Result<Reply> {
-        self.command(Command::Detach { lease: self.lease }, None)
+    pub(crate) fn detach_with_timeout(&self, timeout: Duration) -> Result<Reply> {
+        self.command(Command::Detach { lease: self.lease }, None, timeout)
     }
     fn ensure_request_slot(&self, force_fresh: bool) -> (String, LPARAM) {
         let mut slot = self.request_slot.borrow_mut();
@@ -765,8 +767,13 @@ impl Bridge {
         *slot = None;
     }
 
-    fn command(&self, command: Command, dispatched: Option<&AtomicBool>) -> Result<Reply> {
-        let deadline = Instant::now() + self.timeout;
+    fn command(
+        &self,
+        command: Command,
+        dispatched: Option<&AtomicBool>,
+        timeout: Duration,
+    ) -> Result<Reply> {
+        let deadline = Instant::now() + timeout;
         self.target.validate()?;
 
         // Pass the reusable slot directly in LPARAM (`DIRECT_SLOT_TAG | slot`)
