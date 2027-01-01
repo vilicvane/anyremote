@@ -21,7 +21,9 @@ mod worker;
 
 pub use sync_session::ClipboardSyncSession;
 pub use sync_worker::run_clipboard_sync_worker;
-pub use transfer::{Action, Exchange, Scope, client, server, server_with_drop};
+pub use transfer::{
+    Action, Exchange, Scope, client, client_with_compression, server, server_with_drop,
+};
 pub use worker::run_clipboard_worker;
 
 use std::sync::{Arc, OnceLock};

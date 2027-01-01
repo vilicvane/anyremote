@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const MAGIC: &[u8; 4] = b"ARX1";
+pub const MAGIC_V2: &[u8; 4] = b"ARX2";
 pub const MAX_TEXT: u64 = 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 8192;
@@ -36,20 +37,32 @@ pub struct Request {
 pub struct Stream {
     pub send: quinn::SendStream,
     pub recv: quinn::RecvStream,
+    compressed: bool,
     complete: bool,
 }
 impl Stream {
     pub async fn open(connection: &Connection, request: Request) -> Result<Self> {
+        Self::open_with_compression(connection, request, false).await
+    }
+    pub async fn open_with_compression(
+        connection: &Connection,
+        request: Request,
+        compressed: bool,
+    ) -> Result<Self> {
         let (send, recv) = connection.open_bi().await?;
         let mut stream = Self {
             send,
             recv,
+            compressed,
             complete: false,
         };
         stream
             .send
             .set_priority(crate::transport::BULK_TRANSFER_PRIORITY)?;
-        stream.send.write_all(MAGIC).await?;
+        stream
+            .send
+            .write_all(if compressed { MAGIC_V2 } else { MAGIC })
+            .await?;
         crate::write_message(&mut stream.send, &request).await?;
         Ok(stream)
     }
@@ -58,6 +71,7 @@ impl Stream {
         let stream = Self {
             send,
             recv,
+            compressed: false,
             complete: false,
         };
         stream
@@ -65,19 +79,25 @@ impl Stream {
             .set_priority(crate::transport::BULK_TRANSFER_PRIORITY)?;
         Ok(stream)
     }
-    pub(crate) fn from_accepted_after_magic(
+    pub(crate) fn from_accepted_after_magic_with_compression(
         send: quinn::SendStream,
         recv: quinn::RecvStream,
+        compressed: bool,
     ) -> Result<Self> {
         let stream = Self {
             send,
             recv,
+            compressed,
             complete: false,
         };
         stream
             .send
             .set_priority(crate::transport::BULK_TRANSFER_PRIORITY)?;
         Ok(stream)
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.compressed
     }
 
     pub async fn read_request_body(&mut self) -> Result<Request> {
@@ -100,7 +120,11 @@ impl Stream {
     pub async fn request(&mut self) -> Result<Request> {
         let mut magic = [0; 4];
         self.recv.read_exact(&mut magic).await?;
-        ensure!(&magic == MAGIC, "unrecognized exchange stream");
+        self.compressed = match &magic {
+            MAGIC => false,
+            MAGIC_V2 => true,
+            _ => anyhow::bail!("unrecognized exchange stream"),
+        };
         self.read_request_body().await
     }
     pub async fn end(&mut self) -> Result<()> {

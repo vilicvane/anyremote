@@ -109,6 +109,7 @@ dependencies = [
  "anyremote-text",
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "lz4_flex",
  "quinn",
  "quinn-proto",

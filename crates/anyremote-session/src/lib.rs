@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod chunk_compress;
 pub mod clipboard_sync;
 pub mod drag_feedback;
 pub mod exchange;

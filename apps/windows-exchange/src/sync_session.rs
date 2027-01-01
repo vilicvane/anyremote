@@ -16,11 +16,15 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use anyremote_session::{
-    clipboard_sync::{CHUNK_BYTES, ClipboardFormat, FetchReply, OfferMessage, Stream, StreamOpen},
+    chunk_compress::{
+        CHUNK_BYTES, ChunkCompressor, ChunkDecompressor, ENCODING_RAW, read_chunk_frame,
+    },
+    clipboard_sync::{ClipboardFormat, FetchReply, OfferMessage, Stream, StreamOpen},
     exchange::Connection,
     read_message, write_message,
 };
 use std::{
+    io::Read as _,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -29,7 +33,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
     sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
@@ -106,10 +109,13 @@ struct QuicRemoteFetcher {
     allowed: Arc<AtomicBool>,
 }
 
+type WireChunkFrame = (u8, usize, Vec<u8>);
+
 struct QuicByteStream {
-    rx: mpsc::Receiver<Result<Option<Vec<u8>>>>,
+    rx: mpsc::Receiver<Result<Option<WireChunkFrame>>>,
     runtime: tokio::runtime::Handle,
     task: Option<JoinHandle<()>>,
+    decompressor: Option<ChunkDecompressor>,
     finished: bool,
 }
 
@@ -126,7 +132,22 @@ impl RemoteByteStream for QuicByteStream {
             .runtime
             .block_on(async { tokio::time::timeout(FILE_CHUNK_TIMEOUT, rx.recv()).await })
         {
-            Ok(Some(Ok(Some(chunk)))) => Ok(Some(chunk)),
+            Ok(Some(Ok(Some((encoding, expected_raw_len, payload))))) => {
+                if let Some(decompressor) = &mut self.decompressor {
+                    match decompressor.decode_frame(encoding, &payload, expected_raw_len) {
+                        Ok(raw) => Ok(Some(raw)),
+                        Err(err) => {
+                            self.finished = true;
+                            if let Some(task) = self.task.take() {
+                                task.abort();
+                            }
+                            Err(err)
+                        }
+                    }
+                } else {
+                    Ok(Some(payload))
+                }
+            }
             Ok(Some(Ok(None))) => {
                 self.finished = true;
                 Ok(None)
@@ -167,10 +188,25 @@ impl RemoteFetcher for QuicRemoteFetcher {
         let conn = self.connection.clone();
         let started = Instant::now();
         let total_deadline = started + format_total_timeout(format);
-        let result = self.runtime.block_on(async move {
+        let want_deflate = format != ClipboardFormat::Image;
+        enum FetchedFormat {
+            Raw(Vec<u8>),
+            Framed {
+                total: usize,
+                frames: Vec<(u8, usize, Vec<u8>)>,
+            },
+        }
+        let wire_result = self.runtime.block_on(async move {
             let mut stream = tokio::time::timeout(
                 FORMAT_HEADER_TIMEOUT,
-                Stream::open(&conn, &StreamOpen::FetchFormat { generation, format }),
+                Stream::open(
+                    &conn,
+                    &StreamOpen::FetchFormat {
+                        generation,
+                        format,
+                        deflate: want_deflate,
+                    },
+                ),
             )
             .await
             .context("clipboard format stream open timed out")??;
@@ -182,33 +218,59 @@ impl RemoteFetcher for QuicRemoteFetcher {
                 tokio::time::timeout(header_wait, read_message(stream.recv_mut()))
                     .await
                     .context("clipboard format header timed out")??;
-            let FetchReply::Ok { size } = reply else {
+            let FetchReply::Ok { size, deflate } = reply else {
                 bail!("peer declined or expired clipboard format");
             };
             ensure!(
                 size > 0 && size <= format.max_bytes(),
                 "fetched clipboard format size out of bounds"
             );
+            ensure!(
+                !deflate || want_deflate,
+                "unexpected compressed reply for uncompressed format"
+            );
 
             let total = size as usize;
-            let mut buf = vec![0u8; total];
-            let mut read = 0usize;
-            while read < total {
-                let remaining = total_deadline.saturating_duration_since(Instant::now());
-                ensure!(
-                    !remaining.is_zero(),
-                    "clipboard format fetch exceeded total deadline"
-                );
-                let step = (total - read).min(CHUNK_BYTES);
-                let chunk_wait = FORMAT_CHUNK_TIMEOUT.min(remaining);
-                tokio::time::timeout(
-                    chunk_wait,
-                    stream.recv_mut().read_exact(&mut buf[read..read + step]),
-                )
-                .await
-                .context("clipboard format chunk read timed out")??;
-                read += step;
-            }
+            let fetched = if deflate {
+                let mut frames = Vec::with_capacity(total.div_ceil(CHUNK_BYTES));
+                let mut remaining = total;
+                while remaining > 0 {
+                    let deadline_left = total_deadline.saturating_duration_since(Instant::now());
+                    ensure!(
+                        !deadline_left.is_zero(),
+                        "clipboard format fetch exceeded total deadline"
+                    );
+                    let step = remaining.min(CHUNK_BYTES);
+                    let chunk_wait = FORMAT_CHUNK_TIMEOUT.min(deadline_left);
+                    let (encoding, payload) =
+                        tokio::time::timeout(chunk_wait, read_chunk_frame(stream.recv_mut(), step))
+                            .await
+                            .context("clipboard format chunk read timed out")??;
+                    frames.push((encoding, step, payload));
+                    remaining -= step;
+                }
+                FetchedFormat::Framed { total, frames }
+            } else {
+                let mut buf = vec![0u8; total];
+                let mut read = 0usize;
+                while read < total {
+                    let remaining = total_deadline.saturating_duration_since(Instant::now());
+                    ensure!(
+                        !remaining.is_zero(),
+                        "clipboard format fetch exceeded total deadline"
+                    );
+                    let step = (total - read).min(CHUNK_BYTES);
+                    let chunk_wait = FORMAT_CHUNK_TIMEOUT.min(remaining);
+                    tokio::time::timeout(
+                        chunk_wait,
+                        stream.recv_mut().read_exact(&mut buf[read..read + step]),
+                    )
+                    .await
+                    .context("clipboard format chunk read timed out")??;
+                    read += step;
+                }
+                FetchedFormat::Raw(buf)
+            };
             let eof_wait =
                 FORMAT_CHUNK_TIMEOUT.min(total_deadline.saturating_duration_since(Instant::now()));
             ensure!(
@@ -219,7 +281,20 @@ impl RemoteFetcher for QuicRemoteFetcher {
                 "trailing bytes in clipboard format reply"
             );
             stream.complete();
-            Ok::<_, anyhow::Error>(buf)
+            Ok::<_, anyhow::Error>(fetched)
+        });
+        let result = wire_result.and_then(|fetched| match fetched {
+            FetchedFormat::Raw(buf) => Ok(buf),
+            FetchedFormat::Framed { total, frames } => {
+                // Decompress on the caller's non-Tokio thread so Tokio async workers stay free.
+                let mut decompressor = ChunkDecompressor::new();
+                let mut out = Vec::with_capacity(total);
+                for (encoding, step, payload) in frames {
+                    let decoded = decompressor.decode_frame(encoding, &payload, step)?;
+                    out.extend_from_slice(&decoded);
+                }
+                Ok(out)
+            }
         });
         match &result {
             Ok(bytes) => crate::diag!(
@@ -246,7 +321,7 @@ impl RemoteFetcher for QuicRemoteFetcher {
             "clipboard sync inactive"
         );
         let conn = self.connection.clone();
-        let (mut stream, remaining) = self.runtime.block_on(async move {
+        let (mut stream, remaining, reply_deflate) = self.runtime.block_on(async move {
             tokio::time::timeout(FILE_OPEN_TIMEOUT, async {
                 let mut stream = Stream::open(
                     &conn,
@@ -254,41 +329,51 @@ impl RemoteFetcher for QuicRemoteFetcher {
                         generation,
                         index,
                         offset,
+                        deflate: true,
                     },
                 )
                 .await?;
                 stream.send_mut().finish()?;
                 let reply: FetchReply = read_message(stream.recv_mut()).await?;
-                let FetchReply::Ok { size } = reply else {
+                let FetchReply::Ok { size, deflate } = reply else {
                     bail!("peer declined or expired virtual file");
                 };
-                Ok::<_, anyhow::Error>((stream, size))
+                Ok::<_, anyhow::Error>((stream, size, deflate))
             })
             .await
             .context("virtual file open timed out")?
         })?;
 
-        let (tx, rx) = mpsc::channel::<Result<Option<Vec<u8>>>>(8);
+        let (tx, rx) = mpsc::channel::<Result<Option<WireChunkFrame>>>(8);
         let task = self.runtime.spawn(async move {
             let mut left = remaining;
             while left > 0 {
                 let step = left.min(CHUNK_BYTES as u64) as usize;
-                let mut buf = vec![0u8; step];
-                match tokio::time::timeout(
-                    FILE_CHUNK_TIMEOUT,
-                    stream.recv_mut().read_exact(&mut buf),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
+                let read_res = if reply_deflate {
+                    tokio::time::timeout(
+                        FILE_CHUNK_TIMEOUT,
+                        read_chunk_frame(stream.recv_mut(), step),
+                    )
+                    .await
+                } else {
+                    let mut buf = vec![0u8; step];
+                    tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.recv_mut().read_exact(&mut buf))
+                        .await
+                        .map(|res| {
+                            res.map(|_| (ENCODING_RAW, buf))
+                                .map_err(anyhow::Error::from)
+                        })
+                };
+                match read_res {
+                    Ok(Ok((encoding, payload))) => {
                         left -= step as u64;
-                        if tx.send(Ok(Some(buf))).await.is_err() {
+                        if tx.send(Ok(Some((encoding, step, payload)))).await.is_err() {
                             // Consumer dropped IStream -> drop resets QUIC stream immediately!
                             return;
                         }
                     }
                     Ok(Err(err)) => {
-                        let _ = tx.send(Err(err.into())).await;
+                        let _ = tx.send(Err(err)).await;
                         return;
                     }
                     Err(_) => {
@@ -299,14 +384,36 @@ impl RemoteFetcher for QuicRemoteFetcher {
                     }
                 }
             }
-            stream.complete();
-            let _ = tx.send(Ok(None)).await;
+            match tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.recv_mut().read(&mut [0u8; 1]))
+                .await
+            {
+                Ok(Ok(None)) => {
+                    stream.complete();
+                    let _ = tx.send(Ok(None)).await;
+                }
+                Ok(Ok(Some(_))) => {
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!(
+                            "trailing bytes in virtual file stream"
+                        )))
+                        .await;
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.send(Err(err.into())).await;
+                }
+                Err(_) => {
+                    let _ = tx
+                        .send(Err(anyhow::anyhow!("virtual file EOF timed out")))
+                        .await;
+                }
+            }
         });
 
         Ok(Box::new(QuicByteStream {
             rx,
             runtime: self.runtime.clone(),
             task: Some(task),
+            decompressor: reply_deflate.then(ChunkDecompressor::new),
             finished: false,
         }))
     }
@@ -500,14 +607,17 @@ impl ClipboardSyncSession {
                 }
                 Ok(())
             }
-            StreamOpen::FetchFormat { generation, format } => {
-                serve_fetch_format(&self.shared, stream, generation, format).await
-            }
+            StreamOpen::FetchFormat {
+                generation,
+                format,
+                deflate,
+            } => serve_fetch_format(&self.shared, stream, generation, format, deflate).await,
             StreamOpen::FetchFile {
                 generation,
                 index,
                 offset,
-            } => serve_fetch_file(&self.shared, stream, generation, index, offset).await,
+                deflate,
+            } => serve_fetch_file(&self.shared, stream, generation, index, offset, deflate).await,
         }
     }
 }
@@ -654,6 +764,7 @@ async fn serve_fetch_format(
     mut stream: Stream,
     generation: u64,
     format: ClipboardFormat,
+    request_deflate: bool,
 ) -> Result<()> {
     let started = Instant::now();
     let total_deadline = started + format_total_timeout(format);
@@ -666,11 +777,24 @@ async fn serve_fetch_format(
         stream.complete();
         return Ok(());
     }
+    let reply_deflate = request_deflate && format != ClipboardFormat::Image;
     let backend = Arc::clone(&shared.backend);
-    let read_res =
-        tokio::task::spawn_blocking(move || backend.read_local_format(generation, format)).await?;
+    let read_res = tokio::task::spawn_blocking(move || -> Result<(u64, Vec<u8>)> {
+        let raw = backend.read_local_format(generation, format)?;
+        let raw_len = raw.len() as u64;
+        if raw.is_empty() || raw_len > format.max_bytes() {
+            return Ok((raw_len, Vec::new()));
+        }
+        let wire = if reply_deflate {
+            ChunkCompressor::new().encode_all(&raw)?
+        } else {
+            raw
+        };
+        Ok((raw_len, wire))
+    })
+    .await?;
     match read_res {
-        Ok(bytes) if !bytes.is_empty() && bytes.len() as u64 <= format.max_bytes() => {
+        Ok((raw_len, wire_bytes)) if raw_len > 0 && raw_len <= format.max_bytes() => {
             let _bulk_permit = if format == ClipboardFormat::Image {
                 tokio::select! {
                     permit = shared.bulk_send_permits.acquire() => {
@@ -690,12 +814,13 @@ async fn serve_fetch_format(
             write_message(
                 stream.send_mut(),
                 &FetchReply::Ok {
-                    size: bytes.len() as u64,
+                    size: raw_len,
+                    deflate: reply_deflate,
                 },
             )
             .await?;
             let mut offset = 0usize;
-            while offset < bytes.len() {
+            while offset < wire_bytes.len() {
                 if !shared.is_allowed() {
                     return Ok(());
                 }
@@ -704,25 +829,27 @@ async fn serve_fetch_format(
                     !remaining.is_zero(),
                     "clipboard format send exceeded total deadline"
                 );
-                let end = (offset + CHUNK_BYTES).min(bytes.len());
+                let end = (offset + CHUNK_BYTES).min(wire_bytes.len());
                 let chunk_wait = FORMAT_CHUNK_TIMEOUT.min(remaining);
-                tokio::time::timeout(chunk_wait, stream.send_mut().write_all(&bytes[offset..end]))
-                    .await
-                    .context("clipboard format chunk send timed out")??;
+                tokio::time::timeout(
+                    chunk_wait,
+                    stream.send_mut().write_all(&wire_bytes[offset..end]),
+                )
+                .await
+                .context("clipboard format chunk send timed out")??;
                 offset = end;
             }
             stream.send_mut().finish()?;
             stream.complete();
             crate::diag!(
-                "clipboard_sync serve_fetch_format ok gen={generation} fmt={format:?} bytes={} ms={}",
-                bytes.len(),
+                "clipboard_sync serve_fetch_format ok gen={generation} fmt={format:?} raw_bytes={raw_len} wire_bytes={} deflate={reply_deflate} ms={}",
+                wire_bytes.len(),
                 started.elapsed().as_millis()
             );
         }
-        Ok(bytes) => {
+        Ok((raw_len, _)) => {
             crate::diag!(
-                "clipboard_sync serve_fetch_format out_of_bounds gen={generation} fmt={format:?} bytes={}",
-                bytes.len()
+                "clipboard_sync serve_fetch_format out_of_bounds gen={generation} fmt={format:?} bytes={raw_len}"
             );
             write_message(stream.send_mut(), &FetchReply::Unavailable).await?;
             stream.send_mut().finish()?;
@@ -747,6 +874,7 @@ async fn serve_fetch_file(
     generation: u64,
     index: u32,
     offset: u64,
+    request_deflate: bool,
 ) -> Result<()> {
     let path = if shared.is_allowed() {
         shared
@@ -778,7 +906,14 @@ async fn serve_fetch_file(
         return Ok(());
     };
 
-    write_message(stream.send_mut(), &FetchReply::Ok { size: remaining }).await?;
+    write_message(
+        stream.send_mut(),
+        &FetchReply::Ok {
+            size: remaining,
+            deflate: request_deflate,
+        },
+    )
+    .await?;
     let _bulk_permit = if remaining > 0 {
         Some(tokio::select! {
             permit = shared.bulk_send_permits.acquire() => {
@@ -789,22 +924,49 @@ async fn serve_fetch_file(
     } else {
         None
     };
-    let mut file = tokio::fs::File::from_std(std_file);
-    let mut buf = vec![0u8; CHUNK_BYTES];
-    let mut left = remaining;
-    while left > 0 {
-        if !shared.is_allowed() {
-            return Ok(());
+    if remaining > 0 {
+        // Offload disk reads and per-chunk compression onto one blocking thread
+        // so Tokio async workers serving 60 FPS video/audio/input stay free.
+        let (tx, mut rx) = mpsc::channel::<Result<Vec<u8>>>(4);
+        let producer = tokio::task::spawn_blocking(move || {
+            let mut file = std_file;
+            let mut raw_buf = vec![0u8; CHUNK_BYTES];
+            let mut compressor = request_deflate.then(ChunkCompressor::new);
+            let mut left = remaining;
+            while left > 0 {
+                let step = left.min(CHUNK_BYTES as u64) as usize;
+                if let Err(err) = file.read_exact(&mut raw_buf[..step]) {
+                    let _ = tx.blocking_send(Err(err.into()));
+                    return;
+                }
+                let frame = match &mut compressor {
+                    Some(enc) => match enc.encode_frame(&raw_buf[..step]) {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            let _ = tx.blocking_send(Err(err));
+                            return;
+                        }
+                    },
+                    None => raw_buf[..step].to_vec(),
+                };
+                if tx.blocking_send(Ok(frame)).is_err() {
+                    return;
+                }
+                left -= step as u64;
+            }
+        });
+
+        while let Some(chunk_res) = rx.recv().await {
+            if !shared.is_allowed() {
+                drop(rx);
+                return Ok(());
+            }
+            let chunk = chunk_res?;
+            tokio::time::timeout(FILE_CHUNK_TIMEOUT, stream.send_mut().write_all(&chunk))
+                .await
+                .context("virtual file chunk send timed out")??;
         }
-        let step = left.min(CHUNK_BYTES as u64) as usize;
-        file.read_exact(&mut buf[..step]).await?;
-        tokio::time::timeout(
-            FILE_CHUNK_TIMEOUT,
-            stream.send_mut().write_all(&buf[..step]),
-        )
-        .await
-        .context("virtual file chunk send timed out")??;
-        left -= step as u64;
+        let _ = producer.await;
     }
     stream.send_mut().finish()?;
     stream.complete();
@@ -1156,10 +1318,13 @@ mod tests {
                             generation,
                             index,
                             offset,
+                            deflate,
                         }) = stream.read_open().await
                         {
-                            let _ =
-                                serve_fetch_file(&shared, stream, generation, index, offset).await;
+                            let _ = serve_fetch_file(
+                                &shared, stream, generation, index, offset, deflate,
+                            )
+                            .await;
                         }
                     });
                 }
@@ -1237,12 +1402,13 @@ mod tests {
 
         // Premature channel close (without EOF sentinel) must return an error,
         // never a silent truncated EOF.
-        let (tx, rx) = mpsc::channel::<Result<Option<Vec<u8>>>>(1);
+        let (tx, rx) = mpsc::channel::<Result<Option<WireChunkFrame>>>(1);
         drop(tx);
         let mut broken = QuicByteStream {
             rx,
             runtime: rt.handle().clone(),
             task: None,
+            decompressor: Some(ChunkDecompressor::new()),
             finished: false,
         };
         assert!(broken.next_chunk().is_err());
@@ -1344,12 +1510,14 @@ mod tests {
                     && let Ok(StreamOpen::FetchFormat {
                         generation: 9,
                         format: ClipboardFormat::Image,
+                        deflate: false,
                     }) = stream.read_open().await
                 {
                     write_message(
                         stream.send_mut(),
                         &FetchReply::Ok {
                             size: large_png.len() as u64,
+                            deflate: false,
                         },
                     )
                     .await
@@ -1384,6 +1552,170 @@ mod tests {
 
             let _ = client_serve_task.await;
             client_offer_task.abort();
+            host_accept_task.abort();
+            server_link.connection.close(0u32.into(), b"test done");
+            client_link.connection.close(0u32.into(), b"test done");
+            server.close();
+        });
+    }
+
+    #[test]
+    fn compressed_text_and_legacy_raw_file_streams_round_trip_and_reject_trailing_bytes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            generate_identity_pair(dir.path()).unwrap();
+            let server_id = Identity::load(&dir.path().join("server.json")).unwrap();
+            let client_id = Identity::load(&dir.path().join("client.json")).unwrap();
+            let server = Server::bind("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let (server_link, client_link) =
+                tokio::try_join!(server.accept(), connect(addr, &client_id)).unwrap();
+            let (host_shared, host_mock) = make_mock_shared(server_link.connection.clone());
+
+            // 1. Compressed FetchFormat(Text) round-trips through serve_fetch_format
+            //    with real deflate compression (>64 KiB spanning multiple chunks).
+            let repeated_text = "AnyRemote 剪贴板压缩文本测试 line-1234567890\n"
+                .repeat(2400)
+                .into_bytes();
+            host_mock
+                .local_formats
+                .lock()
+                .unwrap()
+                .insert((12, ClipboardFormat::Text), repeated_text.clone());
+
+            // 2. Also stage a local file with both compressible and incompressible regions.
+            let file_path = dir.path().join("mixed.bin");
+            let mut mixed_payload = b"log-entry=ok;status=200;path=/api/v1/items\n".repeat(2000);
+            let mut seed = 0x1234_5678_9ABC_DEF0u64;
+            for _ in 0..70_000 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                mixed_payload.push((seed >> 33) as u8);
+            }
+            fs::write(&file_path, &mixed_payload).unwrap();
+            let (_entries, file_paths) =
+                files::describe_virtual_sources(std::slice::from_ref(&file_path)).unwrap();
+            *host_shared.local_files.lock().unwrap() = Some(LocalOfferTable {
+                generation: 12,
+                file_paths,
+            });
+
+            let host_conn = server_link.connection.clone();
+            let host_for_accept = Arc::clone(&host_shared);
+            let host_accept_task = tokio::spawn(async move {
+                while let Ok(ClientStream::ClipboardSync(mut stream)) =
+                    ClientStream::accept(&host_conn).await
+                {
+                    let shared = Arc::clone(&host_for_accept);
+                    tokio::spawn(async move {
+                        match stream.read_open().await {
+                            Ok(StreamOpen::FetchFormat {
+                                generation,
+                                format,
+                                deflate,
+                            }) => {
+                                let _ = serve_fetch_format(
+                                    &shared, stream, generation, format, deflate,
+                                )
+                                .await;
+                            }
+                            Ok(StreamOpen::FetchFile {
+                                generation,
+                                index,
+                                offset,
+                                deflate,
+                            }) => {
+                                let _ = serve_fetch_file(
+                                    &shared, stream, generation, index, offset, deflate,
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+
+            let fetcher = QuicRemoteFetcher {
+                connection: client_link.connection.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                allowed: Arc::new(AtomicBool::new(true)),
+            };
+            let expected_text = repeated_text.clone();
+            let fetched_text = tokio::task::spawn_blocking(move || {
+                fetcher.fetch_format(12, ClipboardFormat::Text)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fetched_text, expected_text);
+
+            // 3. Rolling-upgrade backward compat: old client requests FetchFile with
+            //    `deflate: false` and receives exact raw bytes + clean FIN.
+            let mut legacy_stream = Stream::open(
+                &client_link.connection,
+                &StreamOpen::FetchFile {
+                    generation: 12,
+                    index: 0,
+                    offset: 1000,
+                    deflate: false,
+                },
+            )
+            .await
+            .unwrap();
+            legacy_stream.send_mut().finish().unwrap();
+            let reply: FetchReply = read_message(legacy_stream.recv_mut()).await.unwrap();
+            assert_eq!(
+                reply,
+                FetchReply::Ok {
+                    size: (mixed_payload.len() - 1000) as u64,
+                    deflate: false,
+                }
+            );
+            let mut raw_back = vec![0u8; mixed_payload.len() - 1000];
+            legacy_stream
+                .recv_mut()
+                .read_exact(&mut raw_back)
+                .await
+                .unwrap();
+            assert!(
+                legacy_stream
+                    .recv_mut()
+                    .read(&mut [0u8; 1])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            legacy_stream.complete();
+            assert_eq!(raw_back, mixed_payload[1000..]);
+
+            // 4. New client requests compressed virtual file (spanning both compressible
+            //    and random chunks) via `open_file_stream` from a non-Tokio thread.
+            let compressed_fetcher = QuicRemoteFetcher {
+                connection: client_link.connection.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                allowed: Arc::new(AtomicBool::new(true)),
+            };
+            let expected_mixed = mixed_payload.clone();
+            let got_mixed = std::thread::spawn(move || {
+                let mut stream = compressed_fetcher.open_file_stream(12, 0, 0).unwrap();
+                let mut out = Vec::new();
+                while let Some(chunk) = stream.next_chunk().unwrap() {
+                    out.extend_from_slice(&chunk);
+                }
+                out
+            })
+            .join()
+            .unwrap();
+            assert_eq!(got_mixed, expected_mixed);
+
             host_accept_task.abort();
             server_link.connection.close(0u32.into(), b"test done");
             client_link.connection.close(0u32.into(), b"test done");

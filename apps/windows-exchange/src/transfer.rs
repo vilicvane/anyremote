@@ -5,11 +5,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use anyremote_session::{
+    chunk_compress::{ChunkCompressor, ChunkDecompressor, read_chunk_frame},
     exchange::{CHUNK, Connection, Direction, Manifest, Request, Status, Stream},
     read_message, write_message,
 };
 use sha2::{Digest, Sha256};
 use std::{
+    io::{Read as _, Write as _},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -19,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, watch},
+    sync::{Semaphore, mpsc, watch},
 };
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
@@ -248,17 +250,145 @@ async fn receive_body(
     Ok(())
 }
 
+async fn send_file_body_compressed(
+    writer: &mut (impl AsyncWrite + Unpin),
+    std_file: std::fs::File,
+    size: u64,
+) -> Result<()> {
+    enum Msg {
+        Frame(Vec<u8>),
+        Digest([u8; 32]),
+    }
+    let (tx, mut rx) = mpsc::channel::<Result<Msg>>(4);
+    let producer = tokio::task::spawn_blocking(move || {
+        let mut file = std_file;
+        let mut digest = Sha256::new();
+        let mut raw_buf = vec![0u8; CHUNK];
+        let mut compressor = ChunkCompressor::new();
+        let mut remaining = size;
+        while remaining > 0 {
+            let count = remaining.min(CHUNK as u64) as usize;
+            if let Err(err) = file.read_exact(&mut raw_buf[..count]) {
+                let _ = tx.blocking_send(Err(err.into()));
+                return;
+            }
+            digest.update(&raw_buf[..count]);
+            match compressor.encode_frame(&raw_buf[..count]) {
+                Ok(frame) => {
+                    if tx.blocking_send(Ok(Msg::Frame(frame))).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    return;
+                }
+            }
+            remaining -= count as u64;
+        }
+        let mut extra = [0u8; 1];
+        match file.read(&mut extra) {
+            Ok(0) => {
+                let hash: [u8; 32] = digest.finalize().into();
+                let _ = tx.blocking_send(Ok(Msg::Digest(hash)));
+            }
+            Ok(_) => {
+                let _ = tx.blocking_send(Err(anyhow::anyhow!("source file grew during transfer")));
+            }
+            Err(err) => {
+                let _ = tx.blocking_send(Err(err.into()));
+            }
+        }
+    });
+
+    let mut sent_digest = false;
+    while let Some(msg) = rx.recv().await {
+        match msg? {
+            Msg::Frame(frame) => progress(writer.write_all(&frame)).await?,
+            Msg::Digest(hash) => {
+                progress(writer.write_all(&hash)).await?;
+                sent_digest = true;
+            }
+        }
+    }
+    let _ = producer.await;
+    ensure!(
+        sent_digest,
+        "compressed file producer exited without digest"
+    );
+    Ok(())
+}
+
+async fn receive_file_body_compressed(
+    reader: &mut (impl AsyncRead + Unpin),
+    std_file: std::fs::File,
+    size: u64,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel::<(u8, usize, Vec<u8>)>(4);
+    let consumer = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let mut file = std_file;
+        let mut digest = Sha256::new();
+        let mut decompressor = ChunkDecompressor::new();
+        while let Some((encoding, expected_raw_len, payload)) = rx.blocking_recv() {
+            let raw = decompressor.decode_frame(encoding, &payload, expected_raw_len)?;
+            digest.update(&raw);
+            file.write_all(&raw)?;
+        }
+        file.flush()?;
+        Ok(digest.finalize().into())
+    });
+
+    let mut remaining = size;
+    while remaining > 0 {
+        let count = remaining.min(CHUNK as u64) as usize;
+        let (encoding, payload) = progress(read_chunk_frame(reader, count)).await?;
+        if tx.send((encoding, count, payload)).await.is_err() {
+            break;
+        }
+        remaining -= count as u64;
+    }
+    drop(tx);
+    let actual_digest = consumer.await??;
+    ensure!(remaining == 0, "compressed file transfer aborted early");
+    let mut expected = [0u8; 32];
+    progress(reader.read_exact(&mut expected)).await?;
+    ensure!(
+        actual_digest == expected,
+        "clipboard content checksum mismatch"
+    );
+    Ok(())
+}
+
 async fn send(
     stream: &mut Stream,
     source: Source,
     scope: &Scope,
     verify: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<()> {
+    let compressed = stream.is_compressed();
     match source {
         Source::Text(text) => {
             let size = text.len() as u64;
             write_message(&mut stream.send, &Manifest::Text { size }).await?;
-            send_body(&mut stream.send, &mut text.as_bytes(), size).await?;
+            if compressed {
+                let (wire, digest) =
+                    tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, [u8; 32])> {
+                        let raw = text.as_bytes();
+                        let digest: [u8; 32] = Sha256::digest(raw).into();
+                        let wire = ChunkCompressor::new().encode_all(raw)?;
+                        Ok((wire, digest))
+                    })
+                    .await??;
+                let mut offset = 0usize;
+                while offset < wire.len() {
+                    let end = (offset + CHUNK).min(wire.len());
+                    progress(stream.send.write_all(&wire[offset..end])).await?;
+                    offset = end;
+                }
+                progress(stream.send.write_all(&digest)).await?;
+            } else {
+                send_body(&mut stream.send, &mut text.as_bytes(), size).await?;
+            }
         }
         Source::Image(image) => {
             let size = image.png.len() as u64;
@@ -280,12 +410,16 @@ async fn send(
             };
             write_message(&mut stream.send, &manifest).await?;
             for file in batch.files {
-                send_body(
-                    &mut stream.send,
-                    &mut tokio::fs::File::from_std(file.file),
-                    file.item.size,
-                )
-                .await?;
+                if compressed {
+                    send_file_body_compressed(&mut stream.send, file.file, file.item.size).await?;
+                } else {
+                    send_body(
+                        &mut stream.send,
+                        &mut tokio::fs::File::from_std(file.file),
+                        file.item.size,
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -298,12 +432,44 @@ async fn send(
 }
 
 async fn receive(stream: &mut Stream) -> Result<Received> {
+    let compressed = stream.is_compressed();
     let manifest: Manifest = progress(read_message(&mut stream.recv)).await?;
     manifest.validate()?;
     let received = match manifest {
         Manifest::Text { size } => {
-            let mut bytes = Vec::with_capacity(size as usize);
-            receive_body(&mut stream.recv, &mut bytes, size).await?;
+            let bytes = if compressed {
+                let total = size as usize;
+                let mut frames = Vec::with_capacity(total.div_ceil(CHUNK));
+                let mut remaining = total;
+                while remaining > 0 {
+                    let count = remaining.min(CHUNK);
+                    let (encoding, payload) =
+                        progress(read_chunk_frame(&mut stream.recv, count)).await?;
+                    frames.push((encoding, count, payload));
+                    remaining -= count;
+                }
+                let mut expected = [0u8; 32];
+                progress(stream.recv.read_exact(&mut expected)).await?;
+                tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let mut decompressor = ChunkDecompressor::new();
+                    let mut out = Vec::with_capacity(total);
+                    for (encoding, count, payload) in frames {
+                        out.extend_from_slice(
+                            &decompressor.decode_frame(encoding, &payload, count)?,
+                        );
+                    }
+                    ensure!(
+                        Sha256::digest(&out)[..] == expected,
+                        "clipboard content checksum mismatch"
+                    );
+                    Ok(out)
+                })
+                .await??
+            } else {
+                let mut bytes = Vec::with_capacity(size as usize);
+                receive_body(&mut stream.recv, &mut bytes, size).await?;
+                bytes
+            };
             let text = String::from_utf8(bytes)?;
             ensure!(
                 !text.contains('\0'),
@@ -342,12 +508,16 @@ async fn receive(stream: &mut Stream) -> Result<Received> {
                 })
                 .await??;
                 batch = next;
-                receive_body(
-                    &mut stream.recv,
-                    &mut tokio::fs::File::from_std(file),
-                    item.size,
-                )
-                .await?;
+                if compressed {
+                    receive_file_body_compressed(&mut stream.recv, file, item.size).await?;
+                } else {
+                    receive_body(
+                        &mut stream.recv,
+                        &mut tokio::fs::File::from_std(file),
+                        item.size,
+                    )
+                    .await?;
+                }
             }
             Received::Files(batch)
         }
@@ -378,6 +548,21 @@ pub async fn client(
     operation: u64,
     action: Action,
 ) -> Result<()> {
+    client_with_compression(
+        connection, exchange, scope, attachment, operation, action, false,
+    )
+    .await
+}
+
+pub async fn client_with_compression(
+    connection: Connection,
+    exchange: Exchange,
+    scope: Scope,
+    attachment: u64,
+    operation: u64,
+    action: Action,
+    compressed: bool,
+) -> Result<()> {
     scope
         .run(async {
             let direction = if matches!(action, Action::PullClipboard) {
@@ -389,7 +574,7 @@ pub async fn client(
                 Action::DropFiles { client_point, .. } => *client_point,
                 _ => None,
             };
-            let mut stream = Stream::open(
+            let mut stream = Stream::open_with_compression(
                 &connection,
                 Request {
                     attachment,
@@ -397,6 +582,7 @@ pub async fn client(
                     direction,
                     drop_client_point,
                 },
+                compressed,
             )
             .await?;
             expect(&mut stream, Status::Ready).await?;

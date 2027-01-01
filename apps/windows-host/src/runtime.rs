@@ -1155,6 +1155,7 @@ impl Runtime {
                                 clipboard_exchange: self.clipboard_exchange.enabled,
                                 clipboard_sync: self.clipboard_exchange.enabled
                                     && !self.diagnostics,
+                                transfer_compression: true,
                                 notifications: self.desktop_authorized,
                                 media_controls: self.desktop_authorized,
                                 window_occlusion: self.authority.allowed(),

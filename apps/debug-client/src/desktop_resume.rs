@@ -282,6 +282,7 @@ mod tests {
                 cursor_shape: true,
                 clipboard_exchange: false,
                 clipboard_sync: false,
+                transfer_compression: false,
                 notifications: false,
                 media_controls: false,
                 window_occlusion: false,

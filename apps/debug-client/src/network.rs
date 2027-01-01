@@ -385,6 +385,8 @@ async fn connected(
     let stream_uac_authorized = Arc::clone(&uac_authorized);
     let control_clipboard_sync = Arc::clone(&clipboard_sync);
     let stream_clipboard_sync = Arc::clone(&clipboard_sync);
+    let transfer_compression = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control_transfer_compression = Arc::clone(&transfer_compression);
     let control_sync_connection = connection.clone();
     let next_passkey_op = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let mut readers = JoinSet::<Result<()>>::new();
@@ -400,10 +402,13 @@ async fn connected(
                     session_id,
                     connection_id,
                     clipboard_sync: sync_supported,
+                    transfer_compression: compression_supported,
                     ..
                 } => {
                     received_epoch.store(*connection_id, std::sync::atomic::Ordering::Release);
                     control_uac_authorized.store(true, std::sync::atomic::Ordering::Release);
+                    control_transfer_compression
+                        .store(*compression_supported, std::sync::atomic::Ordering::Release);
                     session_allowed = true;
                     default_desktop = true;
                     let grant = crate::passkey::NativeGrant::new(
@@ -679,8 +684,9 @@ async fn connected(
                     if exchanges.is_empty() {
                         let conn=link.connection.clone();
                         let native=clipboard.clone();
+                        let compress = transfer_compression.load(std::sync::atomic::Ordering::Acquire);
                         exchanges.spawn(async move {
-                            let result=anyremote_windows_exchange::client(conn,native,scope,attachment,id,action).await.map_err(|e|e.to_string());
+                            let result=anyremote_windows_exchange::client_with_compression(conn,native,scope,attachment,id,action,compress).await.map_err(|e|e.to_string());
                             Incoming::ExchangeFinished{id,connection_id,attachment,result}
                         });
                     } else {

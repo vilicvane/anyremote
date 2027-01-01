@@ -1503,6 +1503,9 @@ pub enum ServerEvent {
         /// Supports automatic bidirectional lazy clipboard sync (`ARC1` streams).
         #[serde(default, skip_serializing_if = "is_false")]
         clipboard_sync: bool,
+        /// Supports `ARX2` per-chunk deflate compression for explicit file and text exchanges.
+        #[serde(default, skip_serializing_if = "is_false")]
+        transfer_compression: bool,
         /// Supports `Command::SetNotificationWatch`, `ActivateNotification`, and `DismissNotification`.
         #[serde(default, skip_serializing_if = "is_false")]
         notifications: bool,

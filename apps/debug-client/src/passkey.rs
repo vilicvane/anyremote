@@ -1,7 +1,8 @@
-//! Per-request local approval for a policy-checked request from an authenticated
-//! Windows session. A grant is created by the local client, never deserialized.
-//! Dropping either the grant or its pending request revokes the operation.
-mod dialog;
+//! Session-bound local Windows WebAuthn forwarding for policy-checked requests
+//! from an authenticated paired host. A grant is created by the local client,
+//! never deserialized. Dropping either the grant or its pending request revokes
+//! the operation.
+mod owner;
 #[cfg(test)]
 mod tests;
 
@@ -40,15 +41,9 @@ pub struct NativeGrant {
     session: u64,
     connection: u64,
     grant: u64,
-    peer: Peer,
     policy: Arc<Policy>,
     last_operation: u64,
     active: Option<(Binding, Option<[u8; 16]>, Arc<Job>)>,
-}
-#[derive(Clone)]
-struct Peer {
-    address: SocketAddr,
-    fingerprint: String,
 }
 
 impl NativeGrant {
@@ -75,10 +70,6 @@ impl NativeGrant {
             session,
             connection,
             grant,
-            peer: Peer {
-                address,
-                fingerprint: peer,
-            },
             policy: Arc::new(policy),
             last_operation: 0,
             active: None,
@@ -114,14 +105,13 @@ impl NativeGrant {
         let job = Arc::new(Job::new()?);
         let worker_job = job.clone();
         let policy = self.policy.clone();
-        let peer = self.peer.clone();
         let remote_cancel = request.cancellation_id();
         let deadline = Instant::now() + Duration::from_millis(request.summary().timeout_ms.into());
         let (send, receive) = oneshot::channel();
         thread::Builder::new()
-            .name("passkey-consent".into())
+            .name("passkey-owner".into())
             .spawn(move || {
-                let result = run(&worker_job, &peer, &policy, binding, request, deadline);
+                let result = run(&worker_job, &policy, binding, request, deadline);
                 drop(slot);
                 let _ = send.send(result);
             })
@@ -250,37 +240,18 @@ impl Job {
 
 fn run(
     job: &Arc<Job>,
-    peer: &Peer,
     policy: &Policy,
     binding: Binding,
     request: Prepared,
     deadline: Instant,
 ) -> Outcome {
-    if job.revoked() {
-        return Err(Reject::Cancelled);
-    }
-    let ui = dialog::Window::new(peer, request.summary())?;
-    execute_with_consent(&ui, job, policy, binding, request, deadline)
-}
-
-fn execute_with_consent(
-    ui: &dialog::Window,
-    job: &Job,
-    policy: &Policy,
-    binding: Binding,
-    request: Prepared,
-    deadline: Instant,
-) -> Outcome {
-    while !job.revoked() && Instant::now() < deadline {
-        match ui.decision() {
-            dialog::Decision::Wait => ui.pump(&[job.handle()], Some(deadline))?,
-            dialog::Decision::Deny => return Err(Reject::Cancelled),
-            dialog::Decision::Allow => break,
-        }
-    }
     if job.revoked() || Instant::now() >= deadline {
         return Err(Reject::Cancelled);
     }
+    // Windows Security itself displays the target RP/account and enforces local
+    // user verification / hardware presence for every ceremony, so we invoke
+    // `webauthn.dll` directly on an invisible owner HWND without a redundant
+    // intermediate AnyRemote confirmation popup.
     let authorized = request.authorize(
         policy,
         Consent::AllowOnce {
@@ -293,33 +264,46 @@ fn execute_with_consent(
     }
     .map_err(|_| Reject::Unsupported)?;
     job.install(operation.cancellation())?;
-    ui.authenticating();
-    let owner = ui.hwnd().0 as usize;
+    let owner = owner::Window::new()?;
+    execute_with_owner(&owner, job, deadline, move |hwnd| {
+        operation.execute(hwnd).map_err(|err| {
+            if err.kind() == anyremote_windows_webauthn::ErrorKind::Cancelled
+                || matches!(
+                    err.hresult().map(|v| v as u32),
+                    Some(0x8009_0036 | 0x8007_04c7)
+                )
+            {
+                Reject::Cancelled
+            } else {
+                Reject::Unsupported
+            }
+        })
+    })
+}
+
+fn execute_with_owner<T: Send + 'static>(
+    owner: &owner::Window,
+    job: &Job,
+    deadline: Instant,
+    call: impl FnOnce(HWND) -> Result<T, Reject> + Send + 'static,
+) -> Result<T, Reject> {
+    if job.revoked() || Instant::now() >= deadline {
+        owner.hide();
+        return Err(Reject::Cancelled);
+    }
+    let hwnd_raw = owner.hwnd().0 as usize;
     let worker = thread::Builder::new()
         .name("passkey-system".into())
-        .spawn(move || {
-            operation.execute(HWND(owner as *mut _)).map_err(|err| {
-                if err.kind() == anyremote_windows_webauthn::ErrorKind::Cancelled
-                    || matches!(
-                        err.hresult().map(|v| v as u32),
-                        Some(0x8009_0036 | 0x8007_04c7)
-                    )
-                {
-                    Reject::Cancelled
-                } else {
-                    Reject::Unsupported
-                }
-            })
-        })
+        .spawn(move || call(HWND(hwnd_raw as *mut _)))
         .map_err(|_| Reject::Unsupported)?;
-    // Keep the owner alive and servicing messages until the native call exits,
-    // including when its reply has already been dropped by the network actor.
+    // Keep the owner HWND alive and servicing STA messages until the native
+    // call exits, even after cancellation or network drop.
     loop {
-        if Instant::now() >= deadline || ui.decision() == dialog::Decision::Deny {
+        if Instant::now() >= deadline {
             job.revoke();
         }
         if job.revoked() {
-            ui.hide();
+            owner.hide();
         }
         if worker.is_finished() {
             let result = worker.join().unwrap_or(Err(Reject::Cancelled));
@@ -329,7 +313,7 @@ fn execute_with_consent(
                 result
             };
         }
-        if ui
+        if owner
             .pump(
                 &[job.handle(), HANDLE(worker.as_raw_handle())],
                 (!job.revoked()).then_some(deadline),
@@ -337,6 +321,7 @@ fn execute_with_consent(
             .is_err()
         {
             job.revoke();
+            owner.hide();
             let _ = worker.join();
             return Err(Reject::Cancelled);
         }

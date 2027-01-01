@@ -186,12 +186,19 @@ pub enum StreamOpen {
     FetchFormat {
         generation: u64,
         format: ClipboardFormat,
+        /// Requests per-64 KiB chunk raw-deflate framing (`chunk_compress`).
+        /// Omitted/false for older peers or already-compressed formats (`Image`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deflate: bool,
     },
     /// On-demand virtual file byte stream for `generation` entry `index` from `offset`.
     FetchFile {
         generation: u64,
         index: u32,
         offset: u64,
+        /// Requests per-64 KiB chunk raw-deflate framing (`chunk_compress`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deflate: bool,
     },
 }
 
@@ -207,6 +214,7 @@ impl StreamOpen {
                 generation,
                 index,
                 offset,
+                ..
             } => {
                 ensure!(*generation != 0, "fetch generation must be nonzero");
                 ensure!(
@@ -223,11 +231,16 @@ impl StreamOpen {
     }
 }
 
-/// Response header written on `FetchFormat` and `FetchFile` streams before raw bytes.
+/// Response header written on `FetchFormat` and `FetchFile` streams before payload bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FetchReply {
-    /// Exact remaining byte length follows directly on the stream, then FIN.
-    Ok { size: u64 },
+    /// Exact remaining uncompressed byte length follows (raw or per-chunk deflate), then FIN.
+    Ok {
+        size: u64,
+        /// True when the following stream uses `chunk_compress` 64 KiB frames.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deflate: bool,
+    },
     /// Requested generation, format, or file is stale, unavailable, or denied.
     Unavailable,
 }
@@ -341,7 +354,14 @@ impl ClientStream {
             .context("client stream magic deadline expired")??;
         match &magic {
             crate::exchange::MAGIC => Ok(Self::Exchange(
-                crate::exchange::Stream::from_accepted_after_magic(send, recv)?,
+                crate::exchange::Stream::from_accepted_after_magic_with_compression(
+                    send, recv, false,
+                )?,
+            )),
+            crate::exchange::MAGIC_V2 => Ok(Self::Exchange(
+                crate::exchange::Stream::from_accepted_after_magic_with_compression(
+                    send, recv, true,
+                )?,
             )),
             MAGIC => Ok(Self::ClipboardSync(Stream::from_accepted(send, recv)?)),
             _ => bail!("unrecognized client stream magic"),
@@ -360,6 +380,7 @@ mod tests {
                 generation: 1,
                 index: 0,
                 offset: 0,
+                deflate: true,
             }),
             crate::transport::BULK_TRANSFER_PRIORITY
         );
@@ -367,6 +388,7 @@ mod tests {
             priority_for_open(&StreamOpen::FetchFormat {
                 generation: 1,
                 format: ClipboardFormat::Image,
+                deflate: false,
             }),
             crate::transport::CLIPBOARD_IMAGE_PRIORITY
         );
@@ -384,6 +406,7 @@ mod tests {
             priority_for_open(&StreamOpen::FetchFormat {
                 generation: 1,
                 format: ClipboardFormat::Text,
+                deflate: true,
             }),
             -8
         );
@@ -490,6 +513,7 @@ mod tests {
         StreamOpen::FetchFormat {
             generation: 1,
             format: ClipboardFormat::Image,
+            deflate: false,
         }
         .validate()
         .unwrap();
@@ -497,6 +521,7 @@ mod tests {
             StreamOpen::FetchFormat {
                 generation: 0,
                 format: ClipboardFormat::Text,
+                deflate: true,
             }
             .validate()
             .is_err()
@@ -506,6 +531,7 @@ mod tests {
                 generation: 1,
                 index: MAX_VIRTUAL_FILES as u32,
                 offset: 0,
+                deflate: true,
             }
             .validate()
             .is_err()
@@ -514,8 +540,43 @@ mod tests {
             generation: 9,
             index: 0,
             offset: 4096,
+            deflate: true,
         }
         .validate()
         .unwrap();
+
+        // Rolling-upgrade serde compatibility: old peers omit `deflate` and ignore unknown fields.
+        let legacy_open: StreamOpen =
+            serde_json::from_str(r#"{"FetchFile":{"generation":3,"index":1,"offset":128}}"#)
+                .unwrap();
+        assert_eq!(
+            legacy_open,
+            StreamOpen::FetchFile {
+                generation: 3,
+                index: 1,
+                offset: 128,
+                deflate: false,
+            }
+        );
+        let legacy_reply: FetchReply = serde_json::from_str(r#"{"Ok":{"size":512}}"#).unwrap();
+        assert_eq!(
+            legacy_reply,
+            FetchReply::Ok {
+                size: 512,
+                deflate: false,
+            }
+        );
+        let raw_reply_json = serde_json::to_string(&FetchReply::Ok {
+            size: 512,
+            deflate: false,
+        })
+        .unwrap();
+        assert!(!raw_reply_json.contains("deflate"));
+        let deflated_reply_json = serde_json::to_string(&FetchReply::Ok {
+            size: 512,
+            deflate: true,
+        })
+        .unwrap();
+        assert!(deflated_reply_json.contains("\"deflate\":true"));
     }
 }

@@ -243,3 +243,126 @@ fn user_cancellation_before_commit_prevents_publication_after_commit_it_waits_fo
     committed.revoke();
     assert!(*committed.signal.borrow());
 }
+
+#[tokio::test]
+async fn compressed_arx2_round_trips_files_text_and_empty_files_with_uncompressed_sha256()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    anyremote_session::generate_identity_pair(dir.path())?;
+    let endpoint = Server::bind(
+        "127.0.0.1:0".parse()?,
+        &Identity::load(&dir.path().join("server.json"))?,
+    )?;
+    let identity = Identity::load(&dir.path().join("client.json"))?;
+    let (host, viewer) = tokio::try_join!(
+        endpoint.accept(),
+        anyremote_session::connect(endpoint.local_addr()?, &identity)
+    )?;
+
+    let folder = dir.path().join("arx2_dir");
+    std::fs::create_dir(&folder)?;
+    let big_log = "2027-01-01 INFO anyremote compressed file transfer test 测试日志\n"
+        .repeat(2500)
+        .into_bytes();
+    let mut random_bin = Vec::with_capacity(80_000);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..80_000 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        random_bin.push((seed >> 33) as u8);
+    }
+    std::fs::write(folder.join("log.txt"), &big_log)?;
+    std::fs::write(folder.join("random.bin"), &random_bin)?;
+    std::fs::write(folder.join("empty.txt"), b"")?;
+    let batch = files::sources(vec![folder])?;
+    let long_text = "压缩剪贴板正文 payload 0123456789\n".repeat(3000);
+    let expected_text = long_text.clone();
+    let expected_log = big_log.clone();
+    let expected_random = random_bin.clone();
+
+    let run_server = async {
+        // 1. ARX2 compressed files push
+        let mut s1 = Stream::accept(&host.connection).await?;
+        let r1 = s1.request().await?;
+        ensure!(r1.operation == 10 && s1.is_compressed());
+        write_message(&mut s1.send, &Status::Ready).await?;
+        let Received::Files(staged) = receive(&mut s1).await? else {
+            anyhow::bail!("expected Received::Files");
+        };
+        let root = &staged.paths[0];
+        ensure!(std::fs::read(root.join("log.txt"))? == expected_log);
+        ensure!(std::fs::read(root.join("random.bin"))? == expected_random);
+        ensure!(std::fs::read(root.join("empty.txt"))?.is_empty());
+        ack(&mut s1, Status::Done).await?;
+        s1.complete();
+
+        // 2. ARX2 compressed text push
+        let mut s2 = Stream::accept(&host.connection).await?;
+        let r2 = s2.request().await?;
+        ensure!(r2.operation == 11 && s2.is_compressed());
+        write_message(&mut s2.send, &Status::Ready).await?;
+        let Received::Text(got_text) = receive(&mut s2).await? else {
+            anyhow::bail!("expected Received::Text");
+        };
+        ensure!(got_text == expected_text);
+        ack(&mut s2, Status::Done).await?;
+        s2.complete();
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let run_client = async {
+        let mut c1 = Stream::open_with_compression(
+            &viewer.connection,
+            Request {
+                attachment: 7,
+                operation: 10,
+                direction: Direction::Push,
+                drop_client_point: None,
+            },
+            true,
+        )
+        .await?;
+        expect(&mut c1, Status::Ready).await?;
+        send(
+            &mut c1,
+            Source::Files(batch),
+            &Scope::default(),
+            async || Ok(()),
+        )
+        .await?;
+        expect(&mut c1, Status::Done).await?;
+        c1.end().await?;
+        c1.complete();
+
+        let mut c2 = Stream::open_with_compression(
+            &viewer.connection,
+            Request {
+                attachment: 7,
+                operation: 11,
+                direction: Direction::Push,
+                drop_client_point: None,
+            },
+            true,
+        )
+        .await?;
+        expect(&mut c2, Status::Ready).await?;
+        send(
+            &mut c2,
+            Source::Text(long_text),
+            &Scope::default(),
+            async || Ok(()),
+        )
+        .await?;
+        expect(&mut c2, Status::Done).await?;
+        c2.end().await?;
+        c2.complete();
+        Ok::<(), anyhow::Error>(())
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(run_server, run_client)
+    })
+    .await??;
+    Ok(())
+}

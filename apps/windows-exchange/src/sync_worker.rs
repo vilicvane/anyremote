@@ -221,6 +221,7 @@ fn read_frame<T: IpcMessage>(reader: &mut impl Read) -> Result<Option<(T, Vec<u8
 #[derive(Default)]
 pub(crate) struct MockBackendState {
     pub(crate) applied_offers: Mutex<Vec<ClipboardOffer>>,
+    pub(crate) local_formats: Mutex<HashMap<(u64, ClipboardFormat), Vec<u8>>>,
     pub(crate) clear_count: AtomicU64,
     pub(crate) shut_down: AtomicBool,
 }
@@ -287,7 +288,13 @@ impl ClipboardSyncBackend {
             Self::InProcess(native) => native.read_local_format(generation, format),
             Self::MediumWorker(proxy) => proxy.read_local_format(generation, format),
             #[cfg(test)]
-            Self::Mock(_) => bail!("mock backend"),
+            Self::Mock(state) => state
+                .local_formats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(generation, format))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("mock backend missing format")),
         }
     }
 
