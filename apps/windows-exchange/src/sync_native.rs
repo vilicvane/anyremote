@@ -37,12 +37,20 @@ use windows::{
     core::w,
 };
 
+const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 
 const WM_SYNC_COMMAND: u32 = WM_APP + 61;
+const LOCAL_RAW_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum RawLocalFormat {
+    Ready(Vec<u8>),
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
 
 /// Events emitted by the STA clipboard thread when the local OS clipboard
 /// changes due to a real local application (never our own remote mirror).
@@ -62,7 +70,8 @@ enum StaCommand {
     ReadLocalFormat {
         generation: u64,
         format: ClipboardFormat,
-        reply: mpsc::SyncSender<Result<Vec<u8>>>,
+        dib_only: bool,
+        reply: mpsc::SyncSender<Result<RawLocalFormat>>,
     },
     Shutdown,
 }
@@ -132,13 +141,39 @@ impl NativeClipboardSync {
         generation: u64,
         format: ClipboardFormat,
     ) -> Result<Vec<u8>> {
+        let raw = self.read_local_raw(generation, format, false)?;
+        match raw {
+            RawLocalFormat::Ready(bytes) => Ok(bytes),
+            RawLocalFormat::Png(raw_png) => match image_codec::decode_png(&raw_png) {
+                Ok(img) => Ok(img.png),
+                Err(png_err) => {
+                    crate::diag!(
+                        "clipboard_sync local PNG decode failed gen={generation}; falling back to DIB: {png_err:#}"
+                    );
+                    match self.read_local_raw(generation, format, true)? {
+                        RawLocalFormat::Dib(raw_dib) => Ok(image_codec::decode_dib(&raw_dib)?.png),
+                        _ => Err(png_err),
+                    }
+                }
+            },
+            RawLocalFormat::Dib(raw_dib) => Ok(image_codec::decode_dib(&raw_dib)?.png),
+        }
+    }
+
+    fn read_local_raw(
+        &self,
+        generation: u64,
+        format: ClipboardFormat,
+        dib_only: bool,
+    ) -> Result<RawLocalFormat> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.post(StaCommand::ReadLocalFormat {
             generation,
             format,
+            dib_only,
             reply: tx,
         });
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(LOCAL_RAW_READ_TIMEOUT)
             .context("local clipboard read timed out")?
     }
 
@@ -172,6 +207,7 @@ impl Drop for NativeClipboardSync {
 #[derive(Clone, Copy)]
 struct FormatAtoms {
     png: u32,
+    image_png: u32,
     html: u32,
     rtf: u32,
     exclude_monitor: u32,
@@ -185,6 +221,7 @@ impl FormatAtoms {
         // SAFETY: static wide format literals return session-stable clipboard format atoms.
         unsafe {
             let png = RegisterClipboardFormatW(w!("PNG"));
+            let image_png = RegisterClipboardFormatW(w!("image/png"));
             let html = RegisterClipboardFormatW(w!("HTML Format"));
             let rtf = RegisterClipboardFormatW(w!("Rich Text Format"));
             let exclude_monitor =
@@ -198,6 +235,7 @@ impl FormatAtoms {
             );
             Ok(Self {
                 png,
+                image_png,
                 html,
                 rtf,
                 exclude_monitor,
@@ -217,11 +255,12 @@ struct StaState {
     events: tokio_mpsc::Sender<LocalClipboardEvent>,
     local_generation: u64,
     our_seq: Option<u32>,
+    last_local_seq: Option<u32>,
     active_remote_offer: Option<ClipboardOffer>,
     current_ole: Option<IDataObject>,
     /// Cache fetched PNG for the active remote offer generation so a target app
-    /// requesting both `PNG` and `CF_DIBV5` in one paste only fetches once.
-    cached_image: Option<(u64, Vec<u8>)>,
+    /// requesting `PNG`, `CF_DIBV5`, and `CF_DIB` in one paste only fetches once.
+    cached_image: Option<(u64, Arc<Vec<u8>>)>,
     /// True while this STA thread is actively replacing or clearing its own
     /// clipboard ownership via `EmptyClipboard` / `OleSetClipboard`. Prevents
     /// synchronous `WM_DESTROYCLIPBOARD` / `WM_CLIPBOARDUPDATE` callbacks from
@@ -339,6 +378,7 @@ fn run_sta_loop(
             events,
             local_generation: 0,
             our_seq: None,
+            last_local_seq: None,
             active_remote_offer: None,
             current_ole: None,
             cached_image: None,
@@ -440,9 +480,10 @@ fn drain_commands() {
             StaCommand::ReadLocalFormat {
                 generation,
                 format,
+                dib_only,
                 reply,
             } => {
-                let result = read_local_format(generation, format);
+                let result = read_local_raw_on_sta(generation, format, dib_only);
                 let _ = reply.send(result);
             }
             StaCommand::Shutdown => {
@@ -475,7 +516,7 @@ fn render_delayed_format(win_format: u32) {
         let atoms = state.atoms;
         let logical = if win_format == CF_UNICODETEXT {
             ClipboardFormat::Text
-        } else if win_format == atoms.png || win_format == CF_DIBV5 {
+        } else if win_format == atoms.png || win_format == CF_DIBV5 || win_format == CF_DIB {
             ClipboardFormat::Image
         } else if win_format == atoms.html {
             ClipboardFormat::Html
@@ -492,7 +533,7 @@ fn render_delayed_format(win_format: u32) {
                 .cached_image
                 .as_ref()
                 .filter(|(cached_gen, _)| *cached_gen == offer.generation)
-                .map(|(_, png)| png.clone())
+                .map(|(_, png)| Arc::clone(png))
         } else {
             None
         };
@@ -509,11 +550,17 @@ fn render_delayed_format(win_format: u32) {
         return;
     };
 
-    let raw_bytes = match cached_png {
+    let raw_bytes: Arc<Vec<u8>> = match cached_png {
         Some(png) => png,
         None => {
-            let Ok(bytes) = fetcher.fetch_format(generation, logical) else {
-                return;
+            let bytes = match fetcher.fetch_format(generation, logical) {
+                Ok(bytes) => Arc::new(bytes),
+                Err(err) => {
+                    crate::diag!(
+                        "clipboard_sync render_delayed_format fetch failed gen={generation} win_fmt={win_format} fmt={logical:?}: {err:#}"
+                    );
+                    return;
+                }
             };
             if logical == ClipboardFormat::Image {
                 STA_STATE.with(|slot| {
@@ -523,7 +570,7 @@ fn render_delayed_format(win_format: u32) {
                             .as_ref()
                             .is_some_and(|o| o.generation == generation)
                     {
-                        state.cached_image = Some((generation, bytes.clone()));
+                        state.cached_image = Some((generation, Arc::clone(&bytes)));
                     }
                 });
             }
@@ -533,7 +580,8 @@ fn render_delayed_format(win_format: u32) {
 
     let win_bytes = match logical {
         ClipboardFormat::Text => {
-            let Ok(text) = String::from_utf8(raw_bytes) else {
+            let Ok(text) = std::str::from_utf8(&raw_bytes) else {
+                crate::diag!("clipboard_sync render_delayed_format invalid UTF-8 gen={generation}");
                 return;
             };
             if text.contains('\0') {
@@ -546,21 +594,37 @@ fn render_delayed_format(win_format: u32) {
         }
         ClipboardFormat::Image => {
             if win_format == atoms.png {
-                raw_bytes
-            } else if win_format == CF_DIBV5 {
-                let Ok(img) = image_codec::decode_png(&raw_bytes) else {
-                    return;
+                raw_bytes.as_ref().clone()
+            } else if win_format == CF_DIBV5 || win_format == CF_DIB {
+                let img = match image_codec::decode_png(&raw_bytes) {
+                    Ok(img) => img,
+                    Err(err) => {
+                        crate::diag!(
+                            "clipboard_sync render_delayed_format decode_png failed gen={generation} win_fmt={win_format}: {err:#}"
+                        );
+                        return;
+                    }
                 };
-                let Ok(dibv5) = image_codec::encode_dibv5(img.width, img.height, &img.rgba) else {
-                    return;
+                let encoded = if win_format == CF_DIBV5 {
+                    image_codec::encode_dibv5(img.width, img.height, &img.rgba)
+                } else {
+                    image_codec::encode_dib(img.width, img.height, &img.rgba)
                 };
-                dibv5
+                match encoded {
+                    Ok(dib) => dib,
+                    Err(err) => {
+                        crate::diag!(
+                            "clipboard_sync render_delayed_format encode_dib failed gen={generation} win_fmt={win_format}: {err:#}"
+                        );
+                        return;
+                    }
+                }
             } else {
                 return;
             }
         }
         ClipboardFormat::Html | ClipboardFormat::Rtf => {
-            let mut out = raw_bytes;
+            let mut out = raw_bytes.as_ref().clone();
             if out.last() != Some(&0) {
                 out.push(0);
             }
@@ -568,14 +632,24 @@ fn render_delayed_format(win_format: u32) {
         }
     };
 
-    if let Ok(mem) = alloc_moveable(&win_bytes) {
-        // SAFETY: inside `WM_RENDERFORMAT`, Windows already holds the clipboard open
-        // for the requesting app. Do NOT call `OpenClipboard` or `CloseClipboard`.
-        // Ownership of `mem` transfers to User32 on success.
-        unsafe {
-            if SetClipboardData(win_format, Some(HANDLE(mem.0))).is_err() {
-                let _ = GlobalFree(Some(mem));
+    match alloc_moveable(&win_bytes) {
+        Ok(mem) => {
+            // SAFETY: inside `WM_RENDERFORMAT`, Windows already holds the clipboard open
+            // for the requesting app. Do NOT call `OpenClipboard` or `CloseClipboard`.
+            // Ownership of `mem` transfers to User32 on success.
+            unsafe {
+                if let Err(err) = SetClipboardData(win_format, Some(HANDLE(mem.0))) {
+                    let _ = GlobalFree(Some(mem));
+                    crate::diag!(
+                        "clipboard_sync SetClipboardData failed in WM_RENDERFORMAT gen={generation} win_fmt={win_format}: {err}"
+                    );
+                }
             }
+        }
+        Err(err) => {
+            crate::diag!(
+                "clipboard_sync alloc_moveable failed in WM_RENDERFORMAT gen={generation} win_fmt={win_format}: {err:#}"
+            );
         }
     }
 }
@@ -605,19 +679,45 @@ impl Drop for OpenedClipboard {
     }
 }
 
-const OPEN_CLIPBOARD_BACKOFF_MS: [u64; 8] = [0, 2, 4, 8, 16, 32, 64, 128];
+const OPEN_CLIPBOARD_BACKOFF_MS: [u32; 11] = [0, 4, 8, 16, 32, 64, 128, 200, 250, 300, 500];
 
-fn open_clipboard_retry(hwnd: HWND, expected_seq: Option<u32>) -> Result<OpenedClipboard> {
+/// Waits up to `delay_ms` on the STA thread while dispatching inbound
+/// cross-thread `QS_SENDMESSAGE` calls (`WM_RENDERFORMAT`, `WM_DESTROYCLIPBOARD`,
+/// STA COM RPC) without dequeuing posted messages. This prevents an AB-BA stall
+/// when another process holds `OpenClipboard` waiting on our `WM_RENDERFORMAT`.
+fn wait_pumping_sent_messages(delay_ms: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(delay_ms));
+    loop {
+        // SAFETY: `PM_NOREMOVE | PM_QS_SENDMESSAGE` dispatches inbound sent
+        // messages on this STA thread without removing queued posted messages.
+        unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_ms = remaining.as_millis().min(u128::from(delay_ms)) as u32;
+        if wait_ms == 0 {
+            break;
+        }
+        // SAFETY: sleeps on this STA thread until `wait_ms` elapses or an
+        // inbound `QS_SENDMESSAGE` arrives.
+        let woken = unsafe {
+            MsgWaitForMultipleObjectsEx(None, wait_ms, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE)
+        };
+        if woken == WAIT_TIMEOUT {
+            break;
+        }
+    }
+}
+
+fn open_clipboard_retry(hwnd: HWND) -> Result<OpenedClipboard> {
     let mut last_err = None;
     for &delay_ms in &OPEN_CLIPBOARD_BACKOFF_MS {
         if delay_ms > 0 {
-            thread::sleep(Duration::from_millis(delay_ms));
-            if let Some(seq) = expected_seq {
-                // SAFETY: read-only sequence counter query for supersession check.
-                if unsafe { GetClipboardSequenceNumber() } != seq {
-                    bail!("clipboard sequence superseded while waiting to open clipboard");
-                }
-            }
+            wait_pumping_sent_messages(delay_ms);
         }
         // SAFETY: opens session clipboard associated with our live message-only HWND.
         match unsafe { OpenClipboard(Some(hwnd)) } {
@@ -677,6 +777,7 @@ fn apply_remote_offer(offer: ClipboardOffer) {
         state.publishing = true;
         state.active_remote_offer = None;
         state.cached_image = None;
+        state.last_local_seq = None;
         let old_ole = state.current_ole.take();
         Some((state.hwnd, state.atoms, Arc::clone(&state.fetcher), old_ole))
     });
@@ -687,25 +788,40 @@ fn apply_remote_offer(offer: ClipboardOffer) {
     drop(old_ole);
 
     if !offer.files.is_empty() {
-        let Ok(obj) = virtual_files::create_virtual_files_data_object(
+        let obj = match virtual_files::create_virtual_files_data_object(
             offer.generation,
             offer.files.clone(),
             fetcher,
-        ) else {
-            return;
+        ) {
+            Ok(obj) => obj,
+            Err(err) => {
+                crate::diag!(
+                    "clipboard_sync apply_remote_offer virtual_files failed gen={}: {err:#}",
+                    offer.generation
+                );
+                return;
+            }
         };
         // SAFETY: publishes COM `IDataObject` on this STA thread's clipboard without
         // holding any `STA_STATE` borrow (Win32/OLE may synchronously re-enter WndProc).
-        if unsafe { OleSetClipboard(&obj) }.is_ok() {
-            // SAFETY: read-only sequence counter query.
-            let seq = unsafe { GetClipboardSequenceNumber() };
-            STA_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.our_seq = Some(seq);
-                    state.current_ole = Some(obj);
-                    state.active_remote_offer = Some(offer);
-                }
-            });
+        match unsafe { OleSetClipboard(&obj) } {
+            Ok(()) => {
+                // SAFETY: read-only sequence counter query.
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                STA_STATE.with(|slot| {
+                    if let Some(state) = slot.borrow_mut().as_mut() {
+                        state.our_seq = Some(seq);
+                        state.current_ole = Some(obj);
+                        state.active_remote_offer = Some(offer);
+                    }
+                });
+            }
+            Err(err) => {
+                crate::diag!(
+                    "clipboard_sync OleSetClipboard failed gen={}: {err}",
+                    offer.generation
+                );
+            }
         }
         return;
     }
@@ -714,17 +830,24 @@ fn apply_remote_offer(offer: ClipboardOffer) {
     // `OpenClipboard` / `EmptyClipboard` / `SetClipboardData` / `CloseClipboard`
     // because `EmptyClipboard` synchronously dispatches `WM_DESTROYCLIPBOARD` to
     // `sync_wnd_proc` whenever `hwnd` already owns the clipboard.
-    let _open = match open_clipboard_retry(hwnd, None) {
+    let _open = match open_clipboard_retry(hwnd) {
         Ok(open) => open,
         Err(err) => {
-            eprintln!("clipboard sync apply_remote_offer skipped: {err:#}");
+            crate::diag!(
+                "clipboard_sync apply_remote_offer skipped gen={}: {err:#}",
+                offer.generation
+            );
             return;
         }
     };
     // SAFETY: holds open clipboard owned by `hwnd`; passing `None` registers
     // delayed-rendering placeholders resolved on demand in `WM_RENDERFORMAT`.
     unsafe {
-        if EmptyClipboard().is_err() {
+        if let Err(err) = EmptyClipboard() {
+            crate::diag!(
+                "clipboard_sync EmptyClipboard failed gen={}: {err}",
+                offer.generation
+            );
             return;
         }
         for format in &offer.formats {
@@ -735,6 +858,7 @@ fn apply_remote_offer(offer: ClipboardOffer) {
                 ClipboardFormat::Image => {
                     let _ = SetClipboardData(atoms.png, None);
                     let _ = SetClipboardData(CF_DIBV5, None);
+                    let _ = SetClipboardData(CF_DIB, None);
                 }
                 ClipboardFormat::Html => {
                     let _ = SetClipboardData(atoms.html, None);
@@ -768,6 +892,7 @@ fn clear_remote_if_owned() {
         state.publishing = true;
         state.active_remote_offer = None;
         state.cached_image = None;
+        state.last_local_seq = None;
         let old_ole = state.current_ole.take();
         Some((state.hwnd, old_ole))
     });
@@ -802,7 +927,7 @@ fn clear_remote_if_owned() {
     // without holding any `STA_STATE` borrow across `EmptyClipboard` (`WM_DESTROYCLIPBOARD`).
     let new_seq = unsafe {
         if GetClipboardOwner() == Ok(hwnd)
-            && let Ok(_open) = open_clipboard_retry(hwnd, None)
+            && let Ok(_open) = open_clipboard_retry(hwnd)
         {
             let _ = EmptyClipboard();
             drop(_open);
@@ -821,12 +946,16 @@ fn clear_remote_if_owned() {
 }
 
 fn handle_clipboard_update() {
-    // SAFETY: read-only sequence counter query for echo suppression.
+    // SAFETY: read-only sequence counter query for fast echo/duplicate suppression.
     let seq = unsafe { GetClipboardSequenceNumber() };
     let snap = STA_STATE.with(|slot| {
         let guard = slot.borrow();
         let state = guard.as_ref()?;
-        if state.shutting_down || state.publishing || state.our_seq == Some(seq) {
+        if state.shutting_down
+            || state.publishing
+            || state.our_seq == Some(seq)
+            || state.last_local_seq == Some(seq)
+        {
             return None;
         }
         Some((
@@ -845,28 +974,39 @@ fn handle_clipboard_update() {
         return;
     }
 
-    // A real local application updated the clipboard. Clear any active remote state
-    // and drop retired COM references outside the `RefCell` borrow.
-    let retired_ole = STA_STATE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let state = guard.as_mut()?;
-        state.active_remote_offer = None;
-        state.cached_image = None;
-        state.our_seq = None;
-        state.current_ole.take()
-    });
-    drop(retired_ole);
-
-    let _open = match open_clipboard_retry(hwnd, Some(seq)) {
+    // Open the clipboard BEFORE wiping `active_remote_offer`, pumping inbound
+    // `QS_SENDMESSAGE` across retries and never bailing prematurely when a
+    // sibling listener (`cbdhsvc`) renders a delayed format and bumps `seq`.
+    let _open = match open_clipboard_retry(hwnd) {
         Ok(open) => open,
         Err(err) => {
-            // SAFETY: read-only sequence counter check to avoid logging superseded updates.
-            if unsafe { GetClipboardSequenceNumber() } == seq {
-                eprintln!("clipboard sync handle_clipboard_update skipped: {err:#}");
-            }
+            crate::diag!("clipboard_sync handle_clipboard_update skipped seq={seq}: {err:#}");
             return;
         }
     };
+
+    // SAFETY: read-only sequence counter query while clipboard is open.
+    let actual_seq = unsafe { GetClipboardSequenceNumber() };
+    let current_ole_after = STA_STATE.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref()?;
+        if state.shutting_down
+            || state.publishing
+            || state.our_seq == Some(actual_seq)
+            || state.last_local_seq == Some(actual_seq)
+        {
+            return None;
+        }
+        Some(state.current_ole.clone())
+    });
+    let Some(current_ole_after) = current_ole_after else {
+        return;
+    };
+    let still_ours_after = owns_clipboard(hwnd, current_ole_after.as_ref());
+    drop(current_ole_after);
+    if still_ours_after {
+        return;
+    }
 
     // Enumerate format IDs ONLY without calling GetClipboardData on large payloads.
     let mut available = Vec::new();
@@ -888,50 +1028,88 @@ fn handle_clipboard_update() {
         return;
     }
 
+    // Confirmed external local application update: retire any active remote
+    // state outside the `RefCell` borrow and record `actual_seq` for dedup.
+    let retired_ole = STA_STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        state.active_remote_offer = None;
+        state.cached_image = None;
+        state.our_seq = None;
+        state.last_local_seq = Some(actual_seq);
+        state.current_ole.take()
+    });
+    drop(retired_ole);
+
     // Respect password manager & Windows Clipboard History privacy markers.
-    if is_excluded_clipboard(&available, &atoms) {
+    if let Some(reason) = excluded_clipboard_reason(&available, &atoms) {
         drop(_open);
+        crate::diag!(
+            "clipboard_sync local_update excluded seq={actual_seq} reason={reason} formats_count={}",
+            available.len()
+        );
         let _ = events.try_send(LocalClipboardEvent::Cleared);
         return;
     }
 
-    // Check files (`CF_HDROP`) first — collect metadata ONLY (zero file bytes read!).
-    if available.contains(&CF_HDROP) {
-        let hdrop_paths = read_hdrop_paths();
-        drop(_open);
-        if let Ok(raw_paths) = hdrop_paths
-            && let Ok((entries, file_paths)) = files::describe_virtual_sources(&raw_paths)
-            && !entries.is_empty()
-        {
-            let generation = next_local_generation();
-            if let Some(generation) = generation {
-                let offer = ClipboardOffer {
-                    generation,
-                    formats: Vec::new(),
-                    files: entries,
-                };
-                if offer.validate().is_ok() {
-                    let _ = events.try_send(LocalClipboardEvent::Offer { offer, file_paths });
-                    return;
+    let has_image = available.contains(&atoms.png)
+        || (atoms.image_png != 0 && available.contains(&atoms.image_png))
+        || available.contains(&CF_DIBV5)
+        || available.contains(&CF_DIB)
+        || available.contains(&CF_BITMAP);
+
+    // Check `CF_HDROP` metadata while clipboard is open, then release the
+    // clipboard lock before inspecting filesystem metadata.
+    let hdrop_result = if available.contains(&CF_HDROP) {
+        Some(read_hdrop_paths())
+    } else {
+        None
+    };
+    drop(_open);
+
+    if let Some(hdrop_paths) = hdrop_result {
+        match hdrop_paths.and_then(|raw| files::describe_virtual_sources(&raw)) {
+            Ok((entries, file_paths)) if !entries.is_empty() => {
+                // Screenshot tools and chat apps often write pixel data alongside
+                // a single temp/auto-saved image path in `CF_HDROP`; Explorer
+                // never places image formats when copying files. Prefer `Image`
+                // so pasting screenshots into browsers/editors/chat apps works.
+                let single_file_with_image = has_image && entries.len() == 1 && !entries[0].is_dir;
+                if single_file_with_image {
+                    crate::diag!(
+                        "clipboard_sync local_update seq={actual_seq} single_file_hdrop+image -> preferring Image"
+                    );
+                } else {
+                    if let Some(generation) = next_local_generation() {
+                        let offer = ClipboardOffer {
+                            generation,
+                            formats: Vec::new(),
+                            files: entries,
+                        };
+                        if offer.validate().is_ok() {
+                            let _ =
+                                events.try_send(LocalClipboardEvent::Offer { offer, file_paths });
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
                 }
-            } else {
-                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                crate::diag!(
+                    "clipboard_sync local_update hdrop rejected seq={actual_seq} has_image={has_image}: {err:#}"
+                );
             }
         }
-        let _ = events.try_send(LocalClipboardEvent::Cleared);
-        return;
     }
-
-    drop(_open);
 
     let mut formats = Vec::new();
     if available.contains(&CF_UNICODETEXT) {
         formats.push(ClipboardFormat::Text);
     }
-    if available.contains(&atoms.png)
-        || available.contains(&CF_DIBV5)
-        || available.contains(&CF_DIB)
-    {
+    if has_image {
         formats.push(ClipboardFormat::Image);
     }
     if available.contains(&atoms.html) {
@@ -972,7 +1150,14 @@ fn next_local_generation() -> Option<u64> {
     })
 }
 
-fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>> {
+/// Copies only raw clipboard bytes on the STA thread and immediately releases
+/// the session clipboard lock; expensive PNG/DIB decoding and re-encoding run
+/// off the STA thread on the caller's blocking worker.
+fn read_local_raw_on_sta(
+    generation: u64,
+    format: ClipboardFormat,
+    dib_only: bool,
+) -> Result<RawLocalFormat> {
     let snap = STA_STATE.with(|slot| {
         let guard = slot.borrow();
         let state = guard.as_ref()?;
@@ -992,7 +1177,7 @@ fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>
         generation == local_generation && !ours,
         "requested clipboard generation is stale"
     );
-    let _open = open_clipboard_retry(hwnd, None)?;
+    let _open = open_clipboard_retry(hwnd)?;
 
     // SAFETY: reads requested format from open clipboard with strict size bounds,
     // without holding any `STA_STATE` borrow across reentrant delayed-render fetches.
@@ -1016,24 +1201,27 @@ fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>
                     text.len() as u64 <= MAX_TEXT_BYTES && !text.contains('\0'),
                     "clipboard text exceeds limit"
                 );
-                Ok(text.into_bytes())
+                Ok(RawLocalFormat::Ready(text.into_bytes()))
             }
             ClipboardFormat::Image => {
-                if let Ok(raw) = read_global_bytes(atoms.png, MAX_IMAGE_BYTES as usize)
-                    && image_codec::decode_png(&raw).is_ok()
-                {
-                    return Ok(raw);
-                }
-                let max_dib = (anyremote_session::exchange::MAX_IMAGE_PIXELS_RGBA as usize)
-                    .saturating_add(4096);
-                for dib_fmt in [CF_DIBV5, CF_DIB] {
-                    if let Ok(raw) = read_global_bytes(dib_fmt, max_dib)
-                        && let Ok(img) = image_codec::decode_dib(&raw)
-                    {
-                        return Ok(img.png);
+                if !dib_only {
+                    for png_fmt in [atoms.png, atoms.image_png] {
+                        if png_fmt != 0
+                            && let Ok(raw) = read_global_bytes(png_fmt, MAX_IMAGE_BYTES as usize)
+                            && let Ok(exact_len) = image_codec::exact_png_len(&raw)
+                        {
+                            return Ok(RawLocalFormat::Png(raw[..exact_len].to_vec()));
+                        }
                     }
                 }
-                bail!("clipboard contains no decodable image")
+                let max_dib = (anyremote_session::exchange::MAX_IMAGE_PIXELS_RGBA as usize)
+                    .saturating_add(16 * 1024 * 1024);
+                for dib_fmt in [CF_DIBV5, CF_DIB] {
+                    if let Ok(raw) = read_global_bytes(dib_fmt, max_dib) {
+                        return Ok(RawLocalFormat::Dib(raw));
+                    }
+                }
+                bail!("clipboard contains no readable image format")
             }
             ClipboardFormat::Html => {
                 let mut raw = read_global_bytes(atoms.html, MAX_RICH_BYTES as usize)?;
@@ -1041,7 +1229,7 @@ fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>
                     raw.truncate(nul);
                 }
                 ensure!(!raw.is_empty(), "empty HTML clipboard payload");
-                Ok(raw)
+                Ok(RawLocalFormat::Ready(raw))
             }
             ClipboardFormat::Rtf => {
                 let mut raw = read_global_bytes(atoms.rtf, MAX_RICH_BYTES as usize)?;
@@ -1049,17 +1237,18 @@ fn read_local_format(generation: u64, format: ClipboardFormat) -> Result<Vec<u8>
                     raw.truncate(nul);
                 }
                 ensure!(!raw.is_empty(), "empty RTF clipboard payload");
-                Ok(raw)
+                Ok(RawLocalFormat::Ready(raw))
             }
         }
     }
 }
 
-fn is_excluded_clipboard(available: &[u32], atoms: &FormatAtoms) -> bool {
-    if (atoms.exclude_monitor != 0 && available.contains(&atoms.exclude_monitor))
-        || (atoms.viewer_ignore != 0 && available.contains(&atoms.viewer_ignore))
-    {
-        return true;
+fn excluded_clipboard_reason(available: &[u32], atoms: &FormatAtoms) -> Option<&'static str> {
+    if atoms.exclude_monitor != 0 && available.contains(&atoms.exclude_monitor) {
+        return Some("ExcludeClipboardContentFromMonitorProcessing");
+    }
+    if atoms.viewer_ignore != 0 && available.contains(&atoms.viewer_ignore) {
+        return Some("ClipboardViewerIgnore");
     }
     if atoms.can_include_history != 0 && available.contains(&atoms.can_include_history) {
         // SAFETY: reads tiny 4-byte DWORD flag from currently open clipboard.
@@ -1067,10 +1256,10 @@ fn is_excluded_clipboard(available: &[u32], atoms: &FormatAtoms) -> bool {
             && raw.len() >= 4
             && u32::from_le_bytes(raw[..4].try_into().unwrap()) == 0
         {
-            return true;
+            return Some("CanIncludeInClipboardHistory=0");
         }
     }
-    false
+    None
 }
 
 fn read_hdrop_paths() -> Result<Vec<PathBuf>> {
@@ -1172,9 +1361,10 @@ mod tests {
                     events: tx,
                     local_generation: 0,
                     our_seq: None,
+                    last_local_seq: None,
                     active_remote_offer: Some(offer.clone()),
                     current_ole: None,
-                    cached_image: Some((42, vec![1, 2, 3])),
+                    cached_image: Some((42, Arc::new(vec![1, 2, 3]))),
                     publishing: true,
                     shutting_down: false,
                 });

@@ -972,6 +972,45 @@ impl MediaStream {
             matches!(self.video_tier, VideoTier::Background | VideoTier::Occluded)
                 && !idle_settle
                 && self.bg_budget.hd_allowed(now, self.rate_scale_pct);
+        let has_non_root = scene
+            .surfaces
+            .iter()
+            .any(|s| s.snapshot.id.value() != root_id);
+        let preserve_alpha = if !self.preserve_alpha && !has_non_root {
+            false
+        } else if self.preserve_alpha {
+            effective_preserve_alpha(true, [0; 4], scene.origin, image.size(), &[])
+        } else {
+            let root_content = crate::window_frame::root_content_rect(&scene.root);
+            let member_rects: Vec<([i32; 4], [i32; 4])> = scene
+                .surfaces
+                .iter()
+                .filter(|s| s.snapshot.id.value() != root_id)
+                .map(|s| {
+                    let sz = s.image.size();
+                    let captured = [
+                        s.origin[0],
+                        s.origin[1],
+                        s.origin[0].saturating_add(sz[0] as i32),
+                        s.origin[1].saturating_add(sz[1] as i32),
+                    ];
+                    let w = s.snapshot.window;
+                    (captured, [w.left, w.top, w.right, w.bottom])
+                })
+                .collect();
+            effective_preserve_alpha(
+                false,
+                [
+                    root_content.left,
+                    root_content.top,
+                    root_content.right,
+                    root_content.bottom,
+                ],
+                scene.origin,
+                image.size(),
+                &member_rects,
+            )
+        };
         self.in_flight_job = Some((self.video_tier, idle_settle, high_quality_background));
         let submit = self.delivery.submit(
             worker,
@@ -983,7 +1022,7 @@ impl MediaStream {
                 captured,
             },
             EncodeParams {
-                preserve_alpha: self.preserve_alpha,
+                preserve_alpha,
                 idle_settle,
                 high_quality_background,
                 video_tier: self.video_tier,
@@ -1287,6 +1326,53 @@ fn composable_surface_indices(
     }
     kept
 }
+/// Determines whether the composed window-family frame should preserve its
+/// alpha plane (`AlphaMode::Preserve`).
+///
+/// Ordinary single-window roots stay `Opaque` (zero alpha overhead). Whenever
+/// any non-root family member extends beyond `root_content` inside the composed
+/// canvas (triggering the client's overhanging `viewer_popup` layer), alpha is
+/// preserved so rounded corners and translucent drop shadows composite cleanly
+/// instead of turning into solid black borders — while staying bounded below
+/// half of `MAX_FRAME_BYTES` so extreme >5K multi-monitor spans never fault the
+/// encoder's uncompressed alpha guard.
+fn effective_preserve_alpha(
+    root_preserves_alpha: bool,
+    root_content: [i32; 4],
+    canvas_origin: [i32; 2],
+    canvas_size: [u32; 2],
+    non_root_members: &[([i32; 4], [i32; 4])],
+) -> bool {
+    let max_alpha_pixels = (anyremote_session::media::MAX_FRAME_BYTES / 2) as u64;
+    if u64::from(canvas_size[0]).saturating_mul(u64::from(canvas_size[1])) > max_alpha_pixels {
+        return false;
+    }
+    if root_preserves_alpha {
+        return true;
+    }
+    let canvas_rect = [
+        canvas_origin[0],
+        canvas_origin[1],
+        canvas_origin[0].saturating_add(canvas_size[0] as i32),
+        canvas_origin[1].saturating_add(canvas_size[1] as i32),
+    ];
+    let overhangs = |rect: [i32; 4]| {
+        let l = rect[0].max(canvas_rect[0]);
+        let t = rect[1].max(canvas_rect[1]);
+        let r = rect[2].min(canvas_rect[2]);
+        let b = rect[3].min(canvas_rect[3]);
+        r > l
+            && b > t
+            && (l < root_content[0]
+                || t < root_content[1]
+                || r > root_content[2]
+                || b > root_content[3])
+    };
+    non_root_members
+        .iter()
+        .any(|&(captured, window)| overhangs(captured) || overhangs(window))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,5 +1550,68 @@ mod tests {
             clip_non_root_layer_rect(floating_root, monitor, [1505, 500], [200, 40]),
             Some(([1505, 500], [200, 40]))
         );
+    }
+
+    #[test]
+    fn effective_preserve_alpha_enables_only_for_true_overhanging_popups_within_alpha_budget() {
+        let root_content = [0, 0, 960, 1032];
+
+        // 1. Single opaque root stays Opaque.
+        assert!(!effective_preserve_alpha(
+            false,
+            root_content,
+            [0, 0],
+            [960, 1032],
+            &[]
+        ));
+
+        // 2. Owned popup fully inside root stays Opaque.
+        assert!(!effective_preserve_alpha(
+            false,
+            root_content,
+            [0, 0],
+            [960, 1032],
+            &[([100, 100, 400, 500], [100, 100, 400, 500])]
+        ));
+
+        // 3. Chrome StatusBubbleViews trimmed to root canvas stays Opaque even
+        // when raw snapshot.window protrudes 1-2px outside the canvas.
+        assert!(!effective_preserve_alpha(
+            false,
+            root_content,
+            [0, 0],
+            [960, 1032],
+            &[([0, 998, 400, 1032], [-1, 998, 400, 1034])]
+        ));
+
+        // 4. WeChat contact-card popup overhanging right edge (747..1075) enables Preserve.
+        assert!(effective_preserve_alpha(
+            false,
+            root_content,
+            [0, 0],
+            [1075, 1032],
+            &[([747, 70, 1075, 672], [747, 70, 1075, 672])]
+        ));
+
+        // 5. Maximized custom-chrome root clipped to rcWork (1032) where popup
+        // extends into taskbar (1032..1070) enables Preserve even though raw
+        // client was taller.
+        assert!(effective_preserve_alpha(
+            false,
+            [0, 0, 1920, 1032],
+            [0, 0],
+            [1920, 1080],
+            &[([1500, 900, 1800, 1070], [1500, 900, 1800, 1070])]
+        ));
+
+        // 6. Extreme >16 MP multi-monitor canvas falls back to Opaque rather
+        // than exceeding Encoder's uncompressed alpha packet ceiling.
+        assert!(!effective_preserve_alpha(
+            false,
+            [0, 0, 3840, 2160],
+            [0, 0],
+            [5000, 4000],
+            &[([3800, 0, 5000, 4000], [3800, 0, 5000, 4000])]
+        ));
     }
 }

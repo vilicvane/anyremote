@@ -528,6 +528,97 @@ fn render_nv12_to_bgra_matches_to_bgra_crop_bit_for_bit_including_odd_origin() {
 }
 
 #[test]
+fn render_nv12_to_bgra_at_writes_only_subrect_preserving_transparent_surroundings() {
+    use windows::Win32::Graphics::{
+        Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT,
+        },
+        Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    };
+
+    let device = warp();
+    let converter = ColorConverter::new(device.clone()).unwrap();
+    let src_size = [16u32, 12u32];
+    let mut bgra = Vec::with_capacity((src_size[0] * src_size[1] * 4) as usize);
+    for y in 0..src_size[1] {
+        for x in 0..src_size[0] {
+            bgra.extend_from_slice(&[((x * 15) & 0xFF) as u8, ((y * 20) & 0xFF) as u8, 200, 255]);
+        }
+    }
+    let nv12 = converter
+        .to_nv12(
+            &device
+                .upload(PixelFormat::Bgra8, src_size, &bgra, src_size[0] * 4)
+                .unwrap(),
+            src_size,
+        )
+        .unwrap();
+    let expected_full = converter.to_bgra(&nv12).unwrap().readback().unwrap();
+
+    // Clear a 16x12 target to fully transparent `(0, 0, 0, 0)` and render ONLY
+    // the sub-rect `[dst_origin = (5, 3), size = (7, 5)]`.
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: src_size[0],
+        Height: src_size[1],
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+        ..Default::default()
+    };
+    let mut target = None;
+    let mut rtv = None;
+    // SAFETY: valid descriptor on live WARP device.
+    unsafe {
+        device
+            .raw()
+            .CreateTexture2D(&desc, None, Some(&mut target))
+            .unwrap();
+        let target_ref = target.as_ref().unwrap();
+        device
+            .raw()
+            .CreateRenderTargetView(target_ref, None, Some(&mut rtv))
+            .unwrap();
+    }
+    let target = target.unwrap();
+    let rtv = rtv.unwrap();
+    device.with_context(|ctx| {
+        // SAFETY: `rtv` belongs to `device` and stays live across ClearRenderTargetView.
+        unsafe { ctx.ClearRenderTargetView(&rtv, &[0.0; 4]) };
+    });
+
+    converter
+        .render_nv12_to_bgra_at(&nv12, [5, 3], &target, [5, 3], [7, 5])
+        .unwrap();
+    let actual = Image::copy_from(device, &target, 0, src_size)
+        .unwrap()
+        .readback()
+        .unwrap();
+    for y in 0..src_size[1] as usize {
+        for x in 0..src_size[0] as usize {
+            let idx = (y * src_size[0] as usize + x) * 4;
+            let px = &actual[idx..idx + 4];
+            if (5..12).contains(&x) && (3..8).contains(&y) {
+                assert_eq!(px, &expected_full[idx..idx + 4], "mismatch at ({x},{y})");
+                assert_eq!(px[3], 255, "rendered NV12 subrect must be opaque");
+            } else {
+                assert_eq!(
+                    px,
+                    &[0, 0, 0, 0],
+                    "pixel outside subrect ({x},{y}) must remain transparent"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn texture_pool_reuses_dropped_textures_without_aliasing_live_images() {
     use windows::core::Interface;
 

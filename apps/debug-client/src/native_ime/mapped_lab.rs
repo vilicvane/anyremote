@@ -205,9 +205,14 @@ fn mapped_viewer_edits_real_tsf_fixture() -> Result<()> {
     send(hwnd, WM_IME_ENDCOMPOSITION, 0)?;
     expect_native(&log, "rich", "S|你", 0)?;
     fixture(&work, json!({"id":100,"command":"focus","target":"edit"}))?;
-    until("commit-only EDIT", || {
-        (send(hwnd, PROBE, 0).ok()? == 1).then_some(())
+    until("mapped native EDIT", || {
+        (send(hwnd, PROBE, 0).ok()? == 3).then_some(())
     })?;
+    send(hwnd, WM_IME_STARTCOMPOSITION, 0)?;
+    send(hwnd, UPDATE, 0)?;
+    expect_native(&log, "edit", "ni", 1)?;
+    send(hwnd, WM_IME_ENDCOMPOSITION, 0)?;
+    expect_native(&log, "edit", "", 0)?;
     send(hwnd, WM_IME_STARTCOMPOSITION, 0)?;
     send(hwnd, UPDATE, 0)?;
     send(hwnd, WM_IME_CHAR, 0xd83d)?;
@@ -217,7 +222,7 @@ fn mapped_viewer_edits_real_tsf_fixture() -> Result<()> {
     drop(client);
     fs::write(
         work.join("verified"),
-        "RichEdit preedit, commit, cancellation and EDIT supplementary character verified.\n",
+        "RichEdit and EDIT native preedit, cancellation, and supplementary character commit verified.\n",
     )?;
     Ok(())
 }

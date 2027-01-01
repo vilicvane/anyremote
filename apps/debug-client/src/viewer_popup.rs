@@ -48,11 +48,12 @@ pub(super) fn window(owner: HWND) -> Result<HWND> {
     if !super::current().popup.window.get().0.is_null() {
         return Ok(super::current().popup.window.get());
     }
-    // SAFETY: hidden, borderless popup owned and destroyed by this viewer
-    // thread. The class is registered for the lifetime of the primary surface.
+    // SAFETY: hidden, borderless DirectComposition-ready popup owned and
+    // destroyed by this viewer thread. The class is registered for the
+    // lifetime of the primary surface.
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             w!("AnyRemoteDebugVideoSurface"),
             w!(""),
             WS_POPUP,

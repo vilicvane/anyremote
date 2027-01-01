@@ -302,6 +302,11 @@ impl Drop for Owner {
 struct ActiveComposition {
     context: ITfContext,
     dirty: Cell<bool>,
+    /// True once `Operation::Update` has actually mutated the composition range
+    /// via `SetText`. Prevents a no-op `Begin -> Cancel` from writing an empty
+    /// string into a CUAS transitory `EDIT` context and deleting a pre-selected
+    /// filename (such as `IFileSaveDialog`'s default selection).
+    wrote_preedit: Cell<bool>,
     object: ITfComposition,
     /// Original UTF-16 text replaced by the composition when it fits within
     /// `MAX_TEXT`; `None` for oversized selections (e.g. `Ctrl+A` on a large
@@ -909,15 +914,13 @@ unsafe fn describe(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<Co
         let lease = OWNER.with(|owner| owner.borrow().as_ref().map(|owner| owner.lease));
         let allowed = allowed && lease.is_some_and(|lease| owner_valid(lease, true));
         c.can_insert = allowed && !c.read_only && !c.sensitive;
-        c.supported = allowed && !c.read_only && !c.sensitive && !control.legacy;
+        c.supported = allowed && !c.read_only && !c.sensitive;
         c.detail = if c.sensitive {
             "protected input"
         } else if c.read_only {
             "read-only context"
         } else if !allowed {
             "focus is outside the remote application"
-        } else if control.legacy {
-            "legacy control: committed Unicode insertion only"
         } else {
             "TSF native composition"
         }
@@ -1176,6 +1179,7 @@ unsafe fn apply(state: &Rc<State>, ctx: &ITfContext, cookie: u32, op: &Operation
                 let active = Rc::new(ActiveComposition {
                     context: ctx.clone(),
                     dirty: Cell::new(false),
+                    wrote_preedit: Cell::new(false),
                     object,
                     expected: RefCell::new(original.clone()),
                     original,
@@ -1204,6 +1208,7 @@ unsafe fn apply(state: &Rc<State>, ctx: &ITfContext, cookie: u32, op: &Operation
                     .map_err(model_error)?;
                 state.mutated.set(true);
                 range.SetText(cookie, 0, &preedit.text)?;
+                active.wrote_preedit.set(true);
                 let actual = read_text(&range, cookie)?;
                 *active.expected.borrow_mut() = Some(actual.clone());
                 let preedit = preedit.for_document(actual).map_err(model_error)?;
@@ -1303,7 +1308,7 @@ unsafe fn cancel(state: &State, ctx: &ITfContext, cookie: u32) -> WinResult<()> 
             state.mutated.set(true);
             ctx.GetProperty(&GUID_PROP_ATTRIBUTE)?
                 .Clear(cookie, &range)?;
-            if !dirty {
+            if should_restore_on_cancel(dirty, active.wrote_preedit.get()) {
                 if let Some(original) = active.original.as_deref() {
                     range.SetText(cookie, 0, original)?;
                     set_selection(ctx, &range, cookie, active.style)?;
@@ -1943,13 +1948,12 @@ fn blocked_context(state: &State, context: &ITfContext) -> WinResult<Option<Cont
         let control = native_control(GetFocus());
         result.read_only = control.read_only;
         result.sensitive = control.sensitive;
-        if result.read_only || result.sensitive || control.legacy {
+        if result.read_only || result.sensitive {
+            result.can_insert = false;
             result.detail = if result.sensitive {
                 "protected input"
-            } else if result.read_only {
-                "read-only control"
             } else {
-                "legacy control: committed Unicode insertion only"
+                "read-only control"
             }
             .into();
             result.hwnd = GetFocus().0 as u64;
@@ -2016,7 +2020,7 @@ fn legacy_context(state: &State) -> Context {
     });
     let lease = owner_info.map(|(lease, _)| lease);
     let root = owner_info.map(|(_, root)| root).unwrap_or(focus);
-    result.can_insert = control.legacy
+    result.can_insert = control.unicode_fallback
         && !control.read_only
         && !control.sensitive
         && lease.is_some_and(|lease| owner_valid(lease, true));
@@ -2162,11 +2166,20 @@ fn release_unicode() -> WinResult<()> {
     }
     Ok(())
 }
-#[derive(Default)]
+#[derive(Debug, Default, Eq, PartialEq)]
 struct NativeControl {
     read_only: bool,
     sensitive: bool,
-    legacy: bool,
+    /// Authorizes `SendInput(KEYEVENTF_UNICODE)` commit fallback in
+    /// `legacy_context` when no TSF `ITfContext` is bound at all. When a live
+    /// TSF or CUAS transitory `ITfContext` IS bound, Win32 `EDIT` and
+    /// `RichEdit` controls participate in native inline composition unless
+    /// `read_only` or `sensitive` is set.
+    unicode_fallback: bool,
+}
+
+fn should_restore_on_cancel(dirty: bool, wrote_preedit: bool) -> bool {
+    !dirty && wrote_preedit
 }
 /// Reject degenerate 1-3px tall rects returned by Qt/CUAS editors when
 /// `GetTextExt` is queried on a collapsed mid-composition anchor.
@@ -2488,12 +2501,20 @@ fn native_caret_rect(focus: HWND, root: HWND) -> Option<[i32; 4]> {
     }
     None
 }
-// Win32 EDIT's IMM-to-TSF bridge does not expose the original selection text.
-// RichEdit exposes a complete store only when the application enables SES_USECTF.
-// Never change an application's editing mode to manufacture that capability.
+// Inspect classic Win32 `EDIT` and `RichEdit` controls for read-only and
+// password protection (`ES_PASSWORD` or an active `EM_SETPASSWORDCHAR` mask).
+// Never mutate an application's editing style. When TSF / CUAS binds a live
+// `ITfContext` (including `TF_SS_TRANSITORY` on `IFileSaveDialog` / Win32
+// `EDIT`), these controls receive full native inline composition; if TSF is
+// absent, `unicode_fallback` still permits committed Unicode insertion.
 unsafe fn native_control(hwnd: HWND) -> NativeControl {
-    // SAFETY: Class/style queries use the current focused HWND; the RichEdit query is sent on the same UI thread.
+    const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+    // SAFETY: Class/style/password queries use the current focused HWND on its
+    // own UI thread with bounded timeouts.
     unsafe {
+        if hwnd.0.is_null() {
+            return NativeControl::default();
+        }
         let mut name = [0u16; 256];
         let n = GetClassNameW(hwnd, &mut name);
         let name = String::from_utf16_lossy(&name[..n.max(0) as usize]).to_ascii_lowercase();
@@ -2502,23 +2523,22 @@ unsafe fn native_control(hwnd: HWND) -> NativeControl {
             return NativeControl::default();
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let mut edit_style = 0usize;
-        let use_ctf = rich
-            && SendMessageTimeoutW(
-                hwnd,
-                1229,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                100,
-                Some(&mut edit_style),
-            )
-            .0 != 0
-            && (edit_style & 0x10000) != 0;
+        let mut password_char = 0usize;
+        let has_password_char = SendMessageTimeoutW(
+            hwnd,
+            EM_GETPASSWORDCHAR,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            50,
+            Some(&mut password_char),
+        )
+        .0 != 0
+            && password_char != 0;
         NativeControl {
-            sensitive: style & ES_PASSWORD as u32 != 0,
-            read_only: style & ES_READONLY as u32 != 0,
-            legacy: !use_ctf,
+            sensitive: (style & ES_PASSWORD as u32) != 0 || has_password_char,
+            read_only: (style & ES_READONLY as u32) != 0,
+            unicode_fallback: true,
         }
     }
 }
@@ -3379,5 +3399,99 @@ mod tests {
 
         assert!(observer_detail(Some("ActivateProfile S_FALSE")).contains("(TSF unavailable:"));
         assert!(observer_detail(None).contains("committed Unicode input"));
+    }
+
+    #[test]
+    fn native_control_allows_tsf_on_edit_and_detects_readonly_and_dynamic_password_char() {
+        const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+        const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+
+        assert!(!should_restore_on_cancel(false, false));
+        assert!(should_restore_on_cancel(false, true));
+        assert!(!should_restore_on_cancel(true, true));
+
+        std::thread::spawn(|| {
+            // SAFETY: creates invisible message-only child/popup controls owned
+            // exclusively by this test thread; never shown or focused.
+            unsafe {
+                let make = |class: PCWSTR, style: WINDOW_STYLE| -> HWND {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        class,
+                        PCWSTR::null(),
+                        style,
+                        0,
+                        0,
+                        100,
+                        24,
+                        Some(HWND_MESSAGE),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                };
+
+                let plain = make(windows::core::w!("EDIT"), WINDOW_STYLE::default());
+                assert_eq!(
+                    native_control(plain),
+                    NativeControl {
+                        read_only: false,
+                        sensitive: false,
+                        unicode_fallback: true,
+                    }
+                );
+
+                // Dynamic password masking via EM_SETPASSWORDCHAR without ES_PASSWORD style.
+                let _ = SendMessageW(
+                    plain,
+                    EM_SETPASSWORDCHAR,
+                    Some(WPARAM(b'*' as usize)),
+                    Some(LPARAM(0)),
+                );
+                assert_eq!(
+                    native_control(plain),
+                    NativeControl {
+                        read_only: false,
+                        sensitive: true,
+                        unicode_fallback: true,
+                    }
+                );
+                // Querying native_control must NEVER alter the active password char.
+                assert_eq!(
+                    SendMessageW(plain, EM_GETPASSWORDCHAR, Some(WPARAM(0)), Some(LPARAM(0))).0,
+                    b'*' as isize
+                );
+
+                let readonly = make(windows::core::w!("EDIT"), WINDOW_STYLE(ES_READONLY as u32));
+                assert_eq!(
+                    native_control(readonly),
+                    NativeControl {
+                        read_only: true,
+                        sensitive: false,
+                        unicode_fallback: true,
+                    }
+                );
+
+                let password = make(windows::core::w!("EDIT"), WINDOW_STYLE(ES_PASSWORD as u32));
+                assert_eq!(
+                    native_control(password),
+                    NativeControl {
+                        read_only: false,
+                        sensitive: true,
+                        unicode_fallback: true,
+                    }
+                );
+
+                let other = make(windows::core::w!("STATIC"), WINDOW_STYLE::default());
+                assert_eq!(native_control(other), NativeControl::default());
+
+                for hwnd in [plain, readonly, password, other] {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

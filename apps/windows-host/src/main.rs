@@ -160,6 +160,9 @@ fn run(logs: &mut Option<logging::Logs>) -> anyhow::Result<()> {
         );
         return window_thumbnail::worker_main();
     }
+    anyremote_windows_exchange::set_diagnostic_sink(std::sync::Arc::new(|msg| {
+        crate::diagnostic!("{msg}");
+    }));
     if std::env::args().nth(1).as_deref() == Some("--clipboard-worker") {
         ensure!(
             std::env::args().len() == 2,

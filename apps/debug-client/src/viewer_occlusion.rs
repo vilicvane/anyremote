@@ -129,7 +129,10 @@ fn opaque_window_rect(hwnd: HWND) -> Option<[i32; 4]> {
             false
         } else {
             let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-            if ex.contains(WS_EX_LAYERED) || ex.contains(WS_EX_TRANSPARENT) {
+            if ex.contains(WS_EX_LAYERED)
+                || ex.contains(WS_EX_TRANSPARENT)
+                || ex.contains(WS_EX_NOREDIRECTIONBITMAP)
+            {
                 false
             } else {
                 let mut rgn_box = RECT::default();

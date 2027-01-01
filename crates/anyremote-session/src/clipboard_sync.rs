@@ -244,11 +244,11 @@ const CLIPBOARD_METADATA_PRIORITY: i32 = -8;
 
 pub(crate) fn priority_for_open(open: &StreamOpen) -> i32 {
     match open {
-        StreamOpen::FetchFile { .. }
-        | StreamOpen::FetchFormat {
+        StreamOpen::FetchFile { .. } => crate::transport::BULK_TRANSFER_PRIORITY,
+        StreamOpen::FetchFormat {
             format: ClipboardFormat::Image,
             ..
-        } => crate::transport::BULK_TRANSFER_PRIORITY,
+        } => crate::transport::CLIPBOARD_IMAGE_PRIORITY,
         StreamOpen::Offers | StreamOpen::FetchFormat { .. } => CLIPBOARD_METADATA_PRIORITY,
     }
 }
@@ -354,7 +354,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bulk_clipboard_streams_stay_strictly_below_all_video_priorities() {
+    fn bulk_clipboard_streams_stay_strictly_below_active_video_priorities() {
         assert_eq!(
             priority_for_open(&StreamOpen::FetchFile {
                 generation: 1,
@@ -368,9 +368,17 @@ mod tests {
                 generation: 1,
                 format: ClipboardFormat::Image,
             }),
-            crate::transport::BULK_TRANSFER_PRIORITY
+            crate::transport::CLIPBOARD_IMAGE_PRIORITY
         );
-        const { assert!(crate::transport::BULK_TRANSFER_PRIORITY < i32::MIN + 1) };
+        const {
+            assert!(crate::transport::BULK_TRANSFER_PRIORITY < i32::MIN + 1);
+            assert!(crate::transport::CLIPBOARD_IMAGE_PRIORITY < -1_000_000_000);
+            assert!(crate::transport::CLIPBOARD_IMAGE_PRIORITY > -1_000_000_010);
+            assert!(
+                crate::transport::BULK_TRANSFER_PRIORITY
+                    < crate::transport::CLIPBOARD_IMAGE_PRIORITY
+            );
+        };
         assert_eq!(priority_for_open(&StreamOpen::Offers), -8);
         assert_eq!(
             priority_for_open(&StreamOpen::FetchFormat {

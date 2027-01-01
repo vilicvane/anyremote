@@ -52,9 +52,18 @@ use windows::Win32::{
 
 const MAX_IPC_HEADER_BYTES: usize = 512 * 1024;
 const MAX_IPC_PAYLOAD_BYTES: usize = MAX_IMAGE_BYTES as usize;
-const FORMAT_IPC_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_READ_IPC_TIMEOUT: Duration = Duration::from_secs(20);
 const FILE_OPEN_IPC_TIMEOUT: Duration = Duration::from_secs(15);
 const FILE_CHUNK_IPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn fetch_format_ipc_timeout(format: ClipboardFormat) -> Duration {
+    match format {
+        ClipboardFormat::Image => Duration::from_secs(125),
+        ClipboardFormat::Text | ClipboardFormat::Html | ClipboardFormat::Rtf => {
+            Duration::from_secs(25)
+        }
+    }
+}
 
 trait IpcMessage: Serialize + for<'de> Deserialize<'de> {
     fn max_payload_bytes(&self) -> usize;
@@ -414,16 +423,30 @@ impl MediumWorkerProxy {
                                 let fetcher = Arc::clone(&fetcher);
                                 let out = Arc::clone(&reader_stdin);
                                 thread::spawn(move || {
-                                    let fetched = fetcher.fetch_format(generation, format).ok();
+                                    let fetched = match fetcher.fetch_format(generation, format) {
+                                        Ok(bytes) if !bytes.is_empty() => Some(bytes),
+                                        Ok(_) => {
+                                            crate::diag!(
+                                                "clipboard_sync proxy fetch_format empty gen={generation} fmt={format:?}"
+                                            );
+                                            None
+                                        }
+                                        Err(err) => {
+                                            crate::diag!(
+                                                "clipboard_sync proxy fetch_format failed gen={generation} fmt={format:?}: {err:#}"
+                                            );
+                                            None
+                                        }
+                                    };
                                     let mut w = out.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(bytes) = fetched.filter(|b| !b.is_empty()) {
+                                    if let Some(bytes) = fetched {
                                         if let Err(FrameWriteError::Validation(err)) = write_frame(
                                             &mut *w,
                                             &HostToWorker::FetchFormatReply { req_id, ok: true },
                                             &bytes,
                                         ) {
-                                            eprintln!(
-                                                "clipboard sync fetch format reply rejected: {err:#}"
+                                            crate::diag!(
+                                                "clipboard_sync fetch format reply rejected: {err:#}"
                                             );
                                             let _ = write_frame(
                                                 &mut *w,
@@ -492,8 +515,8 @@ impl MediumWorkerProxy {
                                                                 Err(FrameWriteError::Validation(
                                                                     err,
                                                                 )) => {
-                                                                    eprintln!(
-                                                                        "clipboard sync file chunk rejected: {err:#}"
+                                                                    crate::diag!(
+                                                                        "clipboard_sync file chunk rejected: {err:#}"
                                                                     );
                                                                     let _ = write_frame(
                                                                         &mut *w,
@@ -523,7 +546,10 @@ impl MediumWorkerProxy {
                                                             );
                                                             break;
                                                         }
-                                                        Err(_) => {
+                                                        Err(err) => {
+                                                            crate::diag!(
+                                                                "clipboard_sync proxy file chunk failed stream={stream_id}: {err:#}"
+                                                            );
                                                             let mut w = out
                                                                 .lock()
                                                                 .unwrap_or_else(|e| e.into_inner());
@@ -540,7 +566,10 @@ impl MediumWorkerProxy {
                                                 }
                                             }
                                         }
-                                        Err(_) => {
+                                        Err(err) => {
+                                            crate::diag!(
+                                                "clipboard_sync proxy open_file failed gen={generation} idx={index}: {err:#}"
+                                            );
                                             let mut w =
                                                 out.lock().unwrap_or_else(|e| e.into_inner());
                                             let _ = write_frame(
@@ -604,11 +633,11 @@ impl MediumWorkerProxy {
                             c.try_wait().ok().flatten()
                         });
                     match exit_err {
-                        Some(err) => eprintln!(
-                            "clipboard sync medium worker proxy reader failed ({err:#}); child_status={status:?}"
+                        Some(err) => crate::diag!(
+                            "clipboard_sync medium worker proxy reader failed ({err:#}); child_status={status:?}"
                         ),
-                        None => eprintln!(
-                            "clipboard sync medium worker exited unexpectedly (stdout EOF); child_status={status:?}"
+                        None => crate::diag!(
+                            "clipboard_sync medium worker exited unexpectedly (stdout EOF); child_status={status:?}"
                         ),
                     }
                 }
@@ -687,7 +716,7 @@ impl MediumWorkerProxy {
             format,
         });
         let result = rx
-            .recv_timeout(FORMAT_IPC_TIMEOUT)
+            .recv_timeout(LOCAL_READ_IPC_TIMEOUT)
             .ok()
             .flatten()
             .context("medium clipboard sync worker returned no format payload");
@@ -814,7 +843,7 @@ impl RemoteFetcher for WorkerSideFetcher {
             return Err(err);
         }
         let result = rx
-            .recv_timeout(FORMAT_IPC_TIMEOUT)
+            .recv_timeout(fetch_format_ipc_timeout(format))
             .ok()
             .flatten()
             .context("remote clipboard format unavailable");
@@ -922,7 +951,9 @@ pub fn run_clipboard_sync_worker() -> Result<()> {
                 match write_frame(&mut *w, &msg, &[]) {
                     Ok(()) => {}
                     Err(FrameWriteError::Validation(err)) => {
-                        eprintln!("clipboard sync worker dropped oversized local offer: {err:#}");
+                        crate::diag!(
+                            "clipboard_sync worker dropped oversized local offer: {err:#}"
+                        );
                     }
                     Err(FrameWriteError::Io(_)) => break,
                 }
@@ -945,15 +976,29 @@ pub fn run_clipboard_sync_worker() -> Result<()> {
                 let native = Arc::clone(&native);
                 let out = Arc::clone(&stdout);
                 thread::spawn(move || {
-                    let read = native.read_local_format(generation, format).ok();
+                    let read = match native.read_local_format(generation, format) {
+                        Ok(bytes) if !bytes.is_empty() => Some(bytes),
+                        Ok(_) => {
+                            crate::diag!(
+                                "clipboard_sync worker local format empty gen={generation} fmt={format:?}"
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            crate::diag!(
+                                "clipboard_sync worker local format failed gen={generation} fmt={format:?}: {err:#}"
+                            );
+                            None
+                        }
+                    };
                     let mut w = out.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(bytes) = read.filter(|b| !b.is_empty()) {
+                    if let Some(bytes) = read {
                         if let Err(FrameWriteError::Validation(err)) = write_frame(
                             &mut *w,
                             &WorkerToHost::ReadLocalFormatReply { req_id, ok: true },
                             &bytes,
                         ) {
-                            eprintln!("clipboard sync local format reply rejected: {err:#}");
+                            crate::diag!("clipboard_sync local format reply rejected: {err:#}");
                             let _ = write_frame(
                                 &mut *w,
                                 &WorkerToHost::ReadLocalFormatReply { req_id, ok: false },

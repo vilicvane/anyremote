@@ -9,6 +9,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{Seek, SeekFrom},
+    mem::size_of,
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -48,11 +49,11 @@ pub(crate) struct Staged {
 impl Staged {
     pub fn new() -> Result<Self> {
         let root = std::env::temp_dir();
-        checked_local_path(&root)?;
+        checked_local_path(&root, false)?;
         let directory = tempfile::Builder::new()
             .prefix("AnyRemote-")
             .tempdir_in(root)?;
-        let handle = open_ordinary_dir(directory.path())?;
+        let handle = open_ordinary_dir(directory.path(), false)?;
         Ok(Self {
             _directory_handle: handle,
             directory,
@@ -80,7 +81,7 @@ impl Staged {
             if !current.exists() {
                 fs::create_dir(&current)?;
             }
-            let _dir_handle = open_ordinary_dir(&current)?;
+            let _dir_handle = open_ordinary_dir(&current, false)?;
         }
         Ok(current)
     }
@@ -116,22 +117,157 @@ impl Staged {
     }
 }
 
-fn open_ordinary_dir(path: &Path) -> Result<File> {
+/// Windows Cloud Files reparse tag family (`IO_REPARSE_TAG_CLOUD`..`CLOUD_F`).
+/// Bit 31 (`Microsoft`) = 1, bit 29 (`NameSurrogate`) = 0: never redirects path
+/// resolution like symlinks (`0xA000_000C`) or junctions (`0xA000_0003`).
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+pub(crate) fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & REPARSE_TAG_NAME_SURROGATE) == 0
+        && (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+fn query_reparse_tag(file: &File) -> Result<Option<u32>> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file` is an open handle and `info` matches `FileAttributeTagInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )?;
+    }
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(info.ReparseTag))
+    }
+}
+
+fn file_identity(file: &File) -> Result<(u32, u32, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is an open disk handle and `info` is a valid out struct.
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+fn verify_reparse_metadata(path: &Path, allow_cloud_reparse: bool) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return Ok(meta);
+    }
+    ensure!(
+        allow_cloud_reparse,
+        "reparse path is not an ordinary file path"
+    );
+    // Attribute-only probe (`FILE_READ_ATTRIBUTES`) with
+    // `FILE_FLAG_OPEN_REPARSE_POINT` satisfies `NtQueryInformationFile`
+    // (`FileAttributeTagInfo`) without requesting `FILE_READ_DATA` or
+    // hydrating online-only OneDrive placeholders.
+    let probe = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS.0
+                | FILE_FLAG_OPEN_REPARSE_POINT.0
+                | SECURITY_SQOS_PRESENT.0
+                | SECURITY_ANONYMOUS.0,
+        )
+        .open(path)?;
+    if let Some(tag) = query_reparse_tag(&probe)? {
+        ensure!(
+            is_allowed_cloud_reparse_tag(tag),
+            "reparse path is not an allowed cloud file path"
+        );
+    }
+    check_handle(&probe, path)?;
+    Ok(meta)
+}
+
+fn open_ordinary_dir(path: &Path, allow_cloud_reparse: bool) -> Result<File> {
+    let share = if allow_cloud_reparse {
+        FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0
+    } else {
+        FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0
+    };
     let handle = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(share)
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS.0
+                | FILE_FLAG_OPEN_REPARSE_POINT.0
+                | SECURITY_SQOS_PRESENT.0
+                | SECURITY_ANONYMOUS.0,
+        )
         .open(path)?;
     let meta = handle.metadata()?;
-    ensure!(
-        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-        "ordinary directory required"
-    );
+    ensure!(meta.is_dir(), "ordinary directory required");
+    if let Some(tag) = query_reparse_tag(&handle)? {
+        ensure!(
+            allow_cloud_reparse && is_allowed_cloud_reparse_tag(tag),
+            "ordinary directory required"
+        );
+    }
     check_handle(&handle, path)?;
     Ok(handle)
 }
 
-fn checked_local_path(path: &Path) -> Result<()> {
+fn open_verified_readable_file(path: &Path, share_mode: u32) -> Result<(File, u64)> {
+    let probe = OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT.0
+                | FILE_FLAG_SEQUENTIAL_SCAN.0
+                | SECURITY_SQOS_PRESENT.0
+                | SECURITY_ANONYMOUS.0,
+        )
+        .open(path)?;
+    let probe_meta = probe.metadata()?;
+    ensure!(probe_meta.is_file(), "ordinary file required");
+    let Some(tag) = query_reparse_tag(&probe)? else {
+        check_handle(&probe, path)?;
+        return Ok((probe, probe_meta.len()));
+    };
+    ensure!(is_allowed_cloud_reparse_tag(tag), "ordinary file required");
+    check_handle(&probe, path)?;
+    let probe_id = file_identity(&probe)?;
+
+    // Hold `probe` open while opening the data handle without
+    // `FILE_FLAG_OPEN_REPARSE_POINT` so `cldflt.sys` attaches for transparent
+    // hydration on `ReadFile`, then pin both handles to the exact NTFS File ID.
+    let data = OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0)
+        .open(path)?;
+    let data_meta = data.metadata()?;
+    ensure!(data_meta.is_file(), "ordinary file required");
+    if let Some(data_tag) = query_reparse_tag(&data)? {
+        ensure!(
+            is_allowed_cloud_reparse_tag(data_tag),
+            "ordinary file required"
+        );
+    }
+    ensure!(
+        file_identity(&data)? == probe_id,
+        "opened file identity changed"
+    );
+    check_handle(&data, path)?;
+    drop(probe);
+    Ok((data, data_meta.len()))
+}
+
+fn checked_local_path(path: &Path, allow_cloud_reparse: bool) -> Result<()> {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         anyhow::bail!("absolute local drive path required");
@@ -150,11 +286,7 @@ fn checked_local_path(path: &Path) -> Result<()> {
     let kind = unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) };
     ensure!(matches!(kind, 2 | 3 | 6), "local ordinary storage required");
     for part in path.ancestors() {
-        let metadata = fs::symlink_metadata(part)?;
-        ensure!(
-            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "reparse path is not an ordinary file path"
-        );
+        verify_reparse_metadata(part, allow_cloud_reparse)?;
     }
     Ok(())
 }
@@ -205,20 +337,9 @@ fn check_handle(file: &File, path: &Path) -> Result<()> {
 }
 
 fn open_source_file(path: &Path, rel_name: String, total: &mut u64) -> Result<SourceFile> {
-    // Keep one handle from validation to EOF. No write/delete sharing while
-    // streaming, and never follow a reparse point at the final name.
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_SEQUENTIAL_SCAN.0)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-        "ordinary file required"
-    );
-    check_handle(&file, path)?;
-    let size = metadata.len();
+    // Keep one verified handle from validation to EOF. No write/delete sharing
+    // while streaming, and never follow name-surrogate reparse points.
+    let (file, size) = open_verified_readable_file(path, FILE_SHARE_READ.0)?;
     ensure!(size <= MAX_BYTES - *total, "file byte limit exceeded");
     *total += size;
     Ok(SourceFile {
@@ -238,7 +359,7 @@ fn collect_directory(
     batch: &mut SourceBatch,
 ) -> Result<()> {
     ensure!(depth <= MAX_PATH_DEPTH, "directory nesting exceeds limit");
-    let _dir_guard = open_ordinary_dir(dir_path)?;
+    let _dir_guard = open_ordinary_dir(dir_path, true)?;
 
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir_path)? {
@@ -262,11 +383,7 @@ fn collect_directory(
     }
 
     for (child_name, child_path) in entries {
-        let sym = fs::symlink_metadata(&child_path)?;
-        ensure!(
-            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "reparse path is not an ordinary file or directory"
-        );
+        let sym = verify_reparse_metadata(&child_path, true)?;
         let child_rel = format!("{rel_prefix}/{child_name}");
         if sym.is_dir() {
             collect_directory(&child_path, &child_rel, depth + 1, total, batch)?;
@@ -297,18 +414,14 @@ pub(crate) fn sources(paths: Vec<PathBuf>) -> Result<SourceBatch> {
     };
     let mut total = 0;
     for path in paths {
-        checked_local_path(&path)?;
+        checked_local_path(&path, true)?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("invalid file name")?
             .to_owned();
         ensure!(valid_name(&name), "invalid clipboard file name");
-        let sym = fs::symlink_metadata(&path)?;
-        ensure!(
-            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "reparse path is not an ordinary file path"
-        );
+        let sym = verify_reparse_metadata(&path, true)?;
         if sym.is_dir() {
             collect_directory(&path, &name, 1, &mut total, &mut batch)?;
         } else if sym.is_file() {
@@ -357,7 +470,7 @@ fn collect_virtual_directory(
         rel_prefix.encode_utf16().count() < 260,
         "virtual directory path exceeds Win32 descriptor limit"
     );
-    let _dir_guard = open_ordinary_dir(dir_path)?;
+    let _dir_guard = open_ordinary_dir(dir_path, true)?;
     let dir_meta = fs::symlink_metadata(dir_path)?;
     ensure!(
         seen_case.insert(rel_prefix.to_uppercase()),
@@ -385,11 +498,7 @@ fn collect_virtual_directory(
     children.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (child_name, child_path) in children {
-        let sym = fs::symlink_metadata(&child_path)?;
-        ensure!(
-            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "reparse path is not an ordinary file or directory"
-        );
+        let sym = verify_reparse_metadata(&child_path, true)?;
         let child_rel = format!("{rel_prefix}/{child_name}");
         ensure!(
             child_rel.encode_utf16().count() < 260,
@@ -450,18 +559,14 @@ pub(crate) fn describe_virtual_sources(
     let mut seen_case = HashSet::new();
 
     for path in source_paths {
-        checked_local_path(path)?;
+        checked_local_path(path, true)?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("invalid file name")?
             .to_owned();
         ensure!(valid_name(&name), "invalid clipboard file name");
-        let sym = fs::symlink_metadata(path)?;
-        ensure!(
-            sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "reparse path is not an ordinary file path"
-        );
+        let sym = verify_reparse_metadata(path, true)?;
         if sym.is_dir() {
             collect_virtual_directory(path, &name, 1, &mut entries, &mut paths, &mut seen_case)?;
         } else if sym.is_file() {
@@ -496,21 +601,14 @@ pub(crate) fn describe_virtual_sources(
 }
 
 /// Opens a previously offered local file on demand for streaming from `offset`,
-/// re-verifying local disk ownership and rejecting reparse points.
+/// re-verifying local disk ownership, rejecting name-surrogate reparse points,
+/// and pinning OneDrive Cloud Files handles to the verified NTFS File ID.
 pub(crate) fn open_verified_virtual_file(path: &Path, offset: u64) -> Result<(File, u64)> {
-    checked_local_path(path)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_SEQUENTIAL_SCAN.0)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-        "ordinary file required"
-    );
-    check_handle(&file, path)?;
-    let size = metadata.len();
+    checked_local_path(path, true)?;
+    let (mut file, size) = open_verified_readable_file(
+        path,
+        FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0,
+    )?;
     ensure!(
         size <= MAX_VIRTUAL_FILE_BYTES && offset <= size,
         "virtual file offset out of range"

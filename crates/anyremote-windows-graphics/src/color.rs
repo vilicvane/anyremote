@@ -45,7 +45,7 @@ const RESTORE_COLOR: &str = r#"
 Texture2D<float> luma:register(t0);Texture2D<float2> chroma:register(t1);
 cbuffer Params:register(b0) { uint4 region; uint4 options; };
 float4 main(float4 pos:SV_Position):SV_Target {
- uint2 p=region.xy+uint2(pos.xy);
+ uint2 p=region.xy+(uint2(pos.xy)-options.xy);
  float y=(luma.Load(int3(p,0))*255-16)/219;
  float2 uv=(chroma.Load(int3(p/2,0))*255-128)/224;
  float3 rgb=saturate(float3(y+1.5748*uv.y,y-.187324*uv.x-.468124*uv.y,y+1.8556*uv.x));
@@ -196,6 +196,21 @@ impl ColorConverter {
         target: &ID3D11Texture2D,
         size: [u32; 2],
     ) -> Result<(), Error> {
+        self.render_nv12_to_bgra_at(input, origin, target, [0, 0], size)
+    }
+
+    /// Render a cropped region of a BT.709 limited-range NV12 image directly
+    /// into a sub-rectangle at `dst_origin` inside an existing same-device
+    /// BGRA8 render target, leaving pixels outside `[dst_origin .. dst_origin + size]`
+    /// untouched (e.g. preserving cleared transparent regions around L-shaped popups).
+    pub fn render_nv12_to_bgra_at(
+        &self,
+        input: &Image,
+        origin: [u32; 2],
+        target: &ID3D11Texture2D,
+        dst_origin: [u32; 2],
+        size: [u32; 2],
+    ) -> Result<(), Error> {
         self.check(input, PixelFormat::Nv12)?;
         PixelFormat::Bgra8.layout(size)?;
         let src_origin = [
@@ -226,20 +241,30 @@ impl ColorConverter {
             return Err(Error::mismatch());
         }
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-            || desc.Width < size[0]
-            || desc.Height < size[1]
+            || u64::from(dst_origin[0]) + u64::from(size[0]) > u64::from(desc.Width)
+            || u64::from(dst_origin[1]) + u64::from(size[1]) > u64::from(desc.Height)
             || desc.SampleDesc.Count != 1
         {
             return Err(Error::invalid(
                 "BGRA8 render target format, sample count, or extent mismatch",
             ));
         }
-        self.color.draw(
+        self.color.draw_at(
             &[input],
             target,
             DXGI_FORMAT_B8G8R8A8_UNORM,
+            dst_origin,
             size,
-            [src_origin[0], src_origin[1], size[0], size[1], 0, 0, 0, 0],
+            [
+                src_origin[0],
+                src_origin[1],
+                size[0],
+                size[1],
+                dst_origin[0],
+                dst_origin[1],
+                0,
+                0,
+            ],
         )
     }
 
@@ -456,6 +481,18 @@ impl Renderer {
         size: [u32; 2],
         constants: [u32; 8],
     ) -> Result<(), Error> {
+        self.draw_at(inputs, target, target_format, [0, 0], size, constants)
+    }
+
+    fn draw_at(
+        &self,
+        inputs: &[&Image],
+        target: &ID3D11Texture2D,
+        target_format: DXGI_FORMAT,
+        viewport_origin: [u32; 2],
+        size: [u32; 2],
+        constants: [u32; 8],
+    ) -> Result<(), Error> {
         let mut sources = Vec::new();
         for image in inputs {
             if image.device.raw != self.device.raw {
@@ -536,6 +573,8 @@ impl Renderer {
                 c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 c.RSSetState(&self.rasterizer);
                 c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: viewport_origin[0] as f32,
+                    TopLeftY: viewport_origin[1] as f32,
                     Width: size[0] as f32,
                     Height: size[1] as f32,
                     MaxDepth: 1.0,

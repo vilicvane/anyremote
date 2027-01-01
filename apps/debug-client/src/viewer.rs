@@ -2226,6 +2226,35 @@ impl Viewer {
         Ok(Some((popup::window(self.hwnd)?, layer)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn popup_hwnd_for_test(owner: HWND) -> Result<HWND> {
+        popup::window(owner)
+    }
+
+    /// Computes the exact local physical pixel extent that `layout_picture`
+    /// will assign to `self.surface` for `header`/`crop`, so the popup
+    /// DirectComposition scale transform aligns with `viewer_popup::place` on
+    /// Frame 1 before `set_picture` runs `MoveWindow`/`SetWindowPos`.
+    pub(crate) fn target_surface_extent(
+        &self,
+        header: &VideoHeader,
+        crop: Crop,
+    ) -> Result<[u32; 2]> {
+        let _scope = self.state.enter();
+        let mapped_window = self.state.mapped_only.get()
+            && !self.state.desktop.get().is_fullscreen()
+            && !self.state.is_app_fullscreen()
+            && header.mapping.window().is_some();
+        if mapped_window {
+            return Ok(crop.size);
+        }
+        let client = client_extent(self.hwnd)?;
+        if client.contains(&0) {
+            return Ok(client);
+        }
+        Ok(crate::viewport::fit(crop.size, client))
+    }
+
     pub fn set_picture(
         &self,
         header: &VideoHeader,

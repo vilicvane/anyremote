@@ -34,13 +34,23 @@ use tokio::{
     task::JoinHandle,
 };
 
-const FORMAT_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const FORMAT_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+const FORMAT_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
 const FILE_OPEN_TIMEOUT: Duration = Duration::from_secs(12);
 const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const OFFERS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const OFFERS_RECONNECT_MIN_BACKOFF: Duration = Duration::from_millis(250);
 const OFFERS_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const OFFERS_HEALTHY_DURATION: Duration = Duration::from_secs(2);
+
+fn format_total_timeout(format: ClipboardFormat) -> Duration {
+    match format {
+        ClipboardFormat::Image => Duration::from_secs(120),
+        ClipboardFormat::Text | ClipboardFormat::Html | ClipboardFormat::Rtf => {
+            Duration::from_secs(20)
+        }
+    }
+}
 /// At most 2 concurrent bulk clipboard senders (each capped at 2 MiB by
 /// `stream_receive_window`), leaving >= 4 MiB of the 8 MiB connection
 /// `send_window` always free for Control, Input, Audio, and Video.
@@ -56,6 +66,7 @@ struct Shared {
     allowed: AtomicBool,
     backend: Arc<ClipboardSyncBackend>,
     local_files: Mutex<Option<LocalOfferTable>>,
+    latest_local_offer: Mutex<Option<anyremote_session::clipboard_sync::ClipboardOffer>>,
     last_sent_seq: AtomicU64,
     outbound_offers: watch::Sender<(u64, OfferMessage)>,
     active_channel_cancel: Mutex<Option<oneshot::Sender<()>>>,
@@ -75,6 +86,10 @@ impl Shared {
     }
 
     fn suppress_local_reannounce(&self) {
+        *self
+            .latest_local_offer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let mut observed_seq = 0;
         self.outbound_offers.send_if_modified(|slot| {
             observed_seq = slot.0;
@@ -150,31 +165,74 @@ impl RemoteFetcher for QuicRemoteFetcher {
             "clipboard sync inactive"
         );
         let conn = self.connection.clone();
-        self.runtime.block_on(async move {
-            tokio::time::timeout(FORMAT_FETCH_TIMEOUT, async {
-                let mut stream =
-                    Stream::open(&conn, &StreamOpen::FetchFormat { generation, format }).await?;
-                stream.send_mut().finish()?;
-                let reply: FetchReply = read_message(stream.recv_mut()).await?;
-                let FetchReply::Ok { size } = reply else {
-                    bail!("peer declined or expired clipboard format");
-                };
-                ensure!(
-                    size > 0 && size <= format.max_bytes(),
-                    "fetched clipboard format size out of bounds"
-                );
-                let mut buf = vec![0u8; size as usize];
-                stream.recv_mut().read_exact(&mut buf).await?;
-                ensure!(
-                    stream.recv_mut().read(&mut [0u8; 1]).await?.is_none(),
-                    "trailing bytes in clipboard format reply"
-                );
-                stream.complete();
-                Ok(buf)
-            })
+        let started = Instant::now();
+        let total_deadline = started + format_total_timeout(format);
+        let result = self.runtime.block_on(async move {
+            let mut stream = tokio::time::timeout(
+                FORMAT_HEADER_TIMEOUT,
+                Stream::open(&conn, &StreamOpen::FetchFormat { generation, format }),
+            )
             .await
-            .context("clipboard format fetch timed out")?
-        })
+            .context("clipboard format stream open timed out")??;
+            stream.send_mut().finish()?;
+
+            let header_wait =
+                FORMAT_HEADER_TIMEOUT.min(total_deadline.saturating_duration_since(Instant::now()));
+            let reply: FetchReply =
+                tokio::time::timeout(header_wait, read_message(stream.recv_mut()))
+                    .await
+                    .context("clipboard format header timed out")??;
+            let FetchReply::Ok { size } = reply else {
+                bail!("peer declined or expired clipboard format");
+            };
+            ensure!(
+                size > 0 && size <= format.max_bytes(),
+                "fetched clipboard format size out of bounds"
+            );
+
+            let total = size as usize;
+            let mut buf = vec![0u8; total];
+            let mut read = 0usize;
+            while read < total {
+                let remaining = total_deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !remaining.is_zero(),
+                    "clipboard format fetch exceeded total deadline"
+                );
+                let step = (total - read).min(CHUNK_BYTES);
+                let chunk_wait = FORMAT_CHUNK_TIMEOUT.min(remaining);
+                tokio::time::timeout(
+                    chunk_wait,
+                    stream.recv_mut().read_exact(&mut buf[read..read + step]),
+                )
+                .await
+                .context("clipboard format chunk read timed out")??;
+                read += step;
+            }
+            let eof_wait =
+                FORMAT_CHUNK_TIMEOUT.min(total_deadline.saturating_duration_since(Instant::now()));
+            ensure!(
+                tokio::time::timeout(eof_wait, stream.recv_mut().read(&mut [0u8; 1]))
+                    .await
+                    .context("clipboard format EOF timed out")??
+                    .is_none(),
+                "trailing bytes in clipboard format reply"
+            );
+            stream.complete();
+            Ok::<_, anyhow::Error>(buf)
+        });
+        match &result {
+            Ok(bytes) => crate::diag!(
+                "clipboard_sync fetch_format ok gen={generation} fmt={format:?} bytes={} ms={}",
+                bytes.len(),
+                started.elapsed().as_millis()
+            ),
+            Err(err) => crate::diag!(
+                "clipboard_sync fetch_format err gen={generation} fmt={format:?} ms={}: {err:#}",
+                started.elapsed().as_millis()
+            ),
+        }
+        result
     }
 
     fn open_file_stream(
@@ -332,6 +390,7 @@ impl ClipboardSyncSession {
             allowed: AtomicBool::new(initial_allowed),
             backend: Arc::clone(&backend),
             local_files: Mutex::new(None),
+            latest_local_offer: Mutex::new(None),
             last_sent_seq: AtomicU64::new(0),
             outbound_offers,
             active_channel_cancel: Mutex::new(None),
@@ -354,12 +413,33 @@ impl ClipboardSyncSession {
                                 generation: offer.generation,
                                 file_paths,
                             });
+                        *shared
+                            .latest_local_offer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(offer.clone());
                         if shared.is_allowed() {
+                            crate::diag!(
+                                "clipboard_sync local_offer gen={} formats={:?} files={}",
+                                offer.generation,
+                                offer.formats,
+                                offer.files.len()
+                            );
                             shared.publish_outbound(OfferMessage::Offer(offer));
+                        } else {
+                            crate::diag!(
+                                "clipboard_sync local_offer deferred (session disallowed) gen={} formats={:?} files={}",
+                                offer.generation,
+                                offer.formats,
+                                offer.files.len()
+                            );
                         }
                     }
                     LocalClipboardEvent::Cleared => {
                         *shared.local_files.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *shared
+                            .latest_local_offer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         if shared.is_allowed() {
                             shared.publish_outbound(OfferMessage::Clear);
                         }
@@ -389,6 +469,22 @@ impl ClipboardSyncSession {
         if previous && !allowed {
             self.shared.backend.clear_remote();
             self.shared.publish_outbound(OfferMessage::Clear);
+        } else if !previous && allowed {
+            let pending = self
+                .shared
+                .latest_local_offer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(offer) = pending {
+                crate::diag!(
+                    "clipboard_sync republish deferred local_offer gen={} formats={:?} files={}",
+                    offer.generation,
+                    offer.formats,
+                    offer.files.len()
+                );
+                self.shared.publish_outbound(OfferMessage::Offer(offer));
+            }
         }
     }
 
@@ -400,7 +496,7 @@ impl ClipboardSyncSession {
             StreamOpen::Offers => {
                 let reason = run_offers_channel(Arc::clone(&self.shared), stream).await;
                 if reason != "session ended" && self.shared.connection.close_reason().is_none() {
-                    eprintln!("clipboard sync offers channel ended: {reason}");
+                    crate::diag!("clipboard_sync offers channel ended: {reason}");
                 }
                 Ok(())
             }
@@ -443,7 +539,7 @@ fn spawn_client_offers_loop(
                         && connection.close_reason().is_none()
                         && !logged_failure
                     {
-                        eprintln!("clipboard sync offers channel ended: {reason}");
+                        crate::diag!("clipboard_sync offers channel ended: {reason}");
                         logged_failure = true;
                     }
                 }
@@ -452,7 +548,7 @@ fn spawn_client_offers_loop(
                         break;
                     }
                     if !logged_failure {
-                        eprintln!("clipboard sync offers open failed: {error:#}");
+                        crate::diag!("clipboard_sync offers open failed: {error:#}");
                         logged_failure = true;
                     }
                 }
@@ -518,6 +614,12 @@ async fn run_offers_channel(shared: Arc<Shared>, stream: Stream) -> &'static str
                         }
                         match msg {
                             OfferMessage::Offer(offer) => {
+                                crate::diag!(
+                                    "clipboard_sync remote_offer gen={} formats={:?} files={}",
+                                    offer.generation,
+                                    offer.formats,
+                                    offer.files.len()
+                                );
                                 shared.suppress_local_reannounce();
                                 shared.backend.apply_remote_offer(offer);
                             }
@@ -553,7 +655,12 @@ async fn serve_fetch_format(
     generation: u64,
     format: ClipboardFormat,
 ) -> Result<()> {
+    let started = Instant::now();
+    let total_deadline = started + format_total_timeout(format);
     if !shared.is_allowed() {
+        crate::diag!(
+            "clipboard_sync serve_fetch_format denied (disallowed) gen={generation} fmt={format:?}"
+        );
         write_message(stream.send_mut(), &FetchReply::Unavailable).await?;
         stream.send_mut().finish()?;
         stream.complete();
@@ -587,13 +694,45 @@ async fn serve_fetch_format(
                 },
             )
             .await?;
-            tokio::time::timeout(FORMAT_FETCH_TIMEOUT, stream.send_mut().write_all(&bytes))
-                .await
-                .context("clipboard format send timed out")??;
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if !shared.is_allowed() {
+                    return Ok(());
+                }
+                let remaining = total_deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !remaining.is_zero(),
+                    "clipboard format send exceeded total deadline"
+                );
+                let end = (offset + CHUNK_BYTES).min(bytes.len());
+                let chunk_wait = FORMAT_CHUNK_TIMEOUT.min(remaining);
+                tokio::time::timeout(chunk_wait, stream.send_mut().write_all(&bytes[offset..end]))
+                    .await
+                    .context("clipboard format chunk send timed out")??;
+                offset = end;
+            }
+            stream.send_mut().finish()?;
+            stream.complete();
+            crate::diag!(
+                "clipboard_sync serve_fetch_format ok gen={generation} fmt={format:?} bytes={} ms={}",
+                bytes.len(),
+                started.elapsed().as_millis()
+            );
+        }
+        Ok(bytes) => {
+            crate::diag!(
+                "clipboard_sync serve_fetch_format out_of_bounds gen={generation} fmt={format:?} bytes={}",
+                bytes.len()
+            );
+            write_message(stream.send_mut(), &FetchReply::Unavailable).await?;
             stream.send_mut().finish()?;
             stream.complete();
         }
-        _ => {
+        Err(err) => {
+            crate::diag!(
+                "clipboard_sync serve_fetch_format unavailable gen={generation} fmt={format:?} ms={}: {err:#}",
+                started.elapsed().as_millis()
+            );
             write_message(stream.send_mut(), &FetchReply::Unavailable).await?;
             stream.send_mut().finish()?;
             stream.complete();
@@ -699,6 +838,7 @@ mod tests {
             allowed: AtomicBool::new(true),
             backend,
             local_files: Mutex::new(None),
+            latest_local_offer: Mutex::new(None),
             last_sent_seq: AtomicU64::new(0),
             outbound_offers,
             active_channel_cancel: Mutex::new(None),
@@ -1112,5 +1252,142 @@ mod tests {
         client_link.connection.close(0u32.into(), b"test done");
         server.close();
         rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn deferred_local_offer_republishes_when_authority_reenables_and_chunked_image_fetch_round_trips()
+     {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            generate_identity_pair(dir.path()).unwrap();
+            let server_id = Identity::load(&dir.path().join("server.json")).unwrap();
+            let client_id = Identity::load(&dir.path().join("client.json")).unwrap();
+            let server = Server::bind("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let (server_link, client_link) =
+                tokio::try_join!(server.accept(), connect(addr, &client_id)).unwrap();
+            let (host_shared, host_mock) = make_mock_shared(server_link.connection.clone());
+            let (client_shared, _client_mock) = make_mock_shared(client_link.connection.clone());
+
+            // Start client disallowed (simulating a brief UAC / desktop-switch
+            // pause) and record a local image offer before authority returns.
+            client_shared.allowed.store(false, Ordering::Release);
+            let img_offer = ClipboardOffer {
+                generation: 9,
+                formats: vec![ClipboardFormat::Image],
+                files: Vec::new(),
+            };
+            *client_shared.latest_local_offer.lock().unwrap() = Some(img_offer.clone());
+
+            let host_conn = server_link.connection.clone();
+            let host_for_accept = Arc::clone(&host_shared);
+            let host_accept_task = tokio::spawn(async move {
+                while let Ok(ClientStream::ClipboardSync(mut stream)) =
+                    ClientStream::accept(&host_conn).await
+                {
+                    let shared = Arc::clone(&host_for_accept);
+                    tokio::spawn(async move {
+                        if matches!(stream.read_open().await, Ok(StreamOpen::Offers)) {
+                            run_offers_channel(shared, stream).await;
+                        }
+                    });
+                }
+            });
+
+            let client_offer_task = spawn_client_offers_loop(
+                client_link.connection.clone(),
+                Arc::downgrade(&client_shared),
+            );
+
+            // Re-enable authority via the same logic as `ClipboardSyncSession::set_allowed`.
+            let prev = client_shared.allowed.swap(true, Ordering::AcqRel);
+            assert!(!prev);
+            if let Some(offer) = client_shared.latest_local_offer.lock().unwrap().clone() {
+                client_shared.publish_outbound(OfferMessage::Offer(offer));
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let gens: Vec<u64> = host_mock
+                    .applied_offers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|o| o.generation)
+                    .collect();
+                if gens == vec![9] {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "deferred image offer was not republished on set_allowed(true): {gens:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Exercise chunked (> CHUNK_BYTES) `FetchFormat(Image)` streaming
+            // from client -> host via `QuicRemoteFetcher::fetch_format`.
+            let large_png: Vec<u8> = (0..(CHUNK_BYTES * 3 + 1234))
+                .map(|i| ((i.wrapping_mul(17) ^ (i >> 5)) & 0xFF) as u8)
+                .collect();
+            let expected_png = large_png.clone();
+            let client_conn = client_link.connection.clone();
+            let client_serve_task = tokio::spawn(async move {
+                if let Ok(anyremote_session::uac::ServerStream::ClipboardSync(mut stream)) =
+                    anyremote_session::uac::ServerStream::accept(&client_conn).await
+                    && let Ok(StreamOpen::FetchFormat {
+                        generation: 9,
+                        format: ClipboardFormat::Image,
+                    }) = stream.read_open().await
+                {
+                    write_message(
+                        stream.send_mut(),
+                        &FetchReply::Ok {
+                            size: large_png.len() as u64,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let mut off = 0;
+                    while off < large_png.len() {
+                        let end = (off + CHUNK_BYTES).min(large_png.len());
+                        stream
+                            .send_mut()
+                            .write_all(&large_png[off..end])
+                            .await
+                            .unwrap();
+                        off = end;
+                    }
+                    stream.send_mut().finish().unwrap();
+                    stream.complete();
+                }
+            });
+
+            let host_fetcher = QuicRemoteFetcher {
+                connection: server_link.connection.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                allowed: Arc::new(AtomicBool::new(true)),
+            };
+            let fetched = tokio::task::spawn_blocking(move || {
+                host_fetcher.fetch_format(9, ClipboardFormat::Image)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fetched, expected_png);
+
+            let _ = client_serve_task.await;
+            client_offer_task.abort();
+            host_accept_task.abort();
+            server_link.connection.close(0u32.into(), b"test done");
+            client_link.connection.close(0u32.into(), b"test done");
+            server.close();
+        });
     }
 }

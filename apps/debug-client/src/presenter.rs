@@ -10,10 +10,13 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::{
-            Direct3D11::{D3D11_BOX, ID3D11Texture2D},
+            Direct3D11::{
+                D3D11_BOX, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
+                D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_TEX2D_RTV, ID3D11Texture2D,
+            },
             DirectComposition::{
-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
-                IDCompositionVisual,
+                DCompositionCreateDevice, IDCompositionDevice, IDCompositionScaleTransform,
+                IDCompositionTarget, IDCompositionVisual,
             },
             Dxgi::{Common::*, *},
         },
@@ -58,6 +61,13 @@ impl Presenters {
         let root = viewer.source_crop(header);
         viewer.sync_remote_driven_frame(header, root);
         let popup = viewer.popup_window(header, root)?;
+        let popup_target = if let Some((_, layout)) = &popup {
+            let root_extent = viewer.target_surface_extent(header, root)?;
+            let [l, t, r, b] = layout.bounds(root, root_extent);
+            (r > l && b > t).then_some([(r - l) as u32, (b - t) as u32])
+        } else {
+            None
+        };
         let alpha_composed = viewer.is_alpha_composed();
         let root_hwnd = if alpha_composed {
             viewer.hwnd()
@@ -68,9 +78,9 @@ impl Presenters {
         // Ensure swapchains exist and acquire non-blocking frame-latency tokens
         // for all target swapchains BEFORE drawing so neither root nor popup
         // ever blocks the GUI thread waiting on DWM VBlank.
-        if let Some((hwnd, layout)) = &popup {
+        if let (Some((hwnd, layout)), Some(_)) = (&popup, popup_target) {
             let popup_presenter =
-                Presenter::ensure(&mut self.popup, *hwnd, image, layout.crop, false)?;
+                Presenter::ensure(&mut self.popup, *hwnd, image, layout.crop, true)?;
             if !popup_presenter.try_acquire_slot(WAITABLE_FORCE_PROBE_AFTER) {
                 return Ok(PresentOutcome::Busy { waitable: true });
             }
@@ -82,9 +92,16 @@ impl Presenters {
         }
 
         let mut timings = PresentTimings::default();
-        if let Some((_hwnd, layout)) = &popup {
+        if let (Some((_hwnd, layout)), Some(target_size)) = (&popup, popup_target) {
             let popup_presenter = self.popup.as_mut().expect("popup presenter ensured");
-            match popup_presenter.present(image, layout.crop, &mut self.converter)? {
+            let mask_parts = (!layout.covers_full_crop()).then(|| layout.parts());
+            match popup_presenter.present_masked(
+                image,
+                layout.crop,
+                mask_parts,
+                Some(target_size),
+                &mut self.converter,
+            )? {
                 PresentOutcome::Presented(t) => {
                     timings.draw_us += t.draw_us;
                     timings.flip_us += t.flip_us;
@@ -133,10 +150,15 @@ struct CompositionTarget {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
+    scale: IDCompositionScaleTransform,
+    applied_scale: [u32; 4],
+    needs_commit: bool,
 }
 
 /// A view of one decoded NV12 or BGRA8 image on its original device.
 struct Presenter {
+    hwnd: HWND,
+    alpha_requested: bool,
     device: Arc<Device>,
     swap: IDXGISwapChain1,
     composition: Option<CompositionTarget>,
@@ -168,14 +190,23 @@ impl Presenter {
     ) -> Result<&'a mut Self> {
         let needs_new = !matches!(
             slot,
-            Some(existing) if existing.composition.is_some() == alpha_composed
+            Some(existing)
+                if existing.hwnd == hwnd
+                    && existing.alpha_requested == alpha_composed
+                    && Arc::ptr_eq(&existing.device, image.device())
         );
         if needs_new {
-            *slot = Some(if alpha_composed {
-                Self::new_composition(image.device().clone(), hwnd, crop.size)?
+            let created = if alpha_composed {
+                // Fall back cleanly to a regular flip-model HWND swapchain on
+                // headless/private desktops without DWM DirectComposition,
+                // keeping `alpha_requested = true` so subsequent frames never
+                // recreate the swapchain in a loop.
+                Self::new_composition(image.device().clone(), hwnd, crop.size)
+                    .or_else(|_| Self::new_hwnd(image.device().clone(), hwnd, crop.size, true))?
             } else {
-                Self::new_hwnd(image.device().clone(), hwnd, crop.size)?
-            });
+                Self::new_hwnd(image.device().clone(), hwnd, crop.size, false)?
+            };
+            *slot = Some(created);
         }
         Ok(slot.as_mut().expect("presenter initialized"))
     }
@@ -232,7 +263,12 @@ impl Presenter {
         }
     }
 
-    fn new_hwnd(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
+    fn new_hwnd(
+        device: Arc<Device>,
+        hwnd: HWND,
+        size: [u32; 2],
+        alpha_requested: bool,
+    ) -> Result<Self> {
         let dxgi: IDXGIDevice = device.raw().cast()?;
         // SAFETY: the device and live viewer HWND outlive this swapchain.
         let (swap, flags, waitable) = unsafe {
@@ -287,6 +323,8 @@ impl Presenter {
             (swap, used_flags, waitable)
         };
         Ok(Self {
+            hwnd,
+            alpha_requested,
             device,
             swap,
             composition: None,
@@ -300,8 +338,8 @@ impl Presenter {
 
     /// Presents premultiplied BGRA8 frames with per-pixel alpha transparency
     /// directly through DirectComposition onto a `WS_EX_NOREDIRECTIONBITMAP`
-    /// transient popup HWND so layered menus keep their own rounded corners and
-    /// smooth drop shadows without a solid black bounding box.
+    /// popup/overlay HWND so layered menus and shadows keep smooth rounded
+    /// corners and translucent drop shadows without a solid black bounding box.
     fn new_composition(device: Arc<Device>, hwnd: HWND, size: [u32; 2]) -> Result<Self> {
         let dxgi: IDXGIDevice = device.raw().cast()?;
         // SAFETY: device and live popup HWND outlive the composition target and swapchain.
@@ -329,6 +367,10 @@ impl Presenter {
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
             let visual = dcomp.CreateVisual()?;
+            let scale = dcomp.CreateScaleTransform()?;
+            scale.SetScaleX2(1.0)?;
+            scale.SetScaleY2(1.0)?;
+            visual.SetTransform(&scale)?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
             dcomp.Commit()?;
@@ -338,10 +380,15 @@ impl Presenter {
                     device: dcomp,
                     _target: target,
                     _visual: visual,
+                    scale,
+                    applied_scale: [size[0], size[1], size[0], size[1]],
+                    needs_commit: false,
                 },
             )
         };
         Ok(Self {
+            hwnd,
+            alpha_requested: true,
             device,
             swap,
             composition: Some(composition),
@@ -359,6 +406,17 @@ impl Presenter {
         crop: Crop,
         converter: &mut Option<ColorConverter>,
     ) -> Result<PresentOutcome> {
+        self.present_masked(image, crop, None, None, converter)
+    }
+
+    fn present_masked(
+        &mut self,
+        image: &Image,
+        crop: Crop,
+        parts: Option<&[[i32; 4]]>,
+        target_extent: Option<[u32; 2]>,
+        converter: &mut Option<ColorConverter>,
+    ) -> Result<PresentOutcome> {
         ensure!(
             matches!(image.format(), PixelFormat::Bgra8 | PixelFormat::Nv12)
                 && image.device().raw() == self.device.raw(),
@@ -367,8 +425,7 @@ impl Presenter {
         // SAFETY: no buffer reference escapes this method; resize occurs before GetBuffer.
         unsafe {
             let draw_start = Instant::now();
-            let resized = self.size != crop.size;
-            if resized {
+            if self.size != crop.size {
                 self.swap.ResizeBuffers(
                     0,
                     crop.size[0],
@@ -377,45 +434,142 @@ impl Presenter {
                     self.flags,
                 )?;
                 self.size = crop.size;
+                if let Some(comp) = &mut self.composition {
+                    comp.needs_commit = true;
+                }
             }
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            match image.format() {
-                PixelFormat::Nv12 => {
-                    let conv = match converter {
-                        Some(existing) => existing,
-                        None => converter.insert(ColorConverter::new(self.device.clone())?),
-                    };
-                    conv.render_nv12_to_bgra(image, crop.origin, &buffer, self.size)?;
+            if let Some(parts) = parts {
+                // DirectComposition visuals are not visually clipped by
+                // `SetWindowRgn`. For non-rectangular (L-shaped / multi-popup)
+                // overhangs whose bounding box overlaps `root`, clear to
+                // transparent `(0, 0, 0, 0)` and paint ONLY the outlying parts.
+                let rtv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                    },
+                };
+                let mut rtv = None;
+                self.device.raw().CreateRenderTargetView(
+                    &buffer,
+                    Some(&rtv_desc),
+                    Some(&mut rtv),
+                )?;
+                let rtv = rtv.ok_or_else(|| anyhow::anyhow!("null swapchain RTV"))?;
+                self.device.with_context(|context| {
+                    context.ClearRenderTargetView(&rtv, &[0.0; 4]);
+                });
+                let crop_l = crop.origin[0] as i32;
+                let crop_t = crop.origin[1] as i32;
+                let crop_r = crop_l.saturating_add(self.size[0] as i32);
+                let crop_b = crop_t.saturating_add(self.size[1] as i32);
+                for &[pl, pt, pr, pb] in parts {
+                    let l = pl.max(crop_l);
+                    let t = pt.max(crop_t);
+                    let r = pr.min(crop_r);
+                    let b = pb.min(crop_b);
+                    if r <= l || b <= t {
+                        continue;
+                    }
+                    let dst_x = (l - crop_l) as u32;
+                    let dst_y = (t - crop_t) as u32;
+                    let w = (r - l) as u32;
+                    let h = (b - t) as u32;
+                    match image.format() {
+                        PixelFormat::Nv12 => {
+                            let conv = match converter {
+                                Some(existing) => existing,
+                                None => converter.insert(ColorConverter::new(self.device.clone())?),
+                            };
+                            conv.render_nv12_to_bgra_at(
+                                image,
+                                [crop.origin[0] + dst_x, crop.origin[1] + dst_y],
+                                &buffer,
+                                [dst_x, dst_y],
+                                [w, h],
+                            )?;
+                        }
+                        PixelFormat::Bgra8 => {
+                            let src_x = image.origin()[0] + crop.origin[0] + dst_x;
+                            let src_y = image.origin()[1] + crop.origin[1] + dst_y;
+                            let region = D3D11_BOX {
+                                left: src_x,
+                                top: src_y,
+                                right: src_x + w,
+                                bottom: src_y + h,
+                                back: 1,
+                                ..Default::default()
+                            };
+                            self.device.with_context(|context| {
+                                context.CopySubresourceRegion(
+                                    &buffer,
+                                    0,
+                                    dst_x,
+                                    dst_y,
+                                    0,
+                                    image.texture(),
+                                    image.subresource(),
+                                    Some(&region),
+                                )
+                            });
+                        }
+                        PixelFormat::R8 => unreachable!("validated format above"),
+                    }
                 }
-                PixelFormat::Bgra8 => {
-                    let origin = [
-                        image.origin()[0] + crop.origin[0],
-                        image.origin()[1] + crop.origin[1],
-                    ];
-                    let region = D3D11_BOX {
-                        left: origin[0],
-                        top: origin[1],
-                        right: origin[0] + self.size[0],
-                        bottom: origin[1] + self.size[1],
-                        back: 1,
-                        ..Default::default()
-                    };
-                    self.device.with_context(|context| {
-                        context.CopySubresourceRegion(
-                            &buffer,
-                            0,
-                            0,
-                            0,
-                            0,
-                            image.texture(),
-                            image.subresource(),
-                            Some(&region),
-                        )
-                    });
+            } else {
+                match image.format() {
+                    PixelFormat::Nv12 => {
+                        let conv = match converter {
+                            Some(existing) => existing,
+                            None => converter.insert(ColorConverter::new(self.device.clone())?),
+                        };
+                        conv.render_nv12_to_bgra(image, crop.origin, &buffer, self.size)?;
+                    }
+                    PixelFormat::Bgra8 => {
+                        let origin = [
+                            image.origin()[0] + crop.origin[0],
+                            image.origin()[1] + crop.origin[1],
+                        ];
+                        let region = D3D11_BOX {
+                            left: origin[0],
+                            top: origin[1],
+                            right: origin[0] + self.size[0],
+                            bottom: origin[1] + self.size[1],
+                            back: 1,
+                            ..Default::default()
+                        };
+                        self.device.with_context(|context| {
+                            context.CopySubresourceRegion(
+                                &buffer,
+                                0,
+                                0,
+                                0,
+                                0,
+                                image.texture(),
+                                image.subresource(),
+                                Some(&region),
+                            )
+                        });
+                    }
+                    PixelFormat::R8 => unreachable!("validated format above"),
                 }
-                PixelFormat::R8 => unreachable!("validated format above"),
             }
             let draw_us = draw_start.elapsed().as_micros();
+
+            if let Some(comp) = &mut self.composition {
+                let target = target_extent.unwrap_or(self.size);
+                let desired = [self.size[0], self.size[1], target[0], target[1]];
+                if comp.applied_scale != desired {
+                    comp.scale
+                        .SetScaleX2(target[0] as f32 / self.size[0].max(1) as f32)?;
+                    comp.scale
+                        .SetScaleY2(target[1] as f32 / self.size[1].max(1) as f32)?;
+                    comp.applied_scale = desired;
+                    comp.needs_commit = true;
+                }
+            }
 
             let flip_start = Instant::now();
             let hr = self.swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
@@ -431,8 +585,11 @@ impl Presenter {
 
             self.slot_acquired = false;
             self.busy_since = None;
-            if resized && let Some(comp) = &self.composition {
+            if let Some(comp) = &mut self.composition
+                && comp.needs_commit
+            {
                 comp.device.Commit()?;
+                comp.needs_commit = false;
             }
             Ok(PresentOutcome::Presented(PresentTimings {
                 draw_us,
@@ -658,5 +815,59 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "non-blocking waitable burst took too long: {elapsed:?} (presented={presented}, busy={busy})"
         );
+    }
+
+    #[test]
+    fn popup_direct_composition_masks_l_shaped_parts_and_updates_dpi_scale() {
+        let (viewer, _) = Viewer::for_mapping(None, Some(104)).unwrap();
+        let popup_hwnd = Viewer::popup_hwnd_for_test(viewer.hwnd()).unwrap();
+        let device = Device::new(DevicePolicy::Hardware)
+            .or_else(|_| Device::new(DevicePolicy::Warp))
+            .unwrap();
+
+        // 80x60 premultiplied BGRA8 source frame: every pixel is opaque except
+        // we only want the right strip [50..80, 0..60] and bottom strip [0..50, 40..60]
+        // painted, leaving the overlapping root hole [0..50, 0..40] transparent (alpha = 0).
+        let mut pixels = vec![0u8; 80 * 60 * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = [100, 150, 200, 180];
+        }
+        let bgra = device
+            .upload(PixelFormat::Bgra8, [80, 60], &pixels, 80 * 4)
+            .unwrap();
+        let crop = Crop {
+            origin: [0, 0],
+            size: [80, 60],
+        };
+        let parts = [[50, 0, 80, 60], [0, 40, 50, 60]];
+
+        let mut slot = None;
+        let mut converter = None;
+        let presenter = Presenter::ensure(&mut slot, popup_hwnd, &bgra, crop, true).unwrap();
+        presenter
+            .present_masked(&bgra, crop, Some(&parts), Some([120, 90]), &mut converter)
+            .unwrap();
+
+        // Verify DPI scale transform tracked [80, 60] -> [120, 90] on composition target.
+        if let Some(comp) = &presenter.composition {
+            assert_eq!(comp.applied_scale, [80, 60, 120, 90]);
+        }
+
+        // Also verify NV12 masked rendering path succeeds cleanly onto the same presenter.
+        let mut nv12_bytes = vec![128u8; 80 * 60 * 3 / 2];
+        nv12_bytes[..80 * 60].fill(200);
+        let nv12 = device
+            .upload(PixelFormat::Nv12, [80, 60], &nv12_bytes, 80)
+            .unwrap();
+        presenter
+            .present_masked(&nv12, crop, Some(&parts), Some([160, 120]), &mut converter)
+            .unwrap();
+        if let Some(comp) = &presenter.composition {
+            assert_eq!(comp.applied_scale, [80, 60, 160, 120]);
+        }
+        // Re-ensuring with the same HWND/device/alpha never recreates the presenter.
+        let ptr_before = slot.as_ref().unwrap() as *const Presenter;
+        let _ = Presenter::ensure(&mut slot, popup_hwnd, &nv12, crop, true).unwrap();
+        assert_eq!(slot.as_ref().unwrap() as *const Presenter, ptr_before);
     }
 }

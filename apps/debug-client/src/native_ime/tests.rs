@@ -1227,3 +1227,100 @@ fn right_shift_numlock_stale_compstr_healing_and_composition_anchor_stability() 
         Some(post_commit)
     );
 }
+
+#[test]
+fn wm_ime_setcontext_suppresses_legacy_preedit_during_pending_lease_and_tracks_transitions() {
+    let mut native_editor = editor();
+    native_editor.native_composition = true;
+    let mut fallback_editor = editor();
+    fallback_editor.native_composition = false;
+    assert!(!should_suppress_ime_composition_window(None, false));
+    assert!(should_suppress_ime_composition_window(None, true));
+    assert!(should_suppress_ime_composition_window(
+        Some(native_editor),
+        false
+    ));
+    assert!(!should_suppress_ime_composition_window(
+        Some(fallback_editor),
+        false
+    ));
+    assert!(!should_suppress_ime_composition_window(
+        Some(fallback_editor),
+        true
+    ));
+
+    // SAFETY: creates a private hidden window owned exclusively by this test.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            40,
+            40,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    struct Destroy(HWND);
+    impl Drop for Destroy {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window created above.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    let _guard = Destroy(hwnd);
+
+    write_local(|s| {
+        *s = Local::default();
+        s.pending_lease = true;
+    });
+    // SAFETY: dispatches WM_IME_SETCONTEXT directly to our private hidden window.
+    let res = unsafe {
+        message(
+            hwnd,
+            WM_IME_SETCONTEXT,
+            WPARAM(1),
+            LPARAM(ISC_SHOWUIALL as isize),
+        )
+    };
+    assert!(res.is_some());
+    assert_eq!(read_local(|s| s.applied_native_ui), Some(true));
+
+    write_local(|s| {
+        s.pending_lease = false;
+        s.editor = Some(fallback_editor);
+    });
+    // SAFETY: dispatches WM_IME_SETCONTEXT directly to our private hidden window.
+    let res = unsafe {
+        message(
+            hwnd,
+            WM_IME_SETCONTEXT,
+            WPARAM(1),
+            LPARAM(ISC_SHOWUIALL as isize),
+        )
+    };
+    assert!(res.is_none());
+    assert_eq!(read_local(|s| s.applied_native_ui), Some(false));
+
+    // SAFETY: dispatches WM_IME_SETCONTEXT deactivation to our private hidden window.
+    let res = unsafe {
+        message(
+            hwnd,
+            WM_IME_SETCONTEXT,
+            WPARAM(0),
+            LPARAM(ISC_SHOWUIALL as isize),
+        )
+    };
+    assert!(res.is_none());
+    assert_eq!(read_local(|s| s.applied_native_ui), None);
+
+    write_local(|s| *s = Local::default());
+}

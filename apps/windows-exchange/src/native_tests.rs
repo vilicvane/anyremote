@@ -335,13 +335,19 @@ fn files_stay_on_local_drives_and_never_follow_a_junction() -> Result<()> {
         joined.status.success(),
         "cannot create isolated test junction"
     );
+    let ancestor_err = files::sources(vec![dir.path().join("linked").join("file")])
+        .err()
+        .context("followed a junction ancestor")?;
     ensure!(
-        files::sources(vec![dir.path().join("linked").join("file")]).is_err(),
-        "followed a junction ancestor"
+        format!("{ancestor_err:#}").contains("not an allowed cloud file path"),
+        "expected cloud-reparse tag rejection for junction ancestor, got: {ancestor_err:#}"
     );
+    let direct_err = files::sources(vec![dir.path().join("linked")])
+        .err()
+        .context("accepted a junction directory directly")?;
     ensure!(
-        files::sources(vec![dir.path().join("linked")]).is_err(),
-        "accepted a junction directory directly"
+        format!("{direct_err:#}").contains("not an allowed cloud file path"),
+        "expected cloud-reparse tag rejection for junction directory, got: {direct_err:#}"
     );
     let inner_junction = Command::new("cmd.exe")
         .current_dir(&safe)
@@ -358,4 +364,35 @@ fn files_stay_on_local_drives_and_never_follow_a_junction() -> Result<()> {
     fs::remove_dir(safe.join("inner_link"))?;
     fs::remove_dir(dir.path().join("linked"))?;
     Ok(())
+}
+
+#[test]
+fn cloud_reparse_tag_filter_permits_only_microsoft_cloud_tags_and_rejects_surrogates() {
+    // OneDrive / Windows Cloud Files tags (`IO_REPARSE_TAG_CLOUD`..`CLOUD_F`):
+    for tag in [
+        0x9000_001A,
+        0x9000_601A,
+        0x9000_701A,
+        0x9000_E01A,
+        0x9000_F01A,
+    ] {
+        assert!(
+            files::is_allowed_cloud_reparse_tag(tag),
+            "expected cloud tag 0x{tag:08X} to be allowed"
+        );
+    }
+    // Symlinks, junctions/mount points, AppExecLink, WSL/non-cloud tags MUST be rejected:
+    for forbidden in [
+        0xA000_000C, // IO_REPARSE_TAG_SYMLINK
+        0xA000_0003, // IO_REPARSE_TAG_MOUNT_POINT (junction)
+        0x8000_001B, // IO_REPARSE_TAG_APPEXECLINK
+        0x8000_0023, // IO_REPARSE_TAG_AF_UNIX
+        0xB000_001A, // name-surrogate bit set on cloud base
+        0x0000_001A, // non-Microsoft tag
+    ] {
+        assert!(
+            !files::is_allowed_cloud_reparse_tag(forbidden),
+            "expected non-cloud/surrogate tag 0x{forbidden:08X} to be rejected"
+        );
+    }
 }

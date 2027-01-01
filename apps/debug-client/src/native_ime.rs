@@ -116,6 +116,11 @@ struct Local {
     /// True while `sync_with_policy` kept the HIMC attached across a transient
     /// text-lease open/retry without an active `editor` yet.
     pending_lease: bool,
+    /// Last `ISC_SHOWUICOMPOSITIONWINDOW` suppression state applied in
+    /// `WM_IME_SETCONTEXT` (`Some(true)` = default GDI composition window
+    /// suppressed for native inline remote preedit; `Some(false)` = local
+    /// fallback preedit UI allowed; `None` = deactivated/uninitialized).
+    applied_native_ui: Option<bool>,
     cursor: u32,
     feed: Option<Surrounding>,
     context_revision: Option<u64>,
@@ -159,6 +164,7 @@ fn physical_only(hwnd: HWND, physical: bool) {
         write_local(|s| {
             s.last_placement = None;
             s.pending_lease = false;
+            s.applied_native_ui = None;
         });
         update_document(hwnd, None, None, None, false);
         // SAFETY: the viewer owns this HWND on the current GUI thread. Save
@@ -387,6 +393,10 @@ pub(crate) fn sync(
     sync_with_policy(hwnd, editor, context, placement, false);
 }
 
+fn should_suppress_ime_composition_window(editor: Option<Editor>, pending_lease: bool) -> bool {
+    editor.map_or(pending_lease, |e| e.native_composition)
+}
+
 pub(crate) fn sync_with_policy(
     hwnd: HWND,
     editor: Option<Editor>,
@@ -425,7 +435,6 @@ pub(crate) fn sync_with_policy(
         .suspended_context
         .get()
         .is_some();
-    let prev_native = read_local(|s| s.editor.map(|e| e.native_composition));
     // Populate `state.editor` before restoring the HIMC so the synchronous
     // WM_IME_SETCONTEXT from ImmAssociateContext observes `native_composition`
     // and suppresses ISC_SHOWUICOMPOSITIONWINDOW immediately.
@@ -434,9 +443,11 @@ pub(crate) fn sync_with_policy(
         physical_only(hwnd, false);
     }
     update_document(hwnd, editor, context, placement, was_suspended);
-    if !was_suspended && prev_native != editor.map(|e| e.native_composition) {
+    let desired_native_ui = editor.map(|e| e.native_composition);
+    if !was_suspended && read_local(|s| s.applied_native_ui) != desired_native_ui {
         // SAFETY: Re-notify Windows' default IME UI window when switching
-        // between inline remote preedit and local fallback composition.
+        // between inline remote preedit and local fallback composition, or
+        // when `WM_IME_SETCONTEXT` ran while the lease was still opening.
         unsafe {
             let _ = SendMessageW(
                 hwnd,
@@ -1236,20 +1247,28 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             None
         }
         WM_IME_SETCONTEXT if w.0 == 0 => {
+            write_local(|s| s.applied_native_ui = None);
             // ImmAssociateContext itself can deliver this message synchronously.
             update_document(hwnd, None, None, None, false);
             None
         }
-        WM_IME_SETCONTEXT if editor.is_some_and(|e| e.native_composition) => {
-            // SAFETY: only the default preedit window is suppressed, candidates remain local.
-            Some(unsafe {
-                DefWindowProcW(
-                    hwnd,
-                    msg,
-                    w,
-                    LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)),
-                )
-            })
+        WM_IME_SETCONTEXT => {
+            let suppress =
+                read_local(|s| should_suppress_ime_composition_window(s.editor, s.pending_lease));
+            write_local(|s| s.applied_native_ui = Some(suppress));
+            if suppress {
+                // SAFETY: only the default preedit window is suppressed, candidates remain local.
+                Some(unsafe {
+                    DefWindowProcW(
+                        hwnd,
+                        msg,
+                        w,
+                        LPARAM(l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)),
+                    )
+                })
+            } else {
+                None
+            }
         }
         WM_IME_STARTCOMPOSITION => {
             write_local(|s| s.ime_output_seq = s.ime_output_seq.wrapping_add(1));

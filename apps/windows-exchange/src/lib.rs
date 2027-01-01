@@ -24,5 +24,34 @@ pub use sync_worker::run_clipboard_sync_worker;
 pub use transfer::{Action, Exchange, Scope, client, server, server_with_drop};
 pub use worker::run_clipboard_worker;
 
+use std::sync::{Arc, OnceLock};
+
+/// Sink receiving metadata-only clipboard-sync diagnostics (never clipboard
+/// payload text/images or filesystem paths).
+pub type DiagnosticSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+static DIAGNOSTIC_SINK: OnceLock<DiagnosticSink> = OnceLock::new();
+
+/// Registers the process-wide diagnostic sink for clipboard synchronization
+/// (e.g. `client.log` on GUI clients or `host.stderr.log` on host & worker).
+pub fn set_diagnostic_sink(sink: DiagnosticSink) {
+    let _ = DIAGNOSTIC_SINK.set(sink);
+}
+
+pub(crate) fn log_diagnostic(message: &str) {
+    if let Some(sink) = DIAGNOSTIC_SINK.get() {
+        sink(message);
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+macro_rules! diag {
+    ($($arg:tt)*) => {{
+        $crate::log_diagnostic(&format!($($arg)*));
+    }};
+}
+pub(crate) use diag;
+
 #[cfg(test)]
 mod native_tests;

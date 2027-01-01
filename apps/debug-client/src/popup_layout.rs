@@ -88,6 +88,18 @@ impl Popup {
         project(edges(self.crop), root, extent)
     }
 
+    /// Disjoint overhanging rectangles in frame pixel coordinates (outside `root`).
+    pub fn parts(&self) -> &[Rect] {
+        &self.parts
+    }
+
+    /// True when the overhanging region fills `self.crop` completely (e.g. a
+    /// single-edge popup), allowing the presenter to skip clearing transparent
+    /// holes outside `self.parts`.
+    pub fn covers_full_crop(&self) -> bool {
+        self.parts.len() == 1 && self.parts[0] == edges(self.crop)
+    }
+
     pub fn region(&self, root: Crop, extent: [u32; 2]) -> impl Iterator<Item = Rect> + '_ {
         let [left, top, ..] = self.bounds(root, extent);
         self.parts

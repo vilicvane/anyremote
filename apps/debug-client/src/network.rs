@@ -418,16 +418,25 @@ async fn connected(
                     *control_passkey_grant
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = grant;
-                    if *sync_supported
-                        && let Ok(session) =
-                            anyremote_windows_exchange::ClipboardSyncSession::start_client(
-                                control_sync_connection.clone(),
-                                true,
-                            )
-                    {
-                        *control_clipboard_sync
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(session);
+                    if *sync_supported {
+                        anyremote_windows_exchange::set_diagnostic_sink(Arc::new(|msg| {
+                            crate::log_diagnostic(msg);
+                        }));
+                        match anyremote_windows_exchange::ClipboardSyncSession::start_client(
+                            control_sync_connection.clone(),
+                            true,
+                        ) {
+                            Ok(session) => {
+                                *control_clipboard_sync
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(session);
+                            }
+                            Err(error) => {
+                                crate::log_diagnostic(&format!(
+                                    "clipboard_sync client start failed: {error:#}"
+                                ));
+                            }
+                        }
                     }
                 }
                 ServerEvent::WindowsSessionChanged { status }
@@ -514,7 +523,11 @@ async fn connected(
                                 .clone();
                             if let Some(sync) = sync && sync_channels.len() < 16 {
                                 sync_channels.spawn(async move {
-                                    let _ = sync.handle_incoming_stream(stream).await;
+                                    if let Err(error) = sync.handle_incoming_stream(stream).await {
+                                        crate::log_diagnostic(&format!(
+                                            "clipboard_sync client incoming stream ended: {error:#}"
+                                        ));
+                                    }
                                 });
                             }
                         }

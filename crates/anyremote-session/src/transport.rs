@@ -38,8 +38,15 @@ const UDP_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const _: () = assert!(VIDEO_STREAMS > crate::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize);
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 
-/// Lowest QUIC stream priority reserved for bulk file and image payload
-/// transfers (`FetchFile`, `FetchFormat(Image)`, `ARX1` exchanges).
+/// Interactive clipboard image transfer priority (`FetchFormat(Image)`),
+/// sitting strictly below all active video streams (so pasting a screenshot
+/// never stalls window mapping or active-window video) yet strictly above
+/// parked background thumbnails and bulk file transfers (`FetchFile`, `ARX1`)
+/// because Win32 `WM_RENDERFORMAT` blocks the pasting application's UI thread.
+pub const CLIPBOARD_IMAGE_PRIORITY: i32 = -1_000_000_005;
+
+/// Lowest QUIC stream priority reserved for bulk file payload transfers
+/// (`FetchFile`, `ARX1` exchanges).
 ///
 /// Strictly below all interactive and media tiers:
 /// - `0`: Control, Input, reverse video ACKs
@@ -48,8 +55,9 @@ pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 /// - `-5`: Passkey
 /// - `-8`: Lightweight clipboard sync metadata/text (`Offers`, text `FetchFormat`)
 /// - `-10 ..= -1_000_000_000`: Active video streams
+/// - `-1_000_000_005`: Interactive clipboard image `FetchFormat(Image)`
 /// - `-1_000_000_010 ..= i32::MIN + 1`: Background parked video streams
-/// - `i32::MIN`: Bulk transfers (never preempt video or window mapping)
+/// - `i32::MIN`: Bulk file transfers (never preempt video or window mapping)
 pub const BULK_TRANSFER_PRIORITY: i32 = i32::MIN;
 
 /// Format compact, lock-free QUIC transport statistics for freeze/stall forensics.
