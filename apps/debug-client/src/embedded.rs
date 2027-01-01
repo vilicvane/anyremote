@@ -228,6 +228,12 @@ pub enum EmbeddedEvent {
         display_id: u64,
         monitor_bounds: [i32; 4],
     },
+    /// A mapped window that had been suspended in-place across Full Desktop
+    /// mode was closed or unmapped locally while suspended.
+    DesktopSuspendedWindowClosed {
+        connection_id: u64,
+        window_id: u64,
+    },
     Disconnected(String),
     Stopped(Option<String>),
 }
@@ -541,6 +547,41 @@ impl EmbeddedClient {
                 window_id,
                 placement,
             })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Preserve detaching ordinary mapped APP windows frozen in-place while
+    /// entering Full Desktop mode so returning to Window mode rebinds the
+    /// existing HWNDs without recreation or taskbar flicker.
+    pub fn set_desktop_window_suspend(&self, active: bool) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::SetDesktopWindowSuspend { active })
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// End desktop window suspension and drop any unclaimed frozen HWNDs so no
+    /// orphaned window can survive after Desktop exit or entry rollback.
+    pub fn sweep_desktop_suspended(&self) -> Result<()> {
+        self.events
+            .sender
+            .try_send(Incoming::SweepDesktopSuspended)
+            .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
+        (self.events.wake)();
+        Ok(())
+    }
+
+    /// Close a specific desktop-suspended mapped window HWND (e.g. when unmapped
+    /// from the taskbar Jump List while Full Desktop mode is active).
+    pub fn drop_desktop_suspended_window(&self, window_id: u64) -> Result<()> {
+        ensure!(window_id != 0, "invalid window identity");
+        self.events
+            .sender
+            .try_send(Incoming::DropDesktopSuspendedWindow { window_id })
             .map_err(|_| anyhow!("viewer command queue is full or closed"))?;
         (self.events.wake)();
         Ok(())

@@ -1297,3 +1297,67 @@ fn cold_proxy_additions_flush_shell_before_admission() {
 
     parent.destroy();
 }
+
+#[test]
+fn desktop_retained_windows_suppresses_duplicate_taskbar_preview_tabs() {
+    use crate::model::{
+        Application, Backend, Capabilities, Directory, RemoteAppearanceView, RemoteCommands,
+        RemoteWindow, TrayCatalogState,
+    };
+
+    let make_win = |id: &str, title: &str| RemoteWindow {
+        id: id.into(),
+        application_id: "app-1".into(),
+        title: title.into(),
+        subtitle: String::new(),
+        opening: false,
+        auto_map_ignored: None,
+        progress: None,
+        thumbnail: None,
+        aspect_size: None,
+    };
+    let directory = Directory {
+        revision: 1,
+        mode: "live".into(),
+        backends: vec![Backend {
+            id: "r1".into(),
+            name: "Host".into(),
+            hostname: "host".into(),
+            description: String::new(),
+            status: "online".into(),
+            latency_ms: Some(10),
+            appearance: RemoteAppearanceView::default(),
+            commands: RemoteCommands::default(),
+            tray_state: TrayCatalogState::Ready,
+            exchange: None,
+            microphone: None,
+            session_audio: None,
+            session_microphone: None,
+            compatibility: None,
+        }],
+        applications: vec![Application {
+            id: "app-1".into(),
+            backend_id: "r1".into(),
+            name: "Editor".into(),
+            kind: "app".into(),
+            icon_url: None,
+            capabilities: Capabilities {
+                media: false,
+                progress: false,
+            },
+        }],
+        windows: vec![
+            make_win("w-retained", "Suspended Window"),
+            make_win("w-unmapped", "Unmapped Window"),
+        ],
+        displays: Vec::new(),
+        tray_icons: Vec::new(),
+        media_sessions: Vec::new(),
+        mappings: Vec::new(),
+        desktop_retained_windows: vec!["w-retained".into()],
+    };
+
+    let entries = entries_for_backend(&directory, "r1");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].window_id, "w-unmapped");
+}

@@ -602,14 +602,26 @@ impl Runtime {
         let drag_boosted = self.drag_boosted_attachment;
         if let Some(active) = &mut self.active
             && active.identity.connection_id == connection
-            && let ViewResources::Window(window) = &mut active.view
         {
-            // Never let a transient client occlusion report (for example while
-            // a newly attached window defers ShowWindow until frame #1) downgrade
-            // the actively selected view to 382 kbps Occluded.
-            let _ = window
-                .stream
-                .set_video_tier(crate::media_ipc::VideoTier::Active);
+            match &mut active.view {
+                ViewResources::Window(window) => {
+                    // Never let a transient client occlusion report (for example while
+                    // a newly attached window defers ShowWindow until frame #1) downgrade
+                    // the actively selected view to 382 kbps Occluded.
+                    let _ = window
+                        .stream
+                        .set_video_tier(crate::media_ipc::VideoTier::Active);
+                }
+                ViewResources::Desktop(desktop) => {
+                    let paused = next.contains(&active.identity.id);
+                    if let Err(error) = desktop.stream.set_paused(paused) {
+                        crate::diagnostic!(
+                            "desktop pause update failed: att={} paused={paused} {error:#}",
+                            active.identity.id
+                        );
+                    }
+                }
+            }
         }
         for (&id, view) in &mut self.parallel.parked {
             if view.identity.connection_id != connection {

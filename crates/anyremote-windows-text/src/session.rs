@@ -776,6 +776,7 @@ enum ProbeKind {
         baseline: Option<Box<Context>>,
         last_unicode_ctx: Option<Arc<Mutex<Context>>>,
         refresh_epoch: Option<Arc<AtomicU64>>,
+        emit_unchanged: bool,
     },
 }
 
@@ -808,6 +809,7 @@ struct UnicodeProbeRequest {
     baseline: Context,
     last_unicode_ctx: Arc<Mutex<Context>>,
     refresh_epoch: Option<Arc<AtomicU64>>,
+    emit_unchanged: bool,
 }
 
 struct ProbeMailbox {
@@ -999,6 +1001,7 @@ impl AsyncProber {
                 baseline: Some(Box::new(req.baseline)),
                 last_unicode_ctx: Some(req.last_unicode_ctx),
                 refresh_epoch: req.refresh_epoch,
+                emit_unchanged: req.emit_unchanged,
             },
             reply: None,
         });
@@ -1030,6 +1033,7 @@ impl AsyncProber {
                 baseline: None,
                 last_unicode_ctx: None,
                 refresh_epoch: None,
+                emit_unchanged: false,
             },
             reply: Some(reply.clone()),
         });
@@ -1092,6 +1096,7 @@ fn execute_probe_job(uia: &UiaClient, kind: ProbeKind) -> ProbeOutcome {
             baseline,
             last_unicode_ctx,
             refresh_epoch,
+            emit_unchanged,
         } => {
             let (mut context, geo) = probe_unicode_context(&target, uia, epoch);
             if let Some(suffix) = fallback_suffix
@@ -1111,7 +1116,7 @@ fn execute_probe_job(uia: &UiaClient, kind: ProbeKind) -> ProbeOutcome {
             if let Some(shared_last) = last_unicode_ctx {
                 *shared_last.lock().unwrap_or_else(|e| e.into_inner()) = context.clone();
             }
-            let changed = baseline.is_none_or(|prev| *prev != context);
+            let changed = emit_unchanged || baseline.is_none_or(|prev| *prev != context);
             ProbeOutcome {
                 context,
                 geometry: geo,
@@ -1428,6 +1433,19 @@ fn run_worker(
     }
 }
 
+fn snapshots_geometry_stable(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
+    // Non-geometric `input_revision` advances continuously on focus, caret,
+    // accessibility, and title WinEvents while window bounds and DPI stay
+    // fixed; match client `Ime::placement_in_image` and gate caret validity
+    // strictly on geometric fields.
+    before.id == after.id
+        && before.position_revision == after.position_revision
+        && before.layout_revision == after.layout_revision
+        && before.window == after.window
+        && before.client == after.client
+        && before.dpi == after.dpi
+}
+
 fn geometry(
     target: &TrackedWindow,
     before: Option<WindowSnapshot>,
@@ -1436,15 +1454,7 @@ fn geometry(
     let after = target.snapshot().ok();
     let stable = before
         .zip(after)
-        .filter(|(a, b)| {
-            a.id == b.id
-                && a.position_revision == b.position_revision
-                && a.layout_revision == b.layout_revision
-                && a.input_revision == b.input_revision
-                && a.window == b.window
-                && a.client == b.client
-                && a.dpi == b.dpi
-        })
+        .filter(|(a, b)| snapshots_geometry_stable(a, b))
         .map(|(_, after)| after);
     if stable.is_none() {
         context.caret = None;
@@ -2282,6 +2292,7 @@ fn run_session_with_prober(
                                 baseline,
                                 last_unicode_ctx: last_ctx.clone(),
                                 refresh_epoch: None,
+                                emit_unchanged: false,
                             });
                         }
                         Backend::Unicode {
@@ -2338,6 +2349,7 @@ fn run_session_with_prober(
                                 baseline,
                                 last_unicode_ctx: last_ctx.clone(),
                                 refresh_epoch: None,
+                                emit_unchanged: false,
                             });
                         }
                         Backend::Unicode {
@@ -2373,6 +2385,7 @@ fn run_session_with_prober(
                     baseline,
                     last_unicode_ctx: last_ctx.clone(),
                     refresh_epoch: None,
+                    emit_unchanged: false,
                 });
             }
             Backend::Unicode {
@@ -2561,6 +2574,7 @@ fn run_session_with_prober(
                         baseline: prev,
                         last_unicode_ctx: last_ctx.clone(),
                         refresh_epoch: Some(epoch.clone()),
+                        emit_unchanged: true,
                     });
                 }
                 Backend::Tip {
@@ -2742,6 +2756,7 @@ fn run_session_with_prober(
                         baseline,
                         last_unicode_ctx: last_ctx.clone(),
                         refresh_epoch: None,
+                        emit_unchanged: false,
                     });
                 }
                 backend = Backend::Unicode {
@@ -3687,5 +3702,74 @@ mod tests {
             active_comp_session.try_recv().unwrap(),
             Some(Event::Failed { failure, .. }) if failure.kind == FailureKind::CleanupPending
         ));
+    }
+
+    #[test]
+    fn snapshots_geometry_stable_ignores_input_revision_and_enforces_bounds_and_dpi() {
+        use anyremote_windows_control::WindowTracker;
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {
+            fn drop(&mut self) {
+                // SAFETY: destroys the private hidden window owned by this test.
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        // SAFETY: hidden STATIC window with no visibility or activation.
+        let window = HiddenWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let tracker = WindowTracker::new().unwrap();
+        let target = tracker.track(window.0).unwrap();
+        let base = loop {
+            match target.snapshot() {
+                Ok(snap) => break snap,
+                Err(anyremote_windows_control::Error::StateChanged) => std::thread::yield_now(),
+                Err(err) => panic!("unexpected snapshot error: {err:?}"),
+            }
+        };
+
+        let mut input_changed = base.clone();
+        input_changed.input_revision += 3;
+        assert!(snapshots_geometry_stable(&base, &input_changed));
+
+        let mut pos_changed = base.clone();
+        pos_changed.position_revision += 1;
+        assert!(!snapshots_geometry_stable(&base, &pos_changed));
+
+        let mut layout_changed = base.clone();
+        layout_changed.layout_revision += 1;
+        assert!(!snapshots_geometry_stable(&base, &layout_changed));
+
+        let mut dpi_changed = base.clone();
+        dpi_changed.dpi = base.dpi.saturating_add(48);
+        assert!(!snapshots_geometry_stable(&base, &dpi_changed));
+
+        let mut bounds_changed = base.clone();
+        bounds_changed.window.right += 10;
+        assert!(!snapshots_geometry_stable(&base, &bounds_changed));
     }
 }

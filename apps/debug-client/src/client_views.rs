@@ -84,6 +84,7 @@ pub(super) struct WindowOcclusion {
     pub sent: Vec<u64>,
     pub wire: Option<u64>,
     pub last_layout_rev: Option<u64>,
+    pub last_own_cloak_rev: Option<u64>,
     pub last_foreign_rev: Option<u64>,
     pub last_members: Vec<u64>,
     pub last_sample: Option<Instant>,
@@ -127,6 +128,12 @@ pub(super) struct Views {
     /// secure-desktop interruption (such as UAC) and rebound as `DesktopResume`
     /// reattaches each source, avoiding destroy/recreate and taskbar flicker.
     pub(super) suspended: std::collections::HashMap<SelectionTarget, ViewSlot>,
+    /// When `true`, ordinary independent mapped APP windows detaching during
+    /// Full Desktop entry are moved into `desktop_suspended` instead of being
+    /// destroyed. Separate from `suspended` so UAC inside Desktop mode never
+    /// collides with desktop-suspended windows.
+    pub(super) desktop_suspend_windows: bool,
+    pub(super) desktop_suspended: std::collections::HashMap<u64, ViewSlot>,
     // The original hidden HWND remains the network/decoder wake target even
     // if the user closes the first mapped window during a native resize loop.
     idle: Option<ViewSlot>,
@@ -192,6 +199,8 @@ impl Views {
             parked: BTreeMap::new(),
             last_parked_presented: None,
             suspended: std::collections::HashMap::new(),
+            desktop_suspend_windows: false,
+            desktop_suspended: std::collections::HashMap::new(),
             layout: Default::default(),
             occlusion: Default::default(),
             idle: None,
@@ -218,6 +227,25 @@ impl Views {
             wake,
             remote_cursor: None,
         }
+    }
+
+    pub(super) fn prune_desktop_suspended_closed(&mut self, window_id: u64) {
+        self.desktop_suspended.remove(&window_id);
+    }
+
+    pub(super) fn prune_desktop_suspended_catalog(&mut self, core: &ClientCore) {
+        if self.desktop_suspended.is_empty() || !core.remote_allowed() {
+            return;
+        }
+        self.desktop_suspended.retain(|&wid, _| {
+            core.windows.iter().any(|w| {
+                w.window_id == wid
+                    && w.role == anyremote_session::WindowRole::Independent
+                    && !w.transient_popup
+                    && !w.floating_overlay
+                    && (w.visible || w.minimized)
+            })
+        });
     }
 
     fn resolve_popup_anchor_from(
@@ -1080,6 +1108,7 @@ impl Client {
             return Ok(false);
         }
         let live = |id: u64| allowed && self.core.retained.contains_key(&id);
+        self.views.occlusion.sent.retain(|id| live(*id));
         let uac_suspending = !allowed
             && self.views.resume.has_pending()
             && self.core.connected()
@@ -1087,6 +1116,7 @@ impl Client {
                 .core
                 .windows_session()
                 .is_some_and(|s| s.state == anyremote_session::WindowsSessionState::RemoteAllowed);
+        let desktop_suspending = allowed && self.views.desktop_suspend_windows;
         self.views.routes.retain(live);
         if uac_suspending {
             let dead: Vec<u64> = self
@@ -1100,15 +1130,35 @@ impl Client {
                 if let Some(mut slot) = self.views.parked.remove(&id)
                     && let Some(target) = self.views.resume.target_for_old_attachment(id)
                 {
-                    slot.attachment = None;
-                    slot.selection_press = None;
-                    slot.layout = None;
-                    slot.parked_presentation = viewport_state::Presentation::Unrestricted;
-                    slot.modes.on_suspend();
-                    let _ = slot.video.suspend();
-                    slot.viewer.suspend_mapping();
+                    prepare_slot_for_suspend(&mut slot);
                     self.views.suspended.insert(target, slot);
                 }
+            }
+        } else if desktop_suspending {
+            let dead: Vec<u64> = self
+                .views
+                .parked
+                .keys()
+                .copied()
+                .filter(|id| !live(*id))
+                .collect();
+            for id in dead {
+                if let Some(mut slot) = self.views.parked.remove(&id) {
+                    if let Some(observer) = &self.observer
+                        && let Some(conn) = self.core.connection_id
+                    {
+                        Self::report_slot_position(observer.as_ref(), conn, &mut slot);
+                    }
+                    if can_suspend_for_desktop(&slot)
+                        && let Some(wid) = slot.window_id
+                    {
+                        prepare_slot_for_suspend(&mut slot);
+                        self.views.desktop_suspended.insert(wid, slot);
+                    }
+                }
+            }
+            if !self.views.resume.has_pending() {
+                self.views.suspended.clear();
             }
         } else {
             if let Some(observer) = &self.observer
@@ -1157,7 +1207,7 @@ impl Client {
                         && !window.transient_popup
                         && !window.floating_overlay
                     {
-                        if window.fullscreen {
+                        if window.fullscreen && view.modes.authoritative_local().is_none() {
                             view.modes.accept_remote_normal();
                         } else {
                             view.modes.observe(window.mode, Some(attachment.id) == next);
@@ -1196,21 +1246,38 @@ impl Client {
                 .as_ref()
                 .map_or(viewer::OverlayKind::None, viewer::OverlayKind::for_window);
             let mut reused_suspended = false;
-            let mut view = if let Some(mut suspended) = self
+            let mut reused_desktop_suspended = false;
+            let existing_suspended = self
                 .views
                 .suspended
                 .remove(&SelectionTarget::from(attachment.target))
-            {
+                .or_else(|| {
+                    let wid = attachment.target.window_id()?;
+                    let slot = self.views.desktop_suspended.remove(&wid)?;
+                    reused_desktop_suspended = true;
+                    Some(slot)
+                });
+            let mut view = if let Some(mut suspended) = existing_suspended {
                 reused_suspended = true;
+                if let Some(wid) = attachment.target.window_id() {
+                    // Drain any pre-staged hint so skipping `Views::create()`
+                    // can never leave a stale placement hint behind.
+                    self.views.placement_hints.remove(&wid);
+                }
                 suspended.attachment = Some(attachment.id);
                 suspended.window_id = attachment.target.window_id();
                 suspended.picture = picture;
                 suspended.selection_press = None;
                 suspended.layout = None;
+                suspended.restored_hint_maximized = None;
                 suspended.parked_presentation = viewport_state::Presentation::Unrestricted;
                 suspended
                     .viewer
                     .rebind_mapping(attachment.id, attachment.target.window_id().is_some());
+                if reused_desktop_suspended && self.core.window_mode_control {
+                    let local_mode = suspended.viewer.current_window_mode();
+                    suspended.modes.pin_local_mode(local_mode);
+                }
                 if let Some(shape) = &self.views.remote_cursor {
                     suspended.viewer.set_remote_cursor(shape);
                 }
@@ -1318,7 +1385,7 @@ impl Client {
                 if !view.configured {
                     view.viewer.configure_mapping(attachment.id, window)?;
                     view.configured = true;
-                } else if window.fullscreen {
+                } else if window.fullscreen && view.modes.authoritative_local().is_none() {
                     view.viewer.sync_app_fullscreen(window)?;
                 }
                 view.viewer.title(&window.title)?;
@@ -1326,7 +1393,7 @@ impl Client {
                     && !window.transient_popup
                     && !window.floating_overlay
                 {
-                    if window.fullscreen {
+                    if window.fullscreen && view.modes.authoritative_local().is_none() {
                         view.restored_hint_maximized = None;
                         view.modes.accept_remote_normal();
                     } else {
@@ -1403,7 +1470,7 @@ impl Client {
                     .expect("frame queue poisoned")
                     .clear();
                 let _ = self.view.video.clear(true);
-                self.ime = Default::default();
+                self.ime.reset();
                 crate::native_ime::sync(self.view.viewer.surface_hwnd(), None, None, None);
                 self.view.viewer.enter_capture_carrier_mode();
             }
@@ -1451,14 +1518,21 @@ impl Client {
             }
             Some(id) if uac_suspending => {
                 if let Some(target) = self.views.resume.target_for_old_attachment(id) {
-                    previous.attachment = None;
-                    previous.selection_press = None;
-                    previous.layout = None;
-                    previous.parked_presentation = viewport_state::Presentation::Unrestricted;
-                    previous.modes.on_suspend();
-                    let _ = previous.video.suspend();
-                    previous.viewer.suspend_mapping();
+                    prepare_slot_for_suspend(&mut previous);
                     self.views.suspended.insert(target, previous);
+                }
+            }
+            Some(_) if desktop_suspending => {
+                if let Some(observer) = &self.observer
+                    && let Some(conn) = self.core.connection_id
+                {
+                    Self::report_slot_position(observer.as_ref(), conn, &mut previous);
+                }
+                if can_suspend_for_desktop(&previous)
+                    && let Some(wid) = previous.window_id
+                {
+                    prepare_slot_for_suspend(&mut previous);
+                    self.views.desktop_suspended.insert(wid, previous);
                 }
             }
             Some(_) => {
@@ -1471,7 +1545,7 @@ impl Client {
             None if was_carrier => {}
             None => self.views.idle = Some(previous),
         }
-        self.ime = Default::default();
+        self.ime.reset();
         self.shown = None;
         self.reported_attachment = None;
         self.viewport = Default::default();
@@ -1521,6 +1595,25 @@ impl Client {
                     self.transient_popup_focused = false;
                 }
                 self.views.close_requests.insert(id);
+            }
+            return Ok(());
+        }
+        if self.observer.is_some()
+            && matches!(event, viewer::Event::Close | viewer::Event::Unmap)
+            && let Some(wid) = self
+                .views
+                .desktop_suspended
+                .iter()
+                .find_map(|(&wid, slot)| (slot.viewer.id() == owner).then_some(wid))
+        {
+            self.views.desktop_suspended.remove(&wid);
+            if let Some(observer) = &self.observer
+                && let Some(connection_id) = self.core.connection_id
+            {
+                observer(EmbeddedEvent::DesktopSuspendedWindowClosed {
+                    connection_id,
+                    window_id: wid,
+                });
             }
             return Ok(());
         }
@@ -2287,7 +2380,27 @@ impl Client {
         for slot in self.views.parked.values_mut() {
             Self::report_slot_position(observer.as_ref(), connection_id, slot);
         }
+        for slot in self.views.desktop_suspended.values_mut() {
+            Self::report_slot_position(observer.as_ref(), connection_id, slot);
+        }
     }
+}
+
+fn can_suspend_for_desktop(slot: &ViewSlot) -> bool {
+    slot.window_id.is_some()
+        && !slot.viewer.is_transient_popup()
+        && !slot.viewer.is_floating_overlay()
+        && !slot.viewer.is_desktop_fullscreen()
+}
+
+fn prepare_slot_for_suspend(slot: &mut ViewSlot) {
+    slot.attachment = None;
+    slot.selection_press = None;
+    slot.layout = None;
+    slot.parked_presentation = viewport_state::Presentation::Unrestricted;
+    slot.modes.on_suspend();
+    let _ = slot.video.suspend();
+    slot.viewer.suspend_mapping();
 }
 
 impl ViewSlot {

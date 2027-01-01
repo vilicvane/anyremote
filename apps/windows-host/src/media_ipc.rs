@@ -126,6 +126,8 @@ pub(crate) enum SceneSource {
     },
     Monitor {
         spec: MonitorSpec,
+        #[serde(default)]
+        paused: bool,
     },
 }
 

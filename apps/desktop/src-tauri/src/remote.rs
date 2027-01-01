@@ -196,6 +196,7 @@ impl RemoteConfig {
             &std::collections::BTreeSet::new(),
             &ignored,
             None,
+            &[],
             self.allow_audio,
             self.allow_microphone,
         )
@@ -216,6 +217,7 @@ impl RemoteConfig {
             enabled_tray_icons,
             &ignored,
             None,
+            &[],
             self.allow_audio,
             self.allow_microphone,
         )
@@ -229,6 +231,7 @@ impl RemoteConfig {
         enabled_tray_icons: &std::collections::BTreeSet<String>,
         ignored_auto_map_apps: &std::collections::BTreeSet<String>,
         presented_attachments: Option<&std::collections::BTreeSet<u64>>,
+        desktop_saved_windows: &[SavedDesktopWindow],
         session_audio_allowed: bool,
         session_mic_allowed: bool,
     ) -> Directory {
@@ -323,6 +326,12 @@ impl RemoteConfig {
                 progress: None,
                 aspect_size,
             });
+        }
+        if source.remote_allowed {
+            directory.desktop_retained_windows = desktop_saved_windows
+                .iter()
+                .map(|saved| attempt.window(session, connection, saved.window_id))
+                .collect();
         }
         let mut commands = commands::project(source, attempt, session, connection);
         if source.remote_allowed {
@@ -496,8 +505,6 @@ struct SavedDesktopWindow {
     window_id: u64,
     topology: String,
     client_placement: Option<anyremote_debug_client::MappedWindowPlacement>,
-    remote_client_rect: Option<[i32; 4]>,
-    remote_mode: Option<anyremote_session::WindowMode>,
 }
 
 type TrayActivationResult = (Option<[i32; 2]>, Option<u64>);
@@ -536,6 +543,7 @@ struct Observation {
     enabled_tray_icons: std::collections::BTreeSet<String>,
     /// Last `SetTrayIconWatch` list transmitted on the current connection.
     synced_tray_watch: Option<Vec<String>>,
+    desktop_transition_active: bool,
     desktop_saved_windows: Vec<SavedDesktopWindow>,
     active_topology: String,
     last_session_id: Option<u64>,
@@ -619,6 +627,36 @@ impl Observation {
         }
         // Put the selected/primary window first so restoration preserves ordering.
         snapshots.sort_by_key(|s| !s.is_primary);
+        self.last_mapped_snapshots = snapshots;
+    }
+
+    fn refresh_desktop_saved_snapshots(&mut self, source: &EmbeddedDirectory) {
+        let mut snapshots = Vec::new();
+        for (idx, saved) in self.desktop_saved_windows.iter().enumerate() {
+            let Some(win) = source
+                .windows
+                .iter()
+                .find(|w| w.window_id == saved.window_id)
+            else {
+                continue;
+            };
+            if win.role != WindowRole::Independent || win.transient_popup || win.floating_overlay {
+                continue;
+            }
+            snapshots.push(ReconnectWindowSnapshot {
+                process_id: win.process_id,
+                process_start_time: win.process_start_time.unwrap_or(0),
+                app_group_id: win.app_group_id.clone(),
+                title: win.title.clone(),
+                topology: self.active_topology.clone(),
+                placement: self
+                    .live_positions
+                    .get(&saved.window_id)
+                    .copied()
+                    .or(saved.client_placement),
+                is_primary: idx == 0,
+            });
+        }
         self.last_mapped_snapshots = snapshots;
     }
 }
@@ -745,6 +783,7 @@ impl Observer {
                         &observed.enabled_tray_icons,
                         &observed.ignored_auto_map_apps,
                         Some(&observed.presented_attachments),
+                        &observed.desktop_saved_windows,
                         observed.session_audio_allowed,
                         observed.session_mic_allowed,
                     )
@@ -779,6 +818,7 @@ impl Observer {
             observed.launch.clear();
             observed.enabled_tray_icons.clear();
             observed.synced_tray_watch = None;
+            observed.desktop_transition_active = false;
             observed.desktop_saved_windows.clear();
             observed.last_source = None;
             observed.recent_tray_context = None;
@@ -871,6 +911,7 @@ impl Observer {
                     observed.launch.clear();
                     observed.enabled_tray_icons.clear();
                     observed.synced_tray_watch = None;
+                    observed.desktop_transition_active = false;
                     observed.desktop_saved_windows.clear();
                     observed.active_topology = crate::window_layout_store::current_topology_key();
                 }
@@ -974,8 +1015,27 @@ impl Observer {
                         presented_attachments.insert(a.id);
                     }
                 }
+                if source.connected
+                    && source.remote_allowed
+                    && !observed.desktop_saved_windows.is_empty()
+                {
+                    observed.desktop_saved_windows.retain(|saved| {
+                        source.windows.iter().any(|w| {
+                            w.window_id == saved.window_id
+                                && w.role == WindowRole::Independent
+                                && !w.transient_popup
+                                && !w.floating_overlay
+                                && (w.visible || w.minimized)
+                        })
+                    });
+                }
                 observed.last_source = Some((*source).clone());
-                if source.connected && source.remote_allowed && source.mapped_display.is_none() {
+                if source.connected
+                    && source.remote_allowed
+                    && source.mapped_display.is_none()
+                    && !observed.desktop_transition_active
+                    && observed.desktop_saved_windows.is_empty()
+                {
                     observed.refresh_mapped_snapshots(&source);
                 }
                 let mut followup_open = None;
@@ -1045,6 +1105,7 @@ impl Observer {
                     &observed.enabled_tray_icons,
                     &observed.ignored_auto_map_apps,
                     Some(&observed.presented_attachments),
+                    &observed.desktop_saved_windows,
                     observed.session_audio_allowed,
                     observed.session_mic_allowed,
                 );
@@ -1635,6 +1696,48 @@ impl Observer {
                     store.record_desktop_monitor(&self.config.backend_id, &topo, monitor_bounds);
                 }
             }
+            EmbeddedEvent::DesktopSuspendedWindowClosed {
+                connection_id,
+                window_id,
+            } => {
+                let projected = {
+                    let mut observed = self.observed.lock().unwrap();
+                    if !observed
+                        .connection
+                        .is_some_and(|(_, current)| current == connection_id)
+                    {
+                        return;
+                    }
+                    let before = observed.desktop_saved_windows.len();
+                    observed
+                        .desktop_saved_windows
+                        .retain(|saved| saved.window_id != window_id);
+                    observed.live_positions.remove(&window_id);
+                    if observed.desktop_saved_windows.len() != before {
+                        let source = observed.last_source.clone();
+                        if let Some(src) = &source {
+                            observed.refresh_desktop_saved_snapshots(src);
+                        }
+                        source.as_ref().map(|source| {
+                            self.config.project_state(
+                                self.attempt,
+                                source,
+                                &observed.enabled_tray_icons,
+                                &observed.ignored_auto_map_apps,
+                                Some(&observed.presented_attachments),
+                                &observed.desktop_saved_windows,
+                                observed.session_audio_allowed,
+                                observed.session_mic_allowed,
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dir) = projected {
+                    (self.publish)(dir);
+                }
+            }
             EmbeddedEvent::Disconnected(reason) => {
                 diagnostic!(
                     "Remote backend {} ({}) disconnected: {reason}",
@@ -1878,6 +1981,7 @@ impl RemoteSession {
                 enabled_tray_icons,
                 synced_tray_watch,
                 presented_attachments,
+                desktop_saved_windows,
                 session_audio_allowed,
                 session_mic_allowed,
                 ..
@@ -1914,6 +2018,7 @@ impl RemoteSession {
                 enabled_tray_icons,
                 ignored_auto_map_apps,
                 Some(presented_attachments),
+                desktop_saved_windows,
                 *session_audio_allowed,
                 *session_mic_allowed,
             );
@@ -1960,6 +2065,7 @@ impl RemoteSession {
                         &observed.enabled_tray_icons,
                         &observed.ignored_auto_map_apps,
                         Some(&observed.presented_attachments),
+                        &observed.desktop_saved_windows,
                         observed.session_audio_allowed,
                         observed.session_mic_allowed,
                     )
@@ -2427,6 +2533,7 @@ impl RemoteSession {
                     &observed.enabled_tray_icons,
                     &observed.ignored_auto_map_apps,
                     Some(&observed.presented_attachments),
+                    &observed.desktop_saved_windows,
                     allowed,
                     observed.session_mic_allowed,
                 )
@@ -2452,6 +2559,7 @@ impl RemoteSession {
                     &observed.enabled_tray_icons,
                     &observed.ignored_auto_map_apps,
                     Some(&observed.presented_attachments),
+                    &observed.desktop_saved_windows,
                     observed.session_audio_allowed,
                     allowed,
                 )
@@ -2478,6 +2586,7 @@ impl RemoteSession {
                 ignored_auto_map_apps,
                 enabled_tray_icons,
                 presented_attachments,
+                desktop_saved_windows,
                 session_audio_allowed,
                 session_mic_allowed,
                 ..
@@ -2502,6 +2611,7 @@ impl RemoteSession {
                 enabled_tray_icons,
                 ignored_auto_map_apps,
                 Some(presented_attachments),
+                desktop_saved_windows,
                 *session_audio_allowed,
                 *session_mic_allowed,
             );
@@ -2626,6 +2736,9 @@ impl RemoteSession {
                 .unwrap()
                 .desktop_saved_windows
                 .retain(|saved| saved.window_id != window);
+            if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+                let _ = client.set_desktop_window_suspend(false);
+            }
             return self
                 .mapping_step(session, Some(grant), |c, id| {
                     c.select(id, session.1, EmbeddedIntent::Open(window))
@@ -2675,13 +2788,49 @@ impl RemoteSession {
             .try_lock()
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, window) = self.mapping_target(id, "w")?;
-        let attachment = self
-            .target_attachment(session.1, Target::Window(window))
-            .ok_or("远端窗口映射已关闭。")?;
-        self.mapping_step(session, None, |c, id| {
-            c.close_view(id, session.1, attachment)
-        })
-        .await
+        if let Some(attachment) = self.target_attachment(session.1, Target::Window(window)) {
+            return self
+                .mapping_step(session, None, |c, id| {
+                    c.close_view(id, session.1, attachment)
+                })
+                .await;
+        }
+        // Unmapping a mapped window that is currently suspended in-place across
+        // Full Desktop mode removes its frozen local HWND immediately.
+        let projected = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            let before = observed.desktop_saved_windows.len();
+            observed
+                .desktop_saved_windows
+                .retain(|saved| saved.window_id != window);
+            if observed.desktop_saved_windows.len() == before {
+                return Err("远端窗口映射已关闭。".into());
+            }
+            observed.live_positions.remove(&window);
+            let source = observed.last_source.clone();
+            if let Some(src) = &source {
+                observed.refresh_desktop_saved_snapshots(src);
+            }
+            source.as_ref().map(|source| {
+                self.observer.config.project_state(
+                    self.attempt(),
+                    source,
+                    &observed.enabled_tray_icons,
+                    &observed.ignored_auto_map_apps,
+                    Some(&observed.presented_attachments),
+                    &observed.desktop_saved_windows,
+                    observed.session_audio_allowed,
+                    observed.session_mic_allowed,
+                )
+            })
+        };
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.drop_desktop_suspended_window(window);
+        }
+        if let Some(dir) = projected {
+            (self.observer.publish)(dir);
+        }
+        Ok(())
     }
 
     pub(crate) async fn request_remote_window_close(&self, id: &str) -> Result<(), String> {
@@ -2766,16 +2915,37 @@ impl RemoteSession {
             .map_err(|_| "正在处理另一个窗口操作。")?;
         let (session, display) = self.mapping_target(id, "d")?;
         if open {
-            return self
+            match self
                 .open_target(operation, session, Target::Display(display), None)
                 .await
-                .map(Some);
+            {
+                Ok(presented) => return Ok(Some(presented)),
+                Err(error) => {
+                    self.rollback_failed_desktop_entry().await;
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.set_desktop_window_suspend(false);
         }
         self.mapping_step(session, None, |c, id| {
             c.select(id, session.1, EmbeddedIntent::CloseDisplay(display))
         })
         .await?;
         Ok(None)
+    }
+
+    async fn rollback_failed_desktop_entry(&self) {
+        {
+            let mut observed = self.observer.observed.lock().unwrap();
+            observed.desktop_transition_active = false;
+        }
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.set_desktop_window_suspend(false);
+        }
+        let _ = self.restore_after_desktop_close().await;
+        self.restore_parked_after_desktop().await;
     }
 
     pub(crate) async fn restore_after_desktop_close(
@@ -2834,44 +3004,91 @@ impl RemoteSession {
             observed
                 .desktop_saved_windows
                 .retain(|saved| live_windows.contains(&saved.window_id));
-            if observed.desktop_saved_windows.is_empty() {
-                None
-            } else {
-                let primary = observed.desktop_saved_windows.remove(0);
+            let already_mapped: std::collections::BTreeSet<u64> = observed
+                .attachments
+                .iter()
+                .filter(|a| a.connection_id == connection)
+                .filter_map(|a| a.target.window_id())
+                .collect();
+            if !already_mapped.is_empty() {
+                return Ok(None);
+            }
+            // Skip locally-minimized HWNDs when selecting the primary window
+            // to focus on Desktop exit so `open_target` never waits 12s for a
+            // 0x0 iconic viewport or forces an iconic window back onto screen
+            // (Decision 1-A); locally-minimized windows rebind via
+            // `restore_parked_after_desktop`.
+            let primary_index = observed.desktop_saved_windows.iter().position(|saved| {
+                !already_mapped.contains(&saved.window_id)
+                    && observed
+                        .live_positions
+                        .get(&saved.window_id)
+                        .or(saved.client_placement.as_ref())
+                        .is_none_or(|p| !p.minimized)
+            });
+            if let Some(index) = primary_index {
+                let primary = observed.desktop_saved_windows.remove(index);
                 let current_topo = crate::window_layout_store::current_topology_key();
                 if observed.active_topology != current_topo {
                     observed.active_topology = current_topo.clone();
                     observed.live_positions.clear();
                 }
-                let resolved = resolve_desktop_exit_placement(&observed, &primary, &current_topo);
+                let resolved = resolve_desktop_exit_placement(&primary, &current_topo);
                 if let Some(p) = resolved {
                     observed.live_positions.insert(primary.window_id, p);
                 } else {
                     observed.live_positions.remove(&primary.window_id);
                 }
                 Some(((session, connection), primary.window_id))
+            } else {
+                None
             }
         };
         let Some((session, primary)) = next else {
             return Ok(None);
         };
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.set_desktop_window_suspend(false);
+        }
         self.open_target(operation, session, Target::Window(primary), None)
             .await
             .map(Some)
     }
 
     pub(crate) async fn restore_parked_after_desktop(&self) {
-        let Ok(_operation) = self.mapping_operation.try_lock() else {
-            return;
+        let _operation = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.mapping_operation.lock(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                let in_desktop = {
+                    let observed = self.observer.observed.lock().unwrap();
+                    observed.connection.is_some_and(|(_, conn)| {
+                        observed
+                            .attachments
+                            .iter()
+                            .any(|a| a.connection_id == conn && a.target.window_id().is_none())
+                    })
+                };
+                if !in_desktop && let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+                    let _ = client.sweep_desktop_suspended();
+                }
+                return;
+            }
         };
         let plan = {
             let mut observed = self.observer.observed.lock().unwrap();
-            if observed.desktop_saved_windows.is_empty() {
-                return;
-            }
             let Some((session, connection)) = observed.connection.filter(|_| observed.allowed)
             else {
+                observed.desktop_transition_active = false;
                 observed.desktop_saved_windows.clear();
+                drop(observed);
+                if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+                    let _ = client.sweep_desktop_suspended();
+                }
                 return;
             };
             let in_desktop = observed
@@ -2881,70 +3098,107 @@ impl RemoteSession {
             if in_desktop {
                 return;
             }
-            let already_mapped: std::collections::BTreeSet<u64> = observed
-                .attachments
-                .iter()
-                .filter(|a| a.connection_id == connection)
-                .filter_map(|a| a.target.window_id())
-                .collect();
-            let live_windows: std::collections::BTreeSet<u64> = observed
-                .last_source
-                .as_ref()
-                .map(|src| {
-                    src.windows
-                        .iter()
-                        .filter(|w| {
-                            w.role == WindowRole::Independent
-                                && !w.transient_popup
-                                && !w.floating_overlay
-                                && (w.visible || w.minimized)
-                        })
-                        .map(|w| w.window_id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let current_topo = crate::window_layout_store::current_topology_key();
-            if observed.active_topology != current_topo {
-                observed.active_topology = current_topo.clone();
-                observed.live_positions.clear();
-            }
-            let saved_list = std::mem::take(&mut observed.desktop_saved_windows);
-            let mut remaining = Vec::new();
-            for saved in saved_list {
-                if !live_windows.contains(&saved.window_id)
-                    || already_mapped.contains(&saved.window_id)
-                {
-                    continue;
+            observed.desktop_transition_active = false;
+            if observed.desktop_saved_windows.is_empty() {
+                None
+            } else {
+                let already_mapped: std::collections::BTreeSet<u64> = observed
+                    .attachments
+                    .iter()
+                    .filter(|a| a.connection_id == connection)
+                    .filter_map(|a| a.target.window_id())
+                    .collect();
+                let live_windows: std::collections::BTreeSet<u64> = observed
+                    .last_source
+                    .as_ref()
+                    .map(|src| {
+                        src.windows
+                            .iter()
+                            .filter(|w| {
+                                w.role == WindowRole::Independent
+                                    && !w.transient_popup
+                                    && !w.floating_overlay
+                                    && (w.visible || w.minimized)
+                            })
+                            .map(|w| w.window_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let current_topo = crate::window_layout_store::current_topology_key();
+                if observed.active_topology != current_topo {
+                    observed.active_topology = current_topo.clone();
+                    observed.live_positions.clear();
                 }
-                let explicit = resolve_desktop_exit_placement(&observed, &saved, &current_topo);
-                if let Some(p) = explicit {
-                    observed.live_positions.insert(saved.window_id, p);
-                } else {
-                    observed.live_positions.remove(&saved.window_id);
+                let saved_list = std::mem::take(&mut observed.desktop_saved_windows);
+                let mut remaining = Vec::new();
+                for saved in saved_list {
+                    if !live_windows.contains(&saved.window_id)
+                        || already_mapped.contains(&saved.window_id)
+                    {
+                        continue;
+                    }
+                    let explicit = resolve_desktop_exit_placement(&saved, &current_topo);
+                    if let Some(p) = explicit {
+                        observed.live_positions.insert(saved.window_id, p);
+                    } else {
+                        observed.live_positions.remove(&saved.window_id);
+                    }
+                    let hint = self.observer.resolve_placement_hint(
+                        &mut observed,
+                        saved.window_id,
+                        explicit,
+                        true,
+                    );
+                    remaining.push((saved.window_id, hint));
                 }
-                let hint = self.observer.resolve_placement_hint(
-                    &mut observed,
-                    saved.window_id,
-                    explicit,
-                    true,
-                );
-                remaining.push((saved.window_id, hint));
+                Some(((session, connection), observed.launch.grant, remaining))
             }
-            ((session, connection), observed.launch.grant, remaining)
         };
-        let (session, grant, remaining) = plan;
-        for (window, hint) in remaining {
-            if let Some(placement) = hint {
-                let guard = self.runtime.lock().unwrap();
-                if let Some(client) = guard.client.as_ref() {
-                    let _ = client.hint_window_placement(window, placement);
+        if let Some((session, grant, remaining)) = plan {
+            for (window, hint) in remaining {
+                if let Some(placement) = hint {
+                    let guard = self.runtime.lock().unwrap();
+                    if let Some(client) = guard.client.as_ref() {
+                        let _ = client.hint_window_placement(window, placement);
+                    }
                 }
+                let _ = self
+                    .mapping_step(session, Some(grant), |c, id| {
+                        c.reopen_background_window_view(id, session.1, window)
+                    })
+                    .await;
             }
-            let _ = self
-                .mapping_step(session, Some(grant), |c, id| {
-                    c.reopen_background_window_view(id, session.1, window)
-                })
-                .await;
+        }
+        // Always sweep any unclaimed frozen HWNDs after Desktop exit / restore
+        // finishes so no orphaned suspended window can ever linger.
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.sweep_desktop_suspended();
+        }
+        let projected = {
+            let mut observed = self.observer.observed.lock().unwrap();
+            let source = observed.last_source.clone();
+            if let Some(src) = &source
+                && src.connected
+                && src.remote_allowed
+                && src.mapped_display.is_none()
+            {
+                observed.refresh_mapped_snapshots(src);
+            }
+            source.as_ref().map(|src| {
+                self.observer.config.project_state(
+                    self.attempt(),
+                    src,
+                    &observed.enabled_tray_icons,
+                    &observed.ignored_auto_map_apps,
+                    Some(&observed.presented_attachments),
+                    &observed.desktop_saved_windows,
+                    observed.session_audio_allowed,
+                    observed.session_mic_allowed,
+                )
+            })
+        };
+        if let Some(dir) = projected {
+            (self.observer.publish)(dir);
         }
     }
 
@@ -3091,23 +3345,16 @@ impl RemoteSession {
                 let topo = crate::window_layout_store::current_topology_key();
                 observed.desktop_saved_windows = saved_ids
                     .into_iter()
-                    .map(|window_id| {
-                        let meta = observed
-                            .last_source
-                            .as_ref()
-                            .and_then(|s| s.windows.iter().find(|w| w.window_id == window_id));
-                        SavedDesktopWindow {
-                            window_id,
-                            topology: topo.clone(),
-                            client_placement: observed.live_positions.get(&window_id).copied(),
-                            remote_client_rect: meta.map(|w| w.geometry.client),
-                            remote_mode: meta.and_then(|w| w.mode),
-                        }
+                    .map(|window_id| SavedDesktopWindow {
+                        window_id,
+                        topology: topo.clone(),
+                        client_placement: observed.live_positions.get(&window_id).copied(),
                     })
                     .collect();
             } else if !already_in_desktop {
                 observed.desktop_saved_windows.clear();
             }
+            observed.desktop_transition_active = true;
             observed
                 .attachments
                 .iter()
@@ -3119,22 +3366,57 @@ impl RemoteSession {
                 .map(|a| a.id)
                 .collect()
         };
-        for attachment in parked {
-            self.mapping_step(session, Some(grant), |c, id| {
-                c.close_view(id, session.1, attachment)
-            })
-            .await?;
+        // Freeze detaching ordinary mapped windows in-place on Origin Desktop
+        // instead of destroying their HWNDs, D3D11 devices, and taskbar icons.
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.set_desktop_window_suspend(true);
         }
-        self.observer
-            .observed
-            .lock()
-            .unwrap()
-            .presentation
-            .creating(Target::Display(display));
-        self.mapping_step(session, Some(grant), |c, id| {
-            c.select(id, session.1, EmbeddedIntent::OpenDisplay(display))
-        })
-        .await
+        let result = async {
+            for attachment in parked {
+                self.mapping_step(session, Some(grant), |c, id| {
+                    c.close_view(id, session.1, attachment)
+                })
+                .await?;
+            }
+            self.observer
+                .observed
+                .lock()
+                .unwrap()
+                .presentation
+                .creating(Target::Display(display));
+            // In non-twin-display mode, parked window detachment can settle
+            // async native placement restoration for a few milliseconds.
+            const DESKTOP_OPEN_CLEANUP_RETRIES: usize = 15;
+            const DESKTOP_OPEN_CLEANUP_DELAY: std::time::Duration =
+                std::time::Duration::from_millis(35);
+            for attempt in 0..=DESKTOP_OPEN_CLEANUP_RETRIES {
+                match self
+                    .mapping_step(session, Some(grant), |c, id| {
+                        c.select(id, session.1, EmbeddedIntent::OpenDisplay(display))
+                    })
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if attempt < DESKTOP_OPEN_CLEANUP_RETRIES
+                            && is_retryable_desktop_cleanup_error(&error) =>
+                    {
+                        tokio::time::sleep(DESKTOP_OPEN_CLEANUP_DELAY).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            unreachable!("bounded desktop open retry loop always returns")
+        }
+        .await;
+        {
+            let mut observed = self.observer.observed.lock().unwrap();
+            observed.desktop_transition_active = false;
+        }
+        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
+            let _ = client.set_desktop_window_suspend(false);
+        }
+        result
     }
 
     async fn mapping_step<E: std::fmt::Display>(
@@ -3168,72 +3450,23 @@ impl RemoteSession {
     }
 }
 
-fn rects_close(a: [i32; 4], b: [i32; 4], tolerance: i32) -> bool {
-    a.iter()
-        .zip(b.iter())
-        .all(|(x, y)| x.saturating_sub(*y).abs() <= tolerance)
+fn is_retryable_desktop_cleanup_error(error: &str) -> bool {
+    error.contains("cleanup is pending")
+        || error.contains("restoring the source viewport")
+        || error.contains("尚未完成上一次窗口操作")
 }
 
+/// Preserves the client's original mapped window placement and mode across
+/// Full Desktop mode (Decision 1-A), ignoring any moves, resizes, or maximize
+/// changes made inside Desktop mode when falling back to placement hints.
 fn resolve_desktop_exit_placement(
-    observed: &Observation,
     saved: &SavedDesktopWindow,
     current_topology: &str,
 ) -> Option<anyremote_debug_client::MappedWindowPlacement> {
     if !saved.topology.is_empty() && saved.topology != current_topology {
         return None;
     }
-    let mut base = saved.client_placement?;
-    let Some(live) = observed
-        .last_source
-        .as_ref()
-        .and_then(|s| s.windows.iter().find(|w| w.window_id == saved.window_id))
-    else {
-        return Some(base);
-    };
-    if live.minimized || live.mode == Some(anyremote_session::WindowMode::Minimized) {
-        base.minimized = true;
-        return Some(base);
-    }
-    base.minimized = false;
-    let mode_changed = saved.remote_mode.is_some() && live.mode != saved.remote_mode;
-    let rect_changed = saved
-        .remote_client_rect
-        .is_some_and(|old| !rects_close(old, live.geometry.client, 6));
-    if !mode_changed && !rect_changed {
-        return Some(base);
-    }
-    if live.mode == Some(anyremote_session::WindowMode::Maximized) {
-        base.maximized = true;
-        return Some(base);
-    }
-    // User moved/resized or un-maximized this window inside Full Desktop mode:
-    // translate/resize `base.bounds` by the remote delta so multi-monitor
-    // origin offsets stay exact.
-    base.maximized = false;
-    if let Some(old_r) = saved.remote_client_rect
-        && saved.remote_mode == Some(anyremote_session::WindowMode::Normal)
-    {
-        let new_r = live.geometry.client;
-        let old_w = old_r[2] - old_r[0];
-        let old_h = old_r[3] - old_r[1];
-        let new_w = new_r[2] - new_r[0];
-        let new_h = new_r[3] - new_r[1];
-        if new_w > 0 && new_h > 0 && old_w > 0 && old_h > 0 {
-            let dx = new_r[0] - old_r[0];
-            let dy = new_r[1] - old_r[1];
-            let dw = new_w - old_w;
-            let dh = new_h - old_h;
-            let [l, t, r, b] = base.bounds;
-            let nl = l.saturating_add(dx);
-            let nt = t.saturating_add(dy);
-            let nr = r.saturating_add(dx).saturating_add(dw);
-            let nb = b.saturating_add(dy).saturating_add(dh);
-            if nr > nl && nb > nt {
-                base.bounds = [nl, nt, nr, nb];
-            }
-        }
-    }
-    Some(base)
+    saved.client_placement
 }
 
 /// Strictly matches pre-disconnect window snapshots against currently running

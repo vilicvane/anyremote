@@ -911,10 +911,13 @@ fn observed_revisions(snapshot: &WindowSnapshot) -> (u64, u64, u64) {
 }
 
 fn geometry_matches(before: &WindowSnapshot, after: &WindowSnapshot) -> bool {
+    // Keep `input_revision` in `observed_revisions` so focus/caret WinEvents
+    // trigger refreshes, but do not invalidate an already observed caret when
+    // only non-geometric `input_revision` advanced while window bounds/DPI
+    // stayed identical.
     before.id == after.id
         && before.position_revision == after.position_revision
         && before.layout_revision == after.layout_revision
-        && before.input_revision == after.input_revision
         && before.window == after.window
         && before.client == after.client
         && before.dpi == after.dpi

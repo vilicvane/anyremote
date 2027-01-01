@@ -339,7 +339,10 @@ fn monitor_scene_and_pixels_keep_display_identity_without_window_fields() {
         },
         revision: 5,
         capture_epoch: 0,
-        source: SceneSource::Monitor { spec: monitor() },
+        source: SceneSource::Monitor {
+            spec: monitor(),
+            paused: false,
+        },
     };
     let mut command = Vec::new();
     write_command(
@@ -395,4 +398,52 @@ fn monitor_size_mismatch_is_rejected_before_payload_read() {
     let mut spec = monitor();
     spec.dpi[1] = 192;
     assert!(spec.mapping().is_err());
+}
+
+#[test]
+fn monitor_scene_paused_flag_roundtrips_and_defaults_to_false() {
+    let paused_scene = SceneSpec {
+        identity: Attachment {
+            id: 7,
+            connection_id: 2,
+            target: ViewTarget::Desktop { display_id: 19 },
+        },
+        revision: 5,
+        capture_epoch: 0,
+        source: SceneSource::Monitor {
+            spec: monitor(),
+            paused: true,
+        },
+    };
+    let mut wire = Vec::new();
+    write_command(
+        &mut wire,
+        &Command::Configure {
+            operation: 12,
+            scene: Some(paused_scene.clone()),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_command(&mut &wire[..]).unwrap(),
+        Command::Configure {
+            operation: 12,
+            scene: Some(decoded),
+        } if decoded == paused_scene
+    ));
+
+    // Legacy JSON without an explicit `paused` field defaults to `false`.
+    let mut value = serde_json::to_value(&paused_scene).unwrap();
+    assert!(
+        value["source"]["Monitor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("paused")
+            .is_some()
+    );
+    let decoded: SceneSpec = serde_json::from_value(value).unwrap();
+    assert!(matches!(
+        decoded.source,
+        SceneSource::Monitor { paused: false, .. }
+    ));
 }

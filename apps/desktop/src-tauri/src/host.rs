@@ -35,7 +35,7 @@ impl OpenReceipt {
     ) -> Result<(), String> {
         let (remote, _) = host.route(&self.target.target_id)?;
         let activation = self.activation;
-        remote
+        let focused = remote
             .focus_presented(
                 &self.target,
                 app.state::<std::sync::Arc<crate::task_view::TaskView>>()
@@ -59,9 +59,9 @@ impl OpenReceipt {
                     ok
                 },
             )
-            .await?;
+            .await;
         remote.restore_parked_after_desktop().await;
-        Ok(())
+        focused
     }
 }
 
@@ -881,25 +881,28 @@ pub async fn select_remote_display(
         let (remote, local) = host.route(&display_id)?;
         let backend_id = remote.backend_id().to_owned();
         let _exit_guard = (!open).then(|| remote.begin_explicit_desktop_exit());
+        if !open
+            && let Some(task_view) = view
+                .app_handle()
+                .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
+        {
+            // Switch back to Origin Desktop before tearing down the fullscreen
+            // Desktop HWND so already-visible desktop-suspended windows appear
+            // at 0 ms with zero empty virtual-desktop wallpaper flash.
+            task_view.leave_without_window(&backend_id);
+        }
         let result = remote
             .select_display(local, open)
             .await?
             .map(|target| OpenReceipt { activation, target }.encode())
             .transpose()?;
         if !open {
-            if let Some(task_view) = view
-                .app_handle()
-                .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
-            {
-                task_view.leave_without_window(&backend_id);
-            }
-            if let Some(restored) = remote
-                .restore_after_desktop_close()
-                .await?
+            let restored = remote.restore_after_desktop_close().await;
+            remote.restore_parked_after_desktop().await;
+            if let Some(restored) = restored?
                 .map(|target| OpenReceipt { activation, target }.encode())
                 .transpose()?
             {
-                remote.restore_parked_after_desktop().await;
                 return Ok(Some(restored));
             }
         }
@@ -937,14 +940,14 @@ pub(crate) async fn open_tray_window(
     // naturally shifts local foreground away from the taskbar/flyout before
     // the remote popup/window finishes presenting. Guard only against a newer
     // launcher activation so tray-triggered menus and windows always focus.
-    if is_popup {
+    let focused = if is_popup {
         // Transient popups (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) appear on all
         // virtual desktops and must skip `IVirtualDesktopManager` switching.
         session
             .focus_presented_popup(&presented, move || {
                 crate::launcher::activation() == activation
             })
-            .await?;
+            .await
     } else {
         let task_view = app
             .state::<std::sync::Arc<crate::task_view::TaskView>>()
@@ -954,10 +957,10 @@ pub(crate) async fn open_tray_window(
             .focus_presented(&presented, task_view, 0, move || {
                 crate::launcher::activation() == activation
             })
-            .await?;
-        session.restore_parked_after_desktop().await;
-    }
-    Ok(())
+            .await
+    };
+    session.restore_parked_after_desktop().await;
+    focused
 }
 
 /// Presents a tray hover flyout (such as WeChat/QQ unread message previews)
@@ -966,8 +969,9 @@ pub(crate) async fn open_tray_window(
 pub(crate) async fn open_tray_hover_popup(app: AppHandle, window_id: String) -> Result<(), String> {
     let host = app.state::<Host>();
     let (session, local) = host.route(&window_id)?;
-    let _ = session.open_tray(local).await?;
-    Ok(())
+    let opened = session.open_tray(local).await;
+    session.restore_parked_after_desktop().await;
+    opened.map(|_| ())
 }
 
 #[cfg(windows)]
@@ -991,7 +995,7 @@ pub(crate) async fn open_taskbar_window(
         // to the prior app before the remote window's first frame arrives; guard
         // against newer launcher activations, newer taskbar preview clicks, or
         // a disconnected remote anchor group instead.
-        remote
+        let focused = remote
             .focus_presented(
                 &receipt.target,
                 app.state::<std::sync::Arc<crate::task_view::TaskView>>()
@@ -1004,8 +1008,9 @@ pub(crate) async fn open_taskbar_window(
                         && alive.load(std::sync::atomic::Ordering::Acquire)
                 },
             )
-            .await?;
+            .await;
         remote.restore_parked_after_desktop().await;
+        focused?;
     }
     Ok(())
 }
@@ -1132,24 +1137,18 @@ async fn finish_desktop_exit(
     let task_view = app
         .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
         .map(|tv| tv.inner().clone());
-    // When saved windows exist, restore and focus the primary window BEFORE
-    // leaving the remote virtual desktop so `leave_for_window` moves the
-    // window onto the origin desktop and activates it without surrendering
-    // foreground lock first.
-    if let Some(remote) = restore_session
-        && let Ok(Some(presented)) = remote.restore_after_desktop_close().await
-    {
-        if let Some(tv) = &task_view {
+    if let Some(tv) = &task_view {
+        tv.leave_without_window(backend_id);
+    }
+    if let Some(remote) = restore_session {
+        if let Ok(Some(presented)) = remote.restore_after_desktop_close().await
+            && let Some(tv) = &task_view
+        {
             let _ = remote
                 .focus_presented(&presented, tv.clone(), 0, || true)
                 .await;
-            tv.leave_without_window(backend_id);
         }
         remote.restore_parked_after_desktop().await;
-        return;
-    }
-    if let Some(tv) = &task_view {
-        tv.leave_without_window(backend_id);
     }
 }
 
@@ -1251,16 +1250,18 @@ pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplis
                         let task_view = handle
                             .try_state::<std::sync::Arc<crate::task_view::TaskView>>()
                             .map(|tv| tv.inner().clone());
-                        // If windows were mapped before entering desktop mode,
-                        // transition directly from desktop -> primary window
-                        // while preserving foreground rights across the Task View
-                        // switch back to the origin desktop.
+                        // Switch back to Origin Desktop while the fullscreen
+                        // Desktop viewer still owns local foreground so intact
+                        // desktop-suspended windows appear immediately at 0 ms
+                        // without flashing empty virtual-desktop wallpaper.
+                        if let Some(tv) = &task_view {
+                            tv.leave_without_window(&backend_id);
+                        }
                         if let Ok(Some(presented)) = remote.restore_from_desktop().await {
                             if let Some(tv) = &task_view {
                                 let _ = remote
                                     .focus_presented(&presented, tv.clone(), 0, || true)
                                     .await;
-                                tv.leave_without_window(&backend_id);
                             }
                             remote.restore_parked_after_desktop().await;
                             continue;
@@ -1269,7 +1270,7 @@ pub(crate) fn handle_shell_action(app: &AppHandle, action: crate::shell::jumplis
                             diagnostic!("Cannot unmap display from taskbar menu: {error}");
                             continue;
                         }
-                        finish_desktop_exit(&handle, &backend_id, None).await;
+                        remote.restore_parked_after_desktop().await;
                     }
                 }
             }

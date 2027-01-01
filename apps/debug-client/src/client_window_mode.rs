@@ -49,6 +49,11 @@ pub(in crate::client) struct Modes {
     actual: Option<WindowMode>,
     reflect: Option<WindowMode>,
     local: Option<LocalChange>,
+    /// Local HWND mode pinned as authoritative when rebinding a suspended
+    /// mapped window after Full Desktop mode (Decision 1-A). Cleared once the
+    /// remote source converges to this mode or the user explicitly changes the
+    /// local window mode.
+    authoritative_local: Option<WindowMode>,
     generation: u64,
     wire: Option<u64>,
     sent_action: Option<WindowModeAction>,
@@ -66,11 +71,71 @@ impl Modes {
         self.wire.is_some() || self.activation.is_some()
     }
 
+    pub(in crate::client) fn authoritative_local(&self) -> Option<WindowMode> {
+        self.authoritative_local
+    }
+
+    pub(in crate::client) fn has_pending_local(&self) -> bool {
+        self.local.is_some() || self.wire.is_some() || self.activation.is_some()
+    }
+
+    pub(in crate::client) fn suppresses_zoomed_viewport(&self) -> bool {
+        self.authoritative_local == Some(WindowMode::Maximized)
+            || self.deferred_maximize != DeferredMaximize::None
+    }
+
+    /// Pins the local HWND's live show state as authoritative across a
+    /// Full Desktop -> Window mode rebind so remote mode changes made during
+    /// Desktop mode never pull the local HWND away from its original state.
+    pub(in crate::client) fn pin_local_mode(&mut self, local: WindowMode) {
+        self.authoritative_local = Some(local);
+        self.reflect = None;
+        self.local = None;
+        self.deferred_maximize = if local == WindowMode::Maximized {
+            DeferredMaximize::Armed
+        } else {
+            DeferredMaximize::None
+        };
+    }
+
     pub(in crate::client) fn observe(&mut self, mode: Option<WindowMode>, opening: bool) {
         let Some(mode) = mode else { return };
         if mode == WindowMode::Maximized {
             self.deferred_maximize = DeferredMaximize::None;
             self.maximize_retries = 0;
+        }
+        if let Some(pinned) = self.authoritative_local {
+            let first = self.catalog.replace(mode).is_none();
+            self.actual = Some(mode);
+            if mode == pinned {
+                self.authoritative_local = None;
+                self.deferred_maximize = DeferredMaximize::None;
+                self.reflect = None;
+                self.needs_viewport |= !first || mode == WindowMode::Maximized;
+                return;
+            }
+            self.reflect = None;
+            if self.local.is_none() && self.wire.is_none() {
+                match (pinned, mode) {
+                    (WindowMode::Maximized, _) => {
+                        self.deferred_maximize = DeferredMaximize::Armed;
+                    }
+                    (WindowMode::Normal, WindowMode::Maximized) => {
+                        self.local = Some(LocalChange {
+                            previous: WindowMode::Maximized,
+                            current: WindowMode::Normal,
+                            requested_foreground: false,
+                            from_deferred: false,
+                            force_activate: false,
+                        });
+                        self.needs_viewport = true;
+                        self.maximize_retries = 0;
+                    }
+                    (WindowMode::Normal, WindowMode::Minimized) | (WindowMode::Minimized, _) => {}
+                    _ => {}
+                }
+            }
+            return;
         }
         if self.catalog == Some(mode) {
             return;
@@ -90,6 +155,7 @@ impl Modes {
     }
 
     pub(in crate::client) fn local(&mut self, previous: WindowMode, current: WindowMode) {
+        self.authoritative_local = None;
         self.deferred_maximize = DeferredMaximize::None;
         self.local = Some(LocalChange {
             previous,
@@ -174,6 +240,7 @@ impl Modes {
         self.actual = None;
         self.reflect = None;
         self.local = None;
+        self.authoritative_local = None;
         self.wire = None;
         self.sent_action = None;
         self.sent_from_deferred = false;
@@ -192,6 +259,7 @@ impl Modes {
     /// with a remote drag-to-restore transition, without triggering a deferred
     /// `reflect_mode` / `set_viewport` that would cancel the native move loop.
     pub(in crate::client) fn accept_remote_normal(&mut self) {
+        self.authoritative_local = None;
         self.deferred_maximize = DeferredMaximize::None;
         self.catalog = Some(WindowMode::Normal);
         self.actual = Some(WindowMode::Normal);
@@ -267,6 +335,9 @@ impl Modes {
                 if *mode == WindowMode::Maximized {
                     self.deferred_maximize = DeferredMaximize::None;
                 }
+                if self.authoritative_local == Some(*mode) {
+                    self.authoritative_local = None;
+                }
             }
             ServerEvent::Error {
                 attachment: id,
@@ -326,6 +397,27 @@ impl Modes {
                     self.reflect = self.actual;
                     self.maximize_retries = 0;
                     self.deferred_maximize = DeferredMaximize::None;
+                }
+            } else if sent == Some(WindowModeAction::ShowNormal)
+                && self.authoritative_local == Some(WindowMode::Normal)
+            {
+                if self.actual == Some(WindowMode::Normal) {
+                    self.authoritative_local = None;
+                    self.reflect = Some(WindowMode::Normal);
+                } else if transient_error && self.maximize_retries < 3 {
+                    self.maximize_retries += 1;
+                    self.local = Some(LocalChange {
+                        previous: self.actual.unwrap_or(WindowMode::Maximized),
+                        current: WindowMode::Normal,
+                        requested_foreground: false,
+                        from_deferred: false,
+                        force_activate: false,
+                    });
+                    self.needs_viewport = true;
+                    self.reflect = None;
+                } else {
+                    // Never pull a pinned Normal local HWND to remote Maximized.
+                    self.reflect = None;
                 }
             } else {
                 self.reflect = self.actual;
@@ -955,5 +1047,89 @@ mod tests {
         assert!(modes.catalog.is_none());
         assert!(modes.actual.is_none());
         assert_eq!(modes.deferred_maximize, DeferredMaximize::Armed);
+    }
+
+    #[test]
+    fn pin_local_mode_enforces_decision_1a_across_all_local_and_remote_combinations() {
+        // 1. Local Normal vs Remote Maximized -> queues ShowNormal, suppresses reflect(Maximized),
+        //    and retries transient host errors without reflecting Maximized.
+        let mut modes = Modes::default();
+        modes.pin_local_mode(WindowMode::Normal);
+        assert_eq!(modes.authoritative_local(), Some(WindowMode::Normal));
+        modes.observe(Some(WindowMode::Maximized), true);
+        assert!(modes.reflect.is_none());
+        assert!(modes.has_pending_local());
+        assert_eq!(
+            modes.local.map(|c| c.action(modes.actual)),
+            Some(WindowModeAction::ShowNormal)
+        );
+        modes.local.take();
+        modes.wire = Some(91);
+        modes.sent_action = Some(WindowModeAction::ShowNormal);
+        modes.generation = 1;
+        modes
+            .reply(
+                &ServerEvent::Error {
+                    request_id: RequestId::new(91).unwrap(),
+                    attachment: Some(7),
+                    error: anyremote_session::Failure {
+                        code: ErrorCode::Busy,
+                        message: "busy".into(),
+                    },
+                },
+                7,
+            )
+            .unwrap();
+        assert!(modes.reflect.is_none());
+        assert_eq!(modes.local.map(|c| c.current), Some(WindowMode::Normal));
+
+        // 2. Local Normal vs Remote Minimized (previously maximized before minimize) ->
+        //    OpenStep::Restore handles waking remote out of Minimized without a duplicate
+        //    SetWindowMode, keeps input gated and the pin armed, and then immediately drives
+        //    ShowNormal when remote wakes up to Maximized without pulling the local HWND maximized.
+        let mut modes = Modes::default();
+        modes.pin_local_mode(WindowMode::Normal);
+        modes.observe(Some(WindowMode::Minimized), true);
+        assert!(modes.reflect.is_none());
+        assert!(modes.local.is_none());
+        assert!(modes.blocks_input());
+        assert_eq!(modes.authoritative_local(), Some(WindowMode::Normal));
+        modes.observe(Some(WindowMode::Maximized), false);
+        assert!(modes.reflect.is_none());
+        assert_eq!(
+            modes.local.map(|c| c.action(modes.actual)),
+            Some(WindowModeAction::ShowNormal)
+        );
+        // Once remote confirms Normal, the pin clears cleanly.
+        modes.local.take();
+        modes.observe(Some(WindowMode::Normal), false);
+        assert_eq!(modes.authoritative_local(), None);
+        assert!(modes.reflect.is_none());
+
+        // 3. Local Maximized vs Remote Normal or Minimized -> arms DeferredMaximize,
+        //    suppresses sending a zoomed client rect while remote is Normal, and never
+        //    pulls the local maximized HWND down to Normal.
+        for remote in [WindowMode::Normal, WindowMode::Minimized] {
+            let mut modes = Modes::default();
+            modes.pin_local_mode(WindowMode::Maximized);
+            modes.observe(Some(remote), true);
+            assert!(modes.reflect.is_none());
+            assert_eq!(modes.deferred_maximize, DeferredMaximize::Armed);
+            assert!(modes.suppresses_zoomed_viewport());
+        }
+
+        // 4. Local Minimized vs Remote Normal/Maximized -> keeps local HWND minimized without
+        //    popping it up, and clears the pin when the user explicitly restores locally.
+        for remote in [WindowMode::Normal, WindowMode::Maximized] {
+            let mut modes = Modes::default();
+            modes.pin_local_mode(WindowMode::Minimized);
+            modes.observe(Some(remote), true);
+            assert!(modes.reflect.is_none());
+            assert!(modes.local.is_none());
+            assert_eq!(modes.authoritative_local(), Some(WindowMode::Minimized));
+
+            modes.local(WindowMode::Minimized, WindowMode::Normal);
+            assert_eq!(modes.authoritative_local(), None);
+        }
     }
 }

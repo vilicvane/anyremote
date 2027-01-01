@@ -46,7 +46,10 @@ impl DesktopStream {
             identity: identity.clone(),
             revision: 1,
             capture_epoch: 0,
-            source: SceneSource::Monitor { spec },
+            source: SceneSource::Monitor {
+                spec,
+                paused: false,
+            },
         };
         media.borrow_mut().set_scene(Some(scene.clone()))?;
         Ok(Self {
@@ -66,9 +69,26 @@ impl DesktopStream {
         }
     }
 
+    pub fn set_paused(&mut self, paused: bool) -> Result<()> {
+        let SceneSource::Monitor {
+            paused: current, ..
+        } = &mut self.scene.source
+        else {
+            unreachable!()
+        };
+        if *current == paused {
+            return Ok(());
+        }
+        // Keep `scene.revision` unchanged so any already-in-flight encode
+        // drains its wire credit cleanly instead of tripping revision-mismatch
+        // keyframe requests during pause.
+        *current = paused;
+        self.media.borrow_mut().set_scene(Some(self.scene.clone()))
+    }
+
     pub fn observe(&self) -> Result<DisplaySnapshot> {
         let snapshot = self.target.snapshot()?;
-        let SceneSource::Monitor { spec } = &self.scene.source else {
+        let SceneSource::Monitor { spec, .. } = &self.scene.source else {
             unreachable!()
         };
         ensure!(

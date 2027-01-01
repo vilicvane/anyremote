@@ -118,6 +118,7 @@ pub(crate) struct Ime {
     retiring: bool,
     close_failed: bool,
     input_lifetime: u64,
+    context_seq: u64,
     open_retry: Option<OpenRetry>,
 }
 
@@ -188,6 +189,21 @@ impl Ime {
     pub fn context(&self) -> Option<&Context> {
         self.editor()?;
         self.context.as_ref()
+    }
+
+    pub fn context_seq(&self) -> u64 {
+        self.context_seq
+    }
+
+    /// Resets the text lease state while keeping `context_seq` strictly
+    /// monotonic so per-HWND click-suppression sequences never collide across
+    /// view switches, capture-carrier handoffs, or reconnects.
+    pub fn reset(&mut self) {
+        let context_seq = self.context_seq;
+        *self = Self {
+            context_seq,
+            ..Default::default()
+        };
     }
 
     pub fn placement_in_image(
@@ -278,9 +294,11 @@ impl Ime {
     fn closed(&mut self) {
         let failed_target = self.blocked.then_some(self.target).flatten();
         let open_retry = (!self.blocked).then_some(self.open_retry).flatten();
+        let context_seq = self.context_seq;
         *self = Self {
             target: failed_target,
             blocked: failed_target.is_some(),
+            context_seq,
             open_retry,
             ..Default::default()
         };
@@ -376,7 +394,11 @@ impl Ime {
             if Some((old.attachment, old.keyboard_epoch)) != authority
                 || (self.generation.is_none() && self.pending.is_none())
             {
-                *self = Self::default();
+                let context_seq = self.context_seq;
+                *self = Self {
+                    context_seq,
+                    ..Default::default()
+                };
             } else {
                 self.retiring = true;
                 self.edits.clear();
@@ -654,6 +676,9 @@ impl Ime {
                 next_context.clipped = previous.clipped;
                 next_geometry = self.geometry.clone();
             }
+        }
+        if geometry.is_some() {
+            self.context_seq = self.context_seq.wrapping_add(1);
         }
         self.context = Some(next_context);
         self.geometry = next_geometry;

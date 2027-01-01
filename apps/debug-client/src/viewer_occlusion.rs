@@ -17,6 +17,7 @@ const MAX_UNCOVERED_PIECES: usize = 64;
 
 thread_local! {
     static FOREIGN_REVISION: Cell<u64> = const { Cell::new(1) };
+    static OWN_CLOAK_REVISION: Cell<u64> = const { Cell::new(1) };
     static WAKE_PENDING: Cell<bool> = const { Cell::new(false) };
     static HOOK_THREAD_ID: Cell<u32> = const { Cell::new(0) };
 }
@@ -26,6 +27,14 @@ thread_local! {
 pub(crate) fn revision() -> u64 {
     WAKE_PENDING.set(false);
     FOREIGN_REVISION.get()
+}
+
+/// Current monotonic revision of DWM cloak/uncloak transitions on our own
+/// viewer HWNDs (e.g. Task View virtual desktop switches), allowing 0 ms
+/// pause/resume without foreign-window coalescing delay.
+pub(crate) fn own_cloak_revision() -> u64 {
+    WAKE_PENDING.set(false);
+    OWN_CLOAK_REVISION.get()
 }
 
 /// Event-driven WinEvent hook observing foreign top-level foreground, minimize,
@@ -47,7 +56,7 @@ impl Hook {
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
         ];
-        let mut hooks = Vec::with_capacity(ranges.len());
+        let mut hooks = Vec::with_capacity(ranges.len() + 1);
         for (min, max) in ranges {
             // SAFETY: out-of-context hook runs on this GUI thread's message loop
             // and is unhooked in `Drop` before the thread exits.
@@ -56,6 +65,25 @@ impl Hook {
             if !handle.is_invalid() {
                 hooks.push(handle);
             }
+        }
+        // Explorer/DWM generates `EVENT_OBJECT_CLOAKED` / `EVENT_OBJECT_UNCLOAKED`
+        // during Task View virtual desktop switches, so `idProcess` must be 0
+        // and `WINEVENT_SKIPOWNPROCESS` must be omitted.
+        // SAFETY: out-of-context hook runs on this GUI thread's message loop
+        // and is unhooked in `Drop` before the thread exits.
+        let cloak_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(cloak_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if !cloak_hook.is_invalid() {
+            hooks.push(cloak_hook);
         }
         Self { hooks }
     }
@@ -69,6 +97,46 @@ impl Drop for Hook {
         }
         HOOK_THREAD_ID.set(0);
     }
+}
+
+fn wake_viewer_thread() {
+    if !WAKE_PENDING.replace(true) {
+        let tid = HOOK_THREAD_ID.get();
+        if tid != 0 {
+            // SAFETY: posts our private wake message to the owning viewer thread.
+            let _ = unsafe { PostThreadMessageW(tid, WAKE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+unsafe extern "system" fn cloak_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    // SAFETY: read-only root ancestor and owner-thread lookups on the event's HWND.
+    let (is_root, owner_tid) = unsafe {
+        (
+            GetAncestor(hwnd, GA_ROOT) == hwnd,
+            GetWindowThreadProcessId(hwnd, None),
+        )
+    };
+    if !is_root {
+        return;
+    }
+    if owner_tid != 0 && owner_tid == HOOK_THREAD_ID.get() {
+        OWN_CLOAK_REVISION.set(OWN_CLOAK_REVISION.get().wrapping_add(1));
+    } else {
+        FOREIGN_REVISION.set(FOREIGN_REVISION.get().wrapping_add(1));
+    }
+    wake_viewer_thread();
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -98,13 +166,7 @@ unsafe extern "system" fn win_event_proc(
         }
     }
     FOREIGN_REVISION.set(FOREIGN_REVISION.get().wrapping_add(1));
-    if !WAKE_PENDING.replace(true) {
-        let tid = HOOK_THREAD_ID.get();
-        if tid != 0 {
-            // SAFETY: posts our private wake message to the owning viewer thread.
-            let _ = unsafe { PostThreadMessageW(tid, WAKE, WPARAM(0), LPARAM(0)) };
-        }
-    }
+    wake_viewer_thread();
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -173,7 +235,7 @@ pub(crate) fn measure_occluded_attachments<'a>(
     let mut occluders = Vec::new();
 
     for (attachment, viewer) in viewers {
-        if viewer.state.drag_passthrough.get() || viewer.hwnd == foreground {
+        if viewer.state.drag_passthrough.get() {
             continue;
         }
         let has_presented = viewer.state.presented.borrow().is_some();
@@ -191,8 +253,14 @@ pub(crate) fn measure_occluded_attachments<'a>(
             // never prematurely mark it occluded before it is actually shown.
             continue;
         }
+        // Evaluate cloak/minimized/hidden BEFORE foreground because Windows
+        // Task View switches can briefly leave `GetForegroundWindow()` pointing
+        // to the newly cloaked HWND for one message tick.
         if iconic || !hwnd_visible || !surface_visible || cloaked {
             occluded.push(attachment);
+            continue;
+        }
+        if viewer.hwnd == foreground {
             continue;
         }
         let mut rect = RECT::default();

@@ -322,6 +322,7 @@ impl Client {
             self.ime.context(),
             placement,
             keep_ime_attached,
+            self.ime.context_seq(),
         );
         if self.ime_unavailable && editor.is_some() {
             self.ime_unavailable = false;
@@ -469,14 +470,17 @@ impl Client {
                 .cloned()
             {
                 self.view.viewer.sync_source_frame(&window)?;
-                if window.fullscreen && self.view.configured {
+                if window.fullscreen
+                    && self.view.configured
+                    && self.view.modes.authoritative_local().is_none()
+                {
                     self.view.viewer.sync_app_fullscreen(&window)?;
                 }
                 if self.core.window_mode_control
                     && !window.transient_popup
                     && !window.floating_overlay
                 {
-                    if window.fullscreen {
+                    if window.fullscreen && self.view.modes.authoritative_local().is_none() {
                         self.view.restored_hint_maximized = None;
                         self.view.modes.accept_remote_normal();
                     } else {
@@ -618,9 +622,33 @@ impl Client {
                                     }
                                     self.resume_viewport()?;
                                 } else if self.view.configured {
-                                    if !self.view.modes.blocks_input() {
+                                    if self.view.modes.suppresses_zoomed_viewport()
+                                        && self.view.viewer.current_window_mode()
+                                            == anyremote_session::WindowMode::Maximized
+                                        && window.mode
+                                            == Some(anyremote_session::WindowMode::Normal)
+                                    {
+                                        // Local HWND is already maximized (e.g. Decision 1-A
+                                        // rebind or DeferredMaximize) while the remote window
+                                        // is still Normal. Never send the zoomed client rect
+                                        // to SetWindowViewport (which would stretch remote
+                                        // rcNormalPosition to full-screen); negotiate the
+                                        // source's current Normal extent so the initial frame
+                                        // arrives and DeferredMaximize maximizes cleanly.
+                                        self.view.picture.prepare();
+                                        if self.view.picture.awaiting_initial_viewport()
+                                            && let Some(local) = self
+                                                .view
+                                                .viewer
+                                                .natural_source_viewport(target.attachment, &window)
+                                        {
+                                            self.set_viewport(0, local)?;
+                                        }
+                                    } else if !self.view.modes.blocks_input() {
                                         self.view.picture.prepare();
                                         self.view.viewer.retry_viewport(target.attachment);
+                                    } else if self.view.modes.has_pending_local() {
+                                        self.view.picture.prepare();
                                     }
                                 } else {
                                     self.view.picture.prepare();
@@ -2218,6 +2246,8 @@ impl Client {
             } => {
                 self.views.resume = Default::default();
                 self.views.suspended.clear();
+                self.views.desktop_suspend_windows = false;
+                self.views.desktop_suspended.clear();
                 self.forget_selection_presses();
             }
             Incoming::View { action, .. } => {
@@ -2351,6 +2381,16 @@ impl Client {
             } => {
                 self.views.placement_hints.insert(window_id, placement);
             }
+            Incoming::SetDesktopWindowSuspend { active } => {
+                self.views.desktop_suspend_windows = active;
+            }
+            Incoming::SweepDesktopSuspended => {
+                self.views.desktop_suspend_windows = false;
+                self.views.desktop_suspended.clear();
+            }
+            Incoming::DropDesktopSuspendedWindow { window_id } => {
+                self.views.desktop_suspended.remove(&window_id);
+            }
             Incoming::HintPopupAnchor { window_id, anchor } => {
                 self.views.popup_anchors.insert(window_id, anchor);
                 if let Some(window) = self
@@ -2397,12 +2437,28 @@ impl Client {
                 placements,
             } => {
                 self.suppress_position_report_until = None;
-                if self.core.connection_id == Some(connection_id)
-                    && self.core.remote_allowed()
-                    && !self.core.is_desktop()
-                {
+                if self.core.connection_id == Some(connection_id) && self.core.remote_allowed() {
                     let mut mode_changed = false;
                     for (window_id, placement) in placements {
+                        if let Some(slot) = self.views.desktop_suspended.get_mut(&window_id) {
+                            if slot
+                                .viewer
+                                .apply_saved_placement(placement.bounds, placement.maximized)
+                                .is_ok()
+                                && let Some(pos) = slot.viewer.position()
+                            {
+                                slot.last_reported_placement =
+                                    Some(crate::embedded::MappedWindowPlacement {
+                                        bounds: pos.bounds,
+                                        maximized: pos.maximized,
+                                        minimized: pos.minimized,
+                                    });
+                            }
+                            continue;
+                        }
+                        if self.core.is_desktop() {
+                            continue;
+                        }
                         let is_active = self.view.window_id == Some(window_id);
                         let slot = if is_active {
                             Some(&mut self.view)
@@ -2611,12 +2667,14 @@ impl Client {
                 self.views.occlusion = Default::default();
                 self.views.resume = Default::default();
                 self.views.suspended.clear();
+                self.views.desktop_suspend_windows = false;
+                self.views.desktop_suspended.clear();
                 let ignored = self.views.related.ignored_apps().clone();
                 self.views.related = Default::default();
                 self.views.related.set_ignored_apps(&self.core, ignored);
                 self.views.last_local_tray_anchor = None;
                 self.views.background_restores.clear();
-                self.ime = crate::ime::Ime::default();
+                self.ime.reset();
                 self.core.on_disconnected(&reason)?;
                 self.emit(json!({"event":"disconnected","id":id,"reason":reason}))?;
                 if let Some(observer) = self.observer.clone() {
@@ -2702,6 +2760,16 @@ impl Client {
                 );
                 let is_welcome = matches!(&*event, ServerEvent::Welcome { .. });
                 let is_desktop_ready = matches!(&*event, InputDesktopReady { .. });
+                let desktop_prune_closed = match &*event {
+                    ServerEvent::WindowClosed { window_id } => Some(*window_id),
+                    ServerEvent::WindowChanged { window, .. }
+                        if !window.visible && !window.minimized =>
+                    {
+                        Some(window.window_id)
+                    }
+                    _ => None,
+                };
+                let desktop_prune_catalog = matches!(&*event, ServerEvent::Windows { .. });
                 if self.diag_wire.is_some()
                     && event.request_id().map(|id| id.get()) == self.diag_wire
                     && matches!(
@@ -2731,6 +2799,14 @@ impl Client {
                     self.views.focus_request = Some(*id);
                 }
                 self.core.server(*event, Instant::now())?;
+                if embedded {
+                    if let Some(wid) = desktop_prune_closed {
+                        self.views.prune_desktop_suspended_closed(wid);
+                    }
+                    if desktop_prune_catalog {
+                        self.views.prune_desktop_suspended_catalog(&self.core);
+                    }
+                }
                 if is_welcome {
                     viewer::set_pointer_input_enabled(self.core.pointer_input);
                 }
@@ -3558,8 +3634,11 @@ impl ViewerPump {
         } else {
             viewport_state::Presentation::Unrestricted
         };
+        let desktop_paused = attachment.is_some_and(|a| {
+            a.target.window_id().is_none() && client.views.occlusion.sent.contains(&a.id)
+        });
         let source_capturable =
-            attachment.is_none_or(|a| client.target_source_capturable(a.target));
+            !desktop_paused && attachment.is_none_or(|a| client.target_source_capturable(a.target));
         client.view.video.set_source_capturable(source_capturable);
         let update = client
             .view
@@ -3621,6 +3700,7 @@ impl ViewerPump {
             if max_dec.is_some_and(|ms| ms >= 1500) {
                 client.log_pipeline_snapshot("decode_stall", Some(presentation), false);
             } else if client.core.remote_allowed()
+                && !desktop_paused
                 && !client.core.switching.busy()
                 && client.view.attachment.is_some()
                 && (!client.view.viewer.is_remote_driven() || !client.input_geometry_ready())

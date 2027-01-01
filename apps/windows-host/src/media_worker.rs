@@ -120,7 +120,7 @@ impl WorkerStream {
     fn is_uncapturable_empty(&self) -> bool {
         match self {
             Self::Window(s) => s.is_uncapturable_empty(),
-            Self::Monitor(_) => false,
+            Self::Monitor(s) => s.is_paused(),
         }
     }
     fn refresh_frame(&mut self) {
@@ -574,7 +574,7 @@ impl Worker {
                     stream.set_drag_visual(drag_visual, self.drag_visual.as_ref());
                 }
             }
-            SceneSource::Monitor { spec } => {
+            SceneSource::Monitor { spec, paused } => {
                 ensure!(
                     configured.spec.identity.target
                         == (ViewTarget::Desktop {
@@ -583,6 +583,7 @@ impl Worker {
                     "monitor capture target differs"
                 );
                 if let Some(WorkerStream::Monitor(stream)) = &mut configured.stream {
+                    stream.set_paused(paused)?;
                     stream.observe(configured.spec.revision, &spec)?;
                 } else {
                     let mut matched = Vec::new();
@@ -602,6 +603,7 @@ impl Worker {
                         target,
                         device,
                         (self.thread, WAKE),
+                        paused,
                     )?;
                     stream.set_bitrate_scale(self.rate_scale_pct);
                     stream.set_video_codec(self.video_codec);
@@ -667,7 +669,7 @@ impl Worker {
                     stream.observe(configured.spec.revision, &members)
                 })
             }
-            SceneSource::Monitor { spec } => {
+            SceneSource::Monitor { spec, .. } => {
                 let Some(WorkerStream::Monitor(stream)) = &mut configured.stream else {
                     anyhow::bail!("missing monitor media")
                 };

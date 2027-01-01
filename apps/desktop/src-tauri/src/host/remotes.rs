@@ -639,6 +639,9 @@ impl Remotes {
             directory.tray_icons.extend_from_slice(&item.tray_icons);
             directory.mappings.extend_from_slice(&item.mappings);
             directory
+                .desktop_retained_windows
+                .extend_from_slice(&item.desktop_retained_windows);
+            directory
                 .media_sessions
                 .extend_from_slice(&item.media_sessions);
         }

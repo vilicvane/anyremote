@@ -3484,6 +3484,9 @@ impl Runtime {
                     down: false,
                     ..
                 } => true,
+                InputCommand::PointerFrame { contacts, .. } => contacts
+                    .iter()
+                    .any(|c| c.phase == anyremote_session::PointerPhase::Up),
                 InputCommand::Keyboard { events, .. } => events.iter().any(|event| {
                     matches!(
                         event,

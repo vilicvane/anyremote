@@ -64,7 +64,7 @@ pub(super) fn restore_position(
     Some(position)
 }
 
-fn read(hwnd: HWND) -> WindowMode {
+pub(super) fn read(hwnd: HWND) -> WindowMode {
     // SAFETY: query only the live PMv2 root on its owning thread.
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -296,24 +296,29 @@ impl Viewer {
         Some(viewport)
     }
 
+    pub(crate) fn natural_source_viewport(
+        &self,
+        attachment: u64,
+        source: &WindowInfo,
+    ) -> Option<LocalViewport> {
+        let view = self
+            .state
+            .mapped_view
+            .get()
+            .filter(|v| v.attachment == attachment)?;
+        Some(LocalViewport {
+            size: viewport::local_client_extent(source, view.dpi),
+            dpi: view.dpi,
+        })
+    }
+
     pub(crate) fn viewport_before_maximize(
         &self,
         attachment: u64,
         source: &WindowInfo,
     ) -> Option<LocalViewport> {
-        self.local_viewport(attachment).or_else(|| {
-            // A restored source can already be maximized while the local HWND
-            // is still iconic. Use its actual source extent at the mapped DPI.
-            let view = self
-                .state
-                .mapped_view
-                .get()
-                .filter(|v| v.attachment == attachment)?;
-            Some(LocalViewport {
-                size: viewport::local_client_extent(source, view.dpi),
-                dpi: view.dpi,
-            })
-        })
+        self.local_viewport(attachment)
+            .or_else(|| self.natural_source_viewport(attachment, source))
     }
 
     pub(crate) fn restore_minimized_background(&self, source_minimized: bool) -> bool {

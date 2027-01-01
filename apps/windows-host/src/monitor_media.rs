@@ -30,7 +30,10 @@ pub(crate) struct MonitorMedia {
     revision: u64,
     spec: MonitorSpec,
     target: DisplayObservation,
-    capture: Capture,
+    capture: Option<Capture>,
+    paused: bool,
+    device: Arc<Device>,
+    wake: (u32, u32),
     bound: Option<Bound>,
     wgc_frames: u64,
     encoded_frames: u64,
@@ -43,19 +46,12 @@ pub(crate) struct MonitorMedia {
 }
 
 impl MonitorMedia {
-    pub fn new(
-        identity: &Attachment,
-        revision: u64,
-        spec: &MonitorSpec,
-        target: DisplayObservation,
-        device: Arc<Device>,
+    fn start_capture(
+        device: &Arc<Device>,
+        target: &DisplayObservation,
         wake: (u32, u32),
-    ) -> Result<Self> {
-        if !spec.matches_native(&target) || target != observe_target(&target)? {
-            return Err(anyremote_windows_control::Error::StateChanged.into());
-        }
-        spec.mapping()?;
-        let capture = Capture::start_with_device(
+    ) -> Result<Capture> {
+        Capture::start_with_device(
             device.clone(),
             Target::Monitor(target.monitor),
             Options {
@@ -68,15 +64,36 @@ impl MonitorMedia {
         .map_err(|error| {
             capture_failure(
                 error.into(),
-                observe_target(&target).map(|current| current == target),
+                observe_target(target).map(|current| current == *target),
             )
-        })?;
+        })
+    }
+
+    pub fn new(
+        identity: &Attachment,
+        revision: u64,
+        spec: &MonitorSpec,
+        target: DisplayObservation,
+        device: Arc<Device>,
+        wake: (u32, u32),
+        paused: bool,
+    ) -> Result<Self> {
+        if !spec.matches_native(&target) || target != observe_target(&target)? {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        spec.mapping()?;
+        let capture = (!paused)
+            .then(|| Self::start_capture(&device, &target, wake))
+            .transpose()?;
         Ok(Self {
             attachment: identity.id,
             revision,
             spec: spec.clone(),
             target,
             capture,
+            paused,
+            device: device.clone(),
+            wake,
             bound: None,
             wgc_frames: 0,
             encoded_frames: 0,
@@ -89,13 +106,49 @@ impl MonitorMedia {
         })
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> Result<()> {
+        if self.paused == paused {
+            return Ok(());
+        }
+        if paused {
+            // Stop WGC capture and clear bound pixels/refinement immediately
+            // (0 FPS / 0 GPU capture) while keeping `MediaDelivery` active so
+            // any single in-flight encode drains its wire credit cleanly and
+            // its one-shot `Cancellation` remains intact for resume.
+            self.paused = true;
+            self.capture = None;
+            self.bound = None;
+            self.in_flight_settle = false;
+            self.refinement.cancel();
+            return Ok(());
+        }
+        let current = observe_target(&self.target)?;
+        if !self.spec.matches_native(&current) || current != self.target {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        let capture = Self::start_capture(&self.device, &self.target, self.wake)?;
+        self.capture = Some(capture);
+        self.paused = false;
+        self.delivery.request_keyframe();
+        Ok(())
+    }
+
     pub fn observe(&mut self, revision: u64, spec: &MonitorSpec) -> Result<()> {
-        if self.spec != *spec || self.target != observe_target(&self.target)? {
+        if self.spec != *spec {
+            return Err(anyremote_windows_control::Error::StateChanged.into());
+        }
+        if !self.paused && self.target != observe_target(&self.target)? {
             return Err(anyremote_windows_control::Error::StateChanged.into());
         }
         if self.revision != revision {
             self.revision = revision;
-            self.delivery.dirty(true);
+            if !self.paused {
+                self.delivery.dirty(true);
+            }
         }
         Ok(())
     }
@@ -105,7 +158,9 @@ impl MonitorMedia {
     }
 
     pub fn refresh_frame(&mut self) {
-        self.delivery.dirty(true);
+        if !self.paused {
+            self.delivery.dirty(true);
+        }
     }
 
     pub fn set_bitrate_scale(&mut self, scale_pct: u8) {
@@ -117,7 +172,7 @@ impl MonitorMedia {
                 VideoTier::Active,
                 self.rate_scale_pct,
             ));
-        if recovered {
+        if recovered && !self.paused {
             self.refinement.arm(VideoTier::Active, Instant::now());
         }
     }
@@ -130,9 +185,10 @@ impl MonitorMedia {
     }
     pub fn diagnostic_summary(&self) -> String {
         format!(
-            "kind=monitor att={} rev={} bound={} wgc={} enc_ok={} {}",
+            "kind=monitor att={} rev={} paused={} bound={} wgc={} enc_ok={} {}",
             self.attachment,
             self.revision,
+            self.paused,
             self.bound.is_some(),
             self.wgc_frames,
             self.encoded_frames,
@@ -148,13 +204,22 @@ impl MonitorMedia {
     }
 
     pub fn pending_wait_ms(&self) -> Option<u32> {
+        if self.paused {
+            return None;
+        }
         self.refinement
             .wait_ms(VideoTier::Active, self.delivery.idle(), Instant::now())
     }
 
     pub fn poll(&mut self, worker: &EncoderWorker) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
+        let Some(capture) = self.capture.as_mut() else {
+            return Ok(());
+        };
         let before = observe_target(&self.target)?;
-        let frame = self.capture.try_frame().map_err(|error| {
+        let frame = capture.try_frame().map_err(|error| {
             capture_failure(
                 error.into(),
                 observe_target(&self.target).map(|current| current == before),
@@ -248,12 +313,14 @@ impl MonitorMedia {
             })?;
         if let Some((_, frame)) = &result {
             self.encoded_frames = self.encoded_frames.saturating_add(1);
-            let now = Instant::now();
-            if was_settle {
-                self.refinement
-                    .on_settle_completed(VideoTier::Active, frame.h264.len(), now);
-            } else {
-                self.refinement.arm(VideoTier::Active, now);
+            if !self.paused {
+                let now = Instant::now();
+                if was_settle {
+                    self.refinement
+                        .on_settle_completed(VideoTier::Active, frame.h264.len(), now);
+                } else {
+                    self.refinement.arm(VideoTier::Active, now);
+                }
             }
         }
         Ok(result)

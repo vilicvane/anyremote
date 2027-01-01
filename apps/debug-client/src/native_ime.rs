@@ -113,6 +113,13 @@ struct Local {
     /// brief `keep_ime_attached` text-lease reloads so Windows 11 CUAS/IMM
     /// never falls back to `(0, 0)` top-left if the user types right on focus.
     last_placement: Option<ImePlacement>,
+    /// Last `Ime::context_seq()` observed by `update_document`.
+    last_context_seq: u64,
+    /// When a left-button click arrives outside composition, remembers the
+    /// `last_context_seq` at click time so pre-click remote placements re-sent
+    /// on subsequent ticks stay suppressed until a post-click `TextContext`
+    /// arrives from the host.
+    suppressed_before_seq: Option<u64>,
     /// True while `sync_with_policy` kept the HIMC attached across a transient
     /// text-lease open/retry without an active `editor` yet.
     pending_lease: bool,
@@ -163,10 +170,11 @@ fn physical_only(hwnd: HWND, physical: bool) {
     if physical {
         write_local(|s| {
             s.last_placement = None;
+            s.suppressed_before_seq = None;
             s.pending_lease = false;
             s.applied_native_ui = None;
         });
-        update_document(hwnd, None, None, None, false);
+        update_document(hwnd, None, None, None, false, 0);
         // SAFETY: the viewer owns this HWND on the current GUI thread. Save
         // its exact prior association; the borrowed HIMC is never destroyed.
         let previous = unsafe { ImmAssociateContext(hwnd, HIMC::default()) };
@@ -259,6 +267,25 @@ fn preedit(context: HIMC) -> Option<Preedit> {
     Some(edit)
 }
 
+fn default_line_height(dpi: u32) -> i32 {
+    let dpi = dpi.max(96) as i32;
+    ((dpi * 20) / 96).max(16)
+}
+
+fn normalize_caret_rect_for_dpi(dpi: u32, [left, top, right, bottom]: [i32; 4]) -> [i32; 4] {
+    let right = if right.saturating_sub(left) < 2 {
+        left.saturating_add(2)
+    } else {
+        right
+    };
+    let bottom = if bottom.saturating_sub(top) < 6 {
+        top.saturating_add(default_line_height(dpi))
+    } else {
+        bottom
+    };
+    [left, top, right, bottom]
+}
+
 fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
     if let Some(placement) = s.placement.or(s.last_placement) {
         return Some(placement);
@@ -269,8 +296,8 @@ fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
     let [x, y] = viewer::surface_context().last_click.get()?;
     // SAFETY: read-only DPI and client bounds queries on the viewer HWND.
     let (line_h, doc) = unsafe {
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let line_h = ((dpi * 20) / 96).max(16);
+        let dpi = GetDpiForWindow(hwnd);
+        let line_h = default_line_height(dpi);
         let mut client = RECT::default();
         let doc = if GetClientRect(hwnd, &mut client).is_ok() {
             [client.left, client.top, client.right, client.bottom]
@@ -286,8 +313,8 @@ fn effective_placement(hwnd: HWND, s: &Local) -> Option<ImePlacement> {
 }
 
 fn composition_font_height(dpi: u32, caret: Option<[i32; 4]>) -> i32 {
+    let default_h = default_line_height(dpi);
     let dpi = dpi.max(96) as i32;
-    let default_h = ((dpi * 20) / 96).max(16);
     let min_h = ((dpi * 14) / 96).max(12);
     let max_h = ((dpi * 48) / 96).max(36);
     caret
@@ -323,6 +350,9 @@ fn set_position(hwnd: HWND, caret: Option<[i32; 4]>, indices: u32, set_font: boo
     let Some(context) = InputContext::get(hwnd) else {
         return;
     };
+    // SAFETY: read-only DPI query on our viewer HWND.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let caret = caret.map(|rect| normalize_caret_rect_for_dpi(dpi, rect));
     if set_font {
         set_composition_font(hwnd, context.1, caret);
     }
@@ -376,12 +406,36 @@ pub(crate) fn reposition(hwnd: HWND) {
     }
 }
 
-pub(crate) fn reposition_if_composing(hwnd: HWND) {
+pub(crate) fn on_pointer_click(hwnd: HWND) {
     let _scope = viewer::enter_window(hwnd);
-    let composing = read_local(|s| s.composing);
-    if composing {
-        reposition(hwnd);
+    let caret = write_local(|s| {
+        if !s.composing {
+            // A fresh left-click invalidates cached pre-click placements until
+            // the host's post-click `TextContext` arrives (triggered on click
+            // release), so typing during the click RTT anchors at the clicked
+            // field instead of a stale input box from earlier.
+            s.last_placement = None;
+            if s.placement.is_some() {
+                s.suppressed_before_seq = Some(s.last_context_seq);
+                s.placement = None;
+            }
+        }
+        effective_placement(hwnd, s).map(|p| p.caret)
+    });
+    if let Some(caret) = caret {
+        set_position(hwnd, Some(caret), 0xf, true);
     }
+}
+
+/// Clears click-anchored suppression when a press turns out to be a native
+/// window-frame gesture (titlebar drag / border resize / caption double-click)
+/// rather than a document click.
+pub(crate) fn cancel_pointer_click(hwnd: HWND) {
+    let _scope = viewer::enter_window(hwnd);
+    viewer::surface_context().last_click.set(None);
+    write_local(|s| {
+        s.suppressed_before_seq = None;
+    });
 }
 
 pub(crate) fn sync(
@@ -390,7 +444,7 @@ pub(crate) fn sync(
     context: Option<&Context>,
     placement: Option<ImePlacement>,
 ) {
-    sync_with_policy(hwnd, editor, context, placement, false);
+    sync_with_policy(hwnd, editor, context, placement, false, 0);
 }
 
 fn should_suppress_ime_composition_window(editor: Option<Editor>, pending_lease: bool) -> bool {
@@ -403,6 +457,7 @@ pub(crate) fn sync_with_policy(
     context: Option<&Context>,
     placement: Option<ImePlacement>,
     keep_ime_attached: bool,
+    context_seq: u64,
 ) {
     let _scope = viewer::enter_window(hwnd);
     // Native focus notifications can be in flight while the protocol queue
@@ -423,7 +478,7 @@ pub(crate) fn sync_with_policy(
                     s.last_placement = Some(p);
                 }
             });
-            update_document(hwnd, None, None, None, false);
+            update_document(hwnd, None, None, None, false, context_seq);
             return;
         }
         physical_only(hwnd, true);
@@ -435,14 +490,19 @@ pub(crate) fn sync_with_policy(
         .suspended_context
         .get()
         .is_some();
-    // Populate `state.editor` before restoring the HIMC so the synchronous
-    // WM_IME_SETCONTEXT from ImmAssociateContext observes `native_composition`
-    // and suppresses ISC_SHOWUICOMPOSITIONWINDOW immediately.
+    // Populate `state.editor` (and known placement) before restoring the HIMC
+    // so the synchronous WM_IME_SETCONTEXT from ImmAssociateContext observes
+    // `native_composition` and positions HIMC at the live caret immediately.
     if was_suspended {
-        write_local(|s| s.editor = editor);
+        write_local(|s| {
+            s.editor = editor;
+            if s.suppressed_before_seq.is_none() {
+                s.placement = placement;
+            }
+        });
         physical_only(hwnd, false);
     }
-    update_document(hwnd, editor, context, placement, was_suspended);
+    update_document(hwnd, editor, context, placement, was_suspended, context_seq);
     let desired_native_ui = editor.map(|e| e.native_composition);
     if !was_suspended && read_local(|s| s.applied_native_ui) != desired_native_ui {
         // SAFETY: Re-notify Windows' default IME UI window when switching
@@ -485,6 +545,7 @@ fn update_document(
     context: Option<&Context>,
     placement: Option<ImePlacement>,
     force_changed: bool,
+    context_seq: u64,
 ) {
     let (cancel_old, place, scopes) = write_local(|state| {
         let old = state.editor;
@@ -498,14 +559,25 @@ fn update_document(
             state.local_key = false;
             state.surrogate = None;
             state.cursor = 0;
+            state.suppressed_before_seq = None;
+        } else if let Some(seq) = state.suppressed_before_seq
+            && context_seq != seq
+        {
+            state.suppressed_before_seq = None;
         }
+        state.last_context_seq = context_seq;
         state.editor = editor;
+        let incoming = if state.suppressed_before_seq.is_some() {
+            None
+        } else {
+            placement
+        };
         let resolved_placement = resolve_document_placement(
             changed,
             state.composing,
             state.preedit_empty,
             state.placement,
-            placement,
+            incoming,
         );
         let place = state.placement != resolved_placement || changed;
         state.placement = resolved_placement;
@@ -1216,6 +1288,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
     {
         // Per-key ownership survives a raw/IME transition until the matching UP.
         if msg == WM_KILLFOCUS {
+            viewer::surface_context().last_click.set(None);
             write_local(|s| s.held.clear());
         }
         if is_key(msg) && key_route(hwnd, msg, w.0, l.0) {
@@ -1242,6 +1315,7 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
             None
         }
         WM_KILLFOCUS => {
+            viewer::surface_context().last_click.set(None);
             write_local(|s| s.held.clear());
             sync(hwnd, None, None, None);
             None
@@ -1249,13 +1323,20 @@ pub(crate) unsafe fn message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Opti
         WM_IME_SETCONTEXT if w.0 == 0 => {
             write_local(|s| s.applied_native_ui = None);
             // ImmAssociateContext itself can deliver this message synchronously.
-            update_document(hwnd, None, None, None, false);
+            update_document(hwnd, None, None, None, false, 0);
             None
         }
         WM_IME_SETCONTEXT => {
-            let suppress =
-                read_local(|s| should_suppress_ime_composition_window(s.editor, s.pending_lease));
+            let (suppress, caret) = read_local(|s| {
+                (
+                    should_suppress_ime_composition_window(s.editor, s.pending_lease),
+                    effective_placement(hwnd, s).map(|p| p.caret),
+                )
+            });
             write_local(|s| s.applied_native_ui = Some(suppress));
+            if let Some(caret) = caret {
+                set_position(hwnd, Some(caret), 0xf, true);
+            }
             if suppress {
                 // SAFETY: only the default preedit window is suppressed, candidates remain local.
                 Some(unsafe {
@@ -1486,10 +1567,13 @@ unsafe fn request(hwnd: HWND, kind: usize, param: isize) -> LRESULT {
         });
         if valid_pos
             && let Some(ImePlacement {
-                caret: [left, top, _, bottom],
+                caret,
                 document: [l, t, r, b],
             }) = placement
         {
+            // SAFETY: read-only DPI query on our viewer HWND.
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let [left, top, _, bottom] = normalize_caret_rect_for_dpi(dpi, caret);
             let mut at = POINT { x: left, y: top };
             let mut begin = POINT { x: l, y: t };
             let mut end = POINT { x: r, y: b };

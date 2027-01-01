@@ -462,3 +462,76 @@ fn observed_revisions_deduplicates_unrelated_desktop_events_and_tracks_target_ch
     base.layout_revision += 1;
     assert_ne!(observed_revisions(&base), after_pos);
 }
+
+#[test]
+fn geometry_matches_allows_input_revision_advance_while_gating_geometry_changes() {
+    use anyremote_windows_control::WindowTracker;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        },
+        core::w,
+    };
+
+    struct HiddenWindow(windows::Win32::Foundation::HWND);
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window owned by this test.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    // SAFETY: private hidden STATIC window with no visibility or activation.
+    let window = HiddenWindow(unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let tracker = WindowTracker::new().unwrap();
+    let target = tracker.track(window.0).unwrap();
+    let base = loop {
+        match target.snapshot() {
+            Ok(snap) => break snap,
+            Err(anyremote_windows_control::Error::StateChanged) => std::thread::yield_now(),
+            Err(err) => panic!("unexpected snapshot error: {err:?}"),
+        }
+    };
+
+    // Focus/caret/title WinEvents bump `input_revision` without moving bounds
+    // or DPI: `observed_revisions` notices the change to trigger refresh, yet
+    // `geometry_matches` keeps the observed caret intact.
+    let mut input_only = base.clone();
+    input_only.input_revision += 2;
+    assert_ne!(observed_revisions(&base), observed_revisions(&input_only));
+    assert!(geometry_matches(&base, &input_only));
+
+    let mut pos_changed = base.clone();
+    pos_changed.position_revision += 1;
+    assert!(!geometry_matches(&base, &pos_changed));
+
+    let mut layout_changed = base.clone();
+    layout_changed.layout_revision += 1;
+    assert!(!geometry_matches(&base, &layout_changed));
+
+    let mut client_changed = base.clone();
+    client_changed.client.bottom += 4;
+    assert!(!geometry_matches(&base, &client_changed));
+
+    let mut dpi_changed = base.clone();
+    dpi_changed.dpi = base.dpi.saturating_add(24);
+    assert!(!geometry_matches(&base, &dpi_changed));
+}

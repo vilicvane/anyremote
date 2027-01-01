@@ -910,7 +910,7 @@ unsafe extern "system" fn surface_proc(
                     SetCapture(hwnd);
                     if button == Button::Left {
                         current().last_click.set(Some(point(lparam)));
-                        crate::native_ime::reposition_if_composing(hwnd);
+                        crate::native_ime::on_pointer_click(hwnd);
                     }
                     if current().contact.get() == 0 {
                         let id = current().next_press.get().wrapping_add(1).max(1);
@@ -2352,6 +2352,10 @@ impl Viewer {
         self.state.desktop.get().is_fullscreen()
     }
 
+    pub(crate) fn current_window_mode(&self) -> WindowMode {
+        mode::read(self.hwnd)
+    }
+
     pub(crate) fn work_area_rect(&self) -> Option<[i32; 4]> {
         let work = work_area(self.hwnd).ok()?;
         Some([work.left, work.top, work.right, work.bottom])
@@ -2631,7 +2635,7 @@ impl Viewer {
         let _scope = self.state.enter();
         // Full Desktop mode uses the remote desktop's own native IMEs; detach
         // local IMM immediately so no local IME intercepts keys as VK_PROCESSKEY.
-        crate::native_ime::sync_with_policy(self.surface, None, None, None, false);
+        crate::native_ime::sync_with_policy(self.surface, None, None, None, false, 0);
         self.source_frame.set(None);
         if self.state.desktop.get().is_fullscreen() {
             self.clear_surface();
@@ -3511,6 +3515,7 @@ impl Viewer {
         click: Option<([i32; 2], std::time::Instant)>,
         deadline: std::time::Instant,
     ) -> Result<()> {
+        crate::native_ime::cancel_pointer_click(self.surface);
         self.state.frame_gesture.set(Some(FrameGesture {
             press,
             attachment,
@@ -3535,6 +3540,7 @@ impl Viewer {
         screen: [i32; 2],
         deadline: std::time::Instant,
     ) -> Result<()> {
+        crate::native_ime::cancel_pointer_click(self.surface);
         self.state.frame_gesture.set(Some(FrameGesture {
             press,
             attachment,

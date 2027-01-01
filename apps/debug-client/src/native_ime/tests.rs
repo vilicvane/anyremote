@@ -1324,3 +1324,139 @@ fn wm_ime_setcontext_suppresses_legacy_preedit_during_pending_lease_and_tracks_t
 
     write_local(|s| *s = Local::default());
 }
+
+#[test]
+fn pointer_click_suppresses_stale_caret_until_post_click_context_and_normalizes_1px_caret() {
+    // 1. Degenerate <6px heights (e.g. Qt/WeChat 1px TSF carets) expand to a
+    //    DPI-scaled line height while preserving exact (left, top); normal
+    //    heights (>=6px) stay untouched.
+    assert_eq!(
+        normalize_caret_rect_for_dpi(96, [479, 917, 481, 918]),
+        [479, 917, 481, 937]
+    );
+    assert_eq!(
+        normalize_caret_rect_for_dpi(144, [100, 200, 100, 201]),
+        [100, 200, 102, 230]
+    );
+    assert_eq!(
+        normalize_caret_rect_for_dpi(96, [143, 917, 145, 929]),
+        [143, 917, 145, 929]
+    );
+
+    // 2. Clicking a new input box clears stale `last_placement` and suppresses
+    //    re-delivered pre-click `s.placement` until a newer `context_seq` arrives,
+    //    allowing even mid-composition snapping to the post-click real caret.
+    struct StaticWindow(HWND);
+    impl Drop for StaticWindow {
+        fn drop(&mut self) {
+            // SAFETY: destroys the private hidden window created in this test.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    // SAFETY: private hidden STATIC window for ClientToScreen & DPI queries.
+    let window = StaticWindow(unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            100,
+            100,
+            600,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    });
+    let hwnd = window.0;
+    let ed = editor();
+    let box_a = ImePlacement {
+        caret: [40, 400, 42, 420],
+        document: [0, 0, 600, 600],
+    };
+    let box_b_real_1px = ImePlacement {
+        caret: [320, 80, 322, 81],
+        document: [0, 0, 600, 600],
+    };
+    let query_pos = || {
+        let mut q = IMECHARPOSITION {
+            dwSize: size_of::<IMECHARPOSITION>() as u32,
+            dwCharPos: 0,
+            ..Default::default()
+        };
+        // SAFETY: `q` is a valid sized IMECHARPOSITION buffer.
+        let ok = unsafe { request(hwnd, IMR_QUERYCHARPOSITION as usize, (&raw mut q) as isize).0 };
+        assert_eq!(ok, 1);
+        q
+    };
+
+    write_local(|s| {
+        *s = Local::default();
+        s.editor = Some(ed);
+        s.placement = Some(box_a);
+        s.last_placement = Some(box_a);
+        s.last_context_seq = 5;
+    });
+    viewer::surface_context().last_click.set(Some([310, 75]));
+
+    on_pointer_click(hwnd);
+    read_local(|s| {
+        assert_eq!(s.placement, None);
+        assert_eq!(s.last_placement, None);
+        assert_eq!(s.suppressed_before_seq, Some(5));
+    });
+    // Immediately after clicking Box B, IMR_QUERYCHARPOSITION anchors at Box B's click, NOT Box A.
+    let q_click = query_pos();
+    assert_eq!((q_click.pt.x, q_click.pt.y), (410, 175));
+
+    // A pre-click sync tick carrying stale Box A (`context_seq == 5`) stays suppressed.
+    update_document(hwnd, Some(ed), None, Some(box_a), false, 5);
+    let q_still_click = query_pos();
+    assert_eq!((q_still_click.pt.x, q_still_click.pt.y), (410, 175));
+
+    // Even if composition begins during click RTT before post-click TextContext arrives,
+    // the post-click TextContext (`context_seq == 6`) unsuppresses, snaps to Box B's real
+    // caret, and expands its degenerate 1px height into a valid line height.
+    write_local(|s| s.composing = true);
+    update_document(hwnd, Some(ed), None, Some(box_b_real_1px), false, 6);
+    read_local(|s| {
+        assert_eq!(s.suppressed_before_seq, None);
+        assert_eq!(s.placement, Some(box_b_real_1px));
+    });
+    let q_real = query_pos();
+    assert_eq!((q_real.pt.x, q_real.pt.y), (420, 180));
+    assert!(
+        q_real.cLineHeight >= 16,
+        "degenerate 1px caret must expand to a usable line height, got {}",
+        q_real.cLineHeight
+    );
+
+    // 3. A titlebar/frame-gesture click cancels suppression and clears last_click so the
+    //    real document caret restores immediately on the next sync tick without a refresh RTT.
+    write_local(|s| s.composing = false);
+    viewer::surface_context().last_click.set(Some([300, 12]));
+    on_pointer_click(hwnd);
+    assert_eq!(read_local(|s| s.suppressed_before_seq), Some(6));
+    cancel_pointer_click(hwnd);
+    assert_eq!(viewer::surface_context().last_click.get(), None);
+    assert_eq!(read_local(|s| s.suppressed_before_seq), None);
+    update_document(hwnd, Some(ed), None, Some(box_a), false, 6);
+    let q_restored = query_pos();
+    assert_eq!((q_restored.pt.x, q_restored.pt.y), (140, 500));
+
+    // 4. WM_KILLFOCUS clears stale last_click so a later Alt+Tab refocus never reuses it.
+    viewer::surface_context().last_click.set(Some([250, 250]));
+    // SAFETY: dispatches WM_KILLFOCUS directly to our private hidden window.
+    unsafe {
+        let _ = message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+    }
+    assert_eq!(viewer::surface_context().last_click.get(), None);
+
+    viewer::surface_context().last_click.set(None);
+    write_local(|s| *s = Local::default());
+}

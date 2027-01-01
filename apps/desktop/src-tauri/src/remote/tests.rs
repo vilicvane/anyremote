@@ -1090,3 +1090,40 @@ fn coalesced_asset_waiter_survives_leader_cancel_and_abandoned_queue_read_cleans
         assert!(session.observer.observed.lock().unwrap().reads.is_empty());
     });
 }
+
+#[test]
+fn desktop_exit_placement_preserves_local_placement_and_retries_cleanup_errors() {
+    use anyremote_debug_client::MappedWindowPlacement;
+
+    let placement = MappedWindowPlacement {
+        bounds: [100, 120, 1100, 820],
+        maximized: true,
+        minimized: false,
+    };
+    let saved = super::SavedDesktopWindow {
+        window_id: 42,
+        topology: "topo-a".into(),
+        client_placement: Some(placement),
+    };
+    assert_eq!(
+        super::resolve_desktop_exit_placement(&saved, "topo-a"),
+        Some(placement)
+    );
+    assert_eq!(
+        super::resolve_desktop_exit_placement(&saved, "topo-b"),
+        None
+    );
+
+    assert!(super::is_retryable_desktop_cleanup_error(
+        "remote cleanup is pending"
+    ));
+    assert!(super::is_retryable_desktop_cleanup_error(
+        "host is still restoring the source viewport"
+    ));
+    assert!(super::is_retryable_desktop_cleanup_error(
+        "尚未完成上一次窗口操作"
+    ));
+    assert!(!super::is_retryable_desktop_cleanup_error(
+        "display not found"
+    ));
+}

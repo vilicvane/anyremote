@@ -1001,6 +1001,12 @@ fn entries_for_backend(directory: &Directory, backend_id: &str) -> Vec<Entry> {
         .mappings
         .iter()
         .map(|mapping| mapping.window_id.as_str())
+        .chain(
+            directory
+                .desktop_retained_windows
+                .iter()
+                .map(String::as_str),
+        )
         .collect();
     directory
         .windows

@@ -147,6 +147,13 @@ pub enum Incoming {
         window_id: u64,
         placement: crate::embedded::MappedWindowPlacement,
     },
+    SetDesktopWindowSuspend {
+        active: bool,
+    },
+    SweepDesktopSuspended,
+    DropDesktopSuspendedWindow {
+        window_id: u64,
+    },
     HintPopupAnchor {
         window_id: u64,
         anchor: crate::embedded::PopupAnchor,

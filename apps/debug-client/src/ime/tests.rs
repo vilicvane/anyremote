@@ -696,3 +696,59 @@ fn expanded_wire_content_rect_keeps_ime_placement_matching_native_text_geometry(
         "IME caret placement must succeed when wire geometry.client expands to include HMENU"
     );
 }
+
+#[test]
+fn context_seq_advances_only_on_text_context_and_survives_lease_reset() {
+    let (mut ime, _) = open(true);
+    let seq0 = ime.context_seq();
+
+    // A TextResult reply (`geometry: None`) must not advance `context_seq`.
+    let mut reply_ctx = snapshot(true);
+    reply_ctx.revision = 2;
+    ime.observe(&reply_ctx, None);
+    assert_eq!(ime.context_seq(), seq0);
+
+    // Every ServerEvent::TextContext advances `context_seq` monotonically.
+    let frame = crate::test_support::header(21, 2);
+    let ViewMapping::Window { surfaces, .. } = &frame.mapping else {
+        panic!()
+    };
+    let source = &surfaces[0].geometry;
+    let g = TextGeometry {
+        position_revision: source.position_revision,
+        layout_revision: source.layout_revision,
+        input_revision: source.input_revision,
+        window: source.window,
+        client: source.client,
+        dpi: 96,
+    };
+    let mut ctx = snapshot(true);
+    ctx.revision = 2;
+    ime.server(&ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: g.clone(),
+        context: ctx.clone(),
+    });
+    let seq1 = ime.context_seq();
+    assert_eq!(seq1, seq0 + 1);
+
+    // Even when a post-click refresh returns the same `(epoch, revision)`,
+    // receiving a fresh `TextContext` still advances `context_seq`.
+    ime.server(&ServerEvent::TextContext {
+        attachment: 10,
+        generation: 9,
+        window_id: 20,
+        geometry: g,
+        context: ctx,
+    });
+    let seq2 = ime.context_seq();
+    assert_eq!(seq2, seq1 + 1);
+
+    // Lease reset preserves monotonic `context_seq` instead of rewinding to 0.
+    ime.closed();
+    assert_eq!(ime.context_seq(), seq2);
+    ime.reset();
+    assert_eq!(ime.context_seq(), seq2);
+}

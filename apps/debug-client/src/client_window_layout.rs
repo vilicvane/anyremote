@@ -273,38 +273,57 @@ impl Client {
         if self.observer.is_none()
             || !self.core.window_occlusion_supported
             || !self.core.remote_allowed()
-            || self.core.is_desktop()
             || self.views.occlusion.wire.is_some()
         {
             return Ok(());
         }
         let mut viewers = Vec::new();
         let mut members = Vec::new();
-        for slot in std::iter::once(&self.view).chain(self.views.parked.values()) {
-            let Some(id) = slot.attachment else { continue };
-            let Some(attached) = self.core.retained.get(&id) else {
-                continue;
-            };
-            if attached.target.window_id().is_some_and(|root| {
-                self.core.windows.iter().any(|w| {
-                    w.window_id == root
-                        && w.role == WindowRole::Independent
-                        && !w.transient_popup
-                        && !w.floating_overlay
-                })
-            }) {
-                viewers.push((id, &slot.viewer));
+        if self.core.is_desktop() {
+            // Only observe Desktop occlusion once the viewer has actually
+            // entered fullscreen on its destination virtual desktop so the
+            // transient pre-fullscreen Windowed/MoveWindowToDesktop phase can
+            // never prematurely pause Desktop entry.
+            if let Some(id) = self.view.attachment
+                && self
+                    .core
+                    .retained
+                    .get(&id)
+                    .is_some_and(|a| a.target.window_id().is_none())
+                && self.view.viewer.is_desktop_fullscreen()
+            {
+                viewers.push((id, &self.view.viewer));
                 members.push(id);
+            }
+        } else {
+            for slot in std::iter::once(&self.view).chain(self.views.parked.values()) {
+                let Some(id) = slot.attachment else { continue };
+                let Some(attached) = self.core.retained.get(&id) else {
+                    continue;
+                };
+                if attached.target.window_id().is_some_and(|root| {
+                    self.core.windows.iter().any(|w| {
+                        w.window_id == root
+                            && w.role == WindowRole::Independent
+                            && !w.transient_popup
+                            && !w.floating_overlay
+                    })
+                }) {
+                    viewers.push((id, &slot.viewer));
+                    members.push(id);
+                }
             }
         }
         members.sort_unstable();
 
         let now = Instant::now();
         let layout_rev = viewer::layout::revision();
+        let own_cloak_rev = viewer::occlusion::own_cloak_revision();
         let foreign_rev = viewer::occlusion::revision();
         let state = &mut self.views.occlusion;
-        let own_changed =
-            state.last_layout_rev != Some(layout_rev) || state.last_members != members;
+        let own_changed = state.last_layout_rev != Some(layout_rev)
+            || state.last_own_cloak_rev != Some(own_cloak_rev)
+            || state.last_members != members;
         let foreign_changed = state.last_foreign_rev != Some(foreign_rev);
         let deferred_due = state.deferred_until.is_some_and(|due| now >= due);
         if !own_changed && !foreign_changed && !deferred_due {
@@ -322,6 +341,7 @@ impl Client {
         state.deferred_until = None;
         state.last_sample = Some(now);
         state.last_layout_rev = Some(layout_rev);
+        state.last_own_cloak_rev = Some(own_cloak_rev);
         state.last_foreign_rev = Some(foreign_rev);
         state.last_members = members;
 

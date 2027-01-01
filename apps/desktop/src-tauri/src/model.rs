@@ -15,6 +15,10 @@ pub struct Directory {
     pub tray_icons: Vec<RemoteTrayIcon>,
     pub media_sessions: Vec<MediaSession>,
     pub mappings: Vec<Mapping>,
+    /// Mapped window tokens temporarily suspended in-place across Full Desktop
+    /// mode (live local HWNDs and taskbar icons remain intact on Origin Desktop).
+    #[serde(skip)]
+    pub desktop_retained_windows: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -295,6 +299,7 @@ impl Directory {
             tray_icons: Vec::new(),
             media_sessions: Vec::new(),
             mappings: Vec::new(),
+            desktop_retained_windows: Vec::new(),
         }
     }
 
