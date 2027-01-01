@@ -98,14 +98,22 @@ impl RemoteByteStream for QuicByteStream {
         if self.finished {
             return Ok(None);
         }
+        let rx = &mut self.rx;
+        // Construct `tokio::time::timeout` INSIDE `async` so the timer
+        // registers after `Handle::block_on` enters the Tokio runtime;
+        // COM RPC threads calling `IStream::Read` have no Tokio context.
         match self
             .runtime
-            .block_on(tokio::time::timeout(FILE_CHUNK_TIMEOUT, self.rx.recv()))
+            .block_on(async { tokio::time::timeout(FILE_CHUNK_TIMEOUT, rx.recv()).await })
         {
             Ok(Some(Ok(Some(chunk)))) => Ok(Some(chunk)),
-            Ok(Some(Ok(None))) | Ok(None) => {
+            Ok(Some(Ok(None))) => {
                 self.finished = true;
                 Ok(None)
+            }
+            Ok(None) => {
+                self.finished = true;
+                bail!("clipboard virtual file stream terminated unexpectedly")
             }
             Ok(Some(Err(err))) => {
                 self.finished = true;
@@ -918,5 +926,158 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "runtime shutdown stalled after dropping clipboard sync session"
         );
+    }
+
+    #[test]
+    fn quic_virtual_file_stream_reads_and_seeks_from_non_tokio_thread() {
+        use crate::virtual_files::{VirtualFileFormats, create_virtual_files_data_object};
+        use windows::Win32::System::{
+            Com::{
+                DVASPECT_CONTENT, FORMATETC, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+                TYMED_ISTREAM,
+            },
+            Ole::ReleaseStgMedium,
+        };
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let dir = tempfile::Builder::new()
+            .prefix("AnyRemoteVirtualQuicTest-")
+            .tempdir()
+            .unwrap();
+        let file_path = dir.path().join("installer.bin");
+        let payload: Vec<u8> = (0..300_000usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        fs::write(&file_path, &payload).unwrap();
+        let (entries, file_paths) = files::describe_virtual_sources(&[file_path]).unwrap();
+
+        let (server, server_link, client_link, host_accept_task, fetcher) = rt.block_on(async {
+            generate_identity_pair(dir.path()).unwrap();
+            let server_id = Identity::load(&dir.path().join("server.json")).unwrap();
+            let client_id = Identity::load(&dir.path().join("client.json")).unwrap();
+            let server = Server::bind("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let (server_link, client_link) =
+                tokio::try_join!(server.accept(), connect(addr, &client_id)).unwrap();
+            let (host_shared, _host_mock) = make_mock_shared(server_link.connection.clone());
+            *host_shared.local_files.lock().unwrap() = Some(LocalOfferTable {
+                generation: 7,
+                file_paths,
+            });
+
+            let host_conn = server_link.connection.clone();
+            let host_for_accept = Arc::clone(&host_shared);
+            let host_accept_task = tokio::spawn(async move {
+                while let Ok(ClientStream::ClipboardSync(mut stream)) =
+                    ClientStream::accept(&host_conn).await
+                {
+                    let shared = Arc::clone(&host_for_accept);
+                    tokio::spawn(async move {
+                        if let Ok(StreamOpen::FetchFile {
+                            generation,
+                            index,
+                            offset,
+                        }) = stream.read_open().await
+                        {
+                            let _ =
+                                serve_fetch_file(&shared, stream, generation, index, offset).await;
+                        }
+                    });
+                }
+            });
+
+            let fetcher: Arc<dyn RemoteFetcher> = Arc::new(QuicRemoteFetcher {
+                connection: client_link.connection.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                allowed: Arc::new(AtomicBool::new(true)),
+            });
+            (server, server_link, client_link, host_accept_task, fetcher)
+        });
+
+        // Drive the COM `IDataObject` + `IStream` strictly from a plain OS thread
+        // with NO Tokio runtime context (matching Windows COM RPC worker threads).
+        let expected = payload.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test thread must not have an active Tokio runtime context"
+            );
+            let formats = VirtualFileFormats::register().unwrap();
+            let obj = create_virtual_files_data_object(7, entries, fetcher).unwrap();
+            let content_fmt = FORMATETC {
+                cfFormat: formats.file_contents,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: 0,
+                tymed: TYMED_ISTREAM.0 as u32,
+            };
+            // SAFETY: local in-process COM object created on this thread.
+            unsafe {
+                let mut med = obj.GetData(&content_fmt).unwrap();
+                let stream = (*med.u.pstm).clone().unwrap();
+
+                let mut stat = STATSTG::default();
+                stream.Stat(&mut stat, STATFLAG_NONAME).unwrap();
+                assert_eq!(stat.cbSize, expected.len() as u64);
+
+                let mut out = vec![0u8; expected.len()];
+                let mut total = 0usize;
+                while total < out.len() {
+                    let mut got = 0u32;
+                    let step = (out.len() - total).min(100_000) as u32;
+                    let hr = stream.Read(out.as_mut_ptr().add(total).cast(), step, Some(&mut got));
+                    assert!(hr.is_ok(), "IStream::Read failed: {hr:?}");
+                    if got == 0 {
+                        break;
+                    }
+                    total += got as usize;
+                }
+                assert_eq!(total, expected.len());
+                assert_eq!(out, expected);
+
+                let mut new_pos = 0u64;
+                stream
+                    .Seek(70_000, STREAM_SEEK_SET, Some(&mut new_pos))
+                    .unwrap();
+                assert_eq!(new_pos, 70_000);
+                let mut tail = vec![0u8; 80_000];
+                let mut got = 0u32;
+                assert!(
+                    stream
+                        .Read(tail.as_mut_ptr().cast(), tail.len() as u32, Some(&mut got))
+                        .is_ok()
+                );
+                assert_eq!(got as usize, tail.len());
+                assert_eq!(tail, expected[70_000..150_000]);
+
+                ReleaseStgMedium(&mut med);
+            }
+        })
+        .join()
+        .expect("non-Tokio COM reader thread must not panic");
+
+        // Premature channel close (without EOF sentinel) must return an error,
+        // never a silent truncated EOF.
+        let (tx, rx) = mpsc::channel::<Result<Option<Vec<u8>>>>(1);
+        drop(tx);
+        let mut broken = QuicByteStream {
+            rx,
+            runtime: rt.handle().clone(),
+            task: None,
+            finished: false,
+        };
+        assert!(broken.next_chunk().is_err());
+
+        host_accept_task.abort();
+        server_link.connection.close(0u32.into(), b"test done");
+        client_link.connection.close(0u32.into(), b"test done");
+        server.close();
+        rt.shutdown_timeout(Duration::from_secs(2));
     }
 }

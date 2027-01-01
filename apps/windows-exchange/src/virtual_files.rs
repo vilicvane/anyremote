@@ -9,7 +9,6 @@
 use anyhow::{Context, Result, ensure};
 use anyremote_session::clipboard_sync::{ClipboardFormat, VirtualFileEntry};
 use std::{
-    cell::Cell,
     mem::{ManuallyDrop, size_of},
     sync::{Arc, Mutex},
 };
@@ -231,62 +230,77 @@ enum MatchedFormat {
     FileContents(usize),
 }
 
+/// Guards COM vtable methods returning `HRESULT` so an unexpected Rust panic
+/// can never unwind across an `extern "system"` boundary and abort the process.
+fn catch_com_hresult<F: FnOnce() -> HRESULT>(f: F) -> HRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(E_UNEXPECTED)
+}
+
+/// Guards COM vtable methods returning `windows::core::Result<T>` against
+/// unwinding across an `extern "system"` boundary.
+fn catch_com_result<T, F: FnOnce() -> windows::core::Result<T>>(f: F) -> windows::core::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
+}
+
 impl IDataObject_Impl for VirtualFilesDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
-        if pformatetcin.is_null() {
-            return Err(E_POINTER.into());
-        }
-        // SAFETY: COM supplies a readable `FORMATETC` pointer (non-null checked above).
-        let fmt = unsafe { &*pformatetcin };
-        match self.match_format(fmt) {
-            Some(MatchedFormat::FileDescriptor) => {
-                let bytes = build_file_group_descriptor_bytes(&self.entries)
-                    .map_err(|_| windows::core::Error::from(E_FAIL))?;
-                let mem = alloc_hglobal(&bytes)?;
-                Ok(STGMEDIUM {
-                    tymed: TYMED_HGLOBAL.0 as u32,
-                    u: STGMEDIUM_0 { hGlobal: mem },
-                    pUnkForRelease: ManuallyDrop::new(None),
-                })
+        catch_com_result(|| {
+            if pformatetcin.is_null() {
+                return Err(E_POINTER.into());
             }
-            Some(MatchedFormat::PreferredDropEffect) => {
-                let effect = DROPEFFECT_COPY.0.to_le_bytes();
-                let mem = alloc_hglobal(&effect)?;
-                Ok(STGMEDIUM {
-                    tymed: TYMED_HGLOBAL.0 as u32,
-                    u: STGMEDIUM_0 { hGlobal: mem },
-                    pUnkForRelease: ManuallyDrop::new(None),
-                })
+            // SAFETY: COM supplies a readable `FORMATETC` pointer (non-null checked above).
+            let fmt = unsafe { &*pformatetcin };
+            match self.match_format(fmt) {
+                Some(MatchedFormat::FileDescriptor) => {
+                    let bytes = build_file_group_descriptor_bytes(&self.entries)
+                        .map_err(|_| windows::core::Error::from(E_FAIL))?;
+                    let mem = alloc_hglobal(&bytes)?;
+                    Ok(STGMEDIUM {
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                        u: STGMEDIUM_0 { hGlobal: mem },
+                        pUnkForRelease: ManuallyDrop::new(None),
+                    })
+                }
+                Some(MatchedFormat::PreferredDropEffect) => {
+                    let effect = DROPEFFECT_COPY.0.to_le_bytes();
+                    let mem = alloc_hglobal(&effect)?;
+                    Ok(STGMEDIUM {
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                        u: STGMEDIUM_0 { hGlobal: mem },
+                        pUnkForRelease: ManuallyDrop::new(None),
+                    })
+                }
+                Some(MatchedFormat::SyncMarker) => {
+                    let mem = alloc_hglobal(&[1u8])?;
+                    Ok(STGMEDIUM {
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                        u: STGMEDIUM_0 { hGlobal: mem },
+                        pUnkForRelease: ManuallyDrop::new(None),
+                    })
+                }
+                Some(MatchedFormat::FileContents(index)) => {
+                    let entry = &self.entries[index];
+                    let stream: IStream = RemoteFileStream::new(
+                        self.generation,
+                        index as u32,
+                        entry.size,
+                        entry.modified_filetime,
+                        entry.rel_path.clone(),
+                        Arc::clone(&self.fetcher),
+                    )
+                    .into();
+                    Ok(STGMEDIUM {
+                        tymed: TYMED_ISTREAM.0 as u32,
+                        u: STGMEDIUM_0 {
+                            pstm: ManuallyDrop::new(Some(stream)),
+                        },
+                        pUnkForRelease: ManuallyDrop::new(None),
+                    })
+                }
+                None => Err(DV_E_FORMATETC.into()),
             }
-            Some(MatchedFormat::SyncMarker) => {
-                let mem = alloc_hglobal(&[1u8])?;
-                Ok(STGMEDIUM {
-                    tymed: TYMED_HGLOBAL.0 as u32,
-                    u: STGMEDIUM_0 { hGlobal: mem },
-                    pUnkForRelease: ManuallyDrop::new(None),
-                })
-            }
-            Some(MatchedFormat::FileContents(index)) => {
-                let entry = &self.entries[index];
-                let stream: IStream = RemoteFileStream::new(
-                    self.generation,
-                    index as u32,
-                    entry.size,
-                    entry.modified_filetime,
-                    entry.rel_path.clone(),
-                    Arc::clone(&self.fetcher),
-                )
-                .into();
-                Ok(STGMEDIUM {
-                    tymed: TYMED_ISTREAM.0 as u32,
-                    u: STGMEDIUM_0 {
-                        pstm: ManuallyDrop::new(Some(stream)),
-                    },
-                    pUnkForRelease: ManuallyDrop::new(None),
-                })
-            }
-            None => Err(DV_E_FORMATETC.into()),
-        }
+        })
     }
 
     fn GetDataHere(
@@ -298,16 +312,18 @@ impl IDataObject_Impl for VirtualFilesDataObject_Impl {
     }
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
-        if pformatetc.is_null() {
-            return E_POINTER;
-        }
-        // SAFETY: COM supplies a readable `FORMATETC` pointer (non-null checked above).
-        let fmt = unsafe { &*pformatetc };
-        if self.match_format(fmt).is_some() {
-            S_OK
-        } else {
-            DV_E_FORMATETC
-        }
+        catch_com_hresult(|| {
+            if pformatetc.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: COM supplies a readable `FORMATETC` pointer (non-null checked above).
+            let fmt = unsafe { &*pformatetc };
+            if self.match_format(fmt).is_some() {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        })
     }
 
     fn GetCanonicalFormatEtc(
@@ -334,44 +350,46 @@ impl IDataObject_Impl for VirtualFilesDataObject_Impl {
     }
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
-        if dwdirection != DATADIR_GET.0 as u32 {
-            return Err(E_NOTIMPL.into());
-        }
-        let formats = vec![
-            FORMATETC {
-                cfFormat: self.formats.file_descriptor_w,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
-            },
-            FORMATETC {
-                cfFormat: self.formats.file_contents,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_ISTREAM.0 as u32,
-            },
-            FORMATETC {
-                cfFormat: self.formats.preferred_drop_effect,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
-            },
-            FORMATETC {
-                cfFormat: self.formats.sync_marker,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
-            },
-        ];
-        Ok(FormatEtcEnum {
-            formats,
-            cursor: Cell::new(0),
-        }
-        .into())
+        catch_com_result(|| {
+            if dwdirection != DATADIR_GET.0 as u32 {
+                return Err(E_NOTIMPL.into());
+            }
+            let formats = vec![
+                FORMATETC {
+                    cfFormat: self.formats.file_descriptor_w,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                },
+                FORMATETC {
+                    cfFormat: self.formats.file_contents,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_ISTREAM.0 as u32,
+                },
+                FORMATETC {
+                    cfFormat: self.formats.preferred_drop_effect,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                },
+                FORMATETC {
+                    cfFormat: self.formats.sync_marker,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                },
+            ];
+            Ok(FormatEtcEnum {
+                formats,
+                cursor: Mutex::new(0),
+            }
+            .into())
+        })
     }
 
     fn DAdvise(
@@ -395,57 +413,69 @@ impl IDataObject_Impl for VirtualFilesDataObject_Impl {
 #[implement(IEnumFORMATETC)]
 struct FormatEtcEnum {
     formats: Vec<FORMATETC>,
-    cursor: Cell<usize>,
+    // `#[implement]` exposes `IAgileObject`, so COM RPC worker threads may
+    // invoke `IEnumFORMATETC` methods concurrently without STA serialization.
+    cursor: Mutex<usize>,
 }
 
 impl IEnumFORMATETC_Impl for FormatEtcEnum_Impl {
     fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
-        if rgelt.is_null() || (pceltfetched.is_null() && celt != 1) {
-            return E_POINTER;
-        }
-        let start = self.cursor.get();
-        let available = self.formats.len().saturating_sub(start);
-        let count = available.min(celt as usize);
-        // SAFETY: COM supplies `celt` writable `FORMATETC` slots and optional fetched count.
-        unsafe {
-            for i in 0..count {
-                rgelt.add(i).write(self.formats[start + i]);
+        catch_com_hresult(|| {
+            if rgelt.is_null() || (pceltfetched.is_null() && celt != 1) {
+                return E_POINTER;
             }
-            if !pceltfetched.is_null() {
-                *pceltfetched = count as u32;
+            let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            let start = *cursor;
+            let available = self.formats.len().saturating_sub(start);
+            let count = available.min(celt as usize);
+            // SAFETY: COM supplies `celt` writable `FORMATETC` slots and optional fetched count.
+            unsafe {
+                for i in 0..count {
+                    rgelt.add(i).write(self.formats[start + i]);
+                }
+                if !pceltfetched.is_null() {
+                    *pceltfetched = count as u32;
+                }
             }
-        }
-        self.cursor.set(start + count);
-        if count == celt as usize {
-            S_OK
-        } else {
-            S_FALSE
-        }
+            *cursor = start + count;
+            if count == celt as usize {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        })
     }
 
     fn Skip(&self, celt: u32) -> windows::core::Result<()> {
-        let start = self.cursor.get();
-        let next = start.saturating_add(celt as usize);
-        if next > self.formats.len() {
-            self.cursor.set(self.formats.len());
-            Err(S_FALSE.into())
-        } else {
-            self.cursor.set(next);
-            Ok(())
-        }
+        catch_com_result(|| {
+            let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            let next = cursor.saturating_add(celt as usize);
+            if next > self.formats.len() {
+                *cursor = self.formats.len();
+                Err(S_FALSE.into())
+            } else {
+                *cursor = next;
+                Ok(())
+            }
+        })
     }
 
     fn Reset(&self) -> windows::core::Result<()> {
-        self.cursor.set(0);
-        Ok(())
+        catch_com_result(|| {
+            *self.cursor.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            Ok(())
+        })
     }
 
     fn Clone(&self) -> windows::core::Result<IEnumFORMATETC> {
-        Ok(FormatEtcEnum {
-            formats: self.formats.clone(),
-            cursor: Cell::new(self.cursor.get()),
-        }
-        .into())
+        catch_com_result(|| {
+            let pos = *self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(FormatEtcEnum {
+                formats: self.formats.clone(),
+                cursor: Mutex::new(pos),
+            }
+            .into())
+        })
     }
 }
 
@@ -495,55 +525,95 @@ impl RemoteFileStream {
 
 impl ISequentialStream_Impl for RemoteFileStream_Impl {
     fn Read(&self, pv: *mut std::ffi::c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
-        if cb > 0 && pv.is_null() {
-            return E_POINTER;
-        }
-        if !pcbread.is_null() {
-            // SAFETY: non-null caller out pointer for read byte count.
-            unsafe {
-                *pcbread = 0;
+        catch_com_hresult(|| {
+            if cb > 0 && pv.is_null() {
+                return E_POINTER;
             }
-        }
-        if cb == 0 {
-            return S_OK;
-        }
-
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.position >= self.size {
-            return S_FALSE;
-        }
-
-        let want = (cb as usize).min((self.size - state.position) as usize);
-        let mut written = 0usize;
-
-        while written < want {
-            if state.buf_pos < state.buffer.len() {
-                let take = (state.buffer.len() - state.buf_pos).min(want - written);
-                // SAFETY: `pv` points to at least `cb >= want` writable bytes.
+            if !pcbread.is_null() {
+                // SAFETY: non-null caller out pointer for read byte count.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        state.buffer.as_ptr().add(state.buf_pos),
-                        pv.cast::<u8>().add(written),
-                        take,
-                    );
+                    *pcbread = 0;
                 }
-                state.buf_pos += take;
-                state.position += take as u64;
-                written += take;
-                if state.buf_pos >= state.buffer.len() {
-                    state.buffer.clear();
-                    state.buf_pos = 0;
-                }
-                continue;
+            }
+            if cb == 0 {
+                return S_OK;
             }
 
-            if state.active.is_none() {
-                match self
-                    .fetcher
-                    .open_file_stream(self.generation, self.index, state.position)
-                {
-                    Ok(stream) => state.active = Some(stream),
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.position >= self.size {
+                return S_FALSE;
+            }
+
+            let want = (cb as usize).min((self.size - state.position) as usize);
+            let mut written = 0usize;
+
+            while written < want {
+                if state.buf_pos < state.buffer.len() {
+                    let take = (state.buffer.len() - state.buf_pos).min(want - written);
+                    // SAFETY: `pv` points to at least `cb >= want` writable bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            state.buffer.as_ptr().add(state.buf_pos),
+                            pv.cast::<u8>().add(written),
+                            take,
+                        );
+                    }
+                    state.buf_pos += take;
+                    state.position += take as u64;
+                    written += take;
+                    if state.buf_pos >= state.buffer.len() {
+                        state.buffer.clear();
+                        state.buf_pos = 0;
+                    }
+                    continue;
+                }
+
+                if state.active.is_none() {
+                    match self
+                        .fetcher
+                        .open_file_stream(self.generation, self.index, state.position)
+                    {
+                        Ok(stream) => state.active = Some(stream),
+                        Err(_) => {
+                            if !pcbread.is_null() {
+                                // SAFETY: non-null caller out pointer.
+                                unsafe {
+                                    *pcbread = written as u32;
+                                }
+                            }
+                            return E_FAIL;
+                        }
+                    }
+                }
+
+                let next = state
+                    .active
+                    .as_mut()
+                    .expect("stream initialized")
+                    .next_chunk();
+                match next {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        state.buffer = chunk;
+                        state.buf_pos = 0;
+                    }
+                    Ok(None) => {
+                        state.active = None;
+                        if state.position < self.size {
+                            if !pcbread.is_null() {
+                                // SAFETY: non-null caller out pointer.
+                                unsafe {
+                                    *pcbread = written as u32;
+                                }
+                            }
+                            return E_FAIL;
+                        }
+                        break;
+                    }
                     Err(_) => {
+                        state.active = None;
                         if !pcbread.is_null() {
                             // SAFETY: non-null caller out pointer.
                             unsafe {
@@ -555,47 +625,18 @@ impl ISequentialStream_Impl for RemoteFileStream_Impl {
                 }
             }
 
-            let next = state
-                .active
-                .as_mut()
-                .expect("stream initialized")
-                .next_chunk();
-            match next {
-                Ok(Some(chunk)) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    state.buffer = chunk;
-                    state.buf_pos = 0;
-                }
-                Ok(None) => {
-                    state.active = None;
-                    break;
-                }
-                Err(_) => {
-                    state.active = None;
-                    if !pcbread.is_null() {
-                        // SAFETY: non-null caller out pointer.
-                        unsafe {
-                            *pcbread = written as u32;
-                        }
-                    }
-                    return E_FAIL;
+            if !pcbread.is_null() {
+                // SAFETY: non-null caller out pointer.
+                unsafe {
+                    *pcbread = written as u32;
                 }
             }
-        }
-
-        if !pcbread.is_null() {
-            // SAFETY: non-null caller out pointer.
-            unsafe {
-                *pcbread = written as u32;
+            if written == cb as usize {
+                S_OK
+            } else {
+                S_FALSE
             }
-        }
-        if written == cb as usize {
-            S_OK
-        } else {
-            S_FALSE
-        }
+        })
     }
 
     fn Write(&self, _pv: *const std::ffi::c_void, _cb: u32, _pcbwritten: *mut u32) -> HRESULT {
@@ -610,31 +651,33 @@ impl IStream_Impl for RemoteFileStream_Impl {
         dworigin: STREAM_SEEK,
         plibnewposition: *mut u64,
     ) -> windows::core::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let base = match dworigin {
-            STREAM_SEEK_SET => 0i128,
-            STREAM_SEEK_CUR => i128::from(state.position),
-            STREAM_SEEK_END => i128::from(self.size),
-            _ => return Err(STG_E_INVALIDFUNCTION.into()),
-        };
-        let target = base + i128::from(dlibmove);
-        if target < 0 || target > i128::from(self.size) {
-            return Err(STG_E_INVALIDFUNCTION.into());
-        }
-        let target = target as u64;
-        if target != state.position {
-            state.position = target;
-            state.active = None;
-            state.buffer.clear();
-            state.buf_pos = 0;
-        }
-        if !plibnewposition.is_null() {
-            // SAFETY: non-null caller out pointer for new stream position.
-            unsafe {
-                *plibnewposition = state.position;
+        catch_com_result(|| {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let base = match dworigin {
+                STREAM_SEEK_SET => 0i128,
+                STREAM_SEEK_CUR => i128::from(state.position),
+                STREAM_SEEK_END => i128::from(self.size),
+                _ => return Err(STG_E_INVALIDFUNCTION.into()),
+            };
+            let target = base + i128::from(dlibmove);
+            if target < 0 || target > i128::from(self.size) {
+                return Err(STG_E_INVALIDFUNCTION.into());
             }
-        }
-        Ok(())
+            let target = target as u64;
+            if target != state.position {
+                state.position = target;
+                state.active = None;
+                state.buffer.clear();
+                state.buf_pos = 0;
+            }
+            if !plibnewposition.is_null() {
+                // SAFETY: non-null caller out pointer for new stream position.
+                unsafe {
+                    *plibnewposition = state.position;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn SetSize(&self, _libnewsize: u64) -> windows::core::Result<()> {
@@ -648,49 +691,51 @@ impl IStream_Impl for RemoteFileStream_Impl {
         pcbread: *mut u64,
         pcbwritten: *mut u64,
     ) -> windows::core::Result<()> {
-        let dest = pstm.ok()?;
-        let mut total_read = 0u64;
-        let mut total_written = 0u64;
-        let mut remaining = cb;
-        let mut buf = vec![0u8; 64 * 1024];
+        catch_com_result(|| {
+            let dest = pstm.ok()?;
+            let mut total_read = 0u64;
+            let mut total_written = 0u64;
+            let mut remaining = cb;
+            let mut buf = vec![0u8; 64 * 1024];
 
-        while remaining > 0 {
-            let step = remaining.min(buf.len() as u64) as u32;
-            let mut read = 0u32;
-            let hr = self.Read(buf.as_mut_ptr().cast(), step, &mut read);
-            if hr.is_err() {
-                return Err(hr.into());
+            while remaining > 0 {
+                let step = remaining.min(buf.len() as u64) as u32;
+                let mut read = 0u32;
+                let hr = self.Read(buf.as_mut_ptr().cast(), step, &mut read);
+                if hr.is_err() {
+                    return Err(hr.into());
+                }
+                if read == 0 {
+                    break;
+                }
+                total_read += u64::from(read);
+                let mut written = 0u32;
+                // SAFETY: `dest` is a live caller-supplied COM `IStream` and `buf[..read]` is valid.
+                let write_hr = unsafe { dest.Write(buf.as_ptr().cast(), read, Some(&mut written)) };
+                if write_hr.is_err() {
+                    return Err(write_hr.into());
+                }
+                total_written += u64::from(written);
+                remaining -= u64::from(read);
+                if read < step {
+                    break;
+                }
             }
-            if read == 0 {
-                break;
-            }
-            total_read += u64::from(read);
-            let mut written = 0u32;
-            // SAFETY: `dest` is a live caller-supplied COM `IStream` and `buf[..read]` is valid.
-            let write_hr = unsafe { dest.Write(buf.as_ptr().cast(), read, Some(&mut written)) };
-            if write_hr.is_err() {
-                return Err(write_hr.into());
-            }
-            total_written += u64::from(written);
-            remaining -= u64::from(read);
-            if read < step {
-                break;
-            }
-        }
 
-        if !pcbread.is_null() {
-            // SAFETY: non-null caller out pointer.
-            unsafe {
-                *pcbread = total_read;
+            if !pcbread.is_null() {
+                // SAFETY: non-null caller out pointer.
+                unsafe {
+                    *pcbread = total_read;
+                }
             }
-        }
-        if !pcbwritten.is_null() {
-            // SAFETY: non-null caller out pointer.
-            unsafe {
-                *pcbwritten = total_written;
+            if !pcbwritten.is_null() {
+                // SAFETY: non-null caller out pointer.
+                unsafe {
+                    *pcbwritten = total_written;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn Commit(&self, _grfcommitflags: &STGC) -> windows::core::Result<()> {
@@ -720,61 +765,65 @@ impl IStream_Impl for RemoteFileStream_Impl {
     }
 
     fn Stat(&self, pstatstg: *mut STATSTG, grfstatflag: &STATFLAG) -> windows::core::Result<()> {
-        if pstatstg.is_null() {
-            return Err(E_POINTER.into());
-        }
-        let pwcs_name = if (grfstatflag.0 & STATFLAG_NONAME.0) == 0 {
-            let leaf = self.name.rsplit('/').next().unwrap_or(self.name.as_str());
-            let wide: Vec<u16> = leaf.encode_utf16().chain(Some(0)).collect();
-            let byte_len = wide.len() * size_of::<u16>();
-            // SAFETY: allocates COM task memory returned to caller via `STATSTG.pwcsName`.
-            unsafe {
-                let raw = CoTaskMemAlloc(byte_len).cast::<u16>();
-                if raw.is_null() {
-                    return Err(E_OUTOFMEMORY.into());
-                }
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len());
-                PWSTR(raw)
+        catch_com_result(|| {
+            if pstatstg.is_null() {
+                return Err(E_POINTER.into());
             }
-        } else {
-            PWSTR::null()
-        };
+            let pwcs_name = if (grfstatflag.0 & STATFLAG_NONAME.0) == 0 {
+                let leaf = self.name.rsplit('/').next().unwrap_or(self.name.as_str());
+                let wide: Vec<u16> = leaf.encode_utf16().chain(Some(0)).collect();
+                let byte_len = wide.len() * size_of::<u16>();
+                // SAFETY: allocates COM task memory returned to caller via `STATSTG.pwcsName`.
+                unsafe {
+                    let raw = CoTaskMemAlloc(byte_len).cast::<u16>();
+                    if raw.is_null() {
+                        return Err(E_OUTOFMEMORY.into());
+                    }
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len());
+                    PWSTR(raw)
+                }
+            } else {
+                PWSTR::null()
+            };
 
-        let stat = STATSTG {
-            pwcsName: pwcs_name,
-            r#type: STGTY_STREAM.0 as u32,
-            cbSize: self.size,
-            mtime: filetime_from_u64(self.modified_filetime),
-            grfMode: STGM_READ,
-            ..Default::default()
-        };
-        // SAFETY: `pstatstg` is a validated writable COM out pointer.
-        unsafe {
-            pstatstg.write(stat);
-        }
-        Ok(())
+            let stat = STATSTG {
+                pwcsName: pwcs_name,
+                r#type: STGTY_STREAM.0 as u32,
+                cbSize: self.size,
+                mtime: filetime_from_u64(self.modified_filetime),
+                grfMode: STGM_READ,
+                ..Default::default()
+            };
+            // SAFETY: `pstatstg` is a validated writable COM out pointer.
+            unsafe {
+                pstatstg.write(stat);
+            }
+            Ok(())
+        })
     }
 
     fn Clone(&self) -> windows::core::Result<IStream> {
-        let pos = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .position;
-        let cloned = RemoteFileStream::new(
-            self.generation,
-            self.index,
-            self.size,
-            self.modified_filetime,
-            self.name.clone(),
-            Arc::clone(&self.fetcher),
-        );
-        cloned
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .position = pos;
-        Ok(cloned.into())
+        catch_com_result(|| {
+            let pos = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .position;
+            let cloned = RemoteFileStream::new(
+                self.generation,
+                self.index,
+                self.size,
+                self.modified_filetime,
+                self.name.clone(),
+                Arc::clone(&self.fetcher),
+            );
+            cloned
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .position = pos;
+            Ok(cloned.into())
+        })
     }
 }
 
@@ -945,6 +994,74 @@ mod tests {
             assert_eq!(&tail, &payload[10..22]);
             assert_eq!(fetcher.opens.load(Ordering::SeqCst), 2);
 
+            ReleaseStgMedium(&mut med);
+        }
+    }
+
+    #[test]
+    fn com_stream_catches_fetcher_panics_and_rejects_premature_eof() {
+        struct PanicFetcher;
+        impl RemoteFetcher for PanicFetcher {
+            fn fetch_format(&self, _g: u64, _f: ClipboardFormat) -> Result<Vec<u8>> {
+                panic!("simulated format panic")
+            }
+            fn open_file_stream(
+                &self,
+                _g: u64,
+                _i: u32,
+                _o: u64,
+            ) -> Result<Box<dyn RemoteByteStream>> {
+                panic!("simulated open panic")
+            }
+        }
+
+        let formats = VirtualFileFormats::register().unwrap();
+        let entry = VirtualFileEntry {
+            rel_path: "app.exe".into(),
+            is_dir: false,
+            size: 100,
+            modified_filetime: 0,
+            attributes: 0x20,
+        };
+        let content_fmt = FORMATETC {
+            cfFormat: formats.file_contents,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: 0,
+            tymed: TYMED_ISTREAM.0 as u32,
+        };
+
+        // Panicking fetcher must convert cleanly to `E_UNEXPECTED` without aborting.
+        let panic_obj =
+            create_virtual_files_data_object(1, vec![entry.clone()], Arc::new(PanicFetcher))
+                .unwrap();
+        // SAFETY: local in-process COM object created above.
+        unsafe {
+            let mut med = panic_obj.GetData(&content_fmt).unwrap();
+            let stream = (*med.u.pstm).clone().unwrap();
+            let mut buf = [0u8; 16];
+            let mut got = 99u32;
+            let hr = stream.Read(buf.as_mut_ptr().cast(), 16, Some(&mut got));
+            assert_eq!(hr, E_UNEXPECTED);
+            assert_eq!(got, 0);
+            ReleaseStgMedium(&mut med);
+        }
+
+        // Underlying stream terminating before `entry.size` must fail with `E_FAIL`.
+        let short_fetcher = Arc::new(MockFetcher {
+            files: vec![vec![0x5Au8; 10]],
+            opens: AtomicUsize::new(0),
+        });
+        let short_obj = create_virtual_files_data_object(2, vec![entry], short_fetcher).unwrap();
+        // SAFETY: local in-process COM object created above.
+        unsafe {
+            let mut med = short_obj.GetData(&content_fmt).unwrap();
+            let stream = (*med.u.pstm).clone().unwrap();
+            let mut buf = [0u8; 32];
+            let mut got = 0u32;
+            let hr = stream.Read(buf.as_mut_ptr().cast(), 32, Some(&mut got));
+            assert_eq!(hr, E_FAIL);
+            assert_eq!(got, 10);
             ReleaseStgMedium(&mut med);
         }
     }
