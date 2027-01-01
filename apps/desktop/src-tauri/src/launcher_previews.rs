@@ -5,7 +5,7 @@
 //! carrying its custom color/icon, Jump List, progress aggregation, attention
 //! flash state, and taskbar hover thumbnails for that Remote's unmapped
 //! windows.
-use super::windows::{Icon, remote_anchor_id, window_icon_edges};
+use super::windows::{Icon, remote_anchor_id, window_icon_edges, with_shell_redraw_eligible};
 use crate::{
     host::Host, icons, model::Directory, preview_bitmap::Bitmap, profiles::RemoteAppearance,
 };
@@ -1168,10 +1168,10 @@ impl Group {
             if title_changed {
                 proxy.target.title.replace(entry.title.clone());
                 let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
-                // SAFETY: this STA owns the HWND. No borrow spans native calls.
-                unsafe {
-                    SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr()))?;
-                }
+                with_shell_redraw_eligible(proxy.hwnd.get(), || {
+                    // SAFETY: this STA owns the HWND. No borrow spans native calls.
+                    unsafe { SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr())) }
+                })?;
             }
             if let Some(aspect) = entry.aspect_size {
                 artwork::remember_aspect(&entry.window_id, aspect);
@@ -1360,8 +1360,10 @@ impl Group {
             if title_changed {
                 proxy.target.title.replace(entry.title.clone());
                 let title: Vec<_> = entry.title.encode_utf16().chain(Some(0)).collect();
-                // SAFETY: this STA owns the live proxy HWND. No borrow spans native calls.
-                let _ = unsafe { SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr())) };
+                let _ = with_shell_redraw_eligible(proxy.hwnd.get(), || {
+                    // SAFETY: this STA owns the live proxy HWND. No borrow spans native calls.
+                    unsafe { SetWindowTextW(proxy.hwnd.get(), PCWSTR(title.as_ptr())) }
+                });
             }
             if !current() {
                 return removed_meta;

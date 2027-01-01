@@ -1019,6 +1019,7 @@ impl Observer {
                     && source.remote_allowed
                     && !observed.desktop_saved_windows.is_empty()
                 {
+                    let before = observed.desktop_saved_windows.len();
                     observed.desktop_saved_windows.retain(|saved| {
                         source.windows.iter().any(|w| {
                             w.window_id == saved.window_id
@@ -1028,6 +1029,9 @@ impl Observer {
                                 && (w.visible || w.minimized)
                         })
                     });
+                    if observed.desktop_saved_windows.len() != before {
+                        observed.refresh_desktop_saved_snapshots(&source);
+                    }
                 }
                 observed.last_source = Some((*source).clone());
                 if source.connected
@@ -3366,6 +3370,23 @@ impl RemoteSession {
                 .map(|a| a.id)
                 .collect()
         };
+        struct DesktopTransitionGuard<'a> {
+            remote: &'a RemoteSession,
+        }
+
+        impl Drop for DesktopTransitionGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut observed = self.remote.observer.observed.lock().unwrap();
+                    observed.desktop_transition_active = false;
+                }
+                if let Some(client) = self.remote.runtime.lock().unwrap().client.as_ref() {
+                    let _ = client.set_desktop_window_suspend(false);
+                }
+            }
+        }
+
+        let _transition_guard = DesktopTransitionGuard { remote: self };
         // Freeze detaching ordinary mapped windows in-place on Origin Desktop
         // instead of destroying their HWNDs, D3D11 devices, and taskbar icons.
         if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
@@ -3409,13 +3430,7 @@ impl RemoteSession {
             unreachable!("bounded desktop open retry loop always returns")
         }
         .await;
-        {
-            let mut observed = self.observer.observed.lock().unwrap();
-            observed.desktop_transition_active = false;
-        }
-        if let Some(client) = self.runtime.lock().unwrap().client.as_ref() {
-            let _ = client.set_desktop_window_suspend(false);
-        }
+        drop(_transition_guard);
         result
     }
 

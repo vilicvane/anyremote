@@ -1149,7 +1149,7 @@ impl Client {
                     {
                         Self::report_slot_position(observer.as_ref(), conn, &mut slot);
                     }
-                    if can_suspend_for_desktop(&slot)
+                    if can_suspend_for_desktop(&slot, &self.core)
                         && let Some(wid) = slot.window_id
                     {
                         prepare_slot_for_suspend(&mut slot);
@@ -1528,7 +1528,7 @@ impl Client {
                 {
                     Self::report_slot_position(observer.as_ref(), conn, &mut previous);
                 }
-                if can_suspend_for_desktop(&previous)
+                if can_suspend_for_desktop(&previous, &self.core)
                     && let Some(wid) = previous.window_id
                 {
                     prepare_slot_for_suspend(&mut previous);
@@ -2386,11 +2386,17 @@ impl Client {
     }
 }
 
-fn can_suspend_for_desktop(slot: &ViewSlot) -> bool {
-    slot.window_id.is_some()
-        && !slot.viewer.is_transient_popup()
+fn can_suspend_for_desktop(slot: &ViewSlot, core: &ClientCore) -> bool {
+    let Some(window_id) = slot.window_id else {
+        return false;
+    };
+    !slot.viewer.is_transient_popup()
         && !slot.viewer.is_floating_overlay()
         && !slot.viewer.is_desktop_fullscreen()
+        && core
+            .windows
+            .iter()
+            .any(|w| w.window_id == window_id && (w.visible || w.minimized))
 }
 
 fn prepare_slot_for_suspend(slot: &mut ViewSlot) {

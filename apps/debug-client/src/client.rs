@@ -2239,8 +2239,12 @@ impl Client {
     }
     fn incoming(&mut self, incoming: Incoming) -> Result<()> {
         match &incoming {
-            Incoming::Select { .. }
-            | Incoming::DesktopAction {
+            Incoming::Select { .. } => {
+                self.views.resume = Default::default();
+                self.views.suspended.clear();
+                self.forget_selection_presses();
+            }
+            Incoming::DesktopAction {
                 action: crate::DesktopAction::ReturnLocal(_),
                 ..
             } => {
@@ -3975,8 +3979,7 @@ mod retained_drag_e2e_tests {
         h
     }
 
-    #[test]
-    fn production_source_route_capture_carrier_survives_update_desktop_and_focuses_sibling() {
+    fn test_embedded_client() -> (Client, mpsc::Receiver<Outgoing>) {
         let viewer = Viewer::new(true, true).expect("idle viewer");
         let device = Device::new(DevicePolicy::Warp).expect("warp device");
         let decoder_options = DecoderOptions {
@@ -3984,7 +3987,7 @@ mod retained_drag_e2e_tests {
             ..DecoderOptions::default()
         };
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let (tx, mut rx) = mpsc::channel::<Outgoing>(128);
+        let (tx, rx) = mpsc::channel::<Outgoing>(128);
         let frames = Arc::new(Mutex::new(FrameQueue::new()));
         let views = Views::new(device.clone(), decoder_options.clone(), wake.clone(), None);
         let video =
@@ -3992,7 +3995,7 @@ mod retained_drag_e2e_tests {
         let audio = crate::playback::Output::new(wake.clone());
         let observer: std::rc::Rc<dyn Fn(EmbeddedEvent)> = std::rc::Rc::new(|_| {});
 
-        let mut client = Client {
+        let client = Client {
             core: ClientCore::new(None),
             exchange: None,
             ime: crate::ime::Ime::default(),
@@ -4071,6 +4074,12 @@ mod retained_drag_e2e_tests {
             directory_dirty: false,
             last_directory: None,
         };
+        (client, rx)
+    }
+
+    #[test]
+    fn production_source_route_capture_carrier_survives_update_desktop_and_focuses_sibling() {
+        let (mut client, mut rx) = test_embedded_client();
 
         let now = Instant::now();
         // Configure exact production host capabilities: mapped_pointer_gestures = false.
@@ -4345,5 +4354,299 @@ mod retained_drag_e2e_tests {
             Some(att_main.id),
             "post-drag focus must pick Chrome att=2 (landing/same-app), never unrelated higher-ID att=4, and keep it pending while Releasing"
         );
+    }
+
+    #[test]
+    fn desktop_suspended_windows_survive_select_and_rebind_same_hwnds_across_desktop_switch() {
+        use anyremote_session::{DisplayInfo, ViewInfo};
+
+        let (mut client, mut rx) = test_embedded_client();
+        let conn = 1;
+        client.core.connected_for_test(1, conn);
+
+        let win1 = test_window(155, 100, true);
+        let win2 = test_window(182, 200, false);
+        let win3 = test_window(210, 300, false);
+        let display = DisplayInfo {
+            display_id: 1,
+            name: "DISPLAY1".to_owned(),
+            revision: 1,
+            bounds: [0, 0, 1920, 1080],
+            dpi: 96,
+            primary: true,
+        };
+        client.core.windows = vec![win1.clone(), win2.clone(), win3.clone()];
+        client.core.displays = vec![display.clone()];
+
+        let att1 = Attachment {
+            id: 10,
+            connection_id: conn,
+            target: ViewTarget::Window {
+                app_id: win1.app_id,
+                window_id: win1.window_id,
+            },
+        };
+        let att2 = Attachment {
+            id: 11,
+            connection_id: conn,
+            target: ViewTarget::Window {
+                app_id: win2.app_id,
+                window_id: win2.window_id,
+            },
+        };
+        let att3 = Attachment {
+            id: 12,
+            connection_id: conn,
+            target: ViewTarget::Window {
+                app_id: win3.app_id,
+                window_id: win3.window_id,
+            },
+        };
+        client.core.retained.insert(att1.id, att1.clone());
+        client.core.retained.insert(att2.id, att2.clone());
+        client.core.retained.insert(att3.id, att3.clone());
+        client.core.attachment = Some(att1.clone());
+        client.apply_effects().expect("initial reconcile");
+        while rx.try_recv().is_ok() {}
+
+        let orig_w1 = (client.view.viewer.id(), client.view.viewer.hwnd());
+        let orig_w2 = {
+            let slot = client.views.parked.get(&att2.id).expect("parked w2");
+            (slot.viewer.id(), slot.viewer.hwnd())
+        };
+        let orig_w3 = {
+            let slot = client.views.parked.get(&att3.id).expect("parked w3");
+            (slot.viewer.id(), slot.viewer.hwnd())
+        };
+
+        let next_wire = |client: &Client| RequestId::new(client.core.last_wire_for_test()).unwrap();
+
+        // Enter Full Desktop Mode: arm suspend -> close parked views -> Incoming::Select(OpenDisplay).
+        client
+            .incoming(Incoming::SetDesktopWindowSuspend { active: true })
+            .unwrap();
+        for (req_id, att) in [(1, att2.id), (2, att3.id)] {
+            client
+                .incoming(Incoming::View {
+                    id: req_id,
+                    connection_id: conn,
+                    action: crate::core::ViewAction::Close(att),
+                    background_restore: false,
+                })
+                .unwrap();
+            let wire = next_wire(&client);
+            client
+                .incoming(Incoming::Server(Box::new(ServerEvent::Detached {
+                    request_id: wire,
+                    attachment: att,
+                    cleanup: CleanupResult::Complete,
+                })))
+                .unwrap();
+        }
+        assert!(client.views.desktop_suspended.contains_key(&win2.window_id));
+        assert!(client.views.desktop_suspended.contains_key(&win3.window_id));
+
+        // Incoming::Select(OpenDisplay) MUST NOT wipe desktop_suspended or disarm desktop_suspend_windows.
+        client
+            .incoming(Incoming::Select {
+                id: 3,
+                connection_id: conn,
+                intent: EmbeddedIntent::OpenDisplay(display.display_id),
+            })
+            .unwrap();
+        assert!(
+            client.views.desktop_suspend_windows,
+            "Incoming::Select must not disarm desktop_suspend_windows"
+        );
+        assert_eq!(
+            client.views.desktop_suspended.len(),
+            2,
+            "Incoming::Select must not destroy already-suspended parked windows"
+        );
+        let detach_w1_wire = next_wire(&client);
+        client
+            .incoming(Incoming::Server(Box::new(ServerEvent::Detached {
+                request_id: detach_w1_wire,
+                attachment: att1.id,
+                cleanup: CleanupResult::Complete,
+            })))
+            .unwrap();
+        let attach_display_wire = next_wire(&client);
+        let att_desktop = Attachment {
+            id: 20,
+            connection_id: conn,
+            target: ViewTarget::Desktop {
+                display_id: display.display_id,
+            },
+        };
+        client
+            .incoming(Incoming::Server(Box::new(ServerEvent::Attached {
+                request_id: attach_display_wire,
+                attachment: att_desktop.clone(),
+                view: ViewInfo::Desktop(display.clone()),
+                selected: true,
+            })))
+            .unwrap();
+        client
+            .incoming(Incoming::SetDesktopWindowSuspend { active: false })
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // All 3 original ordinary windows must now be frozen in-place in desktop_suspended.
+        assert_eq!(client.views.desktop_suspended.len(), 3);
+        for (wid, orig) in [
+            (win1.window_id, orig_w1),
+            (win2.window_id, orig_w2),
+            (win3.window_id, orig_w3),
+        ] {
+            let slot = client
+                .views
+                .desktop_suspended
+                .get(&wid)
+                .expect("window suspended");
+            assert_eq!((slot.viewer.id(), slot.viewer.hwnd()), orig);
+        }
+
+        // Exit Desktop Mode directly into primary W1 (Incoming::Select(Open)) + background restore W2, W3.
+        client
+            .incoming(Incoming::Select {
+                id: 4,
+                connection_id: conn,
+                intent: EmbeddedIntent::Open(win1.window_id),
+            })
+            .unwrap();
+        assert_eq!(
+            client.views.desktop_suspended.len(),
+            3,
+            "Incoming::Select(Open) on Desktop exit must preserve desktop_suspended for rebind"
+        );
+        let detach_desktop_wire = next_wire(&client);
+        client
+            .incoming(Incoming::Server(Box::new(ServerEvent::Detached {
+                request_id: detach_desktop_wire,
+                attachment: att_desktop.id,
+                cleanup: CleanupResult::Complete,
+            })))
+            .unwrap();
+        let attach_w1_wire = next_wire(&client);
+        let att1_new = Attachment {
+            id: 30,
+            connection_id: conn,
+            target: att1.target,
+        };
+        client
+            .incoming(Incoming::Server(Box::new(ServerEvent::Attached {
+                request_id: attach_w1_wire,
+                attachment: att1_new.clone(),
+                view: ViewInfo::Window(win1.clone()),
+                selected: true,
+            })))
+            .unwrap();
+        assert_eq!(
+            (client.view.viewer.id(), client.view.viewer.hwnd()),
+            orig_w1,
+            "primary window must rebind its exact original HWND"
+        );
+        assert_eq!(client.views.desktop_suspended.len(), 2);
+
+        let mut rebound_parked = Vec::new();
+        for (req_id, new_att_id, win, orig) in [(5, 31, &win2, orig_w2), (6, 32, &win3, orig_w3)] {
+            client
+                .incoming(Incoming::View {
+                    id: req_id,
+                    connection_id: conn,
+                    action: crate::core::ViewAction::OpenWindow(win.window_id),
+                    background_restore: true,
+                })
+                .unwrap();
+            let wire = next_wire(&client);
+            let att_new = Attachment {
+                id: new_att_id,
+                connection_id: conn,
+                target: ViewTarget::Window {
+                    app_id: win.app_id,
+                    window_id: win.window_id,
+                },
+            };
+            client
+                .incoming(Incoming::Server(Box::new(ServerEvent::Attached {
+                    request_id: wire,
+                    attachment: att_new.clone(),
+                    view: ViewInfo::Window(win.clone()),
+                    selected: false,
+                })))
+                .unwrap();
+            let slot = client
+                .views
+                .parked
+                .get(&new_att_id)
+                .expect("rebound parked");
+            assert_eq!(
+                (slot.viewer.id(), slot.viewer.hwnd()),
+                orig,
+                "parked window must rebind its exact original HWND"
+            );
+            rebound_parked.push(new_att_id);
+        }
+        client.incoming(Incoming::SweepDesktopSuspended).unwrap();
+        assert!(client.views.desktop_suspended.is_empty());
+        assert_eq!(rebound_parked.len(), 2);
+
+        // Verify CloseDisplay preserves desktop_suspended, whereas ReturnLocal clears it.
+        client
+            .incoming(Incoming::SetDesktopWindowSuspend { active: true })
+            .unwrap();
+        client
+            .incoming(Incoming::Select {
+                id: 7,
+                connection_id: conn,
+                intent: EmbeddedIntent::OpenDisplay(display.display_id),
+            })
+            .unwrap();
+        let detach_w1_again = next_wire(&client);
+        client
+            .incoming(Incoming::Server(Box::new(ServerEvent::Detached {
+                request_id: detach_w1_again,
+                attachment: att1_new.id,
+                cleanup: CleanupResult::Complete,
+            })))
+            .unwrap();
+        let attach_display_again = next_wire(&client);
+        let att_desktop_2 = Attachment {
+            id: 40,
+            connection_id: conn,
+            target: att_desktop.target,
+        };
+        client
+            .incoming(Incoming::Server(Box::new(ServerEvent::Attached {
+                request_id: attach_display_again,
+                attachment: att_desktop_2,
+                view: ViewInfo::Desktop(display.clone()),
+                selected: true,
+            })))
+            .unwrap();
+        assert!(client.views.desktop_suspended.contains_key(&win1.window_id));
+
+        client
+            .incoming(Incoming::Select {
+                id: 8,
+                connection_id: conn,
+                intent: EmbeddedIntent::CloseDisplay(display.display_id),
+            })
+            .unwrap();
+        assert!(
+            client.views.desktop_suspended.contains_key(&win1.window_id),
+            "Incoming::Select(CloseDisplay) must keep desktop_suspended intact for post-close rebind"
+        );
+
+        client
+            .incoming(Incoming::DesktopAction {
+                id: 9,
+                connection_id: conn,
+                action: crate::DesktopAction::ReturnLocal(1),
+            })
+            .unwrap();
+        assert!(!client.views.desktop_suspend_windows);
+        assert!(client.views.desktop_suspended.is_empty());
     }
 }

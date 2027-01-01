@@ -12,8 +12,10 @@ use windows::{
                 RemoveWindowSubclass, SetWindowSubclass,
             },
             WindowsAndMessaging::{
-                CopyIcon, CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXSMICON,
-                SendMessageW, WM_NCDESTROY, WM_SETICON,
+                CopyIcon, CreateIcon, DestroyIcon, GWL_EXSTYLE, GetWindowLongPtrW, HICON, ICON_BIG,
+                ICON_SMALL, IsWindow, IsWindowVisible, SM_CXSMICON, SendMessageW,
+                SetWindowLongPtrW, WM_NCDESTROY, WM_SETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -114,21 +116,83 @@ pub(super) fn window_icon_edges(hwnd: HWND) -> (u32, u32) {
     (big_edge, small_edge)
 }
 
+/// Temporarily grants `WS_EX_APPWINDOW` around an intra-thread icon or title
+/// update on a visible `WS_EX_NOACTIVATE` non-tool window (such as our
+/// `ITaskbarList::AddTab` Remote anchor and preview proxies) so
+/// `win32kfull!IsTrayWindow` posts a native `HSHELL_REDRAW` to Explorer.
+///
+/// `WS_EX_NOACTIVATE` remains set throughout, no `SWP_FRAMECHANGED` or
+/// `ShowWindow` is issued, and `WS_EX_APPWINDOW` is cleared in a `Drop` guard
+/// before returning to the message pump so Alt-Tab never sees the proxy.
+/// Ordinary mapped windows (without `WS_EX_NOACTIVATE`), hidden pre-`AddTab`
+/// windows, and `WS_EX_TOOLWINDOW` popups are untouched.
+pub(super) fn with_shell_redraw_eligible<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
+    struct RestoreExStyle(HWND);
+
+    impl Drop for RestoreExStyle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was validated on this owning UI thread;
+            // re-reading `GWL_EXSTYLE` preserves any unrelated style bits
+            // mutated while `f()` ran.
+            unsafe {
+                if IsWindow(Some(self.0)).as_bool() {
+                    let current = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
+                    SetWindowLongPtrW(self.0, GWL_EXSTYLE, current & !(WS_EX_APPWINDOW.0 as isize));
+                }
+            }
+        }
+    }
+
+    let _guard = if !hwnd.is_invalid()
+        // SAFETY: read-only liveness and visibility queries on a live HWND.
+        && unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+    {
+        // SAFETY: read/write `GWL_EXSTYLE` on this owning UI-thread HWND.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let needs_toggle = (ex & (WS_EX_NOACTIVATE.0 as isize)) != 0
+                && (ex & ((WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0) as isize)) == 0;
+            if needs_toggle {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_APPWINDOW.0 as isize));
+                Some(RestoreExStyle(hwnd))
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    f()
+}
+
 impl Icon {
     // The HWND borrows both icons until it is destroyed.
     pub(super) fn set_on(&self, hwnd: HWND) {
         let small = self.small.unwrap_or(self.big);
-        for (size, handle) in [(ICON_SMALL, small), (ICON_BIG, self.big)] {
+        // Update `ICON_BIG` first, then `ICON_SMALL` while shell-redraw
+        // eligible: `win32k` posts `HSHELL_REDRAW` only on `WM_SETICON` with
+        // `ICON_SMALL`, so setting `ICON_BIG` first ensures both slots hold
+        // the new handles before Explorer wakes up to query `WM_GETICON`.
+        // SAFETY: caller owns a live HWND on this thread and retains self.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(self.big.0 as isize)),
+            );
+        }
+        with_shell_redraw_eligible(hwnd, || {
             // SAFETY: caller owns a live HWND on this thread and retains self.
             unsafe {
                 SendMessageW(
                     hwnd,
                     WM_SETICON,
-                    Some(WPARAM(size as usize)),
-                    Some(LPARAM(handle.0 as isize)),
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0 as isize)),
                 );
             }
-        }
+        });
     }
 
     /// Rotates the retained `HICON` handles via `CopyIcon` so `DefWindowProcW`
@@ -505,5 +569,222 @@ mod tests {
             assert_ne!(new_small, old_small);
             DestroyWindow(hwnd).unwrap();
         }
+    }
+
+    #[test]
+    fn noactivate_proxy_emits_hshell_redraw_on_icon_and_title_updates_without_keeping_appwindow() {
+        use windows::Win32::{
+            System::{
+                LibraryLoader::{GetModuleHandleW, GetProcAddress},
+                StationsAndDesktops::{
+                    CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+                    SetThreadDesktop,
+                },
+                Threading::GetCurrentThreadId,
+            },
+            UI::WindowsAndMessaging::{
+                DeregisterShellHookWindow, HSHELL_REDRAW, HSHELL_WINDOWCREATED,
+                HSHELL_WINDOWDESTROYED, MSG, PM_REMOVE, PeekMessageW, RegisterShellHookWindow,
+                RegisterWindowMessageW, SW_SHOWNOACTIVATE, SetWindowTextW, ShowWindow, WM_GETICON,
+                WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU,
+            },
+        };
+        use windows_core::{BOOL, PCWSTR, s};
+
+        type SetTaskmanWindowFn = unsafe extern "system" fn(HWND) -> BOOL;
+
+        // Run on a dedicated thread attached to a private desktop (never
+        // switching the user's active desktop) so `SetTaskmanWindow` +
+        // `RegisterShellHookWindow` observe real win32k `SHELLHOOK` posts.
+        let handle = std::thread::spawn(|| {
+            let desktop_name: Vec<u16> = format!(
+                "AnyRemoteShellRedrawTest-{}-{}\0",
+                std::process::id(),
+                // SAFETY: read-only thread ID query.
+                unsafe { GetCurrentThreadId() }
+            )
+            .encode_utf16()
+            .collect();
+            // SAFETY: creates and binds an isolated non-interactive desktop
+            // exclusively for this worker thread, then restores the thread's
+            // original desktop and closes the private desktop before exit.
+            unsafe {
+                let user32 = GetModuleHandleW(w!("user32.dll")).expect("user32.dll handle");
+                let set_taskman_raw =
+                    GetProcAddress(user32, s!("SetTaskmanWindow")).expect("SetTaskmanWindow proc");
+                let set_taskman_window: SetTaskmanWindowFn = std::mem::transmute(set_taskman_raw);
+
+                let original = GetThreadDesktop(GetCurrentThreadId()).expect("get thread desktop");
+                let desktop = CreateDesktopW(
+                    PCWSTR(desktop_name.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    DESKTOP_CONTROL_FLAGS(0),
+                    0x1000_0000,
+                    None,
+                )
+                .expect("create private desktop");
+                SetThreadDesktop(desktop).expect("attach thread to private desktop");
+
+                let shellhook_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
+                assert_ne!(shellhook_msg, 0);
+
+                let listener = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("ShellHookListener"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    32,
+                    32,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("create listener");
+                assert!(set_taskman_window(listener).as_bool());
+                assert!(RegisterShellHookWindow(listener).as_bool());
+
+                let drain_shellhooks = || -> Vec<(usize, isize)> {
+                    let mut events = Vec::new();
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, Some(listener), 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == shellhook_msg {
+                            events.push((msg.wParam.0, msg.lParam.0));
+                        }
+                    }
+                    events
+                };
+
+                let make_icon = |rgb: [u8; 3]| {
+                    let px = [rgb[0], rgb[1], rgb[2], 255].repeat(4);
+                    let img = tauri::image::Image::new(&px, 2, 2);
+                    Icon::from_pair(&img, &img).unwrap()
+                };
+                let icon1 = make_icon([20, 40, 220]);
+                let mut icon2 = make_icon([220, 60, 40]);
+
+                let proxy_ex = WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                let proxy = CreateWindowExW(
+                    proxy_ex,
+                    w!("STATIC"),
+                    w!("Initial Proxy Title"),
+                    WS_POPUP | WS_SYSMENU,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("create proxy");
+                let _ = drain_shellhooks();
+
+                // 1. Hidden pre-AddTab proxy must neither toggle WS_EX_APPWINDOW nor post SHELLHOOK.
+                icon1.set_on(proxy);
+                assert!(drain_shellhooks().is_empty());
+                assert_eq!(
+                    GetWindowLongPtrW(proxy, GWL_EXSTYLE) & (WS_EX_APPWINDOW.0 as isize),
+                    0
+                );
+
+                // 2. Visible AddTab-style proxy: set_on, rotate_on, and SetWindowTextW must each
+                //    post exactly one HSHELL_REDRAW and zero CREATED/DESTROYED, with WS_EX_APPWINDOW cleared.
+                let _ = ShowWindow(proxy, SW_SHOWNOACTIVATE);
+                let _ = drain_shellhooks();
+
+                icon2.set_on(proxy);
+                let events = drain_shellhooks();
+                assert_eq!(
+                    events,
+                    vec![(HSHELL_REDRAW as usize, proxy.0 as isize)],
+                    "visible WS_EX_NOACTIVATE proxy must post exactly one HSHELL_REDRAW on Icon::set_on"
+                );
+                assert_eq!(
+                    GetWindowLongPtrW(proxy, GWL_EXSTYLE) & (WS_EX_APPWINDOW.0 as isize),
+                    0
+                );
+                assert_eq!(
+                    SendMessageW(proxy, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None).0,
+                    icon2.big.0 as isize
+                );
+                assert_eq!(
+                    SendMessageW(proxy, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), None).0,
+                    icon2.small.unwrap().0 as isize
+                );
+
+                icon2.rotate_on(proxy);
+                let events = drain_shellhooks();
+                assert_eq!(
+                    events,
+                    vec![(HSHELL_REDRAW as usize, proxy.0 as isize)],
+                    "visible WS_EX_NOACTIVATE proxy must post exactly one HSHELL_REDRAW on Icon::rotate_on"
+                );
+                assert_eq!(
+                    GetWindowLongPtrW(proxy, GWL_EXSTYLE) & (WS_EX_APPWINDOW.0 as isize),
+                    0
+                );
+
+                with_shell_redraw_eligible(proxy, || {
+                    SetWindowTextW(proxy, w!("Updated Proxy Title")).unwrap();
+                });
+                let events = drain_shellhooks();
+                assert_eq!(
+                    events,
+                    vec![(HSHELL_REDRAW as usize, proxy.0 as isize)],
+                    "visible WS_EX_NOACTIVATE proxy must post exactly one HSHELL_REDRAW on SetWindowTextW"
+                );
+                assert!(!events.iter().any(|&(code, _)| {
+                    code == HSHELL_WINDOWCREATED as usize || code == HSHELL_WINDOWDESTROYED as usize
+                }));
+                assert_eq!(
+                    GetWindowLongPtrW(proxy, GWL_EXSTYLE) & (WS_EX_APPWINDOW.0 as isize),
+                    0
+                );
+
+                // 3. Visible WS_EX_TOOLWINDOW popups must remain completely excluded.
+                let tool = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("Tool Popup"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("create tool popup");
+                let _ = ShowWindow(tool, SW_SHOWNOACTIVATE);
+                let _ = drain_shellhooks();
+                icon1.set_on(tool);
+                assert!(
+                    drain_shellhooks().is_empty(),
+                    "WS_EX_TOOLWINDOW popups must not emit HSHELL_REDRAW"
+                );
+                assert_eq!(
+                    GetWindowLongPtrW(tool, GWL_EXSTYLE) & (WS_EX_APPWINDOW.0 as isize),
+                    0
+                );
+
+                let _ = DestroyWindow(tool);
+                let _ = DestroyWindow(proxy);
+                let _ = DeregisterShellHookWindow(listener);
+                let _ = set_taskman_window(HWND::default());
+                let _ = DestroyWindow(listener);
+                let _ = SetThreadDesktop(original);
+                let _ = CloseDesktop(desktop);
+            }
+        });
+        handle
+            .join()
+            .expect("private-desktop shellhook test thread");
     }
 }
