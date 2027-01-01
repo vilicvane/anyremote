@@ -531,6 +531,16 @@ impl Client {
             .iter()
             .find(|w| w.window_id == window.window_id);
         if previous.is_some_and(|w| w.foreground) != window.foreground {
+            if window.foreground {
+                if self.view.window_id == Some(window.window_id) {
+                    self.view.modes.rearm_deferred_maximize_on_foreground_edge();
+                }
+                for slot in self.views.parked.values_mut() {
+                    if slot.window_id == Some(window.window_id) {
+                        slot.modes.rearm_deferred_maximize_on_foreground_edge();
+                    }
+                }
+            }
             let local = self.focused_mapping();
             let active_local = local.filter(|_| {
                 self.views.follow.settled == local
@@ -1082,6 +1092,7 @@ impl Client {
                     slot.selection_press = None;
                     slot.layout = None;
                     slot.parked_presentation = viewport_state::Presentation::Unrestricted;
+                    slot.modes.on_suspend();
                     let _ = slot.video.suspend();
                     slot.viewer.suspend_mapping();
                     self.views.suspended.insert(target, slot);
@@ -1310,16 +1321,17 @@ impl Client {
                         view.modes.observe(window.mode, false);
                         if let Some(desired_max) = view.restored_hint_maximized.take() {
                             match (desired_max, window.mode) {
+                                (true, Some(anyremote_session::WindowMode::Maximized)) => {}
+                                (true, _) => {
+                                    view.modes.defer_local_maximize();
+                                }
                                 (false, Some(anyremote_session::WindowMode::Maximized)) => {
                                     view.modes.local(
                                         anyremote_session::WindowMode::Maximized,
                                         anyremote_session::WindowMode::Normal,
                                     );
                                 }
-                                (true, Some(anyremote_session::WindowMode::Normal)) => {
-                                    view.modes.defer_local_maximize();
-                                }
-                                _ => {}
+                                (false, _) => {}
                             }
                         }
                     }
@@ -1431,6 +1443,7 @@ impl Client {
                     previous.selection_press = None;
                     previous.layout = None;
                     previous.parked_presentation = viewport_state::Presentation::Unrestricted;
+                    previous.modes.on_suspend();
                     let _ = previous.video.suspend();
                     previous.viewer.suspend_mapping();
                     self.views.suspended.insert(target, previous);

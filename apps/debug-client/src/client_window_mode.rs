@@ -3,11 +3,28 @@
 use super::*;
 use anyremote_session::{ActivationOutcome, ErrorCode, WindowMode, WindowModeAction};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DeferredMaximize {
+    #[default]
+    None,
+    /// Local HWND was maximized in the background by a reconnect/layout restore
+    /// while the remote source was not yet maximized; keep the local HWND
+    /// maximized without un-maximizing via `reflect`, and sync `Maximize` to
+    /// the host as soon as this window is focused and remote is `Normal`.
+    Armed,
+    /// A deferred maximize attempt failed transiently (or activation was
+    /// denied) while focused; keep the local HWND maximized without spinning
+    /// and re-arm on the next focus transition or remote foreground gain edge.
+    PausedUntilRefocus,
+}
+
 #[derive(Clone, Copy)]
 struct LocalChange {
     previous: WindowMode,
     current: WindowMode,
     requested_foreground: bool,
+    from_deferred: bool,
+    force_activate: bool,
 }
 
 impl LocalChange {
@@ -35,14 +52,13 @@ pub(in crate::client) struct Modes {
     generation: u64,
     wire: Option<u64>,
     sent_action: Option<WindowModeAction>,
+    sent_from_deferred: bool,
     minimize_retries: u8,
+    maximize_retries: u8,
     /// Wire ID and source root for the user's explicit foreground request.
     activation: Option<(u64, u64)>,
     needs_viewport: bool,
-    /// Local HWND was maximized in the background by a display-topology layout
-    /// restore; keep it maximized without un-maximizing via `reflect`, and sync
-    /// `Maximize` to the host as soon as this window becomes focused.
-    deferred_maximize: bool,
+    deferred_maximize: DeferredMaximize,
 }
 
 impl Modes {
@@ -53,7 +69,8 @@ impl Modes {
     pub(in crate::client) fn observe(&mut self, mode: Option<WindowMode>, opening: bool) {
         let Some(mode) = mode else { return };
         if mode == WindowMode::Maximized {
-            self.deferred_maximize = false;
+            self.deferred_maximize = DeferredMaximize::None;
+            self.maximize_retries = 0;
         }
         if self.catalog == Some(mode) {
             return;
@@ -61,7 +78,7 @@ impl Modes {
         let first = self.catalog.replace(mode).is_none();
         self.actual = Some(mode);
         if self.local.is_none() && self.wire.is_none() {
-            if self.deferred_maximize && mode == WindowMode::Normal {
+            if self.deferred_maximize != DeferredMaximize::None && mode == WindowMode::Normal {
                 return;
             }
             // Opening a minimized APP already asks the source to restore it.
@@ -73,33 +90,115 @@ impl Modes {
     }
 
     pub(in crate::client) fn local(&mut self, previous: WindowMode, current: WindowMode) {
-        self.deferred_maximize = false;
+        self.deferred_maximize = DeferredMaximize::None;
         self.local = Some(LocalChange {
             previous,
             current,
             requested_foreground: false,
+            from_deferred: false,
+            force_activate: false,
         });
         self.reflect = None;
         self.needs_viewport = true;
         self.minimize_retries = 0;
+        self.maximize_retries = 0;
     }
 
     pub(in crate::client) fn defer_local_maximize(&mut self) {
-        self.deferred_maximize = true;
+        self.deferred_maximize = if self.actual == Some(WindowMode::Maximized) {
+            DeferredMaximize::None
+        } else {
+            DeferredMaximize::Armed
+        };
         self.local = None;
         self.reflect = None;
+        self.maximize_retries = 0;
+    }
+
+    /// Promotes an armed deferred maximize into an active `Maximize` transition
+    /// once the local viewer has input focus and the remote source is settled
+    /// in `Normal` (never while minimized/restoring, where `LocalChange` would
+    /// emit `Restore` instead of `Maximize`). Returns `true` when promoted so
+    /// callers can clear stale pre-maximize layout state before viewport/input.
+    pub(in crate::client) fn promote_deferred_maximize(
+        &mut self,
+        focused: bool,
+        restoring: bool,
+    ) -> bool {
+        if !focused
+            || restoring
+            || self.deferred_maximize != DeferredMaximize::Armed
+            || self.actual != Some(WindowMode::Normal)
+            || self.local.is_some()
+            || self.wire.is_some()
+            || self.activation.is_some()
+        {
+            return false;
+        }
+        self.deferred_maximize = DeferredMaximize::None;
+        self.local = Some(LocalChange {
+            previous: WindowMode::Normal,
+            current: WindowMode::Maximized,
+            requested_foreground: false,
+            from_deferred: true,
+            force_activate: false,
+        });
+        self.reflect = None;
+        self.needs_viewport = true;
+        self.maximize_retries = 0;
+        true
+    }
+
+    pub(in crate::client) fn rearm_deferred_maximize_on_focus(&mut self) {
+        if self.deferred_maximize == DeferredMaximize::PausedUntilRefocus {
+            self.deferred_maximize = DeferredMaximize::Armed;
+            self.maximize_retries = 0;
+        }
+    }
+
+    pub(in crate::client) fn rearm_deferred_maximize_on_foreground_edge(&mut self) {
+        if self.deferred_maximize == DeferredMaximize::PausedUntilRefocus {
+            self.deferred_maximize = DeferredMaximize::Armed;
+            self.maximize_retries = 0;
+        }
+    }
+
+    /// Clears stale wire/catalog state when a viewer HWND is suspended across a
+    /// temporary secure-desktop interruption (e.g. UAC), while keeping any
+    /// unfinished deferred maximize armed for post-resume convergence.
+    pub(in crate::client) fn on_suspend(&mut self) {
+        let was_deferred = self.deferred_maximize != DeferredMaximize::None
+            || self.sent_from_deferred
+            || self.local.is_some_and(|c| c.from_deferred);
+        self.catalog = None;
+        self.actual = None;
+        self.reflect = None;
+        self.local = None;
+        self.wire = None;
+        self.sent_action = None;
+        self.sent_from_deferred = false;
+        self.activation = None;
+        self.minimize_retries = 0;
+        self.maximize_retries = 0;
+        self.needs_viewport = false;
+        self.deferred_maximize = if was_deferred {
+            DeferredMaximize::Armed
+        } else {
+            DeferredMaximize::None
+        };
     }
 
     /// Record that the local viewer has already restored itself in lockstep
     /// with a remote drag-to-restore transition, without triggering a deferred
     /// `reflect_mode` / `set_viewport` that would cancel the native move loop.
     pub(in crate::client) fn accept_remote_normal(&mut self) {
-        self.deferred_maximize = false;
+        self.deferred_maximize = DeferredMaximize::None;
         self.catalog = Some(WindowMode::Normal);
         self.actual = Some(WindowMode::Normal);
         self.reflect = None;
         self.local = None;
         self.needs_viewport = false;
+        self.maximize_retries = 0;
     }
 
     pub(in crate::client) fn blocks_input(&self) -> bool {
@@ -131,8 +230,19 @@ impl Modes {
                 _ => bail!("unexpected reply to window mode activation"),
             };
             self.activation = None;
-            if !granted && self.local.is_some_and(|change| change.requested_foreground) {
-                self.discard_local();
+            if !granted
+                && let Some(change) = self.local
+                && change.requested_foreground
+            {
+                if change.from_deferred {
+                    self.local = None;
+                    self.deferred_maximize = DeferredMaximize::PausedUntilRefocus;
+                    self.needs_viewport = false;
+                    self.reflect = None;
+                    self.maximize_retries = 0;
+                } else {
+                    self.discard_local();
+                }
             }
             return Ok(());
         }
@@ -141,7 +251,9 @@ impl Modes {
             return Ok(());
         }
         let sent = self.sent_action.take();
+        let sent_from_deferred = std::mem::take(&mut self.sent_from_deferred);
         let mut transient_error = false;
+        let mut not_foreground = false;
         match event {
             ServerEvent::WindowModeResult {
                 attachment: id,
@@ -151,6 +263,10 @@ impl Modes {
             } if *id == attachment && *generation == self.generation => {
                 self.actual = Some(*mode);
                 self.minimize_retries = 0;
+                self.maximize_retries = 0;
+                if *mode == WindowMode::Maximized {
+                    self.deferred_maximize = DeferredMaximize::None;
+                }
             }
             ServerEvent::Error {
                 attachment: id,
@@ -161,6 +277,7 @@ impl Modes {
                     error.code,
                     ErrorCode::Busy | ErrorCode::StaleGeometry | ErrorCode::CleanupPending
                 );
+                not_foreground = error.code == ErrorCode::NotForeground;
             }
             _ => bail!("unexpected reply to window mode request"),
         }
@@ -173,6 +290,8 @@ impl Modes {
                         previous: self.actual.unwrap_or(WindowMode::Normal),
                         current: WindowMode::Minimized,
                         requested_foreground: false,
+                        from_deferred: false,
+                        force_activate: false,
                     });
                 } else if self.actual == Some(WindowMode::Minimized) {
                     self.reflect = Some(WindowMode::Minimized);
@@ -180,6 +299,33 @@ impl Modes {
                     // Never force a user-minimized local window back onto the
                     // screen when the remote app refused or failed to minimize.
                     self.reflect = None;
+                }
+            } else if sent == Some(WindowModeAction::Maximize) {
+                if self.actual == Some(WindowMode::Maximized) {
+                    self.reflect = Some(WindowMode::Maximized);
+                } else if (transient_error || not_foreground) && self.maximize_retries < 3 {
+                    self.maximize_retries += 1;
+                    self.local = Some(LocalChange {
+                        previous: self.actual.unwrap_or(WindowMode::Normal),
+                        current: WindowMode::Maximized,
+                        requested_foreground: false,
+                        from_deferred: sent_from_deferred,
+                        force_activate: not_foreground,
+                    });
+                    self.needs_viewport = true;
+                    self.reflect = None;
+                } else if sent_from_deferred && (transient_error || not_foreground) {
+                    // Never destructively un-maximize a restored maximized
+                    // window when the host was merely busy or foreground was
+                    // transiently contested; wait for a refocus or foreground edge.
+                    self.deferred_maximize = DeferredMaximize::PausedUntilRefocus;
+                    self.needs_viewport = false;
+                    self.reflect = None;
+                    self.maximize_retries = 0;
+                } else {
+                    self.reflect = self.actual;
+                    self.maximize_retries = 0;
+                    self.deferred_maximize = DeferredMaximize::None;
                 }
             } else {
                 self.reflect = self.actual;
@@ -200,13 +346,30 @@ impl Modes {
         }
     }
 
-    pub(super) fn lost_focus(&mut self) {
-        if self
-            .local
-            .is_some_and(|change| change.action(self.actual) == WindowModeAction::Maximize)
+    fn discard_unfocused_maximize(&mut self) {
+        if let Some(change) = self.local
+            && change.action(self.actual) == WindowModeAction::Maximize
         {
-            self.discard_local();
+            if change.from_deferred {
+                self.local = None;
+                if self.wire.is_none() {
+                    self.deferred_maximize = DeferredMaximize::Armed;
+                    self.needs_viewport = false;
+                    self.reflect = None;
+                    self.maximize_retries = 0;
+                }
+            } else {
+                self.discard_local();
+            }
         }
+    }
+
+    pub(super) fn lost_focus(&mut self) {
+        if self.deferred_maximize == DeferredMaximize::PausedUntilRefocus {
+            self.deferred_maximize = DeferredMaximize::Armed;
+            self.maximize_retries = 0;
+        }
+        self.discard_unfocused_maximize();
     }
 }
 
@@ -240,7 +403,7 @@ impl Client {
                         || self.views.focus_request == Some(*id))
                         && slot.viewer.has_input_focus())
                 {
-                    slot.modes.discard_local();
+                    slot.modes.discard_unfocused_maximize();
                 } else if change.current == WindowMode::Normal
                     && slot.modes.actual == Some(WindowMode::Maximized)
                 {
@@ -262,32 +425,31 @@ impl Client {
         let modes = &mut self.view.modes;
         if modes.wire.is_some()
             || modes.activation.is_some()
+            || self.core.input.activation_in_flight()
             || self.viewport.pending.is_some()
             || self.views.layout.pending()
         {
             return Ok(());
         }
-        if modes.deferred_maximize && self.view.viewer.has_input_focus() {
-            modes.deferred_maximize = false;
-            if modes.actual != Some(WindowMode::Maximized) {
-                modes.local(
-                    modes.actual.unwrap_or(WindowMode::Normal),
-                    WindowMode::Maximized,
-                );
-            }
+        if modes.promote_deferred_maximize(
+            self.view.viewer.has_input_focus(),
+            self.restoration.is_some(),
+        ) {
+            self.view.layout = None;
         }
         if let Some(change) = modes.local
             && Some(change.current) != modes.actual
             && change.action(modes.actual) == WindowModeAction::Maximize
         {
             if !self.view.viewer.has_input_focus() {
-                modes.discard_local();
+                modes.discard_unfocused_maximize();
             } else if !change.requested_foreground
-                && !self
-                    .core
-                    .windows
-                    .iter()
-                    .any(|w| w.window_id == target.root && w.foreground)
+                && (change.force_activate
+                    || !self
+                        .core
+                        .windows
+                        .iter()
+                        .any(|w| w.window_id == target.root && w.foreground))
             {
                 // Maximizing activates a native window. Give Windows one
                 // ordinary activation request before asking to maximize it.
@@ -301,6 +463,7 @@ impl Client {
                 modes.activation = Some((wire, target.root));
                 modes.local = Some(LocalChange {
                     requested_foreground: true,
+                    force_activate: false,
                     ..change
                 });
                 return Ok(());
@@ -321,6 +484,7 @@ impl Client {
             };
             modes.wire = Some(self.core.control(0, command, Instant::now())?);
             modes.sent_action = Some(action);
+            modes.sent_from_deferred = change.from_deferred;
             modes.generation = generation;
             return Ok(());
         }
@@ -608,7 +772,7 @@ mod tests {
         modes.reflect = None;
         modes.needs_viewport = false;
         modes.defer_local_maximize();
-        assert!(modes.deferred_maximize);
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::Armed);
         assert!(!modes.blocks_input());
         assert!(modes.reflect.is_none());
         // A remote Normal observation must not trigger reflect(Normal) to undo
@@ -616,9 +780,180 @@ mod tests {
         modes.catalog = None;
         modes.observe(Some(WindowMode::Normal), false);
         assert!(modes.reflect.is_none());
-        assert!(modes.deferred_maximize);
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::Armed);
         // Once remote catches up to Maximized, the deferred flag clears cleanly.
         modes.observe(Some(WindowMode::Maximized), false);
-        assert!(!modes.deferred_maximize);
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::None);
+    }
+
+    #[test]
+    fn deferred_maximize_promotion_waits_for_focus_and_normal_remote_mode() {
+        let mut modes = Modes::default();
+        modes.defer_local_maximize();
+
+        // Unknown (`None`) and `Minimized` remote states must NOT promote (which
+        // would emit `Restore` instead of `Maximize` or collide with OpenStep::Restore).
+        assert!(!modes.promote_deferred_maximize(true, false));
+        modes.observe(Some(WindowMode::Minimized), true);
+        assert!(!modes.promote_deferred_maximize(true, false));
+
+        // Remote un-minimizes to `Normal`: suppressed from reflecting Normal,
+        // still gated while unfocused or while restoration is in progress.
+        modes.observe(Some(WindowMode::Normal), false);
+        assert!(modes.reflect.is_none());
+        assert!(!modes.promote_deferred_maximize(false, false));
+        assert!(!modes.promote_deferred_maximize(true, true));
+
+        // Focused & settled Normal immediately promotes to Maximize with `from_deferred`.
+        assert!(modes.promote_deferred_maximize(true, false));
+        let change = modes.local.expect("promoted maximize");
+        assert_eq!(change.action(modes.actual), WindowModeAction::Maximize);
+        assert!(change.from_deferred);
+        assert!(modes.blocks_input());
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::None);
+
+        // If the remote source is already Maximized, re-deferring cancels any
+        // queued unmaximize without arming a stale deferred maximize that would
+        // later mask a remote Maximized -> Normal transition.
+        modes.local = None;
+        modes.observe(Some(WindowMode::Maximized), false);
+        modes.local(WindowMode::Maximized, WindowMode::Normal);
+        modes.defer_local_maximize();
+        assert!(modes.local.is_none());
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::None);
+        modes.observe(Some(WindowMode::Normal), false);
+        assert_eq!(modes.reflect, Some(WindowMode::Normal));
+    }
+
+    #[test]
+    fn deferred_maximize_retries_transient_errors_and_never_unmaximizes_on_busy_or_focus_loss() {
+        let mut modes = Modes::default();
+        modes.observe(Some(WindowMode::Normal), false);
+        modes.defer_local_maximize();
+        assert!(modes.promote_deferred_maximize(true, false));
+
+        // Focus loss before sending reverts cleanly to Armed without reflecting Normal.
+        modes.lost_focus();
+        assert!(modes.local.is_none());
+        assert!(modes.reflect.is_none());
+        assert!(!modes.blocks_input());
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::Armed);
+
+        // Refocus promotes again; denied activation pauses until refocus (no spin, no unmaximize).
+        assert!(modes.promote_deferred_maximize(true, false));
+        modes.local.as_mut().unwrap().requested_foreground = true;
+        let denied_window = crate::test_support::window(false, 1);
+        modes.activation = Some((40, denied_window.window_id));
+        modes
+            .reply(
+                &ServerEvent::Activation {
+                    request_id: RequestId::new(40).unwrap(),
+                    attachment: 7,
+                    outcome: ActivationOutcome::NotForeground,
+                    window: denied_window,
+                },
+                7,
+            )
+            .unwrap();
+        assert!(modes.local.is_none());
+        assert!(modes.reflect.is_none());
+        assert!(!modes.blocks_input());
+        assert_eq!(
+            modes.deferred_maximize,
+            DeferredMaximize::PausedUntilRefocus
+        );
+        // Must NOT immediately re-promote while still focused.
+        assert!(!modes.promote_deferred_maximize(true, false));
+        // A remote Normal observation while paused must still not un-maximize.
+        modes.catalog = None;
+        modes.observe(Some(WindowMode::Normal), false);
+        assert!(modes.reflect.is_none());
+
+        // Foreground false->true edge re-arms it cleanly.
+        modes.rearm_deferred_maximize_on_foreground_edge();
+        assert!(modes.promote_deferred_maximize(true, false));
+
+        // Simulate 3 transient host errors (`Busy`, `NotForeground`, `StaleGeometry`) then exhaustion.
+        let codes = [
+            ErrorCode::Busy,
+            ErrorCode::NotForeground,
+            ErrorCode::StaleGeometry,
+            ErrorCode::Busy,
+        ];
+        for (i, code) in codes.into_iter().enumerate() {
+            let change = modes.local.take().expect("queued maximize attempt");
+            modes.wire = Some(50 + i as u64);
+            modes.sent_action = Some(WindowModeAction::Maximize);
+            modes.sent_from_deferred = change.from_deferred;
+            modes.generation = (i + 1) as u64;
+            modes
+                .reply(
+                    &ServerEvent::Error {
+                        request_id: RequestId::new(50 + i as u64).unwrap(),
+                        attachment: Some(7),
+                        error: anyremote_session::Failure {
+                            code,
+                            message: "transient".into(),
+                        },
+                    },
+                    7,
+                )
+                .unwrap();
+            assert!(modes.reflect.is_none());
+            if i < 3 {
+                let retry = modes.local.expect("bounded retry scheduled");
+                assert!(retry.from_deferred);
+                assert_eq!(retry.force_activate, code == ErrorCode::NotForeground);
+            } else {
+                // Exhausted retries pause until refocus instead of un-maximizing.
+                assert!(modes.local.is_none());
+                assert!(!modes.blocks_input());
+                assert_eq!(
+                    modes.deferred_maximize,
+                    DeferredMaximize::PausedUntilRefocus
+                );
+            }
+        }
+
+        // Permanent rejection (`InvalidRequest`, e.g. non-maximizable window) DOES reflect Normal.
+        modes.rearm_deferred_maximize_on_focus();
+        assert!(modes.promote_deferred_maximize(true, false));
+        let change = modes.local.take().unwrap();
+        modes.wire = Some(60);
+        modes.sent_action = Some(WindowModeAction::Maximize);
+        modes.sent_from_deferred = change.from_deferred;
+        modes.generation = 5;
+        modes
+            .reply(
+                &ServerEvent::Error {
+                    request_id: RequestId::new(60).unwrap(),
+                    attachment: Some(7),
+                    error: anyremote_session::Failure {
+                        code: ErrorCode::InvalidRequest,
+                        message: "window style does not expose maximize".into(),
+                    },
+                },
+                7,
+            )
+            .unwrap();
+        assert_eq!(modes.reflect, Some(WindowMode::Normal));
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::None);
+    }
+
+    #[test]
+    fn suspend_clears_inflight_mode_wire_and_preserves_deferred_maximize() {
+        let mut modes = Modes::default();
+        modes.observe(Some(WindowMode::Normal), false);
+        modes.defer_local_maximize();
+        assert!(modes.promote_deferred_maximize(true, false));
+        let change = modes.local.take().unwrap();
+        modes.wire = Some(77);
+        modes.sent_action = Some(WindowModeAction::Maximize);
+        modes.sent_from_deferred = change.from_deferred;
+        modes.on_suspend();
+        assert!(!modes.in_flight());
+        assert!(modes.catalog.is_none());
+        assert!(modes.actual.is_none());
+        assert_eq!(modes.deferred_maximize, DeferredMaximize::Armed);
     }
 }

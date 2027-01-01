@@ -768,6 +768,7 @@ fn reconnect_window_matching_requires_exact_remote_process_instance() {
             process_start_time: 1000,
             app_group_id: Some("chrome".into()),
             title: "Docs".into(),
+            topology: "topo-a".into(),
             placement: Some(placement),
             is_primary: true,
         },
@@ -776,6 +777,7 @@ fn reconnect_window_matching_requires_exact_remote_process_instance() {
             process_start_time: 2000,
             app_group_id: Some("wechat".into()),
             title: "WeChat".into(),
+            topology: "topo-a".into(),
             placement: Some(placement),
             is_primary: false,
         },
@@ -788,8 +790,14 @@ fn reconnect_window_matching_requires_exact_remote_process_instance() {
         // Restarted WeChat (new PID) -> MUST NOT match.
         make_win(9003, 700, 3000, "WeChat", "wechat"),
     ];
-    let matched = super::match_reconnect_windows(&snapshots, &live);
+    let matched = super::match_reconnect_windows(&snapshots, &live, "topo-a");
     assert_eq!(matched, vec![(9001, Some(placement))]);
+
+    // When display topology changed while disconnected (e.g. VR glasses unplugged),
+    // the same live window still remaps, but the stale topology's explicit placement
+    // is dropped (`None`) so `resolve_placement_hint` restores the new topology's layout.
+    let matched_other_topo = super::match_reconnect_windows(&snapshots, &live, "topo-b");
+    assert_eq!(matched_other_topo, vec![(9001, None)]);
 }
 
 #[test]

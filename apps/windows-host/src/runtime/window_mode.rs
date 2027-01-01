@@ -52,10 +52,9 @@ impl Runtime {
         action: WindowModeAction,
     ) -> Result<()> {
         self.require_selected(connection, attachment)?;
-        ensure!(
-            !self.viewport.busy() && self.activation.is_none(),
-            "window is changing"
-        );
+        if self.viewport.busy() || self.activation.is_some() {
+            return Err(viewport::ViewportBusy("window is changing").into());
+        }
         if let Err(error) = self.require_observed() {
             if self.window_revision_advanced() {
                 self.require_observed()?;
@@ -316,5 +315,52 @@ mod tests {
             (131, ErrorCode::SourceClosed)
         );
         assert!(host.viewport.mode_request.is_none());
+    }
+
+    #[test]
+    fn concurrent_mode_and_activate_requests_return_retryable_busy() {
+        let (mut host, _peer, mut events, attachment) =
+            crate::runtime::cleanup::tests::broker_runtime(true, false);
+        while events.try_recv().is_ok() {}
+        host.viewport.mode_request = Some(Request {
+            connection: 1,
+            id: RequestId::new(200).unwrap(),
+            attachment,
+            generation: 1,
+            action: WindowModeAction::Maximize,
+            deadline: Instant::now() + Duration::from_secs(5),
+            next_retry: None,
+            submitted: false,
+        });
+        host.message(Message::Control {
+            connection: 1,
+            request: ControlRequest {
+                id: RequestId::new(201).unwrap(),
+                command: Command::SetWindowMode {
+                    attachment,
+                    generation: 2,
+                    action: WindowModeAction::Maximize,
+                },
+            },
+        });
+        host.message(Message::Control {
+            connection: 1,
+            request: ControlRequest {
+                id: RequestId::new(202).unwrap(),
+                command: Command::Activate { attachment },
+            },
+        });
+        let replies: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                Outbound::Control(ServerEvent::Error {
+                    request_id, error, ..
+                }) => Some((request_id.get(), error.code)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            vec![(201, ErrorCode::Busy), (202, ErrorCode::Busy)]
+        );
     }
 }

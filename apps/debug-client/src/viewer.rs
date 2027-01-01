@@ -1623,6 +1623,18 @@ unsafe fn maximize_hidden_in_place(hwnd: HWND, work: RECT, dpi: u32) -> Result<(
     let inset = (-border.left).max(0);
     // SAFETY: caller guarantees `hwnd` is this thread's live hidden viewer HWND.
     unsafe {
+        // Seed User32's internal placement checkpoint while the window is still
+        // hidden and Normal so the subsequent `WS_MAXIMIZE` + `SetWindowPos`
+        // preserves `rcNormalPosition` instead of overwriting it with the
+        // maximized outer rectangle.
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        GetWindowPlacement(hwnd, &mut wp)?;
+        wp.showCmd = SW_HIDE.0 as u32;
+        SetWindowPlacement(hwnd, &wp)?;
+
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         SetWindowLongW(hwnd, GWL_STYLE, (style | WS_MAXIMIZE.0) as i32);
         let mx = work.left - inset;
@@ -1814,9 +1826,6 @@ impl Viewer {
                 // custom-frame hint drops the temporary system caption bar.
                 state.preserve_outer_on_first_frame.set(true);
             }
-            if position.is_some_and(|p| p.maximized) {
-                style |= WS_MAXIMIZE;
-            }
         }
         let mut ex_style = if no_activate {
             WS_EX_NOACTIVATE
@@ -1907,7 +1916,22 @@ impl Viewer {
         } else if let Some(saved_pos) = position
             && !frameless_overlay
             && saved_pos.maximized
+            && style.contains(WS_MAXIMIZEBOX)
         {
+            // Maximize after creating at `saved_pos.bounds` so the hidden HWND
+            // lands on its target monitor/DPI with `rcNormalPosition` intact
+            // instead of `CreateWindowExW(..., WS_MAXIMIZE)` pinning to primary.
+            let work = work_area(hwnd)?;
+            // SAFETY: read-only DPI query on this newly created owned HWND.
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1);
+            let prev_applying = viewer.state.applying_mode.replace(true);
+            let prev_exact = viewer.state.exact_video_resize.replace(true);
+            // SAFETY: `hwnd` is this GUI thread's live hidden viewer HWND and
+            // `_scope` holds its `NativeState` scope.
+            let res = unsafe { maximize_hidden_in_place(hwnd, work, dpi) };
+            viewer.state.exact_video_resize.set(prev_exact);
+            viewer.state.applying_mode.set(prev_applying);
+            res?;
             viewer.state.window_mode.set(Some(WindowMode::Maximized));
         }
         // SAFETY: this video child belongs to our top-level window and owning thread.
@@ -4205,6 +4229,54 @@ mod tests {
         let exp_my = (max_work.top + (max_work.bottom - max_work.top - mh) / 2).max(max_work.top);
         assert_eq!((max_rect.left, max_rect.top), (exp_mx, exp_my));
         max_viewer.hide_mapping();
+    }
+
+    #[test]
+    fn restored_maximized_hidden_mapping_preserves_normal_bounds_and_fills_work_area() {
+        let _classes = VIEWER_CLASS.lock().unwrap();
+        let saved_bounds = [120, 90, 920, 690];
+        for (idx, system_caption) in [false, true].into_iter().enumerate() {
+            let saved = crate::desktop_resume::WindowPosition {
+                frame: Some(anyremote_session::WindowFrame {
+                    system_caption,
+                    can_minimize: true,
+                    can_maximize: true,
+                    can_resize: true,
+                }),
+                bounds: saved_bounds,
+                maximized: true,
+                minimized: false,
+            };
+            let (viewer, configured) = Viewer::for_mapping(Some(saved), Some(80 + idx as u64))
+                .expect("create restored maximized mapping");
+            assert!(configured);
+            // SAFETY: read-only style/visibility queries on this test thread's hidden HWND.
+            unsafe {
+                assert!(!IsWindowVisible(viewer.hwnd()).as_bool());
+                assert!(IsZoomed(viewer.hwnd()).as_bool());
+            }
+            let pos = viewer
+                .position()
+                .expect("restored maximized mapping reports WindowPosition");
+            assert!(pos.maximized);
+            assert_eq!(
+                pos.bounds, saved_bounds,
+                "rcNormalPosition must retain saved normal bounds (system_caption={system_caption})"
+            );
+            let work = work_area(viewer.hwnd()).unwrap();
+            let work_w = (work.right - work.left) as u32;
+            let work_h = (work.bottom - work.top) as u32;
+            let viewport = viewer
+                .local_viewport(80 + idx as u64)
+                .expect("hidden maximized mapping reports local viewport");
+            assert_eq!(viewport.size[0], work_w);
+            if !system_caption {
+                assert_eq!(viewport.size[1], work_h);
+            } else {
+                assert!(viewport.size[1] < work_h && viewport.size[1] + 128 >= work_h);
+            }
+            viewer.hide_mapping();
+        }
     }
 
     #[test]

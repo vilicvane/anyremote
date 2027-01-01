@@ -485,20 +485,13 @@ impl Client {
                             .observe(window.mode, self.shown != current || refocus);
                         if let Some(desired_max) = self.view.restored_hint_maximized.take() {
                             match (desired_max, window.mode) {
-                                (true, Some(anyremote_session::WindowMode::Normal)) => {
-                                    // Never enqueue an immediate local Maximize while the
-                                    // viewer HWND is still unfocused/hidden awaiting its
-                                    // first frame (`defer_window_focus`): `sync_window_modes`
-                                    // would discard it into `reflect = Normal` with
-                                    // `needs_viewport = true`, deadlocking `flush_viewport`.
-                                    if self.view.viewer.has_input_focus() {
-                                        self.view.modes.local(
-                                            anyremote_session::WindowMode::Normal,
-                                            anyremote_session::WindowMode::Maximized,
-                                        );
-                                    } else {
-                                        self.view.modes.defer_local_maximize();
-                                    }
+                                (true, Some(anyremote_session::WindowMode::Maximized)) => {}
+                                (true, _) => {
+                                    // Keep restored maximized intent armed across
+                                    // Normal, Minimized, and unknown initial mode
+                                    // states; focused Normal sources promote below
+                                    // before OpenStep::Configure negotiates viewport.
+                                    self.view.modes.defer_local_maximize();
                                 }
                                 (false, Some(anyremote_session::WindowMode::Maximized)) => {
                                     self.view.modes.local(
@@ -506,8 +499,14 @@ impl Client {
                                         anyremote_session::WindowMode::Normal,
                                     );
                                 }
-                                _ => {}
+                                (false, _) => {}
                             }
+                        }
+                        if self.view.modes.promote_deferred_maximize(
+                            self.view.viewer.has_input_focus(),
+                            self.restoration.is_some(),
+                        ) {
+                            self.view.layout = None;
                         }
                     }
                 }
@@ -619,8 +618,10 @@ impl Client {
                                     }
                                     self.resume_viewport()?;
                                 } else if self.view.configured {
-                                    self.view.picture.prepare();
-                                    self.view.viewer.retry_viewport(target.attachment);
+                                    if !self.view.modes.blocks_input() {
+                                        self.view.picture.prepare();
+                                        self.view.viewer.retry_viewport(target.attachment);
+                                    }
                                 } else {
                                     self.view.picture.prepare();
                                     self.view
@@ -2430,10 +2431,16 @@ impl Client {
                                 && self.core.window_mode_control
                             {
                                 mode_changed = true;
-                                if new_mode == anyremote_session::WindowMode::Maximized
-                                    && (!is_active || !slot.viewer.has_input_focus())
-                                {
+                                if new_mode == anyremote_session::WindowMode::Maximized {
                                     slot.modes.defer_local_maximize();
+                                    if is_active
+                                        && slot.modes.promote_deferred_maximize(
+                                            slot.viewer.has_input_focus(),
+                                            self.restoration.is_some(),
+                                        )
+                                    {
+                                        slot.layout = None;
+                                    }
                                 } else {
                                     slot.modes.local(old_mode, new_mode);
                                 }
@@ -2826,6 +2833,16 @@ impl Client {
             viewer::Event::Focus(focused) => {
                 self.core.input.focus(focused);
                 if focused {
+                    self.view.modes.rearm_deferred_maximize_on_focus();
+                    if self.core.window_mode_control
+                        && !self.core.is_desktop()
+                        && self.view.modes.promote_deferred_maximize(
+                            self.view.viewer.has_input_focus(),
+                            self.restoration.is_some(),
+                        )
+                    {
+                        self.view.layout = None;
+                    }
                     if self.view.viewer.is_transient_popup() {
                         self.transient_popup_focused = true;
                     }

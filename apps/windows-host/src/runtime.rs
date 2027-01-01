@@ -1484,10 +1484,9 @@ impl Runtime {
                 {
                     self.log_pipeline_snapshot(connection, "activate_stale_video", true);
                 }
-                ensure!(
-                    self.viewport.mode_request.is_none(),
-                    "window mode change in progress"
-                );
+                if self.viewport.mode_request.is_some() {
+                    return Err(viewport::ViewportBusy("window mode change in progress").into());
+                }
                 self.require_selected(connection, attachment)?;
                 let active = self
                     .active
@@ -1501,10 +1500,12 @@ impl Runtime {
                 let is_no_activate_overlay = (selected_member.floating_overlay
                     || selected_member.transient_popup)
                     && selected_member.no_activate;
-                ensure!(
-                    self.activation.is_none(),
-                    "another activation is awaiting its observation"
-                );
+                if self.activation.is_some() {
+                    return Err(viewport::ViewportBusy(
+                        "another activation is awaiting its observation",
+                    )
+                    .into());
+                }
                 if is_no_activate_overlay && let Ok(snapshot) = target.snapshot() {
                     let window = self.info(&target, &snapshot)?;
                     if let Some(member) = self.catalog.members.get_mut(&target.id().value()) {

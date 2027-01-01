@@ -486,6 +486,7 @@ pub(crate) struct ReconnectWindowSnapshot {
     pub process_start_time: u64,
     pub app_group_id: Option<String>,
     pub title: String,
+    pub topology: String,
     pub placement: Option<anyremote_debug_client::MappedWindowPlacement>,
     pub is_primary: bool,
 }
@@ -611,6 +612,7 @@ impl Observation {
                 process_start_time: win.process_start_time.unwrap_or(0),
                 app_group_id: win.app_group_id.clone(),
                 title: win.title.clone(),
+                topology: self.active_topology.clone(),
                 placement: self.live_positions.get(&win_id).copied(),
                 is_primary: Some(att.id) == self.selected,
             });
@@ -2993,7 +2995,12 @@ impl RemoteSession {
             else {
                 return;
             };
-            let matched = match_reconnect_windows(&snapshots, &live_windows);
+            let current_topo = crate::window_layout_store::current_topology_key();
+            if observed.active_topology.is_empty() || observed.active_topology != current_topo {
+                observed.active_topology = current_topo.clone();
+                observed.live_positions.clear();
+            }
+            let matched = match_reconnect_windows(&snapshots, &live_windows, &current_topo);
             let mut entries = Vec::new();
             for (window_id, explicit) in matched {
                 if already_mapped.contains(&window_id) {
@@ -3002,6 +3009,11 @@ impl RemoteSession {
                 let hint =
                     self.observer
                         .resolve_placement_hint(&mut observed, window_id, explicit, true);
+                if let Some(placement) = hint {
+                    // Seed live_positions immediately so a rapid second
+                    // disconnect before frame #1 preserves the restored layout.
+                    observed.live_positions.insert(window_id, placement);
+                }
                 entries.push((window_id, hint));
             }
             ((session, connection), observed.launch.grant, entries)
@@ -3230,6 +3242,7 @@ fn resolve_desktop_exit_placement(
 pub(crate) fn match_reconnect_windows(
     snapshots: &[ReconnectWindowSnapshot],
     live_windows: &[anyremote_session::WindowInfo],
+    current_topology: &str,
 ) -> Vec<(u64, Option<anyremote_debug_client::MappedWindowPlacement>)> {
     let candidates: Vec<&anyremote_session::WindowInfo> = live_windows
         .iter()
@@ -3266,7 +3279,18 @@ pub(crate) fn match_reconnect_windows(
             .or_else(|| candidates.iter().copied().find(same_instance));
         if let Some(win) = picked {
             claimed.insert(win.window_id);
-            matched.push((win.window_id, snap.placement));
+            let placement = if snap.topology.is_empty()
+                || current_topology.is_empty()
+                || snap.topology == current_topology
+            {
+                snap.placement
+            } else {
+                // Display topology changed while disconnected (e.g. VR glasses
+                // unplugged): drop the old topology's explicit placement so
+                // `resolve_placement_hint` restores this topology's saved layout.
+                None
+            };
+            matched.push((win.window_id, placement));
         }
     }
     matched
