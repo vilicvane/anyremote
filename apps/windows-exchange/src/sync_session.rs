@@ -30,7 +30,7 @@ use std::{
 };
 use tokio::{
     io::AsyncReadExt,
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -41,6 +41,10 @@ const OFFERS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const OFFERS_RECONNECT_MIN_BACKOFF: Duration = Duration::from_millis(250);
 const OFFERS_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const OFFERS_HEALTHY_DURATION: Duration = Duration::from_secs(2);
+/// At most 2 concurrent bulk clipboard senders (each capped at 2 MiB by
+/// `stream_receive_window`), leaving >= 4 MiB of the 8 MiB connection
+/// `send_window` always free for Control, Input, Audio, and Video.
+const MAX_CONCURRENT_BULK_SENDS: usize = 2;
 
 struct LocalOfferTable {
     generation: u64,
@@ -55,6 +59,7 @@ struct Shared {
     last_sent_seq: AtomicU64,
     outbound_offers: watch::Sender<(u64, OfferMessage)>,
     active_channel_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    bulk_send_permits: Arc<Semaphore>,
 }
 
 impl Shared {
@@ -330,6 +335,7 @@ impl ClipboardSyncSession {
             last_sent_seq: AtomicU64::new(0),
             outbound_offers,
             active_channel_cancel: Mutex::new(None),
+            bulk_send_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BULK_SENDS)),
         });
 
         // Use a regular async task holding a `Weak<Shared>` rather than a
@@ -558,6 +564,22 @@ async fn serve_fetch_format(
         tokio::task::spawn_blocking(move || backend.read_local_format(generation, format)).await?;
     match read_res {
         Ok(bytes) if !bytes.is_empty() && bytes.len() as u64 <= format.max_bytes() => {
+            let _bulk_permit = if format == ClipboardFormat::Image {
+                tokio::select! {
+                    permit = shared.bulk_send_permits.acquire() => {
+                        Some(permit.context("clipboard bulk semaphore closed")?)
+                    }
+                    _ = stream.send_mut().stopped() => return Ok(()),
+                }
+            } else {
+                None
+            };
+            if !shared.is_allowed() {
+                write_message(stream.send_mut(), &FetchReply::Unavailable).await?;
+                stream.send_mut().finish()?;
+                stream.complete();
+                return Ok(());
+            }
             write_message(
                 stream.send_mut(),
                 &FetchReply::Ok {
@@ -618,6 +640,16 @@ async fn serve_fetch_file(
     };
 
     write_message(stream.send_mut(), &FetchReply::Ok { size: remaining }).await?;
+    let _bulk_permit = if remaining > 0 {
+        Some(tokio::select! {
+            permit = shared.bulk_send_permits.acquire() => {
+                permit.context("clipboard bulk semaphore closed")?
+            }
+            _ = stream.send_mut().stopped() => return Ok(()),
+        })
+    } else {
+        None
+    };
     let mut file = tokio::fs::File::from_std(std_file);
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut left = remaining;
@@ -670,6 +702,7 @@ mod tests {
             last_sent_seq: AtomicU64::new(0),
             outbound_offers,
             active_channel_cancel: Mutex::new(None),
+            bulk_send_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BULK_SENDS)),
         });
         (shared, state)
     }

@@ -38,6 +38,20 @@ const UDP_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const _: () = assert!(VIDEO_STREAMS > crate::media::MAX_ACTIVE_VIDEO_IN_FLIGHT as usize);
 pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 
+/// Lowest QUIC stream priority reserved for bulk file and image payload
+/// transfers (`FetchFile`, `FetchFormat(Image)`, `ARX1` exchanges).
+///
+/// Strictly below all interactive and media tiers:
+/// - `0`: Control, Input, reverse video ACKs
+/// - `-1`: Audio, drag feedback
+/// - `-2`: UAC
+/// - `-5`: Passkey
+/// - `-8`: Lightweight clipboard sync metadata/text (`Offers`, text `FetchFormat`)
+/// - `-10 ..= -1_000_000_000`: Active video streams
+/// - `-1_000_000_010 ..= i32::MIN + 1`: Background parked video streams
+/// - `i32::MIN`: Bulk transfers (never preempt video or window mapping)
+pub const BULK_TRANSFER_PRIORITY: i32 = i32::MIN;
+
 /// Format compact, lock-free QUIC transport statistics for freeze/stall forensics.
 pub fn format_connection_stats(conn: &Connection) -> String {
     let s = conn.stats();
@@ -89,13 +103,16 @@ pub(crate) fn transport_config() -> Arc<TransportConfig> {
         // video streams, WebAuthn dynamic channels, and clipboard exchanges.
         .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams((MEDIA_STREAMS as u32).into())
-        // Keep flow-control windows generously above 5 pipelined 2880x1824
-        // frames (2 MiB stream / 4 MiB connection) so STREAM_DATA_BLOCKED
-        // never stalls persistent ARV2 writes; actual wire in-flight bytes are
-        // bounded tightly by RealtimeMediaController's BDP-scaled cwnd.
-        .send_window(2 * 1024 * 1024)
+        // Keep connection-wide send/receive windows (8 MiB) well above the
+        // per-stream limit (2 MiB) so up to two concurrent bulk file/image
+        // streams (at most 4 MiB buffered) still leave >= 4 MiB of zero-block
+        // `write_limit()` headroom for Control, Input, Audio, and Video to
+        // enter Quinn's priority queue and preempt bulk data immediately.
+        // Actual wire in-flight bytes stay strictly bounded by
+        // `RealtimeMediaController`'s BDP-scaled `cwnd`.
+        .send_window(8 * 1024 * 1024)
         .stream_receive_window((2u32 * 1024 * 1024).into())
-        .receive_window((4u32 * 1024 * 1024).into())
+        .receive_window((8u32 * 1024 * 1024).into())
         // Tolerate minor Wi-Fi / WireGuard packet reordering without triggering
         // spurious RFC 9002 packet-threshold loss events.
         .packet_threshold(6)

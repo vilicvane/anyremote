@@ -46,7 +46,9 @@ impl Stream {
             recv,
             complete: false,
         };
-        stream.send.set_priority(-10)?;
+        stream
+            .send
+            .set_priority(crate::transport::BULK_TRANSFER_PRIORITY)?;
         stream.send.write_all(MAGIC).await?;
         crate::write_message(&mut stream.send, &request).await?;
         Ok(stream)
@@ -58,7 +60,9 @@ impl Stream {
             recv,
             complete: false,
         };
-        stream.send.set_priority(-10)?;
+        stream
+            .send
+            .set_priority(crate::transport::BULK_TRANSFER_PRIORITY)?;
         Ok(stream)
     }
     pub(crate) fn from_accepted_after_magic(
@@ -70,7 +74,9 @@ impl Stream {
             recv,
             complete: false,
         };
-        stream.send.set_priority(-10)?;
+        stream
+            .send
+            .set_priority(crate::transport::BULK_TRANSFER_PRIORITY)?;
         Ok(stream)
     }
 

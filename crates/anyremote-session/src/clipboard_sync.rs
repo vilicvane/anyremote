@@ -240,11 +240,24 @@ pub struct Stream {
     complete: bool,
 }
 
+const CLIPBOARD_METADATA_PRIORITY: i32 = -8;
+
+pub(crate) fn priority_for_open(open: &StreamOpen) -> i32 {
+    match open {
+        StreamOpen::FetchFile { .. }
+        | StreamOpen::FetchFormat {
+            format: ClipboardFormat::Image,
+            ..
+        } => crate::transport::BULK_TRANSFER_PRIORITY,
+        StreamOpen::Offers | StreamOpen::FetchFormat { .. } => CLIPBOARD_METADATA_PRIORITY,
+    }
+}
+
 impl Stream {
     pub async fn open(connection: &Connection, open: &StreamOpen) -> Result<Self> {
         open.validate()?;
         let (mut send, recv) = connection.open_bi().await?;
-        send.set_priority(-8)?;
+        send.set_priority(priority_for_open(open))?;
         send.write_all(MAGIC).await?;
         crate::write_message(&mut send, open).await?;
         Ok(Self {
@@ -255,7 +268,7 @@ impl Stream {
     }
 
     pub(crate) fn from_accepted(send: SendStream, recv: RecvStream) -> Result<Self> {
-        send.set_priority(-8)?;
+        send.set_priority(CLIPBOARD_METADATA_PRIORITY)?;
         Ok(Self {
             send: Some(send),
             recv: Some(recv),
@@ -281,6 +294,9 @@ impl Stream {
                 .await
                 .context("clipboard sync stream open deadline expired")??;
         open.validate()?;
+        // Downgrade bulk payload responders before the first reply byte enters
+        // Quinn's pending queue so bulk file/image transfers never preempt video.
+        self.send_mut().set_priority(priority_for_open(&open))?;
         Ok(open)
     }
 
@@ -336,6 +352,34 @@ impl ClientStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_clipboard_streams_stay_strictly_below_all_video_priorities() {
+        assert_eq!(
+            priority_for_open(&StreamOpen::FetchFile {
+                generation: 1,
+                index: 0,
+                offset: 0,
+            }),
+            crate::transport::BULK_TRANSFER_PRIORITY
+        );
+        assert_eq!(
+            priority_for_open(&StreamOpen::FetchFormat {
+                generation: 1,
+                format: ClipboardFormat::Image,
+            }),
+            crate::transport::BULK_TRANSFER_PRIORITY
+        );
+        const { assert!(crate::transport::BULK_TRANSFER_PRIORITY < i32::MIN + 1) };
+        assert_eq!(priority_for_open(&StreamOpen::Offers), -8);
+        assert_eq!(
+            priority_for_open(&StreamOpen::FetchFormat {
+                generation: 1,
+                format: ClipboardFormat::Text,
+            }),
+            -8
+        );
+    }
 
     #[test]
     fn clipboard_offer_validates_formats_and_virtual_files() {
